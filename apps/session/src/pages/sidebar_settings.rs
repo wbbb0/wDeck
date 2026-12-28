@@ -269,7 +269,7 @@ impl Core {
             stack.iter().any(|view| {
                 matches!(
                     view,
-                    View::Repair(_) | View::Saves(_) | View::LibraryTransfer(_) | View::SteamList
+                    View::Repair(_) | View::Saves(_) | View::LibraryTransfer(_)
                 )
             })
         });

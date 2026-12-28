@@ -16,7 +16,7 @@ use anyhow::{ensure, Context, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use uuid::Uuid;
 use wdeck_launcher::{ProcessIdentity, SteamPresenceKind};
-use wdeck_protocol::{Pick, PickedPath, Role};
+use wdeck_protocol::{ManagementKind, Pick, PickedPath, Role};
 use wdeck_storage::Cancellation;
 
 use crate::{db, pages::View, run, Core};
@@ -26,6 +26,7 @@ use presence::Presence;
 pub(crate) use presence::{Install, Receipt};
 use store::{Content, Handle, Permit, Store, Summary, Update};
 
+pub(super) const ROLE: Role = Role::App(ManagementKind::SteamList);
 const PAGE_SIZE: usize = 40;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -291,9 +292,10 @@ pub(super) struct State {
     show_write_result: bool,
     client: Option<ProcessIdentity>,
     pending: Option<PendingInstall>,
+    // The full client may still be cold when the user leaves the entry.
+    library_viewer: Option<(Instant, u64)>,
     needs_scan: bool,
     message: &'static str,
-    redraw: bool,
 }
 
 impl State {
@@ -334,9 +336,9 @@ impl State {
             show_write_result: false,
             client: None,
             pending: None,
+            library_viewer: None,
             needs_scan: false,
             message: "",
-            redraw: false,
         }
     }
 
@@ -356,15 +358,31 @@ impl State {
         true
     }
 
-    fn open(&mut self) {
+    fn reset_selection(&mut self) {
         self.stop();
         self.needs_scan = false;
         self.screen = Screen::Lists;
         self.selected = None;
         self.content = None;
-        self.sorted.0.clear();
+        self.sorted = Index::default();
         self.presence = None;
-        self.queue(BusyKind::Lists, Job::List);
+        self.message = "";
+        // A claimed write must settle before a new instance reads the store.
+        // Its reply cannot restore the previous instance's selection.
+        self.abandoned = self.busy.is_some();
+    }
+
+    pub(super) fn open(&mut self) {
+        self.reset_selection();
+        if self.busy.is_none() {
+            self.queue(BusyKind::Lists, Job::List);
+        }
+    }
+
+    pub(super) fn close(&mut self) {
+        self.reset_selection();
+        self.browse.clear();
+        self.lists.clear();
     }
 
     fn current_browse(&self) -> Option<&Browse> {
@@ -411,7 +429,7 @@ impl State {
         }
     }
 
-    fn resume_presence(&mut self) -> bool {
+    pub(super) fn resume_presence(&mut self) -> bool {
         if self.needs_scan
             && self.busy.is_none()
             && !self.install_pending()
@@ -442,14 +460,15 @@ impl State {
 
     fn revoke_writes(&mut self) {
         self.cancel_install();
-        self.show_write_result = false;
         if let Some(permit) = self.write_permit.take() {
             permit.revoke();
         }
     }
 
     fn stop(&mut self) {
+        self.library_viewer = None;
         self.revoke_writes();
+        self.show_write_result = false;
         if let Some(cancel) = self.reading.take() {
             cancel.cancel();
         }
@@ -459,24 +478,13 @@ impl State {
     }
 
     pub(super) fn covered(&mut self) {
-        if self.writing()
-            || matches!(
-                self.screen,
-                Screen::Install(_) | Screen::Pick(..) | Screen::PendingImport(_)
-            )
-        {
-            self.suspend();
-        }
-    }
-
-    fn suspend(&mut self) {
-        self.stop();
-        if !matches!(
-            self.screen,
-            Screen::Lists | Screen::Games | Screen::Detail(_)
-        ) {
-            self.show_contents();
-            self.redraw = true;
+        // File reads, local edits and review pages belong to this instance.
+        // Only a new foreground confirmation can authorize an install.
+        self.library_viewer = None;
+        self.revoke_writes();
+        if let Screen::Install(receipt) = self.screen {
+            self.screen = Screen::Detail(receipt.app);
+            self.message = "";
         }
     }
 
@@ -495,6 +503,9 @@ impl State {
     fn client(&mut self, current: Option<ProcessIdentity>) -> bool {
         if self.client == current {
             return false;
+        }
+        if self.client.is_some() {
+            self.library_viewer = None;
         }
         self.client = current;
         self.catalogue_changed();
@@ -544,7 +555,7 @@ impl State {
         Ok(())
     }
 
-    fn report(&mut self, report: Report, foreground: bool, focused: bool) -> bool {
+    fn report(&mut self, report: Report, attached: bool, focused: bool) -> bool {
         if self.busy != Some((report.serial, report.kind)) {
             return false;
         }
@@ -553,12 +564,14 @@ impl State {
         if report.kind == BusyKind::Write {
             self.write_permit = None;
         }
-        if self.abandoned || (!foreground && report.kind != BusyKind::Write) {
+        if self.abandoned || !attached {
             self.abandoned = false;
-            if focused {
+            if attached && matches!(self.screen, Screen::Lists) {
+                self.queue(BusyKind::Lists, Job::List);
+            } else if focused {
                 self.resume_presence();
             }
-            return focused;
+            return attached;
         }
         let show_write =
             report.kind == BusyKind::Write && std::mem::take(&mut self.show_write_result);
@@ -606,7 +619,7 @@ impl State {
                     self.presence = None;
                     self.sorted = index;
                 }
-                if show_write && foreground {
+                if show_write {
                     self.show_contents();
                     self.scan(true);
                     self.message = "清单已更新";
@@ -630,11 +643,22 @@ impl State {
                     self.message = message;
                 }
                 if matches!(self.screen, Screen::PendingImport(_)) {
-                    self.show_contents();
+                    self.cancel_import();
                 }
             }
         }
-        foreground
+        true
+    }
+
+    fn cancel_import(&mut self) {
+        match &self.screen {
+            Screen::Pick(_, Some(name))
+            | Screen::PendingImport(Some(name))
+            | Screen::Review(_, Some(name), ..) => {
+                self.draft(Edit::ImportNew, name.clone(), String::new(), Source::Unknown);
+            }
+            _ => self.show_contents(),
+        }
     }
 
     fn show_contents(&mut self) {
@@ -649,43 +673,18 @@ impl State {
 }
 
 impl Core {
-    pub(super) fn open_steam_list(&mut self) -> Result<()> {
-        if !self.pages.contains_view(Role::Home, &View::SteamList) {
-            self.steam_list.open();
-        }
-        self.push(Role::Home, View::SteamList)
-    }
-
     pub(super) fn steam_list_report(&mut self, report: Report) -> Result<()> {
-        let foreground = self.pages.view(Role::Home) == Some(View::SteamList);
-        let focused =
-            foreground && self.focus.active().and_then(|target| target.role) == Some(Role::Home);
-        let alive = self.pages.contains_view(Role::Home, &View::SteamList);
-        if self.steam_list.report(report, alive, focused) && foreground {
-            self.render_page(Role::Home)?;
+        let attached = self.pages.contains_view(ROLE, &View::SteamList);
+        let focused = self.focus.active().and_then(|target| target.role) == Some(ROLE)
+            && self.pages.view(ROLE) == Some(View::SteamList);
+        if self.steam_list.report(report, attached, focused) {
+            self.refresh_steam_list_page()?;
         }
         Ok(())
     }
 
     pub(super) fn steam_list_picker_matches(&self, purpose: Pick) -> bool {
         matches!(self.steam_list.screen, Screen::Pick(wanted, _) if wanted == purpose)
-    }
-
-    pub(super) fn steam_list_focus(&mut self, owner: Option<Role>) -> bool {
-        if owner == Some(Role::Home) && self.pages.view(Role::Home) == Some(View::SteamList) {
-            return self.steam_list.resume_presence() | std::mem::take(&mut self.steam_list.redraw);
-        }
-        self.steam_list.revoke_writes();
-        if let Screen::Install(receipt) = self.steam_list.screen {
-            self.steam_list.screen = Screen::Detail(receipt.app);
-            self.steam_list.redraw = true;
-        }
-        false
-    }
-
-    pub(super) fn steam_list_leave(&mut self) {
-        self.steam_list.stop();
-        self.steam_list.screen = Screen::Lists;
     }
 
     pub(super) fn steam_list_picked(
@@ -696,16 +695,14 @@ impl Core {
         if !self.steam_list_picker_matches(purpose) {
             return Ok(());
         }
-        let Screen::Pick(_, name) = std::mem::replace(&mut self.steam_list.screen, Screen::Lists)
-        else {
+        let Screen::Pick(_, name) = &self.steam_list.screen else {
             return Ok(());
         };
+        let name = name.clone();
         if let Some(value) = value.filter(|value| !value.directory) {
             if !self.steam_mutations_allowed() {
-                self.steam_list.show_contents();
-                if self.pages.view(Role::Home) == Some(View::SteamList) {
-                    self.render_page(Role::Home)?;
-                }
+                self.steam_list.cancel_import();
+                self.refresh_steam_list_page()?;
                 self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);
                 return Ok(());
             }
@@ -722,45 +719,44 @@ impl Core {
                 ),
             ) {
                 self.steam_list.reading = Some(cancel);
+            } else {
+                self.steam_list.cancel_import();
             }
         } else {
-            self.steam_list.show_contents();
+            self.steam_list.cancel_import();
         }
-        if self.pages.view(Role::Home) == Some(View::SteamList) {
-            self.render_page(Role::Home)?;
-        }
-        Ok(())
+        self.refresh_steam_list_page()
     }
 
     fn steam_list_choose(&mut self, name: Option<String>) -> Result<()> {
         let pick = Pick::LocalFile(Uuid::new_v4().as_u128() as u64);
         self.steam_list.screen = Screen::Pick(pick, name);
-        self.render_page(Role::Home)?;
-        self.request_file_pick(Role::Home, crate::file_requests::Step::Steam(pick), PathBuf::new())
+        self.render_page(ROLE)?;
+        self.request_file_pick(ROLE, crate::file_requests::Step::Steam(pick), PathBuf::new())
     }
 
     pub(super) fn steam_list_back(&mut self) -> Result<()> {
-        self.withdraw_file_view(Role::Home, &View::SteamList);
+        if matches!(self.steam_list.screen, Screen::Lists) {
+            return self.return_from_management(ROLE);
+        }
+        self.withdraw_file_view(ROLE, &View::SteamList);
         self.steam_list.stop();
         match self.steam_list.screen {
-            Screen::Lists => self.pop(Role::Home),
             Screen::Games => {
                 self.steam_list.open();
-                self.render_page(Role::Home)
             }
             Screen::Draft(ref mut draft) if draft.reviewed => {
                 draft.reviewed = false;
-                self.render_page(Role::Home)
             }
             Screen::Install(receipt) => {
                 self.steam_list.screen = Screen::Detail(receipt.app);
-                self.render_page(Role::Home)
             }
-            _ => {
-                self.steam_list.show_contents();
-                self.render_page(Role::Home)
+            Screen::Pick(..) | Screen::PendingImport(_) | Screen::Review(..) => {
+                self.steam_list.cancel_import();
             }
+            _ => self.steam_list.show_contents(),
         }
+        self.render_page(ROLE)
     }
 
     fn confirm_install_from_list(&mut self, receipt: Receipt) -> Result<()> {
@@ -832,27 +828,54 @@ impl Core {
         let Some(subscribed) = self.steam_list.finish_install(receipt, self.focus.epoch) else {
             return Ok(());
         };
-        let foreground = self.pages.view(Role::Home) == Some(View::SteamList)
-            && self.focus.active().and_then(|t| t.role) == Some(Role::Home);
+        let foreground = self.pages.view(ROLE) == Some(View::SteamList)
+            && self.focus.active().and_then(|t| t.role) == Some(ROLE);
         if error.is_none() {
             self.steam_list.catalogue_changed();
         }
         if subscribed && foreground {
             self.steam_list.message = error.unwrap_or("已交给 Steam，请在客户端确认");
             self.steam_list.screen = Screen::Detail(receipt.app);
-            self.render_page(Role::Home)?;
-            if error.is_none()
-                && self.tasks.steam_ready
-                && self.tasks.steam_census_current
-                && self.accepts_page_reply(Role::Home, self.focus.epoch)
-            {
+            self.render_page(ROLE)?;
+            if error.is_none() && self.steam_list_handoff(receipt.client, self.focus.epoch) {
                 self.go("steam")?;
             }
         } else if foreground {
             self.steam_list.resume_presence();
-            self.render_page(Role::Home)?;
+            self.render_page(ROLE)?;
         }
         Ok(())
+    }
+
+    fn steam_list_handoff(&self, client: ProcessIdentity, epoch: u64) -> bool {
+        self.tasks.steam_ready
+            && self.tasks.steam_census_current
+            && self.steam_list.client == Some(client)
+            && self
+                .tasks
+                .groups
+                .get("steam")
+                .is_some_and(|group| group.contains(&client))
+            && self.switcher_target("steam").is_some()
+            && self.pages.view(ROLE) == Some(View::SteamList)
+            && self.accepts_page_reply(ROLE, epoch)
+    }
+
+    pub(super) fn expect_steam_library(&mut self) {
+        self.steam_list.library_viewer = self
+            .pending_launch
+            .get("steam")
+            .map(|start| (*start, self.focus.epoch));
+    }
+
+    pub(super) fn waiting_steam_library(&self) -> bool {
+        self.steam_list.library_viewer.is_some_and(|(start, epoch)| {
+            self.pending_launch.get("steam") == Some(&start)
+                && self
+                    .steam_list
+                    .client
+                    .is_some_and(|client| self.steam_list_handoff(client, epoch))
+        })
     }
 
     pub(super) fn steam_list_client(&mut self, client: Option<ProcessIdentity>) -> Result<()> {
@@ -868,16 +891,17 @@ impl Core {
     }
 
     fn refresh_steam_list_presence(&mut self) -> Result<()> {
-        if self.pages.view(Role::Home) == Some(View::SteamList)
-            && self.focus.active().and_then(|t| t.role) == Some(Role::Home)
+        if self.pages.view(ROLE) == Some(View::SteamList)
+            && self.focus.active().and_then(|t| t.role) == Some(ROLE)
         {
             self.steam_list.resume_presence();
-            self.render_page(Role::Home)?;
+            self.render_page(ROLE)?;
         }
         Ok(())
     }
 
     pub(super) fn steam_list_field(&mut self, key: &str, value: &str) -> Result<()> {
+        self.steam_list.library_viewer = None;
         if key == "list-back" {
             return self.steam_list_back();
         }
@@ -886,21 +910,23 @@ impl Core {
             return Ok(());
         }
         if key == "list-client" {
-            self.steam_list.stop();
-            self.steam_list.show_contents();
-            self.render_page(Role::Home)?;
             return self.open_full_steam_library();
         }
         if let ("list-game-details", Screen::Detail(app)) = (key, &self.steam_list.screen) {
-            let id = db::steam_id(&app.to_string());
-            if let Some(record) = self.games.iter().find(|g| Some(g.install.id) == id) {
-                let view = if record.hidden {
-                    View::Hidden
-                } else {
-                    View::Details(record.id())
-                };
-                return self.push(Role::Home, view);
+            // Resolve again against the live record. An earlier projection may
+            // predate a hide, removal or a new installation scan.
+            let Some(record) = self.steam_list.library_game(*app, &self.games) else {
+                return self.render_page(ROLE);
+            };
+            if record.hidden {
+                self.push(Role::Home, View::Hidden)?;
+                return self.go("home");
             }
+            return self.open_management(
+                ManagementKind::Game,
+                Some(record.install.id),
+                Some(View::Details(record.id())),
+            );
         }
         if key == "list-pick"
             && self.steam_list.busy.is_none()
@@ -922,7 +948,7 @@ impl Core {
                 Err(_) => self.steam_list.message = "请核对清单内容或返回再试",
             }
         }
-        self.render_page(Role::Home)
+        self.render_page(ROLE)
     }
 }
 

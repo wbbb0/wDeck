@@ -198,7 +198,7 @@ export component Library inherits Rectangle {
         }
         featured-view:=ScrollViewport {
             x:0px;y:stage.height;width:root.width;height:root.th + 16*Palette.u;
-            left:root.pitch*root.shift;direct:root.dragging || !root.visible;
+            left:root.pitch*root.shift;direct:root.dragging || root.focus-direct || !root.visible;
             for item in root.featured : Tile {
                 x:root.strip-x(item.index,false);
                 y:root.strip-y(false);width:root.tw;height:root.th;data:item;

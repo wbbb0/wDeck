@@ -233,6 +233,10 @@ impl Library {
         self.hero.filter(|_| self.top)
     }
 
+    pub fn can_jump_featured(&self) -> bool {
+        !self.featured.is_empty() && (!self.top || self.featured_index != 0 || self.hero.is_some())
+    }
+
     pub fn select(&self) -> Option<&Game> {
         let i = if self.top {
             self.featured.get(self.featured_index)
@@ -673,14 +677,22 @@ impl Library {
             return;
         }
         self.cancel();
+        if nav == Nav::Lt && !self.can_jump_featured() {
+            return;
+        }
         self.direct = false;
         let w = self.view.cols();
         let n = self.grid.len();
         let was = self.top;
-        if nav == Nav::Lt && !self.featured.is_empty() {
+        if nav == Nav::Lt {
             self.hero = None;
             self.top = true;
-            if self.library_entry() {
+            if was {
+                // A long jump replaces the strip's visible window. Snap both
+                // the viewport and ring instead of crossing unloaded tiles.
+                self.direct = !self.featured_window().contains(&0);
+                self.featured_index = 0;
+            } else if self.library_entry() {
                 self.featured_index = self
                     .featured_game_index
                     .min(self.featured.len().saturating_sub(1));
@@ -1119,6 +1131,58 @@ mod tests {
                 assert_eq!(l.select().unwrap().id, id);
             }
         }
+    }
+
+    #[test]
+    fn lt_rewinds_featured_cards_buttons_and_the_overflow_entry() {
+        let mut l = lib(40);
+        assert!(!l.can_jump_featured());
+        l.nav(Nav::Up);
+        assert!(l.can_jump_featured());
+        l.nav(Nav::Lt);
+        assert_eq!(l.hero_action(), None);
+        assert!(!l.can_jump_featured());
+
+        for _ in 0..5 {
+            l.nav(Nav::Right);
+        }
+        assert!(l.shift > 0.);
+        l.nav(Nav::Lt);
+        assert_eq!((l.featured_index, l.shift), (0, 0.));
+        assert!(!l.direct);
+
+        for _ in 0..FEATURED_LIMIT {
+            l.nav(Nav::Right);
+        }
+        assert!(l.library_entry() && !l.featured_window().contains(&0));
+        l.nav(Nav::Lt);
+        assert_eq!((l.featured_index, l.shift), (0, 0.));
+        assert!(l.direct && !l.can_jump_featured());
+        l.nav(Nav::Lt);
+        assert!(l.direct);
+        assert_eq!(l.select().unwrap().id, "0");
+    }
+
+    #[test]
+    fn lt_from_grid_restores_the_anchor_before_rewinding_the_strip() {
+        let mut l = lib(40);
+        for _ in 0..12 {
+            l.nav(Nav::Right);
+        }
+        l.nav(Nav::Down);
+        assert!(!l.top && l.can_jump_featured());
+        l.nav(Nav::Lt);
+        assert!(l.top && l.can_jump_featured());
+        assert_eq!(l.featured_index, 12);
+        l.nav(Nav::Up);
+        l.nav(Nav::Lt);
+        assert_eq!(l.hero_action(), None);
+        assert_eq!((l.featured_index, l.shift), (0, 0.));
+        assert!(!l.can_jump_featured());
+        l.conditions("missing".into(), 0);
+        assert!(!l.can_jump_featured());
+        l.nav(Nav::Lt);
+        assert!(!l.top && l.select().is_none());
     }
 
     #[test]

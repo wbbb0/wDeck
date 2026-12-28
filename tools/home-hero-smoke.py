@@ -415,8 +415,8 @@ def entry_and_background(app, out, tmp):
             send(link, {"HomeTab": "library"})
             key("Page_Up")
             # Reset the featured and grid identities for the next theme.
-            for _ in range(32):
-                send(link, {"Navigate": "left"})
+            key("Page_Up", "Return")
+            assert read(link)["command"] == {"Game": {"id": "unplayed-0", "action": "Play"}}
             send(link, {"Navigate": "down"})
             send(link, {"Navigate": "left"})
             send(link, {"Navigate": "lt"})

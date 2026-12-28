@@ -688,7 +688,15 @@ impl Home {
         operation_hints(
             &w,
             [
-                OperationHint::new(Nav::Lt, "接下来玩").visible(!l.featured.is_empty() && !l.top),
+                OperationHint::new(
+                    Nav::Lt,
+                    if l.top {
+                        "回到最左"
+                    } else {
+                        "接下来玩"
+                    },
+                )
+                .visible(l.can_jump_featured()),
                 OperationHint::new(Nav::B, "清除条件").visible(l.filtered() && !l.grid.is_empty()),
                 OperationHint::new(Nav::X, "游戏库菜单"),
                 OperationHint::new(Nav::Y, "游戏菜单").visible(l.select().is_some() && !l.top),

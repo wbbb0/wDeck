@@ -1,4 +1,4 @@
-import {Palette,Glyph,Label,Line,SheetData,Hint,ShelfItem,MotionPhase} from "theme.slint";
+import {Palette,Glyph,Label,Line,SheetData,Hint,ShelfItem,MotionPhase,LaunchBounds} from "theme.slint";
 import {FocusRing} from "focus.slint";
 import {Footer} from "chrome.slint";
 import {Sheet} from "sheet.slint";
@@ -215,6 +215,21 @@ export component TaskArt inherits Rectangle {
     Rectangle {opacity:root.decoration;border-width:1px;border-color:Palette.line;border-radius:parent.border-radius;}
 }
 
+// Both hosts interpolate the same task image between fullscreen (0) and
+// its Home tile (1). Its position in the paint order belongs to the host.
+export component HomeTaskArt inherits TaskArt {
+    in property <LaunchBounds> origin;
+    in property <float> shape;
+    in property <length> screen-width;
+    in property <length> screen-height;
+    x:root.shape * root.origin.x * root.screen-width;
+    y:root.shape * root.origin.y * root.screen-height;
+    width:root.screen-width * (1-root.shape*(1-root.origin.width));
+    height:root.screen-height * (1-root.shape*(1-root.origin.height));
+    border-radius:root.shape*12*Palette.u;
+    decoration:root.shape;
+}
+
 // Painting, hit testing and passive overlays use the same close-button bounds.
 export global TaskGrid {
     out property <length> card-top: 6*Palette.u;
@@ -238,11 +253,7 @@ export component Switcher inherits Rectangle {
     in property <length> footer-height;
     in property <Line> origin-card;
     in property <Line> anchor-card;
-    in property <float> home-x:0.5;
-    in property <float> home-y:0.92;
-    in property <float> home-width:0.08;
-    in property <float> home-height:0.08;
-    in property <bool> home-anchored;
+    in property <LaunchBounds> home-origin;
     callback click(string);
     callback menu(string);
     callback outside();
@@ -362,14 +373,11 @@ export component Switcher inherits Rectangle {
         height:root.height + root.shape*(root.art-height - root.height);
         border-radius:root.shape*14*Palette.u;decoration:root.shape;item:root.anchor-card;
     }
-    if root.shrink-home && root.travel<1 : TaskArt {
+    if root.shrink-home && root.travel<1 : HomeTaskArt {
         // Missing entries use the shared bottom-centre fallback bounds.
-        opacity:root.home-anchored ? 1 : clamp((1-root.travel)*3,0,1);
-        x:root.travel * root.home-x * root.width; y:root.travel * root.home-y * root.height;
-        width:root.width * (1-root.travel*(1-root.home-width));
-        height:root.height * (1-root.travel*(1-root.home-height));
-        border-radius:root.travel*12*Palette.u;
-        decoration:root.travel;item:root.origin-card;
+        opacity:root.home-origin.visible ? 1 : clamp((1-root.travel)*3,0,1);
+        screen-width:root.width;screen-height:root.height;origin:root.home-origin;
+        shape:root.travel;item:root.origin-card;
     }
     if root.motion-mode==MotionPhase.slide : Rectangle {
         width:root.width;height:root.height;clip:true;background:Palette.bg;

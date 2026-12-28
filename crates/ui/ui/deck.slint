@@ -13,7 +13,7 @@ import {Sheet,Document} from "sheet.slint";
 import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar, KeyboardMotion} from "keyboard.slint";
 export {WordBar}
-import {Sidebar,Switcher,TaskArt,ReaderCard} from "layers.slint";
+import {Sidebar,Switcher,TaskArt,HomeTaskArt,ReaderCard} from "layers.slint";
 import {NoticeContent, NoticeBody} from "notice.slint";
 import {StatusIndicators} from "sidebar-status.slint";
 export {StatusIndicators}
@@ -60,6 +60,10 @@ export component Deck inherits Window {
     in property <float> motion-width:0.08;
     in property <float> motion-height:0.08;
     in property <bool> motion-anchored;
+    private property <LaunchBounds> task-origin: {
+        x:root.motion-x, y:root.motion-y, width:root.motion-width, height:root.motion-height,
+        visible:root.motion-anchored,
+    };
     in property <LaunchVisual> launch-art;
     in property <LaunchBounds> launch-origin;
     in property <string> launch-source;
@@ -413,8 +417,7 @@ export component Deck inherits Window {
         closing:root.motion-busy && !root.nested-sidebar;direction:root.direction;footer-height:root.switcher-footer;
         motion-mode:root.motion-mode;entry:root.enter-progress;travel:root.slide-progress;
         origin-card:root.origin-card;anchor-card:root.anchor-card;
-        home-x:root.motion-x;home-y:root.motion-y;home-width:root.motion-width;home-height:root.motion-height;
-        home-anchored:root.motion-anchored;
+        home-origin:root.task-origin;
         origin-index:root.origin-index;origin-scroll:root.origin-scroll;
         focus-active:root.show-focus && (root.nested-sidebar || (!root.modal && !root.editing && !root.motion-busy));
         interactive:root.active && !root.nested-sidebar && !root.modal && !root.editing && !root.motion-busy;
@@ -427,6 +430,10 @@ export component Deck inherits Window {
     }
     if switcher-visible && motion-mode==MotionPhase.hold-task && !hold-home : TaskArt {
         width:parent.width;height:parent.height;item:root.origin-card;decoration:0;
+    }
+    if switcher-visible && resume-from-home && (!returning-task || slide-progress>0) : HomeTaskArt {
+        screen-width:root.width;screen-height:root.height;origin:root.task-origin;
+        shape:1-root.slide-progress;item:root.anchor-card;
     }
     if nested-sidebar : Footer {
         y:parent.height - self.height; height:root.switcher-footer;
@@ -765,15 +772,10 @@ export component Deck inherits Window {
         hit(id,context)=>{root.footer-action(id,context);}
         memory:root.role=="switcher" && !root.nested-sidebar && !root.modal ? root.memory : {};
     }
-    if (root.switcher-visible && root.resume-from-home && (!root.returning-task || root.slide-progress>0))
-        || (root.role=="home" && !root.launch-visible && !root.launch-handoff
-            && ((root.motion-mode==MotionPhase.expand-from-home && root.motion-busy) || root.motion-mode==MotionPhase.launch-waiting)) : TaskArt {
-        x:(1-root.slide-progress)*root.motion-x*root.width;
-        y:(1-root.slide-progress)*root.motion-y*root.height;
-        width:root.width*(root.motion-width + root.slide-progress*(1-root.motion-width));
-        height:root.height*(root.motion-height + root.slide-progress*(1-root.motion-height));
-        border-radius:(1-root.slide-progress)*12*Palette.u;
-        decoration:1-root.slide-progress;item:root.anchor-card;
+    if root.role=="home" && !root.launch-visible && !root.launch-handoff
+        && ((root.motion-mode==MotionPhase.expand-from-home && root.motion-busy) || root.motion-mode==MotionPhase.launch-waiting) : HomeTaskArt {
+        screen-width:root.width;screen-height:root.height;origin:root.task-origin;
+        shape:1-root.slide-progress;item:root.anchor-card;
         if root.motion-mode==MotionPhase.launch-waiting : Label {
             x:0px;y:parent.height - self.height;width:parent.width;height:min(32*Palette.u,parent.height);
             horizontal-alignment:center;color:#fff;text:"正在启动…";

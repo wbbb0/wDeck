@@ -2109,19 +2109,33 @@ def exercise_preview(app, tmp):
             switcher_motion(link, 3, "hold_task", "home", token=322)
             assert read(link)["command"] == {"TransitionDone": 322}
             expect_preview(False)
+            # Put the tile under the HUD throughout the movement. Sample only
+            # frames where the known blue preview proves the transition is live.
+            def preview_with_hud(low, high):
+                end = time.monotonic() + 1
+                while time.monotonic() < end:
+                    frame = ImageGrab.grab().convert("RGB")
+                    y = frame.height // 5
+                    width = frame.crop((0, y, frame.width, y+1)).getchannel("B").tobytes().count(64)
+                    fraction = width / frame.width
+                    if low < fraction < high:
+                        unit = min(frame.width / 960, frame.height / 536)
+                        panel = frame.crop((0, 0, round(160 * unit), round(44 * unit)))
+                        # The fixture is RGB (28, 39, 64). Only the FPS reading
+                        # has bright green pixels inside this part of the image.
+                        assert panel.getchannel("G").getextrema()[1] > 180, ("HUD covered", fraction)
+                        return fraction
+                raise AssertionError(("no moving preview", low, high))
+
+            send(link, {"Hud": dict(layout="horizontal", items=["fps"], dock="top_left",
+                                    sample=dict(fps_tenths=600))})
             switcher_motion(link, 3, "expand_from_home", "home", card["id"],
-                            card["id"], 323, rect=dict(x=60, y=60, width=220, height=300))
-            end = time.monotonic() + 1
-            while time.monotonic() < end:
-                frame = ImageGrab.grab().convert("RGB")
-                y = frame.height // 5
-                width = frame.crop((0, y, frame.width, y+1)).getchannel("B").tobytes().count(64)
-                if frame.width * .15 < width < frame.width * .97:
-                    break
-            else:
-                raise AssertionError("cached preview missing during Home expansion")
+                            card["id"], 323, rect=dict(x=0, y=0, width=220, height=300))
+            growing = preview_with_hud(.45, .97)
             switcher_motion(link, 3, "hold_task", "home", token=324)
+            preview_with_hud(.2, growing - .01)
             assert read(link)["command"] == {"TransitionDone": 324}
+            send(link, {"Hud": None})
             expect_preview(False)
             # Repeat without a tile, as when the user has scrolled away.
             switcher_motion(link, 3, "expand_from_home", "home", card["id"], card["id"], 325)

@@ -4,7 +4,8 @@ import {TransferView, PreviewView} from "theme.slint";
 export {TransferView, PreviewView}
 import {MemoryBar} from "memory.slint";
 export {MemoryBar}
-import {Library, LibraryBackdrop} from "library.slint";
+import {Library, LibraryBackdrop, LibraryView} from "library.slint";
+export {LibraryView}
 import {AppGrid} from "appgrid.slint";
 import {OrderedList} from "ordered-list.slint";
 import {Sheet,Document} from "sheet.slint";
@@ -110,6 +111,11 @@ export component Deck inherits Window {
     changed motion-settled=>{if root.motion-settled {root.action("MotionSettled");}}
     in property <bool> library-focus-direct;
     in property <bool> favorite-focus-direct;
+    in property <int> library-grid-first;
+    in property <LibraryView> painted-library;
+    public pure function library-view() -> LibraryView {
+        return self.tab==2 ? favorites.viewport() : library.viewport();
+    }
     in property <StatusIndicators> status-indicators:{battery-percent:-1};
     in property <bool> quiet;
     out property <bool> warning-interactive: active && !modal && dialog-progress<=0 && !editing
@@ -446,6 +452,7 @@ export component Deck inherits Window {
         visible:root.role=="home" && !root.page && root.tab==1 && root.home-chrome>0;
         x:0px;width:parent.width;y:root.head;height:root.content;
         featured:root.featured;grid:root.grid;count:root.count;columns:root.columns;current:root.current;featured-index:root.featured-index;
+        grid-first:root.library-grid-first;
         featured-launch-source:root.launch-visible && root.launch-source-kind==HomeEntry.featured ? root.launch-source : "";
         grid-launch-source:root.launch-visible && root.launch-source-kind==HomeEntry.library ? root.launch-source : "";
         top:root.top;have-featured:root.have-featured;dragging:root.dragging;
@@ -469,6 +476,7 @@ export component Deck inherits Window {
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
         input-context:root.dialog-context;
         grid:root.favorite-grid;count:root.favorite-count;columns:root.favorite-columns;current:root.favorite-current;
+        grid-first:root.library-grid-first;
         grid-launch-source:root.launch-visible && root.launch-source-kind==HomeEntry.favorites ? root.launch-source : "";
         dragging:root.favorite-dragging;scroll:root.favorite-scroll;sort:root.favorite-sort;filter:root.favorite-filter;
         query:root.favorite-query;condition:root.favorite-condition;

@@ -87,7 +87,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     // Slint translates a second finger and TouchPhase::Cancelled into a
     // release of the primary mouse button. Neither event is a list drop.
     let list_contact = std::cell::Cell::new(None);
-    w.window().on_winit_window_event(move |_, event| {
+    let on_window_event = move |event: &WindowEvent| {
         if let WindowEvent::Touch(touch) = event {
             if let Some(id) = list_contact.get() {
                 if id != touch.id {
@@ -165,13 +165,13 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
             _ => {}
         }
         EventResult::Propagate
-    });
+    };
     w.window().on_close_requested(|| {
         dispatch(Action::Custom("Exit".into()));
         slint::CloseRequestResponse::KeepWindowShown
     });
     let timed = std::env::var_os("WDECK_TIMING").is_some();
-    let _ = w.window().set_rendering_notifier(move |state, _| {
+    let notifier = w.window().set_rendering_notifier(move |state, _| {
         if matches!(state, slint::RenderingState::AfterRendering) {
             if timed {
                 timing(role, "render");
@@ -181,6 +181,11 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
                     return;
                 };
                 let Some(rt) = runtime.as_mut() else { return };
+                // Input can advance Slint's animation clock before the next
+                // draw. Retain the transforms that produced this frame.
+                if role == Role::Home {
+                    rt.c.w.set_painted_library(rt.c.w.invoke_library_view());
+                }
                 if rt.c.private_surface && !rt.c.w.get_secret() {
                     rt.c.private_surface = false;
                     rt.c.send(Command::PrivateSurface(false));
@@ -210,6 +215,18 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
                 }
             });
         }
+    });
+    // Winit's software renderer has no AfterRendering notifier. It draws
+    // synchronously on RedrawRequested, before processing any further input.
+    let capture_on_redraw = role == Role::Home && notifier.is_err();
+    let weak = w.as_weak();
+    w.window().on_winit_window_event(move |_, event| {
+        if capture_on_redraw && matches!(event, WindowEvent::RedrawRequested) {
+            if let Some(w) = weak.upgrade() {
+                w.set_painted_library(w.invoke_library_view());
+            }
+        }
+        on_window_event(event)
     });
     let standby = role == Role::Switcher && std::env::var_os("WDECK_SWITCHER_STANDBY").is_some();
     if !standby {

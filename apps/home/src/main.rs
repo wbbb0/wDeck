@@ -2,6 +2,7 @@ mod applications;
 mod library;
 use applications::{AppGrid, CELL_WIDTH, HEADING_HEIGHT, ROW_HEIGHT};
 use library::{can_stop, Gesture, HeroAction, Library, FILTERS, SORTS};
+use std::time::Instant;
 use wdeck_protocol::*;
 use wdeck_ui::slint::{Model, SharedString};
 use wdeck_ui::{
@@ -697,7 +698,9 @@ impl Home {
                 |rows| w.set_featured(rows),
             );
         }
-        let rows = grid_slots(l.window(), |i| tile(i as i32, l.grid[i]));
+        let window = l.window();
+        w.set_library_grid_first(window.start as i32);
+        let rows = grid_slots(window, |i| tile(i as i32, l.grid[i]));
         if n == 2 {
             sync_rows(w.get_favorite_grid(), rows, |rows| {
                 w.set_favorite_grid(rows)
@@ -785,6 +788,20 @@ impl wdeck_ui::Application for Home {
     }
 
     fn handle(&mut self, c: &mut Context, ev: Action) {
+        // The cover models are updated in place. Do not combine the old
+        // frame with new installation IDs or commands before a fresh draw.
+        if matches!(
+            ev,
+            Action::Receive(
+                Event::Library { .. } | Event::GameState { .. } | Event::GameVisited { .. }
+            ) | Action::Resize
+        ) && c.w.get_painted_library().valid
+        {
+            c.w.set_painted_library(Default::default());
+            if c.w.get_active() {
+                c.w.window().request_redraw();
+            }
+        }
         match ev {
             Action::Receive(Event::Library {
                 games,
@@ -842,7 +859,12 @@ impl wdeck_ui::Application for Home {
             Action::Click(id) => self.tile(c, Some(&id), false),
             Action::Context(id) => self.tile(c, Some(&id), true),
             Action::Gesture(op, x, y) if matches!(self.tab, 1 | 2) => {
-                match self.current().gesture(&op, x, y) {
+                let mut view = c.w.get_painted_library();
+                view.valid &= view.input_context == c.w.get_dialog_context();
+                match self
+                    .current()
+                    .pointer_input(&view, &op, x, y, Instant::now())
+                {
                     Some(Gesture::Navigate(nav)) => self.nav(c, nav),
                     Some(Gesture::Fling(surface, speed)) => {
                         if c.start_scroll(surface, speed) {

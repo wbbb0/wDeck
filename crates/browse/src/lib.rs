@@ -370,6 +370,7 @@ impl Snapshot {
             total: self.entries.len(),
             focus,
             entries: self.entries[start..end].to_vec(),
+            patch_rows: Vec::new(),
             error: String::new(),
             truncated: self.truncated,
         });

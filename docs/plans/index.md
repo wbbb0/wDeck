@@ -15,9 +15,9 @@
 | 文件整理 | 新建、改名、复制移动、回收与撤销，覆盖断电和同名替换 | [本地文件整理](file-actions.md)，已复核写前记录和发布后恢复 |
 | 跨盘迁移 | 先复核新副本与库记录，再处理旧目录 | [已复审，双 ext4 及主线交互测试通过](library-transfer.md) |
 | 手柄映射 | Xbox 逐键、混合输出，Fn 与失焦释放 | [已复审及两种分辨率验证](xbox-bindings.md) |
-| 游戏性能浮层 | 控制中心开关、触摸拖动、限帧时的帧率与 CPU、GPU 负载 | [双机采样与可行性评估](performance-overlay.md)，尚未实现 |
+| 游戏性能浮层 | 控制中心开关、布局与指标排序、按应用采集帧率 | [已接入及采样验证](../validation/overlay.md)，浮层触摸全穿透 |
 | 前端更新 | 签名、兼容性、回退与数据保护 | [离线签名、断电与回退测试通过](frontend-updates.md)，fa3e0df |
-| Steam 游戏补丁 | 两个入口共用游戏网格、文件选择弹窗与相对路径覆盖预览 | [设计提案](game-patches.md)，尚未实现 |
+| Steam 游戏补丁 | 两个入口共用游戏网格、文件选择弹窗与相对路径覆盖预览 | [分步设计](game-patches.md)，已接入目录快捷入口和共享网格。安装入口尚未开放 |
 | Steam 账号库 | [多清单、本机安装核对、交给客户端安装与查看完整库](steam-account-library.md) | 已接入。登录和授权由 Steam 负责，自动同步授权待上游支持 |
 | x86_64 掌机 | 独立登录、手柄、Proton、亮度、电源与恢复 | [已接入](ally-linux.md)，[座席与睡眠](ally-seat-activity.md)、[Linux 运行器](linux-runtime.md)和[试用说明](../install-ally.md)。完整 Gamescope 登录与硬件待验 |
 

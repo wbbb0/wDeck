@@ -221,6 +221,37 @@ mod tests {
         assert_eq!(core.pages.view(SETTINGS), Some(View::Hud));
         apply(&mut core, "hud.dock", "3")?;
         apply(&mut core, "hud.editor", "")?;
+        // Replay actual Settings projections in the X11 client. Never export
+        // the enclosing category, device fields, or anything from the library.
+        if let Some(path) = std::env::var_os("WD_HUD_SETTINGS_FIXTURE") {
+            let before = core.control.hud.clone();
+            let projection = |core: &Core, movement| {
+                let permit = &core.pages.permits[&SETTINGS];
+                assert_eq!(permit.view, View::HudEditor);
+                let mut page = permit.wire.clone();
+                core.pages.settings_wire(&mut page, movement);
+                page
+            };
+            let mut pages = vec![projection(&core, SettingsMove::Open)];
+            for (key, value) in [
+                (Gpu.key(), "before:hud.fps"),
+                ("hud.tab.1", ""),
+                (GpuFrame.key(), "before:hud.frame_time"),
+                ("hud.tab.2", ""),
+                ("hud.tab.1", ""),
+                (GpuFrame.key(), ""),
+                ("hud.tab.0", ""),
+                (Fps.key(), "before:hud.gpu"),
+            ] {
+                let prior = revision(&core);
+                apply(&mut core, key, value)?;
+                ensure!(revision(&core) > prior, "HUD fixture action rejected: {key}");
+                pages.push(projection(&core, SettingsMove::Replay));
+            }
+            assert_eq!(core.control.hud, before);
+            let output = std::fs::File::create_new(path)?;
+            serde_json::to_writer(output, &pages)?;
+        }
         let first = revision(&core);
         apply(&mut core, "hud.tab.1", "")?;
         let edited = core.pages.hud_editor().unwrap().clone();

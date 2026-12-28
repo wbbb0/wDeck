@@ -141,6 +141,7 @@ fn repeated_up_with_the_original_fn_held_does_not_move_the_keyboard() {
                         generation: 1,
                         owner: keyboard,
                         action: RoutedAction::Navigation(Navigation::Up),
+                        pressed_at: None,
                         phase,
                     }
                 );
@@ -316,6 +317,7 @@ fn resync_notifies_the_exact_observer_before_normal_input_resumes() {
                 generation: 1,
                 owner: owner(InputLayer::Foreground, 1),
                 action: RoutedAction::Navigation(Navigation::Confirm),
+                pressed_at: None,
                 phase: InputPhase::Press,
             },
         ]
@@ -380,6 +382,7 @@ fn replaced_or_hidden_layer_cancels_instead_of_clicking() {
         generation: 1,
         owner,
         action: RoutedAction::Navigation(Navigation::Confirm),
+        pressed_at: None,
         phase,
     };
     assert!(take(&mut engine)
@@ -653,6 +656,7 @@ fn worker_stages_the_table_then_acknowledges_a_no_change_keyboard_revision() {
                         generation: 1,
                         owner: owner(InputLayer::Keyboard, 2),
                         action: RoutedAction::Navigation(Navigation::Confirm),
+                        pressed_at: None,
                         phase
                     }
                 );
@@ -1040,6 +1044,7 @@ fn observation_stops_for_pad_capture_but_not_for_an_empty_banner() {
             generation: 1,
             owner: sidebar,
             action: RoutedAction::Navigation(Navigation::Confirm),
+            pressed_at: None,
             phase: InputPhase::Press,
         }]
     );
@@ -1075,6 +1080,7 @@ fn a_staged_table_cannot_accept_motion_before_focus_and_recenter() {
             generation: 1,
             owner: keyboard,
             action: RoutedAction::Navigation(Navigation::Right),
+            pressed_at: None,
             phase: InputPhase::Press,
         }]
     );
@@ -1133,6 +1139,39 @@ fn mapped_capture_preserves_the_other_stick_and_never_replays_the_old_trigger() 
     take(&mut engine);
     frame(&mut engine, 255);
     assert_eq!(take(&mut engine).1.len(), 3);
+}
+
+#[test]
+fn routed_sidebar_options_carries_the_device_press_time_through_a_delayed_poll() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, UI, Preset::desktop());
+    let sidebar = owner(InputLayer::Sidebar, 1);
+    let mut table = routes(1);
+    table.set(sidebar, &[InputRule::receive(InputMask::ALL)]).unwrap();
+    install(&mut engine, table, now);
+    take(&mut engine);
+    for pressed in [true, false] {
+        engine.physical(
+            PhysicalEvent::Timed {
+                device: 1,
+                at: at(now, 5),
+                sample: DeviceSample::Button { button: Button::West, pressed },
+            },
+            at(now, 125),
+        );
+        assert_eq!(
+            take(&mut engine).0,
+            [InputEvent::Routed {
+                generation: 1,
+                owner: sidebar,
+                action: RoutedAction::Navigation(Navigation::Options),
+                phase: if pressed { InputPhase::Press } else { InputPhase::Release },
+                pressed_at: pressed.then_some(at(now, 5)),
+            }]
+        );
+    }
 }
 
 #[test]

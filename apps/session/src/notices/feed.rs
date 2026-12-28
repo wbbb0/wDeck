@@ -8,7 +8,7 @@ const SNAPSHOTS: usize = 16;
 struct Snapshot {
     revision: u64,
     cutoff: u64,
-    painted: bool,
+    painted_at: Option<Instant>,
     clearable: bool,
 }
 
@@ -31,6 +31,10 @@ pub(super) struct Feed {
 }
 
 impl Feed {
+    fn last_paint(&self) -> Option<usize> {
+        self.grants.iter().rposition(|s| s.painted_at.is_some())
+    }
+
     fn is_new(&self, arrival: u64) -> bool {
         arrival > self.boundary && !self.cleared.contains(&arrival)
     }
@@ -77,16 +81,16 @@ impl Notices {
             self.feed.epoch = epoch;
         }
         let clearable = self.can_clear();
-        let grants = &mut self.feed.grants;
-        if grants.len() == SNAPSHOTS {
-            // presented() keeps the last acknowledged revision at the
-            // front. Even a burst of undrawn updates cannot revoke its X.
-            grants.remove(1);
+        if self.feed.grants.len() == SNAPSHOTS {
+            // Keep the current paint even during a burst of undrawn updates.
+            // Retired paints are bounded evidence for queued pad presses only.
+            let evict = usize::from(self.feed.last_paint().unwrap_or(0) == 0);
+            self.feed.grants.remove(evict);
         }
-        grants.push_back(Snapshot {
+        self.feed.grants.push_back(Snapshot {
             revision,
             cutoff: self.serial,
-            painted: false,
+            painted_at: None,
             clearable,
         });
     }
@@ -99,12 +103,18 @@ impl Notices {
         if self.feed.epoch != epoch {
             return None;
         }
-        self.feed.grants.iter().position(|s| s.revision == revision)
+        let first = self.feed.last_paint().unwrap_or(0);
+        self.feed.grants.iter().enumerate().skip(first)
+            .find_map(|(index, s)| (s.revision == revision).then_some(index))
     }
 
     /// A newly issued page need not have been painted yet. A later paint
     /// supersedes earlier selection receipts, including on host handoff.
     pub(crate) fn presented(&mut self, epoch: u64, revision: u64, key: &str) -> bool {
+        self.presented_at(epoch, revision, key, Instant::now())
+    }
+
+    pub(super) fn presented_at(&mut self, epoch: u64, revision: u64, key: &str, now: Instant) -> bool {
         let Some(index) = self.snapshot(epoch, revision) else {
             return false;
         };
@@ -120,8 +130,9 @@ impl Notices {
             }
             Some(item.arrival)
         };
-        self.feed.grants[index].painted = true;
-        self.feed.grants.drain(..index);
+        // Selection changes on an already painted page must not move its
+        // first receipt past a queued X. Receipt time is a conservative bound.
+        self.feed.grants[index].painted_at.get_or_insert(now);
         self.feed.presented = Some(cutoff);
         self.feed.top.get_or_insert(cutoff);
         self.feed.selected = selected;
@@ -299,17 +310,26 @@ impl Notices {
 
     /// X is scoped to the last acknowledged paint at press time. Later native
     /// replacements need their own close, even when their public ID matches.
-    pub(crate) fn clear_snapshot(&mut self, epoch: u64, revision: u64) -> bool {
-        let Some(index) = self.snapshot(epoch, revision) else {
-            return false;
-        };
-        let snapshot = &mut self.feed.grants[index];
-        if !snapshot.painted || !snapshot.clearable {
+    pub(crate) fn clear_snapshot(&mut self, epoch: u64, source: Clear) -> bool {
+        if self.feed.epoch != epoch {
             return false;
         }
-        // presented() already retired every older grant.
-        snapshot.clearable = false;
+        let target = match source {
+            Clear::Ui(revision) => self.snapshot(epoch, revision),
+            Clear::Pad(at) if at <= Instant::now() => self.feed.grants.iter().rposition(|s| {
+                s.painted_at.is_some_and(|paint| paint <= at)
+            }),
+            Clear::Pad(_) => None,
+        };
+        let Some(index) = target else { return false };
+        let snapshot = &self.feed.grants[index];
+        if snapshot.painted_at.is_none() || !snapshot.clearable {
+            return false;
+        }
         let cutoff = snapshot.cutoff;
+        for old in self.feed.grants.iter_mut().take(index + 1) {
+            old.clearable = false;
+        }
         let owned = self.owned();
         for index in (0..self.history.len()).rev() {
             let item = &mut self.history[index];

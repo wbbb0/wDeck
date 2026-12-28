@@ -443,6 +443,8 @@ pub enum InputEvent {
         owner: InputOwner,
         action: RoutedAction,
         phase: InputPhase,
+        /// Verified device time of a navigation press, never its dequeue time.
+        pressed_at: Option<std::time::Instant>,
     },
     /// The requested sampling channel is unavailable or has been resynchronized.
     ObservationLost(Observation),

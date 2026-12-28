@@ -274,6 +274,7 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
         generation,
         owner: keyboard,
         action: RoutedAction::Navigation(Navigation::Confirm),
+        pressed_at: None,
         phase,
     };
     assert_eq!(route.observed.try_recv().unwrap(), input(InputPhase::Press));

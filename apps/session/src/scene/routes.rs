@@ -215,6 +215,7 @@ impl Core {
         owner: InputOwner,
         action: RoutedAction,
         phase: InputPhase,
+        pressed_at: Option<Instant>,
         interactive: bool,
     ) -> Result<()> {
         let RoutedAction::Navigation(action) = action else {
@@ -254,6 +255,18 @@ impl Core {
                 }
             };
             self.emit_page(role, event);
+        } else if owner.layer == InputLayer::Sidebar
+            && action == Navigation::Options
+            && self.focus.active().is_some_and(|target| target.role == Some(Role::Shell))
+            && self.pages.view(Role::Shell) == Some(crate::pages::View::Shelf(ShelfTab::Notices))
+        {
+            // A later Navigate(X) would bind to the UI's newest paint.
+            // The press is already admitted for the active sidebar. Use the
+            // common clear grant here, consuming repeats and untimed edges.
+            if let (InputPhase::Press, Some(at)) = (phase, pressed_at) {
+                self.trace("nav");
+                self.clear_notice_snapshot(notices::Clear::Pad(at), "")?;
+            }
         } else if pressed {
             self.navigate_current(generation, action)?;
         }
@@ -322,6 +335,7 @@ mod tests {
             generation,
             owner: InputOwner { layer, instance },
             action: RoutedAction::Navigation(Navigation::Confirm),
+            pressed_at: None,
             phase,
         };
         press(true);
@@ -408,6 +422,7 @@ mod tests {
                 instance: 7,
             },
             action: RoutedAction::Navigation(Navigation::Down),
+            pressed_at: None,
             phase,
         };
         core.input(edge(InputPhase::Press))?;

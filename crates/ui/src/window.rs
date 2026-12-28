@@ -11,7 +11,10 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-fn sample_grid(w: &Deck) {
+fn sample_presentation(w: &Deck) {
+    if w.get_pending_popup() {
+        w.invoke_present_popups();
+    }
     // Clear the last interactive sample on the first covered or hidden frame.
     if w.get_game_grid_active() || w.get_painted_library().valid {
         w.set_painted_library(w.invoke_library_view());
@@ -104,6 +107,16 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     });
     w.on_open_warnings(|| dispatch(Action::OpenWarnings));
     w.on_action(|s| dispatch(Action::Custom(s.to_string())));
+    // Never queue a bare tap to be resolved against a future ticket.
+    w.on_open_banner(|| {
+        RT.with(|slot| {
+            if let Ok(mut runtime) = slot.try_borrow_mut() {
+                if let Some(rt) = runtime.as_mut() {
+                    rt.c.open_banner();
+                }
+            }
+        });
+    });
     w.on_word_key(|text, modified, shift, repeat| {
         RT.with(|slot| {
             slot.try_borrow_mut().is_ok_and(|mut runtime| {
@@ -147,6 +160,13 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     let on_window_event = move |event: &WindowEvent| {
         let blocked = super::frame::blocked(event);
         if let WindowEvent::Touch(touch) = event {
+            if matches!(touch.phase, TouchPhase::Started | TouchPhase::Cancelled) {
+                // A second finger or a native cancellation may be translated
+                // to a primary-button release by the Slint backend.
+                if let Some(w) = weak.upgrade() {
+                    w.invoke_cancel_popups();
+                }
+            }
             if !native.allow(touch.id, touch.phase, blocked) {
                 return EventResult::PreventDefault;
             }
@@ -210,6 +230,9 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
             }
             WindowEvent::Focused(false) => {
                 native.revoke();
+                if let Some(w) = weak.upgrade() {
+                    w.invoke_cancel_popups();
+                }
                 dispatch(Action::WindowBlur);
             }
             WindowEvent::MouseInput {
@@ -271,12 +294,12 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
                     return;
                 };
                 let Some(rt) = runtime.as_mut() else { return };
-                if let Some(region) = rt.c.keyboard_region.as_mut() {
-                    region.publish(&rt.c.w);
+                if let Some(regions) = rt.c.shell_regions.as_mut() {
+                    regions.publish(&rt.c.w, rt.c.notices.ticket);
                 }
                 // Input can advance Slint's animation clock before the next
                 // draw. Retain the transforms that produced this frame.
-                sample_grid(&rt.c.w);
+                sample_presentation(&rt.c.w);
                 if rt.c.fling.is_some() {
                     rt.c.schedule_scroll(Duration::ZERO);
                 }
@@ -312,15 +335,21 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     let notices_on_redraw = role.is_layer() && notifier.is_err();
     let weak = w.as_weak();
     w.window().on_winit_window_event(move |_, event| {
-        if capture_on_redraw && matches!(event, WindowEvent::RedrawRequested) {
+        let redraw = capture_on_redraw
+            && matches!(event, WindowEvent::RedrawRequested)
+            && !super::frame::blocked(event);
+        if redraw {
             if let Some(w) = weak.upgrade() {
-                sample_grid(&w);
+                sample_presentation(&w);
             }
         }
-        if notices_on_redraw && matches!(event, WindowEvent::RedrawRequested) {
+        if notices_on_redraw && redraw {
             RT.with(|slot| {
                 if let Ok(mut runtime) = slot.try_borrow_mut() {
                     if let Some(rt) = runtime.as_mut() {
+                        if let Some(regions) = rt.c.shell_regions.as_mut() {
+                            regions.publish(&rt.c.w, rt.c.notices.ticket);
+                        }
                         rt.c.notice_painted();
                     }
                 }
@@ -360,7 +389,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
         last_y: None,
         memory: HashMap::new(),
         keyboard: Keyboard::default(),
-        keyboard_region: None,
+        shell_regions: None,
         editor_manual: false,
         words: Default::default(),
         status: indicators,
@@ -411,12 +440,12 @@ fn register(role: Role, conn: x11rb::rust_connection::RustConnection, tries: u8)
                 match mark_window(&rt.c.w, role, &conn) {
                     Ok(key) => {
                         if role == Role::Shell {
-                            let Ok(mut region) = KeyboardRegion::new(conn, key) else {
+                            let Ok(mut regions) = ShellRegions::new(conn, key) else {
                                 let _ = slint::quit_event_loop();
                                 return;
                             };
-                            region.publish(&rt.c.w);
-                            rt.c.keyboard_region = Some(region);
+                            regions.publish(&rt.c.w, rt.c.notices.ticket);
+                            rt.c.shell_regions = Some(regions);
                         }
                         rt.c.send(Command::Online { window: key });
                     }
@@ -430,34 +459,74 @@ fn register(role: Role, conn: x11rb::rust_connection::RustConnection, tries: u8)
         },
     );
 }
-// Report the same physical band Slint paints, including dock transitions.
-// Only the platform adapter may install it, and only in keyboard mode.
-pub(super) struct KeyboardRegion {
+// Report only changes to the physical regions Slint paints. The platform
+// adapter installs each one only while Session grants that surface.
+pub(super) struct ShellRegions {
     connection: x11rb::rust_connection::RustConnection,
     window: u32,
     atom: u32,
+    banner_atom: u32,
+    banner: [u32; 6],
     last: Option<[u32; 2]>,
 }
 
-impl KeyboardRegion {
+impl ShellRegions {
     fn new(connection: x11rb::rust_connection::RustConnection, window: u32) -> Result<Self> {
         let atom = connection
             .intern_atom(false, b"_WDECK_KEYBOARD_REGION")?
+            .reply()?
+            .atom;
+        let banner_atom = connection
+            .intern_atom(false, b"_WDECK_BANNER_REGION")?
             .reply()?
             .atom;
         Ok(Self {
             connection,
             window,
             atom,
+            banner_atom,
+            banner: [0; 6],
             last: None,
         })
     }
 
-    fn publish(&mut self, w: &Deck) {
+    fn publish(&mut self, w: &Deck, ticket: u64) {
         let scale = w.window().scale_factor();
-        let limit = w.window().size().height;
+        let size = w.window().size();
+        let limit = size.height;
         let y = w.get_keyboard_y();
         let pixel = |v: f32| ((v * scale).round() as u32).min(limit);
+        if ticket != 0 || self.banner[0] != 0 || self.banner[1] != 0 {
+            let bounds = w.get_banner_bounds();
+            let horizontal = |v: f32| ((v * scale).round() as u32).min(size.width);
+            let rect = if bounds.visible && ticket != 0 {
+                [
+                    ticket as u32,
+                    (ticket >> 32) as u32,
+                    horizontal(bounds.x),
+                    pixel(bounds.y),
+                    horizontal(bounds.x + bounds.width),
+                    pixel(bounds.y + bounds.height),
+                ]
+            } else {
+                [0; 6]
+            };
+            if rect != self.banner
+                && self
+                    .connection
+                    .change_property32(
+                        PropMode::REPLACE,
+                        self.window,
+                        self.banner_atom,
+                        AtomEnum::CARDINAL,
+                        &rect,
+                    )
+                    .is_ok()
+                && self.connection.flush().is_ok()
+            {
+                self.banner = rect;
+            }
+        }
         let band = [pixel(y), pixel(y + w.get_keyboard_height())];
         if self.last == Some(band) {
             return;

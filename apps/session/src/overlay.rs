@@ -58,6 +58,7 @@ impl EditorBounds {
 struct Banner {
     toast: Toast,
     notice: Arc<Notice>,
+    presented: bool,
 }
 
 impl Banner {
@@ -67,7 +68,24 @@ impl Banner {
             generation: toast.generation,
             visible_until: now + Duration::from_secs(5),
         });
-        Self { toast, notice }
+        Self {
+            toast,
+            notice,
+            presented: false,
+        }
+    }
+
+    fn present(&mut self, ticket: u64, now: Instant) -> NoticeBanner {
+        NoticeBanner {
+            toast: self.toast.clone(),
+            ticket,
+            enter: !std::mem::replace(&mut self.presented, true),
+            remaining_ms: self
+                .notice
+                .visible_until
+                .saturating_duration_since(now)
+                .as_millis() as u32,
+        }
     }
 }
 
@@ -81,6 +99,7 @@ pub(super) struct Overlays {
     history: SidebarTimeline,
     recorded: SidebarBanner,
     toast_host: Option<Host>,
+    banner_ticket: u64,
     hud_host: Option<Host>,
     hud: Option<HudView>,
     editor: Option<EditorBounds>,
@@ -98,6 +117,7 @@ impl Overlays {
             history,
             recorded: SidebarBanner::None,
             toast_host: None,
+            banner_ticket: 0,
             hud_host: None,
             hud: None,
             editor: None,
@@ -170,6 +190,24 @@ impl Core {
         }
     }
 
+    fn emit_banner(&self, host: Host, banner: Option<NoticeBanner>) -> Result<()> {
+        if self.ui.epoch(host.role) != Some(host.epoch) {
+            return Ok(());
+        }
+        // The switcher already owns input. Shell keeps the base keyboard
+        // focus and receives only the pixels painted for this exact ticket.
+        if host.role == Role::Shell {
+            if let Some(window) = self.ui.window(host.role) {
+                self.send_x(platform::Command::BannerInput {
+                    window,
+                    ticket: banner.as_ref().map_or(0, |b| b.ticket),
+                })?;
+            }
+        }
+        self.ui.emit(host.role, Event::Toast(banner));
+        Ok(())
+    }
+
     fn record_banner(&mut self) -> Result<()> {
         let banner = self.overlays.evidence(self.overlays.toast_host.is_some());
         if self.overlays.recorded != banner {
@@ -221,7 +259,7 @@ impl Core {
         // Hide only the source drawing. If the candidate fails, the committed
         // surface can paint this same banner again, with its original deadline.
         if let Some(host) = self.overlays.toast_host.take() {
-            self.emit_host(host, Event::Toast(None));
+            self.emit_banner(host, None)?;
         }
         self.record_banner()
     }
@@ -354,7 +392,7 @@ impl Core {
         let prior_toast = self.overlays.toast_host;
         let prior_hud = self.overlays.hud_host;
         if let Some(old) = prior_toast.filter(|old| Some(*old) != next_toast) {
-            self.emit_host(old, Event::Toast(None));
+            self.emit_banner(old, None)?;
         }
         if let Some(old) = prior_hud.filter(|old| Some(*old) != next_hud) {
             self.emit_host(old, Event::Hud(None));
@@ -365,10 +403,14 @@ impl Core {
             self.emit_host(new, Event::Hud(self.overlays.hud.clone().map(Box::new)));
         }
         if let Some(new) = next_toast.filter(|_| toast_changed || prior_toast != next_toast) {
-            self.emit_host(
-                new,
-                Event::Toast(self.overlays.banner.as_ref().map(|b| b.toast.clone())),
-            );
+            let ticket = self.overlays.banner_ticket.wrapping_add(1).max(1);
+            self.overlays.banner_ticket = ticket;
+            let banner = self
+                .overlays
+                .banner
+                .as_mut()
+                .map(|b| b.present(ticket, Instant::now()));
+            self.emit_banner(new, banner)?;
         }
         self.record_banner()?;
         if self.focus.confirmed && self.focus.phase == Phase::Idle {
@@ -399,7 +441,7 @@ impl Core {
         // A fresh focus plan can reacquire it with the original deadline.
         self.overlays.rejected = Some(self.focus.epoch);
         if let Some(host) = self.overlays.toast_host.take() {
-            self.emit_host(host, Event::Toast(None));
+            self.emit_banner(host, None)?;
         }
         if let Some(host) = self.overlays.hud_host.take() {
             self.emit_host(host, Event::Hud(None));
@@ -561,20 +603,48 @@ impl Core {
         }
         match press.resolve(self.overlays.live(), Instant::now()) {
             Some(SidebarTarget::Sidebar) => self.toggle(Role::Shell),
-            Some(SidebarTarget::Notice(n))
-                if self.notices.active(&n.id, n.generation)
-                    && self.overlays.rejected != Some(self.focus.epoch)
-                    && self
-                        .focus
-                        .active()
-                        .is_none_or(|t| t.role != Some(Role::Shell)) =>
-            {
-                // The same live banner may be between hosts during activation.
-                // Its press proof remains valid until its original deadline.
-                self.promote_banner(Arc::new(n.clone()))
-            }
+            Some(SidebarTarget::Notice(n)) => self.open_live_banner(Arc::new(n.clone())),
             _ => Ok(()),
         }
+    }
+
+    pub(super) fn tap_banner(
+        &mut self,
+        role: Role,
+        epoch: u64,
+        generation: u64,
+        ticket: u64,
+    ) -> Result<()> {
+        let host = Some(Host { role, epoch });
+        if ticket == 0
+            || ticket != self.overlays.banner_ticket
+            || self.overlays.toast_host != host
+            || self.overlay_host() != host
+            || generation != self.focus.epoch
+            || !self.focus.confirmed
+            || self.monitor.motion.closing(generation)
+            || !self.monitor.interactive(self.managed)
+            || self.control.idle.input_blocked()
+        {
+            return Ok(());
+        }
+        if let Some(banner) = &self.overlays.banner {
+            self.open_live_banner(banner.notice.clone())?;
+        }
+        Ok(())
+    }
+
+    fn open_live_banner(&mut self, notice: Arc<Notice>) -> Result<()> {
+        if self.promotion_valid(&notice)
+            && self.overlays.rejected != Some(self.focus.epoch)
+            && self
+                .focus
+                .active()
+                .is_none_or(|t| t.role != Some(Role::Shell))
+        {
+            self.promote_banner(notice)?;
+        }
+        Ok(())
     }
 
     pub(super) fn promote_banner(&mut self, notice: Arc<Notice>) -> Result<()> {
@@ -680,8 +750,15 @@ mod tests {
             generation,
             ..Toast::default()
         };
-        let banner = Banner::new(n(7), now);
+        let mut banner = Banner::new(n(7), now);
         let until = banner.notice.visible_until;
+        let first = banner.present(1, now);
+        assert!(first.enter);
+        assert_eq!(first.remaining_ms, 5000);
+        let second = banner.present(2, now + Duration::from_millis(4250));
+        assert!(!second.enter);
+        assert_eq!(second.remaining_ms, 750);
+        assert_eq!(banner.present(3, until).remaining_ms, 0);
         let mut overlay = Overlays::new(now);
         overlay.banner = Some(banner);
         let source = SidebarSource::QuickAccess { device: 1 };
@@ -793,8 +870,18 @@ mod tests {
             Some(Instant::now()),
         );
         assert!(matches!(first.banner, SidebarBanner::Visible(_)));
+        let stale_ticket = core.overlays.banner_ticket;
         core.local_banner("second", "two");
         let second = core.overlays.live().unwrap().clone();
+        core.tap_banner(shell.role, shell.epoch, home, stale_ticket)?;
+        core.tap_banner(Role::Home, shell.epoch, home, core.overlays.banner_ticket)?;
+        core.tap_banner(
+            shell.role,
+            shell.epoch,
+            home - 1,
+            core.overlays.banner_ticket,
+        )?;
+        assert!(core.focus.valid(home, Role::Home));
         core.input(InputEvent::SidebarGesture {
             press: first,
             fn_held: false,
@@ -807,12 +894,20 @@ mod tests {
         wait(&mut core, |c| c.focus.valid(c.focus.epoch, Role::Switcher))?;
         let switcher = core.overlays.toast_host.unwrap();
         assert_eq!(switcher.role, Role::Switcher);
+        core.tap_banner(
+            shell.role,
+            shell.epoch,
+            core.focus.epoch,
+            core.overlays.banner_ticket,
+        )?;
+        assert!(core.focus.valid(core.focus.epoch, Role::Switcher));
         core.overlay_disconnected(shell.role, shell.epoch)?;
         assert_eq!(core.overlays.toast_host, Some(switcher));
         assert_eq!(core.overlays.live(), Some(&second));
 
         // Cancel the candidate before its frame proof. The previous host
         // gets the same banner back, with no second five-second timer.
+        let first_ticket = core.overlays.banner_ticket;
         let press = core.overlays.history.capture(
             core.focus.epoch,
             2,
@@ -829,6 +924,13 @@ mod tests {
         wait(&mut core, |c| c.focus.valid(c.focus.epoch, Role::Switcher))?;
         assert_eq!(core.overlays.toast_host, Some(switcher));
         assert_eq!(core.overlays.live(), Some(&second));
+        core.tap_banner(
+            switcher.role,
+            switcher.epoch,
+            core.focus.epoch,
+            first_ticket,
+        )?;
+        assert!(core.focus.valid(core.focus.epoch, Role::Switcher));
 
         let edge = platform::SidebarShortcut {
             generation: core.focus.compositor,
@@ -846,6 +948,37 @@ mod tests {
         core.display(platform::Event::Sidebar(edge))?;
         assert_eq!(core.focus.epoch, generation);
         assert!(core.focus.nested_sidebar());
+
+        // On the independent Shell, follow a real XTest click through the
+        // installed input shape, the UI ticket and Session's promotion path.
+        core.go("home")?;
+        wait(&mut core, |c| c.focus.valid(c.focus.epoch, Role::Home))?;
+        core.local_banner("tap", "open this notice");
+        wait(&mut core, |c| {
+            c.focus.passive_shell_visible() && c.overlays.toast_host.is_some()
+        })?;
+        let expected = format!("WINDOW={}", core.ui.window(Role::Shell).unwrap());
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            let pointer = std::process::Command::new("xdotool")
+                .args(["mousemove", "1100", "80", "getmouselocation", "--shell"])
+                .output()?;
+            if String::from_utf8_lossy(&pointer.stdout)
+                .lines()
+                .any(|line| line == expected)
+            {
+                break;
+            }
+            ensure!(Instant::now() < end, "banner did not receive the pointer");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ensure!(std::process::Command::new("xdotool")
+            .args(["click", "1"])
+            .status()?
+            .success());
+        wait(&mut core, |c| c.focus.valid(c.focus.epoch, Role::Shell))?;
+        assert_eq!(core.pages.shelf, ShelfTab::Notices);
+        assert!(core.overlays.live().is_none());
         Ok(())
     }
 

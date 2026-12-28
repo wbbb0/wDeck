@@ -212,6 +212,9 @@ impl Core {
                 return Ok(());
             }
         }
+        if let Command::OpenBanner(ticket) = msg.command {
+            return self.tap_banner(r, epoch, generation, ticket);
+        }
         if let Command::NoticePresented { revision, key } = msg.command {
             self.notice_presented(r, generation, revision, key);
             return Ok(());

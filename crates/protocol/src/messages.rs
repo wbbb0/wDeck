@@ -269,6 +269,8 @@ pub enum Command {
         revision: u64,
         key: String,
     },
+    /// The ticket names the exact banner pressed on this host.
+    OpenBanner(u64),
     Bottom {
         sequence: u64,
         event: Touch,
@@ -530,7 +532,7 @@ pub enum Event {
     },
     RetireFileRequest(u64),
     LocationsChanged,
-    Toast(Option<Toast>),
+    Toast(Option<NoticeBanner>),
     VolumeIndicator(Option<VolumeIndicator>),
     Message(String),
     Bottom {

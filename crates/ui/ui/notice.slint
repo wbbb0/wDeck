@@ -8,10 +8,11 @@ export component NoticeContent inherits Rectangle {
     in property <bool> hovered;
     in property <bool> expanded;
     in property <float> prompt;
+    in property <float> wave:1;
     in property <float> disclosure: expanded ? 1 - prompt : 0;
     private property <bool> show-new:data.notice-new && !selected && !expanded;
     private property <length> inset:(13 + 19*prompt)*Palette.u;
-    private property <length> text-width:max(1px,self.width - inset - (13 + 45*prompt)*Palette.u);
+    private property <length> text-width:max(1px,self.width - inset - (13 + 52*prompt)*Palette.u);
     clip:true;
     background:Palette.raised.mix(Palette.paper, (1 - disclosure)*100%);
     if selected || hovered : Rectangle {background:Palette.pick;opacity:(1 - root.prompt)*(1 - root.disclosure);}
@@ -20,10 +21,22 @@ export component NoticeContent inherits Rectangle {
     if prompt>0 : Rectangle {
         opacity:root.prompt;
         Rectangle {x:14*Palette.u;y:16*Palette.u;width:3*Palette.u;height:parent.height - 2*self.y;background:Palette.accent;border-radius:3*Palette.u;}
-        Glyph {
-            kind:"sidebar";width:25*Palette.u;ink:Palette.ink;
-            x:parent.width - 44*Palette.u;y:(parent.height - self.height)/2;
-            accessible-role:image;accessible-label:"打开侧栏通知";
+        Rectangle {
+            width:34*Palette.u;height:self.width;border-radius:self.width/2;
+            x:parent.width - 49*Palette.u;y:(parent.height - self.height)/2;
+            border-width:1.4*Palette.u;border-color:Palette.ink;
+            if root.wave<1 : Rectangle {
+                private property <float> t:root.wave<0.5 ? 2*root.wave : 2*root.wave - 1;
+                width:parent.width + 24*t*Palette.u;height:self.width;
+                x:(parent.width - self.width)/2;y:self.x;
+                border-radius:self.width/2;border-width:1.6*Palette.u;
+                border-color:Palette.accent-edge.with-alpha(0.8*(1 - t));
+            }
+            Glyph {
+                kind:"sidebar";width:21*Palette.u;ink:Palette.ink;
+                x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
+                accessible-role:image;accessible-label:"打开侧栏通知";
+            }
         }
     }
     if prompt<1 : Rectangle {

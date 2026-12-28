@@ -120,7 +120,7 @@ impl Context {
         self.w.set_dropdown_data(Default::default());
         self.w.set_category_data(Default::default());
         self.w.set_detail_data(Default::default());
-        self.w.set_message("".into());
+        self.w.invoke_show_message("".into());
     }
 
     pub fn forget_management(&mut self, task: &str) {

@@ -173,6 +173,11 @@ pub enum Command {
         app_id: u32,
         mode: LayerMode,
     },
+    /// Authorize only the visible part of a Shell banner. Zero revokes it.
+    BannerInput {
+        window: u32,
+        ticket: u64,
+    },
     Close {
         window: u32,
         pid: u32,

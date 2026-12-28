@@ -299,7 +299,7 @@ pub struct Context {
     input_epoch: u64,
     pub task: String,
     keyboard: Keyboard,
-    keyboard_region: Option<window::KeyboardRegion>,
+    shell_regions: Option<window::ShellRegions>,
     editor_manual: bool,
     words: keyboard::compose::Composition,
     pub remote: Option<Panel>,
@@ -586,14 +586,16 @@ impl Context {
         (self.w.get_view_w().max(600.), self.w.get_view_h().max(300.))
     }
     pub fn message(&self, s: &str) {
-        self.w.set_message(s.into());
+        self.w.invoke_show_message(s.into());
+        // Identical replacement text still needs a new input grant.
+        self.w.window().request_redraw();
         let weak = self.w.as_weak();
         self.msg_timer.start(
             slint::TimerMode::SingleShot,
             Duration::from_millis(3400),
             move || {
                 if let Some(w) = weak.upgrade() {
-                    w.set_message("".into());
+                    w.invoke_expire_message();
                 }
             },
         );
@@ -1620,6 +1622,7 @@ impl Runtime {
                     || switched
                     || sidebar_changed;
                 if changed {
+                    c.w.invoke_cancel_popups();
                     c.cancel_order();
                     c.cancel_category_preview();
                     c.keyboard.reset();
@@ -1767,10 +1770,6 @@ impl Runtime {
                     c.publish_editor();
                 }
                 // The application can reconcile navigation such as the shell tab.
-            }
-            Action::Custom(ref s) if s == "ClearMessage" => {
-                c.w.set_message("".into());
-                return;
             }
             Action::Custom(ref s) if s == "LaunchBack" => {
                 if !c.w.get_launch_visible() {

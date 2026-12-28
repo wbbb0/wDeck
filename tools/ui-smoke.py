@@ -14,7 +14,7 @@ import time
 import uuid
 import weakref
 from collections import deque
-from PIL import ImageGrab, Image, ImageDraw
+from PIL import ImageGrab, Image, ImageChops, ImageDraw
 
 def read_exact(link, size):
     # Timeout-mode sockets may return just the version before the length arrives.
@@ -2962,6 +2962,44 @@ def exercise_wireless(app, out, tmp, role="shell"):
 
 
 def exercise_notices(app, out, tmp):
+    # An otherwise idle shell isolates the pressed artwork from the popup's
+    # hit area. Even replacement by the same text invalidates the old press.
+    with client(app, "shell", tmp) as (link, _):
+        send(link, {"Theme": dict(light=False, accent=4)})
+        time.sleep(.38)
+        background = ImageGrab.grab().convert("RGB")
+        unit = min(background.width / 960, background.height / 536)
+        point = (round(background.width - 180 * unit), round(background.height - 90 * unit))
+
+        def toast_box():
+            image = ImageGrab.grab().convert("RGB")
+            return ImageChops.difference(image, background).getbbox()
+
+        msg = {"Message": "已发送测试 Toast"}
+        send(link, msg)
+        time.sleep(.36)
+        idle = toast_box()
+        assert idle and idle[0] < point[0] < idle[2], idle
+        xd("mousemove", *point, "mousedown", 1)
+        time.sleep(.16)
+        held = toast_box()
+        assert held and idle[0] < held[0] < held[2] < idle[2], (idle, held)
+        assert abs(idle[0] + idle[2] - held[0] - held[2]) <= 3
+        send(link, msg)
+        send(link, {"Ping": 28})
+        assert read(link)["command"] == {"Pong": 28}
+        xd("mouseup", 1)
+        time.sleep(.28)
+        assert toast_box() == idle, "release cleared replacement Toast"
+        xd("mousedown", 1, "mousemove", 20, 25, "sleep", .05, "mousemove", *point, "mouseup", 1)
+        time.sleep(.24)
+        assert toast_box() == idle, "returning after drag-out cleared Toast"
+        xd("mousedown", 1)
+        time.sleep(.16)
+        xd("mouseup", 1)
+        time.sleep(.28)
+        assert toast_box() is None, "released Toast did not retire"
+
     with client(app, "shell", tmp) as (link, _):
         link.settimeout(4)
         receipts = []
@@ -3171,21 +3209,28 @@ def exercise_notices(app, out, tmp):
         expect({"Shelf": {"tab": "controls"}})
         send(link, {"Tabs": {"tab": "notices"}})
         fence()
-        # A passive banner has no pointer target. The physical sidebar
-        # route, simulated here by its validated projection, opens the feed.
+        # A banner click carries only the ticket captured on this host.
         send(link, {"Theme": dict(light=False, accent=4)})
         def activate(gen, active):
             send(link, {"Activation": dict(generation=gen, active=active, visible=True, task="shell")})
         activate(2, False)
-        toast = dict(id="0", generation=7, title=entries[0]["label"], body=entries[0]["detail"])
+        toast = dict(id="0", generation=7, title=entries[0]["label"], body=entries[0]["detail"],
+                     ticket=71, remaining_ms=5000, enter=True)
         send(link, {"Toast": toast})
         banner = snap("banner")
-        # The right-hand prompt is visible, but has no hit target.
+        # A replaced or dragged press must never open another notification.
         icon = banner.crop(header_coordinates(banner, (896, 48, 925, 75)))
         assert icon.getextrema()[0][1] > 160, "missing sidebar glyph"
         assert banner.getpixel((920, 340)) == banner.getpixel((0, 0))
-        xd("mousemove", 1200, 75, "click", 1)
+        xd("mousemove", 1200, 75, "mousedown", 1)
+        toast.update(ticket=72, enter=False)
+        send(link, {"Toast": toast})
         fence()
+        xd("mouseup", 1)
+        xd("mousemove", 1200, 75, "mousedown", 1, "mousemove", 530, 75, "mouseup", 1)
+        fence()
+        xd("mousemove", 1200, 75, "click", 1)
+        expect({"OpenBanner": 72})
         send(link, {"Toast": None})
         action = dict(base, key="notices.task", label="查看导入任务")
         remove = dict(base, key="notices.close", label="消除")
@@ -3307,6 +3352,9 @@ def exercise_notices(app, out, tmp):
         send(link, {"Theme": dict(reduced=True)})
         send(link, {"Toast": toast})
         screenshot(out, "notice-nested-banner")
+        xd("mousemove", 950, 75, "click", 1)
+        actual = read(link)
+        assert actual["command"] == {"OpenBanner": 72}, actual
         send(link, {"Activation": dict(generation=2, active=True, visible=True, sidebar=True,
                                        task="switcher")})
         send(link, {"Toast": None})

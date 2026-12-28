@@ -187,7 +187,7 @@ impl Core {
     pub(crate) fn enter_management_page(&mut self, role: Role, view: View) -> Result<()> {
         ensure!(role.is_management(), "management role required");
         if role != SETTINGS {
-            return self.push(role, view);
+            return self.open_tool_step(role, view);
         }
         self.navigate_settings(view, SettingsMove::Open)
     }

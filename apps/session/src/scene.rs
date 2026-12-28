@@ -695,7 +695,7 @@ impl Core {
         if self.ending_task(id) {
             return Ok(());
         }
-        self.management.abandon_other_entry(id);
+        self.abandon_management_entry(id);
         if let Some(role) = self.task_role(id) {
             if role == Role::Import && !self.known_task(id) {
                 return Ok(());
@@ -1007,6 +1007,10 @@ impl Core {
     pub(super) fn map(&mut self) -> Result<()> {
         if self.wait_for_thaw()? {
             return Ok(());
+        }
+        if self.focus.current.as_ref().zip(self.focus.target.as_ref()).is_some_and(|(old, next)|
+            old.base.role == Some(pages::STORAGE) && old.base.task != next.base.task) {
+            self.cover_storage()?;
         }
         // Home owns its page stack while covered or in the background. Only
         // transient layout hosts are dismissed when their scene is replaced.

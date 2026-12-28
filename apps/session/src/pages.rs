@@ -8,6 +8,7 @@ mod observation_tests;
 pub(crate) mod proxy;
 mod quick_layout;
 mod settings_navigation;
+mod tool_navigation;
 mod sidebar_settings;
 #[cfg(test)]
 mod sidebar_tests;
@@ -360,6 +361,7 @@ impl Reader {
 #[derive(Default)]
 pub(super) struct Pages {
     stacks: HashMap<Role, Vec<View>>,
+    tools: tool_navigation::Projections,
     permits: HashMap<Role, Permit>,
     serial: u64,
     device: HashMap<Role, u64>,
@@ -736,6 +738,9 @@ impl Core {
                 .take()
                 .map_or(SettingsMove::Replay, |intent| intent.movement);
             self.pages.settings_wire(&mut p, movement);
+        } else if r.is_management() {
+            let movement = self.pages.take_movement(r);
+            self.pages.tool_wire(r, &mut p, movement);
         }
         self.emit_page(r, Event::Page(Some(Box::new(p))));
     }
@@ -751,6 +756,9 @@ impl Core {
         let mut p = self.pages.permits.get(&r).map(|p| p.wire.clone());
         if let Some(page) = p.as_mut().filter(|_| r == SETTINGS) {
             self.pages.settings_wire(page, SettingsMove::Replay);
+        }
+        if let Some(page) = p.as_mut().filter(|_| r.is_management() && r != SETTINGS) {
+            self.pages.tool_wire(r, page, SettingsMove::Replay);
         }
         self.emit_page(r, Event::Page(p.map(Box::new)));
     }
@@ -808,15 +816,17 @@ impl Core {
         }
         let stack = self.pages.stacks.entry(role).or_default();
         let added = stack.last() != Some(&view);
-        let reuse = matches!(
+        let reuse = (role.is_management() || matches!(
             view,
             View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_) | View::SteamList
-        )
+        ))
         .then(|| stack.iter().position(|entry| entry == &view))
         .flatten();
         if added {
-            ensure!(stack.len() < 12 || reuse.is_some(), "too many views");
+            let limit = if role.is_management() { 32 } else { 12 };
+            ensure!(stack.len() < limit || reuse.is_some(), "too many views");
             stack.push(view.clone());
+            self.pages.step_push(role, reuse);
             self.pages.retire_device(role);
         }
         if added {
@@ -840,6 +850,7 @@ impl Core {
             self.pages.layout = prior;
             if added {
                 self.pages.stacks.entry(role).or_default().pop();
+                self.pages.undo_step_push(role, reuse);
             }
             return Err(error);
         }
@@ -866,6 +877,10 @@ impl Core {
         if role == SETTINGS {
             return self.request_settings_back();
         }
+        if self.pages.management_task(role).is_some()
+            && self.pages.stacks.get(&role).is_none_or(|s| s.len() <= 1) {
+            return self.return_from_management(role);
+        }
         self.pages.retire_device(role);
         let stack = self.pages.stacks.entry(role).or_default();
         // Leave the root painted while sliding out. A reversal can reuse it.
@@ -874,6 +889,7 @@ impl Core {
         }
         let removed = stack.pop();
         let empty = stack.is_empty();
+        self.pages.step_pop(role);
         if removed == Some(View::Disk(disk::Screen::Overview)) {
             self.disk.leave();
         }
@@ -913,6 +929,7 @@ impl Core {
                 let out = self.workflow.back(&self.db, id)?;
                 self.import_result(out, true)
             }
+            Some(_) if self.pages.management_task(role).is_some() => self.request_tool_back(role),
             Some(_) => self.pop(role),
             None => match role {
                 Role::Shell | Role::Switcher => self.return_from_layer(),

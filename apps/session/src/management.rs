@@ -121,10 +121,33 @@ impl Instances {
 
 impl Core {
     pub(crate) fn management_install(&self, role: Role) -> Option<Uuid> {
-        let target = self.focus.active().filter(|target| target.role == Some(role));
-        let task = target.as_ref().map(|target| target.task.as_str())
-            .or_else(|| self.last_scene.get(&role).map(|(_, task)| task.as_str()))?;
+        let task = self.pages.management_task(role)?;
         self.management.live.get(task).filter(|item| item.role == role)?.install
+    }
+
+    fn managed_install_exists(&self, role: Role, id: Uuid) -> Result<bool> {
+        Ok(self.games.iter().any(|game| game.install.id == id)
+            || (role == Role::App(ManagementKind::Saves)
+                && db::detached_get(&self.db, &id.to_string())?.is_some()))
+    }
+
+    pub(crate) fn abandon_management_entry(&mut self, keep: &str) {
+        let view = self.management.entry.as_ref()
+            .filter(|e| e.task != keep && self.management.role(&e.task) == Some(pages::STORAGE))
+            .and_then(|e| e.view.clone());
+        self.management.abandon_other_entry(keep);
+        if let Some(view) = view {
+            self.abandon_storage_entry(&view);
+        }
+    }
+
+    pub(crate) fn resume_file_owner(&mut self, task: &str) -> Result<()> {
+        if self.management.role(task).is_some() {
+            self.management.entry = Some(Entry {
+                task: task.to_owned(), view: None, origin: Some(task.to_owned()),
+            });
+        }
+        self.go(task)
     }
 
     pub(crate) fn open_management(
@@ -135,11 +158,14 @@ impl Core {
     ) -> Result<()> {
         if let Some(id) = install {
             ensure!(
-                self.games.iter().any(|g| g.install.id == id),
+                self.managed_install_exists(Role::App(kind), id)?,
                 "installation missing"
             );
         }
         let task = self.management.resolve(kind, install)?;
+        if self.management.entry.as_ref().is_some_and(|e| e.task != task || e.view != view) {
+            self.abandon_management_entry("");
+        }
         let origin = self
             .focus
             .base()
@@ -159,11 +185,15 @@ impl Core {
             self.management.role(task) == Some(role),
             "retired application"
         );
-        if let Some(install) = self.management_install(role) {
+        if let Some(install) = self.management.live[task].install {
             ensure!(
-                self.games.iter().any(|game| game.install.id == install),
+                self.managed_install_exists(role, install)?,
                 "retired installation"
             );
+        }
+        if role != pages::SETTINGS {
+            let generation = self.monitor.frame.as_ref().map(|_| self.focus.epoch);
+            self.pages.bind_tool(role, task, generation);
         }
         let mut view = self.management.entry.as_mut()
             .filter(|entry| entry.task == task)
@@ -176,8 +206,11 @@ impl Core {
         } else {
             if role == pages::SETTINGS {
                 self.restore_settings_device_view()?;
+                self.replay(role);
+            } else {
+                ensure!(self.pages.view(role).is_some(), "missing application work");
+                self.render_page(role)?;
             }
-            self.replay(role);
         }
         Ok(())
     }
@@ -226,11 +259,15 @@ impl Core {
     }
 
     pub(super) fn close_management(&mut self, task: &str) -> Result<()> {
+        if self.management.entry.as_ref().is_some_and(|e| e.task == task) {
+            self.abandon_management_entry("");
+        }
         let Some(item) = self.management.forget(task) else {
             return Ok(());
         };
         self.focus.forget(task);
         let role = item.role;
+        self.release_tool_task(role, task);
         let current = self.owner_task().as_deref() == Some(task);
         if !self.management.live.values().any(|i| i.role == role) {
             self.forget_page_client(role)?;
@@ -255,6 +292,10 @@ impl Core {
             .map(|(task, _)| task.clone())
             .collect();
         for task in retired {
+            if self.management.entry.as_ref().is_some_and(|e| e.task == task) {
+                self.abandon_management_entry("");
+            }
+            self.release_tool_task(role, &task);
             self.focus.forget(&task);
             self.management.forget(&task);
         }

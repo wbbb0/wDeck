@@ -401,7 +401,9 @@ impl Core {
             .focus
             .base()
             .filter(|base| base.role == Some(role))
-            .map_or_else(|| role.task().to_owned(), |base| base.task.clone());
+            .map(|base| base.task.clone())
+            .or_else(|| self.pages.management_task(role).map(str::to_owned))
+            .unwrap_or_else(|| role.task().to_owned());
         Owner {
             role,
             epoch: self.ui.epoch(role),
@@ -411,6 +413,10 @@ impl Core {
 
     fn step_live(&self, owner: &Owner, step: &Step) -> bool {
         if self.ui.epoch(owner.role) != owner.epoch {
+            return false;
+        }
+        if owner.role.is_management() && (self.management.role(&owner.task) != Some(owner.role)
+            || step.view().is_none_or(|v| !self.pages.tool_contains(owner.role, &owner.task, &v))) {
             return false;
         }
         match *step {
@@ -538,6 +544,15 @@ impl Core {
             .filter(|entry| entry.owner.role == role && entry.step.view().as_ref() == Some(view))
             .map(|entry| entry.id)
             .collect();
+        for id in ids {
+            self.retire_file_request(id);
+        }
+    }
+
+    pub(super) fn withdraw_file_task(&mut self, task: &str) {
+        let ids: Vec<_> = self.file_requests.entries.iter()
+            .filter(|entry| entry.owner.task == task)
+            .map(|entry| entry.id).collect();
         for id in ids {
             self.retire_file_request(id);
         }
@@ -790,9 +805,10 @@ impl Core {
         if return_to_owner
             && target.is_some()
             && self.pages.view(owner.role) == target
+            && (!owner.role.is_management() || self.pages.management_task(owner.role) == Some(owner.task.as_str()))
             && self.ui.epoch(owner.role) == owner.epoch
         {
-            self.go(&owner.task)?;
+            self.resume_file_owner(&owner.task)?;
         }
         Ok(())
     }

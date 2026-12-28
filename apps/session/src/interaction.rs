@@ -262,6 +262,9 @@ impl Core {
                     self.editor_target(r, token, visible)?;
                 }
             }
+            Command::ManagementReturn { revision, target } if r.is_management() && r != pages::SETTINGS => {
+                self.tool_return(r, revision, target)?;
+            }
             Command::SettingsReturn { revision, target } if r == pages::SETTINGS => {
                 self.settings_return(revision, target)?;
             }

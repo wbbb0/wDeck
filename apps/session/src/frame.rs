@@ -303,6 +303,7 @@ impl Core {
         if scene.active_host().is_some_and(Role::is_management) {
             self.management.commit(&scene.base.task, same_task.then_some(&scene.base.task));
         }
+        self.pages.finish_tool_frame(generation, true);
         self.trace("active");
         if let Some(plan) = self.monitor.frame.take() {
             if plan.host == Role::Home {
@@ -336,6 +337,7 @@ impl Core {
 
     pub(super) fn cancel_frame(&mut self) {
         if let Some(plan) = self.monitor.frame.take() {
+            self.pages.finish_tool_frame(plan.target.generation, false);
             if plan.host == pages::SETTINGS {
                 self.pages.finish_settings_frame(plan.target.generation, false);
             }
@@ -349,9 +351,7 @@ impl Core {
         let Some(plan) = &self.monitor.frame else {
             return Ok(());
         };
-        if plan.host.is_management() {
-            self.management.abandon_other_entry("home");
-        }
+        let management = plan.host.is_management();
         let source = self.focus.current.clone().filter(|s| {
             s.active_host().and_then(|r| self.ui.epoch(r)) == plan.source_epoch
                 && self.switcher_target(&s.base.task).as_ref() == Some(&s.base)
@@ -362,6 +362,7 @@ impl Core {
         });
         let restart = (plan.host == Role::Home && self.ui.epoch(plan.host) == Some(plan.epoch))
             .then_some(plan.epoch);
+        if management { self.abandon_management_entry(""); }
         self.cancel_frame();
         self.monitor.motion.cancel();
         if let Some(scene) = source {

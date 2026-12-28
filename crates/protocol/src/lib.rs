@@ -2,6 +2,8 @@
 //! One socketpair per spawned UI. There is no public listener.
 mod catalog;
 pub use catalog::*;
+mod hud_sample;
+pub use hud_sample::HudSample;
 mod messages;
 mod remote;
 pub use remote::*;

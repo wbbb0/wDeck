@@ -92,7 +92,8 @@ pub struct PowerState {
     pub temperature_tenths_c: Option<i32>,
 }
 
-pub(crate) fn power() -> PowerState {
+/// Read only power-supply sensors, without probing backlights or starting a helper.
+pub fn power() -> PowerState {
     read_power(Path::new("/sys/class/power_supply"))
 }
 

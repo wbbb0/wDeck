@@ -1,4 +1,6 @@
+pub(super) mod counters;
 pub(super) mod cpu;
+pub(super) mod observe;
 mod wayland;
 
 use crate::{Capabilities, FrameSample, GameTarget, Options, Profile};
@@ -74,24 +76,14 @@ impl System {
             .wayland_socket
             .as_deref()
             .ok_or("main Gamescope socket is missing")?;
-        let info = fs::metadata(path).map_err(|error| format!("Gamescope socket: {error}"))?;
-        if !path.is_absolute() || !info.file_type().is_socket() {
-            return Err("Gamescope endpoint is not an absolute Unix socket".into());
-        }
+        let info = compositor_socket(path)?;
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .map_err(|error| error.to_string())?
             .trim()
             .to_owned();
         let stream = UnixStream::connect(path)
             .map_err(|error| format!("open compositor identity socket: {error}"))?;
-        let (uid, pid) = socket_peer(&stream)?;
-        let start_time =
-            process_start(pid).ok_or("cannot identify the Gamescope socket owner process")?;
-        let current = fs::metadata(path)
-            .map_err(|error| format!("read Gamescope socket identity: {error}"))?;
-        if current.dev() != info.dev() || current.ino() != info.ino() || uid != info.uid() {
-            return Err("Gamescope socket changed during ownership check".into());
-        }
+        let (uid, pid, start_time) = compositor_peer(path, &info, &stream)?;
         Ok(FrameAuthority {
             boot,
             device: info.dev(),
@@ -309,6 +301,29 @@ impl Backend for System {
     }
 }
 
+fn compositor_socket(path: &std::path::Path) -> Result<fs::Metadata, String> {
+    let info = fs::metadata(path).map_err(|error| format!("Gamescope socket: {error}"))?;
+    if !path.is_absolute() || !info.file_type().is_socket() {
+        return Err("Gamescope endpoint is not an absolute Unix socket".into());
+    }
+    Ok(info)
+}
+
+fn compositor_peer(
+    path: &std::path::Path,
+    info: &fs::Metadata,
+    stream: &UnixStream,
+) -> Result<(u32, u32, u64), String> {
+    let (uid, pid) = socket_peer(stream)?;
+    let start_time = process_start(pid).ok_or("cannot identify the Gamescope socket owner process")?;
+    let current = fs::metadata(path)
+        .map_err(|error| format!("read Gamescope socket identity: {error}"))?;
+    if current.dev() != info.dev() || current.ino() != info.ino() || uid != info.uid() {
+        return Err("Gamescope socket changed during ownership check".into());
+    }
+    Ok((uid, pid, start_time))
+}
+
 fn socket_peer(socket: &UnixStream) -> Result<(u32, u32), String> {
     let mut peer = libc::ucred {
         pid: 0,
@@ -333,7 +348,10 @@ fn socket_peer(socket: &UnixStream) -> Result<(u32, u32), String> {
 }
 
 fn process_start(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    start_ticks(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+fn start_ticks(stat: &str) -> Option<u64> {
     stat.rsplit_once(')')?
         .1
         .split_ascii_whitespace()

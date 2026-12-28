@@ -22,11 +22,15 @@ impl Limiter {
 
     pub fn connect(path: &Path) -> Result<Self, String> {
         let stream = UnixStream::connect(path).map_err(io_error)?;
-        stream.set_write_timeout(Some(TIMEOUT)).map_err(io_error)?;
+        Self::bind(stream, TIMEOUT)
+    }
+
+    pub(super) fn bind(stream: UnixStream, timeout: Duration) -> Result<Self, String> {
+        stream.set_write_timeout(Some(timeout)).map_err(io_error)?;
         let mut client = Self { stream };
         client.send(1, 1, &words(&[2]))?;
         client.send(1, 0, &words(&[CALLBACK]))?;
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut control = None;
         loop {
             let (object, opcode, payload) = client.event(deadline)?;
@@ -52,14 +56,14 @@ impl Limiter {
         };
         binding.extend(words(&[6, CONTROL]));
         client.send(2, 0, &binding)?;
-        client.sync()?;
+        client.sync(Instant::now() + timeout)?;
         Ok(client)
     }
 
     pub fn set(&mut self, fps: u32) -> Result<(), String> {
         // set_app_target_refresh_cycle. INTERNAL_DISPLAY only, no refresh-rate switching.
         self.send(CONTROL, 1, &words(&[fps, 1]))?;
-        self.sync()
+        self.sync(Instant::now() + TIMEOUT)
     }
 
     pub fn sample(&mut self, app_id: u32, samples: u8) -> Result<FrameSample, String> {
@@ -69,22 +73,7 @@ impl Limiter {
         let deadline = Instant::now() + TIMEOUT;
         let mut durations = Vec::with_capacity(usize::from(samples));
         for _ in 0..samples {
-            self.send(CONTROL, 6, &words(&[app_id]))?;
-            loop {
-                let (object, opcode, payload) = self.event(deadline)?;
-                if object != CONTROL || opcode != 3 || word(&payload, 0) != Some(app_id) {
-                    continue;
-                }
-                let low = word(&payload, 4).ok_or("Gamescope performance sample was incomplete")?;
-                let high =
-                    word(&payload, 8).ok_or("Gamescope performance sample was incomplete")?;
-                let nanoseconds = (u64::from(high) << 32) | u64::from(low);
-                if nanoseconds == 0 {
-                    return Err("Gamescope has not measured an application frame time".into());
-                }
-                durations.push(nanoseconds);
-                break;
-            }
+            durations.push(self.interval(app_id, deadline)?);
         }
         durations.sort_unstable();
         let median_micros = durations[durations.len() / 2] / 1000;
@@ -94,9 +83,27 @@ impl Limiter {
         })
     }
 
-    fn sync(&mut self) -> Result<(), String> {
+    /// One request, one matching reply. On timeout callers discard the
+    /// connection so an old reply cannot be mistaken for a later request.
+    pub(super) fn interval(&mut self, app_id: u32, deadline: Instant) -> Result<u64, String> {
+        self.send(CONTROL, 6, &words(&[app_id]))?;
+        loop {
+            let (object, opcode, payload) = self.event(deadline)?;
+            if object != CONTROL || opcode != 3 || word(&payload, 0) != Some(app_id) {
+                continue;
+            }
+            let low = word(&payload, 4).ok_or("Gamescope performance sample was incomplete")?;
+            let high = word(&payload, 8).ok_or("Gamescope performance sample was incomplete")?;
+            let nanoseconds = (u64::from(high) << 32) | u64::from(low);
+            if nanoseconds == 0 {
+                return Err("Gamescope has not measured an application frame time".into());
+            }
+            return Ok(nanoseconds);
+        }
+    }
+
+    fn sync(&mut self, deadline: Instant) -> Result<(), String> {
         self.send(1, 0, &words(&[CALLBACK]))?;
-        let deadline = Instant::now() + TIMEOUT;
         loop {
             let (object, opcode, payload) = self.event(deadline)?;
             if object == 1 && opcode == 1 && word(&payload, 0) == Some(CALLBACK) {
@@ -193,6 +200,32 @@ mod tests {
         assert_eq!(recv(stream), (1, 0, words(&[CALLBACK])));
         send(stream, CALLBACK, 0, &words(&[42]));
         send(stream, 1, 1, &words(&[CALLBACK]));
+    }
+
+    #[test]
+    fn ordered_feedback_ignores_other_apps_and_never_sorts_the_curve() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            for duration in [22_000_000, 8_000_000, 16_000_000] {
+                assert_eq!(recv(&mut peer), (CONTROL, 6, words(&[327])));
+                send(&mut peer, CONTROL, 3, &words(&[123, 1, 0]));
+                send(&mut peer, CONTROL, 3, &words(&[327, duration, 0]));
+            }
+        });
+        let mut reader = Limiter { stream: socket };
+        let durations: Vec<_> = (0..3)
+            .map(|_| reader.interval(327, Instant::now() + TIMEOUT).unwrap())
+            .collect();
+        assert_eq!(durations, [22_000_000, 8_000_000, 16_000_000]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_feedback_obeys_the_request_deadline() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let mut reader = Limiter { stream: socket };
+        assert!(reader.interval(27, Instant::now() + Duration::from_millis(20)).is_err());
+        assert_eq!(recv(&mut peer), (CONTROL, 6, words(&[27])));
     }
 
     #[test]

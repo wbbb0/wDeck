@@ -4,6 +4,10 @@ mod graphics;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+pub use linux::counters::{CounterDelta, Reading};
+#[cfg(target_os = "linux")]
+pub use linux::observe::FrameReader;
+#[cfg(target_os = "linux")]
 mod worker;
 
 pub use graphics::{Filter, LaunchGraphics, NestedCapabilities, Scaler};
@@ -32,8 +36,8 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn from_environment(journal: PathBuf, exclusive_fps: bool) -> Self {
-        let wayland_socket = std::env::var_os("WAYLAND_DISPLAY").and_then(|name| {
+    fn main_socket() -> Option<PathBuf> {
+        std::env::var_os("WAYLAND_DISPLAY").and_then(|name| {
             let path = PathBuf::from(name);
             if path.is_absolute() {
                 Some(path)
@@ -42,11 +46,14 @@ impl Options {
                     .map(PathBuf::from)
                     .map(|dir| dir.join(path))
             }
-        });
+        })
+    }
+
+    pub fn from_environment(journal: PathBuf, exclusive_fps: bool) -> Self {
         Self {
             journal,
             display: std::env::var("DISPLAY").ok(),
-            wayland_socket,
+            wayland_socket: Self::main_socket(),
             exclusive_fps: exclusive_fps && system_controls_supported(),
         }
     }

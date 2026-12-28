@@ -790,6 +790,7 @@ impl Core {
         }
         let offset = suspend_offset();
         if self.control.idle.resumed(offset) {
+            self.monitor.hud_sampling.retire();
             self.stop_layout_observation()?;
         }
         let plugged = self.control.snapshot.power.plugged;
@@ -1102,7 +1103,7 @@ pub(crate) fn probe(device: &wdeck_device::Device) -> Probe {
     Probe {
         active: device.active(),
         playing,
-        power: device.local_status().power,
+        power: wdeck_device::power_state(),
     }
 }
 

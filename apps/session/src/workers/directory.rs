@@ -8,7 +8,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wdeck_browse::Snapshot;
+use wdeck_browse::{Snapshot, SteamLocations};
+use wdeck_launcher::SteamLibrary;
 use wdeck_protocol::{BrowseRequest, Listing, Role};
 
 const LIVE_REQUESTS: usize = 32;
@@ -53,10 +54,31 @@ struct Job {
     key: Key,
     request: BrowseRequest,
     root: PathBuf,
+    steam: Option<Arc<Vec<SteamLibrary>>>,
     usage: BrowseUse,
 }
 
+impl Job {
+    fn library_roots(&self) -> impl Iterator<Item = &Path> {
+        self.steam
+            .iter()
+            .flat_map(|libraries| libraries.iter())
+            .map(|l| l.root.as_path())
+    }
+
+    fn remote(&self) -> bool {
+        if self.steam.is_some() {
+            // Paging is entirely in memory. A fresh mixed list must use
+            // the remote lane if even one probe could block on a mount.
+            self.request.snapshot == 0 && SteamLocations::uses_remote_lane(self.library_roots())
+        } else {
+            wdeck_browse::uses_remote_lane(&self.request.path)
+        }
+    }
+}
+
 struct Pending {
+    locations: bool,
     serial: u64,
     deadline: Instant,
 }
@@ -65,6 +87,7 @@ struct Cached {
     key: Key,
     request: BrowseRequest,
     root: PathBuf,
+    steam: Option<Arc<Vec<SteamLibrary>>>,
     snapshot: Arc<Snapshot>,
 }
 
@@ -92,6 +115,9 @@ impl State {
                 && item.request.query == job.request.query
                 && item.request.hidden == job.request.hidden
                 && item.root == job.root
+                // A removed and subsequently remounted library must not
+                // resurrect a prior paging token, even at the same path.
+                && item.steam.as_ref().map(Arc::as_ptr) == job.steam.as_ref().map(Arc::as_ptr)
         })?;
         let cached = self.cache.remove(index)?;
         let snapshot = cached.snapshot.clone();
@@ -127,6 +153,7 @@ impl State {
             key: job.key,
             request: job.request.clone(),
             root: job.root.clone(),
+            steam: job.steam.clone(),
             snapshot,
         });
         while self.cache_bytes > CACHE_BYTES || self.cache.len() > CACHE_ENTRIES {
@@ -140,6 +167,7 @@ impl State {
 }
 
 pub(super) struct DirectoryWorkers {
+    steam: Arc<Vec<SteamLibrary>>,
     incoming: Sender<Read>,
     state: Arc<Mutex<State>>,
     timeout: Duration,
@@ -153,7 +181,21 @@ impl DirectoryWorkers {
             updates,
             TIMEOUT,
             Arc::new(|job, home, user, current| {
-                wdeck_browse::scan(&job.request, home, &job.root, user, current)
+                // Recheck registered libraries only on a fresh listing.
+                // Do not queue a full game scan or emit LocationsChanged
+                // from a read response: either would feed back into Browse.
+                let steam = SteamLocations::discover_while(job.library_roots(), current);
+                if !current() {
+                    return Err("目录请求已失效");
+                }
+                wdeck_browse::scan_with_locations(
+                    &job.request,
+                    home,
+                    &job.root,
+                    &steam,
+                    user,
+                    current,
+                )
             }),
         )
     }
@@ -188,7 +230,7 @@ impl DirectoryWorkers {
                         if !router_state.lock().unwrap().current(job) {
                             continue;
                         }
-                        wdeck_browse::uses_remote_lane(&job.request.path)
+                        job.remote()
                     }
                     Read::Verify(_, check) => check.remote,
                 };
@@ -267,11 +309,28 @@ impl DirectoryWorkers {
             }
         });
         Self {
+            steam: Arc::default(),
             incoming,
             state,
             timeout,
             deadline_changed,
         }
+    }
+
+    pub(super) fn set_steam_locations(&mut self, locations: Vec<SteamLibrary>) -> bool {
+        if *self.steam == locations {
+            return false;
+        }
+        self.steam = Arc::new(locations);
+        // Invalidate only outstanding synthetic pages. A worker dropping a
+        // stale result cannot replace the cache for the next request.
+        self.state
+            .lock()
+            .unwrap()
+            .pending
+            .retain(|_, p| !p.locations);
+        let _ = self.deadline_changed.try_send(());
+        true
     }
 
     pub(super) fn visit(
@@ -284,6 +343,7 @@ impl DirectoryWorkers {
     ) -> bool {
         let key = Key(role, epoch, request.browser);
         let serial = request.serial;
+        let locations = request.path.as_os_str().is_empty();
         {
             let mut state = self.state.lock().unwrap();
             if state.pending.len() >= LIVE_REQUESTS && !state.pending.contains_key(&key) {
@@ -292,6 +352,7 @@ impl DirectoryWorkers {
             state.pending.insert(
                 key,
                 Pending {
+                    locations,
                     serial,
                     deadline: Instant::now() + self.timeout,
                 },
@@ -303,6 +364,7 @@ impl DirectoryWorkers {
                 key,
                 request,
                 root,
+                steam: locations.then(|| Arc::clone(&self.steam)),
                 usage,
             }))
             .is_ok()
@@ -527,6 +589,7 @@ mod tests {
                 ..Default::default()
             },
             root: root.into(),
+            steam: None,
             usage: BrowseUse::Read,
         };
         let old = job(Role::Import, 2, 1);
@@ -548,6 +611,7 @@ mod tests {
             state.pending.insert(
                 late.key,
                 Pending {
+                    locations: false,
                     serial: late.request.serial,
                     deadline: Instant::now() + TIMEOUT,
                 },
@@ -572,6 +636,182 @@ mod tests {
         assert!(state.cache.iter().map(|c| c.key).eq([newer.key, files.key]));
         assert!(state.pending.is_empty());
         assert!(receive.is_empty());
+    }
+
+    fn library_at(root: &Path, available: bool) -> Vec<SteamLibrary> {
+        vec![SteamLibrary {
+            root: root.into(),
+            available,
+        }]
+    }
+
+    #[test]
+    fn fresh_locations_observe_a_returning_disk_and_common_changes_without_steam() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let library = root.join("disk");
+        let common = library.join("steamapps/common");
+        let (updates, receive) = bounded(4);
+        let mut workers = DirectoryWorkers::new(root.into(), updates);
+        // One catalogue delivery, then no Steam process or periodic scans.
+        workers.set_steam_locations(library_at(&library, false));
+        let refresh = |serial| {
+            let request = BrowseRequest {
+                serial,
+                browser: 1,
+                ..Default::default()
+            };
+            assert!(workers.visit(Role::Files, 2, request, root.into(), BrowseUse::Actions));
+            let Update::Listed { page, proof, .. } = receive.recv_timeout(TIMEOUT).unwrap() else {
+                panic!("missing locations");
+            };
+            assert!(page.error.is_empty());
+            assert_eq!(page.serial, serial);
+            assert!(proof.is_none());
+            page.entries.iter().any(|e| e.path == common)
+        };
+        assert!(!refresh(1));
+        std::fs::create_dir_all(&common).unwrap();
+        assert!(refresh(2));
+        std::fs::remove_dir(&common).unwrap();
+        assert!(!refresh(3));
+        std::fs::create_dir(&common).unwrap();
+        assert!(refresh(4));
+        let detached = root.join("detached");
+        std::fs::rename(&library, &detached).unwrap();
+        assert!(!refresh(5));
+        std::fs::rename(detached, &library).unwrap();
+        assert!(refresh(6));
+    }
+
+    #[test]
+    fn location_changes_expire_only_synthetic_pages_and_never_offer_row_permissions() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let games = root.join("default");
+        let other = root.join("new-default");
+        let common = root.join("steamapps/common");
+        std::fs::create_dir_all(&common).unwrap();
+        let (updates, receive) = bounded(8);
+        let mut workers = DirectoryWorkers::new(root.into(), updates);
+        let read =
+            |workers: &DirectoryWorkers, serial, snapshot, path: &Path, game_root: &Path, usage| {
+                let request = BrowseRequest {
+                    browser: if path.as_os_str().is_empty() { 1 } else { 2 },
+                    serial,
+                    snapshot,
+                    path: path.into(),
+                    ..Default::default()
+                };
+                assert!(workers.visit(Role::Files, 1, request, game_root.into(), usage));
+                let Update::Listed { page, proof, .. } = receive.recv_timeout(TIMEOUT).unwrap()
+                else {
+                    panic!("missing listing");
+                };
+                assert!(proof.is_none());
+                assert_eq!(page.serial, serial);
+                page
+            };
+        let locations = Path::new("");
+        assert!(workers.set_steam_locations(library_at(root, true)));
+        let first = read(&workers, 1, 0, locations, &games, BrowseUse::Actions);
+        assert!(first
+            .entries
+            .iter()
+            .any(|e| e.name == "Steam 游戏目录" && e.path == common));
+        assert!(first
+            .entries
+            .iter()
+            .any(|e| e.name == "wDeck 游戏目录" && e.path == games));
+        let ordinary = read(&workers, 2, 0, root, &games, BrowseUse::Read);
+        assert!(ordinary.error.is_empty());
+        assert!(!workers.set_steam_locations(library_at(root, true)));
+        let same = read(
+            &workers,
+            3,
+            first.snapshot,
+            locations,
+            &games,
+            BrowseUse::Picker,
+        );
+        assert_eq!(same.entries, first.entries);
+        assert!(workers.set_steam_locations(Vec::new()));
+        assert!(!workers.set_steam_locations(Vec::new()));
+        assert!(workers.set_steam_locations(library_at(root, true)));
+        let stale = read(
+            &workers,
+            4,
+            first.snapshot,
+            locations,
+            &games,
+            BrowseUse::Actions,
+        );
+        assert!(!stale.error.is_empty());
+        let unchanged = read(
+            &workers,
+            5,
+            ordinary.snapshot,
+            root,
+            &games,
+            BrowseUse::Read,
+        );
+        assert_eq!(unchanged.entries, ordinary.entries);
+        assert!(workers.set_steam_locations(Vec::new()));
+        let removed = read(&workers, 6, 0, locations, &games, BrowseUse::Picker);
+        assert!(!removed.entries.iter().any(|e| e.path == common));
+        let stale = read(
+            &workers,
+            7,
+            removed.snapshot,
+            locations,
+            &other,
+            BrowseUse::Picker,
+        );
+        assert!(!stale.error.is_empty());
+        let updated = read(&workers, 8, 0, locations, &other, BrowseUse::Picker);
+        assert!(updated
+            .entries
+            .iter()
+            .any(|e| e.name == "wDeck 游戏目录" && e.path == other));
+    }
+
+    #[test]
+    fn retiring_locations_discards_an_in_flight_list_without_cancelling_an_ordinary_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("steamapps/common")).unwrap();
+        let (updates, receive) = bounded(8);
+        let (started, observed) = bounded(2);
+        let (release, gate) = bounded(2);
+        let mut workers = DirectoryWorkers::start(
+            root.into(),
+            updates,
+            TIMEOUT,
+            Arc::new(move |job, home, user, current| {
+                started.send(()).unwrap();
+                gate.recv_timeout(TIMEOUT).unwrap();
+                wdeck_browse::scan(&job.request, home, &job.root, user, current)
+            }),
+        );
+        for (browser, path) in [(1, PathBuf::new()), (2, root.into())] {
+            let request = BrowseRequest {
+                browser,
+                serial: 1,
+                path,
+                ..Default::default()
+            };
+            assert!(workers.visit(Role::Import, 1, request, root.into(), BrowseUse::Read));
+            observed.recv_timeout(TIMEOUT).unwrap();
+        }
+        assert!(workers.set_steam_locations(library_at(root, true)));
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(receive.recv_timeout(TIMEOUT).unwrap(),
+            Update::Listed { page, .. } if page.browser == 2 && page.error.is_empty()));
+        let state = workers.state.lock().unwrap();
+        assert!(state.pending.is_empty());
+        assert_eq!(state.cache.len(), 1);
+        assert_eq!(state.cache.front().unwrap().key, Key(Role::Import, 1, 2));
     }
 
     #[test]
@@ -621,6 +861,89 @@ mod tests {
             Update::VerifiedLocal(6, None)
         ));
         assert!(receive.is_empty());
+    }
+
+    #[test]
+    fn slow_steam_probes_leave_local_reads_verification_and_cached_pages_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join("example.zip");
+        std::fs::write(&file, b"fixture").unwrap();
+        let (updates, receive) = bounded(12);
+        let (started, observed) = bounded(3);
+        let (release, blocked) = bounded(2);
+        let mut workers = DirectoryWorkers::start(
+            root.into(),
+            updates,
+            Duration::from_millis(1200),
+            Arc::new(move |job, home, user, current| {
+                if job.request.path.as_os_str().is_empty() && job.request.browser != 1 {
+                    started.send(job.request.browser).unwrap();
+                    let _ = blocked.recv_timeout(Duration::from_secs(6));
+                    return Err("模拟迟到的 Steam 目录探测");
+                }
+                wdeck_browse::scan(&job.request, home, &job.root, user, current)
+            }),
+        );
+        let mut libraries = library_at(root, true);
+        libraries.extend(library_at(Path::new("/run/user/1000/gvfs/fixture"), false));
+        workers.set_steam_locations(libraries);
+        let visit = |browser, serial, snapshot, path: &Path| {
+            let request = BrowseRequest {
+                serial,
+                browser,
+                snapshot,
+                path: path.into(),
+                ..Default::default()
+            };
+            assert!(workers.visit(Role::Import, 3, request, root.into(), BrowseUse::Import));
+        };
+        let locations = Path::new("");
+        let next = || receive.recv_timeout(TIMEOUT).unwrap();
+        visit(1, 1, 0, locations);
+        let Update::Listed {
+            page: first,
+            proof: None,
+            ..
+        } = next()
+        else {
+            panic!("missing initial location list");
+        };
+        assert!(first.error.is_empty());
+        for browser in 2..=4 {
+            visit(browser, 1, 0, locations);
+        }
+        for _ in 0..2 {
+            observed.recv_timeout(TIMEOUT).unwrap();
+        }
+        // Both remote workers are stalled. Paging the old snapshot and
+        // reading a normal local directory must still make progress.
+        visit(1, 2, first.snapshot, locations);
+        assert!(matches!(next(), Update::Listed { page, proof: None, .. }
+            if page.browser == 1 && page.entries == first.entries && page.error.is_empty()));
+        visit(5, 1, 0, root);
+        let Update::Listed {
+            proof:
+                Some(PageProof::Local {
+                    source,
+                    actions: None,
+                }),
+            ..
+        } = next()
+        else {
+            panic!("missing import proof");
+        };
+        let check = source.choice(wdeck_protocol::FileChoice::Row(0)).unwrap();
+        assert!(workers.verify(11, check));
+        assert!(matches!(next(), Update::VerifiedLocal(11, Some(item)) if item.path == file));
+        for _ in 0..3 {
+            assert!(matches!(next(), Update::Listed { page, proof: None, .. }
+                if (2..=4).contains(&page.browser) && page.error.contains("超时")));
+        }
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        assert!(receive.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(observed.is_empty());
     }
 
     #[test]
@@ -677,7 +1000,7 @@ mod tests {
         assert!(local
             .entries
             .iter()
-            .any(|entry| entry.name == "游戏" && entry.path == root.join("configured")));
+            .any(|entry| entry.name == "wDeck 游戏目录" && entry.path == root.join("configured")));
         let mut timeouts = [next(), next()];
         timeouts.sort_by_key(|page| page.serial);
         assert_eq!(

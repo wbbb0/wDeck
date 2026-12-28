@@ -641,7 +641,7 @@ impl Browser {
         }
         if files {
             p.push(
-                Field::new("send", "发送到导入器")
+                Field::new("send", "作为游戏导入")
                     .off(self.selected().is_none())
                     .action(),
             );

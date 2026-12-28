@@ -20,6 +20,28 @@ impl State {
     }
 }
 
+/// The catalogue worker supplies registered roots, never probes common.
+/// A drive recorded as offline may return between game scans. Availability
+/// changes still invalidate the shortcuts, but every fresh listing checks
+/// the actual paths in the appropriate directory lane.
+#[derive(Default)]
+pub(crate) struct CatalogScan {
+    catalog: Option<SteamCatalog>,
+    libraries: Vec<wdeck_launcher::SteamLibrary>,
+}
+
+impl CatalogScan {
+    pub(crate) fn read(catalog: Option<SteamCatalog>) -> Self {
+        let mut libraries = catalog
+            .as_ref()
+            .map(|c| c.libraries.clone())
+            .unwrap_or_default();
+        libraries.sort_unstable_by(|a, b| a.root.cmp(&b.root).then(b.available.cmp(&a.available)));
+        libraries.dedup_by(|a, b| a.root == b.root);
+        Self { catalog, libraries }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ScanState {
     visible: HashSet<uuid::Uuid>,
@@ -276,10 +298,16 @@ impl Core {
 
     pub(super) fn apply_catalog(
         &mut self,
-        catalog: Option<SteamCatalog>,
+        scan: CatalogScan,
         discovered: &wdeck_launcher::SteamRootDiscovery,
         manual: bool,
     ) -> Result<()> {
+        let CatalogScan { catalog, libraries } = scan;
+        if self.workers.set_steam_locations(libraries) {
+            for role in [Role::Files, Role::Import] {
+                self.ui.emit(role, Event::LocationsChanged);
+            }
+        }
         let previous_status = self.monitor.catalog.status().to_owned();
         let native = wdeck_launcher::gamescope_x86();
         let tracking = native && (self.tasks.present("steam") || self.run.steam_starting);
@@ -393,6 +421,24 @@ mod tests {
             &[],
             [source, target].into_iter()
         ));
+    }
+
+    #[test]
+    fn location_candidates_are_stable_and_include_offline_libraries_only_from_the_current_scan() {
+        let mut catalog = sample(&[], false);
+        let offline = catalog.libraries[0].clone();
+        let online = SteamLibrary {
+            root: "/primary".into(),
+            available: true,
+        };
+        catalog.libraries.extend([online.clone(), offline.clone()]);
+        let initial = CatalogScan::read(Some(catalog.clone())).libraries;
+        assert_eq!(initial, [offline, online]);
+        catalog.libraries.reverse();
+        assert_eq!(CatalogScan::read(Some(catalog.clone())).libraries, initial);
+        catalog.libraries[0].available = true;
+        assert_ne!(CatalogScan::read(Some(catalog.clone())).libraries, initial);
+        assert!(CatalogScan::read(None).libraries.is_empty());
     }
 
     #[test]

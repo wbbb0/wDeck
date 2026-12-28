@@ -15,7 +15,7 @@ use std::os::unix::fs::DirEntryExt;
 use std::path::{Component, Path, PathBuf};
 use wdeck_protocol::{BrowseRequest, Event, Item, Listing};
 use wdeck_storage::file_actions::ListedDirectory;
-use wdeck_storage::fs::Dir;
+use wdeck_storage::fs::{Dir, Identity};
 
 const PAGE_ITEMS: usize = 96;
 const PAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -99,12 +99,19 @@ fn read_mounts() -> String {
 }
 
 fn remote_path(path: &Path, table: &str) -> bool {
+    remote_mount(path, mount_points(table))
+}
+
+fn remote_mount<'a, P: AsRef<Path>>(
+    path: &Path,
+    mounts: impl Iterator<Item = (P, &'a str)>,
+) -> bool {
     if path.starts_with("/run/user") && path.components().any(|part| part.as_os_str() == "gvfs") {
         return true;
     }
-    mount_points(table)
+    mounts
         .filter(|(point, _)| path.starts_with(point))
-        .max_by_key(|(point, _)| point.components().count())
+        .max_by_key(|(point, _)| point.as_ref().components().count())
         .is_some_and(|(_, kind)| {
             matches!(
                 kind,
@@ -142,7 +149,81 @@ fn location(name: &str, path: PathBuf, detail: &str) -> Item {
     }
 }
 
-fn locations(home: &Path, game_root: &Path, user: Option<&str>, mountinfo: &str) -> Vec<Item> {
+/// Verified shortcuts for one locations listing. No directory contents or
+/// file permissions are carried over to the next request.
+#[derive(Default, Debug, Eq, PartialEq)]
+pub struct SteamLocations(Vec<(PathBuf, Identity)>);
+
+impl SteamLocations {
+    /// Classify the actual common path, including a separate mount below
+    /// steamapps. Consult the mount table once and never open a candidate
+    /// while deciding which directory lane is safe.
+    pub fn uses_remote_lane<'a>(libraries: impl IntoIterator<Item = &'a Path>) -> bool {
+        let mut paths = libraries.into_iter().peekable();
+        if paths.peek().is_none() {
+            return false;
+        }
+        Self::remote_in(paths, &read_mounts())
+    }
+
+    fn remote_in<'a>(mut paths: impl Iterator<Item = &'a Path>, table: &str) -> bool {
+        // Parse and unescape each mount once for the whole set of libraries.
+        let points: Vec<_> = mount_points(table).collect();
+        paths.any(|root| {
+            remote_mount(
+                &root.join("steamapps/common"),
+                points.iter().map(|(path, kind)| (path, *kind)),
+            )
+        })
+    }
+
+    pub fn discover<'a>(libraries: impl IntoIterator<Item = &'a Path>) -> Self {
+        Self::discover_while(libraries, &|| true)
+    }
+
+    /// A catalogue's available flag describes steamapps at scan time. A
+    /// fresh read must check common even after the Steam client exits.
+    pub fn discover_while<'a>(
+        libraries: impl IntoIterator<Item = &'a Path>,
+        current: &dyn Fn() -> bool,
+    ) -> Self {
+        let mut paths: Vec<_> = libraries
+            .into_iter()
+            .map(|root| root.join("steamapps/common"))
+            .filter(|path| browsable_path(path))
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        let mut verified = Vec::new();
+        for path in paths {
+            if !current() {
+                break;
+            }
+            let Ok(directory) = Dir::open(&path) else {
+                continue;
+            };
+            if !current() {
+                break;
+            }
+            let Ok(identity) = directory.identity() else {
+                continue;
+            };
+            // At most 64 library roots are offered by the launcher.
+            if !verified.iter().any(|(_, id)| *id == identity) && directory.read_dir().is_ok() {
+                verified.push((path, identity));
+            }
+        }
+        Self(verified)
+    }
+}
+
+fn locations(
+    home: &Path,
+    game_root: &Path,
+    steam: &SteamLocations,
+    user: Option<&str>,
+    mountinfo: &str,
+) -> Vec<Item> {
     let mut entries = Vec::new();
     if local_path(home) {
         entries.extend([
@@ -153,10 +234,16 @@ fn locations(home: &Path, game_root: &Path, user: Option<&str>, mountinfo: &str)
             entries.retain(|entry| entry.path != game_root);
             entries.insert(
                 usize::from(!entries.is_empty() && entries[0].path == home),
-                location("游戏", game_root.into(), ""),
+                location("wDeck 游戏目录", game_root.into(), ""),
             );
         }
     }
+    entries.extend(
+        steam
+            .0
+            .iter()
+            .map(|(path, _)| location("Steam 游戏目录", path.clone(), &path.to_string_lossy())),
+    );
     let removable = user
         .filter(|user| {
             !user.is_empty()
@@ -171,7 +258,8 @@ fn locations(home: &Path, game_root: &Path, user: Option<&str>, mountinfo: &str)
         entries.push(location("可移动存储", removable.clone(), ""));
     }
     entries.push(location("挂载介质", PathBuf::from("/media"), ""));
-    let mut seen: HashSet<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+    let mut seen = HashSet::new();
+    entries.retain(|entry| seen.insert(entry.path.clone()));
     let mut mounts: Vec<_> = mount_points(mountinfo)
         .filter(|(point, kind)| {
             if point
@@ -294,16 +382,17 @@ fn item_bytes(item: &Item) -> usize {
         + item.icon.capacity()
 }
 
-fn open_path(request: &BrowseRequest) -> Result<PathBuf, &'static str> {
-    let path = request.path.clone();
-    if !local_path(&path)
-        || path
+fn browsable_path(path: &Path) -> bool {
+    local_path(path)
+        && !path
             .components()
             .any(|part| part.as_os_str().to_str().is_some_and(private_component))
-    {
-        return Err("无法浏览该位置");
-    }
-    Ok(path)
+}
+
+fn open_path(request: &BrowseRequest) -> Result<PathBuf, &'static str> {
+    browsable_path(&request.path)
+        .then(|| request.path.clone())
+        .ok_or("无法浏览该位置")
 }
 
 pub fn file_properties(request: &BrowseRequest, name: &str) -> Listing {
@@ -349,9 +438,27 @@ pub fn scan(
     user: Option<&str>,
     current: impl Fn() -> bool,
 ) -> Result<Snapshot, &'static str> {
+    scan_with_locations(
+        request,
+        home,
+        game_root,
+        &SteamLocations::default(),
+        user,
+        current,
+    )
+}
+
+pub fn scan_with_locations(
+    request: &BrowseRequest,
+    home: &Path,
+    game_root: &Path,
+    steam: &SteamLocations,
+    user: Option<&str>,
+    current: impl Fn() -> bool,
+) -> Result<Snapshot, &'static str> {
     let query = request.query.to_lowercase();
     if request.path.as_os_str().is_empty() {
-        let mut entries = locations(home, game_root, user, &read_mounts());
+        let mut entries = locations(home, game_root, steam, user, &read_mounts());
         entries.retain(|entry| query.is_empty() || entry.name.to_lowercase().contains(&query));
         let mut bytes = 0;
         let limit = entries.iter().position(|entry| {
@@ -522,6 +629,7 @@ mod tests {
         let entries = locations(
             Path::new("/unmounted/home"),
             Path::new("/srv/content"),
+            &SteamLocations::default(),
             Some("deck"),
             table,
         );
@@ -531,9 +639,12 @@ mod tests {
         assert!(entries
             .iter()
             .any(|entry| entry.name == "Storage Box" && entry.detail.contains("SMB")));
-        assert!(entries
-            .iter()
-            .any(|entry| entry.path == Path::new("/srv/content") && entry.name == "游戏"));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.path == Path::new("/srv/content")
+                    && entry.name == "wDeck 游戏目录")
+        );
         assert_eq!(
             entries
                 .iter()
@@ -549,6 +660,112 @@ mod tests {
             .any(|entry| matches!(entry.name.as_str(), ".hidden" | "another")));
         assert!(!format!("{entries:?}").contains("password"));
         assert!(!entries.iter().any(|entry| entry.name == "secret"));
+    }
+
+    #[test]
+    fn steam_shortcuts_only_offer_distinct_browsable_common_directories() {
+        let home = tempfile::tempdir().unwrap();
+        let library = |name: &str| home.path().join(name);
+        let a = library(".local/Steam");
+        let b = library("Other Disk");
+        let absent = library("empty");
+        let file = library("file");
+        let link = library("link");
+        let private = library(".wdeck-staging");
+        for root in [&a, &b, &private] {
+            fs::create_dir_all(root.join("steamapps/common")).unwrap();
+        }
+        for root in [&absent, &file, &link] {
+            fs::create_dir_all(root.join("steamapps")).unwrap();
+        }
+        fs::write(file.join("steamapps/common"), []).unwrap();
+        symlink(home.path(), link.join("steamapps/common")).unwrap();
+        let steam = SteamLocations::discover(
+            [&b, &a, &absent, &link, &file, &private, &b].map(PathBuf::as_path),
+        );
+        assert_eq!(steam, SteamLocations::discover([a.as_path(), b.as_path()]));
+        let request = BrowseRequest {
+            serial: 7,
+            query: "sTeAm".into(),
+            ..Default::default()
+        };
+        let snapshot = scan_with_locations(
+            &request,
+            home.path(),
+            &library("Games"),
+            &steam,
+            None,
+            || true,
+        )
+        .unwrap();
+        let page = snapshot.page(&request);
+        let results: Vec<_> = page
+            .entries
+            .iter()
+            .filter(|entry| entry.path.starts_with(home.path()))
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert!(snapshot.page_rows(&page).is_none());
+        for (entry, root) in results.into_iter().zip([&a, &b]) {
+            assert_eq!(entry.name, "Steam 游戏目录");
+            assert!(entry.directory);
+            assert_eq!(entry.path, root.join("steamapps/common"));
+            assert_eq!(entry.detail, entry.path.to_str().unwrap());
+            assert!(listing(&entry.path, false).error.is_empty());
+        }
+        let common = b.join("steamapps/common");
+        let entries = locations(home.path(), &common, &steam, None, "");
+        assert_eq!(entries.iter().filter(|e| e.path == common).count(), 1);
+        assert!(entries
+            .iter()
+            .any(|e| e.name == "wDeck 游戏目录" && e.path == common));
+    }
+
+    #[test]
+    fn steam_probe_lane_follows_the_longest_mount_at_common() {
+        let table = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                     2 1 8:2 / /local/steamapps/common rw - nfs server:/games rw\n\
+                     3 1 8:3 / /remote rw - cifs //server/share rw\n\
+                     4 3 8:4 / /remote/steamapps/common rw - ext4 /dev/sda2 rw";
+        let local = Path::new("/local");
+        let remote = Path::new("/remote");
+        assert!(SteamLocations::remote_in(
+            [remote, local].into_iter(),
+            table
+        ));
+        assert!(!SteamLocations::remote_in([remote].into_iter(), table));
+    }
+
+    #[test]
+    fn a_cancelled_probe_stops_before_the_next_library() {
+        let home = tempfile::tempdir().unwrap();
+        let a = home.path().join("a");
+        let b = home.path().join("b");
+        for root in [&a, &b] {
+            fs::create_dir_all(root.join("steamapps/common")).unwrap();
+        }
+        let calls = std::cell::Cell::new(0);
+        let cancelled = SteamLocations::discover_while([a.as_path(), b.as_path()], &|| {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        });
+        assert_eq!(cancelled, SteamLocations::default());
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn location_projection_uses_the_captured_identity_until_the_next_scan() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let path = root.join("steamapps/common");
+        fs::create_dir_all(&path).unwrap();
+        let old = SteamLocations::discover([root]);
+        fs::rename(&path, root.join("prior")).unwrap();
+        let entries = locations(root, &root.join("Games"), &old, None, "");
+        assert!(entries.iter().any(|entry| entry.path == path));
+        assert_eq!(SteamLocations::discover([root]), SteamLocations::default());
+        fs::create_dir(&path).unwrap();
+        assert_ne!(SteamLocations::discover([root]), old);
     }
 
     #[test]
@@ -580,7 +797,13 @@ mod tests {
         let link = home.path().join("NasRoot");
         let target = Path::new("/var/mnt/smb/synthetic-never-mounted-fixture");
         symlink(target, &link).unwrap();
-        let entries = locations(home.path(), &home.path().join("Games"), Some("deck"), "");
+        let entries = locations(
+            home.path(),
+            &home.path().join("Games"),
+            &SteamLocations::default(),
+            Some("deck"),
+            "",
+        );
         assert!(!entries.iter().any(|e| e.path == link || e.path == target));
         let request = BrowseRequest {
             path: ":nas".into(),

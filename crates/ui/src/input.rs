@@ -257,6 +257,14 @@ impl Context {
         {
             return None;
         }
+        if self
+            .notice_feed()
+            .and_then(Panel::field)
+            .is_some_and(|f| crate::notice::action(&f.key))
+            && !self.notice_action_visible()
+        {
+            return None;
+        }
         let input_epoch = self.input_epoch;
         let p = self.panel_mut()?;
         let revision = p.page.revision;
@@ -462,9 +470,19 @@ impl Context {
         let (revision, key) =
             self.panel()?
                 .footer_command(nav, std::time::Instant::now(), fresh_y)?;
-        if key == "notices.clear" && self.local.is_none() {
-            self.clear_presented_notices();
-            return None;
+        if self.notice_feed().is_some() {
+            match key.as_str() {
+                "notices.clear" => {
+                    self.clear_presented_notices();
+                    return None;
+                }
+                "notices.dismiss" => {
+                    self.dismiss_presented_notice();
+                    return None;
+                }
+                "notices.latest" => self.w.set_sidebar_focus(SidebarFocus::Content),
+                _ => {}
+            }
         }
         let remote = self.local.take().is_none();
         self.submit(revision, key, String::new(), remote)
@@ -767,10 +785,10 @@ impl Context {
         }
         let shell = self.shell_panel() && !floating;
         let rail = shell && self.w.get_on_rail();
-        // These shortcuts belong to the entire notice tab, including its
-        // rail and expanded action rows. A modal has its own footer instead.
+        // Latest and clear apply to the whole tab. Dismiss requires a
+        // selected notification and never falls through to another action.
         if shell && self.panel()?.page.style == Style::Feed {
-            if let Action::Nav(nav @ (Nav::X | Nav::Y)) = event {
+            if let Action::Nav(nav @ (Nav::X | Nav::Y | Nav::Lt)) = event {
                 if self.panel()?.footer(nav).is_some() {
                     return self.page_shortcut(nav, false);
                 }

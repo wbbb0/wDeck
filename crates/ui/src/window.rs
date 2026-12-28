@@ -92,7 +92,16 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     w.set_caption(role.caption().into());
     theme(&w, &appearance);
     status(&w, &indicators);
-    w.on_menu_key(|| dispatch(Action::Nav(Nav::Y)));
+    w.on_menu_key(|| {
+        // The keyboard menu key must never mean "clear notifications".
+        let menu = RT.with(|slot| {
+            slot.try_borrow()
+                .is_ok_and(|rt| rt.as_ref().is_some_and(|rt| rt.c.notice_feed().is_none()))
+        });
+        if menu {
+            dispatch(Action::Nav(Nav::Y));
+        }
+    });
     w.on_open_warnings(|| dispatch(Action::OpenWarnings));
     w.on_action(|s| dispatch(Action::Custom(s.to_string())));
     w.on_word_key(|text, modified, shift, repeat| {

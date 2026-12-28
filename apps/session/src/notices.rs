@@ -899,6 +899,7 @@ mod tests {
         expand(&mut n, &local);
         let page = n.page(true);
         assert_eq!(page.body, "请接入电源或保存游戏");
+        assert_eq!(page.field("notices.close").unwrap().label, "消除");
         assert!(page.field("notices.close").unwrap().footer.is_none());
         assert!(page.field("notices.task").is_none());
         assert!(page.field("notices.action.0").is_none());
@@ -945,10 +946,13 @@ mod tests {
         assert_eq!(page.fields[1].detail, "存档 校验通过");
         assert_eq!(page.fields[1].value, "任务通知");
         assert_eq!(page.fields[1].timestamp.len(), 5);
-        assert_eq!(
-            page.field("notices.clear").unwrap().footer.unwrap().nav,
-            Nav::X
-        );
+        for (key, nav) in [
+            ("notices.dismiss", Nav::X),
+            ("notices.clear", Nav::Y),
+            ("notices.latest", Nav::Lt),
+        ] {
+            assert_eq!(page.field(key).unwrap().footer.unwrap().nav, nav);
+        }
         assert!(page.field("notices.read_all").is_none());
         // Only controls were visible. Merely preparing a feed cannot consume anything.
         n.issued(1, 3);
@@ -1014,12 +1018,11 @@ mod tests {
             1
         );
         n.action(n.serial, &header(&b)).unwrap();
-        assert!(n.page(false).notice_expanded.is_empty());
+        assert_eq!(n.page(false), page);
         expand(&mut n, &a);
-        assert!(n.collapse());
-        assert!(!n.collapse());
         n.action(n.serial, "notices.latest").unwrap();
         let latest = n.page(false);
+        assert_eq!(latest.notice_expanded, header(&a));
         assert_eq!(latest.fields[0].key, header(&c));
         assert_eq!(latest.cursor, header(&c));
         assert!(latest.cursor_request > promoted.cursor_request);
@@ -1195,7 +1198,93 @@ mod tests {
     }
 
     #[test]
-    fn x_clears_the_pressed_snapshot_once_and_never_invokes_or_cancels() {
+    fn x_dismisses_only_the_current_painted_selection() {
+        let mut n = isolated();
+        let open = n.push_local("展开", "");
+        let other = n.push_local("折叠", "");
+        let key = header(&other);
+        expand(&mut n, &open);
+        n.issued(1, 10);
+        assert!(!n.dismiss_selected(1, 10, &key).unwrap());
+        assert!(n.presented(1, 10, &header(&open)));
+        assert!(!n.dismiss_selected(1, 10, &key).unwrap());
+        assert!(n.presented(1, 10, ""));
+        assert!(!n.dismiss_selected(1, 10, &header(&open)).unwrap());
+        assert!(n.presented(1, 10, &key));
+        assert!(!n.dismiss_selected(2, 10, &key).unwrap());
+        assert!(!n.dismiss_selected(1, 9, &key).unwrap());
+        assert!(!n.dismiss_selected(1, 10, &other.id).unwrap());
+        assert!(n.dismiss_selected(1, 10, &key).unwrap());
+        assert!(!n.dismiss_selected(1, 10, &key).unwrap());
+        assert!(!n.contains(&other.id));
+        assert_eq!(n.page(false).notice_expanded, header(&open));
+        n.issued(1, 11);
+        assert!(n.presented(1, 11, &header(&open)));
+        assert!(n.dismiss_selected(1, 11, &header(&open)).unwrap());
+        assert!(n.page(false).fields.is_empty());
+    }
+
+    #[test]
+    fn queued_x_needs_an_uninterrupted_selection_but_y_keeps_the_first_paint() {
+        let mut n = isolated();
+        let a = header(&n.push_local("甲", ""));
+        let b = header(&n.push_local("乙", ""));
+        let paint = Instant::now() - Duration::from_secs(2);
+        let press = paint + Duration::from_millis(10);
+        let later = press + Duration::from_millis(10);
+        n.issued(1, 10);
+        assert!(n.dismiss_target(1, press).is_none());
+        assert!(n.presented_at(1, 10, &a, paint));
+        assert!(n.presented_at(1, 10, &a, later));
+        assert_eq!(n.dismiss_target(1, press), Some((10, a.clone())));
+        assert!(n.dismiss_target(2, press).is_none());
+        assert!(n
+            .dismiss_target(1, Instant::now() + Duration::from_secs(2))
+            .is_none());
+        assert!(n.presented_at(1, 10, &b, later));
+        assert!(n.dismiss_target(1, press).is_none());
+        assert!(n.presented_at(1, 10, &a, later));
+        assert!(n.dismiss_target(1, press).is_none());
+        assert!(n.presented_at(1, 10, "", later));
+        assert!(n.dismiss_target(1, Instant::now()).is_none());
+        assert!(n.clear_snapshot(1, Clear::Pad(press)));
+        assert!(n.history.is_empty());
+    }
+
+    #[test]
+    fn x_rejects_a_replacement_and_waits_for_native_close() {
+        let (mut n, sent) = managed();
+        let item = n.handle(wire(1, "第一版")).unwrap();
+        let key = header(&item);
+        let paint = Instant::now() - Duration::from_secs(2);
+        let press = paint + Duration::from_millis(10);
+        n.issued(1, 10);
+        assert!(n.presented_at(1, 10, &key, paint));
+        assert_eq!(n.dismiss_target(1, press), Some((10, key.clone())));
+        let updated = n.handle(wire(2, "新版")).unwrap();
+        assert_eq!(item.id, updated.id);
+        assert!(n.dismiss_target(1, press).is_none());
+        assert!(!n.dismiss_selected(1, 10, &key).unwrap());
+        n.issued(1, 11);
+        assert!(!n.dismiss_selected(1, 10, &key).unwrap());
+        assert!(!n.dismiss_selected(1, 11, &key).unwrap());
+        assert!(sent.is_empty());
+        assert!(n.presented(1, 11, &key));
+        assert!(n.dismiss_target(1, press).is_none());
+        assert_eq!(n.dismiss_target(1, Instant::now()), Some((11, key.clone())));
+        assert!(n.dismiss_selected(1, 11, &key).unwrap());
+        let command = sent.try_recv().unwrap();
+        assert_eq!(command["command"], "close");
+        assert_eq!(command["generation"], 2);
+        assert!(!n.dismiss_selected(1, 11, &key).unwrap());
+        assert!(sent.is_empty());
+        assert!(n.contains(&item.id));
+        n.handle(result(command["request"].as_u64().unwrap(), true));
+        assert!(!n.contains(&item.id));
+    }
+
+    #[test]
+    fn y_clears_the_pressed_snapshot_once_and_never_invokes_or_cancels() {
         let (mut n, sent) = managed();
         n.push_local("本地", "历史");
         n.push(task_notice("import:fixture"));
@@ -1410,14 +1499,16 @@ mod tests {
     }
 
     #[test]
-    fn x_waits_for_a_pending_invoke_and_close_failure_remains_actionable() {
+    fn y_waits_for_a_pending_invoke_and_close_failure_remains_actionable() {
         let (mut n, sent) = managed();
         let item = n.handle(wire(1, "Native")).unwrap();
         expand(&mut n, &item);
         n.action(n.serial, "notices.action.0").unwrap();
         let invoke = sent.try_recv().unwrap();
         n.issued(1, 7);
-        assert!(n.presented(1, 7, ""));
+        assert!(n.presented(1, 7, &header(&item)));
+        assert!(n.page(false).field("notices.dismiss").unwrap().disabled);
+        assert!(!n.dismiss_selected(1, 7, &header(&item)).unwrap());
         assert!(n.clear_snapshot(1, Clear::Ui(7)));
         assert!(sent.is_empty());
         n.handle(result(invoke["request"].as_u64().unwrap(), true));
@@ -1430,6 +1521,7 @@ mod tests {
         let page = n.page(false);
         assert!(!page.error.is_empty());
         assert!(page.accepts(page.revision, "notices.close", ""));
+        assert!(page.accepts(page.revision, "notices.dismiss", &header(&item)));
         assert!(page.accepts(page.revision, "notices.clear", ""));
         assert!(!n.clear_snapshot(1, Clear::Ui(7)));
         assert!(sent.is_empty());

@@ -1,5 +1,5 @@
 //! One feed shared by both sidebar hosts. Painting a page and accepting its
-//! actions are separate capabilities. Only X may use a superseded snapshot.
+//! actions are separate capabilities. Only clear-all may use a superseded snapshot.
 use super::*;
 
 const HEADER: &str = "notices.open.";
@@ -9,6 +9,7 @@ struct Snapshot {
     revision: u64,
     cutoff: u64,
     painted_at: Option<Instant>,
+    selected_at: Option<Instant>,
     clearable: bool,
 }
 
@@ -91,6 +92,7 @@ impl Notices {
             revision,
             cutoff: self.serial,
             painted_at: None,
+            selected_at: None,
             clearable,
         });
     }
@@ -140,9 +142,13 @@ impl Notices {
             }
             Some(item.arrival)
         };
-        // Selection changes on an already painted page must not move its
-        // first receipt past a queued X. Receipt time is a conservative bound.
-        self.feed.grants[index].painted_at.get_or_insert(now);
+        // Y binds to the first paint. X additionally needs the same selection
+        // throughout the wait, including when the cursor moves away and back.
+        let snapshot = &mut self.feed.grants[index];
+        if snapshot.painted_at.is_none() || self.feed.selected != selected {
+            snapshot.selected_at = Some(now);
+        }
+        snapshot.painted_at.get_or_insert(now);
         self.feed.presented = Some(cutoff);
         self.feed.top.get_or_insert(cutoff);
         self.feed.selected = selected;
@@ -165,15 +171,6 @@ impl Notices {
         self.feed.promoted = Some(arrival);
         self.feed.banner = generation;
         self.feed.expanded = Some(arrival);
-        self.feed.focus(arrival);
-        true
-    }
-
-    pub(crate) fn collapse(&mut self) -> bool {
-        let Some(arrival) = self.feed.expanded.take() else {
-            return false;
-        };
-        self.feed.banner = 0;
         self.feed.focus(arrival);
         true
     }
@@ -240,16 +237,22 @@ impl Notices {
             }
         }
         page.push(
-            Field::new("notices.clear", "清空通知")
+            Field::new("notices.dismiss", "消除")
                 .action()
                 .footer(Nav::X, Emphasis::Normal)
+                .off(self.history.iter().all(Notice::pending)),
+        );
+        page.push(
+            Field::new("notices.clear", "清除全部")
+                .action()
+                .footer(Nav::Y, Emphasis::Normal)
                 .off(!self.can_clear()),
         );
         if self.history.len() > 1 {
             page.push(
                 Field::new("notices.latest", "回到最新")
                     .action()
-                    .footer(Nav::Y, Emphasis::Normal),
+                    .footer(Nav::Lt, Emphasis::Normal),
             );
         }
         page
@@ -274,9 +277,7 @@ impl Notices {
                 .get(id)
                 .ok_or_else(|| anyhow!("这条通知已不在历史中"))?
                 .arrival;
-            if self.feed.expanded == Some(arrival) {
-                self.collapse();
-            } else {
+            if self.feed.expanded != Some(arrival) {
                 self.feed.expanded = Some(arrival);
                 self.feed.banner = 0;
                 self.feed.focus(arrival);
@@ -294,31 +295,72 @@ impl Notices {
                 .ok_or_else(|| anyhow!("通知没有关联任务"))?;
             return Ok(Effect::Task(task.to_owned()));
         }
-        let item = &self.history[index];
-        if let Source::System(native) = &item.source {
-            ensure!(
-                native.pending.is_none() && !native.clear_queued,
-                "正在等待通知来源处理"
-            );
-        }
-        if key == "notices.close" && !item.live_native(self.owned()) {
-            self.remove(index);
+        ensure!(!self.history[index].pending(), "正在等待通知来源处理");
+        if key == "notices.close" {
+            self.dismiss(index)?;
         } else {
-            let action = if key == "notices.close" {
-                None
-            } else {
-                Some(
-                    key.strip_prefix("notices.action.")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .ok_or_else(|| anyhow!("通知操作不可用"))?,
-                )
-            };
-            self.send_native(index, action)?;
+            let action = key
+                .strip_prefix("notices.action.")
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| anyhow!("通知操作不可用"))?;
+            self.send_native(index, Some(action))?;
         }
         Ok(Effect::List)
     }
 
-    /// X is scoped to the last acknowledged paint at press time. Later native
+    fn current_paint(&self, epoch: u64) -> Option<&Snapshot> {
+        self.feed.grants.back().filter(|s| {
+            self.feed.epoch == epoch && s.painted_at.is_some() && s.cutoff == self.serial
+        })
+    }
+
+    // Resolve a queued X only against the still-current painted projection.
+    // Its selection time starts afresh even if a replacement reused the ID.
+    pub(crate) fn dismiss_target(&self, epoch: u64, at: Instant) -> Option<(u64, String)> {
+        let snapshot = self.current_paint(epoch)?;
+        if at > Instant::now() || at < snapshot.selected_at? {
+            return None;
+        }
+        let selected = self.feed.selected?;
+        let item = self.history.iter().find(|n| n.arrival == selected)?;
+        Some((snapshot.revision, format!("{HEADER}{}", item.toast.id)))
+    }
+
+    // X follows the selected card, which can differ from the expanded one.
+    pub(crate) fn dismiss_selected(
+        &mut self,
+        epoch: u64,
+        revision: u64,
+        key: &str,
+    ) -> Result<bool> {
+        if self
+            .current_paint(epoch)
+            .is_none_or(|s| s.revision != revision)
+        {
+            return Ok(false);
+        }
+        let Some(id) = key.strip_prefix(HEADER) else {
+            return Ok(false);
+        };
+        let Some(index) = self.history.iter().position(|item| {
+            self.feed.selected == Some(item.arrival) && item.toast.id == id && !item.pending()
+        }) else {
+            return Ok(false);
+        };
+        self.dismiss(index)?;
+        Ok(true)
+    }
+
+    fn dismiss(&mut self, index: usize) -> Result<()> {
+        if self.history[index].live_native(self.owned()) {
+            self.send_native(index, None)
+        } else {
+            self.remove(index);
+            Ok(())
+        }
+    }
+
+    /// Y is scoped to the last acknowledged paint at press time. Later native
     /// replacements need their own close, even when their public ID matches.
     pub(crate) fn clear_snapshot(&mut self, epoch: u64, source: Clear) -> bool {
         if self.feed.epoch != epoch {
@@ -429,9 +471,13 @@ impl Notices {
 }
 
 impl Notice {
+    fn pending(&self) -> bool {
+        matches!(&self.source, Source::System(n) if n.pending.is_some() || n.clear_queued)
+    }
+
     fn append_actions(&self, page: &mut Page, task_live: bool, owned: bool) {
         page.body.clone_from(&self.toast.body);
-        let mut pending = false;
+        let pending = self.pending();
         match &self.source {
             Source::Task(Some(task)) if task_live => {
                 let label = match task.as_str() {
@@ -444,7 +490,6 @@ impl Notice {
             }
             Source::Local | Source::Task(_) => {}
             Source::System(native) => {
-                pending = native.pending.is_some() || native.clear_queued;
                 if let Some(error) = native.error {
                     page.error = error.to_owned();
                 }
@@ -462,6 +507,6 @@ impl Notice {
                 }
             }
         }
-        page.push(Field::new("notices.close", "移除").action().off(pending));
+        page.push(Field::new("notices.close", "消除").action().off(pending));
     }
 }

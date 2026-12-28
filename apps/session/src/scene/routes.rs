@@ -256,19 +256,22 @@ impl Core {
             };
             self.emit_page(role, event);
         } else if owner.layer == InputLayer::Sidebar
-            && action == Navigation::Options
+            && matches!(action, Navigation::Options | Navigation::Menu)
             && self
                 .focus
                 .active()
                 .is_some_and(|target| target.role == Some(Role::Shell))
             && self.pages.view(Role::Shell) == Some(crate::pages::View::Shelf(ShelfTab::Notices))
         {
-            // A later Navigate(X) would bind to the UI's newest paint.
-            // The press is already admitted for the active sidebar. Use the
-            // common clear grant here, consuming repeats and untimed edges.
+            // Forwarding X/Y would let the UI rebind a queued press to a new
+            // paint. Consume repeats and untimed edges here for both actions.
             if let (InputPhase::Press, Some(at)) = (phase, pressed_at) {
                 self.trace("nav");
-                self.clear_notice_snapshot(notices::Clear::Pad(at), "")?;
+                if action == Navigation::Menu {
+                    self.clear_notice_snapshot(notices::Clear::Pad(at), "")?;
+                } else if let Some((revision, key)) = self.notices.dismiss_target(generation, at) {
+                    self.field(Role::Shell, revision, "notices.dismiss", key)?;
+                }
             }
         } else if pressed {
             self.navigate_current(generation, action)?;

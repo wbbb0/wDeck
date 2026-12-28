@@ -255,6 +255,17 @@ export component Deck inherits Window {
     private property <bool> joining-notice:notice-landing && sidebar-view && active && !modal && !dropdown
         && data.style=="feed" && data.offset==0 && data.lines.length>0 && data.marked==data.lines[0].id;
     private property <float> notice-progress:joining-notice && !Palette.reduced ? sidebar-progress : 1;
+    // Only opening a different card starts a disclosure. The banner already
+    // has a timeline, and text updates to the same notice keep its position.
+    private property <float> notice-target;
+    public function disclose-notice() {
+        // Move one unit from the current phase, even on interruption.
+        root.notice-target=root.notice-phase + (root.notice-phase>0 ? -1 : 1);
+    }
+    private property <float> notice-phase:notice-target;
+    animate notice-phase {duration:Palette.smooth;easing:Curves.surface;}
+    out property <float> notice-disclosure:data.style!="feed" || data.marked=="" || Palette.reduced ? 1
+        : joining-notice ? notice-progress : clamp(1 - abs(notice-phase - notice-target),0,1);
     in property <bool> floating-reader;
     out property <float> notice-width:(Palette.notice-width - 2px)/Palette.u;
     out property <float> notice-view-height:(self.height - 2*Palette.notice-margin - 2px)/Palette.u - 53;
@@ -660,6 +671,7 @@ export component Deck inherits Window {
     }
     if sidebar-view && active && !wide-editor && !floating-reader : Sidebar {
         actions-height:root.sidebar-actions-height;notice-progress:root.notice-progress;
+        notice-disclosure:root.notice-disclosure;
         previous-control:root.previous-control;
         tabs:root.shelf-tabs;power=>{root.action("Power");}
         indicators:root.status-indicators;quiet:root.quiet;

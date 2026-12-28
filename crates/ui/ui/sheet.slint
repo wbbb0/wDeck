@@ -39,15 +39,17 @@ component FeedEntry inherits Rectangle {
     callback pan(string,float);
     callback wheel(float);
     in property <bool> expanded;
-    opacity:touch.pressed && !touch.dragged ? 0.8 : 1;
+    in property <float> disclosure;
+    opacity:!expanded && touch.pressed && !touch.dragged ? 0.8 : 1;
     NoticeContent {
-        data:root.data;selected:root.selected;hovered:touch.has-hover;expanded:root.expanded;
+        data:root.data;selected:root.selected;hovered:touch.has-hover && !root.expanded;
+        expanded:root.expanded;disclosure:root.disclosure;
     }
     touch:=ScrollSurface {
         enabled:root.interactive;input-context:root.input-context;
         surface:"sheet";
         identity:root.data.id;
-        tap=>{root.click(root.data.id);}
+        tap=>{if !root.expanded {root.click(root.data.id);}}
         pan(phase,dy)=>{root.pan(phase,dy);}
         wheel(dx,dy)=>{root.wheel(dy);}
     }
@@ -335,6 +337,8 @@ component DialogButton inherits Rectangle {
     }
 }
 
+struct NoticeGap { id:string, top:float, height:float }
+
 export component Sheet inherits Rectangle {
     in property <SheetData> data;
     in property <bool> focus-active:true;
@@ -357,18 +361,25 @@ export component Sheet inherits Rectangle {
     out property <bool> has-focus-target:pointing;
     private property <length> cell:(list.width + root.gap)/max(1,root.target.columns);
     private property <length> outset:(root.data.binding ? 3 : 4)*Palette.u;
-    private property <length> ring-left:(data.binding ? target.left*Palette.u : target.column*cell) - outset;
-    private property <length> ring-top:target.top*Palette.u - outset;
+    private property <length> ring-inset:notice-inset(target.top)*reveal;
+    private property <length> ring-left:(data.binding ? target.left*Palette.u : target.column*cell) - outset + ring-inset;
+    // Start on the selected card and land on its first action on the very
+    // same frame that the gap reaches its final size.
+    private property <float> from-card:notice-inset(target.top)>0px ? 1 - reveal : 0;
+    private property <length> ring-top:(target.top - from-card*(target.top - open-gap.top + data.row-height))*Palette.u
+        + notice-shift(target.top) - outset;
     out property <length> focus-x:canvas.x + body.x + list.x + ring-left;
-    out property <length> focus-y:canvas.y + (header-focus ? pad - outset : viewport.y + ring-top - data.scroll*Palette.u);
-    out property <length> focus-width:(data.binding ? target.width*Palette.u : cell - gap) + 2*outset;
-    out property <length> focus-height:(header-focus ? data.fixed - data.pad : target.height>0 ? target.height : data.row-height)*Palette.u + 2*outset;
+    out property <length> focus-y:canvas.y + (header-focus ? pad - outset : viewport.y + ring-top
+        - (reveal<1 ? scroll.offset-y : data.scroll*Palette.u));
+    out property <length> focus-width:(data.binding ? target.width*Palette.u : cell - gap) + 2*(outset - ring-inset);
+    out property <length> focus-height:(header-focus ? data.fixed - data.pad : target.height>0
+        ? target.height + from-card*(data.row-height - target.height) : data.row-height)*Palette.u + 2*outset;
     private property <length> control-card-radius:12*Palette.u;
     pure function is-control-card(kind:string) -> bool {
         return self.control-center && kind!="range";
     }
     out property <length> focus-radius:header-focus || is-control-card(target.kind)
-        ? control-card-radius + outset : (data.binding ? 12 : feed ? 15 : compact ? 13 : tile ? 20 : 16)*Palette.u;
+        ? control-card-radius + outset : (data.binding ? 12 : feed && ring-inset==0px ? 15 : compact ? 13 + 2*from-card : tile ? 20 : 16)*Palette.u;
     in property <bool> compact;
     in property <bool> dropdown;
     in property <string> scroll-surface:"sheet";
@@ -378,6 +389,31 @@ export component Sheet inherits Rectangle {
     in property <bool> reader: data.style=="reader";
     in property <bool> feed: data.style=="feed";
     in property <float> notice-progress:1;
+    // Rows are virtualized. Track the single gap by notice identity so a
+    // recycled delegate never animates from an unrelated notification.
+    private property <NoticeGap> open-gap: {
+        id:feed ? data.marked : "", top:data.notice-body-top, height:data.notice-extra,
+    };
+    private property <NoticeGap> last-gap;
+    private property <NoticeGap> closing-gap;
+    in property <float> reveal:1;
+    changed open-gap => {
+        if root.open-gap.id!=root.last-gap.id {
+            root.closing-gap=root.last-gap;
+        }
+        root.last-gap=root.open-gap;
+    }
+    pure function notice-inset(top:float) -> length {
+        return root.feed && root.open-gap.id!="" && top>=root.open-gap.top
+            && top<root.open-gap.top + root.open-gap.height ? 12*Palette.u : 0px;
+    }
+    pure function notice-shift(top:float) -> length {
+        if !root.feed || root.reveal>=1 || root.notice-progress<1 { return 0px; }
+        let added = top>=root.open-gap.top + root.open-gap.height ? root.open-gap.height : 0;
+        let flat = root.notice-inset(top)>0px ? root.open-gap.top : top - added;
+        let removed = flat>=root.closing-gap.top ? root.closing-gap.height : 0;
+        return (removed - added)*(1 - root.reveal)*Palette.u;
+    }
     in property <bool> appearance: data.style=="appearance";
     in property <bool> steps: data.steps.length>0;
     callback pan(string,float);
@@ -502,17 +538,23 @@ export component Sheet inherits Rectangle {
                             border-radius:self.width*0.24;clip:true;
                             Rectangle {y:(root.data.row-height + 21)*Palette.u;height:1.5*Palette.u;background:Palette.line;}
                         }
-                        if root.feed && root.data.notice-body-height>0 : NoticeBody {
-                            x:0px;y:root.data.notice-body-top*Palette.u;width:list.width;
-                            content:root.data.body;reveal:root.notice-progress;
+                        if root.feed && root.data.notice-body-height>0 : Rectangle {
+                            x:0px;y:root.data.notice-body-top*Palette.u + root.notice-shift(root.data.notice-body-top);
+                            width:list.width;clip:true;
+                            height:root.data.notice-body-height*root.reveal*Palette.u;
+                            NoticeBody {x:0px;y:0px;width:parent.width;content:root.data.body;reveal:root.reveal;}
                         }
                         for entry[i] in root.data.lines : Rectangle {
+                            property <length> inset:root.notice-inset(entry.top);
                             x:root.data.binding ? entry.left*Palette.u : entry.column*(self.width + root.gap)
-                                + (root.control-center ? root.expansion*(entry.column==0 ? -1 : 1)*list.width : 0px);
+                                + (root.control-center ? root.expansion*(entry.column==0 ? -1 : 1)*list.width : 0px) + self.inset;
                             visible:!root.control-center || root.expansion==0 || entry.id!=root.origin.id;
-                            y:entry.top*Palette.u;
-                            width:root.data.binding ? entry.width*Palette.u : (list.width + root.gap)/max(1,entry.columns) - root.gap;
-                            height:(entry.height>0 ? entry.height : root.data.row-height)*Palette.u;
+                            y:entry.top*Palette.u + root.notice-shift(entry.top)
+                                - (self.inset>0px ? (entry.top - root.open-gap.top)*(1 - root.reveal)*Palette.u : 0px);
+                            width:root.data.binding ? entry.width*Palette.u : (list.width + root.gap)/max(1,entry.columns) - root.gap - 2*self.inset;
+                            property <length> row-height:(entry.height>0 ? entry.height : root.data.row-height)*Palette.u;
+                            height:self.inset>0px ? self.row-height*root.reveal : self.row-height;
+                            clip:self.inset>0px && root.reveal<1;
                             property <bool> search:root.data.source>0 && root.data.rail.length==root.data.offset+i && entry.kind=="action" && entry.primary;
                             property <bool> metadata:root.data.tabs && root.data.step==1 && (entry.kind=="text" || entry.kind=="choice");
                             property <bool> picture:root.data.tabs && root.data.step==2 && entry.kind=="image";
@@ -522,13 +564,13 @@ export component Sheet inherits Rectangle {
                                 text:entry.section;color:Palette.subtle;font-size:13*Palette.u;font-weight:650;
                             }
                             // A moving banner owns the first header until it arrives.
-                            // The body and action rows already occupy their final geometry.
                             property <bool> notice:root.feed && entry.kind=="notice";
-                            opacity:root.feed && !notice ? root.notice-progress : 1;
+                            opacity:self.inset>0px ? root.reveal : 1;
                             if notice && (i + root.data.offset!=0 || root.notice-progress>=1) : FeedEntry {
                                 width:parent.width;height:parent.height;
                                 expanded:entry.id==root.data.marked;
-                                interactive:root.interactive;input-context:root.input-context;
+                                disclosure:self.expanded ? root.reveal : entry.id==root.closing-gap.id ? 1 - root.reveal : 0;
+                                interactive:root.interactive && root.reveal>=1;input-context:root.input-context;
                                 data:entry;selected:root.focus-active && i + root.data.offset==root.data.focus;
                                 pan(phase,dy)=>{root.pan(phase,dy);} wheel(amount)=>{root.wheel(amount);}
                                 click(key)=>{root.click(key);}
@@ -576,8 +618,8 @@ export component Sheet inherits Rectangle {
                                 pan(phase,dy)=>{root.pan(phase,dy);}wheel(dy)=>{root.wheel(dy);}
                             }
                             if !search && !metadata && !picture && !preview && !root.data.binding && !notice && !root.is-control-card(entry.kind) : ItemRow {
-                                width:parent.width;height:parent.height;
-                                interactive:root.interactive;input-context:root.input-context;
+                                y:0px;width:parent.width;height:parent.row-height;
+                                interactive:root.interactive && root.reveal>=1;input-context:root.input-context;
                                 data:entry; selected:root.focus-active && i + root.data.offset==root.data.focus;
                                 adjusting:self.selected && root.data.editing;
                                 tile:root.tile;tile-color:root.appearance && entry.kind=="color";

@@ -2990,8 +2990,8 @@ def exercise_notices(app, out, tmp):
             for k in keys:
                 send(link, {"Navigate": k})
 
-        def field(rev, name):
-            expect({"Field": dict(revision=rev, key=name, value="")})
+        def field(rev, name, value=""):
+            expect({"Field": dict(revision=rev, key=name, value=value)})
 
         def snap(name):
             time.sleep(.24)
@@ -3022,9 +3022,11 @@ def exercise_notices(app, out, tmp):
         def shortcut(key, label, button="x"):
             return dict(base, key=key, label=label, footer=dict(nav=button, emphasis="Normal"))
 
-        clear = shortcut("notices.clear", "清空通知")
-        latest = shortcut("notices.latest", "回到最新", "y")
-        page["fields"] = entries + [clear, latest]
+        dismiss = shortcut("notices.dismiss", "消除")
+        clear = shortcut("notices.clear", "清除全部", "y")
+        latest = shortcut("notices.latest", "回到最新", "lt")
+        shortcuts = [dismiss, clear, latest]
+        page["fields"] = entries + shortcuts
         show(dict(page, revision=29, fields=[], note="暂无通知"))
         presented(29, "")
         show(page)
@@ -3038,21 +3040,30 @@ def exercise_notices(app, out, tmp):
         nav("a")
         field(30, header(1))
         nav("x", "x")
+        field(30, "notices.dismiss", header(1))
+        fence()
+        nav("lt")
+        field(30, "notices.latest")
+        nav("y", "y")
         field(30, "notices.clear")
         fence()
-        nav("y")
-        field(30, "notices.latest")
         # A new projection starts a new clear snapshot. Keep the touch
-        # target on the regular compact Footer even without a key badge.
+        # targets on the compact footer and verify their separate actions.
         show(dict(page, revision=31))
         presented(31, header(1))
+        key("Menu", "shift+F10")
+        fence()
         xd("mousemove", 865, 685, "click", 1)
+        field(31, "notices.dismiss", header(1))
+        xd("mousemove", 980, 685, "click", 1)
         field(31, "notices.clear")
         nav("left")
         presented(31, "")
         show(dict(page, revision=32))
         presented(32, "")
         nav("x", "x")
+        fence()  # No single target on the tab.
+        nav("y", "y")
         field(32, "notices.clear")
         fence()
         nav("right")
@@ -3177,10 +3188,10 @@ def exercise_notices(app, out, tmp):
         fence()
         send(link, {"Toast": None})
         action = dict(base, key="notices.task", label="查看导入任务")
-        remove = dict(base, key="notices.close", label="移除")
+        remove = dict(base, key="notices.close", label="消除")
         expanded = dict(page, revision=39, cursor=header(0), cursor_request=1,
                         notice_expanded=header(0), notice_banner=7, body=toast["body"],
-                        fields=[entries[0], action, remove] + entries[1:] + [clear, latest])
+                        fields=[entries[0], action, remove] + entries[1:] + shortcuts)
         before = len(receipts)
         show(expanded)
         assert len(receipts) == before, "a hidden projection was acknowledged"
@@ -3189,11 +3200,15 @@ def exercise_notices(app, out, tmp):
         landed = snap("expanded")
         assert landed.getpixel((920, 340)) != landed.getpixel((0, 0)), "missing expanded shelf"
         assert landed.getpixel((852, 210)) == landed.getpixel((835, 210)), "body differs from shelf"
-        nav("down", "a")
+        xd("mousemove", 1000, 113, "click", 1)
+        fence()  # The expanded title cannot take focus or collapse.
+        nav("a")
         field(39, "notices.task")
         nav("down", "a")
         field(39, "notices.close")
         nav("x", "x")
+        field(39, "notices.dismiss", header(0))
+        nav("y", "y")
         field(39, "notices.clear")
         fence()
         nav("b")
@@ -3207,7 +3222,7 @@ def exercise_notices(app, out, tmp):
         history = entries + [dict(base, key=header(i), label=f"通知 {i}") for i in range(5, 192)]
         long = dict(expanded, revision=41, notice_banner=0, cursor_request=3,
                     body="逐项检查游戏目录，保留原有存档。\n" * 100,
-                    fields=[history[0]] + actions + [remove] + history[1:] + [clear, latest])
+                    fields=[history[0]] + actions + [remove] + history[1:] + shortcuts)
         show(long)
         presented(41, header(0))
         top = snap("accordion-top")
@@ -3216,25 +3231,25 @@ def exercise_notices(app, out, tmp):
         middle = snap("accordion-middle")
         region = (885, 98, 1230, 520)
         assert top.crop(region).tobytes() != middle.crop(region).tobytes()
-        nav("lt", "a")
-        field(41, header(0))
+        nav("lt")
+        field(41, "notices.latest")
         # Updating the body and appending a new arrival must preserve the
         # selected native action, even when all twelve actions are present.
         short = dict(long, revision=42, body="操作失败，请重试。", error="通知来源暂不可用")
         show(short)
         presented(42, header(0))
-        nav(*(["down"] * 12), "a")
+        nav(*(["down"] * 11), "a")
         field(42, "notices.action.11")
-        show(dict(short, revision=43, fields=short["fields"][:-2] + [
-            dict(base, key=header(192), label="新到通知"), clear, latest]))
-        presented(43, "")
+        show(dict(short, revision=43, fields=short["fields"][:-len(shortcuts)] + [
+            dict(base, key=header(192), label="新到通知")] + shortcuts))
+        presented(43, header(0))
         nav("a")
         field(43, "notices.action.11")
         # Operating a real dialog must suppress the feed shortcuts.
         modal = dict(page, id="confirm", revision=44, style="Dialog",
                      fields=[dict(base, key="ok", label="确认")])
         show(modal)
-        nav("x", "b")
+        nav("x", "y", "lt", "b")
         expect("Back")
         fence()
         send(link, {"Theme": dict(light=True, reduced=True)})
@@ -3253,6 +3268,41 @@ def exercise_notices(app, out, tmp):
         nav("b")
         expect("Back")
 
+    # Ordinary expansion has its own motion even with no banner transfer.
+    with client(app, "shell", tmp) as (link, _):
+        link.settimeout(4)
+        send(link, {"Tabs": {"tab": "notices"}})
+        show(dict(page, revision=47, cursor=header(0), cursor_request=5))
+        presented(47, header(0))
+        snap("card")
+        nav("a")
+        field(47, header(0))
+        started = time.monotonic()
+        show(dict(expanded, revision=48, cursor_request=6, notice_banner=0))
+        presented(48, header(0))
+        if time.monotonic() - started < .10:
+            nav("a")
+            fence()  # A second press cannot invoke a still-revealing operation.
+        frames = []
+        while time.monotonic() - started < .36:
+            frame = ImageGrab.grab().convert("RGB")
+            frames.append(frame.crop((838, 62, 900, 436)).tobytes())
+            time.sleep(.009)
+        assert len(set(frames)) >= 3, "missing intermediate disclosure frames"
+        snap("inline")
+        nav("a")
+        field(48, "notices.task")
+        nav("down", "down", "a")
+        field(48, header(1))
+        show(dict(page, revision=49, cursor=header(1), cursor_request=7,
+                  notice_expanded=header(1), fields=entries[:2] + [remove] + entries[2:] + shortcuts))
+        presented(49, header(1))
+        snap("swapped")
+        nav("a")
+        field(49, "notices.close")
+        nav("b")
+        expect("Back")
+
     with client(app.with_name("wdeck-switcher"), "switcher", tmp) as (link, _):
         send(link, {"Theme": dict(reduced=True)})
         send(link, {"Toast": toast})
@@ -3266,6 +3316,8 @@ def exercise_notices(app, out, tmp):
         assert actual["generation"] == 2
         assert actual["command"] == {"NoticePresented": dict(revision=39, key=header(0))}, actual
         send(link, {"Navigate": "x"})
+        assert read(link)["command"] == {"Field": dict(revision=39, key="notices.dismiss", value=header(0))}
+        send(link, {"Navigate": "y"})
         assert read(link)["command"] == {"Field": dict(revision=39, key="notices.clear", value="")}
         screenshot(out, "notice-nested-expanded")
         # A global warning survives clearing history and is still a real row.

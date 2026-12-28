@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires isolated X11 and built Home"]
-    fn notice_grants_follow_the_painted_host_and_current_expanded_row() -> Result<()> {
+    fn sidebar_actor_notice_grants_follow_the_painted_host_and_selected_row() -> Result<()> {
         ensure!(enabled("WD_ISOLATED"), "isolated checks only");
         let temp = tempfile::tempdir()?;
         let (tx, _signals) = crossbeam_channel::unbounded();
@@ -145,8 +145,11 @@ mod tests {
         assert_eq!(core.pages.permits[&shell].wire.notice_expanded, second);
         core.field(shell, revision, "notices.close", String::new())?;
         assert!(core.notices.contains(&b.id));
-        core.back(shell)?;
-        assert!(core.pages.permits[&shell].wire.notice_expanded.is_empty());
+        let expanded = core.pages.permits[&shell].wire.revision;
+        core.field(shell, expanded, &second, String::new())?;
+        assert_eq!(core.pages.permits[&shell].wire.notice_expanded, second);
+        core.field(shell, expanded, "notices.dismiss", first.clone())?;
+        assert!(core.notices.contains(&a.id));
 
         let grid = Scene {
             base,
@@ -161,6 +164,9 @@ mod tests {
         assert!(core.notices.page(false).field(&second).unwrap().notice_new);
         core.notice_presented(Role::Switcher, 9, nested, second.clone());
         assert!(!core.notices.page(false).field(&second).unwrap().notice_new);
+        core.field(shell, nested, "notices.dismiss", first.clone())?;
+        core.field(shell, expanded, "notices.dismiss", second.clone())?;
+        assert!(core.notices.contains(&b.id));
         core.field(shell, revision, "notices.clear", String::new())?;
         core.field(shell, nested, "notices.clear", "invalid".into())?;
         assert!(core.notices.contains(&a.id));
@@ -173,7 +179,7 @@ mod tests {
         core.notice_shelf_closed();
         assert!(core.notices.page(false).fields[0].notice_new);
 
-        // A physical X can wait on the controller channel while both a
+        // A physical Y can wait on the controller channel while both a
         // notification and the nested host's next paint reach Session.
         core.focus.epoch += 1;
         let generation = core.focus.epoch;
@@ -191,26 +197,50 @@ mod tests {
         let newer = core.pages.permits[&shell].wire.revision;
         assert_ne!(drawn, newer);
         core.notice_presented(Role::Switcher, generation, newer, String::new());
-        let edge = |phase, pressed_at| InputEvent::Routed {
+        let edge = |action, phase, pressed_at| InputEvent::Routed {
             generation,
             owner: InputOwner {
                 layer: InputLayer::Sidebar,
                 instance: generation,
             },
-            action: RoutedAction::Navigation(Navigation::Options),
+            action: RoutedAction::Navigation(action),
             phase,
             pressed_at,
         };
-        core.input(edge(InputPhase::Press, None))?;
-        core.input(edge(InputPhase::Release, None))?;
+        let dismiss = |phase, at| edge(Navigation::Options, phase, at);
+        core.input(dismiss(InputPhase::Press, Some(Instant::now())))?;
+        core.input(dismiss(InputPhase::Release, None))?;
+        let clear = |phase, at| edge(Navigation::Menu, phase, at);
+        core.input(clear(InputPhase::Press, None))?;
+        core.input(clear(InputPhase::Release, None))?;
         assert!(core.notices.contains(&late.id));
-        core.input(edge(InputPhase::Press, Some(pressed)))?;
+        core.input(clear(InputPhase::Press, Some(pressed)))?;
         assert!(!core.notices.contains(&late.id));
         let remaining = core.pages.permits[&shell].wire.revision;
         core.notice_presented(Role::Switcher, generation, remaining, String::new());
-        core.input(edge(InputPhase::Repeat, Some(Instant::now())))?;
-        core.input(edge(InputPhase::Release, None))?;
+        core.input(clear(InputPhase::Repeat, Some(Instant::now())))?;
+        core.input(clear(InputPhase::Release, None))?;
         assert!(core.notices.contains(&latest.id));
+        let key = format!("notices.open.{}", latest.id);
+        core.notice_presented(Role::Switcher, generation, remaining, key);
+        core.input(dismiss(InputPhase::Press, None))?;
+        core.input(dismiss(InputPhase::Release, None))?;
+        core.input(dismiss(InputPhase::Press, Some(pressed)))?;
+        core.input(dismiss(InputPhase::Release, None))?;
+        assert!(core.notices.contains(&latest.id));
+        core.input(dismiss(InputPhase::Press, Some(Instant::now())))?;
+        assert!(!core.notices.contains(&latest.id));
+
+        let fresh = core.notices.push_local("戊", "按住 X 时到达");
+        core.update_notices()?;
+        let revision = core.pages.permits[&shell].wire.revision;
+        let key = format!("notices.open.{}", fresh.id);
+        core.notice_presented(Role::Switcher, generation, revision, key.clone());
+        core.input(dismiss(InputPhase::Repeat, Some(Instant::now())))?;
+        core.input(dismiss(InputPhase::Release, None))?;
+        assert!(core.notices.contains(&fresh.id));
+        core.field(shell, revision, "notices.dismiss", key)?;
+        assert!(!core.notices.contains(&fresh.id));
         Ok(())
     }
 }

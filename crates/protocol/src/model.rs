@@ -756,7 +756,7 @@ impl Field {
     pub fn footer(mut self, nav: Nav, emphasis: Emphasis) -> Self {
         debug_assert!(matches!(
             nav,
-            Nav::B | Nav::X | Nav::Y | Nav::Lb | Nav::Rb | Nav::Select
+            Nav::B | Nav::X | Nav::Y | Nav::Lb | Nav::Rb | Nav::Lt | Nav::Select
         ));
         debug_assert!(matches!(self.control, Control::Action));
         self.footer = Some(FooterAction {
@@ -1279,8 +1279,8 @@ pub struct Page {
     pub fields: Vec<Field>,
     /// Feed header key ("notices.open.<id>") or empty. Body/error belong
     /// to this header. Its action fields follow it in the same scroll area:
-    /// notices.task, notices.action.<index>, notices.close. X always invokes
-    /// the notices.clear footer, Y the notices.latest footer.
+    /// notices.task, notices.action.<index>, notices.close. X dismisses the
+    /// selected notice, Y clears the painted feed, LT locates the latest.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notice_expanded: String,
     /// Exact Toast generation for an explicit banner-to-feed transfer, or 0.
@@ -1570,6 +1570,19 @@ impl Page {
                 == 1
     }
     pub fn accepts(&self, revision: u64, key: &str, value: &str) -> bool {
+        if key == "notices.dismiss" {
+            return self.revision == revision
+                && self.style == Style::Feed
+                && self.field(key).is_some_and(|f| {
+                    f.footer.is_some_and(|footer| footer.nav == Nav::X) && f.checked("")
+                })
+                && value
+                    .strip_prefix("notices.open.")
+                    .is_some_and(|id| !id.is_empty())
+                && self.field(value).is_some_and(|f| {
+                    f.footer.is_none() && matches!(f.control, Control::Action) && f.checked("")
+                });
+        }
         self.revision == revision
             && (self
                 .field(key)
@@ -1725,6 +1738,26 @@ impl Pick {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dismiss_needs_a_current_notification_header() {
+        let key = "notices.dismiss";
+        let header = "notices.open.42";
+        let mut page = Page::new("rail.notices", "").style(Style::Feed).fields([
+            Field::new(header, "").action(),
+            Field::new("notices.close", "").action(),
+            Field::new(key, "")
+                .action()
+                .footer(Nav::X, Emphasis::Normal),
+        ]);
+        assert!(page.accepts(page.revision, key, header));
+        for invalid in ["", "notices.open.41", "notices.close", key] {
+            assert!(!page.accepts(page.revision, key, invalid));
+        }
+        assert!(!page.accepts(page.revision + 1, key, header));
+        page.fields[0].disabled = true;
+        assert!(!page.accepts(page.revision, key, header));
+    }
 
     #[test]
     fn edit_generation_is_optional_and_separates_identical_text_fields() {

@@ -35,7 +35,7 @@ export global Palette {
 // while cross-fades start and end at rest. All three stop at the target.
 export global Curves {
     out property <easing> navigation: cubic-bezier(0.22, 0.65, 0.25, 1);
-    out property <easing> surface: cubic-bezier(0.2, 0.1, 0.1, 1);
+    out property <easing> surface: cubic-bezier(0.32, 0.14, 0.25, 1);
     out property <easing> fade: cubic-bezier(0.32, 0, 0.24, 1);
 }
 
@@ -92,7 +92,7 @@ export struct SheetData {
     scroll: float, extent: float, ease: bool, row-height: float, gap: float, pad: float, head: float, foot: float,
     image: image, logo: image, lines: [Line], focus: int, offset: int, total: int, steps: [string], step: int, tabs: bool, editing: bool,
     marked: string, binding: bool,
-    notice-body-top: float, notice-body-height: float,
+    notice-body-top: float, notice-body-height: float, notice-extra: float,
     mouse-left: float, mouse-top: float, mouse-width: float, mouse-height: float,
 }
 

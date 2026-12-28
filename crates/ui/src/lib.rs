@@ -2091,9 +2091,19 @@ impl Runtime {
                         }
                     }
                 }
-                for nav in [Nav::B, Nav::Select, Nav::Lb, Nav::Rb, Nav::X, Nav::Y] {
+                for nav in [
+                    Nav::B,
+                    Nav::Select,
+                    Nav::Lb,
+                    Nav::Rb,
+                    Nav::X,
+                    Nav::Y,
+                    Nav::Lt,
+                ] {
                     if p.has_buttons() && matches!(nav, Nav::B | Nav::Y)
                         || compact && !p.sidebar_hint(nav)
+                        || nav == Nav::Lt && p.page.style != Style::Feed
+                        || nav == Nav::X && p.page.style == Style::Feed && !c.can_dismiss_notice()
                     {
                         continue;
                     }

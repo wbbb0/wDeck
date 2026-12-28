@@ -1102,9 +1102,6 @@ impl Core {
             Some(View::Updates(updater::Screen::Hub)) if role == UPDATES => {
                 self.return_from_management(role)
             }
-            Some(View::Shelf(ShelfTab::Notices)) if self.notices.collapse() => {
-                self.render_page(role)
-            }
             Some(View::Proxy) if self.pages.proxy.back() => self.render_page(role),
             Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. }) => {
                 ensure!(role == LAYOUTS, "layout host required");
@@ -2026,6 +2023,15 @@ impl Core {
             }
             View::Shelf(ShelfTab::Notices) if key == warnings::OPEN => {
                 self.open(r, Route::Warnings)
+            }
+            View::Shelf(ShelfTab::Notices) if key == "notices.dismiss" => {
+                if self
+                    .notices
+                    .dismiss_selected(self.focus.epoch, revision, &value)?
+                {
+                    self.update_notices()?;
+                }
+                Ok(())
             }
             View::Warnings => {
                 if key == warnings::SWITCHER && self.monitor.warnings.visible() {

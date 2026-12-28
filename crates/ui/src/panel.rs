@@ -422,6 +422,7 @@ impl Panel {
             metrics.notice_body_height = self.flow.metrics.notice_body_height;
         }
         self.flow.build(&page, metrics);
+        self.index = self.flow.notice_target(self.index);
         if let Some(offset) = anchor {
             self.restore_anchor(offset);
         }
@@ -523,14 +524,20 @@ impl Panel {
     }
 
     pub fn field(&self) -> Option<&Field> {
-        if self.button.is_some() || self.flow.reading() || self.flow.hidden_header(self.index) {
+        if self.button.is_some()
+            || self.flow.reading()
+            || self.flow.hidden_notice_target(self.index)
+        {
             return None;
         }
         self.page.fields.get(self.index)
     }
     pub fn locate(&mut self, key: &str) -> bool {
         if let Some(i) = self.page.fields.iter().position(|f| f.key == key) {
-            self.flow.follow_focus();
+            if self.flow.notice_header(i) {
+                return false;
+            }
+            self.flow.follow_row(i);
             self.button = None;
             self.index = i;
             if let Some(order) = &mut self.order {
@@ -559,8 +566,8 @@ impl Panel {
         if self.flow.read_step(self.index, nav) {
             return true;
         }
-        self.flow.follow_focus();
         if self.has_buttons() {
+            self.flow.follow_focus();
             if let Some(old) = self.button {
                 match nav {
                     Nav::Up | Nav::Lt if !self.page.fields.is_empty() => {
@@ -584,6 +591,11 @@ impl Panel {
         }
         let old = self.index;
         self.index = self.flow.target(old, nav);
+        if nav == Nav::Up && self.index < old {
+            self.flow.follow_row(self.index);
+        } else if self.index != old || nav == Nav::Lt || self.page.style != Style::Feed {
+            self.flow.follow_focus();
+        }
         self.index != old
     }
     pub(crate) fn render(
@@ -879,13 +891,14 @@ impl Panel {
             marked: p.notice_expanded.as_str().into(),
             notice_body_top: self.flow.notice_body_top(),
             notice_body_height: metrics.notice_body_height,
+            notice_extra: self.flow.notice_extra(),
             image: cache.get(&p.art, Size::Detail),
             logo: cache.get(&p.logo, Size::Detail),
             total: p.fields.len() as i32,
             focus: if focus
                 && self.button.is_none()
                 && !self.flow.reading()
-                && !self.flow.hidden_header(self.index)
+                && !self.flow.hidden_notice_target(self.index)
             {
                 self.index as i32
             } else {
@@ -981,6 +994,46 @@ fn image_line(f: &Field, cache: &mut Cache, image_size: Size) -> Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returning_to_the_first_notice_action_preserves_the_end_of_a_long_body() {
+        let mut page = Page::new("rail.notices", "").style(Style::Feed);
+        page.notice_expanded = "notices.open.a".into();
+        page.push(Field::new(&page.notice_expanded, "").action());
+        page.push(Field::new("notices.action.0", "").action());
+        page.push(Field::new("notices.close", "").action());
+        let mut panel = Panel::new(page);
+        let mut metrics = Metrics::new(&panel.page, 337., true, true);
+        metrics.notice_body_height = 2200.;
+        panel.flow.build(&panel.page, metrics);
+        let reveal = |panel: &mut Panel| {
+            panel.flow.reveal(panel.index, &mut panel.offset, 380.);
+        };
+        reveal(&mut panel);
+        assert!(panel.field().is_none());
+        for _ in 0..10 {
+            if panel.field().is_some() {
+                break;
+            }
+            assert!(panel.step(Nav::Rt));
+            reveal(&mut panel);
+        }
+        assert_eq!(panel.field().unwrap().key, "notices.action.0");
+        assert!(panel.step(Nav::Down));
+        reveal(&mut panel);
+        assert_eq!(panel.field().unwrap().key, "notices.close");
+        let end = panel.flow.scroll;
+        assert!(panel.step(Nav::Up));
+        reveal(&mut panel);
+        assert_eq!(panel.flow.scroll, end);
+        assert_eq!(panel.field().unwrap().key, "notices.action.0");
+        assert!(panel.locate("notices.action.0"));
+        reveal(&mut panel);
+        assert_eq!(panel.flow.scroll, end);
+        assert!(panel.step(Nav::Up));
+        reveal(&mut panel);
+        assert!(panel.flow.scroll < end && panel.flow.scroll > 0.);
+    }
 
     #[test]
     fn progress_without_a_total_uses_an_activity_meter() {

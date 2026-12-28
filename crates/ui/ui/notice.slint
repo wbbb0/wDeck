@@ -8,13 +8,15 @@ export component NoticeContent inherits Rectangle {
     in property <bool> hovered;
     in property <bool> expanded;
     in property <float> prompt;
+    in property <float> disclosure: expanded ? 1 - prompt : 0;
+    private property <bool> show-new:data.notice-new && !selected && !expanded;
     private property <length> inset:(13 + 19*prompt)*Palette.u;
     private property <length> text-width:max(1px,self.width - inset - (13 + 45*prompt)*Palette.u);
     clip:true;
-    background:expanded ? Palette.raised.mix(Palette.paper,prompt*100%) : Palette.raised;
-    if selected || hovered : Rectangle {background:Palette.pick;opacity:1 - root.prompt;}
-    border-radius:14*Palette.u*prompt;
-    border-width:prompt*1px;border-color:Palette.line;
+    background:Palette.raised.mix(Palette.paper, (1 - disclosure)*100%);
+    if selected || hovered : Rectangle {background:Palette.pick;opacity:(1 - root.prompt)*(1 - root.disclosure);}
+    border-radius:(11 + 3*prompt)*Palette.u*(1 - disclosure);
+    border-width:(1 - disclosure)*1px;border-color:Palette.line;
     if prompt>0 : Rectangle {
         opacity:root.prompt;
         Rectangle {x:14*Palette.u;y:16*Palette.u;width:3*Palette.u;height:parent.height - 2*self.y;background:Palette.accent;border-radius:3*Palette.u;}
@@ -27,12 +29,12 @@ export component NoticeContent inherits Rectangle {
     if prompt<1 : Rectangle {
         y:-19*root.prompt*Palette.u;
         opacity:1 - root.prompt;
-        if root.data.notice-new && !root.selected : Glyph {
+        if root.show-new : Glyph {
             x:12*Palette.u;y:10*Palette.u;width:15*Palette.u;kind:"bell";
             accessible-role:image;accessible-label:"新通知";
         }
         Label {
-            x:(root.data.notice-new && !root.selected ? 32 : 13)*Palette.u;y:8*Palette.u;
+            x:(root.show-new ? 32 : 13)*Palette.u;y:8*Palette.u;
             height:20*Palette.u;width:parent.width - self.x - 64*Palette.u;
             text:root.data.value;font-size:11.5*Palette.u;color:Palette.subtle;
         }
@@ -44,13 +46,13 @@ export component NoticeContent inherits Rectangle {
     Label {
         x:root.inset;y:(29 - 17*root.prompt)*Palette.u;width:root.text-width;
         height:(root.data.note=="" ? 49 - 23*root.prompt
-            : root.expanded ? 23 + 26*max(0,1 - 2*root.prompt) : 23)*Palette.u;
+            : 23 + 26*min(root.disclosure,max(0,1 - 2*root.prompt)))*Palette.u;
         font-size:(15 + root.prompt)*Palette.u;font-weight:700;text:root.data.title;
-        wrap:root.data.note=="" || (root.expanded && root.prompt<0.5) ? word-wrap : no-wrap;
+        wrap:root.data.note=="" || root.disclosure>0.5 ? word-wrap : no-wrap;
     }
-    if data.note!="" && (!expanded || prompt>0) : Label {
+    if data.note!="" && disclosure<1 : Label {
         x:root.inset;y:(54 - 19*root.prompt)*Palette.u;width:root.text-width;
-        height:(22 + 23*root.prompt)*Palette.u;opacity:root.expanded ? max(0,2*root.prompt - 1) : 1;
+        height:(22 + 23*root.prompt)*Palette.u;opacity:max(0,1 - 2*root.disclosure);
         font-size:13*Palette.u;color:Palette.subtle;text:root.data.note;wrap:word-wrap;
     }
 }

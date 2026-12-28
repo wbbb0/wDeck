@@ -8,13 +8,32 @@ pub(super) fn header(key: &str) -> bool {
     key.strip_prefix(HEADER).is_some_and(|id| !id.is_empty())
 }
 
+pub(super) fn action(key: &str) -> bool {
+    key.starts_with("notices.action.") || matches!(key, "notices.task" | "notices.close")
+}
+
+// A notice remains selected while reading its text or using any of its
+// operations. Unrelated rows such as the warnings link have no owner.
+fn owner_key(panel: &Panel) -> &str {
+    let Some(field) = panel.page.fields.get(panel.index) else {
+        return "";
+    };
+    if header(&field.key) {
+        &field.key
+    } else if action(&field.key) && header(&panel.page.notice_expanded) {
+        &panel.page.notice_expanded
+    } else {
+        ""
+    }
+}
+
 fn feed(page: &Page) -> bool {
     page.style == Style::Feed && page.id == "rail.notices"
 }
 
 /// An indexed action belongs to one expanded header and one version of
-/// its ordered operations. Losing it must never focus the next action or
-/// the remove button. Explicit cursor requests are handled first by Panel.
+/// its ordered operations. Resolve a lost action through its owning group
+/// instead of keeping the old slot. Explicit cursor requests take precedence.
 pub(super) fn focus_target<'a>(old: &Page, index: usize, next: &'a Page) -> Option<&'a str> {
     if !feed(next) {
         return None;
@@ -25,14 +44,11 @@ pub(super) fn focus_target<'a>(old: &Page, index: usize, next: &'a Page) -> Opti
     if old.notice_expanded.is_empty() {
         return None;
     }
-    let action = old.fields.get(index).filter(|f| {
-        f.key.starts_with("notices.action.")
-            || matches!(f.key.as_str(), "notices.task" | "notices.close")
-    })?;
+    let previous = old.fields.get(index).filter(|f| action(&f.key))?;
     if !next.notice_expanded.is_empty()
         && next
-            .field(&action.key)
-            .is_some_and(|fresh| fresh.edit_generation == action.edit_generation)
+            .field(&previous.key)
+            .is_some_and(|fresh| fresh.edit_generation == previous.edit_generation)
     {
         return None;
     }
@@ -56,6 +72,7 @@ pub(super) struct State {
     painted: Option<View>,
     selected: String,
     cleared: Option<View>,
+    dismissed: Option<View>,
 }
 
 impl State {
@@ -95,6 +112,22 @@ impl State {
         Some(drawn.revision)
     }
 
+    fn take_dismiss(&mut self, current: View, key: &str) -> Option<Command> {
+        if self.painted != Some(current)
+            || self.dismissed == Some(current)
+            || !header(key)
+            || self.selected != key
+        {
+            return None;
+        }
+        self.dismissed = Some(current);
+        Some(Command::Field {
+            revision: current.revision,
+            key: "notices.dismiss".into(),
+            value: key.into(),
+        })
+    }
+
     fn acknowledge(&mut self, view: View, key: &str) -> Option<Command> {
         if self.painted == Some(view) && self.selected == key {
             return None;
@@ -128,6 +161,15 @@ impl Context {
         self.w.set_notice_landing(landing);
         if landing {
             self.w.set_sidebar_focus(SidebarFocus::Content);
+        } else if let Some(page) = next.filter(|p| feed(p) && !p.notice_expanded.is_empty()) {
+            // Arm the input gate before the first paint can be acknowledged.
+            if self.w.get_sidebar_progress() >= 1.
+                && self
+                    .notice_feed()
+                    .is_some_and(|old| old.page.notice_expanded != page.notice_expanded)
+            {
+                self.w.invoke_disclose_notice();
+            }
         }
     }
 
@@ -158,10 +200,38 @@ impl Context {
         self.remote
             .as_ref()
             .filter(|_| !self.w.get_on_rail())
-            .and_then(Panel::field)
-            .map(|f| f.key.as_str())
-            .filter(|key| header(key))
+            .map(owner_key)
             .unwrap_or_default()
+    }
+
+    pub(super) fn can_dismiss_notice(&self) -> bool {
+        // Reading can temporarily hide the focused button and block A.
+        // X still belongs to this notice, including its offscreen actions.
+        !self.notice_key().is_empty()
+            && self
+                .notice_feed()
+                .and_then(|p| p.page.fields.get(p.index))
+                .is_some_and(|f| !f.disabled)
+    }
+
+    pub(super) fn notice_action_visible(&self) -> bool {
+        self.w.get_notice_disclosure() >= 1.
+            && self
+                .notice_view()
+                .is_some_and(|view| self.notices.painted == Some(view))
+    }
+
+    pub(super) fn dismiss_presented_notice(&mut self) {
+        let Some(view) = self.notice_view() else {
+            return;
+        };
+        if !self.can_dismiss_notice() {
+            return;
+        }
+        let key = self.notice_key().to_owned();
+        if let Some(cmd) = self.notices.take_dismiss(view, &key) {
+            self.send(cmd);
+        }
     }
 
     /// Called only for a draw of the live shelf. Finish after the render
@@ -225,8 +295,10 @@ impl Context {
                 if let Some(field) = panel
                     .page
                     .fields
-                    .get_mut(panel.index)
-                    .filter(|f| f.key == key)
+                    .iter_mut()
+                    .take(panel.index + 1)
+                    .rev()
+                    .find(|f| f.key == key)
                 {
                     field.notice_new = false;
                 }
@@ -311,7 +383,8 @@ mod tests {
         panel.replace(page("a"));
         assert_eq!(panel.field().unwrap().key, "notices.action.0");
         panel.replace(page("b"));
-        assert_eq!(panel.field().unwrap().key, "notices.open.b");
+        assert_eq!(panel.field().unwrap().key, "notices.action.0");
+        assert_eq!(owner_key(&panel), "notices.open.b");
         let mut next = page("c");
         next.push(Field::new("notices.open.latest", "").action());
         next.cursor = "notices.open.latest".into();
@@ -321,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn replaced_or_removed_actions_return_to_their_header_instead_of_activating_a_neighbor() {
+    fn changed_actions_resolve_within_the_same_group() {
         let mut original = page("a");
         original.fields[1].label = "打开".into();
         original.fields[1].edit_generation = 1;
@@ -342,18 +415,67 @@ mod tests {
         changed.revision = 3;
         changed.fields[1].edit_generation = 3;
         panel.replace(changed.clone());
-        assert_eq!(panel.field().unwrap().key, "notices.open.a");
+        assert_eq!(panel.field().unwrap().key, action);
+        assert_eq!(owner_key(&panel), "notices.open.a");
         assert!(panel.locate(action));
         changed.fields.remove(1);
         changed.revision = 4;
         panel.replace(changed);
-        assert_eq!(panel.field().unwrap().key, "notices.open.a");
+        assert_eq!(panel.field().unwrap().key, "notices.close");
+        assert_eq!(owner_key(&panel), "notices.open.a");
 
         // Changes to an expanded item cannot steal focus from another header.
         assert!(panel.locate("notices.open.b"));
         progress.revision = 5;
         panel.replace(progress);
         assert_eq!(panel.field().unwrap().key, "notices.open.b");
+    }
+
+    #[test]
+    fn expanded_header_redirects_to_an_enabled_action_and_never_receives_a_tap() {
+        let mut p = page("a");
+        p.cursor = p.notice_expanded.clone();
+        p.fields[1].disabled = true;
+        p.push(Field::new("notices.task", "").action());
+        p.push(Field::new("notices.close", "").action());
+        p.push(Field::new("notices.open.b", "").action());
+        let mut panel = Panel::new(p);
+        assert_eq!(panel.field().unwrap().key, "notices.task");
+        assert!(!panel.locate("notices.open.a"));
+        assert_eq!(owner_key(&panel), "notices.open.a");
+        assert!(panel.step(Nav::Down));
+        assert_eq!(panel.field().unwrap().key, "notices.close");
+        assert_eq!(owner_key(&panel), "notices.open.a");
+        assert!(panel.step(Nav::Down));
+        assert_eq!(owner_key(&panel), "notices.open.b");
+    }
+
+    #[test]
+    fn dismiss_requires_the_painted_owner_and_never_uses_an_older_selection() {
+        let mut state = State::default();
+        let view = View {
+            generation: 3,
+            revision: 19,
+        };
+        let key = "notices.open.a";
+        assert!(state.take_dismiss(view, key).is_none());
+        state.acknowledge(view, key);
+        assert!(state.take_dismiss(view, "notices.open.b").is_none());
+        assert!(state
+            .take_dismiss(
+                View {
+                    revision: 20,
+                    ..view
+                },
+                key
+            )
+            .is_none());
+        assert!(
+            matches!(state.take_dismiss(view, key), Some(Command::Field {
+            revision: 19, key: action, value
+        }) if action == "notices.dismiss" && value == key)
+        );
+        assert!(state.take_dismiss(view, key).is_none());
     }
 
     #[test]

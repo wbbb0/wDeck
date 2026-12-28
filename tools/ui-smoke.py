@@ -3409,8 +3409,10 @@ def exercise_settings_categories(app, out, tmp):
         label = sample["fields"][2]
         categories = [
             ("network", [dict(label, key=f"network.{i}", label=f"网络设置 {i}") for i in range(18)]),
-            ("display", [dict(label, key=f"display.{i}", label=f"显示设置 {i}", icon="sun") for i in range(3)]),
-            ("input", [dict(label, key="sensitivity", label="摇杆鼠标灵敏度", icon="gamepad")]),
+            ("display", [dict(label, key=f"display.{i}", label=f"显示设置 {i}", icon="sun", inline=i == 2)
+                         for i in range(3)]),
+            ("input", [dict(sample["fields"][0], key="sensitivity", label="摇杆鼠标灵敏度", icon="gamepad"),
+                       dict(sample["fields"][4], label="手柄预设")]),
         ]
 
         def page(category, revision):
@@ -3461,20 +3463,22 @@ def exercise_settings_categories(app, out, tmp):
             assert pixels() == original, "returning to settings changed focus or page content"
 
         covered((0, 82, 1280, 642))
-        nav("right", "left", "a")
-        fence()
-        nav("down", "a")
+        nav("right", "down", "a")
         expect("network", 1, 1)
-        nav("b", "down")
+        key("Left", "Down")
         assert read(link)["command"] == {"SettingsCategory": "display"}
-        nav("right", "a", "a")
+        nav("right", "a", "left", "right", "a")
         fence()
         screenshot(out, "settings-category-preview")
         send(link, {"Page": page("display", 2)})
         fence()
         nav("down", "a")
         expect("display", 2, 1)
-        nav("b", "up")
+        nav("right", "a")
+        expect("display", 2, 2)
+        nav("left", "a")
+        expect("display", 2, 1)
+        nav("left", "up")
         assert read(link)["command"] == {"SettingsCategory": "network"}
         send(link, {"Page": page("network", 3)})
         fence()
@@ -3503,13 +3507,13 @@ def exercise_settings_categories(app, out, tmp):
         nav("down")
         assert read(link)["command"] == {"SettingsCategory": "display"}
         send(link, {"Page": page("display", 6)})
-        nav("a")
+        nav("right")
         fence()
         screenshot(out, "settings-narrow-display")
         covered((0, 0, 410, 540), page("display", 6))
         nav("a")
         expect("display", 6, 1)
-        nav("b", "b")
+        nav("left", "b")
         assert read(link)["command"] == "Back"
         send(link, {"Page": None})
         xd("windowsize", "--sync", win, 1280, 720)
@@ -3587,7 +3591,26 @@ def exercise_settings_categories(app, out, tmp):
         fence()
         nav("a")
         expect_page_field(link, 12, "profile", "base", generation=generation)
-        print("Settings category preview, touch, separate scroll, restored focus and narrow navigation passed")
+
+        # An active slider and a local dropdown retain their directions.
+        send(link, {"Page": None})
+        send(link, {"Page": page("input", 13)})
+        fence()
+        key("Right", "Return", "Left")
+        expect_page_field(link, 13, "sensitivity", "40", generation=generation)
+        nav("b", "down", "a", "left", "down", "a")
+        expect_page_field(link, 13, "profile", "1", generation=generation)
+        nav("left", "up")
+        assert read(link)["command"] == {"SettingsCategory": "display"}
+        # The preview's focus cannot transfer to the previous category on reactivation.
+        nav("right")
+        fence()
+        activate(False)
+        activate(True)
+        send(link, {"Page": page("input", 13)})
+        nav("up")
+        assert read(link)["command"] == {"SettingsCategory": "display"}
+        print("Settings category preview, touch, separate scroll, restored focus and directional navigation passed")
 
 
 def device_map_regions(size, device, face):

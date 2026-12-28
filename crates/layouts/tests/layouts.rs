@@ -1338,6 +1338,26 @@ fn observation_interruption_retains_the_mapping_draft() {
 }
 
 #[test]
+fn only_the_current_observer_can_lose_its_sampling_channel() {
+    let db = db();
+    let mut ui = Layouts::default();
+    ui.event(&db, &InputEvent::DeviceAdded(fixture_pad())).unwrap();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.devices", "");
+    let test = edit(&mut ui, &db, &mut page, "layout.device.22", "").start_observation.unwrap();
+    let calibration = edit(&mut ui, &db, &mut page, "layout.test.axis.LeftX", "").start_observation.unwrap();
+    for stale in [test, Observation {device: 23, ..calibration}] {
+        assert!(ui.event(&db, &InputEvent::ObservationLost(stale)).unwrap().page.is_none());
+        assert!(ui.observing_device());
+    }
+    let lost = ui.event(&db, &InputEvent::ObservationLost(calibration)).unwrap();
+    assert_eq!(lost.page.unwrap().id, "layout.devices");
+    assert!(!ui.observing_device());
+    assert!(ui.event(&db, &observed_axis(calibration, 777)).unwrap().page.is_none());
+    assert!(ui.edit(&db, page.revision, "layout.cal.apply", "").is_err());
+}
+
+#[test]
 fn interrupted_calibration_cannot_receive_stale_samples_or_commit() {
     let db = db();
     let mut ui = Layouts::default();

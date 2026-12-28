@@ -1,0 +1,4 @@
+interface:
+  display_name: "wDeck 主会话"
+  short_description: "统筹 wDeck 并行开发、断线接管、集成审查与掌机发布验收"
+  default_prompt: "使用 $wdeck-coordinator 核实在途工作，按我的要求统筹 wDeck 开发与交付。"

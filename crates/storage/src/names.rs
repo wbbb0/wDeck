@@ -3,6 +3,8 @@ use std::path::{Component, Path, PathBuf};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 
+const PATH_LIMIT: usize = 4095;
+
 fn reserved(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let stem = stem.to_ascii_uppercase();
@@ -52,7 +54,7 @@ pub fn path_key(path: &Path, max_depth: usize) -> Result<String> {
         .to_str()
         .ok_or_else(|| problem(Issue::UnsafePath, "path is not UTF-8"))?;
     if keys.is_empty()
-        || original.len() > 4095
+        || original.len() > PATH_LIMIT
         || original
             .split('/')
             .any(|piece| matches!(piece, "" | "." | ".."))
@@ -68,7 +70,7 @@ pub(crate) fn absolute_path(path: &Path) -> Result<()> {
         .ok_or_else(|| problem(Issue::UnsafePath, "path is not UTF-8"))?;
     if path.file_name().is_none()
         || !path.is_absolute()
-        || text.len() > 4095
+        || text.len() > PATH_LIMIT
         || text.contains('\0')
         || text[1..]
             .split('/')
@@ -91,6 +93,9 @@ pub(crate) fn target_key(path: &Path) -> Result<String> {
 }
 
 pub(crate) fn archive_path(name: &str, directory: bool, max_depth: usize) -> Result<PathBuf> {
+    if name.len() > PATH_LIMIT + usize::from(directory) {
+        return Err(problem(Issue::UnsafePath, "unsafe relative path"));
+    }
     let normalized = name.replace('\\', "/");
     let name = if directory {
         normalized.strip_suffix('/').unwrap_or(&normalized)
@@ -100,6 +105,76 @@ pub(crate) fn archive_path(name: &str, directory: bool, max_depth: usize) -> Res
     let path = PathBuf::from(name);
     path_key(&path, max_depth)?;
     Ok(path)
+}
+
+/// Shared by streamed extraction and complete member listings. A directory
+/// inferred from a child can be declared explicitly exactly once.
+pub(crate) struct ArchivePaths {
+    known: std::collections::HashMap<String, ArchiveMember>,
+    limits: crate::Limits,
+    remaining: usize,
+}
+
+struct ArchiveMember {
+    path: PathBuf,
+    bytes: Option<u64>,
+    explicit: bool,
+}
+
+impl ArchivePaths {
+    pub(crate) fn new(limits: crate::Limits, path_bytes: usize) -> Self {
+        Self {
+            known: Default::default(),
+            limits,
+            remaining: path_bytes,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.known.is_empty()
+    }
+
+    pub(crate) fn into_members(self) -> impl Iterator<Item = (PathBuf, Option<u64>)> {
+        self.known.into_values().map(|m| (m.path, m.bytes))
+    }
+
+    pub(crate) fn reserve(&mut self, path: &Path, bytes: Option<u64>) -> Result<()> {
+        let mut part = path;
+        let mut key = path_key(path, self.limits.depth)?;
+        // Every existing member already has all its parents reserved.
+        while !part.as_os_str().is_empty() {
+            let explicit = part == path;
+            let bytes = if explicit { bytes } else { None };
+            if let Some(item) = self.known.get_mut(&key) {
+                if item.path != part
+                    || item.bytes.is_some() != bytes.is_some()
+                    || explicit && item.explicit
+                {
+                    return Err(problem(Issue::Conflict, "conflicting archive entry paths"));
+                }
+                item.explicit |= explicit;
+                break;
+            }
+            if self.known.len() >= self.limits.entries {
+                return Err(problem(Issue::Limit, "archive contains too many entries"));
+            }
+            self.remaining = self
+                .remaining
+                .checked_sub(part.as_os_str().len())
+                .ok_or_else(|| problem(Issue::Limit, "archive paths exceed index budget"))?;
+            self.known.insert(
+                key.clone(),
+                ArchiveMember {
+                    path: part.into(),
+                    bytes,
+                    explicit,
+                },
+            );
+            part = part.parent().expect("validated relative member");
+            key.truncate(key.rfind('/').unwrap_or(0));
+        }
+        Ok(())
+    }
 }
 
 /// Suggest a portable leaf once. A display-name change never renames a game.

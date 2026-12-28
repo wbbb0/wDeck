@@ -769,10 +769,14 @@ impl Dir {
         self.0.as_raw_fd()
     }
 
-    pub fn available(&self) -> io::Result<u64> {
+    pub(crate) fn filesystem_stats(&self) -> io::Result<libc::statvfs> {
         let mut stats = MaybeUninit::<libc::statvfs>::uninit();
         check(unsafe { libc::fstatvfs(self.0.as_raw_fd(), stats.as_mut_ptr()) })?;
-        let stats = unsafe { stats.assume_init() };
+        Ok(unsafe { stats.assume_init() })
+    }
+
+    pub fn available(&self) -> io::Result<u64> {
+        let stats = self.filesystem_stats()?;
         Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
     }
 

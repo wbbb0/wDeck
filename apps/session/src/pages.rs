@@ -1207,7 +1207,7 @@ impl Core {
     pub(super) fn render_page(&mut self, r: Role) -> Result<()> {
         if r == GAME && self.focus.valid(self.focus.epoch, GAME) {
             if let Some(View::Runtime(review)) =
-                self.pages.stacks.get_mut(&r).and_then(|stack| stack.last_mut())
+                self.pages.view_mut(r)
             {
                 review.retire_stale_check(self.focus.epoch);
             }

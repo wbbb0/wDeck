@@ -440,6 +440,49 @@ export component Deck inherits Window {
     if nested-sidebar : TouchArea {
         scroll-event(e)=>{return accept;}
     }
+    // Paint between the switcher and the keyboard. The other surfaces keep
+    // their own paint and input; this panel only uses their occupied bounds.
+    if hud.rows.length > 0 && (role=="shell" || role=="switcher") : HudPanel {
+        data: root.hud;
+        private property <float> side: root.sidebar-view && root.active
+            ? (Palette.sidebar-content + Palette.sidebar-rail) / Palette.u : 0;
+        private property <float> footer: root.switcher-visible ? root.switcher-footer / Palette.u
+            : root.modal ? root.dialog-foot / Palette.u : 0;
+        private property <float> dialog: root.modal || root.dialog-progress > 0
+            ? root.dialog-width / Palette.u : 0;
+        private property <float> notice: (Palette.notice-margin + Palette.notice-width) / Palette.u;
+        // Switcher uses two equal rows and a direct, fractional row scroll.
+        // A partially visible third row may also expose its close controls.
+        private property <float> row-height: root.switcher-height / 2;
+        private property <float> row-top: (floor(root.switcher-data.scroll) - root.switcher-data.scroll) * row-height
+            + (root.motion-mode==MotionPhase.enter && root.anchor-card.id==""
+                ? (1 - root.enter-progress)*TaskGrid.entry-shift/Palette.u : 0);
+        private property <float> controls: root.task-grid && root.switcher-data.total>0
+            ? (TaskGrid.card-top + TaskGrid.close-inset + TaskGrid.close-size)/Palette.u : 0;
+        private property <HudRect> bounds: root.hud-position({
+            width: root.view-w, height: root.full-h,
+            panel-width: root.hud.width, panel-height: root.hud.height,
+            right: root.hud.right, bottom: root.hud.bottom,
+            blocked: [
+                {x: root.view-w - self.side, y: 0, width: self.side, height: root.full-h},
+                {x: 0, y: root.full-h - self.footer, width: root.view-w, height: self.footer},
+                {x: 0, y: root.keyboard-y / Palette.u, width: root.view-w,
+                    height: root.keyboard-progress > 0 ? root.keyboard-height / Palette.u : 0},
+                {x: (root.view-w - self.dialog) / 2, y: 0, width: self.dialog, height: root.full-h},
+                {x: root.view-w - self.notice, y: 0, width: self.notice,
+                    height: root.toast-visible ? (Palette.notice-height + Palette.notice-margin) / Palette.u : 0},
+                {x: root.view-w - self.notice, y: root.full-h - 119, width: self.notice,
+                    height: root.active && root.message != "" ? 56 : 0},
+                {x: root.volume-left / Palette.u, y: root.volume-top / Palette.u, width: root.volume-width / Palette.u,
+                    height: root.volume-visible ? root.volume-height / Palette.u : 0},
+                {x: 0, y: self.row-top, width: root.view-w, height: self.controls},
+                {x: 0, y: self.row-top + self.row-height, width: root.view-w, height: self.controls},
+                {x: 0, y: self.row-top + 2*self.row-height, width: root.view-w, height: self.controls},
+            ],
+        });
+        x: self.bounds.x * Palette.u; y: self.bounds.y * Palette.u;
+        width: self.bounds.width * Palette.u; height: self.bounds.height * Palette.u;
+    }
     if keyboard-backdrop : PrimaryKeyboard {
         x:0px; width:parent.width; height:root.keyboard-height;
         y:root.keyboard-y;
@@ -741,49 +784,6 @@ export component Deck inherits Window {
         art:root.launch-art;origin:root.launch-origin;progress:root.launch-progress;detach-progress:root.launch-detach-progress;
         waiting:root.launch-open;handoff:root.launch-handoff;can-back:root.launch-can-back;context:root.launch-context;
         back=>{root.action("LaunchBack");}
-    }
-    // Above Switcher's scene and moving task art. The other surfaces keep
-    // their own paint and input; this panel only uses their occupied bounds.
-    if hud.rows.length > 0 && (role=="shell" || role=="switcher") : HudPanel {
-        data: root.hud;
-        private property <float> side: root.sidebar-view && root.active
-            ? (Palette.sidebar-content + Palette.sidebar-rail) / Palette.u : 0;
-        private property <float> footer: root.switcher-visible ? root.switcher-footer / Palette.u
-            : root.modal ? root.dialog-foot / Palette.u : 0;
-        private property <float> dialog: root.modal || root.dialog-progress > 0
-            ? root.dialog-width / Palette.u : 0;
-        private property <float> notice: (Palette.notice-margin + Palette.notice-width) / Palette.u;
-        // Switcher uses two equal rows and a direct, fractional row scroll.
-        // A partially visible third row may also expose its close controls.
-        private property <float> row-height: root.switcher-height / 2;
-        private property <float> row-top: (floor(root.switcher-data.scroll) - root.switcher-data.scroll) * row-height
-            + (root.motion-mode==MotionPhase.enter && root.anchor-card.id==""
-                ? (1 - root.enter-progress)*TaskGrid.entry-shift/Palette.u : 0);
-        private property <float> controls: root.task-grid && root.switcher-data.total>0
-            ? (TaskGrid.card-top + TaskGrid.close-inset + TaskGrid.close-size)/Palette.u : 0;
-        private property <HudRect> bounds: root.hud-position({
-            width: root.view-w, height: root.full-h,
-            panel-width: root.hud.width, panel-height: root.hud.height,
-            right: root.hud.right, bottom: root.hud.bottom,
-            blocked: [
-                {x: root.view-w - self.side, y: 0, width: self.side, height: root.full-h},
-                {x: 0, y: root.full-h - self.footer, width: root.view-w, height: self.footer},
-                {x: 0, y: root.keyboard-y / Palette.u, width: root.view-w,
-                    height: root.keyboard-progress > 0 ? root.keyboard-height / Palette.u : 0},
-                {x: (root.view-w - self.dialog) / 2, y: 0, width: self.dialog, height: root.full-h},
-                {x: root.view-w - self.notice, y: 0, width: self.notice,
-                    height: root.toast-visible ? (Palette.notice-height + Palette.notice-margin) / Palette.u : 0},
-                {x: root.view-w - self.notice, y: root.full-h - 119, width: self.notice,
-                    height: root.active && root.message != "" ? 56 : 0},
-                {x: root.volume-left / Palette.u, y: root.volume-top / Palette.u, width: root.volume-width / Palette.u,
-                    height: root.volume-visible ? root.volume-height / Palette.u : 0},
-                {x: 0, y: self.row-top, width: root.view-w, height: self.controls},
-                {x: 0, y: self.row-top + self.row-height, width: root.view-w, height: self.controls},
-                {x: 0, y: self.row-top + 2*self.row-height, width: root.view-w, height: self.controls},
-            ],
-        });
-        x: self.bounds.x * Palette.u; y: self.bounds.y * Palette.u;
-        width: self.bounds.width * Palette.u; height: self.bounds.height * Palette.u;
     }
     if message!="" && active && !progress-open : Banner {
         x:root.width - self.width - Palette.notice-margin;y:root.height - self.height - 63*Palette.u;

@@ -375,8 +375,13 @@ impl Core {
                     .windows
                     .iter()
                     .find(|w| w.window == xid)
-                    .filter(|_| self.ui.preview_allowed(Role::Files))
-                    .and_then(|w| crate::tasks::preview(w, self.blurred_apps.contains(":files"))),
+                    .and_then(|w| {
+                        self.monitor.files_preview.source(
+                            self.ui.epoch(Role::Files)?,
+                            w,
+                            self.blurred_apps.contains(":files"),
+                        )
+                    }),
                 title: "文件管理".into(),
                 subtitle: "文件和存储".into(),
                 close: Some(TaskClose::Internal {
@@ -530,6 +535,7 @@ impl Core {
         Ok(())
     }
     pub(super) fn retire_files(&mut self) {
+        self.retire_files_preview();
         self.monitor.motion.forget_anchor("files");
         self.focus.forget("files");
         self.pending_files = None;

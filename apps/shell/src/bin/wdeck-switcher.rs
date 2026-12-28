@@ -28,6 +28,7 @@ struct Switcher {
     sidebar: sidebar::Sidebar,
     presented: Presentation,
     previews: preview::Previews,
+    shield: Option<PreviewShield>,
     memory: memory::Memory,
     cards: Vec<Card>,
     index: usize,
@@ -64,6 +65,7 @@ impl MotionCards {
     fn forget(&mut self, id: &str) {
         for pin in [&mut self.source, &mut self.anchor] {
             if id.is_empty() || pin.line.id.as_str() == id {
+                pin.preview = None;
                 pin.line.snapshot = Image::default();
             }
         }
@@ -189,13 +191,34 @@ impl Switcher {
         ]
     }
 
+    fn forget_preview(&mut self, id: &str) {
+        self.previews.forget(id);
+        for card in &mut self.cards {
+            if id.is_empty() || id == card.id {
+                card.preview = None;
+            }
+        }
+        if let Some(motion) = &mut self.transition {
+            motion.forget(id);
+        }
+    }
+
+    fn finish_shield(&mut self, c: &mut Context) {
+        if !self.previews.capturing_files() {
+            if let Some(request) = self.shield.take() {
+                c.send(Command::PrivateSurface(Privacy::Cleared(request)));
+            }
+        }
+    }
+
     fn with_preview(&self, card: &Card) -> Line {
         // The moving card and its grid counterpart share one frame across
         // their visibility handoff, including when both show the placeholder.
         let pin = self
             .transition
             .as_ref()
-            .and_then(|motion| motion.find(&card.id));
+            .and_then(|motion| motion.find(&card.id))
+            .filter(|pin| pin.matches(card));
         let snapshot = pin
             .map(|pin| pin.line.snapshot.clone())
             .or_else(|| self.previews.image(card))
@@ -318,14 +341,22 @@ impl wdeck_ui::Application for Switcher {
                 return;
             }
             Action::Receive(Event::ForgetPreview { id }) => {
-                self.previews.forget(&id);
-                if let Some(motion) = &mut self.transition {
-                    motion.forget(&id);
-                }
+                self.forget_preview(&id);
+                self.render_underlay(c);
+                return;
+            }
+            Action::Receive(Event::ShieldPreview(request)) => {
+                self.forget_preview("files");
+                // Hidden/standby clients skip normal painting. Retire the
+                // model's copies too, including any reversing transition.
+                self.render_underlay(c);
+                self.shield = Some(request);
+                self.finish_shield(c);
                 return;
             }
             Action::Render => {
                 self.previews.update(&self.cards);
+                self.finish_shield(c);
                 return;
             }
             Action::Custom(ref action) if action == "MotionSettled" => {

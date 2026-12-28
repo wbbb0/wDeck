@@ -190,12 +190,6 @@ impl Context {
 
     fn toggle_password(&mut self) {
         if self.active && self.edit.is_some() && self.w.get_secret() {
-            // Files is the only internal client with live task thumbnails.
-            // Keep the guard across toggles until the editor has been painted out.
-            if self.role == Role::Files && !self.private_surface {
-                self.private_surface = true;
-                self.send(Command::PrivateSurface(true));
-            }
             self.w.set_reveal_password(!self.w.get_reveal_password());
         }
     }

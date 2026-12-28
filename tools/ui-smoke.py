@@ -571,6 +571,25 @@ def exercise_file_actions(app, tmp):
         print("File actions delivered-row grant, dialog confirmation, and tab invalidation passed")
 
 
+def open_private_editor(link, delayed=False):
+    token = read(link)["command"]["PrivateSurface"]["Begin"]
+    assert token > 0
+    if delayed:
+        # A stale receipt, typing, F2 and Enter must not open, reveal, or submit.
+        send(link, {"PreviewShielded": token+1})
+        xd("type", "discarded")
+        key("F2", "Return")
+        browse_applied(link)
+    send(link, {"PreviewShielded": token})
+    browse_applied(link)
+    return token
+
+
+def close_private_editor(link, token):
+    key("Return")
+    assert read(link)["command"] == {"PrivateSurface": {"End": token}}
+
+
 def exercise_network(app, out, tmp):
     ep=dict(host="fixture",port=445,base=[],user="",remember_session=False,
             protocol={"Smb":{"share":"games","domain":""}})
@@ -625,8 +644,9 @@ def exercise_network(app, out, tmp):
         xd("type","fixture-user")
         key("Return")
         nav("right","a")
+        token=open_private_editor(link)
         xd("type","fixture-only")
-        key("Return")
+        close_private_editor(link, token)
         screenshot(out,"network-account")
         nav("x")
         listing=command()["Query"]
@@ -727,25 +747,27 @@ def exercise_network(app, out, tmp):
         nav("down","a")
         q=command()["Query"]
         send(link,{"Network":{"Result":dict(serial=q["serial"],result={"Err":"Password"})}})
-        browse_applied(link)
+        token=open_private_editor(link)
         screenshot(out,"network-login")
         xd("type","testonly")
-        key("Return")
+        close_private_editor(link, token)
         q=command()["Query"]
         assert q["query"]["Authenticate"]["remember"] and q["password"]=="testonly"
         send(link,{"Network":{"Result":dict(serial=q["serial"],result={"Err":"Denied"})}})
         browse_applied(link)
         screenshot(out,"network-denied")
         nav("lt","down","down","a")
+        token=open_private_editor(link)
         xd("type","replaced")
-        key("Return")
+        close_private_editor(link, token)
         q=command()["Query"]
         assert q["query"]["Authenticate"]["remember"] and q["password"]=="replaced"
         send(link,{"Network":{"Result":dict(serial=q["serial"],result={"Err":"Vault"})}})
         browse_applied(link)
         nav("lt","a")
+        token=open_private_editor(link)
         xd("type","session")
-        key("Return")
+        close_private_editor(link, token)
         q=command()["Query"]
         assert not q["query"]["Authenticate"]["remember"] and q["password"]=="session"
         answer(q,[folder],omitted=1)
@@ -762,14 +784,12 @@ def exercise_network(app, out, tmp):
         login["info"]["save_password"]=False
         root({"Network":{"Catalog":[login]}})
         nav("down","y","down","a")
+        token=open_private_editor(link, delayed=True)
         xd("type","temporary")
-        key("F2")
-        assert read(link)["command"] == {"PrivateSurface":True}
-        key("F2","F2")
-        key("Return")
+        key("F2","F2","F2")
+        close_private_editor(link, token)
         q=command()["Query"]
         assert not q["query"]["Authenticate"]["remember"] and q["password"]=="temporary"
-        assert read(link)["command"] == {"PrivateSurface":False}
     with client(app.with_name("wdeck-import"),"import",tmp) as (link,_):
         link.settimeout(3)
         send(link,{"Pick":dict(purpose="Source",path="")})
@@ -1621,6 +1641,19 @@ def exercise_preview(app, tmp):
             assert read(link)["command"] == {"TransitionDone": 326}
             expect_preview(True)
             send(link, {"ForgetPreview": dict(id=card["id"])})
+            expect_preview(False)
+        # A private editor cannot open until the last Files capture has been retired.
+        x.change(x.root, prop, "CARDINAL", 32, (xid * 1)(window), 1)
+        x.bind("Sync", c.c_int, c.c_void_p, c.c_int)(x.display, 0)
+        source = dict(source, files=dict(client=8, generation=3, content=1, privacy=0))
+        card = dict(card, id="files", preview=source)
+        with client(app, "switcher", tmp, standby=True, before_show=capture_hidden) as (link, _):
+            switcher_motion(link, 1, "hold_task", "files", token=327)
+            assert read(link)["command"] == {"TransitionDone": 327}
+            expect_preview(True)
+            shield = dict(client=8, token=1)
+            send(link, {"ShieldPreview": shield})
+            assert read(link)["command"] == {"PrivateSurface": {"Cleared": shield}}
             expect_preview(False)
     finally:
         x.bind("DeleteProperty", c.c_int, c.c_void_p, xid, xid)(x.display, x.root, x.atom(prop))

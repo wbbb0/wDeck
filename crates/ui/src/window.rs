@@ -181,10 +181,6 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
                     return;
                 };
                 let Some(rt) = runtime.as_mut() else { return };
-                if rt.c.private_surface && !rt.c.w.get_secret() {
-                    rt.c.private_surface = false;
-                    rt.c.send(Command::PrivateSurface(false));
-                }
                 if rt.c.fling.is_some() {
                     rt.c.schedule_scroll(Duration::ZERO);
                 }
@@ -235,7 +231,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         edit: None,
         editor_limit: 0,
         editor_token: 0,
-        private_surface: false,
+        pending_secret: None,
         pointer_action: false,
         last_y: None,
         memory: HashMap::new(),

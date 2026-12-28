@@ -61,6 +61,19 @@ pub enum FileActionEvent {
     Refresh(Vec<PathBuf>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PreviewShield {
+    pub client: u64,
+    pub token: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Privacy {
+    Begin(u64),
+    End(u64),
+    Cleared(PreviewShield),
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Command {
     Network(Box<crate::NetworkCommand>),
@@ -69,7 +82,7 @@ pub enum Command {
         visible: bool,
     },
     /// Window-scoped, independent of the editor's focus and input lease.
-    PrivateSurface(bool),
+    PrivateSurface(Privacy),
     BottomOverride {
         token: u64,
     },
@@ -363,6 +376,8 @@ pub enum Event {
     ForgetPreview {
         id: String,
     },
+    ShieldPreview(PreviewShield),
+    PreviewShielded(u64),
     TaskMemory(Vec<TaskMemory>),
     /// Cosmetic only. The session still validates every input and focus handoff.
     Transition {

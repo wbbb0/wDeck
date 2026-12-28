@@ -47,7 +47,9 @@ struct Source {
 }
 impl Source {
     fn matches(&self, card: &Card) -> bool {
-        card.id == self.id && card.preview.as_ref() == Some(&self.window)
+        card.id == self.id
+            && (self.id == "files") == self.window.files.is_some()
+            && card.preview.as_ref() == Some(&self.window)
     }
 }
 
@@ -57,7 +59,8 @@ struct Request {
 }
 
 struct Capture {
-    source: Option<Source>,
+    source: Source,
+    revoked: bool,
     deadline: Instant,
 }
 
@@ -149,6 +152,13 @@ impl Previews {
         self.retain(|source| !id.is_empty() && source.id != id);
     }
 
+    pub fn capturing_files(&self) -> bool {
+        self.worker
+            .as_ref()
+            .and_then(|worker| worker.capture.as_ref())
+            .is_some_and(|capture| capture.source.id == "files")
+    }
+
     fn retain(&mut self, keep: impl Fn(&Source) -> bool) {
         self.cache.retain(|entry| keep(&entry.source));
         self.pending.retain(|request| keep(&request.source));
@@ -159,7 +169,7 @@ impl Previews {
         {
             // Reserve the slot until it replies. This job stays revoked if
             // the same source is authorized again while it is still running.
-            capture.source.take_if(|source| !keep(source));
+            capture.revoked |= !keep(&capture.source);
         }
     }
 
@@ -192,7 +202,8 @@ impl Previews {
             .is_ok()
         {
             worker.capture = Some(Capture {
-                source: Some(source),
+                source,
+                revoked: false,
                 deadline: Instant::now() + CAPTURE_DEADLINE,
             });
         } else {
@@ -210,8 +221,8 @@ impl Previews {
                 let source = worker
                     .capture
                     .take()
-                    .filter(|capture| Instant::now() < capture.deadline)
-                    .and_then(|capture| capture.source);
+                    .filter(|capture| !capture.revoked && Instant::now() < capture.deadline)
+                    .map(|capture| capture.source);
                 if let Some((source, pixels)) = source.zip(pixels) {
                     self.store(source, pixels, cards);
                 }
@@ -224,7 +235,7 @@ impl Previews {
 
     fn store(&mut self, source: Source, pixels: PreviewPixels, cards: &[Card]) {
         let bytes = pixels.rgba.len();
-        if bytes > MAX_IMAGE_BYTES {
+        if bytes > MAX_IMAGE_BYTES || !cards.iter().any(|card| source.matches(card)) {
             return;
         }
         let image = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
@@ -278,6 +289,12 @@ mod tests {
         Card {
             id: id.into(),
             preview: Some(WindowPreview {
+                files: (id == "files").then_some(wdeck_protocol::FilesFrame {
+                    client: 4,
+                    generation: 5,
+                    content: 6,
+                    privacy: 0,
+                }),
                 window,
                 pid: 2,
                 start_time: 3,
@@ -484,6 +501,95 @@ mod tests {
             previews.reconcile(cards);
             worker.complete(&mut previews, Some(pixels(2, 1)), cards);
             assert!(previews.image(&old).is_none());
+        }
+    }
+
+    #[test]
+    fn completion_checks_live_cards_even_without_a_reconcile_pass() {
+        let (mut previews, worker) = TestWorker::previews();
+        let old = card("files", 1);
+        capture(&mut previews, &old, std::slice::from_ref(&old));
+        worker.assert_started(&old);
+        let mut new = old.clone();
+        new.preview.as_mut().unwrap().start_time += 1;
+        worker.complete(&mut previews, Some(pixels(3, 2)), &[new]);
+        assert!(previews.image(&old).is_none());
+    }
+
+    #[test]
+    fn a_transition_pin_never_overrides_a_changed_or_private_source() {
+        let (previews, worker) = TestWorker::previews();
+        let mut switcher = Switcher {
+            previews,
+            cards: vec![card("files", 1)],
+            ..Default::default()
+        };
+        let mut current = switcher.cards[0].clone();
+        capture(&mut switcher.previews, &current, &switcher.cards);
+        worker.assert_started(&current);
+        worker.complete(&mut switcher.previews, Some(pixels(4, 3)), &switcher.cards);
+        switcher.set_transition(transition(MotionKind::HoldTask, "files", None));
+        assert_eq!(switcher.with_preview(&current).snapshot.size().width, 4);
+        current.preview = None;
+        assert_eq!(switcher.with_preview(&current).snapshot.size().width, 0);
+    }
+
+    #[test]
+    fn shield_waits_for_the_inflight_capture_and_clears_both_motion_pins() {
+        let (previews, worker) = TestWorker::previews();
+        let mut switcher = Switcher {
+            previews,
+            cards: vec![card("files", 1)],
+            ..Default::default()
+        };
+        let old = switcher.cards[0].clone();
+        capture(&mut switcher.previews, &old, &switcher.cards);
+        worker.assert_started(&old);
+        worker.complete(&mut switcher.previews, Some(pixels(2, 1)), &switcher.cards);
+        switcher.set_transition(transition(MotionKind::Enter, "files", Some("files")));
+        capture(&mut switcher.previews, &old, &switcher.cards);
+        worker.assert_started(&old);
+        capture(&mut switcher.previews, &old, &switcher.cards);
+        switcher.forget_preview("files");
+        assert!(switcher.previews.capturing_files());
+        assert!(switcher.previews.pending.is_empty());
+        assert!(switcher.cards[0].preview.is_none());
+        let pins = switcher.transition.as_ref().unwrap();
+        assert_eq!(pins.source.line.snapshot.size().width, 0);
+        assert_eq!(pins.anchor.line.snapshot.size().width, 0);
+        let mut reused = old.clone();
+        reused.preview.as_mut().unwrap().files.as_mut().unwrap().privacy += 1;
+        switcher.cards[0] = reused.clone();
+        worker.complete(&mut switcher.previews, Some(pixels(5, 3)), &switcher.cards);
+        assert!(!switcher.previews.capturing_files());
+        assert!(switcher.previews.image(&old).is_none());
+        switcher.set_transition(transition(MotionKind::HoldTask, "files", None));
+        assert_eq!(switcher.with_preview(&reused).snapshot.size().width, 0);
+    }
+
+    #[test]
+    fn a_reused_window_needs_the_exact_current_public_frame() {
+        let old = card("files", 1);
+        let stamp = old.preview.as_ref().unwrap().files.unwrap();
+        let mut replaced = old.clone();
+        for field in 0..5 {
+            let (mut previews, worker) = TestWorker::previews();
+            capture(&mut previews, &old, std::slice::from_ref(&old));
+            worker.assert_started(&old);
+            let mut next = stamp;
+            match field {
+                0 => next.client += 1,
+                1 => next.generation += 1,
+                2 => next.content += 1,
+                3 => next.privacy += 1,
+                _ => {}
+            }
+            replaced.preview.as_mut().unwrap().files = (field < 4).then_some(next);
+            let cards = std::slice::from_ref(&replaced);
+            worker.complete(&mut previews, Some(pixels(4, 1)), cards);
+            assert!(previews.cache.is_empty());
+            capture(&mut previews, &old, cards);
+            assert!(!previews.capturing_files());
         }
     }
 

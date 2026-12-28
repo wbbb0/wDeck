@@ -74,6 +74,10 @@ impl Center {
         self.expected = None;
         self.last_receipt = Instant::now();
         let change = if job.state == "running" {
+            if !previous {
+                // The supervisor recovered an existing job without a local submit.
+                self.work_epoch += 1;
+            }
             self.next_job = Some(Instant::now() + Duration::from_secs(1));
             self.job_error.clear();
             Change::Progress

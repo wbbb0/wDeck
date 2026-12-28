@@ -24,6 +24,7 @@ hosts = {
     "全局侧边栏": Host("shell", 902614, "wdeck-shell"),
     "后台": Host("switcher", 902615, "wdeck-switcher"),
     "系统设置": Host("settings", 902617, "wdeck-home"),
+    "更新中心": Host("updates", 902622, "wdeck-home"),
 }
 
 
@@ -94,9 +95,11 @@ def switch(name, shortcut):
 
 
 def enter_settings():
-    origin = wait("主页")
+    updates = wait("更新中心")
+    origin = switch("主页", "Escape")
+    assert updates.pid != origin.pid and updates.window != origin.window
     assert not clients("系统设置"), "Settings started before an explicit request"
-    key("Escape", "Down")  # Close Updates, move to the System tile.
+    key("Down")  # Move to the System tile.
     settings = switch("系统设置", "Return")
     assert settings.pid != origin.pid and settings.window != origin.window
     assert clients("主页") == [origin]
@@ -337,9 +340,12 @@ def update_center():
         (package / (prefix+".installed")).write_text("steam,4096;1;1\nVERSION=3\n")
         (package / (prefix+".manifest")).write_text('"linuxarm64" { "version" "%d" }' % version)
     p = start()
-    wait("主页",12)
+    origin = wait("主页",12)
+    assert not clients("更新中心"), "Updates must start on demand"
     time.sleep(.35)
-    key("e","e","Right","Return")
+    key("e","e","Right")
+    updates = switch("更新中心", "Return")
+    assert updates.pid != origin.pid and updates.window != origin.window
     snap("updates")
     key("Return")
     time.sleep(.55)
@@ -366,6 +372,9 @@ def update_center():
         prefs = json.loads(db.execute("SELECT value FROM preferences WHERE name='update_center'").fetchone()[0])
         assert prefs["schedule"] == "Weekly"
     assert not (home/".config/wdeck/proxy.json").exists()
+    key("Escape", "Escape")
+    assert switch("主页", "Escape") == origin
+    assert switch("更新中心", "Return") == updates, "ordinary Back must retain the Updates host"
     stop()
     print("Update navigation, offline check, notifications and schedule passed")
 

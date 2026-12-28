@@ -231,6 +231,25 @@ fn only_the_accepted_receipt_can_complete_or_refresh_the_channel() {
     );
 }
 #[test]
+fn armada_card_follows_one_run_and_never_reopens_a_later_job() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let mut c = Center::for_platform(&db, false, true);
+    c.observe_job(job("first", "running", "install"), false);
+    let id = c.work_card().unwrap().id;
+    let entry = c.work_target(&id).unwrap();
+    c.job.as_mut().unwrap().progress = Some(82);
+    assert_eq!(c.work_card().unwrap().id, id);
+    assert_eq!(c.work_target(&id), Some(entry));
+    c.observe_job(job("first", "done", "install"), false);
+    assert!(c.work_card().is_none());
+    assert!(c.work_target(&id).is_none());
+    c.observe_job(job("second", "running", "install"), false);
+    assert_ne!(c.work_card().unwrap().id, id);
+    assert!(c.work_target(&id).is_none());
+    assert!(!c.current_target(entry));
+}
+
+#[test]
 fn recovering_a_running_task_waits_for_independent_service_verification() {
     use jobs::Change;
     let db = rusqlite::Connection::open_in_memory().unwrap();

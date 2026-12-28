@@ -209,8 +209,8 @@ def write_overlay(settings):
         config.write(output)
 
 
-def status(timeout=3):
-    values = properties(run(ARMADA_POWER, "status", timeout=timeout))
+def status():
+    values = properties(run(ARMADA_POWER, "status"))
     fields = ("profile", "default_profile", "cpu_underclock", "cpu_caps", "gpu_level",
               "gpu_auto_max", "manual_gpu_clock", "fan_mode", "suspended")
     require(all(name in values for name in fields), "unsupported Armada power status")
@@ -263,13 +263,24 @@ def is_core(client, owner):
 
 
 def current_profile():
+    # Same GetStatus as armada-power, without starting its Python client.
+    # A timer and a queued request can each need a lookup and a sysfs
+    # confirmation within the core's 500 ms response timeout.
     try:
-        state = status(timeout=0.3)
-        if state["suspended"].lower() not in ("true", "1", "yes"):
-            return state["profile"].lower()
-    except (Refused, ValueError, SyntaxError):
-        pass
-    return None
+        reply = json.loads(run("/usr/bin/busctl", "--system", "--json=short", "call",
+                               "org.armada.Power", "/org/armada/Power", "org.armada.Power1",
+                               "GetStatus", timeout=0.16))
+        if reply["type"] != "a{sv}" or not isinstance(reply["data"], list):
+            return None
+        state, = reply["data"]
+        profile, suspended = state["profile"], state["suspended"]
+        if (suspended["type"] != "b" or suspended["data"] is not False or
+                profile["type"] != "s" or not isinstance(profile["data"], str)):
+            return None
+        name = profile["data"].lower()
+        return name if name in ("eco", "balanced", "performance") else None
+    except (Refused, ValueError, KeyError, TypeError):
+        return None
 
 
 def cpu_listener(owner, board):
@@ -385,12 +396,17 @@ def watch(owner):
             event.poll()
             return
         listener, cpu = control
+        from cpu import UnconfirmedCpuWrite
         with listener:
             daemon = os.pidfd_open(pid)
             try:
                 event.register(daemon, select.POLLIN)
                 notify_ready()
                 serve_cpu(event, owner, listener, cpu)
+            except UnconfirmedCpuWrite:
+                # Neither the pre-write value nor a delayed return to native
+                # proves that a submitted request has been withdrawn.
+                raise Refused("CPU write unconfirmed; restoring Armada profiles") from None
             finally:
                 os.close(daemon)
 

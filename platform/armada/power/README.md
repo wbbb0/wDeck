@@ -31,6 +31,8 @@ sudo install -o root -g root -m 0755 platform/armada/power/lease \
 - 助手保留原个人配置的其它设置，生成仅 root 可读的临时文件。读取期间绑定到原厂覆盖路径，Reload 返回即卸载绑定。它回读当前档位、CPU 上限和 GPU 自动上限。原文件内容及厂商配置无需改动。
 - 同一时刻只有一个租约。正常退出先清理 wDeck 的每游戏性能状态，再从未覆盖的厂商与管理员文件同步 Reload。恢复失败会阻止由 wDeck 发起的桌面切换、关机或重启，上一会话留下的恢复记录也适用。服务通过 pidfd 等待监督进程退出，systemd 的 `ExecStopPost` 在监督进程或服务异常时负责恢复。恢复只卸载经确认属于此租约的绑定挂载。
 - 控制连接断开时，若助手无法确认已归还自己写入的大核上限，服务会报告 `CPU ceiling release unconfirmed` 并立即由同一 `ExecStopPost` 恢复原始配置。恢复记录保留到检查通过。
+- 切换模式、自动升降和断开归还共用异步回读。写入后仍读到原上限时，助手最多等待 40 ms，只做回读。确认各簇符合预期后才更新归属并向核心回执。写入后超时、读写错误或出现第三种上限组合会报告 `CPU write unconfirmed`，通过 `ExecStopPost` 恢复，避免把尚未生效的写入误判为已经归还。
+- 动态核对档位时用系统的 `/usr/bin/busctl` 直读 Armada 的 `org.armada.Power1.GetStatus`，单次超时 160 ms，不复用上次结果。租约初始加载和退出恢复仍使用 `armada-power status`。
 - 避免在申请或恢复时同时重载 Armada 电源服务、编辑电源配置或更新系统。这些管理员操作不使用 wDeck 的互斥锁。已有挂载、环境变化或校验失败会拒绝或撤回会话配置。普通退出会使用当时存在的原配置，因此外部有意修改的配置仍然生效。
 - 若日志提示恢复待处理，先查看 `journalctl -u wdeck-armada-power-session.service` 与 `findmnt --mountpoint /etc/armada/power-profiles.conf`，排查冲突或恢复原厂服务后再重新进入正式会话。运行时记录保存在 `/run/wdeck-armada-power` 供下一次启动恢复。不要直接删除记录或盲目卸载未知挂载。
 

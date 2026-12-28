@@ -7,6 +7,11 @@ OFF, AUTO, SUSTAINED = b"0", b"1", b"2"
 SAMPLE = 0.25
 BURST = 2
 COOLDOWN = 12
+READBACK_TIMEOUT = 0.040
+
+
+class UnconfirmedCpuWrite(RuntimeError):
+    """A submitted request may still take effect. Require lease recovery."""
 
 
 class Acceleration:
@@ -139,6 +144,25 @@ class Cpu:
     def limits(self):
         return tuple(number(path) for path in self.paths)
 
+    def set_limit(self, before, target):
+        expected = (*before[:-1], target)
+        try:
+            self.paths[-1].write_bytes(f"{target}\n".encode())
+            # cpufreq applies the policy asynchronously. Only the old snapshot
+            # is a reason to wait. Never reissue the write or chase a new cap.
+            deadline = time.monotonic() + READBACK_TIMEOUT
+            while True:
+                observed = self.limits()
+                if observed == expected:
+                    return
+                remaining = deadline - time.monotonic()
+                if observed != before or remaining <= 0:
+                    break
+                time.sleep(min(0.001, remaining))
+        except (OSError, ValueError) as error:
+            raise UnconfirmedCpuWrite from error
+        raise UnconfirmedCpuWrite
+
     def tick(self, mode):
         """Return False while Armada or the kernel owns an unrecognized limit."""
         now = time.clock_gettime(time.CLOCK_BOOTTIME)
@@ -196,6 +220,8 @@ class Cpu:
         if self.limits() != current:
             return False
         if target != current[-1]:
-            self.paths[-1].write_bytes(f"{target}\n".encode())
+            self.set_limit(current, target)
+        # Keep the previous ownership until the new limit (including a
+        # return to the native profile) has actually been confirmed.
         self.written = None if target == self.native[-1] else (*current[:-1], target)
-        return number(self.paths[-1]) == target
+        return True

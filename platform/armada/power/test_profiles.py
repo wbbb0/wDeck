@@ -124,6 +124,86 @@ class CpuTest(unittest.TestCase):
         self.counters.write_text(f"cpu6 0 0 0 {work + idle} 0 0 0 0 0 0\n"
                                  f"cpu7 {work} 0 0 {idle} 0 0 0 0 0 0\n")
 
+    def delay_writes(self, device, stale_reads):
+        path = device.paths[-1]
+        delayed = Mock()
+        pending = None
+        remaining = 0
+
+        def write(data):
+            nonlocal pending, remaining
+            pending, remaining = data, stale_reads
+            return len(data)
+
+        def read():
+            nonlocal pending, remaining
+            if pending is not None:
+                if remaining == 0:
+                    path.write_bytes(pending)
+                    pending = None
+                else:
+                    remaining -= 1
+            return path.read_bytes()
+
+        delayed.write_bytes.side_effect = write
+        delayed.read_bytes.side_effect = read
+        device.paths[-1] = delayed
+        return delayed
+
+    def test_async_readback_for_mode_changes_disconnect_and_automatic_bursts(self):
+        for board in ("ayn,odin3", "ayaneo,pocketds"):
+            with self.subTest(board=board):
+                device = self.device(board)
+                maximum = self.delay_writes(device, 2)
+                for mode, target in ((AUTO, device.normal), (OFF, device.low),
+                                     (SUSTAINED, device.high), (None, device.normal)):
+                    self.assertTrue(device.tick(mode))
+                    self.assertEqual(device.limits()[-1], target)
+                self.assertTrue(device.tick(AUTO))
+                self.stat(35, 11)
+                self.assertTrue(device.tick(AUTO))
+                self.assertEqual(device.limits()[-1], device.high)
+                self.clock.return_value += 2
+                self.assertTrue(device.tick(AUTO))
+                self.assertEqual(device.limits()[-1], device.normal)
+                self.assertEqual(maximum.write_bytes.call_count, 5)
+                self.assertIsNone(device.written)
+
+    def test_timeout_never_commits_a_mode_or_clears_previous_ownership(self):
+        for mode in (OFF, AUTO, None):
+            with self.subTest(mode=mode):
+                device = self.device()
+                self.assertTrue(device.tick(AUTO if mode == OFF else SUSTAINED))
+                owned = device.written
+                maximum = self.delay_writes(device, 1000)
+                with patch("time.monotonic", side_effect=[1, 1.01, 1.05]), patch(
+                        "time.sleep") as sleep, self.assertRaises(cpu["UnconfirmedCpuWrite"]):
+                    device.tick(mode)
+                self.assertEqual(device.written, owned)
+                self.assertEqual(maximum.write_bytes.call_count, 1)
+                sleep.assert_called_once()
+
+    def test_read_error_after_return_to_native_preserves_recovery_obligation(self):
+        device = self.device()
+        self.assertTrue(device.tick(OFF))
+        owned = device.written
+        before = device.limits()
+        with patch.object(device, "limits", side_effect=[before, before, OSError()]):
+            with self.assertRaises(cpu["UnconfirmedCpuWrite"]):
+                device.tick(None)
+        self.assertEqual(device.written, owned)
+
+    def test_post_write_external_limit_is_never_overwritten(self):
+        device = self.device()
+        self.assertTrue(device.tick(AUTO))
+        maximum = self.delay_writes(device, 2)
+        before = device.limits()
+        with patch.object(device, "limits", side_effect=[before, before, (*before[:-1], 300000)]):
+            with patch("time.sleep") as sleep, self.assertRaises(cpu["UnconfirmedCpuWrite"]):
+                device.tick(OFF)
+        sleep.assert_not_called()
+        maximum.write_bytes.assert_called_once()
+
     def test_each_board_and_preset_preserves_other_clusters_and_sustained_limits(self):
         for board in ("ayn,odin3", "ayaneo,pocketds"):
             for name in ("eco", "balanced", "performance"):
@@ -192,6 +272,17 @@ class CpuTest(unittest.TestCase):
         self.apply("eco")
         self.assertTrue(device.tick(None))
         self.assertEqual(device.limits()[-1], device.low)
+
+    def test_command_queued_during_ds_profile_check_does_not_reuse_old_profile(self):
+        device = self.device(profile="performance")
+        self.assertTrue(device.tick(SUSTAINED))
+        self.apply("balanced")
+        self.assertTrue(device.tick(SUSTAINED))
+        self.clock.return_value += .005
+        self.apply("performance")
+        self.assertTrue(device.tick(AUTO))
+        self.assertEqual(self.read_profile.call_count, 2)
+        self.assertEqual(device.limits()[-1], device.high)
 
     def test_ds_external_big_clamp_is_not_a_switch_to_balanced(self):
         device = self.device(profile="performance")

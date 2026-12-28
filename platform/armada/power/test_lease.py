@@ -15,6 +15,9 @@ from unittest.mock import MagicMock, Mock, call, patch
 loader = SourceFileLoader("power_lease", str(Path(__file__).with_name("lease")))
 lease = module_from_spec(spec_from_loader(loader.name, loader))
 loader.exec_module(lease)
+cpu_loader = SourceFileLoader("cpu", str(Path(__file__).with_name("cpu.py")))
+cpu = module_from_spec(spec_from_loader(cpu_loader.name, cpu_loader))
+cpu_loader.exec_module(cpu)
 
 OWNER = [1000, 123, 456]
 SETTINGS = {
@@ -169,6 +172,32 @@ class LeaseTest(unittest.TestCase):
                 child.kill()
             child.wait(timeout=5)
 
+    def test_dynamic_profile_reads_typed_armada_status_and_rejects_bad_or_stale_data(self):
+        state = {"profile": {"type": "s", "data": "Balanced"},
+                 "suspended": {"type": "b", "data": False}}
+        reply = {"type": "a{sv}", "data": [state]}
+        with patch.object(lease, "run", return_value=lease.json.dumps(reply)) as run:
+            self.assertEqual(lease.current_profile(), "balanced")
+            run.assert_called_once_with("/usr/bin/busctl", "--system", "--json=short", "call",
+                                        "org.armada.Power", "/org/armada/Power",
+                                        "org.armada.Power1", "GetStatus", timeout=.16)
+            for bad in (None, {}, {**reply, "type": "s"}, {**reply, "data": [state, state]},
+                        {**reply, "data": []}, {**reply, "data": ["bad"]}):
+                run.return_value = lease.json.dumps(bad)
+                self.assertIsNone(lease.current_profile())
+            for field, value in (("profile", {"type": "s", "data": "Unknown"}),
+                                 ("profile", {"type": "b", "data": "Balanced"}),
+                                 ("profile", {"type": "s", "data": 1}),
+                                 ("suspended", {"type": "b", "data": 0}),
+                                 ("suspended", {"type": "b", "data": True}),
+                                 ("suspended", {"type": "s", "data": False})):
+                run.return_value = lease.json.dumps({**reply, "data": [{**state, field: value}]})
+                self.assertIsNone(lease.current_profile())
+            run.return_value = "invalid"
+            self.assertIsNone(lease.current_profile())
+            run.side_effect = lease.Refused("timeout")
+            self.assertIsNone(lease.current_profile())
+
     def test_cpu_socket_is_limited_to_the_supervisors_core(self):
         client, peer = lease.socket.socketpair()
         with client, peer, patch.object(
@@ -216,6 +245,26 @@ class LeaseTest(unittest.TestCase):
         self.assertEqual(device.tick.call_args_list, [call(b"1")] * 3)
         client.sendall.assert_called_once_with(b"1")
         client.recv.assert_not_called()
+
+    def test_unconfirmed_command_timer_and_release_cannot_idle_on_an_old_read(self):
+        self.seed_lease()
+        for stage in ("command", "timer", "disconnect"):
+            with self.subTest(stage=stage):
+                events, listener, client = Mock(), Mock(), MagicMock()
+                listener.fileno.return_value = 4
+                listener.accept.return_value = (client, None)
+                client.fileno.return_value = 5
+                client.recv.return_value = b"0" if stage == "command" else b""
+                events.poll.side_effect = [[(4, 1)], [] if stage == "timer" else [(5, 1)], []]
+                device = Mock()
+                device.tick.side_effect = [True, cpu.UnconfirmedCpuWrite()]
+                with patch.object(lease, "is_core", return_value=True), patch.dict(
+                        sys.modules, cpu=cpu), self.assertRaises(cpu.UnconfirmedCpuWrite):
+                    lease.serve_cpu(events, OWNER, listener, device)
+                client.sendall.assert_called_once_with(b"1")
+                mode = {"command": b"0", "timer": b"1", "disconnect": None}[stage]
+                self.assertEqual(device.tick.call_args_list, [call(b"1"), call(mode)])
+                self.assertEqual(lease.record()["owner"], OWNER)
 
     def test_failed_cpu_release_hands_the_intact_record_to_stop_post(self):
         self.seed_lease()

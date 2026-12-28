@@ -529,12 +529,16 @@ impl Core {
         self.inform("正在检查 Steam 能否退出");
         Ok(())
     }
-    pub(super) fn retire_files(&mut self) {
+    pub(super) fn retire_files(&mut self) -> Result<()> {
+        // Revoke this provider's outstanding choices at logical close. The
+        // delayed window teardown must not cancel any later request.
+        self.cancel_storage_pickers()?;
         self.monitor.motion.forget_anchor("files");
         self.focus.forget("files");
         self.pending_files = None;
         self.network.forget_ui(Role::Files);
         self.remove_after.insert(Role::Files);
+        Ok(())
     }
 
     pub(super) fn close(&mut self, task: &str, action: TaskClose) -> Result<()> {
@@ -593,7 +597,7 @@ impl Core {
         match task {
             "files" => {
                 let active = self.owner_task().as_deref() == Some("files");
-                self.retire_files();
+                self.retire_files()?;
                 if active {
                     self.base_closed("files")?;
                 } else {
@@ -856,8 +860,7 @@ impl Core {
                 } else if self.tasks.present(id)
                     || self.pending_launch.contains_key(id)
                     || self.pending_backups.contains(id)
-                    || self.archives.busy_for(r.install.id)
-                    || matches!(self.pages.view(home), Some(View::Saves(_)))
+                    || self.archives.busy_for_repair(r.install.id)
                 {
                     self.inform("请先退出游戏并结束存档操作");
                 } else if !self.workflow.relocating(&r.install.id)
@@ -1709,21 +1712,23 @@ impl Core {
         use wdeck_archive_ui::Outcome as S;
         for item in items {
             match item {
-                S::Page(page) => {
-                    if let Some(view @ View::Saves(_)) = self.pages.view(Role::Home) {
-                        self.present(Role::Home, view, *page);
+                S::Page(owner, page) => {
+                    if self.archive_visible(owner)
+                        && self.archives.current_revision(owner, page.revision)
+                    {
+                        self.present(Role::Home, View::Saves(owner.install.to_string()), *page);
                     }
                 }
-                S::Close => {
-                    if matches!(self.pages.view(Role::Home), Some(View::Saves(_))) {
+                S::Close(owner) => {
+                    if self.archive_visible(owner) {
                         self.pop(Role::Home)?;
                     }
                 }
                 S::Notify(t) => self.banner(t),
                 S::SummaryChanged(install) => self.refresh_save_summary(install)?,
-                S::Pick(purpose) => {
-                    if matches!(self.pages.view(Role::Home), Some(View::Saves(_)))
-                        && self.archives.picker_matches(purpose)
+                S::Pick(owner, purpose) => {
+                    if self.archive_visible(owner)
+                        && self.archives.picker_owner(purpose) == Some(owner)
                     {
                         self.pending_files = Some((Some(purpose), PathBuf::new()));
                         self.go("files")?;

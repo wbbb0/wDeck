@@ -92,12 +92,32 @@ impl Transfer {
 
 struct Draft {
     id: Uuid,
+    before: Installation,
     name: String,
     target: Option<PathBuf>,
     picker: Option<Pick>,
     review: Option<Box<Transfer>>,
     error: &'static str,
     category_approval: Option<CategoryApproval>,
+}
+
+struct RouteCheck {
+    request: u64,
+    permit: Option<(u64, Option<View>)>,
+}
+
+struct Review {
+    request: u64,
+    install: Uuid,
+    draft: Uuid,
+    cancel: Cancellation,
+}
+
+#[derive(Clone, Copy)]
+enum Decision {
+    Restore,
+    UseOld,
+    Resume(Job),
 }
 
 struct Running {
@@ -164,16 +184,15 @@ pub(super) enum Report {
 pub(super) struct Transfers {
     pending: HashMap<Uuid, Transfer>,
     recent: VecDeque<Transfer>,
-    visible_leftovers: Option<(Uuid, Vec<String>)>,
-    restore_copy: Option<Uuid>,
-    use_old: Option<Uuid>,
-    draft: Option<Draft>,
+    visible_leftovers: HashMap<Uuid, Vec<String>>,
+    // One editor per installation. Reopening a closed editor issues a new draft ID.
+    drafts: HashMap<Uuid, Draft>,
     pub(super) reports: Receiver<Report>,
     send: Sender<Report>,
     running: Option<Running>,
-    reviewing: Option<(u64, Cancellation)>,
-    routing: Option<(u64, u64, Option<View>)>,
-    decision: Option<(Uuid, Job)>,
+    reviewing: Option<Review>,
+    routing: Option<RouteCheck>,
+    decisions: HashMap<Uuid, Decision>,
     serial: u64,
     markers: wdeck_storage::fs::Dir,
     last: Option<(Uuid, &'static str)>,
@@ -231,16 +250,14 @@ impl Transfers {
         let state = Self {
             pending,
             recent,
-            visible_leftovers: None,
-            restore_copy: None,
-            use_old: None,
-            draft: None,
+            visible_leftovers: HashMap::new(),
+            drafts: HashMap::new(),
             reports,
             send,
             running: None,
             reviewing: None,
             routing: None,
-            decision: None,
+            decisions: HashMap::new(),
             serial: 0,
             markers,
             last: None,
@@ -312,7 +329,19 @@ impl Transfers {
     }
 
     pub(super) fn blocks(&self, id: Uuid) -> bool {
-        self.pending.contains_key(&id) || self.running.as_ref().is_some_and(|job| job.id == id)
+        self.pending.contains_key(&id)
+            || self.running.as_ref().is_some_and(|job| job.id == id)
+            || self.reviewing_for(id)
+            || self
+                .drafts
+                .get(&id)
+                .is_some_and(|draft| draft.review.is_some())
+    }
+
+    fn reviewing_for(&self, id: Uuid) -> bool {
+        self.reviewing
+            .as_ref()
+            .is_some_and(|review| review.install == id)
     }
 
     pub(super) fn steam_protection_changed(&self, complete: bool, added: &[PathBuf]) {
@@ -331,25 +360,30 @@ impl Transfers {
         self.running.is_some()
     }
 
-    pub(super) fn picker_open(&self) -> bool {
-        self.draft
-            .as_ref()
-            .is_some_and(|draft| draft.picker.is_some())
-    }
-
     pub(super) fn match_picker(&self, purpose: Pick) -> bool {
-        self.draft
-            .as_ref()
-            .is_some_and(|draft| draft.picker == Some(purpose))
+        self.drafts
+            .values()
+            .any(|draft| draft.picker == Some(purpose))
     }
 
-    fn retire_draft(&mut self) {
-        self.draft = None;
-        self.restore_copy = None;
-        self.use_old = None;
-        if let Some((_, cancel)) = self.reviewing.as_ref() {
-            cancel.cancel();
+    pub(super) fn revoke_route(&mut self) {
+        if let Some(route) = &mut self.routing {
+            route.permit = None;
         }
+    }
+
+    pub(super) fn cancel_pickers(&mut self) {
+        for draft in self.drafts.values_mut() {
+            draft.picker = None;
+        }
+    }
+
+    fn retire_draft(&mut self, id: Uuid) -> Option<Pick> {
+        self.decisions.remove(&id);
+        if let Some(review) = self.reviewing.as_ref().filter(|r| r.install == id) {
+            review.cancel.cancel();
+        }
+        self.drafts.remove(&id).and_then(|draft| draft.picker)
     }
 
     fn load_leftovers(&mut self, db: &rusqlite::Connection, id: Uuid) -> Result<()> {
@@ -359,7 +393,7 @@ impl Transfers {
         let paths = query
             .query_map([id.to_string()], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        self.visible_leftovers = Some((id, paths));
+        self.visible_leftovers.insert(id, paths);
         Ok(())
     }
 
@@ -375,11 +409,7 @@ impl Transfers {
         if settled {
             self.marker(task_id, true)?;
             self.pending.remove(&install);
-            if self
-                .visible_leftovers
-                .as_ref()
-                .is_some_and(|(owner, _)| *owner == install)
-            {
+            if self.visible_leftovers.contains_key(&install) {
                 self.load_leftovers(db, install)?;
             }
             self.recent.retain(|receipt| receipt.intent.id() != task_id);
@@ -505,7 +535,7 @@ impl Core {
                 && !self.pending_launch.contains_key(&id)
                 && !self.dispatched.contains(&id)
                 && !self.pending_backups.contains(&id)
-                && !self.archives.busy_for(install.id)
+                && !self.archives.busy_for_repair(install.id)
                 && !self.updater.prevent_sleep()
                 && !self.files_tasks.busy(),
             "请先退出游戏并结束相关操作"
@@ -550,7 +580,10 @@ impl Core {
         let control = self.transfers.send.clone();
         self.transfers.serial += 1;
         let request = self.transfers.serial;
-        self.transfers.routing = Some((request, self.focus.epoch, self.pages.view(Role::Home)));
+        self.transfers.routing = Some(RouteCheck {
+            request,
+            permit: Some((self.focus.epoch, self.pages.view(Role::Home))),
+        });
         std::thread::spawn(move || {
             let result = install
                 .origin
@@ -570,18 +603,30 @@ impl Core {
     }
 
     pub(super) fn begin_transfer(&mut self, id: Uuid) -> Result<()> {
-        self.transfers.load_leftovers(&self.db, id)?;
-        if !self.transfers.blocks(id)
+        if !self.transfers.pending.contains_key(&id)
+            && self
+                .transfers
+                .running
+                .as_ref()
+                .is_none_or(|run| run.id != id)
+            && !self.transfers.drafts.contains_key(&id)
             && self.most_recent(id).is_none()
-            && !self.new_transfer_draft(id, None)?
         {
-            return Ok(());
-        }
-        if self.pages.view(Role::Home) == Some(View::LibraryTransfer(id)) {
-            self.render_page(Role::Home)
+            if !self.new_transfer_draft(id, None)? {
+                return Ok(());
+            }
         } else {
-            self.push(Role::Home, View::LibraryTransfer(id))
+            self.transfers.load_leftovers(&self.db, id)?;
         }
+        self.open_transfer_view(id)
+    }
+
+    fn open_transfer_view(&mut self, id: Uuid) -> Result<()> {
+        if let Err(error) = self.push(Role::Home, View::LibraryTransfer(id)) {
+            self.release_transfer(id);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn new_transfer_draft(
@@ -594,8 +639,8 @@ impl Core {
             self.inform(error.to_string());
             return Ok(false);
         }
-        self.transfers.retire_draft();
         self.transfers.load_leftovers(&self.db, id)?;
+        self.transfers.retire_draft(id);
         let (target, name) = requested.map_or_else(
             || {
                 (
@@ -610,15 +655,19 @@ impl Core {
             },
             |(root, name)| (Some(root), name),
         );
-        self.transfers.draft = Some(Draft {
+        self.transfers.drafts.insert(
             id,
-            name,
-            target,
-            picker: None,
-            review: None,
-            error: "",
-            category_approval: None,
-        });
+            Draft {
+                id: Uuid::new_v4(),
+                before: game.install,
+                name,
+                target,
+                picker: None,
+                review: None,
+                error: "",
+                category_approval: None,
+            },
+        );
         Ok(true)
     }
 
@@ -635,11 +684,7 @@ impl Core {
                         .readonly(),
                 );
             }
-            if let Some((_, job)) = self
-                .transfers
-                .decision
-                .filter(|(request, _)| *request == id)
-            {
+            if let Some(Decision::Resume(job)) = self.transfers.decisions.get(&id) {
                 page.style = Style::Confirm;
                 page.cursor = "back".into();
                 match job {
@@ -726,9 +771,17 @@ impl Core {
                 );
                 page.push(Field::new("transfer-keep", "保留可见文件并结束").action());
             }
-        } else if let Some(draft) = self.transfers.draft.as_ref().filter(|draft| draft.id == id) {
+        } else if let Some(draft) = self.transfers.drafts.get(&id) {
             self.show_leftover_staging(&mut page, id);
-            if let Some(task) = draft.review.as_ref() {
+            if game
+                .as_ref()
+                .is_none_or(|game| game.install != draft.before)
+            {
+                page.push(
+                    Field::new("transfer-stale", "原安装记录已变化，请重新选择目标").readonly(),
+                );
+                page.push(Field::new("transfer-new", "重新核对").action());
+            } else if let Some(task) = draft.review.as_ref() {
                 transfer_paths(&mut page, task);
                 page.push(Field::new("steps", "迁移步骤").readonly().note(
                     "复制并校验内容，再更新游戏入口。旧目录会移入原卷回收站，出现变化时保留。",
@@ -771,19 +824,19 @@ impl Core {
                 page.push(
                     Field::new("transfer-choose", "选择其他卷上的游戏库")
                         .action()
-                        .off(self.transfers.reviewing.is_some()),
+                        .off(self.transfers.reviewing_for(id)),
                 );
                 page.push(
                     Field::new("transfer-name", "游戏文件夹名")
                         .value(&draft.name)
                         .edit(180)
                         .keep_edit()
-                        .off(self.transfers.reviewing.is_some()),
+                        .off(self.transfers.reviewing_for(id)),
                 );
                 page.push(
                     Field::new("transfer-review", "核对迁移")
                         .action()
-                        .off(draft.target.is_none() || self.transfers.reviewing.is_some()),
+                        .off(draft.target.is_none() || self.transfers.reviewing_for(id)),
                 );
                 if draft.category_approval.is_some() {
                     if let Some(game) = game.as_ref() {
@@ -793,7 +846,7 @@ impl Core {
                                 format!("在目标库新建 {} 分类", game.install.category),
                             )
                             .action()
-                            .off(self.transfers.reviewing.is_some()),
+                            .off(self.transfers.reviewing_for(id)),
                         );
                     }
                 }
@@ -829,7 +882,9 @@ impl Core {
                 if !run.temporary_paths.is_empty() {
                     page.push(Field::new("transfer-stop", "停止核对").action());
                 }
-            } else if self.transfers.use_old == Some(id) && current_is_migrated {
+            } else if matches!(self.transfers.decisions.get(&id), Some(Decision::UseOld))
+                && current_is_migrated
+            {
                 page.style = Style::Confirm;
                 page.cursor = "back".into();
                 page.title = "使用旧卷上的副本？".into();
@@ -838,7 +893,9 @@ impl Core {
                     Field::new("transfer-use-old-confirm", "确认使用旧副本")
                         .confirm(Emphasis::Warning),
                 );
-            } else if self.transfers.restore_copy == Some(id) && recoverable {
+            } else if matches!(self.transfers.decisions.get(&id), Some(Decision::Restore))
+                && recoverable
+            {
                 page.style = Style::Confirm;
                 page.cursor = "back".into();
                 page.title = "恢复旧目录副本？".into();
@@ -871,12 +928,7 @@ impl Core {
     }
 
     fn show_leftover_staging(&self, page: &mut Page, id: Uuid) {
-        if let Some((_, paths)) = self
-            .transfers
-            .visible_leftovers
-            .as_ref()
-            .filter(|(owner, _)| *owner == id)
-        {
+        if let Some(paths) = self.transfers.visible_leftovers.get(&id) {
             for (index, path) in paths.iter().enumerate() {
                 page.push(
                     Field::new(
@@ -891,8 +943,11 @@ impl Core {
     }
 
     pub(super) fn transfer_field(&mut self, id: Uuid, key: &str, value: String) -> Result<()> {
-        if self.transfers.reviewing.is_some()
-            && matches!(key, "transfer-choose" | "transfer-change" | "transfer-name")
+        if self.transfers.reviewing_for(id)
+            && matches!(
+                key,
+                "transfer-choose" | "transfer-change" | "transfer-name" | "transfer-new"
+            )
         {
             return Ok(());
         }
@@ -912,15 +967,22 @@ impl Core {
                     self.new_transfer_draft(id, Some(requested))?;
                 }
             }
-            "transfer-restore" => self.transfers.restore_copy = Some(id),
-            "transfer-use-old" => self.transfers.use_old = Some(id),
+            "transfer-restore" => {
+                self.transfers.decisions.insert(id, Decision::Restore);
+            }
+            "transfer-use-old" => {
+                self.transfers.decisions.insert(id, Decision::UseOld);
+            }
             "transfer-use-old-confirm" => {
-                if self.transfers.use_old.take() == Some(id) {
+                if matches!(self.transfers.decisions.remove(&id), Some(Decision::UseOld)) {
                     return self.use_old_copy(id);
                 }
             }
             "transfer-restore-confirm" => {
-                if self.transfers.restore_copy.take() == Some(id) {
+                if matches!(
+                    self.transfers.decisions.remove(&id),
+                    Some(Decision::Restore)
+                ) {
                     let task = self.most_recent(id).context("旧副本记录已变化")?;
                     self.restore_old_installation_copy(task.intent.restore_retired_copy()?)?;
                 }
@@ -931,17 +993,12 @@ impl Core {
                 }
             }
             "transfer-choose" => {
-                if self
-                    .transfers
-                    .draft
-                    .as_ref()
-                    .is_none_or(|draft| draft.id != id)
-                {
+                if !self.transfers.drafts.contains_key(&id) {
                     return Ok(());
                 }
                 self.transfers.serial = self.transfers.serial.wrapping_add(1).max(1);
                 let purpose = Pick::LocalDirectory(FIRST_PICK | self.transfers.serial);
-                let draft = self.transfers.draft.as_mut().unwrap();
+                let draft = self.transfers.drafts.get_mut(&id).unwrap();
                 draft.picker = Some(purpose);
                 draft.review = None;
                 draft.category_approval = None;
@@ -950,12 +1007,12 @@ impl Core {
                 return self.go("files");
             }
             "transfer-change" => {
-                if let Some(draft) = self.transfers.draft.as_mut().filter(|draft| draft.id == id) {
+                if let Some(draft) = self.transfers.drafts.get_mut(&id) {
                     draft.review = None;
                 }
             }
             "transfer-name" => {
-                if let Some(draft) = self.transfers.draft.as_mut().filter(|draft| draft.id == id) {
+                if let Some(draft) = self.transfers.drafts.get_mut(&id) {
                     draft.name = value;
                     draft.review = None;
                     draft.category_approval = None;
@@ -964,11 +1021,14 @@ impl Core {
             "transfer-review" => return self.review_transfer(id, false),
             "transfer-prepare" => return self.review_transfer(id, true),
             "transfer-confirm" => {
+                if self.transfers.busy() || self.transfers.reviewing.is_some() {
+                    self.inform("已有一项迁移正在处理");
+                    return Ok(());
+                }
                 let task = self
                     .transfers
-                    .draft
-                    .as_mut()
-                    .filter(|draft| draft.id == id)
+                    .drafts
+                    .get_mut(&id)
                     .and_then(|draft| draft.review.take())
                     .context("迁移审阅已失效")?;
                 return self.run_transfer(*task, Job::Execute);
@@ -980,16 +1040,11 @@ impl Core {
                     } else {
                         Job::Keep
                     };
-                    self.transfers.decision = Some((id, job));
+                    self.transfers.decisions.insert(id, Decision::Resume(job));
                 }
             }
             "transfer-run" => {
-                let Some((_, job)) = self
-                    .transfers
-                    .decision
-                    .take()
-                    .filter(|(request, _)| *request == id)
-                else {
+                let Some(Decision::Resume(job)) = self.transfers.decisions.remove(&id) else {
                     return Ok(());
                 };
                 let task = self
@@ -1005,39 +1060,27 @@ impl Core {
         self.render_page(Role::Home)
     }
 
-    pub(super) fn transfer_back(&mut self) -> Result<()> {
-        if self.transfers.decision.take().is_some()
-            || self.transfers.restore_copy.take().is_some()
-            || self.transfers.use_old.take().is_some()
-        {
-            return self.render_page(Role::Home);
+    pub(super) fn release_transfer(&mut self, id: Uuid) {
+        self.transfers.visible_leftovers.remove(&id);
+        if let Some(picker) = self.transfers.retire_draft(id) {
+            if self
+                .pending_files
+                .as_ref()
+                .is_some_and(|(pick, _)| *pick == Some(picker))
+            {
+                self.pending_files = None;
+            }
         }
-        self.transfers.retire_draft();
-        self.pop(Role::Home)
     }
 
-    pub(super) fn transfer_focus_to(&mut self, role: Option<Role>, picker: Option<Pick>) {
-        let keep = match role {
-            Some(Role::Files) => self.transfers.draft.as_ref().is_some_and(|d| {
-                d.picker.is_some()
-                    && (picker == d.picker
-                        || self.focus.active().and_then(|t| t.role) == Some(Role::Files))
-            }),
-            Some(Role::Home) => self
-                .transfers
-                .draft
-                .as_ref()
-                .is_some_and(|d| d.picker.is_none()),
-            _ => false,
+    pub(super) fn transfer_back(&mut self) -> Result<()> {
+        let Some(View::LibraryTransfer(id)) = self.pages.view(Role::Home) else {
+            return Ok(());
         };
-        if role != Some(Role::Home) {
-            self.transfers.decision = None;
-            self.transfers.restore_copy = None;
-            self.transfers.use_old = None;
+        if self.transfers.decisions.remove(&id).is_some() {
+            return self.render_page(Role::Home);
         }
-        if !keep {
-            self.transfers.retire_draft();
-        }
+        self.pop(Role::Home)
     }
 
     pub(super) fn transfer_selected(
@@ -1045,24 +1088,24 @@ impl Core {
         purpose: Pick,
         picked: Option<PickedPath>,
     ) -> Result<bool> {
-        if !self.transfers.match_picker(purpose) {
-            return Ok(false);
-        }
-        let Some(draft) = &mut self.transfers.draft else {
+        let Some((&id, draft)) = self
+            .transfers
+            .drafts
+            .iter_mut()
+            .find(|(_, draft)| draft.picker == Some(purpose))
+        else {
             return Ok(false);
         };
-        if self.pages.view(Role::Home) != Some(View::LibraryTransfer(draft.id)) {
-            self.transfers.retire_draft();
-            return Ok(false);
-        }
         draft.picker = None;
         if let Some(picked) = picked.filter(|path| path.directory && path.path.is_absolute()) {
             draft.target = Some(picked.path);
             draft.error = "";
             draft.category_approval = None;
         }
-        self.render_page(Role::Home)?;
-        self.go("home")?;
+        if self.pages.view(Role::Home) == Some(View::LibraryTransfer(id)) {
+            self.render_page(Role::Home)?;
+            self.go("home")?;
+        }
         Ok(true)
     }
 
@@ -1075,10 +1118,11 @@ impl Core {
         self.transfer_ready(&game, false)?;
         let draft = self
             .transfers
-            .draft
-            .as_mut()
-            .filter(|d| d.id == id)
+            .drafts
+            .get_mut(&id)
             .context("迁移页面已失效")?;
+        ensure!(game.install == draft.before, "游戏位置已变化，请重新核对");
+        let draft_id = draft.id;
         ensure!(draft.picker.is_none(), "请先完成目录选择");
         let library = draft.target.clone().context("请先选择目标游戏库")?;
         let name = draft.name.clone();
@@ -1098,7 +1142,12 @@ impl Core {
         self.transfers.serial += 1;
         let token = self.transfers.serial;
         let cancel = Cancellation::default();
-        self.transfers.reviewing = Some((token, cancel.clone()));
+        self.transfers.reviewing = Some(Review {
+            request: token,
+            install: id,
+            draft: draft_id,
+            cancel: cancel.clone(),
+        });
         std::thread::spawn(move || {
             let reviewed = (|| {
                 let reviewed = storage::review_move(
@@ -1144,7 +1193,7 @@ impl Core {
             self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);
             return Ok(());
         }
-        if self.transfers.busy() {
+        if self.transfers.busy() || self.transfers.reviewing.is_some() {
             self.inform("已有一项迁移正在处理");
             return Ok(());
         }
@@ -1196,7 +1245,8 @@ impl Core {
             self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);
             return Ok(());
         }
-        if self.transfers.busy() {
+        if self.transfers.busy() || self.transfers.reviewing.is_some() {
+            self.inform("已有一项迁移正在处理");
             return Ok(());
         }
         let task = self.most_recent(id).context("旧副本记录已变化")?.clone();
@@ -1261,11 +1311,20 @@ impl Core {
         match report {
             Report::DefaultRoute(request, previous, target, result) => {
                 let outcome = (|| -> Result<()> {
-                    let Some((issued, epoch, view)) = self.transfers.routing.take() else {
+                    if self
+                        .transfers
+                        .routing
+                        .as_ref()
+                        .is_none_or(|route| route.request != request)
+                    {
+                        return Ok(());
+                    }
+                    let Some((epoch, view)) =
+                        self.transfers.routing.take().and_then(|route| route.permit)
+                    else {
                         return Ok(());
                     };
-                    if issued != request
-                        || epoch != self.focus.epoch
+                    if epoch != self.focus.epoch
                         || view != self.pages.view(Role::Home)
                         || target != self.workflow.root()
                     {
@@ -1275,6 +1334,7 @@ impl Core {
                     if current.install.root != previous.root
                         || current.install.origin != previous.origin
                         || current.install.position_version != previous.position_version
+                        || self.transfers.blocks(current.install.id)
                         || self.transfer_ready(&current, false).is_err()
                     {
                         self.inform("游戏或目标库已变化，请重新打开迁移");
@@ -1289,8 +1349,11 @@ impl Core {
                                 .and_then(OsStr::to_str)
                                 .unwrap_or_default()
                                 .to_owned();
-                            if self.new_transfer_draft(current.install.id, Some((target, name)))? {
-                                self.push(Role::Home, View::LibraryTransfer(current.install.id))?;
+                            if self.transfers.drafts.contains_key(&current.install.id)
+                                || self
+                                    .new_transfer_draft(current.install.id, Some((target, name)))?
+                            {
+                                self.open_transfer_view(current.install.id)?;
                             }
                         }
                         Ok(false) => {
@@ -1312,15 +1375,20 @@ impl Core {
                     .transfers
                     .reviewing
                     .as_ref()
-                    .is_none_or(|(request, _)| *request != token)
+                    .is_none_or(|review| review.request != token || review.install != id)
                 {
                     return Ok(());
                 }
-                let (_, cancel) = self.transfers.reviewing.take().context("迁移审阅已失效")?;
-                if cancel.check().is_err() {
-                    return Ok(());
+                let review = self.transfers.reviewing.take().context("迁移审阅已失效")?;
+                if review.cancel.check().is_err() {
+                    return self.refresh_transfer(id);
                 }
-                if let Some(draft) = self.transfers.draft.as_mut().filter(|draft| draft.id == id) {
+                if let Some(draft) = self
+                    .transfers
+                    .drafts
+                    .get_mut(&id)
+                    .filter(|draft| draft.id == review.draft)
+                {
                     match result {
                         Ok(task) => draft.review = Some(task),
                         Err(error) => match error.downcast::<CategoryApproval>() {
@@ -1436,7 +1504,7 @@ impl Core {
                     }
                 }
                 self.update_file_claims()?;
-                self.transfers.retire_draft();
+                self.transfers.retire_draft(id);
                 self.invalidate_usage(id)?;
                 self.banner(Toast {
                     id: format!("migration:{operation}"),

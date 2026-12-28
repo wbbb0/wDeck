@@ -5,7 +5,11 @@ use wdeck_storage::{self as storage, ImportMode, ImportPlan, RootIdentity};
 use wdeck_workflow::{Installation, ManagedRoot};
 
 pub(super) fn publish(core: &mut Core) -> Result<db::Record> {
-    let source = core.paths.home.join("Downloads/Fixture");
+    publish_named(core, "Fixture")
+}
+
+fn publish_named(core: &mut Core, name: &str) -> Result<db::Record> {
+    let source = core.paths.home.join("Downloads").join(name);
     let library = core.workflow.root().to_owned();
     fs::create_dir_all(&source)?;
     let entry = source.join("launch");
@@ -22,11 +26,7 @@ pub(super) fn publish(core: &mut Core) -> Result<db::Record> {
     )?;
     let prepared = storage::prepare(&job, &Default::default(), &Default::default())?;
     storage::record_prepared(&core.db, job.id, &prepared)?;
-    let job = storage::set_destination(
-        &core.db,
-        job.id,
-        &storage::game_destination("VN", "Fixture")?,
-    )?;
+    let job = storage::set_destination(&core.db, job.id, &storage::game_destination("VN", name)?)?;
     storage::publish(&core.db, job.id, |tx, published| {
         db::register_workflow(
             tx,
@@ -97,11 +97,7 @@ fn finish(core: &mut Core) -> Result<()> {
     anyhow::bail!("operation did not finish")
 }
 
-#[test]
-#[ignore = "needs isolated Xvfb, network namespace and built Home"]
-fn storage_actor_uninstall_and_reassociate() -> Result<()> {
-    ensure!(enabled("WD_ISOLATED"), "isolated check only");
-    let temp = tempfile::tempdir()?;
+fn actor_paths(temp: &tempfile::TempDir) -> Result<Paths> {
     let home = temp.path().to_owned();
     let data = home.join("data");
     let paths = Paths {
@@ -118,6 +114,214 @@ fn storage_actor_uninstall_and_reassociate() -> Result<()> {
         fs::create_dir_all(path)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
+    Ok(paths)
+}
+
+fn finish_archive(core: &mut Core) -> Result<()> {
+    let event = core.archives.events().recv_timeout(WAIT)?;
+    let outputs = core.archives.handle(&core.db, event)?;
+    core.save_result(outputs)
+}
+
+#[test]
+#[ignore = "needs isolated Xvfb, network namespace and built Home"]
+fn storage_actor_archive_replies_follow_the_install_and_generation() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(actor_paths(&temp)?, false, tx, updates)?;
+    let first = publish(&mut core)?;
+    let second = publish_named(&mut core, "Second")?;
+    fs::create_dir(first.install.root.join("save"))?;
+    fs::write(first.install.root.join("save/slot"), b"fixture save")?;
+    let a = View::Saves(first.id());
+    let b = View::Saves(second.id());
+    core.push(HOME, a.clone())?;
+    finish_archive(&mut core)?;
+    let revision = page(&core).revision;
+    core.field(HOME, revision, "manual-path", "save".into())?;
+    press(&mut core, "manual-add")?;
+    press(&mut core, "exchange-open")?;
+    press(&mut core, "exchange-export")?;
+    let ticket = core
+        .pending_files
+        .as_ref()
+        .and_then(|(pick, _)| *pick)
+        .context("missing archive ticket")?;
+    let first_owner = core.pages.archive.unwrap();
+    core.push(HOME, b.clone())?;
+    finish_archive(&mut core)?;
+    let before = page(&core).revision;
+    let epoch = core.focus.epoch;
+    core.archive_selection(ticket, None)?;
+    assert_eq!(core.focus.epoch, epoch);
+    assert_eq!(page(&core).revision, before);
+    assert_eq!(core.pages.view(HOME), Some(b.clone()));
+    assert!(core.archives.picker_owner(ticket).is_none());
+    core.push(HOME, a.clone())?;
+    assert_eq!(core.pages.archive, Some(first_owner));
+    assert!(page(&core).field("exchange-export").is_some());
+    core.back(HOME)?;
+    let close = core.archives.back();
+    core.push(HOME, a.clone())?;
+    assert_ne!(core.pages.archive, Some(first_owner));
+    core.save_result(close)?;
+    core.archive_selection(ticket, None)?;
+    assert_eq!(core.pages.view(HOME), Some(a.clone()));
+    finish_archive(&mut core)?;
+    press(&mut core, "clear-saves")?;
+    finish_archive(&mut core)?;
+    assert!(core.archives.busy_for_repair(first.install.id));
+    core.push(HOME, b.clone())?;
+    assert!(!core.archives.busy_for_repair(second.install.id));
+    assert!(core.archives.busy_for_repair(first.install.id));
+    core.back(HOME)?;
+    assert_eq!(core.pages.view(HOME), Some(a));
+    assert!(page(&core).field("change-confirm").is_some());
+    core.forget_page_client(HOME);
+    assert!(!core.archives.busy_for_repair(first.install.id));
+    assert!(first.install.root.join("save/slot").is_file());
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs isolated Xvfb, network namespace and built Home"]
+fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(actor_paths(&temp)?, false, tx, updates)?;
+    let first = publish(&mut core)?;
+    let second = publish_named(&mut core, "Second")?;
+    let replacement = first.install.root.join("other");
+    fs::copy(first.install.root.join("launch"), &replacement)?;
+    core.start_repair(HOME, first.clone(), repair::Kind::Entry)?;
+    let a = core.pages.view(HOME);
+    press(&mut core, "choose")?;
+    let ticket = core
+        .pending_files
+        .as_ref()
+        .and_then(|(pick, _)| *pick)
+        .context("missing repair ticket")?;
+    core.start_repair(HOME, second.clone(), repair::Kind::Entry)?;
+    let b = core.pages.view(HOME);
+    assert_ne!(a, b);
+    core.repair_selection(
+        ticket,
+        Some(PickedPath {
+            entry_hint: None,
+            path: replacement,
+            directory: false,
+        }),
+    )?;
+    assert!(core.repairing(first.install.id));
+    assert!(!core.repairing(second.install.id));
+    assert!(!core.archive_available(&first.id())?);
+    press(&mut core, "choose")?;
+    let other = core
+        .pending_files
+        .as_ref()
+        .and_then(|(pick, _)| *pick)
+        .context("missing other repair ticket")?;
+    core.repair_selection(
+        other,
+        Some(PickedPath {
+            entry_hint: None,
+            path: second.install.root.join("other"),
+            directory: false,
+        }),
+    )?;
+    assert!(
+        page(&core).field("check").is_some(),
+        "busy slot lost the second selection"
+    );
+    let result = core.repair.receive.recv_timeout(WAIT)?;
+    core.repair_complete(result)?;
+    assert_eq!(core.pages.view(HOME), b);
+    assert!(core.repairing(first.install.id));
+    assert!(page(&core).field("check").is_some());
+    core.start_repair(HOME, first.clone(), repair::Kind::Entry)?;
+    assert_eq!(core.pages.view(HOME), a);
+    assert_eq!(core.pages.stacks[&HOME].len(), 2);
+    press(&mut core, "apply")?;
+    core.start_repair(HOME, second, repair::Kind::Entry)?;
+    core.back(HOME)?;
+    assert_eq!(core.pages.view(HOME), a);
+    assert!(core.repairing(first.install.id));
+    let result = core.repair.receive.recv_timeout(WAIT)?;
+    core.repair_complete(result)?;
+    assert!(!core.repairing(first.install.id));
+    assert_eq!(db::get(&core.db, &first.id())?, Some(first));
+    assert!(page(&core).field("apply").is_none());
+    press(&mut core, "choose")?;
+    let ticket = core
+        .pending_files
+        .as_ref()
+        .and_then(|(pick, _)| *pick)
+        .context("missing second ticket")?;
+    core.cancel_storage_pickers()?;
+    core.repair_selection(ticket, None)?;
+    assert!(core.pending_files.is_none());
+    assert_eq!(core.pages.view(HOME), a);
+    core.forget_page_client(HOME);
+    assert!(core.pages.view(HOME).is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs isolated Xvfb, network namespace and built Home"]
+fn storage_actor_files_retirement_revokes_the_ticket_before_window_teardown() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(actor_paths(&temp)?, false, tx, updates)?;
+    let game = publish(&mut core)?;
+    core.begin_transfer(game.install.id)?;
+    let revision = page(&core).revision;
+    core.field(HOME, revision, "transfer-name", "Edited".into())?;
+    press(&mut core, "transfer-choose")?;
+    let old = core
+        .pending_files
+        .as_ref()
+        .and_then(|(pick, _)| *pick)
+        .context("missing first picker")?;
+    assert!(core.transfers.match_picker(old));
+
+    // Closing the task removes input authority immediately, even when the
+    // compositor must keep its last frame until the next activation.
+    core.retire_files()?;
+    assert!(core.remove_after.contains(&Role::Files));
+    assert!(!core.transfers.match_picker(old));
+    assert!(!core.transfer_selected(old, None)?);
+    assert_eq!(page(&core).field("transfer-name").unwrap().value, "Edited");
+
+    // An old window finishing its transition must not sweep a new request.
+    press(&mut core, "transfer-choose")?;
+    let next = core
+        .pending_files
+        .as_ref()
+        .and_then(|(pick, _)| *pick)
+        .context("missing second picker")?;
+    assert_ne!(old, next);
+    core.retire_client(Role::Files);
+    assert!(!core.remove_after.contains(&Role::Files));
+    assert!(core.transfers.match_picker(next));
+    assert!(!core.transfer_selected(old, None)?);
+    core.cancel_storage_pickers()?;
+    assert!(!core.transfers.match_picker(next));
+    assert_eq!(page(&core).field("transfer-name").unwrap().value, "Edited");
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs isolated Xvfb, network namespace and built Home"]
+fn storage_actor_uninstall_and_reassociate() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    let temp = tempfile::tempdir()?;
+    let paths = actor_paths(&temp)?;
     let (tx, _signals) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
     let mut core = Core::create(paths, false, tx, updates)?;
@@ -210,26 +414,30 @@ fn storage_actor_uninstall_and_reassociate() -> Result<()> {
 fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
     let temp = tempfile::tempdir()?;
-    let home = temp.path().to_path_buf();
-    let data = home.join("data");
-    let paths = Paths {
-        prefixes: data.join("prefixes"),
-        saves: data.join("saves"),
-        art: data.join("art"),
-        bin: std::env::var("WD_STORAGE_BIN")?.into(),
-        runtime: home.join("runtime"),
-        platform: home.join("platform"),
-        home,
-        data,
-    };
-    for path in [&paths.prefixes, &paths.saves, &paths.art, &paths.runtime] {
-        fs::create_dir_all(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
+    let paths = actor_paths(&temp)?;
     let (tx, _signals) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
     let mut core = Core::create(paths, false, tx, updates)?;
     let original = publish(&mut core)?;
+    let second = publish_named(&mut core, "Second")?;
+    // A -> B -> A can have the same focus epoch and page identity. A late
+    // volume check must not navigate on behalf of the earlier visit.
+    core.push(HOME, View::Details(original.id()))?;
+    core.route_default_move(original.clone())?;
+    core.push(HOME, View::Details(second.id()))?;
+    core.back(HOME)?;
+    let old = core.transfers.reports.recv_timeout(WAIT)?;
+    let library_transfer::Report::DefaultRoute(request, install, target, _) = old else {
+        anyhow::bail!("missing default route check");
+    };
+    core.transfer_report(library_transfer::Report::DefaultRoute(
+        request,
+        install,
+        target,
+        Ok(true),
+    ))?;
+    assert_eq!(core.pages.view(HOME), Some(View::Details(original.id())));
+    core.back(HOME)?;
     // The old same-volume workflow may reject a request after discovery.
     core.route_default_move(original.clone())?;
     let rejected_route = core.transfers.reports.recv_timeout(WAIT)?;
@@ -269,9 +477,19 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     assert!(!core.transfer_selected(Pick::LocalDirectory(serial + 1), selection())?);
     assert!(core.transfer_selected(Pick::LocalDirectory(serial), selection())?);
     assert!(!core.transfer_selected(Pick::LocalDirectory(serial), selection())?);
+    core.exchange_focus_to(Some(Role::Shell))?;
+    core.render_page(HOME)?;
+    assert!(page(&core).field("transfer-review").is_some());
     press(&mut core, "transfer-review")?;
+    assert!(core.transfers.blocks(id));
+    core.begin_transfer(second.install.id)?;
+    let revision = page(&core).revision;
+    core.field(HOME, revision, "transfer-name", "Edited".into())?;
+    assert_eq!(page(&core).field("transfer-name").unwrap().value, "Edited");
     let message = core.transfers.reports.recv_timeout(WAIT)?;
     core.transfer_report(message)?;
+    assert_eq!(page(&core).field("transfer-name").unwrap().value, "Edited");
+    core.begin_transfer(id)?;
     assert!(page(&core).field("transfer-prepare").is_some());
     assert!(!target.path().join("VN").exists());
 
@@ -294,8 +512,9 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     assert!(core.transfers.blocks(id));
     assert!(core.transfers.busy());
     assert!(!core.archive_available(&original.id())?);
-    // A resumed operation may finish with no foreground draft in memory.
-    core.transfer_focus_to(Some(Role::Shell), None);
+    // Execution remains owned by the service after A closes. B keeps its draft.
+    core.back(HOME)?;
+    core.exchange_focus_to(Some(Role::Shell))?;
     while core.transfers.busy() {
         let message = core.transfers.reports.recv_timeout(WAIT)?;
         core.transfer_report(message)?;
@@ -306,6 +525,8 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     assert_eq!(moved.install.position_version, 1);
     assert!(!original.install.root.exists());
     assert!(!core.transfers.blocks(id));
+    assert_eq!(page(&core).field("transfer-name").unwrap().value, "Edited");
+    core.begin_transfer(id)?;
     assert!(core.archive_available(&original.id())?);
     assert!(page(&core).field("transfer-current").is_some());
     press(&mut core, "transfer-use-old")?;

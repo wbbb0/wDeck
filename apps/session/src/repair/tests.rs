@@ -198,30 +198,73 @@ impl Fixture {
 }
 
 #[test]
+fn covering_a_read_keeps_the_inspection_and_its_protection() -> Result<()> {
+    let f = Fixture::new(true)?;
+    let id = Uuid::new_v4();
+    let request = Uuid::new_v4();
+    let mut state = State {
+        drafts: HashMap::from([(
+            id,
+            Draft {
+                id,
+                home: Some(1),
+                kind: Kind::Entry,
+                record: f.record.clone(),
+                picker: None,
+                stage: Stage::Checking,
+            },
+        )]),
+        worker: Some(Worker {
+            draft: id,
+            request,
+            install: f.record.install.id,
+            cancel: Cancellation::default(),
+        }),
+        ..Default::default()
+    };
+    state.covered(id);
+    assert!(matches!(state.drafts[&id].stage, Stage::Checking));
+    assert!(state.blocks(f.record.install.id));
+    assert!(!state.blocks(Uuid::new_v4()));
+    assert!(!state.accept_completion(id, Uuid::new_v4()));
+    assert!(state.accept_completion(id, request));
+    assert!(!state.accept_completion(id, request));
+    f.remains()
+}
+
+#[test]
 fn covering_a_confirmation_revokes_it_even_if_the_user_returns_before_completion() -> Result<()> {
     let f = Fixture::new(true)?;
     let id = Uuid::new_v4();
+    let request = Uuid::new_v4();
     let mut state = State {
-        draft: Some(Draft {
+        drafts: HashMap::from([(
             id,
-            home: Some(1),
-            kind: Kind::Entry,
-            record: f.record.clone(),
-            picker: None,
-            stage: Stage::Applying,
+            Draft {
+                id,
+                home: Some(1),
+                kind: Kind::Entry,
+                record: f.record.clone(),
+                picker: None,
+                stage: Stage::Applying,
+            },
+        )]),
+        worker: Some(Worker {
+            draft: id,
+            request,
+            install: f.record.install.id,
+            cancel: Cancellation::default(),
         }),
-        worker: Some((id, Cancellation::default())),
         ..Default::default()
     };
     state.covered(Uuid::new_v4());
-    assert!(!state.worker.as_ref().unwrap().1.is_cancelled());
+    assert!(!state.worker.as_ref().unwrap().cancel.is_cancelled());
     state.covered(id);
-    assert!(matches!(
-        state.draft.as_ref().unwrap().stage,
-        Stage::Error(_)
-    ));
-    assert!(!state.accept_completion(id));
+    assert!(matches!(state.drafts[&id].stage, Stage::Error(_)));
+    assert!(state.blocks(f.record.install.id));
+    assert!(!state.accept_completion(id, request));
     assert!(state.worker.is_none());
+    assert!(!state.blocks(f.record.install.id));
     f.remains()
 }
 

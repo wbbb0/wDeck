@@ -310,18 +310,26 @@ fn effective(
     Ok(selected.into_iter().collect())
 }
 
+/// A new generation is issued when an installation is closed or rebound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ViewRef {
+    pub install: Uuid,
+    generation: u64,
+}
+
 #[derive(Clone, Debug)]
 pub enum Outcome {
-    Page(Box<Page>),
+    Page(ViewRef, Box<Page>),
     Notify(Toast),
-    Close,
+    Close(ViewRef),
     SummaryChanged(Uuid),
-    Pick(wdeck_protocol::Pick),
+    Pick(ViewRef, wdeck_protocol::Pick),
 }
 
 pub struct Archives {
     root: PathBuf,
-    active: Option<View>,
+    views: BTreeMap<Uuid, View>,
+    active: Option<Uuid>,
     send: Sender<WorkerEvent>,
     receive: Receiver<WorkerEvent>,
     workers: BTreeMap<u64, (Uuid, bool)>,
@@ -356,6 +364,8 @@ impl HistoryCheck {
 
 struct View {
     install: Uuid,
+    generation: u64,
+    position_version: u64,
     roots: Option<SaveRoots>,
     origin: Option<RootIdentity>,
     clearance: Option<Arc<Clearance>>,
@@ -396,6 +406,13 @@ enum ReviewKind {
 }
 
 impl View {
+    fn reference(&self) -> ViewRef {
+        ViewRef {
+            install: self.install,
+            generation: self.generation,
+        }
+    }
+
     fn snapshot_pages(&self) -> usize {
         self.snapshots.len().div_ceil(SNAPSHOTS_PER_PAGE).max(1)
     }
@@ -466,6 +483,7 @@ impl Archives {
         let (send, receive) = unbounded();
         Ok(Self {
             root: save_root,
+            views: BTreeMap::new(),
             active: None,
             send,
             receive,
@@ -542,15 +560,17 @@ impl Archives {
 
     pub fn busy_for_repair(&self, id: Uuid) -> bool {
         self.workers.values().any(|&(install, _)| install == id)
-            || self.active.as_ref().is_some_and(|view| {
-                view.install == id && (view.confirm.is_some() || view.confirm_change.is_some())
+            || self.views.get(&id).is_some_and(|view| {
+                view.confirm.is_some()
+                    || view.confirm_change.is_some()
+                    || view.exchange.has_review()
             })
     }
 
     /// Keep this guard until the original installation row has been removed.
     pub fn removal_guard(&self, id: Uuid) -> Result<InstallGuard> {
         ensure!(
-            !self.busy_for(id),
+            !self.busy_for_repair(id),
             "installation has a pending save operation"
         );
         let store = SaveStore::open(&self.root)?;
@@ -573,7 +593,7 @@ impl Archives {
         roots: SaveRoots,
         origin: Option<RootIdentity>,
     ) -> Result<Page> {
-        self.view_with_clearance(db, id, roots, origin, None)
+        self.view_with_clearance(db, id, roots, origin, None, 0)
     }
 
     pub fn view_with_clearance(
@@ -583,12 +603,13 @@ impl Archives {
         roots: SaveRoots,
         origin: Option<RootIdentity>,
         clearance: Option<Clearance>,
+        position_version: u64,
     ) -> Result<Page> {
-        self.open_view(db, id, Some(roots), origin, clearance)
+        self.open_view(db, id, Some(roots), origin, clearance, position_version)
     }
 
     pub fn detached_view(&mut self, db: &Connection, id: Uuid) -> Result<Page> {
-        self.open_view(db, id, None, None, None)
+        self.open_view(db, id, None, None, None, 0)
     }
 
     fn open_view(
@@ -598,46 +619,97 @@ impl Archives {
         roots: Option<SaveRoots>,
         origin: Option<RootIdentity>,
         clearance: Option<Clearance>,
+        position_version: u64,
     ) -> Result<Page> {
         let policy = policy(db, id)?;
-        self.leave_view();
-        self.active = Some(View {
-            install: id,
-            roots,
-            origin,
-            clearance: clearance.map(Arc::new),
-            policy,
-            revision: 0,
-            running: None,
-            read_cancel: None,
-            candidates: Vec::new(),
-            candidate_proofs: BTreeMap::new(),
-            snapshots: Vec::new(),
-            snapshot_page: 0,
-            unavailable: Vec::new(),
-            confirm: None,
-            confirm_change: None,
-            checking: None,
-            restore_page: 0,
-            change_page: 0,
-            manual_base: SaveBase::Game,
-            manual_path: String::new(),
-            status: String::new(),
-            locked: false,
-            recover_pending: false,
-            paths_checked: false,
-            exchange: exchange::Form::default(),
-        });
+        if let Some(view) = self.views.get_mut(&id) {
+            if view.position_version == position_version
+                && view.roots == roots
+                && view.origin == origin
+                && view.clearance.as_deref() == clearance.as_ref()
+                && view.policy == policy
+            {
+                self.active = Some(id);
+                self.revision = self.revision.saturating_add(1);
+                view.revision = self.revision;
+                return Ok(render(view));
+            }
+        }
+        // A changed binding invalidates only this installation's evidence.
+        self.close_view(id);
+        self.active = Some(id);
+        self.views.insert(
+            id,
+            View {
+                install: id,
+                generation: self.revision.saturating_add(1),
+                position_version,
+                roots,
+                origin,
+                clearance: clearance.map(Arc::new),
+                policy,
+                revision: 0,
+                running: None,
+                read_cancel: None,
+                candidates: Vec::new(),
+                candidate_proofs: BTreeMap::new(),
+                snapshots: Vec::new(),
+                snapshot_page: 0,
+                unavailable: Vec::new(),
+                confirm: None,
+                confirm_change: None,
+                checking: None,
+                restore_page: 0,
+                change_page: 0,
+                manual_base: SaveBase::Game,
+                manual_path: String::new(),
+                status: String::new(),
+                locked: false,
+                recover_pending: false,
+                paths_checked: false,
+                exchange: exchange::Form::default(),
+            },
+        );
         self.start(Operation::Inspect);
         Ok(self.page().unwrap())
     }
 
+    fn current(&self) -> Option<&View> {
+        self.views.get(&self.active?)
+    }
+
+    pub fn current_ref(&self) -> Option<ViewRef> {
+        self.current().map(View::reference)
+    }
+
+    pub fn current_revision(&self, owner: ViewRef, revision: u64) -> bool {
+        self.current()
+            .is_some_and(|view| view.reference() == owner && view.revision == revision)
+    }
+
     pub fn page(&self) -> Option<Page> {
-        self.active.as_ref().map(render)
+        self.current().map(render)
+    }
+
+    pub fn binding_matches(
+        &self,
+        db: &Connection,
+        id: Uuid,
+        roots: Option<&SaveRoots>,
+        origin: Option<&RootIdentity>,
+        position_version: u64,
+    ) -> Result<bool> {
+        let Some(view) = self.views.get(&id) else {
+            return Ok(false);
+        };
+        Ok(view.position_version == position_version
+            && view.roots.as_ref() == roots
+            && view.origin.as_ref() == origin
+            && view.policy == policy(db, id)?)
     }
 
     pub fn clearance_matches(&self, id: Uuid, clearance: Option<&Clearance>) -> bool {
-        self.active.as_ref().is_none_or(|view| {
+        self.views.get(&id).is_none_or(|view| {
             !matches!(view.confirm_change, Some(Change::Clear(_)))
                 || (view.install == id && view.clearance.as_deref() == clearance)
         })
@@ -659,7 +731,7 @@ impl Archives {
         if key.starts_with("exchange-") {
             return Ok(self.exchange_field(key));
         }
-        let current = self.active.as_mut().unwrap();
+        let current = self.views.get_mut(&self.active.unwrap()).unwrap();
         let previous_policy = current.policy.clone();
         let mut save = false;
         match key {
@@ -811,7 +883,8 @@ impl Archives {
                     if let Some(snapshot) = current.visible_snapshots().iter().find(|s| s.id == id)
                     {
                         if snapshot.kind == SnapshotKind::Received {
-                            self.start_exchange(exchange::Job::ReviewRestore(id));
+                            let owner = current.install;
+                            self.start_exchange(owner, exchange::Job::ReviewRestore(id));
                         } else {
                             self.start(Operation::ReviewRestore(id));
                         }
@@ -835,14 +908,26 @@ impl Archives {
 
     /// Drop the view and any unsent confirmations. A worker already doing
     /// a backup or restore remains owned by the archive service.
-    pub fn leave_view(&mut self) {
-        if let Some(cancel) = self.active.take().and_then(|view| view.read_cancel) {
-            cancel.cancel();
+    pub fn close_view(&mut self, id: Uuid) {
+        if self.active == Some(id) {
+            self.active = None;
+        }
+        if let Some(view) = self.views.remove(&id) {
+            let committed = view
+                .running
+                .and_then(|serial| self.workers.get(&serial))
+                .is_some_and(|(_, writes)| *writes);
+            if let Some(cancel) = view.read_cancel.filter(|_| !committed) {
+                cancel.cancel();
+            }
         }
     }
 
     pub fn back(&mut self) -> Vec<Outcome> {
-        if let Some(view) = &mut self.active {
+        let Some(owner) = self.current_ref() else {
+            return Vec::new();
+        };
+        if let Some(view) = self.views.get_mut(&owner.install) {
             if exchange::go_back(view) {
                 return self.updated();
             }
@@ -858,8 +943,8 @@ impl Archives {
                 return self.updated();
             }
         }
-        self.leave_view();
-        vec![Outcome::Close]
+        self.close_view(owner.install);
+        vec![Outcome::Close(owner)]
     }
 
     pub fn handle(&mut self, db: &Connection, event: WorkerEvent) -> Result<Vec<Outcome>> {
@@ -890,9 +975,10 @@ impl Archives {
             self.history_checked.insert(event.install, result);
             return Ok(vec![Outcome::SummaryChanged(event.install)]);
         }
-        let matching_view = self.active.as_ref().is_some_and(|view| {
-            view.install == event.install && view.running == Some(event.serial)
-        });
+        let matching_view = self
+            .views
+            .get(&event.install)
+            .is_some_and(|view| view.running == Some(event.serial));
         let review_only = matches!(
             event.operation,
             Operation::ReviewRestore(_) | Operation::ReviewRetirement(_) | Operation::ReviewClear
@@ -916,11 +1002,7 @@ impl Archives {
                     "无法刷新备份结果摘要",
                 ));
             }
-            if let Some(view) = self
-                .active
-                .as_mut()
-                .filter(|view| view.install == event.install)
-            {
+            if let Some(view) = self.views.get_mut(&event.install) {
                 let before = view.snapshots.len();
                 view.snapshots
                     .retain(|snapshot| !retired.contains(&snapshot.id));
@@ -942,7 +1024,7 @@ impl Archives {
         match event.result {
             Ok(loaded) => {
                 if matching_view {
-                    let view = self.active.as_mut().unwrap();
+                    let view = self.views.get_mut(&event.install).unwrap();
                     if review_only {
                         view.confirm = loaded.review;
                         view.confirm_change = loaded.change;
@@ -961,7 +1043,7 @@ impl Archives {
                     view.status = loaded.status.unwrap_or_default().into();
                     view.running = None;
                     view.read_cancel = None;
-                    outputs.extend(self.updated());
+                    outputs.extend(self.updated_for(event.install));
                 }
                 if let Some(notice) = loaded.notice {
                     if notify {
@@ -972,13 +1054,13 @@ impl Archives {
             Err(error) => {
                 let message = problem(issue(&error));
                 if matching_view {
-                    let view = self.active.as_mut().unwrap();
+                    let view = self.views.get_mut(&event.install).unwrap();
                     view.status = message.into();
                     view.recover_pending |= issue(&error) == SaveIssue::RecoveryNeeded;
                     view.running = None;
                     view.read_cancel = None;
                     view.checking = None;
-                    outputs.extend(self.updated());
+                    outputs.extend(self.updated_for(event.install));
                 }
                 if notify {
                     outputs.push(notice_for(event.install, event.serial, message));
@@ -986,7 +1068,7 @@ impl Archives {
             }
         }
         if retired_from_view && !matching_view {
-            outputs.extend(self.updated());
+            outputs.extend(self.updated_for(event.install));
         }
         if summary_changed {
             outputs.push(Outcome::SummaryChanged(event.install));
@@ -995,17 +1077,21 @@ impl Archives {
     }
 
     fn updated(&mut self) -> Vec<Outcome> {
+        self.active.map_or_else(Vec::new, |id| self.updated_for(id))
+    }
+
+    fn updated_for(&mut self, id: Uuid) -> Vec<Outcome> {
         self.revision = self.revision.saturating_add(1);
-        if let Some(view) = &mut self.active {
+        if let Some(view) = self.views.get_mut(&id) {
             view.revision = self.revision;
-            vec![Outcome::Page(Box::new(render(view)))]
+            vec![Outcome::Page(view.reference(), Box::new(render(view)))]
         } else {
             Vec::new()
         }
     }
 
     fn start(&mut self, operation: Operation) {
-        let Some(view) = self.active.as_mut() else {
+        let Some(view) = self.active.and_then(|id| self.views.get_mut(&id)) else {
             return;
         };
         if view.running.is_some() {
@@ -1695,15 +1781,9 @@ mod tests {
                 prefix: None,
             },
         )?;
-        let cancel = archives
-            .active
-            .as_ref()
-            .unwrap()
-            .read_cancel
-            .clone()
-            .unwrap();
+        let cancel = archives.current().unwrap().read_cancel.clone().unwrap();
         assert!(!cancel.is_cancelled());
-        archives.leave_view();
+        archives.close_view(archives.current_ref().unwrap().install);
         assert!(cancel.is_cancelled());
         let event = archives.events().recv_timeout(Duration::from_secs(5))?;
         assert!(archives.handle(&db, event)?.is_empty());
@@ -1773,6 +1853,8 @@ mod tests {
             .collect();
         let view = View {
             install,
+            generation: 1,
+            position_version: 0,
             roots: Some(SaveRoots {
                 emulator: None,
                 game: "/library/game".into(),

@@ -409,6 +409,7 @@ struct Preview {
 
 enum Stage {
     Choose,
+    Selected(Change),
     Checking,
     Ready(Box<Preview>),
     Applying,
@@ -424,35 +425,68 @@ struct Draft {
     stage: Stage,
 }
 
+struct Worker {
+    draft: Uuid,
+    install: Uuid,
+    request: Uuid,
+    cancel: Cancellation,
+}
+
 pub(super) struct State {
-    draft: Option<Draft>,
-    worker: Option<(Uuid, Cancellation)>,
+    drafts: HashMap<Uuid, Draft>,
+    worker: Option<Worker>,
     send: Sender<Completion>,
     pub(super) receive: Receiver<Completion>,
 }
 
 impl State {
+    fn blocks(&self, install: Uuid) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.install == install)
+            || self.drafts.values().any(|draft| {
+                draft.record.install.id == install
+                    && matches!(
+                        draft.stage,
+                        Stage::Checking | Stage::Ready(_) | Stage::Applying
+                    )
+            })
+    }
+
+    pub(super) fn cancel_pickers(&mut self) {
+        for draft in self.drafts.values_mut() {
+            draft.picker = None;
+        }
+    }
+
+    fn cancel(&self, id: Uuid) {
+        if let Some(worker) = self.worker.as_ref().filter(|worker| worker.draft == id) {
+            worker.cancel.cancel();
+        }
+    }
+
     pub(super) fn covered(&mut self, id: Uuid) {
-        if let Some(draft) = self.draft.as_mut().filter(|d| d.id == id) {
-            if matches!(
-                draft.stage,
-                Stage::Checking | Stage::Applying | Stage::Ready(_)
-            ) {
+        // A read may finish in the background. An approval must not survive
+        // navigation away and back, even inside the same focused window.
+        if let Some(draft) = self.drafts.get_mut(&id) {
+            if matches!(draft.stage, Stage::Applying) {
                 draft.stage = Stage::Error("已离开修复页面，请重新核对".into());
-                if let Some((_, cancel)) = self.worker.as_ref().filter(|(worker, _)| *worker == id)
-                {
-                    cancel.cancel();
-                }
+                self.cancel(id);
             }
         }
     }
-    fn accept_completion(&mut self, id: Uuid) -> bool {
-        if self.worker.as_ref().is_none_or(|(worker, _)| *worker != id) {
+
+    fn accept_completion(&mut self, id: Uuid, request: Uuid) -> bool {
+        if self
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.draft != id || worker.request != request)
+        {
             return false;
         }
         self.worker
             .take()
-            .is_some_and(|(_, cancel)| !cancel.is_cancelled())
+            .is_some_and(|worker| !worker.cancel.is_cancelled())
     }
 }
 
@@ -460,7 +494,7 @@ impl Default for State {
     fn default() -> Self {
         let (send, receive) = bounded(1);
         Self {
-            draft: None,
+            drafts: HashMap::new(),
             worker: None,
             send,
             receive,
@@ -470,6 +504,8 @@ impl Default for State {
 
 pub(super) struct Completion {
     id: Uuid,
+    request: Uuid,
+    epoch: u64,
     change: Change,
     scope: Scope,
     shown: Option<Evidence>,
@@ -543,6 +579,10 @@ impl Draft {
             Stage::Error(error) => {
                 page.push(Field::new("error", "无法修复").note(error).readonly())
             }
+            Stage::Selected(change) => {
+                page.path("new-entry", "待核对启动程序", &change.entry);
+                page.push(Field::new("check", "核对选择").action());
+            }
             Stage::Choose => {}
         }
         if !matches!(&self.stage, Stage::Checking | Stage::Applying) {
@@ -566,25 +606,21 @@ impl Draft {
 
 impl Core {
     pub(super) fn repairing(&self, id: Uuid) -> bool {
-        self.repair
-            .draft
-            .as_ref()
-            .and_then(|draft| self.repair_draft(draft.id))
-            .is_some_and(|draft| {
-                draft.record.install.id == id
-                    && matches!(
-                        &draft.stage,
-                        Stage::Checking | Stage::Ready(_) | Stage::Applying
-                    )
-            })
+        self.repair.blocks(id)
     }
 
     fn repair_draft(&self, id: Uuid) -> Option<&Draft> {
-        self.repair.draft.as_ref().filter(|draft| {
-            draft.id == id
-                && draft.home == self.ui.epoch(Role::Home)
-                && self.pages.view(Role::Home) == Some(View::Repair(id))
-        })
+        self.repair
+            .drafts
+            .get(&id)
+            .filter(|draft| draft.home == self.ui.epoch(Role::Home))
+    }
+
+    fn refresh_repair(&mut self, id: Uuid) -> Result<()> {
+        if self.pages.view(Role::Home) == Some(View::Repair(id)) {
+            self.render_page(Role::Home)?;
+        }
+        Ok(())
     }
 
     fn repair_scope(&self, original: &Record, check_entry_scope: bool) -> Result<Scope> {
@@ -629,8 +665,21 @@ impl Core {
             record.steam.is_none() && !record.hidden && record.install.runner != Runner::Steam,
             "仅可修复库中可见的本地游戏"
         );
-        if matches!(self.pages.view(Role::Home), Some(View::Repair(_))) {
-            self.pop(Role::Home)?;
+        if let Some(id) = self
+            .repair
+            .drafts
+            .values()
+            .find(|draft| {
+                draft.home == self.ui.epoch(Role::Home)
+                    && draft.record.install.id == record.install.id
+            })
+            .map(|draft| draft.id)
+        {
+            self.push(Role::Home, View::Repair(id))?;
+            if role != Role::Home {
+                self.go("home")?;
+            }
+            return Ok(());
         }
         let id = Uuid::new_v4();
         let stage = match self.repair_scope(&record, kind == Kind::Entry) {
@@ -640,15 +689,21 @@ impl Core {
             Ok(_) => Stage::Choose,
             Err(error) => Stage::Error(error.to_string()),
         };
-        self.repair.draft = Some(Draft {
+        self.repair.drafts.insert(
             id,
-            home: self.ui.epoch(Role::Home),
-            kind,
-            record,
-            picker: None,
-            stage,
-        });
-        self.push(Role::Home, View::Repair(id))?;
+            Draft {
+                id,
+                home: self.ui.epoch(Role::Home),
+                kind,
+                record,
+                picker: None,
+                stage,
+            },
+        );
+        if let Err(error) = self.push(Role::Home, View::Repair(id)) {
+            self.release_repair(id);
+            return Err(error);
+        }
         if role != Role::Home {
             self.go("home")?;
         }
@@ -661,14 +716,8 @@ impl Core {
         })
     }
 
-    pub(super) fn repair_back(&mut self, id: Uuid) -> Result<()> {
-        if self
-            .repair
-            .draft
-            .as_ref()
-            .is_some_and(|draft| draft.id == id)
-        {
-            let draft = self.repair.draft.take().unwrap();
+    pub(super) fn release_repair(&mut self, id: Uuid) {
+        if let Some(draft) = self.repair.drafts.remove(&id) {
             if draft.picker.is_some()
                 && self
                     .pending_files
@@ -677,13 +726,15 @@ impl Core {
             {
                 self.pending_files = None;
             }
-            if let Some((worker, cancel)) = self.repair.worker.as_ref() {
-                if *worker == id {
-                    cancel.cancel();
-                }
-            }
+            self.repair.cancel(id);
         }
-        self.pop(Role::Home)
+    }
+
+    pub(super) fn repair_back(&mut self, id: Uuid) -> Result<()> {
+        if self.pages.view(Role::Home) == Some(View::Repair(id)) {
+            self.pop(Role::Home)?;
+        }
+        Ok(())
     }
 
     pub(super) fn repair_field(&mut self, id: Uuid, key: &str) -> Result<()> {
@@ -695,12 +746,8 @@ impl Core {
         };
         match key {
             "choose" => {
-                if self.repair.worker.is_some() {
-                    self.inform("正在完成上一次检查，请稍后重试");
-                    return Ok(());
-                }
                 let scope = self.repair_scope(&draft.record, draft.kind == Kind::Entry);
-                let draft = self.repair.draft.as_mut().unwrap();
+                let draft = self.repair.drafts.get_mut(&id).unwrap();
                 match scope {
                     Ok(scope) if draft.kind != Kind::Entry || scope.directory_install => {}
                     error => {
@@ -723,6 +770,12 @@ impl Core {
                 self.render_page(Role::Home)?;
                 self.go("files")
             }
+            "check" => {
+                let Stage::Selected(change) = &draft.stage else {
+                    return Ok(());
+                };
+                self.queue_repair(id, change.clone(), None)
+            }
             "apply" => {
                 let Stage::Ready(ref preview) = draft.stage else {
                     return Ok(());
@@ -740,31 +793,33 @@ impl Core {
         purpose: Pick,
         selection: Option<PickedPath>,
     ) -> Result<()> {
-        let Some(View::Repair(id)) = self.pages.view(Role::Home) else {
-            return Ok(());
-        };
-        let Some(draft) = self
-            .repair_draft(id)
-            .filter(|draft| draft.picker == Some(purpose))
+        let Some(draft) =
+            self.repair.drafts.values().find(|draft| {
+                draft.home == self.ui.epoch(Role::Home) && draft.picker == Some(purpose)
+            })
         else {
             return Ok(());
         };
+        let id = draft.id;
         let change =
             selection.map(|selection| Change::from_selection(&draft.record, draft.kind, selection));
-        self.repair.draft.as_mut().unwrap().picker = None;
+        self.repair.drafts.get_mut(&id).unwrap().picker = None;
         match change {
             Some(Ok(change)) => self.queue_repair(id, change, None)?,
-            Some(Err(error)) => self.repair_error(error)?,
-            None => self.render_page(Role::Home)?,
+            Some(Err(error)) => self.repair_error(id, error)?,
+            None => self.refresh_repair(id)?,
         }
-        self.go("home")
+        if self.pages.view(Role::Home) == Some(View::Repair(id)) {
+            self.go("home")?;
+        }
+        Ok(())
     }
 
-    fn repair_error(&mut self, error: anyhow::Error) -> Result<()> {
-        if let Some(draft) = &mut self.repair.draft {
+    fn repair_error(&mut self, id: Uuid, error: anyhow::Error) -> Result<()> {
+        if let Some(draft) = self.repair.drafts.get_mut(&id) {
             draft.stage = Stage::Error(error.to_string());
         }
-        self.render_page(Role::Home)
+        self.refresh_repair(id)
     }
 
     fn queue_repair(
@@ -779,16 +834,21 @@ impl Core {
         let original = draft.record.clone();
         let scope = match self.repair_scope(&original, draft.kind == Kind::Entry) {
             Ok(scope) => scope,
-            Err(error) => return self.repair_error(error),
+            Err(error) => return self.repair_error(id, error),
         };
         if shown
             .as_ref()
             .is_some_and(|(expected, _)| expected != &scope)
         {
-            return self.repair_error(anyhow::anyhow!("保护范围或存档策略已变化，请重新核对"));
+            return self.repair_error(id, anyhow::anyhow!("保护范围或存档策略已变化，请重新核对"));
         }
         if self.repair.worker.is_some() {
-            return self.repair_error(anyhow::anyhow!("正在完成上一次检查，请稍后重试"));
+            if shown.is_none() {
+                self.repair.drafts.get_mut(&id).unwrap().stage = Stage::Selected(change);
+                self.refresh_repair(id)?;
+            }
+            self.inform("正在完成上一次检查，请稍后重试");
+            return Ok(());
         }
         let shown = shown.map(|(_, evidence)| evidence);
         let stage = if shown.is_some() {
@@ -800,12 +860,17 @@ impl Core {
         let send = self.repair.send.clone();
         let cancel = Cancellation::default();
         let worker_cancel = cancel.clone();
+        let request = Uuid::new_v4();
+        let install = original.install.id;
+        let epoch = self.focus.epoch;
         if std::thread::Builder::new()
             .name("wdeck-repair".into())
             .spawn(move || {
                 let result = verify(&paths, &original, &change, &scope, &worker_cancel);
                 let _ = send.send(Completion {
                     id,
+                    request,
+                    epoch,
                     change,
                     scope,
                     shown,
@@ -814,30 +879,33 @@ impl Core {
             })
             .is_err()
         {
-            return self.repair_error(anyhow::anyhow!("无法启动目录检查，请重试"));
+            return self.repair_error(id, anyhow::anyhow!("无法启动目录检查，请重试"));
         }
-        self.repair.draft.as_mut().unwrap().stage = stage;
-        self.repair.worker = Some((id, cancel));
-        self.render_page(Role::Home)
+        self.repair.drafts.get_mut(&id).unwrap().stage = stage;
+        self.repair.worker = Some(Worker {
+            draft: id,
+            install,
+            request,
+            cancel,
+        });
+        self.refresh_repair(id)
     }
 
     pub(super) fn repair_complete(&mut self, completion: Completion) -> Result<()> {
         let Completion {
             id,
+            request,
+            epoch,
             change,
             scope,
             shown,
             result,
         } = completion;
-        if !self.repair.accept_completion(id) {
+        if !self.repair.accept_completion(id, request) {
             return Ok(());
         }
         let Some(draft) = self.repair_draft(id) else {
-            // A switcher action may have opened another page over this one.
-            // Never commit a hidden confirmation or leave an orphaned spinner.
-            if let Some(draft) = self.repair.draft.as_mut().filter(|d| d.id == id) {
-                draft.stage = Stage::Error("已离开修复页面，请重新核对".into());
-            }
+            self.release_repair(id);
             return Ok(());
         };
         let original = draft.record.clone();
@@ -845,38 +913,38 @@ impl Core {
         match fresh {
             Ok(fresh) if fresh == scope => {}
             Ok(_) => {
-                return self.repair_error(anyhow::anyhow!("保护范围或存档策略已变化，请重新核对"))
+                return self
+                    .repair_error(id, anyhow::anyhow!("保护范围或存档策略已变化，请重新核对"))
             }
-            Err(error) => return self.repair_error(error),
+            Err(error) => return self.repair_error(id, error),
         }
         let verified = match result {
             Ok(verified) => verified,
-            Err(error) => return self.repair_error(error),
+            Err(error) => return self.repair_error(id, error),
         };
         if let Some(shown) = shown {
             if self.control.leaving.is_some()
                 || !self.focus.confirmed
-                || self
-                    .focus
-                    .active()
-                    .is_none_or(|target| target.role != Some(Role::Home))
+                || !self.focus.valid(epoch, Role::Home)
+                || self.pages.view(Role::Home) != Some(View::Repair(id))
             {
-                return self.repair_error(anyhow::anyhow!("确认时游戏详情已离开前台，请重新核对"));
+                return self
+                    .repair_error(id, anyhow::anyhow!("确认时游戏详情已离开前台，请重新核对"));
             }
             if let Err(error) = commit(&self.db, &original, &change, &scope, shown, verified) {
-                return self.repair_error(error);
+                return self.repair_error(id, error);
             }
             self.reload()?;
             self.inform("已更新安装记录");
             self.repair_back(id)
         } else {
-            self.repair.draft.as_mut().unwrap().stage = Stage::Ready(Box::new(Preview {
+            self.repair.drafts.get_mut(&id).unwrap().stage = Stage::Ready(Box::new(Preview {
                 change,
                 scope,
                 evidence: verified.evidence,
             }));
             drop(verified);
-            self.render_page(Role::Home)
+            self.refresh_repair(id)
         }
     }
 }

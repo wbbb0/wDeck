@@ -324,18 +324,7 @@ impl Core {
                         self.steam_list_picked(purpose, selection)?;
                     }
                     FileTabResult::Pick { purpose, selection } if purpose.is_local() => {
-                        if let Some(pages::View::Saves(id)) = self.pages.view(Role::Home) {
-                            if self.archives.picker_matches(purpose) {
-                                let ready = selection.is_none() || self.exchange_ready(&id)?;
-                                let selection = if ready { selection } else { None };
-                                let outputs = self.archives.exchange_picked(purpose, selection);
-                                self.save_result(outputs)?;
-                                self.go("home")?;
-                                if !ready {
-                                    self.inform("游戏或文件操作状态已变化，请重新选择");
-                                }
-                            }
-                        }
+                        self.archive_selection(purpose, selection)?;
                     }
                     FileTabResult::Pick { purpose, selection } if purpose.is_repair() => {
                         self.repair_selection(purpose, selection)?;
@@ -360,7 +349,7 @@ impl Core {
                     if self.focus.epoch == previous {
                         self.close_internal("files")?;
                     } else {
-                        self.retire_files();
+                        self.retire_files()?;
                     }
                 }
             }

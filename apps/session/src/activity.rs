@@ -225,7 +225,7 @@ impl Core {
     pub(super) fn background_exit(&self, id: &str) -> Option<tasks::BackgroundExit> {
         if self.activity.closing(id)
             || self.pause.awaiting_close(id)
-            || (id == "steam" && self.monitor.install_pending)
+            || (id == "steam" && self.steam_install_pending())
         {
             return None;
         }

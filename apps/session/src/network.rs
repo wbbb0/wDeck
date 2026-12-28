@@ -26,13 +26,31 @@ struct Pending {
 }
 enum Effect {
     Query,
+    RememberLogin,
     Create(creation::Request),
     Clear { path: RemotePath, change: Change },
 }
+
+impl Effect {
+    fn query(query: &NetworkQuery) -> Self {
+        if matches!(query, NetworkQuery::Authenticate { remember: true, .. }) {
+            Self::RememberLogin
+        } else {
+            Self::Query
+        }
+    }
+
+    // A worker may have staged or installed credentials even after the UI
+    // cancels. Its ticket remains in the actor until the reply is consumed.
+    fn writing(&self) -> bool {
+        !matches!(self, Self::Query)
+    }
+}
+
 enum Change {
     Forget,
     Remove,
-    Replace(Box<ConnectionInfo>, Option<(u64, uuid::Uuid, bool)>),
+    Replace(Box<ConnectionInfo>, creation::Request),
 }
 impl Pending {
     // An ordinary cancel can race a completed login. Explicit revocation
@@ -160,10 +178,7 @@ impl State {
             if matches!(pending.effect, Effect::Clear { .. }) {
                 continue;
             }
-            if role == Role::Import {
-                pending.revoked = true;
-            }
-            pending.cancel.store(true, Ordering::Release);
+            pending.revoke();
         }
     }
     fn cancel_request(&self, ticket: Ticket) -> Option<NetworkEvent> {
@@ -180,9 +195,7 @@ impl State {
         None
     }
     pub(super) fn writing(&self) -> bool {
-        self.pending
-            .values()
-            .any(|request| matches!(request.effect, Effect::Clear { .. }))
+        self.pending.values().any(|request| request.effect.writing())
     }
     fn find(&self, path: &RemotePath) -> wdeck_remote::Result<&ConnectionInfo> {
         wdeck_remote::check_parts(&path.parts)?;
@@ -293,20 +306,25 @@ impl Core {
             self.ui.emit(Role::Files, Event::Network(NetworkEvent::Add));
         }
     }
+    fn network_add_origin(&self) -> Option<String> {
+        let (epoch, draft, sent) = self.network.add?;
+        let task = wdeck_workflow::task_key(draft);
+        (sent
+            && self.ui.epoch(Role::Import) == Some(epoch)
+            && self.workflow.picking_network_source(&task)
+            && self
+                .last_scene
+                .get(&Role::Import)
+                .is_some_and(|(_, key)| key == &task))
+        .then_some(task)
+    }
     pub(super) fn finish_add(&mut self, key: Option<String>) -> Result<()> {
-        if let Some((epoch, draft, _)) = self.network.add.take() {
-            let task = wdeck_workflow::task_key(draft);
-            if self.workflow.picking_network_source(&task)
-                && self.ui.epoch(Role::Import) == Some(epoch)
-                && self
-                    .last_scene
-                    .get(&Role::Import)
-                    .is_some_and(|(_, key)| key == &task)
-            {
-                self.ui
-                    .emit(Role::Import, Event::Network(NetworkEvent::AddFinished(key)));
-                self.go(&task)?;
-            }
+        let origin = self.network_add_origin();
+        self.network.add = None;
+        if let Some(task) = origin {
+            self.ui
+                .emit(Role::Import, Event::Network(NetworkEvent::AddFinished(key)));
+            self.go(&task)?;
         }
         Ok(())
     }
@@ -341,14 +359,21 @@ impl Core {
                 login,
             } if r == Role::Files => {
                 let ticket = (r, epoch, serial);
+                if from_import && self.network_add_origin().is_none() {
+                    return self.saved_network(serial, Err(NetworkError::Changed), false);
+                }
+                let request = creation::Request {
+                    generation: self.focus.epoch,
+                    import: self.network.add.filter(|_| from_import),
+                };
                 if !self.admit_task() {
                     self.saved_network(serial, Err(NetworkError::Busy), false)?;
                 } else if let Some(login) = login {
-                    if let Err(error) = self.create_network(ticket, info, login, from_import) {
+                    if let Err(error) = self.create_network(ticket, info, login, request) {
                         self.saved_network(serial, Err(error), false)?;
                     }
                 } else {
-                    match self.save_network(ticket, info, from_import) {
+                    match self.save_network(ticket, info, request) {
                         Ok(Some(key)) => self.saved_network(serial, Ok(key), from_import)?,
                         Ok(None) => {}
                         Err(error) => {
@@ -372,6 +397,7 @@ impl Core {
                     self.start_clear(ticket, path, Change::Remove)?;
                 } else {
                     self.network.available(path)?;
+                    self.revoke_network_access(&path.key);
                     self.network.pool.disconnect(&path.key);
                     self.broadcast_network(false);
                 }
@@ -428,7 +454,7 @@ impl Core {
         &mut self,
         ticket: Ticket,
         info: ConnectionInfo,
-        from_import: bool,
+        request: creation::Request,
     ) -> Result<Option<String>> {
         if !info.key.is_empty() {
             self.network.available(&info.root())?;
@@ -447,13 +473,17 @@ impl Core {
             self.start_clear(
                 ticket,
                 &old.root(),
-                Change::Replace(Box::new(saved), self.network.add.filter(|_| from_import)),
+                Change::Replace(Box::new(saved), request),
             )?;
             return Ok(None);
         }
         self.store_network(next)?;
         self.broadcast_network(true);
         Ok(Some(saved.key))
+    }
+    fn revoke_network_access(&mut self, key: &str) {
+        self.network.revoke(key);
+        self.workflow.revoke_network_login(key);
     }
     fn start_clear(
         &mut self,
@@ -467,8 +497,7 @@ impl Core {
                 .pool
                 .begin_clear(self.network.available(path)?)?,
         );
-        self.network.revoke(&path.key);
-        self.workflow.revoke_network_login(&path.key);
+        self.revoke_network_access(&path.key);
         self.network.queue(
             ticket,
             None,
@@ -523,14 +552,14 @@ impl Core {
         });
         if self.ui.epoch(ticket.0) == Some(ticket.1) {
             match (change, outcome) {
-                (Change::Replace(_, import), result) => {
+                (Change::Replace(_, request), result) => {
                     // A new revision invalidates the old editor and its ticket.
                     // Deliver the commit result before announcing that revision.
                     if self
                         .saved_network(
                             ticket.2,
                             result.map(|_| path.key),
-                            import.is_some() && import == self.network.add,
+                            request.import.is_some() && request.current(self),
                         )
                         .is_err()
                     {
@@ -570,12 +599,11 @@ impl Core {
         let network = &mut self.network;
         network.check_queue(ticket)?;
         let discovering = matches!(query, NetworkQuery::Discover);
+        let effect = Effect::query(&query);
         let (client, location) = match &query {
             NetworkQuery::List(path) | NetworkQuery::Authenticate { path, .. } => {
                 let info = network.available(path)?;
-                if matches!(query, NetworkQuery::Authenticate { remember: true, .. })
-                    && !info.save_password
-                {
+                if effect.writing() && !info.save_password {
                     return Err(NetworkError::Changed);
                 }
                 (Some(network.pool.access(info)), Some(path.clone()))
@@ -604,8 +632,11 @@ impl Core {
             }
             _ => return Err(NetworkError::Invalid),
         };
+        if effect.writing() && !self.admit_task() {
+            return Err(NetworkError::Busy);
+        }
         self.network
-            .queue(ticket, location, discovering, Effect::Query, move |stop| {
+            .queue(ticket, location, discovering, effect, move |stop| {
                 query_remote(client, query, password, stop)
             })?;
         if discovering {
@@ -920,6 +951,199 @@ mod tests {
             assert_eq!(result.is_ok(), committed);
             assert_eq!(pending.discard(&result), !committed);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_a_persistent_login_does_not_release_its_write_guard() -> Result<()> {
+        let (mut state, _temp) = fixture_state()?;
+        let path = view(&[]).path;
+        assert!(!Effect::query(&NetworkQuery::List(path.clone())).writing());
+        assert!(!Effect::query(&NetworkQuery::Discover).writing());
+        for remember in [false, true] {
+            let ticket = (Role::Files, 1, 7);
+            let effect = Effect::query(&NetworkQuery::Authenticate {
+                path: path.clone(),
+                remember,
+            });
+            let (release, wait) = bounded(1);
+            state.queue(ticket, Some(path.clone()), false, effect, move |_| {
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(Reply::Entries(DirectoryListing::default()))
+            })?;
+            assert_eq!(state.writing(), remember);
+            assert!(state.cancel_request(ticket).is_none());
+            assert_eq!(state.writing(), remember);
+            release.send(())?;
+            let (reported, result) = state.rx.recv_timeout(Duration::from_secs(2))?;
+            assert_eq!(state.writing(), remember);
+            assert!(!state.pending.remove(&reported).unwrap().discard(&result));
+            assert!(!state.writing());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retiring_either_browser_invalidates_even_queued_success() -> Result<()> {
+        let (mut state, _temp) = fixture_state()?;
+        for role in [Role::Files, Role::Import] {
+            let ticket = (role, 3, 17);
+            state.queue(ticket, None, false, Effect::Query, |_| {
+                Ok(Reply::Entries(DirectoryListing::default()))
+            })?;
+            let (_, reply) = state.rx.recv_timeout(Duration::from_secs(2))?;
+            assert!(reply.is_ok());
+            state.forget_ui(role);
+            assert!(
+                state.pending.remove(&ticket).unwrap().discard(&reply),
+                "{role:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and a disposable session"]
+    fn storage_actor_remembered_login_guards_writes_until_the_actual_reply() -> Result<()> {
+        ensure!(crate::enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (signals, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(
+            crate::pages::fixture_paths(temp.path())?,
+            false,
+            signals,
+            updates,
+        )?;
+        let info = wdeck_remote::save(
+            &mut core.network.items,
+            ConnectionInfo {
+                save_password: true,
+                endpoint: Endpoint {
+                    user: "fixture".into(),
+                    host: "fixture.invalid".into(),
+                    port: 445,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?;
+        for (role, remember) in [
+            (Role::Files, false),
+            (Role::Files, true),
+            (Role::Import, true),
+        ] {
+            let ticket = (role, 1, 7);
+            // An omitted password makes the worker finish without a network or vault call.
+            let query = NetworkQuery::Authenticate {
+                path: info.root(),
+                remember,
+            };
+            if remember {
+                core.control.idle.begin_explicit_sleep();
+                assert!(matches!(
+                    core.start_query(ticket, query.clone(), None),
+                    Err(NetworkError::Busy)
+                ));
+                assert!(!core.network.writing());
+                core.control.idle.finish_explicit_sleep(false);
+            }
+            core.start_query(ticket, query, None)?;
+            let response = core.network.rx.recv_timeout(Duration::from_secs(2))?;
+            assert!(matches!(response.1, Err(NetworkError::Password)));
+            assert_eq!(core.network.writing(), remember);
+            assert_eq!(core.busy(), remember);
+            assert!(core.network.cancel_request(ticket).is_none());
+            assert_eq!(core.network.writing(), remember);
+            core.network.forget_ui(role);
+            assert_eq!(core.network.writing(), remember);
+            core.network_result(response);
+            assert!(!core.network.writing());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and a disposable session"]
+    fn storage_actor_network_rechecks_origin_and_revokes_disconnected_snapshots() -> Result<()> {
+        ensure!(crate::enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (signals, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(
+            crate::pages::fixture_paths(temp.path())?,
+            false,
+            signals,
+            updates,
+        )?;
+        let save = |serial, from_import| NetworkCommand::Save {
+            serial,
+            info: ConnectionInfo {
+                label: format!("Local {serial}"),
+                endpoint: Endpoint {
+                    host: "fixture.invalid".into(),
+                    port: 445,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            login: None,
+            from_import,
+        };
+        core.network_request(Role::Files, 1, save(1, true))?;
+        assert!(
+            core.network.items.is_empty(),
+            "expired picker created a connection"
+        );
+        core.network.add = Some((99, uuid::Uuid::new_v4(), true));
+        core.network_request(Role::Files, 1, save(1, true))?;
+        assert!(
+            core.network.items.is_empty(),
+            "lost requester created a connection"
+        );
+        core.network_request(Role::Files, 1, save(2, false))?;
+        core.network_request(Role::Files, 1, save(3, false))?;
+        assert_eq!(core.network.items.len(), 2);
+        let first = core.network.items[0].root();
+        let second = core.network.items[1].root();
+        for (serial, path) in [(4, first.clone()), (5, second.clone())] {
+            core.network.snapshots.push_back(Snapshot {
+                ticket: (Role::Import, 2, serial),
+                path,
+                listing: DirectoryListing::default(),
+            });
+        }
+        let ticket = (Role::Files, 1, 6);
+        core.network
+            .queue(ticket, Some(first.clone()), false, Effect::Query, |_| {
+                Ok(Reply::Entries(DirectoryListing::default()))
+            })?;
+        let (_, result) = core.network.rx.recv_timeout(Duration::from_secs(2))?;
+        core.network_request(Role::Files, 1, NetworkCommand::Disconnect(first))?;
+        assert!(core.network.pending[&ticket].discard(&result));
+        assert_eq!(core.network.snapshots.len(), 1);
+        assert_eq!(core.network.snapshots[0].path, second);
+
+        // Losing the editor cannot release a committed replacement's guard.
+        let mut edited = core.network.items[1].clone();
+        edited.endpoint.host = "changed.invalid".into();
+        core.network_request(
+            Role::Files,
+            1,
+            NetworkCommand::Save {
+                serial: 7,
+                info: edited,
+                login: None,
+                from_import: false,
+            },
+        )?;
+        core.network.forget_ui(Role::Files);
+        assert!(core.network.writing() && core.busy());
+        let report = core.network.rx.recv_timeout(Duration::from_secs(2))?;
+        core.network_result(report);
+        assert!(!core.network.writing());
+        assert_eq!(core.network.items[1].revision, second.revision + 1);
+        assert_eq!(load_connections(&core.db, |_| false)?, core.network.items);
         Ok(())
     }
 

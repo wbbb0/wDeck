@@ -1345,7 +1345,7 @@ impl Core {
                     else {
                         return Ok(());
                     };
-                    if epoch != self.focus.epoch
+                    if !self.accepts_page_reply(Role::Home, epoch)
                         || view != self.pages.view(Role::Home)
                         || target != self.workflow.root()
                     {

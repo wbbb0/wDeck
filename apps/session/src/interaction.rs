@@ -30,6 +30,17 @@ fn seat_allows_inactive(command: &Command) -> bool {
 }
 
 impl Core {
+    // An asynchronous check may finish while the original input generation
+    // is still visible but can no longer authorize a new action.
+    pub(super) fn accepts_page_reply(&self, role: Role, generation: u64) -> bool {
+        self.focus.valid(generation, role)
+            && self.monitor.seat.accepts_input()
+            && !self.monitor.motion.closing(generation)
+            && !self.control.idle.sleep_in_progress(Instant::now())
+            && !self.updater.frontend.writing()
+            && self.launch_handoff_allowed()
+    }
+
     pub(super) fn request(&mut self, r: Role, epoch: u64, msg: Request) -> Result<()> {
         if !self.ui.valid(r, epoch, msg.seq) {
             return Ok(());

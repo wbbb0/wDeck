@@ -403,6 +403,9 @@ impl Core {
         ));
         let task = self.owner_task();
         for c in &mut list {
+            if c.close == Some(TaskClose::Steam) && self.steam_install_pending() {
+                c.close = None;
+            }
             c.foreground = Some(&c.id) == task.as_ref();
             self.pause_card(c);
         }
@@ -503,6 +506,9 @@ impl Core {
         }
         Ok(())
     }
+    pub(super) fn steam_install_pending(&self) -> bool {
+        self.monitor.install_pending || self.steam_list.install_pending()
+    }
     pub(super) fn shutdown_steam(&mut self) -> Result<()> {
         self.request_steam_exit(None)
     }
@@ -521,7 +527,7 @@ impl Core {
             .requests
             .try_send(Start::ShutdownSteam {
                 restart,
-                busy: self.monitor.install_pending
+                busy: self.steam_install_pending()
                     || self.tasks.steam_busy(&self.games, &self.pending_launch),
             })
             .map_err(|_| anyhow::anyhow!("launch queue full"))?;
@@ -666,8 +672,7 @@ impl Core {
             self.inform("正在备份存档，完成后即可再次启动");
             return Ok(());
         }
-        if (self.monitor.install_pending
-            || self.steam_list.install_pending()
+        if (self.steam_install_pending()
             || self
                 .pending_launch
                 .keys()
@@ -725,7 +730,7 @@ impl Core {
         game.steam.is_some()
             && !game.hidden
             && !self.tasks.present(&game.id())
-            && !self.monitor.install_pending
+            && !self.steam_install_pending()
             && (!wdeck_launcher::gamescope_x86() || self.monitor.catalog.steam_root.is_some())
             && self.monitor.catalog.state(game) == catalog::State::Absent
     }
@@ -759,10 +764,7 @@ impl Core {
             self.inform("请等待 wDeck 更新完成");
             return Ok(());
         }
-        if self.updater.active()
-            || self.updater.restart.is_some()
-            || self.steam_list.install_pending()
-        {
+        if self.updater.active() || self.updater.restart.is_some() || self.steam_install_pending() {
             self.inform("请等待当前 Steam 操作完成");
             return Ok(());
         }

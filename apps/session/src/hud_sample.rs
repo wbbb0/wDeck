@@ -479,7 +479,39 @@ impl Sampling {
         self.report = Report::default();
     }
 
-    fn update(&mut self, demand: Demand, desired: Option<Source>, runtime: &std::path::Path) {
+    fn role(
+        &self,
+        focus: &Focus,
+        visible: Option<Role>,
+        window: impl Fn(Role) -> Option<u32>,
+    ) -> Option<Role> {
+        visible.or_else(|| {
+            // Before presentation the overlay still belongs to the committed
+            // scene. Focus::commands may already point focus.overlay at the
+            // candidate, so check the old layer against its live binding.
+            if focus.confirmed
+                || focus.displayed_scene().is_some()
+                || self.worker.as_ref()?.handle.is_finished()
+            {
+                return None;
+            }
+            let current = focus.current.as_ref()?;
+            if current.base != focus.target.as_ref()?.base {
+                return None;
+            }
+            let layer = current.layer.as_ref()?;
+            let role = layer.host();
+            (window(role) == Some(layer.window)).then_some(role)
+        })
+    }
+
+    fn update(
+        &mut self,
+        demand: Demand,
+        desired: Option<Source>,
+        runtime: &std::path::Path,
+        confirmed: bool,
+    ) {
         if self
             .worker
             .as_ref()
@@ -491,10 +523,13 @@ impl Sampling {
             return;
         }
         if self.worker.is_none() {
-            if self
-                .retiring
-                .as_ref()
-                .is_some_and(|thread| !thread.is_finished())
+            // An in-flight handoff may keep consuming the same mailbox, but
+            // cannot start a new reader (including a power-only fallback).
+            if !confirmed
+                || self
+                    .retiring
+                    .as_ref()
+                    .is_some_and(|thread| !thread.is_finished())
             {
                 return;
             }
@@ -581,20 +616,22 @@ fn builtin_frame_feed(
 }
 
 impl Core {
-    fn hud_sampling_allowed(&self) -> bool {
-        self.hud_enabled()
-            && (self.overlay_role().is_some()
-                || (!self.focus.confirmed
-                    && self.focus.displayed_scene().is_none()
-                    && self.monitor.hud_sampling.worker.is_some()))
-            && self.monitor.seat.accepts_input()
-            && !self.control.idle.input_blocked()
-            && !self.control.idle.sleep_in_progress(Instant::now())
-            && self.control.leaving.is_none()
-            && !self.done
+    fn hud_sampling_role(&self) -> Option<Role> {
+        if !self.hud_enabled()
+            || !self.monitor.seat.accepts_input()
+            || self.control.idle.input_blocked()
+            || self.control.idle.sleep_in_progress(Instant::now())
+            || self.control.leaving.is_some()
+            || self.done
+        {
+            return None;
+        }
+        self.monitor
+            .hud_sampling
+            .role(&self.focus, self.overlay_role(), |role| self.ui.window(role))
     }
 
-    fn hud_source(&self, demand: Demand) -> Option<Source> {
+    fn hud_source(&self, demand: Demand, host: Role) -> Option<Source> {
         if !demand.application() {
             return None;
         }
@@ -645,7 +682,7 @@ impl Core {
             && (base.role.is_none()
                 || builtin_frame_feed(
                     base,
-                    self.overlay_role(),
+                    Some(host),
                     &self.tasks.windows,
                     // Check the live client binding (XID, verified PID and start ticks).
                     |role, w| self.ui.verified(role, w),
@@ -668,12 +705,12 @@ impl Core {
     pub(super) fn hud_sample(&self) -> HudSample {
         let sampler = &self.monitor.hud_sampling;
         let demand = Demand::from_config(&self.control.hud);
-        if !self.hud_sampling_allowed()
-            || sampler
-                .worker
-                .as_ref()
-                .is_none_or(|w| w.demand != demand || w.source != self.hud_source(demand))
-        {
+        let Some(host) = self.hud_sampling_role() else {
+            return HudSample::default();
+        };
+        if sampler.worker.as_ref().is_none_or(|w| {
+            w.demand != demand || w.source != self.hud_source(demand, host)
+        }) {
             return HudSample::default();
         }
         sampler.report.fresh(Instant::now())
@@ -693,7 +730,7 @@ impl Core {
                     .is_some_and(|role| self.ui.epoch(role) != source.client_epoch)
         });
         if changed
-            || !self.hud_sampling_allowed()
+            || self.hud_sampling_role().is_none()
             || worker.demand != Demand::from_config(&self.control.hud)
         {
             self.monitor.hud_sampling.retire();
@@ -704,12 +741,12 @@ impl Core {
         if !self.hud_enabled() && self.monitor.hud_sampling.worker.is_none() {
             return Ok(());
         }
-        let sample = if self.hud_sampling_allowed() {
+        let sample = if let Some(host) = self.hud_sampling_role() {
             let demand = Demand::from_config(&self.control.hud);
-            let source = self.hud_source(demand);
+            let source = self.hud_source(demand, host);
             self.monitor
                 .hud_sampling
-                .update(demand, source, &self.paths.runtime);
+                .update(demand, source, &self.paths.runtime, self.focus.confirmed);
             self.monitor.hud_sampling.report.fresh(Instant::now())
         } else {
             self.monitor.hud_sampling.retire();
@@ -936,6 +973,116 @@ mod tests {
     }
 
     #[test]
+    fn layer_handoff_ticks_keep_the_verified_feed_and_do_not_start_a_power_reader() {
+        let base = focus::Target::ui(Role::Home, 41, "home".into());
+        let shell = focus::Layer::new(Role::Shell, 42, true);
+        let window = platform::WindowInfo {
+            window: shell.window,
+            app_id: base.app_id,
+            overlay: true,
+            ..crate::tasks::tests::window()
+        };
+        let demand = selection(HudLayout::Vertical, &[HudItem::Fps, HudItem::Battery]);
+        let source = Source {
+            base: base.clone(),
+            client_epoch: Some(11),
+            pid: 1,
+            start: 7,
+            counters: perf::CounterSelection::default(),
+            frames: true,
+        };
+        let mailbox = Mailbox::default();
+        let (stop, receiver) = bounded(1);
+        let handle = thread::spawn(move || {
+            let _ = receiver.recv();
+        });
+        let mut sampling = Sampling {
+            worker: Some(Worker {
+                demand,
+                source: Some(source.clone()),
+                mailbox: mailbox.clone(),
+                stop,
+                handle,
+            }),
+            ..Default::default()
+        };
+        let mut focus = Focus::default();
+        focus.current = Some(focus::Scene {
+            base: base.clone(),
+            layer: Some(shell.clone()),
+        });
+        focus.confirmed = true;
+        let bound = |role| (role == Role::Shell).then_some(shell.window);
+        let runtime = std::path::Path::new(".");
+        for layer in [
+            focus::Layer::new(Role::Shell, shell.window, false),
+            focus::Layer::new(Role::Switcher, 43, false),
+        ] {
+            focus.overlay = Some(shell.clone());
+            focus.request(focus::Scene {
+                base: base.clone(),
+                layer: Some(layer),
+            });
+            for phase in [focus::Phase::Release, focus::Phase::Compositor] {
+                if phase == focus::Phase::Compositor {
+                    let _ = focus.commands();
+                }
+                assert_eq!(focus.phase, phase);
+                assert!(focus.displayed_scene().is_none());
+                let role = sampling.role(&focus, None, bound);
+                assert_eq!(role, Some(Role::Shell));
+                assert_eq!(sampling.role(&focus, None, |_| None), None);
+                assert_eq!(sampling.role(&focus, None, |_| Some(43)), None);
+                let frames = builtin_frame_feed(
+                    &base,
+                    role,
+                    std::slice::from_ref(&window),
+                    |role, w| bound(role) == Some(w.window),
+                );
+                assert!(frames);
+                let now = Instant::now();
+                let mut pending = Report {
+                    frame: Some(now),
+                    ..Default::default()
+                };
+                pending.data.fps_tenths = Some(600);
+                *mailbox.lock().unwrap() = Some(pending);
+                let next = Source {
+                    frames,
+                    ..source.clone()
+                };
+                sampling.update(demand, Some(next), runtime, focus.confirmed);
+                assert!(Arc::ptr_eq(
+                    &sampling.worker.as_ref().unwrap().mailbox,
+                    &mailbox
+                ));
+                assert_eq!(sampling.report.fresh(now).fps_tenths, Some(600));
+                assert_eq!(sampling.report.fresh(now + SECOND).fps_tenths, None);
+                assert!(sampling.retiring.is_none());
+            }
+        }
+        focus.phase = focus::Phase::Output;
+        assert_eq!(sampling.role(&focus, None, bound), None);
+        assert_eq!(
+            sampling.role(&focus, Some(Role::Switcher), bound),
+            Some(Role::Switcher)
+        );
+        focus.request(focus::Scene {
+            base: focus::Target::ui(Role::Files, 44, "files".into()),
+            layer: Some(shell.clone()),
+        });
+        assert_eq!(sampling.role(&focus, None, bound), None);
+        sampling.update(demand, None, runtime, focus.confirmed);
+        assert!(sampling.worker.is_none());
+        assert_eq!(sampling.report.data, HudSample::default());
+        sampling.retiring.take().unwrap().join().unwrap();
+        focus.request(focus.current.clone().unwrap());
+        assert_eq!(sampling.role(&focus, None, bound), None);
+        sampling.update(demand, None, runtime, focus.confirmed);
+        assert!(sampling.worker.is_none());
+    }
+
+    #[test]
     fn an_app_id_alone_cannot_turn_a_layer_into_a_frame_source() {
         let home = focus::Target::ui(Role::Home, 41, "home".into());
         assert!(frame_app_matches(&home, Role::Home.app_id()));
@@ -1129,7 +1276,7 @@ mod tests {
             ..Default::default()
         };
         sampling.report.data.intervals_us = vec![15_900, 17_800];
-        sampling.update(Demand::default(), None, std::path::Path::new("."));
+        sampling.update(Demand::default(), None, std::path::Path::new("."), true);
         assert!(sampling.worker.is_none());
         assert!(sampling.displayed.is_none());
         assert_eq!(sampling.report.data, HudSample::default());

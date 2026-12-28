@@ -8,8 +8,8 @@ import re
 import stat
 import struct
 import time
-from focus_check import guard_session
-from ui_check import check, diagnostic, identify
+from focus_check import guard_session, online
+from ui_check import check, diagnostic, input_window
 from x11 import X11
 
 SYN, BUTTON, AXIS = 0, 1, 3
@@ -65,17 +65,20 @@ def report(file,*changes):
     return now
 
 def step(info,x,pad,direction):
-    guard_session(info,check_heartbeat=True)
+    snapshot = online(info)
     code,value=DIRECTIONS[direction]
-    with x.grabbed():
-        win=x.keyboard()
-        check(identify(x,info,win)=='home' and x.graphics()==(win,902611),'Home must be focused')
+    pressed = False
     try:
-        at=report(pad,(AXIS,code,value))
+        with x.grabbed():
+            win = input_window(x, info, "home", snapshot, gamepad=True)
+            check(x.graphics() == (win, 902611), "Home must be focused")
+            pressed = True
+            at = report(pad, (AXIS, code, value))
         time.sleep(.024)
         return at
     finally:
-        report(pad,(AXIS,code,0))
+        if pressed:
+            report(pad, (AXIS, code, 0))
 
 if __name__=='__main__':
     info=diagnostic()

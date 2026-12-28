@@ -1,5 +1,7 @@
+pub(super) mod diagnostics;
+
 use anyhow::{ensure, Result};
-use crossbeam_channel::{bounded, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -13,43 +15,91 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use wdeck_launcher::ProcessIdentity;
+use wdeck_platform::WindowInfo;
 use wdeck_protocol::*;
 
 pub enum Update {
     Request(Role, u64, Request),
     Lost(Role, u64),
 }
+
+pub struct Reaped {
+    pub role: Role,
+    pub epoch: u64,
+    pub success: bool,
+}
+
 struct Client {
     epoch: u64,
     socket: UnixStream,
     tx: Sender<Event>,
     child: Child,
+    process: ProcessIdentity,
+    exit_sent: Arc<AtomicBool>,
     seq: u64,
     content: std::cell::Cell<u64>,
     failed: Arc<AtomicBool>,
     window: u32,
+    bound: bool,
     private_surface: bool,
     standby: bool,
     spawned: Instant,
     probe: Option<(u64, Instant)>,
     healthy: Instant,
 }
+impl Client {
+    fn matches(&self, role: Role, w: &WindowInfo) -> bool {
+        self.window != 0
+            && self.window == w.window
+            && same_process(self.process, w)
+            && (role.is_layer() || (w.mapped && w.app_id == role.app_id()))
+    }
+}
+
+struct Retiring {
+    process: ProcessIdentity,
+    window: u32,
+    planned: bool,
+    reopen: bool,
+    reaped: bool,
+}
+
+fn same_process(process: ProcessIdentity, w: &WindowInfo) -> bool {
+    w.pid_verified && w.pid == process.pid && w.start_time == Some(process.start_ticks)
+}
+
+fn excludes(process: ProcessIdentity, window: u32, w: &WindowInfo) -> bool {
+    // A different verified owner may legitimately reuse the same XID or PID.
+    if w.pid_verified && w.start_time.is_some() {
+        return same_process(process, w);
+    }
+    (window != 0 && w.window == window) || process.pid == w.pid
+}
+
 pub struct Clients {
     pub(super) artwork: Option<std::path::PathBuf>,
     pub resources: crate::resources::Policy,
     next: u64,
     active: HashMap<Role, Client>,
-    starts: HashMap<Role, VecDeque<Instant>>,
+    starts: HashMap<Role, VecDeque<(u64, Instant)>>,
+    retiring: HashMap<(Role, u64), Retiring>,
     sink: Sender<Update>,
+    reaper: Sender<Reaped>,
+    pub exits: Receiver<Reaped>,
 }
 impl Clients {
     pub fn new(sink: Sender<Update>) -> Self {
+        let (reaper, exits) = bounded(64);
         Self {
+            reaper,
+            exits,
             artwork: None,
             resources: Default::default(),
             next: 0,
             active: HashMap::new(),
             starts: HashMap::new(),
+            retiring: HashMap::new(),
             sink,
         }
     }
@@ -59,6 +109,16 @@ impl Clients {
                 client.spawned = Instant::now();
                 self.emit(role, Event::ShowSwitcher);
             }
+            return Ok(());
+        }
+        // Core retains the original opening intent until the matching wait()
+        // completes. Never attach work to a host that has already received Exit.
+        if let Some((_, old)) = self
+            .retiring
+            .iter_mut()
+            .find(|((r, _), c)| *r == role && c.planned && !c.reaped)
+        {
+            old.reopen = true;
             return Ok(());
         }
         self.spawn(dir, role, theme, status, false)
@@ -81,12 +141,14 @@ impl Clients {
         let starts = self.starts.entry(role).or_default();
         while starts
             .front()
-            .is_some_and(|t| t.elapsed() > Duration::from_secs(45))
+            .is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(45))
         {
             starts.pop_front();
         }
         ensure!(starts.len() < 4, "UI restart limit reached");
-        starts.push_back(Instant::now());
+        self.next += 1;
+        let epoch = self.next;
+        starts.push_back((epoch, Instant::now()));
         let (input, peer) = UnixStream::pair()?;
         let binary = dir.join(role.program());
         let mut cmd = if role == Role::Bottom {
@@ -134,20 +196,35 @@ impl Clients {
         let socket = input.try_clone()?;
         output.set_write_timeout(Some(Duration::from_secs(3)))?;
         let group = self.resources.prepare(&mut cmd);
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
+        let process = match wdeck_launcher::inspect_process(child.id()) {
+            Ok(process) => process,
+            Err(error) => {
+                let _ = child.kill();
+                thread::spawn(move || {
+                    let _scope = group;
+                    let _ = child.wait();
+                });
+                return Err(error.into());
+            }
+        };
         if let Some(group) = group {
             self.resources.bind(role.task(), group);
         }
-        self.next += 1;
-        let epoch = self.next;
         let tx_sink = self.sink.clone();
         let rx_sink = self.sink.clone();
         let (tx, rx) = bounded(64);
         let failed = Arc::new(AtomicBool::new(false));
         let bad = failed.clone();
+        let exit_sent = Arc::new(AtomicBool::new(false));
+        let delivered = exit_sent.clone();
         thread::spawn(move || {
             for event in rx {
                 if send(&output, &event, EVENT_LIMIT).is_err() {
+                    break;
+                }
+                if matches!(event, Event::Exit) {
+                    delivered.store(true, Ordering::Release);
                     break;
                 }
             }
@@ -162,6 +239,7 @@ impl Clients {
                     break;
                 }
             }
+            bad.store(true, Ordering::Release);
             let _ = rx_sink.send(Update::Lost(role, epoch));
         });
         self.active.insert(
@@ -169,7 +247,10 @@ impl Clients {
             Client {
                 epoch,
                 child,
+                process,
+                exit_sent,
                 window: 0,
+                bound: false,
                 private_surface: false,
                 standby,
                 tx,
@@ -201,8 +282,8 @@ impl Clients {
     pub fn window(&self, role: Role) -> Option<u32> {
         self.active
             .get(&role)
+            .filter(|c| c.bound && !c.failed.load(Ordering::Acquire))
             .map(|c| c.window)
-            .filter(|id| *id != 0)
     }
     pub fn private_surface(&mut self, role: Role, private: bool) {
         if let Some(c) = self.active.get_mut(&role) {
@@ -212,16 +293,38 @@ impl Clients {
     pub fn preview_allowed(&self, role: Role) -> bool {
         self.active.get(&role).is_some_and(|c| !c.private_surface)
     }
-    pub fn owns(&self, window: u32, pid: u32) -> bool {
+    pub fn owns(&self, w: &WindowInfo) -> bool {
         self.active
             .iter()
-            .any(|(r, c)| *r != Role::Bottom && (c.window == window || c.child.id() == pid))
+            .any(|(&role, c)| role != Role::Bottom && excludes(c.process, c.window, w))
+            || self
+                .retiring
+                .iter()
+                .any(|(&(role, _), c)| role != Role::Bottom && excludes(c.process, c.window, w))
     }
-    pub fn pid(&self, role: Role) -> Option<u32> {
-        self.active.get(&role).map(|c| c.child.id())
+    pub fn verified(&self, role: Role, w: &WindowInfo) -> bool {
+        self.active.get(&role).is_some_and(|c| {
+            c.bound && !c.failed.load(Ordering::Acquire) && c.matches(role, w)
+        })
+    }
+    pub fn observe_windows(&mut self, windows: &[WindowInfo]) {
+        for (&role, c) in &mut self.active {
+            if role != Role::Bottom && c.window != 0 {
+                c.bound = windows.iter().any(|w| c.matches(role, w));
+            }
+        }
+        self.retiring.retain(|_, c| {
+            !c.reaped || windows.iter().any(|w| excludes(c.process, c.window, w))
+        });
     }
     pub fn online(&mut self, role: Role, window: u32) -> bool {
-        if window == 0 {
+        if window <= 1
+            || role != Role::Bottom
+                && self
+                    .active
+                    .iter()
+                    .any(|(&r, c)| r != Role::Bottom && c.window == window)
+        {
             return false;
         }
         let Some(c) = self.active.get_mut(&role) else {
@@ -231,6 +334,9 @@ impl Clients {
             return false;
         }
         c.window = window;
+        // Bottom has a separate X server. Only its dedicated child pipe is
+        // usable here. The diagnostic driver also verifies the secondary display.
+        c.bound = role == Role::Bottom;
         true
     }
     pub fn valid(&mut self, role: Role, epoch: u64, serial: u64) -> bool {
@@ -245,7 +351,7 @@ impl Clients {
     }
     pub fn lost(&mut self, role: Role, epoch: u64) -> bool {
         if self.active.get(&role).is_some_and(|c| c.epoch == epoch) {
-            self.remove(role);
+            self.remove(role, false);
             true
         } else {
             false
@@ -278,7 +384,7 @@ impl Clients {
     pub fn slow(&mut self) -> Vec<(Role, u64)> {
         let mut stale = Vec::new();
         for (&role, c) in &mut self.active {
-            if c.window == 0 && !c.standby {
+            if !c.bound && !c.standby {
                 if c.spawned.elapsed() > Duration::from_secs(14) {
                     stale.push((role, c.epoch));
                 }
@@ -297,47 +403,81 @@ impl Clients {
         }
         stale
     }
-    /// An intentional close must not consume a restart attempt. Earlier
-    /// unexpected exits of this role still count in the same time window.
     pub fn retire(&mut self, role: Role) {
-        let Some(client) = self.active.get_mut(&role) else {
-            return;
+        debug_assert!(role.is_builtin_app() && role != Role::Home);
+        self.remove(role, true);
+    }
+    /// Return true only once, when an intentional retirement unblocks a new open.
+    pub fn reaped(&mut self, role: Role, epoch: u64, success: bool) -> bool {
+        let Some(old) = self.retiring.get_mut(&(role, epoch)) else {
+            return false;
         };
-        // Lost can still be in the queue when a window is retired.
-        if !client.failed.load(Ordering::Acquire) && matches!(client.child.try_wait(), Ok(None)) {
+        if std::mem::replace(&mut old.reaped, true) {
+            return false;
+        }
+        if old.planned && success {
             if let Some(starts) = self.starts.get_mut(&role) {
-                starts.pop_back();
+                starts.retain(|&(id, _)| id != epoch);
             }
         }
-        self.remove(role);
+        old.reopen
     }
-    fn remove(&mut self, role: Role) {
-        if let Some(mut c) = self.active.remove(&role) {
-            let scope = self.resources.forget(role.task());
-            let _ = c.tx.try_send(Event::Exit);
-            drop(c.tx);
+    fn remove(&mut self, role: Role, requested: bool) {
+        let Some(mut c) = self.active.remove(&role) else {
+            return;
+        };
+        let scope = self.resources.forget(role.task());
+        let epoch = c.epoch;
+        let planned = requested
+            && !c.failed.load(Ordering::Acquire)
+            && matches!(c.child.try_wait(), Ok(None));
+        self.retiring.insert(
+            (role, epoch),
+            Retiring {
+                process: c.process,
+                window: c.window,
+                planned,
+                reopen: false,
+                reaped: false,
+            },
+        );
+        let clean = planned && c.bound && c.tx.try_send(Event::Exit).is_ok();
+        drop(c.tx);
+        if !clean {
             let _ = c.socket.shutdown(std::net::Shutdown::Both);
-            thread::spawn(move || {
-                // Keep the pinned scope until wait() has reaped this client.
-                // Removing a populated cgroup would leave it behind on each restart.
-                let _scope = scope;
-                for _ in 0..25 {
-                    if c.child.try_wait().ok().flatten().is_some() {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(40));
+        }
+        let sink = self.reaper.clone();
+        thread::spawn(move || {
+            // Only a successfully delivered Exit followed by a clean wait is
+            // refundable. The pinned scope outlives the real child.
+            let mut status = None;
+            for _ in 0..25 {
+                status = c.child.try_wait().ok().flatten();
+                if status.is_some() {
+                    break;
                 }
-                // This handle belongs strictly to a wDeck child, never a game.
+                thread::sleep(Duration::from_millis(40));
+            }
+            if status.is_none() {
                 let _ = c.child.kill();
                 let _ = c.child.wait();
+            }
+            let success = clean
+                && status.is_some_and(|s| s.success())
+                && c.exit_sent.load(Ordering::Acquire);
+            drop(scope);
+            let _ = sink.send(Reaped {
+                role,
+                epoch,
+                success,
             });
-        }
+        });
     }
 }
 impl Drop for Clients {
     fn drop(&mut self) {
         for r in self.active.keys().copied().collect::<Vec<_>>() {
-            self.remove(r);
+            self.remove(r, false);
         }
     }
 }
@@ -347,11 +487,111 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retire_does_not_refund_an_unconfirmed_exit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (tx, _rx) = bounded(64);
+        let mut clients = Clients::new(tx);
+        let role = Role::Files;
+        std::os::unix::fs::symlink("/bin/cat", dir.path().join(role.program()))?;
+        clients.start(dir.path(), role, &Theme::default(), &Status::default())?;
+        clients.retire(role);
+        assert_eq!(clients.starts[&role].len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_cannot_be_registered_to_two_different_clients() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (tx, _rx) = bounded(64);
+        let mut clients = Clients::new(tx);
+        std::os::unix::fs::symlink("/bin/cat", dir.path().join(Role::Home.program()))?;
+        let settings = Role::App(ManagementKind::Settings);
+        for role in [Role::Home, settings] {
+            clients.start(dir.path(), role, &Theme::default(), &Status::default())?;
+        }
+        assert!(clients.online(Role::Home, 51));
+        assert!(!clients.online(settings, 51));
+        assert!(!clients.online(Role::Home, 52));
+        Ok(())
+    }
+
+    #[test]
+    fn launching_and_retired_ids_exclude_only_the_original_owner() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (tx, _rx) = bounded(64);
+        let mut clients = Clients::new(tx);
+        let role = Role::App(ManagementKind::Settings);
+        std::os::unix::fs::symlink("/bin/cat", dir.path().join(role.program()))?;
+        clients.start(dir.path(), role, &Theme::default(), &Status::default())?;
+        let c = &clients.active[&role];
+        let epoch = c.epoch;
+        let mut w = crate::tasks::tests::window();
+        w.pid = c.process.pid;
+        w.start_time = Some(c.process.start_ticks);
+        assert!(clients.owns(&w));
+        assert!(!clients.verified(role, &w));
+        assert!(clients.online(role, w.window));
+        w.app_id = Role::Home.app_id();
+        assert!(!clients.verified(role, &w));
+        clients.observe_windows(std::slice::from_ref(&w));
+        assert_eq!(clients.window(role), None);
+        w.app_id = role.app_id();
+        clients.observe_windows(std::slice::from_ref(&w));
+        assert_eq!(clients.window(role), Some(w.window));
+        assert!(clients.verified(role, &w));
+        w.pid_verified = false;
+        assert!(!clients.verified(role, &w));
+        w.pid_verified = true;
+        let mut reused = w.clone();
+        reused.start_time = w.start_time.map(|t| t + 1);
+        assert!(!clients.verified(role, &reused));
+        clients.retire(role);
+        assert!(!clients.verified(role, &w));
+        w.app_id = 0;
+        clients.reaped(role, epoch, false);
+        clients.observe_windows(std::slice::from_ref(&w));
+        assert!(clients.owns(&w));
+        assert!(!clients.owns(&reused));
+        clients.observe_windows(&[reused]);
+        assert!(clients.retiring.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reaping_an_expired_generation_cannot_refund_a_later_crash() {
+        let (tx, _rx) = bounded(1);
+        let mut clients = Clients::new(tx);
+        let role = Role::Import;
+        clients
+            .starts
+            .insert(role, VecDeque::from([(2, Instant::now())]));
+        clients.retiring.insert(
+            (role, 1),
+            Retiring {
+                process: ProcessIdentity {
+                    pid: 4,
+                    start_ticks: 9,
+                },
+                window: 5,
+                planned: true,
+                reopen: false,
+                reaped: false,
+            },
+        );
+        assert!(!clients.reaped(role, 1, true));
+        assert_eq!(clients.starts[&role][0].0, 2);
+    }
+
+    #[test]
     fn planned_closes_do_not_consume_or_reset_the_crash_budget() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (tx, _rx) = bounded(64);
         let mut clients = Clients::new(tx);
-        for role in [Role::Files, Role::Import] {
+        for role in [
+            Role::Files,
+            Role::Import,
+            Role::App(ManagementKind::Settings),
+        ] {
             // cat drains the socket without needing an X server.
             std::os::unix::fs::symlink("/bin/cat", dir.path().join(role.program()))?;
             let start = |clients: &mut Clients| {
@@ -364,9 +604,31 @@ mod tests {
                 start(&mut clients)?;
                 assert!(!clients.lost(role, old));
                 assert!(!clients.valid(role, old, 1));
+                let epoch = clients.epoch(role).unwrap();
+                let mut w = crate::tasks::tests::window();
+                let process = clients.active[&role].process;
+                w.pid = process.pid;
+                w.start_time = Some(process.start_ticks);
+                w.app_id = role.app_id();
+                assert!(clients.online(role, w.window));
+                clients.observe_windows(&[w]);
                 clients.retire(role);
                 clients.retire(role);
                 assert!(!clients.alive(role));
+                start(&mut clients)?;
+                assert!(!clients.alive(role), "previous child is still retiring");
+                loop {
+                    let exit = clients.exits.recv_timeout(Duration::from_secs(3))?;
+                    let reopen = clients.reaped(exit.role, exit.epoch, exit.success);
+                    if (exit.role, exit.epoch) == (role, epoch) {
+                        assert!(exit.success && reopen);
+                        assert!(!clients.reaped(role, epoch, true));
+                        break;
+                    }
+                }
+                assert_eq!(clients.starts[&role].len(), 1);
+                assert_eq!(clients.starts[&role][0].0, old);
+                clients.observe_windows(&[]);
             }
             start(&mut clients)?;
             let child = &mut clients.active.get_mut(&role).unwrap().child;

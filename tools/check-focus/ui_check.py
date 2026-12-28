@@ -6,11 +6,12 @@ from pathlib import Path
 import re
 import sys
 import time
-from focus_check import session_for, guard_session, descendant, executable_name
+from focus_check import (assert_condition, display_name, host_name, online, read_environment,
+                         session_for, verified_host)
 from x11 import X11, XID, UINT, PTR, INT
 
-ROLES = {902611: "home", 902612: "files", 902613: "import", 902614: "shell",
-         902615: "switcher", 902616: "bottom"}
+# Recognition of a new role never extends the existing input exercise.
+INPUT_TARGETS = {"home", "files", "import", "shell", "switcher", "bottom"}
 ALIASES = {"Ctrl":"Control_L","Alt":"Alt_L","Shift":"Shift_L","A":"Return","B":"Escape",
            "X":"space","Y":"Menu","LB":"q","RB":"e","LT":"Page_Up","RT":"Page_Down"}
 def check(ok, error):
@@ -18,17 +19,30 @@ def check(ok, error):
         raise SystemExit(error)
 def diagnostic():
     path = Path(os.environ["XDG_RUNTIME_DIR"])/"wdeck/heartbeat"
-    info = session_for(int(path.read_text().split()[0]))
-    check(b"WDECK_TRIAL=1" in Path('/proc',str(info['pid']),'environ').read_bytes().split(b'\0'),
-          "requires arm trial")
-    return info
-def identify(x, info, window):
-    role = ROLES.get(x.word(window, "_WDECK_CLIENT"))
-    pid = x.word(window, "_NET_WM_PID")
-    if not role or not pid or not descendant(pid, info["pid"]):
-        return None
-    exe = "wdeck-" + ("shell" if role == "bottom" else role)
-    return role if executable_name(pid) == exe else None
+    return session_for(int(path.read_text().split()[0]))
+
+
+def identify(x, info, window, snapshot=None):
+    host = verified_host(x, info, snapshot if snapshot is not None else online(info), window)
+    return host_name(host) if host else None
+
+
+def input_window(x, info, role, snapshot, *, gamepad=False):
+    scope = snapshot["scope"]
+    window = x.keyboard()
+    attrs = x.attrs(window)
+    assert_condition(role in INPUT_TARGETS and scope and attrs and attrs.map_state == 2 and
+                     attrs.window_class == 1 and identify(x, info, window, snapshot) == role,
+                     "No eligible window for this input")
+    if role == "bottom":
+        assert_condition(scope["bottom"] == window, "Secondary input is inactive")
+    else:
+        assert_condition(scope["keyboard"] == window and tuple(scope["graphics"]) == x.graphics(),
+                         "Session and display focus disagree")
+    assert_condition(not gamepad or scope["gamepad"], "Controller is unavailable or captured")
+    return window
+
+
 def keycode(x,s):
     k = ALIASES.get(s,s)
     symbol = x.bind("StringToKeysym",XID,c.c_char_p)(k.encode("ascii"))
@@ -37,20 +51,20 @@ def keycode(x,s):
     return code
 def key(x,info,role,op):
     held=[keycode(x,s) for s in op.split("+")]
-    guard_session(info,check_heartbeat=True)
+    snapshot = online(info)
     with x.grabbed():
-        check(identify(x,info,x.keyboard())==role,"focus changed, no keys sent")
+        input_window(x, info, role, snapshot)
         check(not x.any_key_down(held),"test key already held")
         x.inject([(code,True) for code in held] + [(code,False) for code in reversed(held)])
 def mouse(x,info,role,op):
     button,px,py,*end = map(int,op.split(","))
     check(not end or len(end)==2 and button==1, "invalid drag")
     check(button in (1,3,4,5), "unsupported pointer command")
-    guard_session(info,check_heartbeat=True)
+    snapshot = online(info)
     with x.grabbed():
-        window=x.keyboard()
+        window = input_window(x, info, role, snapshot)
         attrs=x.attrs(window)
-        check(identify(x,info,window)==role and attrs and
+        check(attrs and
               0<=px<attrs.width and 0<=py<attrs.height, "invalid click target")
         check(not end or 0<=end[0]<attrs.width and 0<=end[1]<attrs.height, "invalid drag target")
         xt=x.xtest
@@ -77,18 +91,12 @@ def main():
     info=diagnostic()
     target=sys.argv[1]
     if target=="bottom":
-        matches=[]
-        for p in Path("/proc").glob("[0-9]*"):
-            try:
-                pid=int(p.name)
-                if executable_name(pid)=="wdeck-shell" and descendant(pid,info["pid"]):
-                    env=(p/"environ").read_bytes().split(b"\0")
-                    if b"GAMESCOPE_WAYLAND_DISPLAY=gamescope-secondary" in env:
-                        matches.extend(e[8:].decode() for e in env if e.startswith(b"DISPLAY="))
-            except (ValueError, OSError):
-                pass
-        check(len(matches)==1,"no unique secondary client")
-        display=matches[0]
+        host = next((h for h in online(info)["hosts"] if host_name(h) == "bottom"), None)
+        check(host and host["binding"], "no online secondary client")
+        env = read_environment(host["binding"]["pid"])
+        check(env.get("GAMESCOPE_WAYLAND_DISPLAY") == "gamescope-secondary", "unexpected display")
+        display = display_name(env.get("DISPLAY"))
+        check(display != info["display"], "secondary client uses the main display")
     else:
         display=info["display"]
     x=X11(display,xtest=True)
@@ -107,9 +115,10 @@ def main():
             else:
                 key(x,info,target,op)
             time.sleep(int(os.environ.get("CHECK_KEY_INTERVAL","135"))/1000)
-        print("keyboard",x.keyboard(),identify(x,info,x.keyboard()),"graphics",x.graphics())
+        snapshot = online(info)
+        print("keyboard",x.keyboard(),identify(x,info,x.keyboard(),snapshot),"graphics",x.graphics())
         for w in x.children():
-            role=identify(x,info,w)
+            role=identify(x,info,w,snapshot)
             a=x.attrs(w)
             if role and a:
                 print(role,w,a.width,a.height,"mapped" if a.map_state==2 else "hidden")

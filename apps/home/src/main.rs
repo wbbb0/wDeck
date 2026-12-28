@@ -11,7 +11,15 @@ use wdeck_ui::{
 };
 
 fn main() -> anyhow::Result<()> {
-    wdeck_ui::run(Role::Home, Home::default())
+    wdeck_ui::run_with(application)
+}
+
+fn application(role: Role) -> anyhow::Result<Box<dyn wdeck_ui::Application>> {
+    match role {
+        Role::Home => Ok(Box::new(Home::default())),
+        Role::App(kind) => Ok(Box::new(wdeck_home::Management::new(kind))),
+        _ => anyhow::bail!("wrong UI role"),
+    }
 }
 
 /// Tiles are drawn and hit-tested by absolute index. Keep overlapping
@@ -937,6 +945,16 @@ impl wdeck_ui::Application for Home {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_program_accepts_only_its_registered_roles() {
+        for &role in Role::ALL {
+            assert_eq!(
+                application(role).is_ok(),
+                role.program() == Role::Home.program()
+            );
+        }
+    }
 
     #[test]
     fn grid_reuses_overlap_without_reusing_the_wrong_cover() {

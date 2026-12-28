@@ -1,50 +1,110 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, Ord, PartialOrd)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
+/// The reuse key identifies an instance inside the host, never a process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InstancePolicy {
     Home,
-    Files,
-    Import,
-    Shell,
-    Switcher,
-    Bottom,
+    Singleton,
+    PerWork,
+    PerInstallation,
+    System,
 }
+
+struct Host {
+    program: &'static str,
+    app_id: u32,
+    task: &'static str,
+    caption: &'static str,
+    instances: InstancePolicy,
+}
+
+// Keep variant declarations, launch metadata and the enumerable list together.
+// Management variants always share the original executable, never a window.
+macro_rules! hosts {
+    (existing { $($role:ident: $program:literal, $id:literal, $task:literal, $caption:literal, $instances:ident;)* }
+     management { $($kind:ident: $app_id:literal, $name:literal, $label:literal, $policy:ident;)* }) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, Ord, PartialOrd)]
+        #[serde(rename_all = "snake_case")]
+        pub enum ManagementKind { $($kind,)* }
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, Ord, PartialOrd)]
+        #[serde(rename_all = "snake_case")]
+        pub enum Role {
+            $($role,)*
+            App(ManagementKind),
+        }
+
+        impl Role {
+            pub const ALL: &'static [Self] = &[$(Self::$role,)* $(Self::App(ManagementKind::$kind),)*];
+
+            const fn host(self) -> Host {
+                match self {
+                    $(Self::$role => Host {
+                        program: $program, app_id: $id, task: $task, caption: $caption,
+                        instances: InstancePolicy::$instances,
+                    },)*
+                    $(Self::App(ManagementKind::$kind) => Host {
+                        program: Self::Home.program(), app_id: $app_id, task: $name, caption: $label,
+                        instances: InstancePolicy::$policy,
+                    },)*
+                }
+            }
+        }
+    }
+}
+hosts! {
+    existing {
+        Home: "wdeck-home", 902611, "home", "主页", Home;
+        Files: "wdeck-files", 902612, "files", "文件管理", Singleton;
+        Import: "wdeck-import", 902613, "import:idle", "导入游戏", PerWork;
+        Shell: "wdeck-shell", 902614, "shell", "全局侧边栏", System;
+        Switcher: "wdeck-switcher", 902615, "switcher", "后台", System;
+        Bottom: "wdeck-shell", 902616, "bottom", "副屏", System;
+    }
+    management {
+        Settings: 902617, "settings", "系统设置", Singleton;
+        Game: 902618, "game", "游戏管理", PerInstallation;
+        Saves: 902619, "saves", "存档管理", PerInstallation;
+        Layouts: 902620, "layouts", "按键布局", Singleton;
+        Storage: 902621, "storage", "存储管理", Singleton;
+        Updates: 902622, "updates", "更新中心", Singleton;
+        SteamList: 902623, "steam_list", "Steam 清单", Singleton;
+    }
+}
+
 impl Role {
-    pub fn program(self) -> &'static str {
-        match self {
-            Self::Home => "wdeck-home",
-            Self::Files => "wdeck-files",
-            Self::Import => "wdeck-import",
-            Self::Shell | Self::Bottom => "wdeck-shell",
-            Self::Switcher => "wdeck-switcher",
-        }
+    pub const fn program(self) -> &'static str {
+        self.host().program
     }
-    pub fn app_id(self) -> u32 {
-        match self {
-            Self::Home => 902611,
-            Self::Files => 902612,
-            Self::Import => 902613,
-            Self::Shell => 902614,
-            Self::Switcher => 902615,
-            Self::Bottom => 902616,
-        }
+    pub const fn app_id(self) -> u32 {
+        self.host().app_id
     }
-    pub fn is_layer(self) -> bool {
+    pub const fn caption(self) -> &'static str {
+        self.host().caption
+    }
+    pub const fn instance_policy(self) -> InstancePolicy {
+        self.host().instances
+    }
+    pub const fn is_layer(self) -> bool {
         matches!(self, Self::Shell | Self::Switcher)
     }
-    pub fn task(self) -> &'static str {
-        match self {
-            Self::Home => "home",
-            Self::Files => "files",
-            Self::Import => "import:idle",
-            Self::Shell => "shell",
-            Self::Switcher => "switcher",
-            Self::Bottom => "bottom",
-        }
+    pub const fn is_management(self) -> bool {
+        matches!(self, Self::App(_))
+    }
+    pub const fn is_builtin_app(self) -> bool {
+        !matches!(self.instance_policy(), InstancePolicy::System)
+    }
+    /// Host resource key and fallback display identity, not an instance ID.
+    pub const fn task(self) -> &'static str {
+        self.host().task
+    }
+    /// Exclusion only. An app ID alone cannot authenticate a window.
+    pub fn reserved_app_id(id: u32) -> bool {
+        Self::ALL.iter().any(|role| role.app_id() == id)
     }
 }
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Nav {
@@ -1456,6 +1516,100 @@ mod tests {
         assert!(!page.preserves_edit(&next, "mode"));
         let decoded: Page = serde_json::from_slice(&serde_json::to_vec(&page).unwrap()).unwrap();
         assert_eq!(page, decoded);
+    }
+
+    #[test]
+    fn existing_role_wire_names_launchers_and_window_ids_stay_stable() {
+        for (role, wire, task, program, id, layer) in [
+            (Role::Home, "home", "home", "wdeck-home", 902611, false),
+            (Role::Files, "files", "files", "wdeck-files", 902612, false),
+            (
+                Role::Import,
+                "import",
+                "import:idle",
+                "wdeck-import",
+                902613,
+                false,
+            ),
+            (Role::Shell, "shell", "shell", "wdeck-shell", 902614, true),
+            (
+                Role::Switcher,
+                "switcher",
+                "switcher",
+                "wdeck-switcher",
+                902615,
+                true,
+            ),
+            (
+                Role::Bottom,
+                "bottom",
+                "bottom",
+                "wdeck-shell",
+                902616,
+                false,
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(role).unwrap(), wire);
+            assert_eq!(
+                (role.task(), role.program(), role.app_id(), role.is_layer()),
+                (task, program, id, layer)
+            );
+        }
+    }
+
+    #[test]
+    fn host_ids_and_resource_keys_are_unique_and_reuse_is_explicit() {
+        use std::collections::HashSet;
+        let mut ids = HashSet::new();
+        let mut keys = HashSet::new();
+        for &role in Role::ALL {
+            assert!(ids.insert(role.app_id()));
+            assert!(keys.insert(role.task()));
+            assert!(Role::reserved_app_id(role.app_id()));
+            assert!(!role.caption().is_empty());
+            assert_eq!(role.is_management(), matches!(role, Role::App(_)));
+            assert_eq!(
+                role.is_builtin_app(),
+                !matches!(role, Role::Shell | Role::Switcher | Role::Bottom)
+            );
+            let expected = match role {
+                Role::Home => InstancePolicy::Home,
+                Role::Import => InstancePolicy::PerWork,
+                Role::App(ManagementKind::Game | ManagementKind::Saves) => {
+                    InstancePolicy::PerInstallation
+                }
+                Role::App(_) | Role::Files => InstancePolicy::Singleton,
+                _ => InstancePolicy::System,
+            };
+            assert_eq!(role.instance_policy(), expected);
+        }
+        assert_eq!(ids.len(), 13);
+        assert!(!Role::reserved_app_id(0));
+    }
+
+    #[test]
+    fn registered_management_roles_round_trip_through_the_shared_program() {
+        for (index, kind) in [
+            "settings",
+            "game",
+            "saves",
+            "layouts",
+            "storage",
+            "updates",
+            "steam_list",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value = serde_json::json!({"app": kind});
+            let role: Role = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(role).unwrap(), value);
+            assert_eq!(role.program(), Role::Home.program());
+            assert_eq!(role.app_id(), 902617 + index as u32);
+            assert_ne!(role.task(), Role::Home.task());
+            assert!(!role.is_layer());
+        }
+        assert!(serde_json::from_value::<Role>(serde_json::json!({"app":"home"})).is_err());
     }
 
     #[test]

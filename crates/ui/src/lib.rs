@@ -22,7 +22,7 @@ pub use images::Size;
 pub use panel::Panel;
 pub use slint;
 pub use wdeck_protocol as protocol;
-pub use window::run;
+pub use window::{run, run_with};
 slint::include_modules!();
 
 use images::Cache;

@@ -193,16 +193,6 @@ impl Tasks {
         }
         Some(id)
     }
-    pub fn verified(&self, role: Role, pid: u32, window: u32) -> bool {
-        self.windows.iter().any(|w| {
-            w.pid == pid
-                && w.window == window
-                && w.pid_verified
-                && w.start_time.is_some()
-                && (w.mapped || role.is_layer())
-                && (role.is_layer() || w.app_id == role.app_id())
-        })
-    }
     fn candidate(&self, w: &WindowInfo) -> Option<&str> {
         if !active(w) || self.ephemeral(w) {
             return None;
@@ -282,22 +272,22 @@ impl Tasks {
     }
     pub fn external<'a>(
         &'a self,
-        is_ui: impl Fn(u32, u32) -> bool + 'a,
+        is_ui: impl Fn(&WindowInfo) -> bool + 'a,
     ) -> impl Iterator<Item = &'a WindowInfo> {
         self.windows.iter().filter(move |w| {
             active(w)
                 && !self.ephemeral(w)
                 && !w.dialog()
-                && !is_ui(w.window, w.pid)
+                && !is_ui(w)
                 && w.pid > 0
                 && !w.title.is_empty()
                 && self.owner(w).is_none()
                 && w.transient_for.is_none()
                 && w.supports_delete
-                && !(902611..=902616).contains(&w.app_id)
+                && !Role::reserved_app_id(w.app_id)
         })
     }
-    pub fn target(&self, id: &str, ui: impl Fn(u32, u32) -> bool) -> Option<Target> {
+    pub fn target(&self, id: &str, ui: impl Fn(&WindowInfo) -> bool) -> Option<Target> {
         let w = if id.starts_with("window:") {
             self.external(ui).find(|w| Self::foreign_id(w) == id)?
         } else {
@@ -321,7 +311,7 @@ impl Tasks {
         apps: &[wdeck_browse::DesktopApp],
         blurred_apps: &HashSet<String>,
         pending: &HashMap<String, std::time::Instant>,
-        ui: impl Fn(u32, u32) -> bool,
+        ui: impl Fn(&WindowInfo) -> bool,
     ) -> Vec<Card> {
         let mut list = vec![];
         for (key, w) in self.visible_tasks() {
@@ -383,7 +373,7 @@ impl Tasks {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[test]
     fn dispatch_does_not_create_a_gap_in_steam_shutdown_protection() {
@@ -399,7 +389,7 @@ mod tests {
             let games = std::slice::from_ref(&record);
             assert_eq!(t.steam_busy(games, pending), busy);
             let c = t
-                .cards(games, &[], &HashSet::new(), pending, |_, _| false)
+                .cards(games, &[], &HashSet::new(), pending, |_| false)
                 .into_iter()
                 .find(|c| c.id == "steam")
                 .unwrap();
@@ -454,7 +444,23 @@ mod tests {
             start_ticks: 48,
         }
     }
-    fn window() -> WindowInfo {
+    #[test]
+    fn a_retiring_builtin_never_becomes_a_foreign_task() {
+        let mut tasks = Tasks::default();
+        for &role in Role::ALL {
+            let id = role.app_id();
+            let mut w = window();
+            w.app_id = id;
+            let task = Tasks::foreign_id(&w);
+            tasks.windows = vec![w];
+            assert!(tasks.external(|_| false).next().is_none(), "{id}");
+            assert!(tasks.target(&task, |_| false).is_none());
+        }
+        tasks.windows[0].app_id = 42;
+        assert_eq!(tasks.external(|_| false).count(), 1);
+    }
+
+    pub(crate) fn window() -> WindowInfo {
         WindowInfo {
             window: 501,
             pid: 12,
@@ -601,7 +607,7 @@ mod tests {
     #[test]
     fn cards_require_live_surfaces_and_follow_the_same_selection_as_focus() {
         let mut t = Tasks::default();
-        let cards = |t: &Tasks| t.cards(&[], &[], &HashSet::new(), &HashMap::new(), |_, _| false);
+        let cards = |t: &Tasks| t.cards(&[], &[], &HashSet::new(), &HashMap::new(), |_| false);
         t.groups.insert("pending".into(), vec![]);
         t.groups.insert("app".into(), vec![process()]);
         let main = WindowInfo {
@@ -633,7 +639,7 @@ mod tests {
             assert_eq!(visible.len(), 1);
             assert_eq!(visible[0].id, "app");
             assert_eq!(visible[0].title, w.title);
-            assert_eq!(t.target("app", |_, _| false).unwrap().window, w.window);
+            assert_eq!(t.target("app", |_| false).unwrap().window, w.window);
         };
         check(&second, &t);
         t.windows.push(dialog.clone());
@@ -661,7 +667,7 @@ mod tests {
                 &[],
                 &HashSet::new(),
                 &HashMap::new(),
-                |_, _| false,
+                |_| false,
             )[0]
             .close
             .clone()
@@ -786,7 +792,7 @@ mod tests {
             }],
         );
         tasks.windows.push(game.clone());
-        assert_eq!(tasks.target(key, |_, _| false).unwrap().window, game.window);
+        assert_eq!(tasks.target(key, |_| false).unwrap().window, game.window);
         let mut dialog = game.clone();
         dialog.window += 1;
         dialog.transient_for = Some(game.window);
@@ -810,7 +816,7 @@ mod tests {
         ] {
             tasks.windows = vec![invalid];
             assert_eq!(tasks.close_dialog(key, game.window), None);
-            assert!(tasks.target(key, |_, _| false).is_none());
+            assert!(tasks.target(key, |_| false).is_none());
         }
     }
     #[test]
@@ -889,7 +895,7 @@ mod tests {
                     &[],
                     &HashSet::new(),
                     &HashMap::new(),
-                    |_, _| false,
+                    |_| false,
                 )
                 .pop()
                 .unwrap()
@@ -901,7 +907,7 @@ mod tests {
         assert!(card_preview(&tasks, &game).unwrap().blurred);
         tasks.windows[0].overlay = true;
         assert!(tasks
-            .cards(&[game], &[], &HashSet::new(), &HashMap::new(), |_, _| false)
+            .cards(&[game], &[], &HashSet::new(), &HashMap::new(), |_| false)
             .is_empty());
         assert!(preview(&main, false).is_none());
     }
@@ -937,7 +943,7 @@ mod tests {
         t.windows.retain(|w| w.window != dialog.window);
         assert_eq!(t.owned_window("app").unwrap().window, main.window);
         t.groups.clear();
-        assert!(t.external(|_, _| false).all(|w| w.window != menu.window));
+        assert!(t.external(|_| false).all(|w| w.window != menu.window));
     }
     #[test]
     fn inferred_menu_identity_does_not_follow_reused_xid() {
@@ -967,7 +973,7 @@ mod tests {
         w.pid_verified = false;
         assert!(t.owner(&w).is_none());
         t.windows.push(w.clone());
-        let cards = t.cards(&[], &[], &HashSet::new(), &HashMap::new(), |_, _| false);
+        let cards = t.cards(&[], &[], &HashSet::new(), &HashMap::new(), |_| false);
         assert!(cards.iter().all(|c| c.close.is_none()));
         w.pid_verified = true;
         t.groups.insert("second".into(), vec![p]);

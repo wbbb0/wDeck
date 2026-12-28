@@ -123,9 +123,15 @@ impl Core {
                 self.status();
                 self.publish_bottom_target();
             } else {
+                self.ui.observe_windows(&self.tasks.windows);
                 self.services.display.send(platform::Command::Scan)?;
                 self.ready_window()?;
             }
+            return Ok(());
+        }
+        // Only the greeting, registration and health traffic can precede
+        // verification of this connection's window in the display inventory.
+        if self.ui.window(r).is_none() {
             return Ok(());
         }
         // Preserve keepalives, but consume no new commands while a confirmed

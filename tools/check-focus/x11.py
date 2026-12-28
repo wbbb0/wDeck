@@ -52,6 +52,7 @@ Handler = c.CFUNCTYPE(INT, PTR, c.POINTER(ErrorEvent))
 
 class X11:
     def __init__(self, display, *, xtest=False):
+        self.display_name = display
         self.lib = c.CDLL("libX11.so.6")
         self.errors = []
         self.callback = Handler(self.on_error)

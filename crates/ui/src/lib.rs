@@ -160,6 +160,8 @@ fn hint(nav: Nav, label: &str, tone: Emphasis, disabled: bool) -> Hint {
 
 pub trait Application: 'static {
     fn handle(&mut self, c: &mut Context, event: Action);
+    /// Release local state for setup that never reached the session.
+    fn discard_setup(&mut self, _command: &Command) {}
     fn render(&mut self, c: &mut Context);
     fn render_underlay(&mut self, _c: &mut Context) {}
     /// Apply a drag or animation step, returning whether the viewport moved.
@@ -286,6 +288,7 @@ pub struct Context {
     pub local: Option<Panel>,
     link: Link,
     frame: frame::Gate,
+    contacts: std::rc::Rc<window::Contacts>,
     art: Cache,
     edit: Option<Edit>,
     editor_limit: usize,
@@ -1015,7 +1018,7 @@ impl Runtime {
 
     fn handle(&mut self, event: Action) {
         if let Action::Receive(event) = &event {
-            if self.c.frame_event(event) {
+            if self.c.frame_event(event, self.app.as_mut()) {
                 return;
             }
         } else if self.c.frame.pending()

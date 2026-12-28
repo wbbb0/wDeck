@@ -11,6 +11,46 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
+#[derive(Default)]
+pub(super) struct Contacts {
+    list: std::cell::Cell<Option<u64>>,
+    keyboard: std::cell::Cell<Option<u64>>,
+    require_start: std::cell::Cell<bool>,
+    interrupted: std::cell::Cell<Option<u64>>,
+}
+
+impl Contacts {
+    // A same-window handoff need not generate Focused(false). Never feed
+    // Slint a release when its press belonged to the previous binding.
+    pub(super) fn revoke(&self) {
+        if let Some(id) = self.list.take().or(self.keyboard.take()) {
+            self.interrupted.set(Some(id));
+        }
+        self.require_start.set(true);
+    }
+
+    fn allow(&self, id: u64, phase: TouchPhase, blocked: bool) -> bool {
+        if blocked {
+            self.revoke();
+        }
+        if self.interrupted.get() == Some(id) {
+            if phase != TouchPhase::Moved {
+                self.interrupted.set(None);
+            }
+            if phase != TouchPhase::Started {
+                return false;
+            }
+        }
+        if blocked {
+            return false;
+        }
+        if phase == TouchPhase::Started {
+            self.require_start.set(false);
+        }
+        !self.require_start.get()
+    }
+}
+
 pub fn run(role: Role, app: impl Application) -> Result<()> {
     // A given process uses one display. Never inherit the compositor backend
     // socket as the UI connection on a secondary screen.
@@ -86,13 +126,16 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     let weak = w.as_weak();
     // Slint translates a second finger and TouchPhase::Cancelled into a
     // release of the primary mouse button. Neither event is a list drop.
-    let list_contact = std::cell::Cell::new(None);
-    let keyboard_contact = std::cell::Cell::new(None);
+    let contacts = std::rc::Rc::new(Contacts::default());
+    let native = contacts.clone();
     let on_window_event = move |event: &WindowEvent| {
-        if super::frame::blocked(event) {
-            return EventResult::PreventDefault;
-        }
+        let blocked = super::frame::blocked(event);
         if let WindowEvent::Touch(touch) = event {
+            if !native.allow(touch.id, touch.phase, blocked) {
+                return EventResult::PreventDefault;
+            }
+            let keyboard_contact = &native.keyboard;
+            let list_contact = &native.list;
             // The Slint backend emulates one mouse. Never let another finger
             // or a cancelled contact commit a held main/bottom key.
             if let Some(id) = keyboard_contact.get() {
@@ -135,6 +178,8 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
             {
                 list_contact.set(Some(touch.id));
             }
+        } else if blocked {
+            return EventResult::PreventDefault;
         }
         match event {
             // Slint's X11 TextInput uses the primary selection on middle click.
@@ -148,8 +193,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
                 return EventResult::PreventDefault;
             }
             WindowEvent::Focused(false) => {
-                list_contact.set(None);
-                keyboard_contact.set(None);
+                native.revoke();
                 dispatch(Action::WindowBlur);
             }
             WindowEvent::MouseInput {
@@ -269,6 +313,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     let c = Context {
         input_epoch: 0,
         frame: Default::default(),
+        contacts,
         w,
         role,
         task: role.task().into(),
@@ -519,6 +564,30 @@ fn mark_window(w: &Deck, role: Role, conn: &x11rb::rust_connection::RustConnecti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_native_contacts_do_not_own_the_next_frame() {
+        for keyboard in [true, false] {
+            let contacts = Contacts::default();
+            if keyboard {
+                contacts.keyboard.set(Some(7));
+            } else {
+                contacts.list.set(Some(7));
+            }
+            contacts.revoke();
+            assert_eq!(contacts.keyboard.get(), None);
+            assert_eq!(contacts.list.get(), None);
+            assert!(!contacts.allow(7, TouchPhase::Moved, false));
+            assert!(!contacts.allow(8, TouchPhase::Started, true));
+            assert!(!contacts.allow(8, TouchPhase::Ended, false));
+            assert!(contacts.allow(9, TouchPhase::Started, false));
+            assert!(!contacts.allow(7, TouchPhase::Ended, false));
+            assert!(contacts.allow(9, TouchPhase::Ended, false));
+            contacts.list.set(Some(10));
+            assert!(!contacts.allow(10, TouchPhase::Cancelled, true));
+            assert!(contacts.allow(10, TouchPhase::Started, false));
+        }
+    }
 
     #[test]
     fn sidebar_play_time_replaces_the_weekday() {

@@ -66,6 +66,7 @@ component RailButton inherits Rectangle {
 }
 
 export component Sidebar inherits Rectangle {
+    in property <bool> focus-active;
     in property <float> progress;
     in property <StatusIndicators> indicators;
     in property <bool> quiet;
@@ -100,6 +101,7 @@ export component Sidebar inherits Rectangle {
         width:Palette.sidebar-content + Palette.sidebar-rail;
         x:root.width - root.progress*self.width;
         background:Palette.paper;
+        property <bool> focus-active:root.focus-active && !root.modal;
         property <bool> interactive:root.opened && !root.modal;
         rail:=Rectangle {
             x:0px;y:Palette.sidebar-status-height;width:Palette.sidebar-rail;height:parent.height - self.y;
@@ -124,12 +126,12 @@ export component Sidebar inherits Rectangle {
             height:parent.height - self.y - root.actions-height;
             visible:!root.modal || root.backed-dialog;
             external-focus:true;
-            focus-active:panel.interactive && !root.on-rail;
+            focus-active:panel.focus-active && !root.on-rail;
             interactive:panel.interactive;input-context:root.input-context;
             compact:true; data:root.data;pan(phase,dy)=>{root.pan(phase,dy);} click(id)=>{root.click(id);} menu(id)=>{root.menu(id);}
             details(id)=>{root.details(id);}
             amount(id,n)=>{root.amount(id,n);} outside=>{root.outside();} wheel(n)=>{root.wheel(n);}}
-        if panel.interactive && (root.on-rail || content.has-focus-target) : FocusRing {
+        if panel.focus-active && (root.on-rail || content.has-focus-target) : FocusRing {
             property <length> margin:4*Palette.u;
             x:root.on-rail ? power-button.x - self.margin : content.x + content.focus-x;
             y:root.on-rail

@@ -228,6 +228,7 @@ pub enum Edit {
         revision: u64,
         key: String,
         remote: bool,
+        conflicted: bool,
     },
     Custom(String),
 }
@@ -235,7 +236,7 @@ pub enum Edit {
 /// after removal prefers a neighbor in the previous reading order.
 struct Bookmark {
     current: String,
-    scroll: Option<f32>,
+    offset: Option<f32>,
     neighbors: [Option<String>; 2],
 }
 impl Bookmark {
@@ -244,28 +245,20 @@ impl Bookmark {
             return None;
         }
         let current = panel.field()?.key.clone();
-        let neighbors = if panel.page.style == Style::Feed {
-            [Some(panel.index + 1), panel.index.checked_sub(1)].map(|i| {
-                i.and_then(|n| panel.page.fields.get(n))
-                    .map(|f| f.key.clone())
-            })
-        } else {
-            [None, None]
-        };
+        let neighbors = [Some(panel.index + 1), panel.index.checked_sub(1)].map(|i| {
+            i.and_then(|n| panel.page.fields.get(n))
+                .map(|f| f.key.clone())
+        });
         Some(Self {
             current,
             neighbors,
-            scroll: panel.page.tabs.then(|| panel.scroll_position()),
+            offset: panel.anchor(),
         })
     }
     fn restore(&self, page: &Page) -> Option<String> {
         std::iter::once(&self.current)
             .chain(self.neighbors.iter().flatten())
-            .find(|key| {
-                page.fields
-                    .iter()
-                    .any(|f| f.key == **key && f.footer.is_none())
-            })
+            .find(|key| page.field(key).is_some_and(|f| f.footer.is_none()))
             .cloned()
     }
 }
@@ -280,7 +273,9 @@ pub struct Context {
     keyboard: Keyboard,
     words: keyboard::compose::Composition,
     pub remote: Option<Panel>,
-    remote_suspended: bool,
+    // Session revisions are monotone within this client connection. A replay
+    // of a retired permit must not make the displayed page writable again.
+    revoked_through: Option<u64>,
     transfer: transfer::State,
     underlay: Option<Panel>,
     categories: Option<settings::Categories>,
@@ -294,7 +289,7 @@ pub struct Context {
     private_surface: bool,
     pointer_action: bool,
     last_y: Option<Instant>,
-    memory: HashMap<String, Bookmark>,
+    memory: HashMap<(String, String, Option<usize>), Bookmark>,
     exit_token: Option<u64>,
     launch_anchors: VecDeque<(String, HomeEntry, LaunchRect)>,
     waiting_art: String,
@@ -327,7 +322,7 @@ impl Context {
     }
 
     fn renders_underlay(&self) -> bool {
-        self.role == Role::Home && self.w.get_scene_visible()
+        matches!(self.role, Role::Home | Role::Files | Role::Import) && self.w.get_scene_visible()
     }
     // Hidden layers have no visible children reading these lazy bindings.
     // Resolve both endpoints, including a reset while hidden, so the next
@@ -384,10 +379,27 @@ impl Context {
         }
     }
 
+    fn remote_suspended(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|p| self.revoked_through.is_some_and(|r| p.page.revision <= r))
+    }
+
     pub fn send(&mut self, cmd: Command) {
         // Cover pointer, footer, keyboard and pad submissions during a reread.
-        if self.remote_suspended && matches!(cmd, Command::Field { .. }) {
-            return;
+        if let Command::Field { revision, .. }
+        | Command::Adjust { revision, .. }
+        | Command::Details { revision, .. } = &cmd
+        {
+            if !self.active
+                || self.revoked_through.is_some_and(|r| *revision <= r)
+                || self
+                    .remote
+                    .as_ref()
+                    .is_none_or(|p| p.page.revision != *revision)
+            {
+                return;
+            }
         }
         if self.role == Role::Home {
             let task = match &cmd {
@@ -632,9 +644,52 @@ impl Context {
             order.cancel();
         }
     }
+    fn bookmark_key(&self, page: &Page) -> (String, String, Option<usize>) {
+        (
+            self.task.clone(),
+            page.id.clone(),
+            page.tabs.then_some(page.step),
+        )
+    }
+
+    fn refresh_editor(&mut self, next: Option<&Page>) {
+        let Some(Edit::Field {
+            remote: true,
+            revision,
+            key,
+            conflicted,
+        }) = &mut self.edit
+        else {
+            return;
+        };
+        let Some((old, next)) = self.remote.as_ref().zip(next) else {
+            return self.end_edit();
+        };
+        if old.page.revision == next.revision && old.page.field(key) == next.field(key) {
+            return;
+        }
+        if old.page.text_conflict(next, key) {
+            *conflicted = true;
+            if self.active {
+                self.message(input::EDIT_CONFLICT);
+            }
+        } else if !old.page.preserves_edit(next, key) {
+            self.end_edit();
+        } else if !*conflicted && *revision == old.page.revision {
+            *revision = next.revision;
+        }
+    }
+
     pub fn set_page(&mut self, mut p: Option<Page>) {
+        if p.as_ref().is_some_and(|next| {
+            self.revoked_through.is_some_and(|r| next.revision <= r)
+                || self.remote.as_ref().is_some_and(|old| {
+                    old.page.same_sheet(next) && next.revision < old.page.revision
+                })
+        }) {
+            return;
+        }
         self.cancel_order();
-        self.remote_suspended = false;
         if self.role == Role::Import {
             self.transfer
                 .show(&self.w, p.as_ref().and_then(|page| page.import.as_ref()));
@@ -642,50 +697,50 @@ impl Context {
         if let Some(page) = &mut p {
             self.prepare_sidebar_page(page);
         }
-        let identity = |page: &Page| {
-            (page.dialog() || page.list.is_some() || page.capacity.is_some())
-                .then(|| (page.id.clone(), page.revision))
-        };
-        if self.remote.as_ref().and_then(|old| identity(&old.page)) != p.as_ref().and_then(identity)
-        {
+        let same = self
+            .remote
+            .as_ref()
+            .zip(p.as_ref())
+            .is_some_and(|(old, next)| old.page.same_sheet(next) && !old.has_new_cursor(next));
+        let renewed = self
+            .remote
+            .as_ref()
+            .zip(p.as_ref())
+            .is_some_and(|(old, next)| old.page.revision != next.revision);
+        if !same || renewed {
             self.invalidate_dialog_press();
+        }
+        if !same
+            || renewed
+                && self.remote.as_ref().is_some_and(|old| {
+                    old.page.dialog() || old.page.list.is_some() || old.page.capacity.is_some()
+                })
+        {
             self.cancel_scroll(Surface::Sheet);
         }
         self.settings_received(p.as_ref());
         if let Some(old) = self.remote.as_ref() {
-            if let Some(bookmark) = Bookmark::capture(old) {
-                if self.memory.len() > 128 {
-                    self.memory.clear();
-                }
-                self.memory.insert(old.page.id.clone(), bookmark);
-            }
-            if p.as_ref()
-                .is_none_or(|new| new.id != old.page.id || new.revision != old.page.revision)
-            {
-                if let Some(choice) = self.local.as_mut().and_then(|p| p.choice.as_mut()) {
-                    if let Some(revision) = old
-                        .renewed_edit(p.as_ref(), &choice.field, choice.revision)
-                        .filter(|_| choice.remote)
-                    {
-                        choice.revision = revision;
-                    } else {
-                        self.local = None;
+            if !same {
+                if let Some(bookmark) = Bookmark::capture(old) {
+                    if self.memory.len() >= 128 {
+                        self.memory.clear();
                     }
+                    self.memory.insert(self.bookmark_key(&old.page), bookmark);
                 }
-                if let Some(Edit::Field {
-                    remote: true,
-                    revision,
-                    key,
-                }) = self.edit.as_mut()
+            }
+            if let Some(menu) = self.local.as_mut().filter(|m| m.choice.is_some()) {
+                if p.as_ref()
+                    .and_then(|next| menu.refresh_choice(old, next))
+                    .is_none()
                 {
-                    if let Some(current) = old.renewed_edit(p.as_ref(), key, *revision) {
-                        *revision = current;
-                    } else {
-                        self.end_edit();
+                    self.local = None;
+                    if same && self.active {
+                        self.message("选项已更新，请重新选择");
                     }
                 }
             }
         }
+        self.refresh_editor(p.as_ref().filter(|_| same));
         // A dialog overlays the last full sheet. Replacing a dialog never
         // nests another sheet or grants the parent input authority.
         if p.as_ref().is_some_and(Page::dialog)
@@ -699,32 +754,26 @@ impl Context {
                 }
             }
         }
-        if let Some(mut p) = p {
-            let mut restore_scroll = None;
-            if p.cursor.is_empty() && self.remote.as_ref().is_none_or(|v| v.page.id != p.id) {
-                if let Some(key) = self.memory.get(&p.id).and_then(|b| b.restore(&p)) {
-                    restore_scroll = self.memory.get(&p.id).and_then(|b| b.scroll);
-                    p.cursor = key;
-                }
-            }
-            // Confirming a platform refreshes the same import sheet. Keep the
-            // current row when the initial cursor is repeated by that refresh.
-            let keep_focus =
-                (self.role == Role::Import && p.import.is_some() && p.style == Style::Confirm)
-                    || self.scrolling(Surface::Sheet)
-                    || self
-                        .contact
-                        .as_ref()
-                        .is_some_and(|c| c.surface == Surface::Sheet);
+        if let Some(p) = p {
+            let bookmark = if p.cursor.is_empty()
+                && self
+                    .remote
+                    .as_ref()
+                    .is_none_or(|old| !old.page.same_sheet(&p))
+            {
+                self.memory.get(&self.bookmark_key(&p))
+            } else {
+                None
+            };
+            let restore = bookmark.and_then(|b| Some((b.restore(&p)?, b.offset)));
             let panel = self.remote.get_or_insert_with(Panel::default);
-            let cursor = (keep_focus && p.id == panel.page.id && p.cursor == panel.page.cursor)
-                .then(|| std::mem::take(&mut p.cursor));
             panel.replace(p);
-            if let Some(scroll) = restore_scroll {
-                panel.restore_scroll(scroll);
-            }
-            if let Some(cursor) = cursor {
-                panel.page.cursor = cursor;
+            if let Some((key, offset)) = restore {
+                if panel.locate(&key) {
+                    if let Some(offset) = offset {
+                        panel.restore_anchor(offset);
+                    }
+                }
             }
         } else {
             self.remote = None;
@@ -1327,9 +1376,6 @@ impl Runtime {
                     c.input_epoch = c.input_epoch.saturating_add(1);
                     c.invalidate_dialog_press();
                     c.adjusting = None;
-                    if c.local.as_ref().is_some_and(|p| p.choice.is_some()) {
-                        c.local = None;
-                    }
                     if let Some(p) = &mut c.remote {
                         p.reset_range();
                     }
@@ -1343,7 +1389,11 @@ impl Runtime {
                 if !active && !visible {
                     c.art.suspend();
                 }
-                c.task = task.clone();
+                if switched {
+                    c.clear();
+                    c.set_page(None);
+                    c.task.clone_from(task);
+                }
                 if !retain_hold && (changed || !active || c.game_launch.is_none()) {
                     c.exit_token = None;
                     c.waiting_art.clear();
@@ -1362,13 +1412,22 @@ impl Runtime {
                 }
                 if changed && active && !switched && c.edit.is_some() {
                     c.publish_editor();
+                    if matches!(
+                        c.edit,
+                        Some(Edit::Field {
+                            conflicted: true,
+                            ..
+                        })
+                    ) {
+                        c.message(input::EDIT_CONFLICT);
+                    }
                 }
                 if !active || switched {
                     c.adjusting = None;
-                    if c.w.get_secret() || switched {
+                    if c.w.get_secret() {
                         c.end_edit();
                     }
-                    if switched || (!active && c.w.get_floating_reader()) {
+                    if !active && c.w.get_floating_reader() {
                         c.local = None;
                         c.set_page(None);
                     }
@@ -1400,6 +1459,9 @@ impl Runtime {
                                         c.w.set_data(Default::default());
                                         c.w.set_switcher_data(Default::default());
                                         c.w.set_dialog_data(Default::default());
+                                        c.w.set_dropdown_data(Default::default());
+                                        c.w.set_category_data(Default::default());
+                                        c.w.set_detail_data(Default::default());
                                     }
                                 }
                             });
@@ -1413,9 +1475,17 @@ impl Runtime {
                     .is_some_and(|panel| panel.page.revision == revision)
                 {
                     c.cancel_order();
-                    c.remote_suspended = true;
+                    c.revoked_through = Some(revision);
+                    c.input_epoch = c.input_epoch.saturating_add(1);
                     c.invalidate_dialog_press();
+                    c.cancel_scroll(Surface::Sheet);
                     c.end_adjustment();
+                    if let Some(panel) = &mut c.remote {
+                        panel.reset_range();
+                    }
+                    if c.w.get_secret() {
+                        c.end_edit();
+                    }
                 }
                 return;
             }
@@ -1572,7 +1642,16 @@ impl Runtime {
             c.invalidate_dialog_press();
             c.w.set_dropdown(dropdown);
         }
-        c.w.set_dropdown_in_dialog(dropdown && remote_modal);
+        let local_parent = c
+            .local
+            .as_mut()
+            .and_then(|menu| menu.choice.as_mut())
+            .and_then(|choice| choice.local_parent.as_deref_mut());
+        let local_dialog = local_parent.is_some();
+        if let Some(parent) = local_parent {
+            c.w.set_dialog_data(parent.render(&mut c.art, &c.w, false, true, c.input_epoch));
+        }
+        c.w.set_dropdown_in_dialog(dropdown && (remote_modal || local_dialog));
         // Scroll bounds and Slint must reserve the same space for touch actions.
         // A popup must not move the list behind it.
         let reset = c.reset_hint();
@@ -1583,7 +1662,7 @@ impl Runtime {
                     || (!c.w.get_on_rail() && p.has_footer_actions())
             }));
         }
-        let mut dialog = remote_modal;
+        let mut dialog = remote_modal || local_dialog;
         let adjusting = c.adjusted_control().is_some();
         c.w.set_backed_dialog(c.underlay.is_some());
         if let Some(parent) = c.underlay.as_mut().filter(|_| !map_visible) {
@@ -1592,7 +1671,9 @@ impl Runtime {
         }
         if let Some(p) = &mut c.remote {
             if p.page.dialog() {
-                c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true, c.input_epoch));
+                if !local_dialog {
+                    c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true, c.input_epoch));
+                }
             } else if !settings_preview && !map_visible {
                 c.w.set_page(true);
                 let mut data = p.render(
@@ -1788,11 +1869,13 @@ impl Runtime {
             c.w.set_dialog_footer(c.w.get_hints().row_count() > 0);
         }
         let dialog_id = if dialog {
-            let local = c.local.is_some() && !dropdown;
-            let parent = if local { &c.local } else { &c.remote };
-            parent
-                .as_ref()
-                .map(|p| format!("{local}:{:?}:{}", p.page.style, p.page.id))
+            let local = c.local.as_ref().and_then(|panel| match &panel.choice {
+                Some(choice) => choice.local_parent.as_deref(),
+                None => Some(panel),
+            });
+            local
+                .or(c.remote.as_ref())
+                .map(|p| format!("{}:{:?}:{}", local.is_some(), p.page.style, p.page.id))
         } else {
             None
         };

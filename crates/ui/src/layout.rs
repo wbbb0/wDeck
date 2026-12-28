@@ -270,6 +270,12 @@ impl Flow {
         }
         self.extent = top + if p.dialog() { 12. } else { 4. };
     }
+    pub fn row_y(&self, index: usize) -> Option<f32> {
+        if index < self.metrics.rail_len() || self.metrics.document {
+            return None;
+        }
+        self.rows.get(self.row(index)).map(|row| row.y)
+    }
     fn row(&self, index: usize) -> usize {
         self.rows.partition_point(|r| r.fields.end <= index)
     }

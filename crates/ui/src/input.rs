@@ -1,7 +1,9 @@
-use super::{panel::Choice, Action, Context, Edit, Panel};
+use super::{Action, Context, Edit, Panel};
 use crate::keyboard::{editor, Modifiers, PopupAction};
 use crate::SidebarFocus;
 use wdeck_protocol::*;
+
+pub(super) const EDIT_CONFLICT: &str = "原值已更新，草稿未提交。请返回后重新核对";
 
 // System values may originate from a finer-grained control. Always send a
 // legal neighboring tick, even when the maximum isn't a multiple of step.
@@ -129,7 +131,17 @@ impl Context {
         if self.commit_word() {
             return None;
         }
-        if self.remote_suspended && matches!(self.edit, Some(Edit::Field { remote: true, .. })) {
+        if matches!(
+            self.edit,
+            Some(Edit::Field {
+                conflicted: true,
+                ..
+            })
+        ) {
+            self.message(EDIT_CONFLICT);
+            return None;
+        }
+        if self.remote_suspended() && matches!(self.edit, Some(Edit::Field { remote: true, .. })) {
             self.message("正在更新设置，请稍后确认");
             return None;
         }
@@ -145,6 +157,7 @@ impl Context {
                 revision,
                 key,
                 remote,
+                ..
             }) => self.submit(revision, key, value, remote),
             Some(Edit::Custom(key)) => Some(Action::Change(key, value)),
             None => None,
@@ -229,7 +242,14 @@ impl Context {
 
     fn field(&mut self, amount: Option<f32>, delta: i32) -> Option<Action> {
         let remote = self.local.is_none();
-        if remote && self.remote_suspended {
+        if self.remote_suspended()
+            && (remote
+                || self
+                    .local
+                    .as_ref()
+                    .and_then(|menu| menu.choice.as_ref())
+                    .is_some_and(|c| c.local_parent.is_none()))
+        {
             return None;
         }
         let input_epoch = self.input_epoch;
@@ -245,12 +265,21 @@ impl Context {
         if field.disabled {
             return None;
         }
-        let key = field.key.clone();
         if let Some(choice) = p.choice.take() {
-            let value = p.index.to_string();
+            let value = field.key;
             self.local = None;
-            return self.submit(choice.revision, choice.field, value, choice.remote);
+            let parent = choice.local_parent.as_deref().or(self.remote.as_ref())?;
+            if !parent.page.accepts(choice.revision, &choice.field, &value) {
+                return None;
+            }
+            return self.submit(
+                choice.revision,
+                choice.field,
+                value,
+                choice.local_parent.is_none(),
+            );
         }
+        let key = field.key.clone();
         let value = match field.control {
             Control::Read | Control::Path | Control::Progress { .. } => return None,
             Control::Text { .. } => {
@@ -276,26 +305,10 @@ impl Context {
                 }
                 return action;
             }
-            Control::Choice { items, index } => {
-                if items.is_empty() {
-                    return None;
+            Control::Choice { .. } => {
+                if let Some(menu) = Panel::dropdown(&field, revision, &mut self.local) {
+                    self.local = Some(menu);
                 }
-                let mut sub = Panel::new(
-                    Page::new("choice", field.label)
-                        .style(Style::Dialog)
-                        .fields(items.into_iter().enumerate().map(|(i, s)| {
-                            Field::new(i.to_string(), s)
-                                .value(if index == i { "✓" } else { "" })
-                                .action()
-                        })),
-                );
-                sub.index = index.min(sub.page.fields.len() - 1);
-                sub.choice = Some(Choice {
-                    field: key,
-                    revision,
-                    remote,
-                });
-                self.local = Some(sub);
                 return None;
             }
             _ => String::new(),
@@ -318,6 +331,7 @@ impl Context {
                     key: field.key.clone(),
                     remote,
                     revision,
+                    conflicted: false,
                 },
             );
         }
@@ -356,6 +370,7 @@ impl Context {
 
     fn reset_field(&self) -> Option<(&Field, &str, bool)> {
         if self.edit.is_some()
+            || self.remote_suspended()
             || (self.shell_panel() && self.w.get_on_rail())
             || self.settings_categories_focused()
             || self.settings_waiting()
@@ -421,7 +436,7 @@ impl Context {
     }
 
     fn edit_metadata(&mut self, key: Option<&str>) -> Option<Action> {
-        if self.remote_suspended || self.local.is_some() {
+        if self.remote_suspended() || self.local.is_some() {
             return None;
         }
         let panel = self.remote.as_mut()?;
@@ -494,6 +509,7 @@ impl Context {
 
     pub fn adjustable_control(&self) -> Option<&Field> {
         if self.local.is_some()
+            || self.remote_suspended()
             || self.settings_waiting()
             || self.settings_categories_focused()
             || self.shell_panel() && self.w.get_on_rail()
@@ -705,9 +721,10 @@ impl Context {
         if self.map_input(&event) {
             return None;
         }
+        let suspended = self.remote_suspended();
         if let Some(p) = self.remote.as_mut().filter(|_| self.local.is_none()) {
             if let Some(order) = &mut p.order {
-                if self.remote_suspended {
+                if suspended {
                     return None;
                 }
                 match order.event(&event, &mut p.index, &p.page) {
@@ -836,7 +853,11 @@ impl Context {
             }
             Action::Nav(Nav::B) => {
                 if let Some(local) = self.local.take() {
-                    return local.choice.is_none().then_some(Action::Dismiss);
+                    if let Some(choice) = local.choice {
+                        self.local = choice.local_parent.map(|parent| *parent);
+                        return None;
+                    }
+                    return Some(Action::Dismiss);
                 }
                 self.send(Command::Back);
                 None

@@ -34,6 +34,9 @@ export component Deck inherits Window {
     in property <bool> nested-sidebar;
     private property <bool> sidebar-view:role=="shell" || nested-sidebar;
     in property <bool> scene-visible;
+    // A covered application still paints its own selection. Only the active
+    // host can begin or complete a gesture.
+    private property <bool> show-focus: active || (scene-visible && !sidebar-view);
     in property <bool> closing;
     in property <int> origin-index;
     in property <float> origin-scroll;
@@ -388,7 +391,7 @@ export component Deck inherits Window {
         home-x:root.motion-x;home-y:root.motion-y;home-width:root.motion-width;home-height:root.motion-height;
         home-anchored:root.motion-anchored;
         origin-index:root.origin-index;origin-scroll:root.origin-scroll;
-        focus-active:root.active && (root.nested-sidebar || (!root.modal && !root.editing && !root.motion-busy));
+        focus-active:root.show-focus && (root.nested-sidebar || (!root.modal && !root.editing && !root.motion-busy));
         interactive:root.active && !root.nested-sidebar && !root.modal && !root.editing && !root.motion-busy;
         input-context:root.dialog-context;
         click(id)=>{if self.interactive {root.click(id);}}
@@ -419,6 +422,7 @@ export component Deck inherits Window {
     if wide-editor : Rectangle { background:Palette.bg; }
     if sheet-mode : Header {
         visible:root.home-chrome>0;
+        interactive:root.active && !root.motion-busy;
         opacity:root.home-chrome;
         over-art:root.artwork;art-progress:root.have-featured ? root.displacement : 1;dragging:root.dragging;
         x:0px;y:0px;width:parent.width;height:root.head;
@@ -454,7 +458,7 @@ export component Deck inherits Window {
         name:root.name;info:root.info;play:root.play;paused:root.game-paused;icon:root.game-icon;logo:root.game-logo;logo-shade:root.logo-shade;
         game-id:root.hero-game-id;hero-focus:root.hero-focus;stoppable:root.game-stoppable;library-entry:root.library-entry;
         focus-direct:root.library-focus-direct;
-        focus-active:root.active && !root.modal && !root.editing && !root.page && root.tab==1 && !root.launch-visible;
+        focus-active:root.show-focus && !root.modal && !root.editing && !root.page && root.tab==1 && !root.launch-visible;
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
         input-context:root.dialog-context;
         action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
@@ -465,7 +469,7 @@ export component Deck inherits Window {
         visible:root.role=="home" && !root.page && root.tab==2 && root.home-chrome>0;
         x:0px;width:parent.width;y:root.head;height:root.content;favorites:true;
         focus-direct:root.favorite-focus-direct;
-        focus-active:root.active && !root.modal && !root.editing && !root.page && root.tab==2 && !root.launch-visible;
+        focus-active:root.show-focus && !root.modal && !root.editing && !root.page && root.tab==2 && !root.launch-visible;
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
         input-context:root.dialog-context;
         grid:root.favorite-grid;count:root.favorite-count;columns:root.favorite-columns;current:root.favorite-current;
@@ -477,7 +481,7 @@ export component Deck inherits Window {
     }
     applications:=AppGrid {
         visible:root.role=="home" && root.tab==0 && !root.page && root.home-chrome>0;
-        focus-active:root.active && !root.modal && !root.editing && !root.launch-visible;
+        focus-active:root.show-focus && !root.modal && !root.editing && !root.launch-visible;
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
         launch-source:root.launch-visible && root.launch-source-kind==HomeEntry.applications ? root.launch-source : "";
         input-context:root.dialog-context;
@@ -503,7 +507,7 @@ export component Deck inherits Window {
         gesture(op,px,py)=>{root.gesture("order:" + op,px,py);}
     }
     if sheet-mode && page && !map-visible && !data.order.active && (!root.settings-page || root.settings-wide || !root.categories-focused) : Sheet {
-        focus-active:root.active && !root.progress-open && !root.modal && !root.editing && !root.dropdown && (!root.settings-page || !root.categories-focused);
+        focus-active:root.show-focus && !root.progress-open && !root.modal && !root.editing && !root.dropdown && (!root.settings-page || !root.categories-focused);
         interactive:root.active && !root.progress-open && !root.modal && !root.dropdown && !root.editing && !root.motion-busy;
         input-context:root.dialog-context;
         x:root.settings-page && root.settings-wide ? root.category-width*Palette.u : 0px;
@@ -522,8 +526,8 @@ export component Deck inherits Window {
         Rectangle {x:0px;y:0px;width:1px;height:parent.height;background:Palette.line;}
     }
     if sheet-mode && page && root.settings-page && (root.settings-wide || root.categories-focused) : Sheet {
-        focus-active:root.active && !root.modal && !root.editing && root.categories-focused;
-        interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
+        focus-active:root.show-focus && !root.modal && !root.editing && !root.dropdown && root.categories-focused;
+        interactive:root.active && !root.modal && !root.editing && !root.dropdown && !root.motion-busy;
         input-context:root.dialog-context;
         x:0px;y:root.head; width:root.category-width*Palette.u;height:root.content;data:root.category-data;
         scroll-surface:"categories";
@@ -547,6 +551,7 @@ export component Deck inherits Window {
         open-warnings=>{root.open-warnings();}
         progress:root.sidebar-progress;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
+        focus-active:root.show-focus && !root.closing && !root.dropdown;
         opened:root.active && !root.closing && !root.dropdown;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;power-focused:root.sidebar-focus==SidebarFocus.power;data:root.data;hints:root.hints;
         input-context:root.dialog-context;
         select(i)=>{root.select(i);} click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
@@ -570,8 +575,8 @@ export component Deck inherits Window {
         } }
     }
     if modal || (root.active && !Palette.reduced && dialog-progress>0) : Sheet {
-        focus-active:root.live-dialog && !root.dropdown;
-        interactive:root.live-dialog;input-context:root.dialog-context;
+        focus-active:root.show-focus && root.modal && !root.motion-busy && !root.editing && !root.dropdown;
+        interactive:root.live-dialog && !root.dropdown;input-context:root.dialog-context;
         presentation:Palette.reduced ? (root.modal ? 1 : 0) : root.dialog-progress;
         x:0px;y:0px;width:parent.width;height:root.dialog-buttons ? root.height : root.height - root.dialog-foot;data:root.dialog-data;modal:true;
         hit(key)=>{if root.live-dialog {root.action(key);}}
@@ -582,10 +587,11 @@ export component Deck inherits Window {
         outside=>{if root.live-dialog {root.action("B");}}
         wheel(n)=>{if root.live-dialog {root.wheel(0,n);}}
     }
-    if dropdown && active : Rectangle {
+    if dropdown && show-focus : Rectangle {
         x:0px;y:0px;width:root.width;height:root.height - root.dialog-foot;
         TouchArea {
             property <int> pressed-context;
+            enabled:root.active && !root.motion-busy;
             property <bool> over-status:self.mouse-y<root.dropdown-sidebar-inset
                 && self.mouse-x>=root.width - Palette.sidebar-content - Palette.sidebar-rail;
             property <bool> pressed-off-status;
@@ -601,6 +607,7 @@ export component Deck inherits Window {
         }
         Sheet {
             dropdown:true;modal:true;data:root.dropdown-data;
+            interactive:root.active && !root.motion-busy;
             width:min(parent.width - 20*Palette.u,clamp(root.cell-pitch - root.source-sheet.gap*Palette.u,260*Palette.u,385*Palette.u));
             height:min(root.dropdown-h,root.dropdown-data.extent)*Palette.u;
             x:clamp(root.row-right - self.width,10*Palette.u,parent.width - self.width - 10*Palette.u);
@@ -641,7 +648,7 @@ export component Deck inherits Window {
     if progress-open : TransferDetails {
         x:0px;y:0px;width:parent.width;height:parent.height - root.foot;data:root.transfer;
     }
-    if !editing && (active || (role=="home" && scene-visible)) && (!closing || role=="switcher" || role=="home")
+    if !editing && show-focus && (!closing || role=="switcher" || role=="home")
         && (role!="switcher" || (switcher-visible && !resume-from-home && motion-mode!=MotionPhase.shrink-home && motion-mode!=MotionPhase.hold-task))
         && (dropdown || !modal || !dialog-buttons || editing) && (foot>0px || (sidebar-view && modal)) : Footer {
         visible:root.home-chrome>0;
@@ -651,7 +658,7 @@ export component Deck inherits Window {
             : root.motion-busy ? max(0,1-root.slide-progress*2) : 1;
         over-art:root.artwork && !root.editing && !root.modal;
         art-progress:root.have-featured ? root.displacement : 1;dragging:root.dragging;
-        context:root.footer-context;
+        context:root.footer-context;interactive:root.active;
         hit(id,context)=>{root.footer-action(id,context);}
         memory:root.role=="switcher" && !root.nested-sidebar && !root.modal ? root.memory : {};
     }

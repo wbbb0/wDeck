@@ -98,7 +98,7 @@ impl Context {
         let mut preview = Page::new(&id, "系统设置").fields(fields.clone());
         if let Some(key) = self
             .memory
-            .get(&id)
+            .get(&(self.task.clone(), id.clone(), None))
             .and_then(|bookmark| bookmark.restore(&preview))
         {
             preview.cursor = key;

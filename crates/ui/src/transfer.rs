@@ -126,7 +126,7 @@ impl Context {
         if self.role != Role::Import
             || self.local.is_some()
             || self.edit.is_some()
-            || self.remote_suspended
+            || self.remote_suspended()
             || !self.remote.as_ref().is_some_and(|panel| {
                 !panel.page.dialog() && panel.page.import.as_ref().is_some_and(|p| p.details)
             })

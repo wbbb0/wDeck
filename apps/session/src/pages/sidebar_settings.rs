@@ -511,7 +511,9 @@ mod tests {
         assert!(previous.preserves_edit(&fresh, "bottom.seconds"));
 
         project(&view, &mut page);
-        assert!(page.field("bottom.timeout").unwrap().checked("3"));
+        let timeout = page.field("bottom.timeout").unwrap();
+        assert!(timeout.checked("120"));
+        assert!(!timeout.checked("3"));
         assert!(page.field(BOTTOM_TIMEOUT).unwrap().checked(""));
         assert!(page.field("bottom.seconds").is_none());
     }

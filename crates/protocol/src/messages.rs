@@ -372,6 +372,7 @@ pub struct TaskMemory {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
+    Hud(Option<Box<crate::HudView>>),
     PrepareFrame(FrameTarget),
     PresentFrame(Frame),
     CommitFrame(Frame),

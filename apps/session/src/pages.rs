@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod disk_tests;
 mod game;
+pub(super) mod hud;
 #[cfg(test)]
 mod observation_tests;
 pub(crate) mod proxy;
@@ -125,6 +126,8 @@ pub(super) enum View {
     Proxy,
     Theme,
     QuickLayout,
+    Hud,
+    HudEditor,
     Device(String),
     // Trusted deep link, resolved before installing a page permit.
     SettingsTarget {
@@ -999,6 +1002,11 @@ impl Core {
             View::Activity(id) => self.activity_page(id),
             View::BackgroundExit(id, exit) => self.background_page(id, exit),
             View::Theme => self.theme_page(),
+            View::Hud => hud::settings_page(&self.control.hud),
+            View::HudEditor => hud::editor_page(
+                &self.control.hud,
+                self.pages.hud_editor().map_or(self.hud_layout(), |e| e.layout),
+            ),
             View::QuickLayout => self
                 .control
                 .quick_layout

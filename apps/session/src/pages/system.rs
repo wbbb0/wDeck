@@ -193,6 +193,7 @@ impl Core {
                         .value(if self.theme.light { "浅色" } else { "深色" }),
                     Field::new("reduced", "减少动态效果").toggle(self.theme.reduced),
                     Field::new("quick_layout", "控制中心布局").glyph("quick"),
+                    Field::new("hud", "性能显示").glyph("gamepad"),
                 ],
             ),
         ];
@@ -637,6 +638,10 @@ impl Core {
                 return self.push(r, View::QuickLayout)
             }
             (View::QuickLayout, _) => return self.quick_layout_field(r, key, &value),
+            (View::System(SettingsCategory::Appearance), "hud") => return self.push(r, View::Hud),
+            (View::Hud | View::HudEditor, _) if r == SETTINGS => {
+                return self.hud_field(key, &value)
+            }
             (View::System(_), "proxy") => return self.push(r, View::Proxy),
             (View::System(_), "idle") => {
                 return self.push(r, View::Idle);

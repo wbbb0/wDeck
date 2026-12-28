@@ -20,6 +20,8 @@ fn settings_route(view: &View) -> Option<SettingsRoute> {
         View::Theme => SettingsRoute::Theme,
         View::Idle => SettingsRoute::Idle,
         View::QuickLayout => SettingsRoute::QuickLayout,
+        View::Hud => SettingsRoute::Hud,
+        View::HudEditor => SettingsRoute::HudEditor,
         View::Proxy => SettingsRoute::Proxy,
         _ => return None,
     })
@@ -32,6 +34,8 @@ fn settings_view(route: SettingsRoute) -> View {
         SettingsRoute::Theme => View::Theme,
         SettingsRoute::Idle => View::Idle,
         SettingsRoute::QuickLayout => View::QuickLayout,
+        SettingsRoute::Hud => View::Hud,
+        SettingsRoute::HudEditor => View::HudEditor,
         SettingsRoute::Proxy => View::Proxy,
     }
 }
@@ -399,6 +403,8 @@ mod tests {
                 SettingsRoute::Theme,
                 SettingsRoute::Idle,
                 SettingsRoute::QuickLayout,
+                SettingsRoute::Hud,
+                SettingsRoute::HudEditor,
                 SettingsRoute::Proxy,
             ])
         {

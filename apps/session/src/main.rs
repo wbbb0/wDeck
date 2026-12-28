@@ -401,6 +401,7 @@ struct Controls {
     snapshot: wdeck_device::DeviceSnapshot,
     brightness: brightness::Quick,
     quick_layout: pages::QuickLayout,
+    hud: HudConfig,
     idle: idle::State,
     debug_dark: workers::debug_dark::State,
     audio: audio::Controls,
@@ -483,6 +484,7 @@ impl Core {
         let db = paths.database()?;
         let theme = db::theme(&db)?;
         let quick_layout = pages::QuickLayout::load(&db)?;
+        let hud = pages::hud::load(&db)?;
         let (device_kind, device_name) = handheld::detect()?;
         let keyboard = osk::Keyboard::load(&db, device_kind)?;
         let (clock, weekday) = clock_and_weekday();
@@ -614,6 +616,7 @@ impl Core {
             control: Controls {
                 keyboard,
                 quick_layout,
+                hud,
                 bottom_timeout,
                 idle: idle::State::new(idle_settings),
                 debug_dark,

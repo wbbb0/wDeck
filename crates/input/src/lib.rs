@@ -447,6 +447,8 @@ pub enum InputEvent {
         action: RoutedAction,
         phase: InputPhase,
     },
+    /// The requested sampling channel is unavailable or has been resynchronized.
+    ObservationLost(Observation),
     Observed {
         observation: Observation,
         sample: DeviceSample,

@@ -178,6 +178,13 @@ impl State {
         }
     }
 
+    // A previous, committed dialog can survive an unrelated Files refocus.
+    pub(super) fn settle_add_frame(&mut self, committed: bool) {
+        if let Some((epoch, draft, false)) = self.add {
+            self.add = committed.then_some((epoch, draft, true));
+        }
+    }
+
     pub(super) fn forget_ui(&mut self, role: Role) {
         if matches!(role, Role::Files | Role::Import) {
             self.add = None;
@@ -319,8 +326,7 @@ impl Core {
         }
     }
     pub(super) fn network_add_page(&mut self) {
-        if let Some((_, _, sent @ false)) = &mut self.network.add {
-            *sent = true;
+        if matches!(self.network.add, Some((_, _, false))) {
             self.network_catalog(Role::Files);
             self.ui.emit(Role::Files, Event::Network(NetworkEvent::Add));
         }
@@ -923,6 +929,20 @@ mod tests {
         )?;
         let state = State::open(&db, &mut workflow, temporary.path().join("vault"))?;
         Ok((state, temporary))
+    }
+
+    #[test]
+    fn an_aborted_files_frame_only_retires_an_uncommitted_add() -> Result<()> {
+        let (mut state, _temporary) = fixture_state()?;
+        let draft = uuid::Uuid::new_v4();
+        state.add = Some((5, draft, false));
+        state.settle_add_frame(false);
+        assert!(state.add.is_none());
+        state.add = Some((6, draft, false));
+        state.settle_add_frame(true);
+        state.settle_add_frame(false);
+        assert_eq!(state.add, Some((6, draft, true)));
+        Ok(())
     }
 
     #[test]

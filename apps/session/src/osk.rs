@@ -150,21 +150,18 @@ impl Probe {
 }
 
 impl Core {
-    pub(super) fn discard_covered_keyboard(&mut self) {
+    pub(super) fn suspend_keyboard_input(&mut self) -> Result<()> {
+        // SetMainAwake(false) has fenced output. Routed captures have no
+        // legacy KeyboardPadReset acknowledgement. Retire the UI authority
+        // now, keeping the editor identity for a fresh explicit request.
         self.renew_bottom_keyboard();
-        // The normal sleep gate resets a live controller capture. While
-        // covered there is no such capture, so discard the picture directly.
-        if self.control.keyboard.backdrop.is_some()
-            && !self.focus.passive_shell_visible()
-            && self
-                .focus
-                .target
-                .as_ref()
-                .is_none_or(|s| s.keyboard_host().is_none())
-        {
-            self.reset_keyboard(false);
+        self.set_keyboard_capture(None)?;
+        if self.control.keyboard.holds_surface() {
+            self.dismiss_keyboard_surface(false)?;
         }
+        Ok(())
     }
+
     pub(super) fn reset_keyboard(&mut self, handing_off: bool) {
         if self.control.keyboard.busy() {
             self.ui.emit(Role::Shell, Event::TouchKeyboard { token: 0 });

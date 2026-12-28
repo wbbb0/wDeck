@@ -32,6 +32,7 @@ pub(super) struct Gate {
     worker: Option<Sender<Submission>>,
     setup: Vec<Command>,
     settings_editor: Option<(u64, String, u64)>,
+    opening_add: bool,
 }
 
 impl Gate {
@@ -51,20 +52,29 @@ impl Gate {
                 if *r == revision && key == &field)
     }
 
+    fn discard(&mut self, app: &mut dyn Application) {
+        self.opening_add = false;
+        for command in self.setup.drain(..) {
+            app.discard_setup(&command);
+        }
+        self.clear_setup();
+    }
+
     // Only application setup traffic is retained. Native presses and navigation
     // are discarded at ingress and cannot become commands on commit.
     pub fn outgoing(&mut self, cmd: Command) -> Option<Command> {
         if !self.pending() {
             return Some(cmd);
         }
-        match cmd {
-            Command::Pong(_) | Command::PrivateSurface(_) | Command::CancelBrowse { .. } => {
-                Some(cmd)
-            }
-            Command::Network(ref command)
-                if matches!(command.as_ref(), NetworkCommand::Cancel(_)) =>
-            {
-                Some(cmd)
+        match &cmd {
+            Command::Pong(_) | Command::PrivateSurface(_) => return Some(cmd),
+            Command::CancelBrowse { browser, serial } => {
+                let before = self.setup.len();
+                self.setup.retain(|queued| {
+                    !matches!(queued, Command::Browse(read)
+                    if read.browser == *browser && read.serial == *serial)
+                });
+                return (before == self.setup.len()).then_some(cmd);
             }
             Command::SettingsEditor { revision, field, token, .. } => {
                 // Activation can publish an old token before the renewed page
@@ -73,19 +83,36 @@ impl Gate {
                     .then_some((revision, field, token));
                 None
             }
+            Command::Network(command) => match command.as_ref() {
+                NetworkCommand::Cancel(serial) => {
+                    let before = self.setup.len();
+                    self.setup.retain(|queued| !matches!(queued, Command::Network(read)
+                        if matches!(read.as_ref(), NetworkCommand::Query { serial: id, .. } if id == serial)));
+                    return (before == self.setup.len()).then_some(cmd);
+                }
+                // Only Files opening the delegated Add page can initiate this
+                // read or refuse the handoff. Never retain a login or write.
+                NetworkCommand::Query {
+                    query: NetworkQuery::Discover,
+                    password: None,
+                    ..
+                }
+                | NetworkCommand::CancelAdd
+                    if self.opening_add => {}
+                _ => return None,
+            },
             Command::Browse(_)
             | Command::FileAction(FileActionCommand::Browser(_))
             | Command::Editor { .. }
-            | Command::TransitionDone(_) => {
-                if self.setup.len() < 32 {
-                    self.setup.push(cmd);
-                } else {
-                    let _ = slint::quit_event_loop();
-                }
-                None
-            }
-            _ => None,
+            | Command::TransitionDone(_) => {}
+            _ => return None,
         }
+        if self.setup.len() < 32 {
+            self.setup.push(cmd);
+        } else {
+            let _ = slint::quit_event_loop();
+        }
+        None
     }
 }
 
@@ -139,7 +166,7 @@ impl Context {
             && window::window_id(&self.w).ok() == Some(proof.window)
     }
 
-    pub(super) fn frame_event(&mut self, event: &Event) -> bool {
+    pub(super) fn frame_event(&mut self, event: &Event, app: &mut dyn Application) -> bool {
         self.frame.content = event.frame_content(self.frame.content);
         match event {
             Event::PrepareFrame(target) => {
@@ -152,10 +179,16 @@ impl Context {
                     });
                     return true;
                 }
+                self.contacts.revoke();
+                self.cancel_order();
+                self.keyboard.cancel_touch();
+                self.w
+                    .global::<ScrollInput>()
+                    .set_stopped_surface(Default::default());
+                self.frame.discard(app);
                 self.frame.draw = false;
                 self.frame.target = Some(target.clone());
                 self.frame.ready = None;
-                self.frame.clear_setup();
                 self.link.send(Command::FramePrepared(target.clone()));
             }
             Event::PresentFilesPreview(proof) => {
@@ -183,6 +216,7 @@ impl Context {
             {
                 self.frame.target = None;
                 self.frame.ready = None;
+                self.frame.opening_add = false;
                 if self.timed {
                     window::timing(self.role, "input-ready");
                 }
@@ -198,7 +232,7 @@ impl Context {
             Event::CancelFrame(target) if self.frame.target.as_ref() == Some(target) => {
                 self.frame.target = None;
                 self.frame.ready = None;
-                self.frame.clear_setup();
+                self.frame.discard(app);
                 self.active = false;
             }
             Event::PresentFrame(_) | Event::CommitFrame(_) | Event::CancelFrame(_) => {}
@@ -214,6 +248,25 @@ impl Context {
                         && target.task == *task
                         && target.sidebar == *sidebar
                 }) => {}
+            Event::Activation { active: true, .. } if self.frame.pending() => {
+                // Work queued by the previous page between Prepare and
+                // Activation cannot inherit the new generation on commit.
+                self.frame.discard(app);
+                return false;
+            }
+            Event::Network(NetworkEvent::Add) if self.frame.pending() => {
+                if self.role == Role::Files
+                    && self.active
+                    && self
+                        .frame
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| target.generation == self.link.generation)
+                {
+                    self.frame.opening_add = true;
+                    return false;
+                }
+            }
             Event::Navigate(_) if self.frame.pending() => {}
             _ => return false,
         }
@@ -380,5 +433,44 @@ mod settings_tests {
         assert!(gate.outgoing(register(23, 50)).is_none());
         gate.clear_setup();
         assert!(!gate.take_settings_editor(Some(&edit), 50, Some(23)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_delegated_discovery_and_its_refusal_can_wait_for_commit() {
+        let mut gate = Gate {
+            target: Some(FrameTarget {
+                generation: 7,
+                window: 3,
+                task: "files".into(),
+                sidebar: false,
+            }),
+            ..Default::default()
+        };
+        let network = |cmd| Command::Network(Box::new(cmd));
+        let discover = |serial, password| {
+            network(NetworkCommand::Query {
+                serial,
+                query: NetworkQuery::Discover,
+                password,
+            })
+        };
+        assert!(gate.outgoing(discover(1, None)).is_none());
+        assert!(gate.setup.is_empty());
+        gate.opening_add = true;
+        assert!(gate.outgoing(discover(2, Some(String::new()))).is_none());
+        assert!(gate.outgoing(Command::Open(Route::Add)).is_none());
+        assert!(gate.setup.is_empty());
+        assert!(gate.outgoing(discover(3, None)).is_none());
+        assert_eq!(gate.setup.len(), 1);
+        assert!(gate.outgoing(network(NetworkCommand::Cancel(3))).is_none());
+        assert!(gate.setup.is_empty());
+        assert!(gate.outgoing(network(NetworkCommand::CancelAdd)).is_none());
+        assert!(matches!(gate.setup.as_slice(), [Command::Network(cmd)]
+            if matches!(cmd.as_ref(), NetworkCommand::CancelAdd)));
     }
 }

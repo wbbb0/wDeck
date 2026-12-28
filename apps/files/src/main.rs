@@ -272,6 +272,12 @@ impl Files {
     }
 }
 impl wdeck_ui::Application for Files {
+    fn discard_setup(&mut self, command: &Command) {
+        for tab in &mut self.tabs {
+            tab.discard_setup(command);
+        }
+    }
+
     fn scroll(&mut self, surface: Surface, dy: f32) -> bool {
         surface == Surface::Sheet
             && self

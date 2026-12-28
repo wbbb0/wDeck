@@ -33,7 +33,7 @@ pub enum SystemAction {
 impl SystemAction {
     pub fn parse(key: &str, desktop: bool) -> Option<Self> {
         match key {
-            "return" if !desktop => Some(Self::Logout),
+            "return" => Some(Self::Logout),
             "desktop" if desktop => Some(Self::Desktop),
             "off" => Some(Self::Shutdown),
             "restart" => Some(Self::Restart),

@@ -610,14 +610,14 @@ impl Core {
         Ok(())
     }
     fn launch(&mut self, id: &str, action: Start, app: Option<u32>) -> Result<()> {
-        if self.updater.frontend.writing()
+        if !self.admit_task()
             || (self.updater.active() || self.updater.restart.is_some())
                 && matches!(
                     &action,
                     Start::Steam { .. } | Start::Client | Start::SteamLibrary(_)
                 )
         {
-            self.inform("请等待更新任务完成");
+            self.inform("系统正忙，请稍后重试");
             return Ok(());
         }
         let install_request = matches!(

@@ -100,6 +100,12 @@ struct Draft {
     category_approval: Option<CategoryApproval>,
 }
 
+struct Review {
+    token: u64,
+    cancel: Cancellation,
+    creates_category: bool,
+}
+
 struct Running {
     id: Uuid,
     token: Uuid,
@@ -171,7 +177,7 @@ pub(super) struct Transfers {
     pub(super) reports: Receiver<Report>,
     send: Sender<Report>,
     running: Option<Running>,
-    reviewing: Option<(u64, Cancellation)>,
+    reviewing: Option<Review>,
     routing: Option<(u64, u64, Option<View>)>,
     decision: Option<(Uuid, Job)>,
     serial: u64,
@@ -328,7 +334,13 @@ impl Transfers {
     }
 
     pub(super) fn busy(&self) -> bool {
+        // Only the approved second review can create a destination directory.
+        // Closing the draft requests cancellation but does not finish that write.
         self.running.is_some()
+            || self
+                .reviewing
+                .as_ref()
+                .is_some_and(|review| review.creates_category)
     }
 
     pub(super) fn picker_open(&self) -> bool {
@@ -347,8 +359,8 @@ impl Transfers {
         self.draft = None;
         self.restore_copy = None;
         self.use_old = None;
-        if let Some((_, cancel)) = self.reviewing.as_ref() {
-            cancel.cancel();
+        if let Some(review) = self.reviewing.as_ref() {
+            review.cancel.cancel();
         }
     }
 
@@ -896,6 +908,19 @@ impl Core {
         {
             return Ok(());
         }
+        // Keep the draft and confirmation intact if a system action won.
+        if matches!(
+            key,
+            "transfer-prepare"
+                | "transfer-confirm"
+                | "transfer-run"
+                | "transfer-use-old-confirm"
+                | "transfer-restore-confirm"
+        ) && !self.admit_task()
+        {
+            self.inform("系统正忙，请稍后重试");
+            return Ok(());
+        }
         match key {
             "back" => return self.transfer_back(),
             "transfer-new" => {
@@ -1098,7 +1123,11 @@ impl Core {
         self.transfers.serial += 1;
         let token = self.transfers.serial;
         let cancel = Cancellation::default();
-        self.transfers.reviewing = Some((token, cancel.clone()));
+        self.transfers.reviewing = Some(Review {
+            token,
+            cancel: cancel.clone(),
+            creates_category: approval.is_some(),
+        });
         std::thread::spawn(move || {
             let reviewed = (|| {
                 let reviewed = storage::review_move(
@@ -1312,12 +1341,12 @@ impl Core {
                     .transfers
                     .reviewing
                     .as_ref()
-                    .is_none_or(|(request, _)| *request != token)
+                    .is_none_or(|review| review.token != token)
                 {
                     return Ok(());
                 }
-                let (_, cancel) = self.transfers.reviewing.take().context("迁移审阅已失效")?;
-                if cancel.check().is_err() {
+                let review = self.transfers.reviewing.take().context("迁移审阅已失效")?;
+                if review.cancel.check().is_err() {
                     return Ok(());
                 }
                 if let Some(draft) = self.transfers.draft.as_mut().filter(|draft| draft.id == id) {

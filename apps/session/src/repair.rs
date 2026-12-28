@@ -854,14 +854,16 @@ impl Core {
             Err(error) => return self.repair_error(error),
         };
         if let Some(shown) = shown {
-            if self.control.leaving.is_some()
-                || !self.focus.confirmed
+            if !self.focus.confirmed
                 || self
                     .focus
                     .active()
                     .is_none_or(|target| target.role != Some(Role::Home))
             {
                 return self.repair_error(anyhow::anyhow!("确认时游戏详情已离开前台，请重新核对"));
+            }
+            if !self.admit_task() {
+                return self.repair_error(anyhow::anyhow!("系统正忙，请稍后重新核对"));
             }
             if let Err(error) = commit(&self.db, &original, &change, &scope, shown, verified) {
                 return self.repair_error(error);

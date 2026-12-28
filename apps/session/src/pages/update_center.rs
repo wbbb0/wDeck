@@ -693,6 +693,20 @@ impl Core {
                 .fields([Field::new("cancel", "返回").cancel()]),
         }
     }
+    fn submit_frontend(&mut self, proposal: &crate::updater::frontend::Proposal) -> bool {
+        let Some(seat) = self
+            .monitor
+            .seat
+            .power_seat()
+            .filter(|_| self.frontend_available())
+        else {
+            self.inform(UPDATE_BUSY);
+            return false;
+        };
+        self.updater.frontend.submit(proposal, seat);
+        true
+    }
+
     pub(super) fn update_field(
         &mut self,
         r: Role,
@@ -766,12 +780,8 @@ impl Core {
                 return self.push(r, View::Updates(Screen::FrontendAdvanced))
             }
             (Screen::Hub | Screen::Frontend, "frontend.install") => {
-                if !self.frontend_available() {
-                    self.inform(UPDATE_BUSY);
-                    return Ok(());
-                }
                 if let Some(proposal) = self.updater.frontend.offer(false) {
-                    self.updater.frontend.submit(&proposal);
+                    self.submit_frontend(&proposal);
                 }
             }
             (Screen::FrontendAdvanced, "frontend.rollback") => {
@@ -781,11 +791,9 @@ impl Core {
                 return self.push(r, View::Updates(Screen::PrepareFrontend(proposal)));
             }
             (Screen::PrepareFrontend(proposal), "yes") => {
-                if !self.frontend_available() {
-                    self.inform(UPDATE_BUSY);
+                if !self.submit_frontend(proposal) {
                     return Ok(());
                 }
-                self.updater.frontend.submit(proposal);
                 self.pop(r)?;
                 return self.pop(r);
             }
@@ -889,10 +897,8 @@ impl Core {
             }
             (Screen::RestartSteam, "yes") => {
                 self.pop(r)?;
-                if self.updater.active()
-                    || self.updater.frontend.writing()
-                    || self.control.leaving.is_some()
-                {
+                if self.updater.active() || !self.admit_task() {
+                    self.inform("系统正忙，请稍后重试");
                     return Ok(());
                 }
                 if !self.tasks.present("steam") || self.updater.phase != Some(Phase::Pending) {

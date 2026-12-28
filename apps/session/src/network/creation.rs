@@ -70,6 +70,8 @@ impl Core {
     }
 
     fn commit_creation(&mut self, prepared: wdeck_remote::NewConnection) -> Result<String> {
+        // The login probe held no write reservation. Recheck after its reply.
+        ensure!(self.admit_task(), NetworkError::Busy);
         let mut items = self.network.items.clone();
         ensure!(
             items.len() < wdeck_remote::MAX_CONNECTIONS,

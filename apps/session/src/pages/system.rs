@@ -271,6 +271,16 @@ impl Core {
         }
         p
     }
+    // Call in the same actor turn as the business service's actual submission.
+    // The service itself owns the busy state until its result has been consumed.
+    pub(crate) fn admit_task(&mut self) -> bool {
+        self.control.leaving.is_none()
+            && !self.done
+            && self.monitor.seat.accepts_input()
+            && !self.updater.frontend.writing()
+            && self.control.idle.admit_work()
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.updater.frontend.writing() || self.busy_except_frontend()
     }
@@ -799,7 +809,11 @@ impl Core {
             return Ok(());
         }
         let desktop = !wdeck_launcher::gamescope_x86();
-        if (key == "exit" && !self.managed) || (key == "return" && self.managed && desktop) {
+        if key != "sleep" && self.control.idle.sleep_in_progress(Instant::now()) {
+            self.inform("正在休眠，请稍后重试");
+            return Ok(());
+        }
+        if key == "exit" && !self.managed {
             self.done = true;
             return Ok(());
         }
@@ -846,6 +860,147 @@ impl Core {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires an isolated Home client and X server"]
+    fn storage_actor_system_guard_rechecks_business_state_and_seat() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+        assert!(core.frontend_available());
+        core.managed = true;
+        core.monitor.home_focused = true;
+        core.monitor.sequence = 1;
+        core.monitor.seat = crate::scene::SeatEvidence::new(true);
+        assert!(
+            !core.frontend_available(),
+            "the seat was lost after preflight"
+        );
+        core.execute(Role::Home, "return")?;
+        assert!(!core.done && core.control.leaving.is_none());
+        core.monitor.seat = crate::scene::SeatEvidence::new(false);
+        core.control.idle.begin_explicit_sleep();
+        core.execute(Role::Home, "return")?;
+        assert!(!core.done && core.control.leaving.is_none());
+        core.control.idle.finish_explicit_sleep(false);
+
+        core.monitor.controller_nodes.clear();
+        core.monitor.controller_missing = Some(Instant::now() - Duration::from_secs(16));
+        core.monitor.controller_notified = true;
+        core.monitor.home_focused = false;
+        core.check_controls();
+        assert!(!core.monitor.controller_notified && core.monitor.controller_missing.is_none());
+        core.monitor.home_focused = true;
+        core.check_controls();
+        assert!(!core.done && !core.monitor.controller_notified);
+        core.monitor.controller_missing = Some(Instant::now() - Duration::from_secs(16));
+        core.pending_backups.insert("fixture".into());
+        core.check_controls();
+        assert!(!core.done && core.monitor.controller_notified && !core.frontend_available());
+        core.execute(Role::Home, "return")?;
+        assert!(!core.done && core.control.leaving.is_none());
+        core.pending_backups.clear();
+        core.check_controls();
+        assert!(core.done, "no controller confirmation is possible");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Home client and X server"]
+    fn storage_actor_system_guard_serializes_network_clear_and_exit() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+        core.managed = true;
+        core.monitor.sequence = 1;
+        let info = ConnectionInfo {
+            label: "isolated".into(),
+            endpoint: Endpoint {
+                host: "fixture.invalid".into(),
+                port: 445,
+                protocol: NetworkProtocol::Smb {
+                    share: "games".into(),
+                    domain: String::new(),
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        core.network_request(
+            Role::Files,
+            1,
+            NetworkCommand::Save {
+                serial: 1,
+                info,
+                from_import: false,
+                login: None,
+            },
+        )?;
+        let connections: Vec<ConnectionInfo> =
+            db::preference(&core.db, "network_connections")?.unwrap();
+        let clear = |core: &mut Core| {
+            core.network_request(
+                Role::Files,
+                1,
+                NetworkCommand::Forget(connections[0].root()),
+            )
+        };
+        let seat = core.monitor.seat.power_seat().unwrap();
+        let action = SystemAction::Logout;
+
+        assert!(core.frontend_available());
+        clear(&mut core)?;
+        core.network.forget_ui(Role::Files);
+        assert!(core.network.writing() && core.busy() && !core.frontend_available());
+        core.execute(Role::Home, "return")?;
+        assert!(!core.done && core.control.leaving.is_none());
+        let report = core.network.rx.recv_timeout(Duration::from_secs(3))?;
+        core.network_result(report);
+        assert!(core.frontend_available());
+
+        assert!(core
+            .control
+            .request_exit(Role::Home, action, seat.clone(), |_| true));
+        assert_eq!(
+            clear(&mut core).unwrap_err().downcast_ref::<NetworkError>(),
+            Some(&NetworkError::Busy)
+        );
+        assert!(!core.network.writing() && !core.frontend_available());
+        core.work(workers::Update::System {
+            result: Err("fixture"),
+            action,
+            seat: seat.clone(),
+        })?;
+        assert!(core.frontend_available() && !core.done);
+
+        // Business state and seat can still change behind the worker verdict.
+        for lose_seat in [false, true] {
+            assert!(core
+                .control
+                .request_exit(Role::Home, action, seat.clone(), |_| true));
+            if lose_seat {
+                core.monitor.seat = crate::scene::SeatEvidence::new(true);
+            } else {
+                core.pending_backups.insert("fixture".into());
+            }
+            core.work(workers::Update::System {
+                result: Ok(()),
+                action,
+                seat: seat.clone(),
+            })?;
+            assert!(
+                !core.done && core.control.leaving.is_none() && core.control.transition.is_none()
+            );
+            core.pending_backups.clear();
+            core.monitor.seat = crate::scene::SeatEvidence::new(false);
+        }
+        assert!(core.frontend_available() && core.admit_task());
+        Ok(())
+    }
+
+    #[test]
     fn unavailable_radio_is_distinct_from_powered_off() {
         for control in [QuickControl::Wifi, QuickControl::Bluetooth] {
             assert_eq!(control.state_label(None), "状态未知");
@@ -876,6 +1031,10 @@ mod tests {
         assert!(SystemAction::parse("desktop", false).is_none());
         assert_eq!(
             SystemAction::parse("return", false),
+            Some(SystemAction::Logout)
+        );
+        assert_eq!(
+            SystemAction::parse("return", true),
             Some(SystemAction::Logout)
         );
         assert_eq!(SystemAction::Logout.exit_code(), 0);

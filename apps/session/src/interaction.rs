@@ -326,7 +326,8 @@ impl Core {
                     FileTabResult::Pick { purpose, selection } if purpose.is_local() => {
                         if let Some(pages::View::Saves(id)) = self.pages.view(Role::Home) {
                             if self.archives.picker_matches(purpose) {
-                                let ready = selection.is_none() || self.exchange_ready(&id)?;
+                                let ready = selection.is_none()
+                                    || (self.exchange_ready(&id)? && self.admit_task());
                                 let selection = if ready { selection } else { None };
                                 let outputs = self.archives.exchange_picked(purpose, selection);
                                 self.save_result(outputs)?;
@@ -655,16 +656,14 @@ impl Core {
                 let Some(role) = self.control.leaving.take() else {
                     return Ok(());
                 };
-                if result.is_ok() && seat.current() && self.managed && !self.busy() {
+                if result.is_ok() && self.may_finish_exit(&seat) {
                     self.control.transition = Some((role, action, seat));
                     self.done = true;
                 } else {
                     if self.pages.waiting_for_exit(role) {
                         self.pop(role)?;
                     }
-                    if seat.current() {
-                        self.inform(result.err().unwrap_or("系统未接受请求"));
-                    }
+                    self.inform(result.err().unwrap_or("会话或任务状态已变化，已取消退出"));
                 }
             }
             Update::Sleeping(slept) => {

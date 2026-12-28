@@ -1,7 +1,10 @@
 //! Session-only idle policy. Both deadlines start at the same physical activity.
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::sync::{atomic::AtomicU64, Arc};
+use std::sync::{
+    atomic::{AtomicU64, AtomicU8},
+    Arc,
+};
 
 pub(crate) const TIMES: &[u32] = &[0, 60, 120, 300, 600, 900, 1800, 3600];
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
@@ -166,15 +169,37 @@ pub(super) enum PowerPress {
 /// The worker can finish its checks concurrently with a menu or lid request.
 /// Once either path wins, the other cannot dispatch a second suspend on resume.
 #[derive(Clone, Default)]
-pub(super) struct SleepClaim(Arc<AtomicBool>);
+pub(super) struct SleepClaim(Arc<AtomicU8>);
 
 impl SleepClaim {
+    const OPEN: u8 = 0;
+    const DISPATCHED: u8 = 1;
+    const RETIRED: u8 = 2;
+
     pub(super) fn take(&self) -> bool {
-        !self.0.swap(true, Ordering::AcqRel)
+        self.0
+            .compare_exchange(
+                Self::OPEN,
+                Self::DISPATCHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    // The worker may already have passed its final generation check. A task
+    // must win this same claim before it starts, even between two actor ticks.
+    fn retire(&self) -> bool {
+        self.0.compare_exchange(
+            Self::OPEN,
+            Self::RETIRED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) != Err(Self::DISPATCHED)
     }
 
     fn taken(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) == Self::DISPATCHED
     }
 }
 
@@ -462,13 +487,25 @@ impl State {
         }
     }
 
-    pub(super) fn interrupt_auto_sleep(&mut self) {
+    fn interrupt_auto_sleep(&mut self) -> bool {
+        if self
+            .sleeping
+            .as_ref()
+            .is_some_and(|pending| !pending.claim.retire())
+        {
+            return false;
+        }
         let expected = self.generation.load(Ordering::Acquire);
         let ready = self.sleep_check.is_some_and(|(_, allowed)| allowed);
         if self.sleeping.is_some() || self.sleep_checking == Some(expected) || ready {
             self.sleep_check = self.sleep_check.filter(|(_, allowed)| !*allowed);
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
+        true
+    }
+
+    pub(super) fn admit_work(&mut self) -> bool {
+        !self.explicit_sleep_pending(Instant::now()) && self.interrupt_auto_sleep()
     }
 
     pub(super) fn seat_changed(&mut self, active: bool, observed_at: Instant) {
@@ -1381,9 +1418,37 @@ mod tests {
         state.interrupt_auto_sleep();
         assert_ne!(state.generation.load(Ordering::Acquire), first);
         assert!(
+            !state.sleeping.as_ref().unwrap().claim.take(),
+            "the worker may already have passed its last generation check"
+        );
+        assert!(
             state.sleeping.is_some(),
             "the reply must still drain the pending request"
         );
+    }
+
+    #[test]
+    fn work_and_final_sleep_dispatch_have_only_one_winner() {
+        for work_first in [true, false] {
+            let mut state = State {
+                sleeping: Some(PendingSleep::new(Duration::ZERO)),
+                ..State::default()
+            };
+            let worker = state.sleeping.as_ref().unwrap().claim.clone();
+            let (work, sleep) = if work_first {
+                (state.admit_work(), worker.take())
+            } else {
+                let sleep = worker.take();
+                (state.admit_work(), sleep)
+            };
+            assert_eq!((work, sleep), (work_first, !work_first));
+            assert_eq!(state.admit_work(), work_first);
+            state.sleeping = None;
+            state.begin_explicit_sleep();
+            assert!(!state.admit_work());
+            state.finish_explicit_sleep(false);
+            assert!(state.admit_work());
+        }
     }
 
     #[test]

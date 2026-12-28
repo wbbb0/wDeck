@@ -1,4 +1,5 @@
 mod native;
+pub(crate) use native::Library;
 mod preview;
 mod recovery;
 
@@ -59,7 +60,9 @@ pub fn recovery_worker_entry(
 
 use crate::fs::{remove_child, Dir, Stamp};
 use crate::tree::{check_space, Tree, TreeWalk};
-use crate::{problem, Cancellation, Issue, Limits, Result, WorkOptions, WorkPhase};
+use crate::{
+    problem, Cancellation, Issue, Limits, Result, SessionPassword, WorkOptions, WorkPhase,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -88,6 +91,10 @@ impl RarBackend {
     /// Look alongside the application and in standard Linux library paths.
     /// Explicitly configured trusted paths take precedence at the call site.
     pub fn discover() -> Option<Self> {
+        Self::discover_decoder(false)
+    }
+
+    pub(crate) fn discover_decoder(system: bool) -> Option<Self> {
         let executable = std::env::current_exe().ok()?;
         let install = executable.parent()?;
         let worker = install.join(WORKER_NAME);
@@ -98,16 +105,24 @@ impl RarBackend {
         if !bubblewrap.is_file() {
             return None;
         }
-        let library = std::iter::once(install.join("libunrar.so"))
+        let soname = if system {
+            "libarchive.so.13"
+        } else {
+            "libunrar.so"
+        };
+        let library = (!system)
+            .then(|| install.join(soname))
+            .into_iter()
             .chain(
                 [
-                    "/usr/lib/libunrar.so",
-                    "/usr/lib64/libunrar.so",
-                    "/usr/lib/x86_64-linux-gnu/libunrar.so",
-                    "/usr/lib/aarch64-linux-gnu/libunrar.so",
+                    "/usr/lib",
+                    "/usr/lib64",
+                    "/lib64",
+                    "/usr/lib/x86_64-linux-gnu",
+                    "/usr/lib/aarch64-linux-gnu",
                 ]
                 .into_iter()
-                .map(PathBuf::from),
+                .map(|root| Path::new(root).join(soname)),
             )
             .find(|path| path.is_file())?;
         Some(Self {
@@ -417,7 +432,7 @@ fn grouping(names: Vec<OsString>, selected: &OsStr) -> Result<ArchiveVolumes> {
     })
 }
 
-fn valid_signature(file: &mut std::fs::File) -> Result<bool> {
+pub(crate) fn valid_signature(file: &mut std::fs::File) -> Result<bool> {
     use std::io::{Seek, SeekFrom};
     let mut signature = [0; 8];
     let valid = match file.read_exact(&mut signature) {
@@ -596,10 +611,10 @@ pub(crate) fn extract(
 
 struct RunningWorker(Child);
 
-struct ReadVolumes(std::fs::File);
+pub(crate) struct ReadVolumes(std::fs::File);
 
 impl ReadVolumes {
-    fn watch(input: &Dir) -> Result<Self> {
+    pub(crate) fn watch(input: &Dir) -> Result<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -619,7 +634,7 @@ impl ReadVolumes {
         Ok(Self(file))
     }
 
-    fn finish(mut self) -> Result<HashSet<String>> {
+    pub(crate) fn finish(mut self) -> Result<HashSet<String>> {
         let mut read = HashSet::new();
         let mut buffer = [0u8; 8192];
         let invalid = || problem(Issue::Review, "incomplete RAR access log");
@@ -669,6 +684,35 @@ fn run_worker(
     cancel: &Cancellation,
     step: Option<RecoveryStep>,
 ) -> Result<bool> {
+    run_decoder(
+        backend,
+        input_dir,
+        output_dir,
+        first,
+        options,
+        cancel,
+        Decoder::Import(step),
+    )
+}
+
+pub(crate) enum Decoder<'a> {
+    Import(Option<RecoveryStep>),
+    Patch(Option<&'a SessionPassword>),
+}
+
+pub(crate) fn run_decoder(
+    backend: &RarBackend,
+    input_dir: &Dir,
+    output_dir: &Dir,
+    first: &str,
+    options: &WorkOptions,
+    cancel: &Cancellation,
+    mode: Decoder<'_>,
+) -> Result<bool> {
+    let (step, password, patch) = match mode {
+        Decoder::Import(step) => (step, options.password.as_deref(), false),
+        Decoder::Patch(password) => (None, password, true),
+    };
     cancel.check()?;
     let repair_worker = backend.worker.with_file_name("wdeck-rar-recovery");
     let target = if step.is_some() {
@@ -717,6 +761,9 @@ fn run_worker(
         "LANG",
         "C.UTF-8",
     ]);
+    if patch {
+        command.args(["--setenv", "WDECK_PATCH", "1"]);
+    }
     if let Some(step) = step {
         command.args([
             "--setenv",
@@ -738,7 +785,11 @@ fn run_worker(
         .arg("/worker")
         .arg("--ro-bind")
         .arg(library?)
-        .arg("/native-unrar.so")
+        .arg(if patch && !first.ends_with(".rar") {
+            "/native-archive.so"
+        } else {
+            "/native-unrar.so"
+        })
         .arg("--ro-bind-fd")
         .arg(input_fd.to_string())
         .arg("/input")
@@ -779,10 +830,7 @@ fn run_worker(
             "worker password input is unavailable",
         )
     })?;
-    let password = options
-        .password
-        .as_ref()
-        .map_or(&[][..], |value| value.0.as_slice());
+    let password = password.map_or(&[][..], |value| value.0.as_slice());
     // A fresh private pipe is the sole credential channel; it is independent
     // of the worker invocation, custom environment and persistent task state.
     if input

@@ -1,6 +1,6 @@
 use super::*;
 use std::path::PathBuf;
-use wdeck_protocol::{Nav, Pick, PickedPath};
+use wdeck_protocol::{Pick, PickedPath};
 use wdeck_saves::exchange::{
     Comparison, Directory, ExportReview, ImportReview, ReceivedReview, Scope, SyncDirectory,
 };
@@ -890,37 +890,29 @@ pub(super) fn render(view: &View, mut page: Page) -> Page {
         Step::Restored => page.note = "对端存档已恢复，本机原有版本已保留".into(),
     }
     if count > PAGE_SIZE {
-        page.push(
-            button("exchange-previous", "上一页")
-                .footer(Nav::Lb, Emphasis::Normal)
-                .off(start == 0),
-        );
-        page.push(
-            button("exchange-next", "下一页")
-                .footer(Nav::Rb, Emphasis::Normal)
-                .off(start + PAGE_SIZE >= count),
-        );
+        page.fields.extend(Field::page_buttons(
+            "exchange-previous",
+            "exchange-next",
+            view.exchange.page,
+            count.div_ceil(PAGE_SIZE),
+        ));
     }
-    if let Some((title, emphasis)) = confirmation {
-        page.style = Style::Confirm;
-        page.push(button("exchange-confirm", title).confirm(emphasis));
-        page.primary = "exchange-confirm".into();
-        page.cursor = "exchange-back".into();
-    }
-    page.push(
-        button(
-            "exchange-back",
-            if matches!(step, Step::Export(..) | Step::Import(..) | Step::Restore(..))
-                || (matches!(step, Step::Working(..)) && view.read_cancel.is_some())
-            {
-                "取消"
-            } else {
-                "返回"
-            },
-        )
-        .cancel(),
+    let back = Field::new(
+        "exchange-back",
+        if matches!(step, Step::Export(..) | Step::Import(..) | Step::Restore(..))
+            || (matches!(step, Step::Working(..)) && view.read_cancel.is_some())
+        {
+            "取消"
+        } else {
+            "返回"
+        },
     );
     page.secondary = "exchange-back".into();
+    if let Some((title, emphasis)) = confirmation {
+        page.primary = "exchange-confirm".into();
+        return page.confirmation(back, Field::new("exchange-confirm", title), emphasis);
+    }
+    page.push(back.cancel());
     page
 }
 

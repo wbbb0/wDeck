@@ -5,7 +5,7 @@ use wdeck_storage::{fs::Dir, uninstall::Verified, PathWatch};
 
 impl Intent {
     pub(super) fn page(&self) -> Page {
-        let mut page = Page::new("disk.confirm", "").style(Style::Confirm);
+        let mut page = Page::new("disk.confirm", "");
         let button = match self {
             Self::Remove(r, policy) => {
                 page.title = format!("卸载《{}》？", r.install.name);
@@ -48,10 +48,11 @@ impl Intent {
                 "重试"
             }
         };
-        page.cursor = "back".into();
-        page.push(Field::new("back", "取消").cancel());
-        page.push(Field::new("yes", button).confirm(Emphasis::Danger));
-        page
+        page.confirmation(
+            Field::new("back", "取消"),
+            Field::new("yes", button),
+            Emphasis::Danger,
+        )
     }
 }
 

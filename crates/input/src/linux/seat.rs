@@ -158,7 +158,7 @@ fn ticket_active_in(root: &Path, ticket: SeatTicket) -> bool {
     unsafe { libc::poll(&mut fd, 1, 0) == 0 }
 }
 
-fn monotonic_ns() -> Option<u64> {
+pub(super) fn monotonic_ns() -> Option<u64> {
     let mut stamp = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

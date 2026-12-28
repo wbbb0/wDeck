@@ -672,6 +672,42 @@ fn worker_stages_the_table_then_acknowledges_a_no_change_keyboard_revision() {
 }
 
 #[test]
+fn performance_touch_is_above_switcher_but_below_keyboard_and_sidebar() {
+    use InputLayer::*;
+    assert!(InputLayer::ORDER.into_iter().rev().eq(
+        [Foreground, Multitask, Performance, Keyboard, Sidebar]
+    ));
+    let mut table = routes(1);
+    for layer in [Multitask, Performance, Keyboard, Sidebar] {
+        let current = owner(layer, 2);
+        table.set(current, &[InputRule::receive(InputMask::TOUCH)]).unwrap();
+        assert_eq!(table.resolve(InputMask::TOUCH, Screen::Main, Some((4, 4))), Some(current));
+    }
+}
+
+#[test]
+fn ambiguous_press_window_includes_intervening_changes_and_deadlines() {
+    let now = Instant::now();
+    let mut timeline = SidebarTimeline::default();
+    timeline.record(now, SidebarBanner::None);
+    let source = SidebarSource::XShortcut { source_generation: 8, event_ms: 0 };
+    let press = |t: &SidebarTimeline, a, b| {
+        t.capture_window(7, 1, source, at(now, a), at(now, b)).banner
+    };
+    let live = SidebarBanner::Visible(std::sync::Arc::new(Notice {
+        id: "a".into(), generation: 3, visible_until: at(now, 14),
+    }));
+    timeline.record(at(now, 5), live.clone());
+    assert_eq!(press(&timeline, 2, 4), SidebarBanner::None);
+    assert_eq!(press(&timeline, 4, 6), SidebarBanner::Unknown);
+    assert_eq!(press(&timeline, 7, 8), live);
+    assert_eq!(press(&timeline, 13, 15), SidebarBanner::Unknown);
+    assert_eq!(press(&timeline, 15, 17), SidebarBanner::None);
+    timeline.record(at(now, 18), SidebarBanner::None);
+    assert_eq!(press(&timeline, 2, 19), SidebarBanner::Unknown);
+}
+
+#[test]
 fn rules_are_bounded_ordered_and_cannot_claim_reserved_buttons() {
     assert_eq!(InputLayer::ORDER.map(|l| l as u8), [90, 80, 70, 60, 50]);
     let mut table = routes(1);

@@ -1,10 +1,13 @@
-//! Opt-in press evidence for the future sidebar binding. The producer must
+//! Press evidence for all sidebar sources. The producer must
 //! translate device/X server time to a verified Instant before calling capture.
 use crate::Notice;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// Maximum clock sample span plus one microsecond of evdev timeval precision.
+pub const DEVICE_PRESS_WINDOW: Duration = Duration::from_micros(51);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SidebarBanner {
@@ -87,6 +90,26 @@ impl SidebarTimeline {
         }
         self.history[self.next] = Some((changed_at, banner));
         self.next = (self.next + 1) % self.history.len();
+    }
+
+    /// A timestamp converted from another clock has finite precision. Both
+    /// ends must fall within a single display interval, including expiration.
+    pub fn capture_window(
+        &self,
+        generation: u64,
+        gesture: u64,
+        source: SidebarSource,
+        earliest: Instant,
+        latest: Instant,
+    ) -> SidebarPress {
+        let mut press = self.capture(generation, gesture, source, Some(earliest));
+        if earliest > latest
+            || self.history.iter().flatten().any(|(at, _)| earliest < *at && *at <= latest)
+            || matches!(&press.banner, SidebarBanner::Visible(n) if n.visible_until <= latest)
+        {
+            press.banner = SidebarBanner::Unknown;
+        }
+        press
     }
 
     pub fn capture(

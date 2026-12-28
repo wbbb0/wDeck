@@ -786,7 +786,7 @@ impl Core {
         }
         if self.theme.reduced
             || self.focus.active().is_none()
-            || self.focus.overlay.is_some()
+            || self.focus.overlay.as_ref().is_some_and(|layer| !layer.passthrough())
             || self.owner_task().as_deref() == Some(id)
         {
             return self.go(id);

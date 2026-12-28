@@ -1688,15 +1688,7 @@ impl Core {
                         refresh_notices = true;
                         if popup {
                             self.toast(toast);
-                        } else if self
-                            .notice
-                            .as_ref()
-                            .is_some_and(|notice| notice.id == toast.id)
-                            || self
-                                .deferred_toast
-                                .as_ref()
-                                .is_some_and(|deferred| deferred.id == toast.id)
-                        {
+                        } else if self.overlays.live().is_some_and(|n| n.id == toast.id) {
                             self.hide_toast()?;
                         }
                     }

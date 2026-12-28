@@ -181,8 +181,45 @@ fn managed_kind(selector: &DeviceSelector) -> Option<&str> {
     selector.path.as_deref()?.strip_prefix(MANAGED_TARGET)
 }
 
+// EVIOCSCLOCKID = _IOW('E', 0xa0, int) on Linux x86_64 and aarch64.
+// If the kernel denies this, ordinary controls still work. A sidebar edge
+// without a verified time will be consumed as Unknown.
+const EVIOCSCLOCKID: libc::c_ulong = 0x4004_45a0;
+
+#[derive(Clone, Copy)]
+struct EventClock {
+    now: Instant,
+    stamp: Duration,
+}
+impl EventClock {
+    fn sample() -> Option<Self> {
+        let now = Instant::now();
+        let stamp = Duration::from_nanos(super::seat::monotonic_ns()?);
+        (now.elapsed() + Duration::from_micros(1) <= DEVICE_PRESS_WINDOW).then_some(Self { now, stamp })
+    }
+}
+
+fn timed(event: PhysicalEvent, timestamp: SystemTime, clock: Option<EventClock>) -> PhysicalEvent {
+    // evdev exposes timeval as a SystemTime even for an explicitly monotonic fd.
+    let Some(at) = clock.and_then(|sample| {
+        let stamp = timestamp.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        sample.now.checked_sub(sample.stamp.checked_sub(stamp)?)
+    }) else {
+        return event;
+    };
+    let (device, sample) = match event {
+        PhysicalEvent::Button { device, button, pressed } =>
+            (device, DeviceSample::Button { button, pressed }),
+        PhysicalEvent::Axis { device, axis, raw, normalized } =>
+            (device, DeviceSample::Axis { axis, raw, normalized }),
+        other => return other,
+    };
+    PhysicalEvent::Timed { device, at, sample }
+}
+
 struct Device {
     raw: RawDevice,
+    monotonic: bool,
     info: DeviceInfo,
     identity: NodeId,
     keys: BTreeMap<u16, Button>,
@@ -316,8 +353,12 @@ impl Device {
             buttons: buttons.into_iter().collect(),
             axes: axes.values().map(|(axis, _)| *axis).collect(),
         };
+        let clock = libc::CLOCK_MONOTONIC;
+        // SAFETY: this fd is live and the ioctl reads one initialized clock id.
+        let monotonic = unsafe { libc::ioctl(raw.as_raw_fd(), EVIOCSCLOCKID as _, &clock) } == 0;
         let mut device = Self {
             raw,
+            monotonic,
             info,
             identity,
             keys,
@@ -433,12 +474,14 @@ fn decode_managed(
     device: &mut Device,
     input: InputEvent,
     time: SystemTime,
+    clock: Option<EventClock>,
     xbox: bool,
     capture_private: bool,
     ordered: &mut Vec<(SystemTime, bool, PhysicalEvent)>,
 ) {
+    let stamp = input.timestamp();
     device.decode(input.destructure(), |event| {
-        ordered.push((time, xbox, event))
+        ordered.push((time, xbox, timed(event, stamp, clock)))
     });
     let (kind, code, value) = (input.event_type().0, input.code(), input.value());
     if capture_private && xbox && gamepad::Controls::accepts(kind, code, value) {
@@ -729,6 +772,11 @@ impl Devices {
                     return false;
                 }
             }
+            let clock = if device.monotonic && !self.raw_events.is_empty() {
+                EventClock::sample()
+            } else {
+                None
+            };
             if self.raw_events.iter().any(|event| {
                 matches!(
                     event.destructure(),
@@ -777,7 +825,7 @@ impl Devices {
                         ));
                         let mut frame = std::mem::take(&mut device.frame);
                         for input in frame.drain(..) {
-                            decode_managed(device, input, at, xbox, true, &mut self.ordered);
+                            decode_managed(device, input, at, clock, xbox, true, &mut self.ordered);
                         }
                         device.frame = frame;
                         self.ordered
@@ -797,12 +845,14 @@ impl Devices {
                         device,
                         event,
                         event.timestamp(),
+                        clock,
                         managed == Some("xb360"),
                         self.capture_private,
                         &mut self.ordered,
                     );
                 } else {
-                    device.decode(event.destructure(), |event| out.push(Ok(event)));
+                    let stamp = event.timestamp();
+                    device.decode(event.destructure(), |event| out.push(Ok(timed(event, stamp, clock))));
                 }
             }
             true
@@ -1108,6 +1158,19 @@ mod filter_tests {
         assert_eq!(examined.get(), 64);
         assert_eq!(candidates.len(), 64);
         assert!(candidates.contains(Path::new("/dev/input/event42")));
+    }
+
+    #[test]
+    fn device_press_uses_the_input_stamp_even_when_the_frame_was_read_later() {
+        let now = Instant::now();
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(3);
+        let clock = EventClock { now, stamp: Duration::from_millis(3020) };
+        let edge = || PhysicalEvent::Button { device: 7, button: Button::QuickAccess, pressed: true };
+        assert!(matches!(timed(edge(), stamp, Some(clock)),
+            PhysicalEvent::Timed { at, device: 7, .. } if at + Duration::from_millis(20) == now));
+        assert!(matches!(timed(edge(), stamp, None), PhysicalEvent::Button { .. }));
+        assert!(matches!(timed(edge(), stamp + Duration::from_secs(1), Some(clock)),
+            PhysicalEvent::Button { .. }));
     }
 
     #[test]

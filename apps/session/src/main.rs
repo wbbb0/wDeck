@@ -30,6 +30,7 @@ mod notices;
 #[path = "../../../tests/fixtures/nup.rs"]
 mod nup;
 mod osk;
+mod overlay;
 mod pages;
 mod pause;
 mod playtime;
@@ -206,7 +207,7 @@ struct Monitoring {
     catalog: catalog::ScanState,
     legacy: legacy::LegacyView,
     install_pending: bool,
-    pending_shortcut: Option<(u64, platform::Shortcut, Instant)>,
+    pending_shortcut: Option<(u64, overlay::Pending, Instant)>,
     errors: HashSet<&'static str>,
     low: bool,
     controller_nodes: HashMap<String, u64>,
@@ -463,8 +464,7 @@ struct Core {
     steam_roots: Vec<PathBuf>,
     file_requests: file_requests::Requests,
     local_sources: local_sources::Sources,
-    notice: Option<wdeck_input::Notice>,
-    deferred_toast: Option<Toast>,
+    overlays: overlay::Overlays,
     volume_indicator: audio::Indicator,
     waiting: Option<(Role, String, bool, Instant)>,
     management: management::Instances,
@@ -528,7 +528,11 @@ impl Core {
         services
             .input
             .send(Input::SetBottomTimeout(bottom_timeout))?;
-        let _ = services.input.send(Input::SetQuiet(theme.quiet));
+        let changed_at = Instant::now();
+        services.input.send(Input::RecordSidebarBanner {
+            changed_at,
+            banner: wdeck_input::SidebarBanner::None,
+        })?;
         let _ = services.input.send(Input::SetDoubleClick(
             db::preference(&db, "double_home")?.unwrap_or(true),
         ));
@@ -646,8 +650,7 @@ impl Core {
             file_requests: Default::default(),
             local_sources: Default::default(),
             repair: repair::State::default(),
-            notice: None,
-            deferred_toast: None,
+            overlays: overlay::Overlays::new(changed_at),
             volume_indicator: Default::default(),
             waiting: None,
             management: management::Instances::default(),
@@ -790,7 +793,7 @@ impl Core {
             self.cards();
             self.refresh_activity()?;
         }
-        if self.notice.as_ref().is_some_and(|n| {
+        if self.overlays.live().is_some_and(|n| {
             n.visible_until <= Instant::now() || !self.notices.active(&n.id, n.generation)
         }) {
             self.hide_toast()?;

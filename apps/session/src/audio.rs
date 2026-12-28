@@ -102,15 +102,16 @@ impl Core {
 
     pub(super) fn volume_needs_passive_shell(&self) -> bool {
         self.volume_indicator.active(Instant::now()).is_some()
-            && self
-                .focus
-                .active()
-                .is_some_and(|owner| owner.role.is_none())
+            && (self.focus.active().is_some_and(|owner| owner.role.is_none())
+                || self.volume_indicator.rendered_on == Some(Role::Shell)
+                    && self.focus.current.as_ref().is_some_and(|s|
+                        s.layer.as_ref().is_some_and(|layer| layer.passive())))
     }
 
     pub(super) fn refresh_volume_surface(&mut self) -> anyhow::Result<()> {
         self.render_volume_indicator();
         if self.volume_needs_passive_shell()
+            && self.focus.overlay.is_none()
             && self
                 .ui
                 .start(&self.paths.bin, Role::Shell, &self.theme, &self.status)
@@ -123,11 +124,8 @@ impl Core {
 
     pub(super) fn render_volume_indicator(&mut self) {
         let value = self.volume_indicator.active(Instant::now());
-        let surface = self.focus.active().and_then(|owner| {
-            owner
-                .role
-                .map(|role| self.focus.page_host(role))
-                .or_else(|| self.focus.passive_shell_visible().then_some(Role::Shell))
+        let surface = self.overlay_role().or_else(|| {
+            self.focus.active().and_then(|owner| owner.role).map(|role| self.focus.page_host(role))
         });
         let next = surface.zip(value);
         let role = next.map(|(role, _)| role);

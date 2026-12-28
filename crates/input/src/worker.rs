@@ -238,6 +238,9 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                     break;
                 }
                 let batch = backend.poll(now);
+                // A device edge can arrive during poll. Validate against the
+                // end of this read, never against the preceding wakeup.
+                let now = Instant::now();
                 if refresh_seat(&mut engine, &mut backend, &event_tx, now) {
                     // Discard the entire old batch, including partial mapped reports.
                     mapped_frame.clear();

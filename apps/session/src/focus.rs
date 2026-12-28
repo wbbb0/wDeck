@@ -66,6 +66,9 @@ impl Layer {
             self.host()
         }
     }
+    pub(super) fn passthrough(&self) -> bool {
+        self.surface == Surface::Passive
+    }
     pub fn passive(&self) -> bool {
         matches!(self.surface, Surface::Passive | Surface::Keyboard)
     }
@@ -192,6 +195,8 @@ pub struct Focus {
     pub target: Option<Scene>,
     pub phase: Phase,
     pub compositor: u64,
+    input_started: Option<Instant>,
+    first_compositor: Option<u64>,
     passive_request: Option<(u64, Option<Layer>)>,
     pub overlay: Option<Layer>,
     pub closing: Option<u32>,
@@ -243,7 +248,7 @@ impl Focus {
     }
     // Page updates follow the candidate after its Activation, including while
     // the compositor rechecks the output. They never grant action authority.
-    fn displayed_scene(&self) -> Option<&Scene> {
+    pub(super) fn displayed_scene(&self) -> Option<&Scene> {
         match self.phase {
             Phase::Present | Phase::Frame | Phase::Output | Phase::Verify => self.target.as_ref(),
             _ if self.confirmed => self.current.as_ref(),
@@ -321,7 +326,26 @@ impl Focus {
     pub fn retire_input(&mut self) {
         self.revoke_mapped_audio();
         self.epoch += 1;
+        self.input_started = Some(Instant::now());
+        self.first_compositor = None;
         self.confirmed = false;
+    }
+
+    pub(super) fn suspend_for_menu(&mut self) {
+        // A native menu suspends the game but keeps the current X shortcut
+        // grab. A valid press must be newer than this suspension. No compositor
+        // command is sent, so retire old acknowledgements independently.
+        let source = self.first_compositor;
+        self.retire_input();
+        self.first_compositor = source;
+        self.compositor += 2;
+    }
+
+    pub fn accepts_press(&self, at: Instant) -> bool {
+        self.input_started.is_some_and(|start| at >= start)
+    }
+    pub fn accepts_shortcut(&self, source: u64, at: Instant) -> bool {
+        self.accepts_press(at) && self.first_compositor.is_some_and(|first| (first..=self.compositor).contains(&source))
     }
 
     pub fn request(&mut self, target: Scene) -> u64 {
@@ -338,6 +362,7 @@ impl Focus {
         };
         let mut out = vec![];
         self.compositor += 2;
+        self.first_compositor = Some(self.compositor);
         if let Some(old) = &self.overlay {
             if target
                 .layer
@@ -600,6 +625,27 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_generation_includes_passive_updates_but_excludes_old_focus_plans() {
+        let mut f = Focus::default();
+        let target = Scene { base: Target::ui(Role::Home, 1, "home".into()), layer: None };
+        f.request(target.clone());
+        f.commands();
+        let original = f.compositor;
+        let at = Instant::now();
+        assert!(f.accepts_shortcut(original, at));
+        f.compositor += 1;
+        assert!(f.accepts_shortcut(original, at));
+        f.suspend_for_menu();
+        assert!(f.accepts_shortcut(original, Instant::now()));
+        assert!(!f.accepts_shortcut(original, at - std::time::Duration::from_secs(1)));
+        f.request(target);
+        assert!(!f.accepts_shortcut(original, at));
+        f.commands();
+        assert!(!f.accepts_shortcut(original, Instant::now()));
+        assert!(f.accepts_shortcut(f.compositor, Instant::now()));
+    }
+
+    #[test]
     fn toast_does_not_own_input_or_advance_epoch() {
         let mut f = Focus::default();
         focus(&mut f, scene("home", 42));
@@ -626,6 +672,23 @@ mod tests {
         f.request(scene("files", 43));
         assert!(f.ack_banner(stale, 42).is_none());
         assert_eq!(f.commands().len(), 2);
+    }
+
+    #[test]
+    fn delayed_hide_cannot_remove_the_new_passive_owner() {
+        let mut f = Focus::default();
+        focus(&mut f, scene("home", 42));
+        let epoch = f.epoch;
+        f.banner(50, true).unwrap();
+        assert_eq!(f.ack_banner(f.compositor, 42), Some(true));
+        f.banner(50, false).unwrap();
+        let late_hide = f.compositor;
+        f.passive_layer(51, LayerMode::Keyboard).unwrap();
+        assert_eq!(f.ack_banner(f.compositor, 42), Some(true));
+        assert_eq!(f.ack_banner(late_hide, 42), None);
+        assert_eq!(f.reject_banner(late_hide), None);
+        assert_eq!(f.current.as_ref().unwrap().keyboard_host(), Some(51));
+        assert!(f.valid(epoch, Role::Home));
     }
 
     #[test]

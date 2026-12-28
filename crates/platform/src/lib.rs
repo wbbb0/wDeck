@@ -38,6 +38,16 @@ pub enum Shortcut {
     Previous,
 }
 
+/// Server KeyPress identity and its bounded translation into the process clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SidebarShortcut {
+    pub generation: u64,
+    pub gesture: u64,
+    pub event_ms: u32,
+    pub earliest: std::time::Instant,
+    pub latest: std::time::Instant,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WindowKind {
     Unknown,
@@ -151,6 +161,7 @@ pub enum Event {
     },
     Windows(Vec<WindowInfo>),
     Shortcut(Shortcut),
+    Sidebar(SidebarShortcut),
     Error(String),
 }
 

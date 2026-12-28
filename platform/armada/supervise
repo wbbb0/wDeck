@@ -113,9 +113,14 @@ acquire_power_profiles() {
         return 0
     fi
     local receipt result=0
-    power_owner_start=$(process_start "$$") || return 0
+    power_owner_pid=${1:-$$}
+    if [[ -n ${2:-} ]]; then
+        power_owner_start=$2
+    else
+        power_owner_start=$(process_start "$power_owner_pid") || return 0
+    fi
     receipt=$(/usr/bin/timeout --foreground -k 2s 48s /usr/bin/sudo -n -- \
-        "$power_helper" acquire "$$" "$power_owner_start") || result=$?
+        "$power_helper" acquire "$power_owner_pid" "$power_owner_start") || result=$?
     if (( result != 0 )); then
         # sudo exits with 1 on denial. A helper that reached the request can
         # already have handed work to systemd, even if it did not finish.
@@ -128,7 +133,7 @@ release_power_profiles() {
     [[ -n ${power_owner_start:-} ]] || return 0
     trusted_power_helper || return 1
     /usr/bin/timeout --foreground -k 2s 42s /usr/bin/sudo -n -- \
-        "$power_helper" release "$$" "$power_owner_start"
+        "$power_helper" release "$power_owner_pid" "$power_owner_start"
 }
 
 verify_linux() {
@@ -162,10 +167,86 @@ issue_system_action() {
     esac
 }
 
+restore_performance() {
+    local clean=1
+    if ! linux_entry && [[ -f "$WDECK_PERF_JOURNAL" ]]; then
+        if ! timeout -k 2s 20s "$perf_recover" "$WDECK_PERF_JOURNAL" --exclusive-fps; then
+            clean=0
+            say 'performance recovery left a pending journal'
+        fi
+    fi
+    if release_power_profiles; then
+        power_owner_start=''
+    else
+        clean=0
+        say 'Armada power profile recovery is pending'
+    fi
+    (( clean ))
+}
+
+stop_generations() {
+    (( stopping == 0 )) || return 0
+    stopping=$1
+    if child_live; then kill -TERM "$child_pid" 2>/dev/null || true; fi
+}
+
+# The installed helper authenticates the core's direct parent and accepts
+# one connection. Keep the owner alive until the per-game journal and that
+# generation's lease have both been restored. No PID comes from the pipe.
+supervise_generations() {
+    local request input output active=0 status=0 stopping=0
+    coproc BROKER {
+        exec /usr/bin/python3 -I -B "$resolved_release/platform/armada/core-supervisor.py" \
+            "$startup" "$stale" 3<&0 4>&1 </dev/null >&2
+    }
+    child_pid=$!
+    child_start=$(process_start "$child_pid") || exit 1
+    input=${BROKER[0]} output=${BROKER[1]}
+    trap ':' PIPE
+    # Keep servicing the final release while the helper's pidfd owner lives.
+    # A signal may interrupt read. Preserve IFS for the process identity check.
+    trap 'stop_generations 143' TERM
+    trap 'stop_generations 130' INT
+    trap 'stop_generations 129' HUP
+    while :; do
+        if (( stopping )); then
+            read -r -t 5 -u "$input" request || exit "$stopping"
+        elif ! read -r -u "$input" request; then
+            (( stopping )) && continue
+            break
+        fi
+        case "$active:$request" in
+            0:prepare)
+                (( ! stopping )) || exit "$stopping"
+                child_live || exit 1
+                acquire_power_profiles "$child_pid" "$child_start"
+                active=1
+                ;;
+            1:release)
+                restore_performance || exit 1
+                active=0
+                ;;
+            *) exit 1 ;;
+        esac
+        printf '1' >&"$output" || exit 1
+    done
+    trap - PIPE
+    wait "$child_pid" || status=$?
+    child_pid=''
+    (( ! stopping )) || exit "$stopping"
+    if (( status >= 90 && status <= 92 )); then
+        (( ! active )) || exit 1
+        transition=$status
+        status=0
+    fi
+    exit "$status"
+}
+
 cleanup_supervisor() {
     local exit_code=$1 clean=1 oled_recovered=1
     local request token
-    trap - EXIT INT TERM HUP
+    trap - EXIT
+    trap 'transition=0' INT TERM HUP
     if [[ -n "$oled_owner" && -f "$run_state/debug-dark-owner" &&
           $(<"$run_state/debug-dark-owner") == "$oled_owner" ]]; then
         rm -- "$run_state/debug-dark-owner" || { clean=0; oled_recovered=0; }
@@ -182,13 +263,7 @@ cleanup_supervisor() {
     if [[ ${WDECK_HAS_BOTTOM:-0} == 1 && -f "$run_state/bottom.json" && ! -L "$run_state/bottom.json" ]]; then
         timeout 8s "$core" --recover-bottom || { clean=0; say 'bottom backlight recovery pending'; }
     fi
-    if ! linux_entry && [[ -f "$WDECK_PERF_JOURNAL" ]]; then
-        if ! timeout 20s "$perf_recover" "$WDECK_PERF_JOURNAL" --exclusive-fps; then
-            clean=0
-            say 'performance recovery left a pending journal'
-        fi
-    fi
-    release_power_profiles || { clean=0; say 'Armada power profile recovery is pending'; }
+    restore_performance || clean=0
     if (( controller_prepared )) && declare -F wdeck_restore >/dev/null; then
         wdeck_restore || { clean=0; say 'controller cleanup did not complete'; }
     fi
@@ -217,7 +292,7 @@ cleanup_supervisor() {
             say '系统正在更新或无法确认更新状态，已取消系统操作，将返回原版入口'
         elif linux_entry && ! owns_current_seat; then
             say 'system request cancelled after a seat change'
-        elif ! issue_system_action "$transition"; then
+        elif (( transition != 0 )) && ! issue_system_action "$transition"; then
             say 'system request declined; returning to the original session entry'
         fi
     fi
@@ -250,7 +325,7 @@ supervise_main() {
     local child_pid='' child_start='' oled_alias='' oled_owner='' created_oled_alias=0 controller_prepared=0
     local controller_pid='' controller_start=''
     local run_state core perf_recover wayland_socket oled_helper
-    local power_helper=/var/usrlocal/libexec/wdeck-power-session power_owner_start=''
+    local power_helper=/var/usrlocal/libexec/wdeck-power-session power_owner_pid='' power_owner_start=''
     [[ -n ${WDECK_SESSION_ID:-} && -n ${WDECK_RELEASE_DIR:-} && -n ${DISPLAY:-} &&
        -n ${GAMESCOPE_WAYLAND_DISPLAY:-} && -n ${XDG_RUNTIME_DIR:-} ]] || { say 'managed session environment is incomplete'; return 1; }
     resolved_release=$(realpath -e -- "$WDECK_RELEASE_DIR") || return 1
@@ -311,24 +386,14 @@ supervise_main() {
             controller_start=$(process_start "$controller_pid" 2>/dev/null || true)
         fi
     fi
-    acquire_power_profiles
-    # Only the formal Armada entry participates. Keep the shell's session lock,
-    # device leases and original recovery tools across all core generations.
+    # Only the formal Armada entry participates. Keep the shell's session
+    # lock, controller, OLED owner and recovery tools across generations.
     unset WDECK_HANDOFF_SOCKET WDECK_HANDOFF_INCOMING
     if ! linux_entry && [[ -n ${WDECK_RUN_DIR:-} && ${WDECK_TRIAL:-0} != 1 &&
          -r "$resolved_release/platform/armada/core-supervisor.py" && -x /usr/bin/systemd-run ]]; then
-        /usr/bin/python3 -I -B "$resolved_release/platform/armada/core-supervisor.py" "$startup" "$stale" &
-        child_pid=$!
-        child_start=$(process_start "$child_pid" 2>/dev/null || true)
-        local status=0
-        wait "$child_pid" || status=$?
-        child_pid=''
-        if (( status >= 90 && status <= 92 )); then
-            transition=$status
-            status=0
-        fi
-        exit "$status"
+        supervise_generations
     fi
+    acquire_power_profiles
     # The one-shot unit override has already expired. A child scope delegates
     # only this incarnation. systemd-run --scope execs in place, preserving PID.
     if linux_entry; then

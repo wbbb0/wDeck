@@ -102,6 +102,11 @@ impl Channel {
             .context("无效的 wDeck 交接代次")?;
         let socket =
             connect(address.as_bytes(), REQUEST_SECONDS).context("无法连接 wDeck 监督器")?;
+        // A delegated scope can outlive its broker. Bind only this managed
+        // core, then verify the parent again to close the parent-exit race.
+        unsafe {
+            syscall(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0))?;
+        }
         ensure!(
             peer_is_parent(socket.as_raw_fd())?,
             "wDeck 交接通道的监督器身份不符"

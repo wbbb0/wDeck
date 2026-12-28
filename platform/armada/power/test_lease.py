@@ -298,14 +298,20 @@ finish_controller_watch() { :; }
 finish_child() { :; }
 recover_stock_power() { :; }
 timeout() { printf 'game recovery\n'; }
-owns_current_seat() { return 0; }
+owns_current_seat() {
+    if [[ $release_result == signal ]]; then kill -TERM "$$"; fi
+    return 0
+}
 issue_system_action() { printf 'desktop\n'; }
 unset WDECK_PLATFORM WDECK_HAS_BOTTOM
 release_result=$3
-release_power_profiles() { printf 'power restore\n'; return "$release_result"; }
+release_power_profiles() {
+    printf 'power restore\n'
+    [[ $release_result != 1 ]]
+}
 cleanup_supervisor 0
 '''
-        for code, last in (("0", ["desktop"]), ("1", [])):
+        for code, last in (("0", ["desktop"]), ("1", []), ("signal", [])):
             result = subprocess.run(["/usr/bin/bash", "-c", fixture, "test", str(script),
                                      str(self.root), code], check=True, capture_output=True,
                                     text=True, timeout=5)

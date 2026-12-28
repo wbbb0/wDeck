@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Supervise each core generation inside the same Armada display login."""
 from array import array
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -29,6 +29,7 @@ seat = CHECKS["seat"]
 MAX_PACKET = 128 * 1024
 WIRE = 1
 SWITCH = 93
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 ARM_SECONDS = 25
 ACTIVATE_SECONDS = 120
 SEND_SECONDS = 0.5
@@ -78,6 +79,17 @@ def process_start(pid):
 def delegated(pid):
     with open(f"/proc/{pid}/cgroup", "rb") as cgroup:
         return f"wdeck-core-{pid}.scope".encode() in cgroup.read(8192).strip().split(b"/")
+
+
+@contextmanager
+def defer_stop():
+    # The helper watches our pidfd. During a bounded reap or release, keep
+    # the owner alive until the child or the per-game recovery is finished.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 class CoreStillRunning(Refusal):
@@ -412,13 +424,31 @@ class Generation:
         finally:
             try:
                 if self.child is not None:
-                    finish(self.child)
+                    with defer_stop():
+                        finish(self.child)
             finally:
                 if self.listener is not None:
                     self.listener.close()
                 self.disconnect()
                 if self.arm is not None:
                     self.arm.close()
+
+
+class PowerFailure(Refusal):
+    pass
+
+
+def power_request(operation):
+    # Private pipes to the outer shell, never inherited by a core or its
+    # helpers. The shell bounds sudo and recovery independently of startup.
+    message = operation.encode() + b"\n"
+    try:
+        if (os.write(4, message) == len(message) and select.select([3], [], [], 75)[0]
+                and os.read(3, 1) == b"1"):
+            return
+    except OSError:
+        pass
+    raise PowerFailure()
 
 
 class Supervisor:
@@ -435,6 +465,7 @@ class Supervisor:
         return self._guard
 
     launch = staticmethod(core_process)
+    power = staticmethod(power_request)
     check_scope = staticmethod(delegated)
 
     @staticmethod
@@ -475,12 +506,35 @@ class Supervisor:
         label = "source" if restoring else "target"
         release = guard.base / "releases" / armed.proof[label]["tag"]
         incoming = Incoming(armed, restoring)
-        with deadline():
-            if restoring:
-                require(guard.activation(armed, restoring=True))
-            else:
-                guard.before_boot(armed)
-        return Generation(self, release, incoming).run()
+        return self.run_core(release, incoming)
+
+    def run_core(self, release, incoming=None):
+        self.power("prepare")
+        # Renewal can take time. Validate the choice after the lease is ready.
+        try:
+            if incoming:
+                with deadline():
+                    if incoming.restoring:
+                        require(self.guard().activation(incoming.armed, restoring=True))
+                    else:
+                        self.guard().before_boot(incoming.armed)
+            status, armed = Generation(self, release, incoming).run()
+        except CoreStillRunning:
+            raise
+        except (Exception, SystemExit, Stopped):
+            # Includes failed exec and controlled shutdown. Keep the helper's
+            # pidfd owner alive until the outer shell has finished recovery.
+            with defer_stop():
+                self.power("release")
+            raise
+        try:
+            with defer_stop():
+                self.power("release")
+        except BaseException:
+            if armed is not None:
+                armed.close()
+            raise
+        return status, armed
 
     def switch(self, armed):
         try:
@@ -488,7 +542,7 @@ class Supervisor:
                 status, following = self.next_core(armed)
                 if armed.fd is None:
                     return status, following
-            except CoreStillRunning:
+            except (CoreStillRunning, PowerFailure):
                 raise
             except (Exception, SystemExit):
                 if armed.fd is None:
@@ -515,7 +569,7 @@ class Supervisor:
                     self._guard = Guard(self.origin)
             except (Exception, SystemExit):
                 log("in-place updates unavailable for this login")
-        status, armed = Generation(self, self.origin, None).run()
+        status, armed = self.run_core(self.origin)
         while status == SWITCH and armed is not None:
             status, armed = self.switch(armed)
         return status
@@ -526,6 +580,9 @@ class Stopped(BaseException):
 
 
 def stop(_signal, _frame):
+    # A group signal followed by the shell's TERM must not interrupt reap.
+    for signum in STOP_SIGNALS:
+        signal.signal(signum, signal.SIG_IGN)
     raise Stopped()
 
 
@@ -533,11 +590,13 @@ def main():
     if len(sys.argv) != 3:
         return 2
     os.umask(0o077)
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for signum in STOP_SIGNALS:
         signal.signal(signum, stop)
     origin = Path(os.environ["WDECK_RELEASE_DIR"])
     heart = Path(os.environ["WDECK_HEARTBEAT"])
     try:
+        for fd in (3, 4):
+            os.set_inheritable(fd, False)
         return Supervisor(origin, heart.parent, heart, int(sys.argv[1]), int(sys.argv[2])).run()
     except Stopped:
         return 143

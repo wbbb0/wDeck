@@ -1,7 +1,8 @@
-use crate::{read_bounded, regular_file};
+use crate::{read_file_bounded, regular_file};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufReader, Read, Seek, SeekFrom},
+    fs::File,
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
     time::{Duration, Instant},
 };
@@ -19,7 +20,14 @@ pub(crate) struct AppInfo {
 }
 
 pub(crate) fn read_info(root: &Path, wanted: &BTreeSet<u32>) -> BTreeMap<u32, AppInfo> {
-    read_info_inner(root, wanted, u64::MAX, &|| false)
+    read_info_inner(
+        wanted,
+        u64::MAX,
+        &|| false,
+        || root.join("appcache/appinfo").is_dir(),
+        |name| Ok(regular_file(&root.join(name)).ok()),
+    )
+    .unwrap_or_default()
 }
 
 pub(crate) fn read_info_limited(
@@ -27,23 +35,41 @@ pub(crate) fn read_info_limited(
     wanted: &BTreeSet<u32>,
     cancelled: &dyn Fn() -> bool,
 ) -> BTreeMap<u32, AppInfo> {
+    read_info_limited_with(
+        wanted,
+        cancelled,
+        || root.join("appcache/appinfo").is_dir(),
+        |name| Ok(regular_file(&root.join(name)).ok()),
+    )
+    .unwrap_or_default()
+}
+
+/// A strict caller can observe the exact descriptors consumed by the parser.
+/// None means absent. Ordinary discovery also tolerates inaccessible files.
+pub(crate) fn read_info_limited_with(
+    wanted: &BTreeSet<u32>,
+    cancelled: &dyn Fn() -> bool,
+    try_shards: impl FnOnce() -> bool,
+    open: impl FnMut(&Path) -> io::Result<Option<File>>,
+) -> io::Result<BTreeMap<u32, AppInfo>> {
     let deadline = Instant::now() + Duration::from_millis(750);
     let stop = || cancelled() || Instant::now() >= deadline;
-    read_info_inner(root, wanted, 96 * 1024 * 1024, &stop)
+    read_info_inner(wanted, 96 * 1024 * 1024, &stop, try_shards, open)
 }
 
 fn read_info_inner(
-    root: &Path,
     wanted: &BTreeSet<u32>,
     mut budget: u64,
     stop: &dyn Fn() -> bool,
-) -> BTreeMap<u32, AppInfo> {
+    try_shards: impl FnOnce() -> bool,
+    mut open: impl FnMut(&Path) -> io::Result<Option<File>>,
+) -> io::Result<BTreeMap<u32, AppInfo>> {
     if wanted.is_empty() || stop() {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     }
     let mut result = BTreeMap::new();
-    let cache = root.join("appcache");
-    if cache.join("appinfo").is_dir() {
+    let cache = Path::new("appcache");
+    if try_shards() {
         let mut shards = BTreeMap::<u8, BTreeSet<u32>>::new();
         for &id in wanted {
             shards.entry(shard_for(id)).or_default().insert(id);
@@ -56,27 +82,24 @@ fn read_info_inner(
                 .join("appinfo")
                 .join(format!("appinfo_{index:02x}.vdf"));
             let limit = budget.min(32 * 1024 * 1024);
-            if let Ok(bytes) = read_bounded(&path, limit as usize) {
+            let Some(file) = open(&path)? else { continue };
+            if let Ok(bytes) = read_file_bounded(file, limit as usize) {
                 budget -= bytes.len() as u64;
                 read_shard(index, &bytes, &apps, &mut result, stop);
             }
         }
     }
-    if result.len() < wanted.len() {
-        let remaining = wanted
-            .iter()
-            .filter(|id| !result.contains_key(id))
-            .copied()
-            .collect();
-        let _ = read_monolithic(
-            &cache.join("appinfo.vdf"),
-            &remaining,
-            &mut result,
-            budget,
-            stop,
-        );
+    if result.len() < wanted.len() && !stop() {
+        if let Some(file) = open(&cache.join("appinfo.vdf"))? {
+            let remaining = wanted
+                .iter()
+                .filter(|id| !result.contains_key(id))
+                .copied()
+                .collect();
+            let _ = read_monolithic(file, &remaining, &mut result, budget, stop);
+        }
     }
-    result
+    Ok(result)
 }
 
 fn shard_for(mut id: u32) -> u8 {
@@ -88,7 +111,7 @@ fn shard_for(mut id: u32) -> u8 {
 }
 
 fn read_monolithic(
-    path: &Path,
+    file: File,
     wanted: &BTreeSet<u32>,
     result: &mut BTreeMap<u32, AppInfo>,
     budget: u64,
@@ -97,7 +120,6 @@ fn read_monolithic(
     if stop() {
         return None;
     }
-    let file = regular_file(path).ok()?;
     let length = file.metadata().ok()?.len();
     if length > budget.min(512 * 1024 * 1024) {
         return None;

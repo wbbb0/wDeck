@@ -1024,19 +1024,19 @@ fn reserves_safety_keys_and_only_consumes_one_home_terminal_action() {
         generation: 9,
         visible_until: at(base, 15),
     };
-    engine.configure(InputCommand::SetNotice(Some(notice.clone())), base);
+    engine.configure(
+        InputCommand::RecordSidebarBanner {
+            changed_at: base,
+            banner: SidebarBanner::Visible(std::sync::Arc::new(notice)),
+        },
+        base,
+    );
     button(&mut engine, 1, Button::Home, true, base);
     button(&mut engine, 1, Button::Home, false, at(base, 25));
     button(&mut engine, 2, Button::Home, true, at(base, 45));
     button(&mut engine, 2, Button::Home, false, at(base, 60));
     engine.tick(at(base, 255));
-    assert_eq!(
-        home(&mut engine),
-        [HomeAction::OpenNotice {
-            id: "job".into(),
-            generation: 9
-        }]
-    );
+    assert_eq!(home(&mut engine), [HomeAction::ShowHome]);
 
     button(&mut engine, 1, Button::Home, true, at(base, 300));
     button(&mut engine, 1, Button::Home, false, at(base, 320));
@@ -1054,8 +1054,9 @@ fn reserves_safety_keys_and_only_consumes_one_home_terminal_action() {
     assert_eq!(
         take(&mut engine),
         (
-            vec![InputEvent::QuickAccess {
-                generation: 1,
+            vec![InputEvent::SidebarGesture {
+                press: SidebarPress { generation: 1, gesture: 1, pressed_at: None,
+                    source: SidebarSource::QuickAccess { device: 1 }, banner: SidebarBanner::Unknown },
                 fn_held: false
             }],
             vec![]
@@ -1091,11 +1092,14 @@ fn home_hold_wins_at_the_deadline_even_on_the_second_press() {
         attach(&mut engine, 1, vec![], [0.0; 6], base);
         focus(&mut engine, GAME, Preset::default());
         engine.configure(
-            InputCommand::SetNotice(Some(Notice {
-                id: "job".into(),
-                generation: 1,
-                visible_until: at(base, 1000),
-            })),
+            InputCommand::RecordSidebarBanner {
+                changed_at: base,
+                banner: SidebarBanner::Visible(std::sync::Arc::new(Notice {
+                    id: "job".into(),
+                    generation: 1,
+                    visible_until: at(base, 1000),
+                })),
+            },
             base,
         );
         let pressed_at = if second_press {
@@ -1150,7 +1154,7 @@ fn home_resynchronization_cancels_a_hold_and_requires_a_fresh_press() {
 }
 
 #[test]
-fn notification_replacement_and_device_loss_cancel_pending_tap() {
+fn notification_replacement_keeps_home_but_device_loss_cancels_it() {
     let base = Instant::now();
     let mut engine = Engine::default();
     attach(&mut engine, 1, vec![], [0.0; 6], base);
@@ -1160,13 +1164,22 @@ fn notification_replacement_and_device_loss_cancel_pending_tap() {
         generation: 1,
         visible_until: at(base, 1000),
     };
-    engine.configure(InputCommand::SetNotice(Some(notice.clone())), base);
+    engine.configure(
+        InputCommand::RecordSidebarBanner {
+            changed_at: base,
+            banner: SidebarBanner::Visible(std::sync::Arc::new(notice.clone())),
+        },
+        base,
+    );
     button(&mut engine, 1, Button::Home, true, base);
     notice.generation = 2;
-    engine.configure(InputCommand::SetNotice(Some(notice)), base);
+    engine.configure(InputCommand::RecordSidebarBanner {
+        changed_at: at(base, 10),
+        banner: SidebarBanner::Visible(std::sync::Arc::new(notice)),
+    }, at(base, 10));
     button(&mut engine, 1, Button::Home, false, at(base, 25));
     engine.tick(at(base, 255));
-    assert!(home(&mut engine).is_empty());
+    assert_eq!(home(&mut engine), [HomeAction::ShowHome]);
     button(&mut engine, 1, Button::Home, true, at(base, 260));
     button(&mut engine, 1, Button::Home, false, at(base, 270));
     engine.physical(PhysicalEvent::Disconnect { device: 1 }, at(base, 500));

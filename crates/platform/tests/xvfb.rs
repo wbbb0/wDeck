@@ -532,7 +532,14 @@ fn x11_focus_layer_close_and_shortcut() {
             key(&connection, modifier, false);
         }
         wait_event(&platform, |event| {
+            if let Event::Sidebar(press) = event {
+                assert_eq!(shortcut, Shortcut::Quick);
+                assert!(press.earliest <= press.latest && press.latest <= Instant::now());
+                assert!(press.gesture != 0 && press.generation != 0);
+                return true;
+            }
             if matches!(event, Event::Shortcut(_)) {
+                assert_ne!(shortcut, Shortcut::Quick, "missing X11 press evidence");
                 assert_eq!(event, &Event::Shortcut(shortcut));
             }
             event == &Event::Shortcut(shortcut)

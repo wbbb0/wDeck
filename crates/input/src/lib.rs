@@ -172,7 +172,6 @@ pub enum Navigation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HomeAction {
     ToggleSwitcher,
-    OpenNotice { id: String, generation: u64 },
     PreviousTask,
     ShowHome,
 }
@@ -288,8 +287,6 @@ pub enum InputCommand {
         changed_at: std::time::Instant,
         banner: SidebarBanner,
     },
-    SetNotice(Option<Notice>),
-    SetQuiet(bool),
     SetDoubleClick(bool),
     ConfigureDevices(Vec<DeviceSelector>),
     SetCalibration {

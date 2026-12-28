@@ -1,5 +1,5 @@
 use super::*;
-use wdeck_input::{BottomAction as B, BottomState as Light, MouseButton, Notice};
+use wdeck_input::{BottomAction as B, BottomState as Light, MouseButton};
 use workers::Update;
 
 fn seat_allows_inactive(command: &Command) -> bool {
@@ -916,83 +916,6 @@ impl Core {
             eprintln!("notification refresh: {error}");
         }
     }
-    pub(super) fn toast(&mut self, t: Toast) {
-        if self.control.leaving.is_some()
-            || self.theme.quiet
-            || !self.focus.confirmed
-            || self
-                .focus
-                .current
-                .as_ref()
-                .is_some_and(|s| s.layer.as_ref().is_some_and(|l| !l.passive()))
-        {
-            return;
-        }
-        if self.focus.passive_shell_visible() {
-            let _ = self.publish_toast(t);
-        } else {
-            self.deferred_toast = Some(t);
-            if self
-                .ui
-                .start(&self.paths.bin, Role::Shell, &self.theme, &self.status)
-                .is_err()
-            {
-                self.deferred_toast = None;
-                return;
-            }
-            let _ = self.ready_window();
-        }
-    }
-    pub(super) fn publish_toast(&mut self, t: Toast) -> Result<()> {
-        if self.theme.quiet || !self.notices.active(&t.id, t.generation) {
-            return self.hide_toast();
-        }
-        let notice = Notice {
-            id: t.id.clone(),
-            generation: t.generation,
-            visible_until: Instant::now() + Duration::from_secs(5),
-        };
-        self.ui.emit(Role::Shell, Event::Toast(Some(t)));
-        self.send_input(Input::SetNotice(Some(notice.clone())))?;
-        self.notice = Some(notice);
-        Ok(())
-    }
-    pub(super) fn hide_toast(&mut self) -> Result<()> {
-        self.ui.emit(Role::Shell, Event::Toast(None));
-        self.notice = None;
-        self.deferred_toast = None;
-        self.send_input(Input::SetNotice(None))?;
-        self.hide_unused_passive_shell()
-    }
-    pub(super) fn hide_unused_passive_shell(&mut self) -> Result<()> {
-        if self.control.keyboard.holds_surface()
-            || self.notice.is_some()
-            || self.deferred_toast.is_some()
-            || self.volume_needs_passive_shell()
-        {
-            return Ok(());
-        }
-        if let Some(layer) = self.focus.overlay.as_ref().filter(|l| l.passive()) {
-            if let Some(cmd) = self.focus.banner(layer.window, false) {
-                self.services.display.send(cmd)?;
-            }
-        }
-        Ok(())
-    }
-    pub(super) fn open_notice(&mut self, id: &str, revision: u64) -> Result<()> {
-        // The passive banner owns no input. Only promote that exact live banner
-        // and bind the feed entry to the focus transaction that replaces it.
-        if !self.focus.passive_shell_visible()
-            || !self.notice.as_ref().is_some_and(|n| {
-                n.id == id && n.generation == revision && n.visible_until > Instant::now()
-            })
-            || !self.notices.active(id, revision)
-        {
-            return Ok(());
-        }
-        self.open_reader(pages::Reader::Banner { id: id.to_owned(), generation: revision })
-    }
-
     pub(super) fn open_reader(&mut self, reader: pages::Reader) -> Result<()> {
         self.layer(Role::Shell, false)?;
         self.pages.pending_reader = Some((self.focus.epoch, reader));

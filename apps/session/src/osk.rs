@@ -412,10 +412,7 @@ impl Core {
         if self.control.keyboard.busy() {
             return Ok(());
         }
-        if self.notice.is_some()
-            || self.deferred_toast.is_some()
-            || self.volume_needs_passive_shell()
-        {
+        if self.overlays.needed() || self.volume_needs_passive_shell() {
             if let Some(layer) = self.focus.overlay.as_ref().filter(|l| l.passive()) {
                 if let Some(cmd) = self.focus.banner(layer.window, true) {
                     self.services.display.send(cmd)?;

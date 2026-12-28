@@ -224,7 +224,6 @@ struct HomePress {
     device: u64,
     phase: HomePhase,
     due: Instant,
-    notice: Option<Notice>,
 }
 
 pub(crate) struct Engine {
@@ -247,11 +246,9 @@ pub(crate) struct Engine {
     system_repeats: BTreeMap<SystemAction, Instant>,
     gamepad: Option<u64>,
     gamepad_axes: [f32; 6],
-    notice: Option<Notice>,
     sidebar: Option<Box<SidebarTimeline>>,
     sidebar_serial: u64,
     source_time: Option<Instant>,
-    quiet: bool,
     double: bool,
     home: Option<HomePress>,
     observe: Option<Observation>,
@@ -289,11 +286,9 @@ impl Default for Engine {
             system_repeats: BTreeMap::new(),
             gamepad: None,
             gamepad_axes: [0.0; 6],
-            notice: None,
             sidebar: None,
             sidebar_serial: 0,
             source_time: None,
-            quiet: false,
             double: true,
             home: None,
             observe: None,
@@ -810,13 +805,6 @@ impl Engine {
                 .sidebar
                 .get_or_insert_with(Default::default)
                 .record(changed_at, banner),
-            InputCommand::SetNotice(notice) => self.notice = notice,
-            InputCommand::SetQuiet(quiet) => {
-                self.quiet = quiet;
-                if quiet {
-                    self.notice = None;
-                }
-            }
             InputCommand::SetDoubleClick(enabled) => {
                 if self.double != enabled {
                     self.home = None;
@@ -1625,22 +1613,16 @@ impl Engine {
                 }
                 return;
             }
-            let notice = self
-                .notice
-                .as_ref()
-                .filter(|notice| !self.quiet && now < notice.visible_until)
-                .cloned();
             self.home = Some(HomePress {
                 device: id,
                 phase: HomePhase::First,
                 due: now + HOLD,
-                notice,
             });
         } else if let Some(press) = self.home.as_mut().filter(|press| press.device == id) {
             if press.phase == HomePhase::Second {
-                self.finish_home(Some(HomeAction::PreviousTask));
+                self.finish_home(HomeAction::PreviousTask);
             } else if !self.double {
-                self.finish_home(None);
+                self.finish_home(HomeAction::ShowHome);
             } else {
                 press.phase = HomePhase::Between;
                 press.due = now + DOUBLE;
@@ -1650,30 +1632,18 @@ impl Engine {
 
     fn settle_home(&mut self, now: Instant) {
         if let Some(press) = self.home.as_ref().filter(|press| press.due <= now) {
-            let action = (press.phase != HomePhase::Between).then_some(HomeAction::ToggleSwitcher);
-            self.finish_home(action);
+            self.finish_home(if press.phase == HomePhase::Between {
+                HomeAction::ShowHome
+            } else {
+                HomeAction::ToggleSwitcher
+            });
         }
     }
 
-    fn finish_home(&mut self, action: Option<HomeAction>) {
-        let Some(press) = self.home.take() else {
+    fn finish_home(&mut self, action: HomeAction) {
+        if self.home.take().is_none() {
             return;
-        };
-        let action = match (action, press.notice) {
-            (Some(action), _) => action,
-            (None, None) => HomeAction::ShowHome,
-            (None, Some(notice)) => {
-                if !self.notice.as_ref().is_some_and(|live| {
-                    live.id == notice.id && live.generation == notice.generation
-                }) {
-                    return;
-                }
-                HomeAction::OpenNotice {
-                    id: notice.id,
-                    generation: notice.generation,
-                }
-            }
-        };
+        }
         self.event(InputEvent::Home {
             generation: self.generation,
             action,

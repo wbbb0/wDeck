@@ -1,5 +1,5 @@
 use crate::{
-    shortcuts::Shortcuts,
+    shortcuts::{Shortcuts, SidebarClock},
     x11::{Display, ExpectedFocus, FocusSignature, Hover, WindowChange},
     Command, Event, Platform,
 };
@@ -57,6 +57,7 @@ pub(crate) fn spawn(display: Option<String>, control: crate::FocusControl) -> io
                 display,
                 events: event_tx,
                 shortcuts: Shortcuts::default(),
+                sidebar_clock: SidebarClock::default(),
                 generation: 0,
                 pending: None,
                 confirmed: None,
@@ -136,6 +137,7 @@ struct Actor {
     display: Display,
     events: Sender<Event>,
     shortcuts: Shortcuts,
+    sidebar_clock: SidebarClock,
     generation: u64,
     pending: Option<Pending>,
     confirmed: Option<(u64, ExpectedFocus)>,
@@ -303,6 +305,10 @@ impl Actor {
                     inspect_focus = true;
                 }
                 XEvent::PropertyNotify(event) => {
+                    if let Some(press) = self.sidebar_clock.finish(event) {
+                        shortcuts.push(Event::Sidebar(press));
+                        continue;
+                    }
                     if let Some((_, expected)) = self.confirmed.filter(|_| self.follow_menus) {
                         self.display
                             .cursor_feedback(event, expected, &mut self.hover);
@@ -329,7 +335,19 @@ impl Actor {
                 _ => (),
             }
             if let Some(shortcut) = self.shortcuts.event(&event) {
-                shortcuts.push(shortcut);
+                if shortcut == crate::Shortcut::Quick {
+                    if let XEvent::KeyPress(edge) = &event {
+                        if edge.response_type & 0x80 != 0 {
+                            continue;
+                        }
+                        if let Err(error) = self.sidebar_clock.start(&self.display.connection,
+                            self.display.root, self.generation, edge.time) {
+                            self.report(Event::Error(error));
+                        }
+                    }
+                } else {
+                    shortcuts.push(Event::Shortcut(shortcut));
+                }
             }
         }
         inspect_focus |= self
@@ -340,7 +358,7 @@ impl Actor {
             scan = self.observe_focus(scan);
         }
         for shortcut in shortcuts {
-            self.report(Event::Shortcut(shortcut));
+            self.report(shortcut);
         }
         if keyboard_mapping {
             self.register_shortcuts();

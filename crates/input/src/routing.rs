@@ -6,8 +6,8 @@ use std::ops::{BitOr, Sub};
 #[repr(u8)]
 pub enum InputLayer {
     Foreground = 50,
-    Performance = 60,
-    Multitask = 70,
+    Multitask = 60,
+    Performance = 70,
     Keyboard = 80,
     Sidebar = 90,
 }
@@ -16,8 +16,8 @@ impl InputLayer {
     pub const ORDER: [Self; 5] = [
         Self::Sidebar,
         Self::Keyboard,
-        Self::Multitask,
         Self::Performance,
+        Self::Multitask,
         Self::Foreground,
     ];
 

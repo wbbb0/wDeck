@@ -5,7 +5,7 @@
 - 会话发送单调递增的 `BeginFocus { generation }`，等待 `Stopped`，再更改合成器焦点。合成器确认后发送相同代次的 `ConfirmFocus`。XTest 验证实际键盘焦点后返回 `FocusReady`。当收到故障事件或合成器报告外部切换时，以新代次重建上下文。`Target::Ui { window: 0 }` 可在 XID 尚未取得时提供 UI 导航。窗口 XID 明确后，副屏键盘和触摸板才能发送 XTest。
 - 分层路由在 `BeginFocus` 后、`ConfirmFocus` 前提交 `SetRoutes`，确认时传 `keyboard_capture: None`。成功后返回 `RoutesReady { generation, revision }` 和 `FocusReady`。未使用规则表的旧调用者可继续通过 `keyboard_capture` 和 `KeyboardCaptureReady` 在确认时接管手柄。两种路径在同一代次互斥。
 - 物理 Home 短按回主页，按住 520 ms 切换多任务。启用双击时，松开后等待 230 ms 判定是否切换到上一应用。关闭双击时，短按在松开时结算。
-- `SetNotice(Some(Notice))` 的 `visible_until` 是单调截止时间。Home 按下时若有可见通知，短按用于展开该通知。自然过期保留该实例，以便已经等待结算的短按完成。主窗口撤回、替换或进入屏蔽浮动通知的模式时更新通知实例或设置免打扰。
+- 横幅只与侧栏动作关联。免打扰、替换、到期和收起由会话统一处理，Home 的手势结算不读取横幅。
 - 副屏控制端发送 `BottomContacts`，其中 `count` 是完整帧的触点数，同一接触组始终发送同一 `sequence`，下一组使用更大的序号。软键盘和触摸板发的 `BottomAction` 使用对应序号及当前焦点代次。亮度协调端收到 `BottomWake` 后只恢复副屏临时亮度，再按请求号回传 `BottomBrightness`。等待期间的整个接触组都被消费。`BottomIdle` 默认在 60 秒无接触后请求熄灯，`SetBottomTimeout` 可改为 5 到 3600 秒，0 表示始终开启。请求发出前封闭新接触，熄灯成功后回写 `SetBottomState(Off)`。恢复时用硬件实际读数核实亮度，未确认时继续阻止触摸输出。锁屏、合盖或副屏断开改用 `Suspended`。
 - 预设编辑用 `Preset::desktop`、`Preset::gamepad`、`Preset::binding`、`Preset::validate`、`StickConfig::for_mode`，并使用各枚举的 `ALL`。缺省按钮继承对应模式的映射，`Disabled` 显式关闭。轴和扳机阈值都在归一化后的范围内。使用 `StartObservation { generation, observation }` 提交焦点代次和 `Observation { device, generation }`。后者的观察代次在输入线程生命周期内单调递增。新观察等待设备和同手柄配对节点释放、回中，之后由 `Observed` 携带原观察身份与样本。结束时发送 `StopObservation(observation)`，仅匹配的观察会停止。失焦、休眠、断线或手柄通道被接管后须重新开始。首次启用带代次的观察后，不再接受旧 `ObserveDevice` 命令。设备校准保存到选择器的 `calibration`，使重连后沿用。
 
@@ -13,14 +13,16 @@
 
 Session 校验实例、窗口和能力后发送完整的 `InputRoutes` 快照。同代次修订从正数递增。更新已有层时保持 `InputOwner`，明确撤销时调用 `disable(原实例)`，后续快照保留停用记录。重新授权的 `instance` 必须更大。临时穿透可用 `set(owner, &[])` 保留实例。新修订即使规则不变也会结束键盘快捷键的临时锁并返回 `RoutesReady`。失效快照不改动旧表，也不发成功回执。
 
-- `InputLayer` 从侧栏 90、主屏键盘 80、多任务 70、性能浮层 60 到前台 50 依次匹配，每层最多 16 条规则。同层首条命中规则决定接收、阻断或跳到下一层。没有接收者时丢弃。性能浮层须由平台验证后才可授权。
+- `InputLayer` 从侧栏 90、主屏键盘 80、性能浮层 70、多任务 60 到前台 50 依次匹配，每层最多 16 条规则。同层首条命中规则决定接收、阻断或跳到下一层。没有接收者时丢弃。性能浮层须由平台验证后才可授权。
 - `InputMask` 支持合集、并集和差集。数字扳机使用按钮位，模拟扳机及其阈值动作使用轴位，摇杆成对归属。Home 与 QuickAccess 不占普通位。手柄在安装快照时生成本地查找表，前台游戏保留原预设和 Fn 映射。原生 Xbox 整份报告不能分流，失去任一手柄通道时暂停转发。映射 Xbox 可按通道中和。
 - 界面使用 `Routed { generation, owner, action, phase }`。取消只撤销按压，不能提交点击或字符。会话核实编辑器和键盘令牌后，外发字符使用同代次、同修订的 `RoutedKey`。显式路由拒绝旧 `TouchKey`。系统、虚拟设备及映射输出不会再次作为物理输入分发。
 - 可分流的原生输入由平台发送 `Contact`。每个新按压使用本代次内递增的 `press` 和当前修订，移动、抬起和取消沿用按下身份。触点与鼠标按起始坐标命中，区域包含左上边界，排除右下边界。最多同时记录 32 个操作，超额按压整段丢弃。副屏还要提供已通过唤醒保护的 `bottom_group`。原生窗口分发、设备时钟校验和平台能力探测由适配层负责。
 
 ### 侧栏动作时间接口
 
-现有 Home 和通知行为保持不变。后续接线可通过 `RecordSidebarBanner` 显式启用 `SidebarGesture`，由物理 QuickAccess 和自定义 Sidebar 映射携带按下证据。仅向 `PhysicalEvent::Timed` 提供已核实的单调时刻。未提供可信时刻、记录缺失或时序冲突时按 `Unknown` 消费。历史只保留最近 16 次变化。X 快捷键可用同一 `SidebarTimeline` 记录原事件时间与来源代次，超过 700 毫秒的手势失效。Session 还须校验焦点计划、来源和手势去重，再用 `SidebarPress::resolve` 复核通知身份、修订与原截止时间。当前 Linux 和 X 快捷键入口未启用此扩展。
+会话从显式的无横幅状态开始，通过 `RecordSidebarBanner` 将展示变化同步给输入线程。物理 QuickAccess 和自定义 Sidebar 映射通过 `SidebarGesture` 携带首次按下证据。Linux 对支持单调时钟的设备按原始事件时间生成 `PhysicalEvent::Timed`。X 快捷键 Ctrl+Alt+Q 保留服务器时间和来源代次，通过异步时钟样本确定时间范围，超过 700 毫秒的手势失效。两条路径共用 `SidebarTimeline`，最多保留 16 次变化。
+
+会话复核焦点计划、来源授权、手势序号和按下时间。明确无横幅才走普通侧栏开关。按下时绑定的通知须同时满足身份、修订与原截止时间。时钟不可信、跨越展示边界、缺失历史、通知替换或失效时消费本次手势。宿主切换不重置倒计时。
 
 ### 鼠标命中与焦点
 

@@ -1,12 +1,14 @@
-use crate::Shortcut;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::{Shortcut, SidebarShortcut};
+use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use x11rb::{
     connection::Connection,
     protocol::{
-        xproto::{ConnectionExt as _, GrabMode, ModMask},
+        xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, ModMask, PropMode, PropertyNotifyEvent, WindowClass},
         Event,
     },
     rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
 };
 
 const SHIFT: u16 = 1;
@@ -153,6 +155,91 @@ impl Shortcuts {
     }
 }
 
+// X server timestamps need not share the local monotonic epoch. One
+// PropertyNotify on an unmapped private window bounds the conversion without
+// polling, touching the root window, waiting for a reply or stealing focus.
+#[derive(Default)]
+pub(crate) struct SidebarClock {
+    window: Option<u32>,
+    pending: VecDeque<Probe>,
+}
+
+struct Probe {
+    generation: u64,
+    gesture: u64,
+    event_ms: u32,
+    sent: Instant,
+}
+
+impl Probe {
+    fn finish(self, server_ms: u32, received: Instant) -> Option<SidebarShortcut> {
+        let elapsed = server_ms.wrapping_sub(self.event_ms);
+        if elapsed > 700 || received.checked_duration_since(self.sent)? > Duration::from_millis(700) {
+            return None;
+        }
+        // Both timestamps have millisecond precision. Reject ambiguous
+        // intervals in Session against the actual banner history.
+        let earliest = self.sent.checked_sub(Duration::from_millis(u64::from(elapsed) + 1))?;
+        let latest = received.checked_sub(Duration::from_millis(u64::from(elapsed.saturating_sub(1))))?
+            .min(self.sent);
+        (earliest <= latest).then_some(SidebarShortcut {
+            generation: self.generation, gesture: self.gesture, event_ms: self.event_ms,
+            earliest, latest,
+        })
+    }
+}
+
+impl SidebarClock {
+    pub fn start(&mut self, connection: &RustConnection, root: u32, generation: u64, event_ms: u32) -> Result<(), String> {
+        let window = if let Some(window) = self.window {
+            window
+        } else {
+            let window = connection.generate_id().map_err(string)?;
+            let _ = connection.create_window(0, window, root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0,
+                &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE))
+                .map_err(string)?;
+            self.window = Some(window);
+            window
+        };
+        let sent = Instant::now();
+        let gesture = connection.change_property8(PropMode::REPLACE, window, AtomEnum::WM_NAME,
+            AtomEnum::STRING, &[]).map_err(string)?.sequence_number();
+        connection.flush().map_err(string)?;
+        if self.pending.len() == 8 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(Probe { generation, gesture, event_ms, sent });
+        Ok(())
+    }
+
+    pub fn finish(&mut self, event: &PropertyNotifyEvent) -> Option<SidebarShortcut> {
+        if Some(event.window) != self.window || event.atom != u32::from(AtomEnum::WM_NAME)
+            || event.response_type & 0x80 != 0 {
+            return None;
+        }
+        let index = self.pending.iter().position(|probe| probe.gesture as u16 == event.sequence)?;
+        self.pending.remove(index)?.finish(event.time, Instant::now())
+    }
+}
+
 fn string(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_clock_wraps_but_old_or_future_shortcuts_cannot_reenter() {
+        let sent = Instant::now();
+        let probe = |event_ms| Probe { generation: 7, gesture: 21, event_ms, sent };
+        let received = sent + Duration::from_millis(1);
+        let press = probe(u32::MAX - 2).finish(2, received).unwrap();
+        assert_eq!(press.earliest, sent - Duration::from_millis(6));
+        assert_eq!(press.latest, sent - Duration::from_millis(3));
+        assert!(probe(3).finish(2, received).is_none());
+        assert!(probe(9).finish(710, received).is_none());
+        assert!(probe(9).finish(10, sent + Duration::from_secs(1)).is_none());
+    }
 }

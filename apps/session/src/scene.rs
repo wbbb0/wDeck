@@ -150,11 +150,7 @@ impl FocusGuard {
             return None;
         }
         self.cancel();
-        focus.retire_input();
-        // Retire delayed platform failures as well as delayed input acks.
-        // The pause sends no focus command, so the next real request will
-        // simply advance past this unused compositor generation.
-        focus.compositor += 2;
+        focus.suspend_for_menu();
         focus.target = None;
         focus.phase = Phase::Idle;
         focus.since = None;
@@ -607,14 +603,8 @@ impl Core {
             return Ok(());
         };
         self.cancel_launch_intent();
-        // A passive toast shares the app's focus. Remove it before following
-        // a dialog instead of sending a new layer request to the old parent.
-        if scene.layer.as_ref().is_some_and(|l| l.passive())
-            || self.focus.overlay.as_ref().is_some_and(|l| l.passive())
-        {
-            if self.notice.is_some() || self.deferred_toast.is_some() {
-                self.hide_toast()?;
-            }
+        // Detach the old parent without cancelling the banner or restarting its clock.
+        if scene.layer.as_ref().is_some_and(|l| l.passive()) {
             scene.layer = None;
         }
         if let Some(w) = self
@@ -908,7 +898,7 @@ impl Core {
     pub(super) fn ready_window(&mut self) -> Result<()> {
         self.ready_keyboard()?;
         if self.waiting.is_none()
-            && (self.deferred_toast.is_some() || self.volume_needs_passive_shell())
+            && (self.overlays.wants_shell(self.focus.epoch) || self.volume_needs_passive_shell())
             && self.focus.confirmed
             && self.focus.overlay.is_none()
         {
@@ -938,8 +928,13 @@ impl Core {
             self.switcher_over(&id)
         } else if role == Role::Shell && !passive {
             // The cold host acquires a fresh epoch once its window exists.
-            // Carry a reader only through that exact pending acquisition.
-            if let Some(reader) = self.pages.take_reader(self.focus.epoch) {
+            // Only that exact acquisition can carry the original press.
+            if let Some(notice) = self.take_promotion(self.focus.epoch) {
+                if !self.promotion_valid(&notice) {
+                    return self.resume_committed_source();
+                }
+                self.promote_banner(notice)
+            } else if let Some(reader) = self.pages.take_reader(self.focus.epoch) {
                 self.open_reader(reader)
             } else {
                 self.layer(role, false)
@@ -1096,7 +1091,7 @@ impl Core {
                     if !owns_scene(&self.ui, &self.tasks, &scene, &self.tasks.windows) {
                         self.recover_scene(scene)?;
                     } else if self.focus.phase == Phase::Idle
-                        && scene.layer.is_none()
+                        && scene.layer.as_ref().is_none_or(Layer::passthrough)
                         && scene.base.role.is_none()
                         && self.focus.closing == Some(scene.base.window)
                         && self
@@ -1115,15 +1110,10 @@ impl Core {
                 generation: compositor_generation,
                 window,
             } => {
-                if let Some(show) = self.focus.ack_banner(compositor_generation, window) {
+                if self.focus.ack_banner(compositor_generation, window).is_some() {
                     self.keyboard_ack(compositor_generation)?;
-                    if show {
-                        if let Some(t) = self.deferred_toast.take() {
-                            self.publish_toast(t)?;
-                        }
-                        self.render_volume_indicator();
-                        self.hide_unused_passive_shell()?;
-                    }
+                    self.render_volume_indicator();
+                    self.sync_overlays()?;
                     return Ok(());
                 }
                 if let Some(output) = self.focus.ack_window(compositor_generation, window) {
@@ -1222,9 +1212,7 @@ impl Core {
                 if let Some(cleanup) = self.focus.reject_banner(generation) {
                     self.reset_keyboard(false);
                     self.cancel_passive_volume_indicator();
-                    if self.notice.is_some() || self.deferred_toast.is_some() {
-                        self.hide_toast()?;
-                    }
+                    self.overlay_rejected()?;
                     if let Some(layer) = cleanup {
                         if let Some(command) = self.focus.banner(layer.window, false) {
                             self.send_x(command)?;
@@ -1263,6 +1251,7 @@ impl Core {
             X::ExternalFocus { window } if self.monitor.seat.accepts_input() => {
                 self.external_focus(window)?
             }
+            X::Sidebar(edge) => self.x_sidebar(edge)?,
             X::Shortcut(_)
                 if !self.monitor.seat.accepts_input()
                     || !self.monitor.interactive(self.managed) => {}
@@ -1274,7 +1263,9 @@ impl Core {
             X::Shortcut(action) => {
                 // X11 can report the new focus just before the output thread
                 // acknowledges it. Carry one global gesture over this gap.
-                self.monitor.pending_shortcut = Some((self.focus.epoch, action, Instant::now()));
+                self.monitor.pending_shortcut = Some((
+                    self.focus.epoch, overlay::Pending::Shortcut(action), Instant::now(),
+                ));
             }
             X::Error(message) if self.monitor.errors.insert("x11") => {
                 eprintln!("X11: {message}");
@@ -1294,20 +1285,13 @@ impl Core {
             return Ok(());
         }
         match action {
-            Shortcut::Quick => self.toggle(Role::Shell),
+            Shortcut::Quick => Ok(()), // only a timestamped X::Sidebar can act
             Shortcut::Switcher => self.home_shortcut(),
             Shortcut::Home => self.show_home(),
             Shortcut::Previous => self.previous(),
         }
     }
     pub(super) fn home_shortcut(&mut self) -> Result<()> {
-        if let Some(n) = self
-            .notice
-            .clone()
-            .filter(|n| n.visible_until > Instant::now())
-        {
-            return self.open_notice(&n.id, n.generation);
-        }
         self.toggle(Role::Switcher)
     }
     fn mapped_action(&mut self, action: wdeck_input::SystemAction) -> Result<()> {
@@ -1317,7 +1301,7 @@ impl Core {
             Action::Home => self.show_home(),
             Action::Previous => self.previous(),
             Action::Switcher => self.toggle(Role::Switcher),
-            Action::Sidebar => self.toggle(Role::Shell),
+            Action::Sidebar => Ok(()), // side effects require SidebarGesture evidence
             // Only open the menu. Selection and confirmation still belong to the shell.
             Action::PowerMenu => self.chassis(hardware::Button::Power),
             Action::VolumeUp => self.chassis(hardware::Button::Up),
@@ -1375,6 +1359,9 @@ impl Core {
         let seat_active = self.monitor.seat.accepts_input();
         if seat_active {
             self.idle_input(&ev)?;
+        }
+        if let InputEvent::SidebarGesture { press, fn_held } = ev {
+            return self.sidebar_gesture(press, fn_held);
         }
         let interactive =
             seat_active && self.control.leaving.is_none() && self.monitor.interactive(self.managed);
@@ -1463,8 +1450,8 @@ impl Core {
             } if generation == self.focus.epoch
                 && (self.focus.confirmed || self.focus_guard.menu_active(generation)) =>
             {
+                // Legacy workers provide no press time. Retain only diagnostics.
                 self.monitor.route.quick_edge(fn_held);
-                self.toggle(Role::Shell)?
             }
             InputEvent::Home { generation, action }
                 if generation == self.focus.epoch
@@ -1474,9 +1461,6 @@ impl Core {
                     HomeAction::ToggleSwitcher => self.toggle(Role::Switcher)?,
                     HomeAction::ShowHome => self.show_home()?,
                     HomeAction::PreviousTask => self.previous()?,
-                    HomeAction::OpenNotice { id, generation } => {
-                        self.open_notice(&id, generation)?
-                    }
                 }
             }
             InputEvent::Routed {
@@ -1718,6 +1702,7 @@ impl Core {
         }
         self.keyboard_focus(&s)?;
         self.update_performance()?;
+        self.sync_hud_host()?;
         if let Some((epoch, close)) = self.control.close_after_focus.take() {
             if epoch == generation && self.focus.epoch == generation {
                 self.send_close(close, true)?;
@@ -1726,9 +1711,12 @@ impl Core {
         if let Some((epoch, action, at)) = self.monitor.pending_shortcut.take() {
             if epoch == generation
                 && self.focus.epoch == generation
-                && at.elapsed() < Duration::from_millis(700)
+                && at.elapsed() <= Duration::from_millis(700)
             {
-                self.shortcut(action)?;
+                match action {
+                    overlay::Pending::Shortcut(action) => self.shortcut(action)?,
+                    overlay::Pending::Sidebar(press) => self.execute_sidebar(press)?,
+                }
             }
         }
         self.refresh_volume_surface()?;
@@ -1754,34 +1742,17 @@ impl Core {
         let generation = self.focus.epoch;
         let retained = s.switcher().is_some()
             && self.focus.current.as_ref().and_then(Scene::switcher) == s.switcher();
-        let same_sidebar = retained
-            && s.sidebar_over_switcher()
-            && self
-                .focus
-                .current
-                .as_ref()
-                .is_some_and(Scene::sidebar_over_switcher);
-        // Prepare the document before the active frame. Keep the compact
-        // banner painted until the same window owns focus.
-        let popup = self.pages.take_reader(generation).filter(|reader| {
-            owner.role == Some(Role::Shell)
-                && !self.control.power_menu
-                && match reader {
-                    pages::Reader::Banner { id, generation } => self.notices.active(id, *generation),
-                    pages::Reader::Warnings => true,
-                }
-        });
-        let expanding = popup.is_some();
-        if expanding {
-            self.open_shelf(popup)?;
+        let same_sidebar = owner.role == Some(Role::Shell)
+            && self.focus.current.as_ref().is_some_and(|old|
+                old.owner().role == Some(Role::Shell) && old.base == s.base);
+        let promotion = self.take_promotion(generation);
+        if promotion.as_ref().is_some_and(|n|
+            owner.role != Some(Role::Shell) || !self.promotion_valid(n)) {
+            return self.abort_frame();
         }
-        if !s.layer.as_ref().is_some_and(|l| l.passive()) {
-            self.notice = None;
-            if !expanding {
-                self.ui.emit(Role::Shell, Event::Toast(None));
-            }
-            self.send_input(Input::SetNotice(None))?;
-        }
+        // The warning reader is independent from banner promotion.
+        let popup = self.pages.take_reader(generation)
+            .filter(|_| owner.role == Some(Role::Shell) && !self.control.power_menu);
         // Both hosts receive the status before the first active sidebar frame.
         if owner.role == Some(Role::Shell) || self.status.play_minutes.is_some() {
             self.status();
@@ -1816,7 +1787,7 @@ impl Core {
                     active,
                     visible: active
                         || Some(role) == s.base.role
-                        || role == Role::Shell && s.keyboard_host().is_some(),
+                        || s.layer.as_ref().is_some_and(|layer| layer.host() == role),
                     task,
                 },
             );
@@ -1827,13 +1798,7 @@ impl Core {
             count: 0,
             editor: None,
         })?;
-        if s.layer.as_ref().is_some_and(|l| l.passive()) {
-            if let Some(t) = self.deferred_toast.take() {
-                self.publish_toast(t)?;
-            }
-        } else {
-            self.deferred_toast = None;
-        }
+        self.sync_hud_host()?;
         match owner.role {
             Some(Role::Home) => {
                 self.present_home_page()?;
@@ -1849,21 +1814,26 @@ impl Core {
                     .emit(Role::Files, Event::FileAction(FileActionEvent::Available));
                 self.show_file_requests();
             }
-            Some(Role::Shell) if expanding => {
-                self.ui.emit(Role::Shell, Event::Toast(None));
-            }
             Some(Role::Shell) => {
-                self.emit_page(
-                    Role::Shell,
-                    Event::Tabs {
-                        tab: self.pages.shelf,
-                    },
-                );
-                if same_sidebar && self.pages.view(Role::Shell).is_some() {
-                    self.render_page(Role::Shell)?;
+                if let Some(n) = promotion {
+                    self.open_notice_in_shelf(&n.id, n.generation)?;
+                } else if popup.is_some() {
+                    self.open_shelf(popup)?;
                 } else {
-                    self.open_shelf(None)?;
+                    self.emit_page(Role::Shell, Event::Tabs { tab: self.pages.shelf });
+                    if same_sidebar && self.pages.view(Role::Shell).is_some() {
+                        self.render_page(Role::Shell)?;
+                        // An unchanged document can be coalesced even though
+                        // the new host has not seen this sidebar yet.
+                        if self.ui.content(self.focus.page_host(Role::Shell)) == Some(0) {
+                            self.replay(Role::Shell);
+                        }
+                    } else {
+                        self.open_shelf(None)?;
+                    }
                 }
+                // Deliver the destination while the banner is still painted.
+                self.stage_sidebar_banner()?;
                 if s.sidebar_over_switcher() {
                     self.cards();
                     self.sample_memory(true);
@@ -1994,19 +1964,18 @@ impl Core {
             return Ok(());
         }
         if role.is_layer() {
+            self.overlay_disconnected(role, epoch)?;
             if role == Role::Shell {
                 self.focus.forget_passive_shell();
                 self.cancel_passive_volume_indicator();
-                if self.notice.take().is_some() {
-                    self.send_input(Input::SetNotice(None))?;
-                }
-                self.deferred_toast = None;
             }
             if failed_frame {
                 return self.abort_frame();
             }
             if waiting.is_some() || owns_input {
                 self.resume()?;
+            } else if role == Role::Shell {
+                self.sync_overlays()?;
             }
         } else if failed_frame {
             self.abort_frame()?;

@@ -798,7 +798,6 @@ impl Core {
         db::set(&self.db, "theme", &theme)?;
         self.theme = theme;
         self.ui.broadcast(Event::Theme(self.theme.clone()));
-        self.send_input(Input::SetQuiet(self.theme.quiet))?;
         if self.theme.quiet {
             self.hide_toast()?;
         }

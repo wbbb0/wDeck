@@ -13,57 +13,58 @@ fn default_pause_field(mode: PauseMode) -> Field {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum QuickControl {
+pub(super) enum Setting {
     Wifi,
     Bluetooth,
     Quiet,
     Mute,
     Light,
     Reduced,
-    Keyboard,
     AutoKeyboard,
     DebugDark,
     Hud,
 }
 
-impl QuickControl {
-    pub(super) const ALL: [Self; 10] = [
-        Self::Wifi,
-        Self::Bluetooth,
-        Self::Quiet,
-        Self::Mute,
-        Self::Light,
-        Self::Reduced,
-        Self::Keyboard,
-        Self::AutoKeyboard,
-        Self::DebugDark,
-        Self::Hud,
-    ];
-
-    pub(super) fn definition(self) -> (&'static str, &'static str, &'static str, &'static str) {
+impl Setting {
+    pub(super) fn key(self) -> &'static str {
         match self {
-            Self::Wifi => ("quick.wifi", "Wi-Fi", "wifi", "wifi"),
-            Self::Bluetooth => ("quick.bluetooth", "蓝牙", "bluetooth", "bluetooth"),
-            Self::Quiet => ("quiet", "免打扰", "bell", ""),
-            Self::Mute => ("quick.mute", "静音", "volume", "audio"),
-            Self::Hud => ("quick.hud", "性能显示", "gamepad", "hud"),
-            Self::Light => ("quick.light", "浅色模式", "palette", ""),
-            Self::Keyboard => ("quick.keyboard", "触摸键盘", "keyboard", ""),
-            Self::AutoKeyboard => ("quick.auto_keyboard", "自动弹出键盘", "edit", ""),
-            Self::DebugDark => (
-                crate::workers::debug_dark::KEY,
-                "插电调试暗屏",
-                "hidden",
-                "",
-            ),
-            Self::Reduced => ("reduced", "减少动态效果", "quick", ""),
+            Self::Wifi => "wifi",
+            Self::Bluetooth => "bluetooth",
+            Self::Quiet => "quiet",
+            Self::Mute => "device.audio.output.mute",
+            Self::Hud => "hud",
+            Self::Light => "light",
+            Self::AutoKeyboard => "keyboard.auto",
+            Self::DebugDark => crate::workers::debug_dark::SETTING,
+            Self::Reduced => "reduced",
         }
     }
 
-    pub(super) fn for_key(key: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|control| control.definition().0 == key)
+    fn presentation(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Wifi => ("Wi-Fi", "wifi"),
+            Self::Bluetooth => ("蓝牙", "bluetooth"),
+            Self::Quiet => ("免打扰", "bell"),
+            Self::Mute => ("静音", "volume"),
+            Self::Hud => ("性能浮层", "gamepad"),
+            Self::Light => ("浅色模式", "palette"),
+            Self::AutoKeyboard => ("自动弹出键盘", "edit"),
+            Self::DebugDark => ("插电调试暗屏", "hidden"),
+            Self::Reduced => ("减少动态效果", "quick"),
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        self.presentation().0
+    }
+
+    pub(super) fn field(self) -> Field {
+        self.field_as(self.key())
+    }
+
+    pub(super) fn field_as(self, key: impl Into<String>) -> Field {
+        let (label, glyph) = self.presentation();
+        Field::new(key, label).glyph(glyph)
     }
 
     fn state_label(self, state: Option<bool>) -> &'static str {
@@ -77,6 +78,56 @@ impl QuickControl {
 
     fn radio(self) -> bool {
         matches!(self, Self::Wifi | Self::Bluetooth)
+    }
+}
+
+// The saved layout and the Shell protocol use these IDs. A setting keeps
+// its own identity even when its card is hidden or retired.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct QuickControl {
+    pub(super) key: &'static str,
+    pub(super) setting: Setting,
+}
+
+impl QuickControl {
+    pub(super) const ALL: [Self; 9] = [
+        Self::new("quick.wifi", Setting::Wifi),
+        Self::new("quick.bluetooth", Setting::Bluetooth),
+        Self::new("quiet", Setting::Quiet),
+        Self::new("quick.mute", Setting::Mute),
+        Self::new("quick.light", Setting::Light),
+        Self::new("reduced", Setting::Reduced),
+        Self::new("quick.auto_keyboard", Setting::AutoKeyboard),
+        Self::new("sidebar.debug-dark", Setting::DebugDark),
+        Self::new("quick.hud", Setting::Hud),
+    ];
+
+    const fn new(key: &'static str, setting: Setting) -> Self {
+        Self { key, setting }
+    }
+
+    pub(super) fn for_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|control| control.key == key)
+    }
+
+    pub(super) fn supported(self, debug_dark: bool) -> bool {
+        self.setting != Setting::DebugDark || debug_dark
+    }
+
+    pub(super) fn device_section(self) -> Option<&'static str> {
+        match self.setting {
+            Setting::Wifi | Setting::Bluetooth => Some(self.setting.key()),
+            Setting::Mute => Some("audio"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn details(self) -> &'static str {
+        if self.setting == Setting::Hud {
+            self.setting.key()
+        } else {
+            self.device_section().unwrap_or_default()
+        }
     }
 }
 
@@ -115,102 +166,163 @@ fn power_label(key: &str) -> &'static str {
     }
 }
 impl Core {
-    pub(super) fn system_page(&self, active: SettingsCategory) -> Result<Page> {
+    // Device categories are populated only from their own scoped reply.
+    // Instant previews never need to enumerate hardware or mint permissions.
+    fn settings_menu(&self, active: SettingsCategory) -> SettingsPage {
+        // Sliders send frequent replies. Carry the rail, never a copy of
+        // unrelated settings or stale hardware values, on these two pages.
+        let device = matches!(active, SettingsCategory::Display | SettingsCategory::Audio);
+        let categories = SettingsCategory::ALL
+            .into_iter()
+            .filter(|&id| self.supports_category(id))
+            .map(|id| {
+                (
+                    id,
+                    if device {
+                        Vec::new()
+                    } else {
+                        self.settings_fields(id)
+                    },
+                )
+            })
+            .collect();
+        SettingsPage { active, categories }
+    }
+
+    pub(super) fn supports_category(&self, category: SettingsCategory) -> bool {
+        category != SettingsCategory::Developer || self.control.debug_dark.supported()
+    }
+
+    fn settings_fields(&self, category: SettingsCategory) -> Vec<Field> {
         use SettingsCategory::*;
-        let categories = vec![
-            (
-                Network,
-                vec![
-                    Field::new("wifi", "Wi-Fi").glyph("wifi").value(
-                        self.control
-                            .snapshot
-                            .wifi_name
-                            .as_deref()
-                            .unwrap_or(QuickControl::Wifi.state_label(self.status.wifi)),
-                    ),
-                    Field::new("bluetooth", "蓝牙")
-                        .glyph("bluetooth")
-                        .value(QuickControl::Bluetooth.state_label(self.status.bluetooth)),
-                    Field::new("proxy", "网络代理").glyph("settings"),
-                ],
-            ),
-            (
-                Display,
-                vec![
-                    Field::new("display", "显示与亮度").glyph("sun"),
-                    Field::new("audio", "声音与输出设备").glyph("volume"),
-                ],
-            ),
-            (
-                Input,
-                vec![
-                    Field::new("sensitivity", "摇杆鼠标灵敏度").glyph("gamepad"),
-                    Field::new("double", "双击 Home 切换应用")
-                        .toggle(db::preference(&self.db, "double_home")?.unwrap_or(true)),
-                    Field::new("layouts", "按键布局与操作预设").glyph("gamepad"),
-                ],
-            ),
-            (
-                Power,
-                vec![
-                    Field::new("battery", "电池与供电")
+        match category {
+            Network => vec![
+                Setting::Wifi.field().value(
+                    self.control
+                        .snapshot
+                        .wifi_name
+                        .as_deref()
+                        .unwrap_or(Setting::Wifi.state_label(self.status.wifi)),
+                ),
+                Setting::Bluetooth
+                    .field()
+                    .value(Setting::Bluetooth.state_label(self.status.bluetooth)),
+                Field::new("proxy", "网络代理").glyph("settings"),
+            ],
+            Display | Audio => Vec::new(),
+            Input => {
+                let mut input = vec![
+                    Field::new("layouts", "按键布局管理")
+                        .glyph("gamepad")
+                        .section("手柄"),
+                    Field::new("sensitivity", "摇杆鼠标速度").glyph("gamepad"),
+                    Field::new("double", "双击 Home 返回上一应用").toggle(self.control.double_home),
+                ];
+                keyboard_fields(
+                    &mut input,
+                    &self.control.keyboard,
+                    self.ui.window(Role::Bottom).is_some(),
+                );
+                input
+            }
+            Power => {
+                let mut power = vec![
+                    Field::new("battery", "电池信息")
                         .value(&self.status.battery)
                         .glyph("power"),
                     Field::new(
                         "idle",
-                        if !crate::idle::controls_display() {
-                            "电源与睡眠"
-                        } else if self.startup_supported() {
-                            "启动、熄屏与睡眠"
-                        } else {
+                        if crate::idle::controls_display() {
                             "熄屏与睡眠"
+                        } else {
+                            "自动睡眠"
                         },
                     )
                     .glyph("power"),
-                    Field::new("power", "电源选项").glyph("power"),
-                ],
-            ),
-            (
-                Storage,
-                vec![
-                    Field::new("storage", "游戏库与存档").glyph("folder"),
-                    Field::new("hidden", "隐藏的游戏").glyph("hidden"),
-                ],
-            ),
-            (
-                Appearance,
-                vec![
-                    Field::new("quiet", "免打扰")
-                        .glyph("bell")
-                        .note("不弹出横幅，通知仍保留在侧边栏")
-                        .toggle(self.theme.quiet),
-                    Field::new("notify", "系统通知")
-                        .value(if self.notices.owned() {
-                            "已接管"
-                        } else {
-                            "仅 wDeck 通知"
-                        })
-                        .readonly(),
-                    Field::new("theme", "主题与高亮色")
-                        .glyph("palette")
-                        .value(if self.theme.light { "浅色" } else { "深色" }),
-                    Field::new("reduced", "减少动态效果").toggle(self.theme.reduced),
-                    Field::new("quick_layout", "控制中心布局").glyph("quick"),
-                    Field::new("hud", "性能显示").glyph("gamepad"),
-                ],
-            ),
-        ];
-        let fields = categories
+                ];
+                if self.startup_supported() {
+                    power.push(self.control.startup.field());
+                }
+                power.push(Field::new("power", "电源菜单").glyph("power"));
+                power
+            }
+            Storage => vec![
+                default_pause_field(self.pause_default()).section("后台运行"),
+                Field::new("storage", "游戏库管理")
+                    .glyph("folder")
+                    .section("游戏库")
+                    .note("安装位置、Steam 扫描、存档目录"),
+                Field::new("hidden", "已隐藏的游戏").glyph("hidden"),
+            ],
+            Appearance => vec![
+                Field::new("theme", "主题")
+                    .glyph("palette")
+                    .section("外观")
+                    .value(if self.theme.light { "浅色" } else { "深色" }),
+                Setting::Reduced.field().toggle(self.theme.reduced),
+                Field::new("quick_layout", "控制中心布局").glyph("quick"),
+                Setting::Quiet
+                    .field()
+                    .note("不弹出横幅，通知仍保留在侧边栏")
+                    .toggle(self.theme.quiet)
+                    .section("通知"),
+                Field::new("notify", "通知来源")
+                    .value(if self.notices.owned() {
+                        "wDeck 和其他应用"
+                    } else {
+                        "仅 wDeck"
+                    })
+                    .readonly(),
+            ],
+            Developer => vec![self.control.debug_dark.field(Setting::DebugDark.field())],
+        }
+    }
+
+    pub(super) fn system_page(&self, active: SettingsCategory) -> Result<Page> {
+        let settings = self.settings_menu(active);
+        let fields = settings
+            .categories
             .iter()
             .find(|(id, _)| *id == active)
             .map(|(_, fields)| fields.clone())
-            .unwrap_or_default();
-        let mut page = Page::new(format!("settings.{}", active.id()), "系统设置").fields(fields);
-        page.settings = Some(SettingsPage { active, categories });
+            .filter(|fields| !fields.is_empty())
+            .context("unavailable settings category")?;
+        let mut page = Page::new(active.page_id(), "系统设置").fields(fields);
+        page.settings = Some(settings);
         Ok(page)
     }
+
+    pub(super) fn project_device_category(&self, view: &View, page: &mut Page) {
+        let Some(active) = settings_navigation::device_category(view) else {
+            return;
+        };
+        if page.dialog() {
+            return;
+        }
+        if page.settings.is_none() {
+            if page.id == "busy" || page.id == "device.error" {
+                page.error = if page.note.is_empty() {
+                    page.title.clone()
+                } else {
+                    std::mem::take(&mut page.note)
+                };
+            }
+            page.id = active.page_id();
+            page.title = "系统设置".into();
+            page.settings = Some(self.settings_menu(active));
+        }
+        if active == SettingsCategory::Display {
+            // A timeout edit replaces rows at the end. Keep the HUD entry last.
+            page.fields.retain(|f| f.key != "hud");
+            if let Some(field) = page.fields.first_mut() {
+                field.section = "屏幕".into();
+            }
+            page.push(Setting::Hud.field().section("屏幕内容"));
+        }
+    }
+
     pub(super) fn theme_page(&self) -> Page {
-        let mut p = Page::new("appearance", "外观").style(Style::Appearance);
+        let mut p = Page::new("appearance", "主题").style(Style::Appearance);
         for (n, label) in [
             "青柠", "薄荷", "天蓝", "蓝色", "紫色", "玫红", "珊瑚", "琥珀",
         ]
@@ -231,29 +343,30 @@ impl Core {
                     .action(),
             );
         }
-        p.push(Field::new("reduced", "减少动画").toggle(self.theme.reduced));
         p
     }
     pub(super) fn storage_page(&self) -> Result<Page> {
         let root = db::library_root(&self.db, &self.paths)?;
-        Ok(Page::new("storage", "游戏与存储").fields([
-            default_pause_field(self.pause_default()),
-            Field::new("root", "游戏根目录")
-                .note(root.to_string_lossy().as_ref())
+        Ok(Page::new("storage", "游戏库管理").fields([
+            Field::new("root", "默认安装位置")
+                .note(format!(
+                    "{} · 只影响以后的安装，不移动已有游戏",
+                    root.display()
+                ))
+                .section("安装")
                 .glyph("folder"),
-            Field::new("open_root", "浏览游戏目录").glyph("folder"),
-            Field::new("backup", "本地存档备份")
-                .note(self.paths.saves.to_string_lossy().as_ref())
-                .glyph("folder"),
-            Field::new("prefixes", "独立前缀")
-                .note(self.paths.prefixes.to_string_lossy().as_ref())
-                .glyph("folder"),
-            Field::new("scan", "重新检查 Steam 安装")
+            Field::new("open_root", "打开游戏库文件夹").glyph("folder"),
+            Field::new("scan", "重新扫描 Steam 游戏")
                 .glyph("steam")
                 .note(self.monitor.catalog.status())
                 .off(self.monitor.catalog.busy()),
-            Field::new("hidden", "已隐藏的游戏")
-                .value(self.games.iter().filter(|g| g.hidden).count().to_string()),
+            Field::new("backup", "打开存档备份文件夹")
+                .section("本地数据")
+                .note(self.paths.saves.to_string_lossy().as_ref())
+                .glyph("folder"),
+            Field::new("prefixes", "打开 Proton 前缀文件夹")
+                .note(self.paths.prefixes.to_string_lossy().as_ref())
+                .glyph("folder"),
             Field::new("legacy", "未关联的本地数据").glyph("storage"),
         ]))
     }
@@ -307,7 +420,7 @@ impl Core {
             || self.archives.busy()
     }
     pub(super) fn power_page(&self) -> Page {
-        let mut p = Page::new("power", "电源选项").style(Style::Dialog);
+        let mut p = Page::new("power", "电源菜单").style(Style::Dialog);
         if self.managed {
             for k in power_keys(!wdeck_launcher::gamescope_x86()) {
                 p.push(Field::new(k, power_label(k)).action());
@@ -319,8 +432,9 @@ impl Core {
         p
     }
     pub(super) fn quick_disconnect_page(&self, control: QuickControl) -> Page {
-        let (key, name, _, _) = control.definition();
-        let consequence = if control == QuickControl::Wifi {
+        let key = control.key;
+        let name = control.setting.label();
+        let consequence = if control.setting == Setting::Wifi {
             "使用 Wi-Fi 的下载和远程连接会中断。"
         } else {
             "连接的蓝牙手柄、耳机和其他设备会断开。"
@@ -376,7 +490,7 @@ impl Core {
         let mut p = Page::new("controls", "控制中心").style(Style::ControlCenter);
         let s = &self.control.snapshot;
         for control in self.control.quick_layout.visible() {
-            if control != QuickControl::DebugDark || self.control.debug_dark.supported() {
+            if control.supported(self.control.debug_dark.supported()) {
                 p.push(self.quick_card(control));
             }
         }
@@ -424,31 +538,28 @@ impl Core {
 
     pub(super) fn quick_card(&self, control: QuickControl) -> Field {
         let s = &self.control.snapshot;
-        let (key, label, glyph, details) = control.definition();
-        let field = Field::new(key, label).glyph(glyph).details(details).span(1);
-        let (actual, can_write) = match control {
-            QuickControl::DebugDark => return self.control.debug_dark.card(field),
-            QuickControl::Wifi => (s.wifi, self.managed && s.wifi_switch),
-            QuickControl::Bluetooth => (s.bluetooth, self.managed && s.bluetooth_switch.is_some()),
-            QuickControl::Mute => (
+        let setting = control.setting;
+        let field = setting
+            .field_as(control.key)
+            .details(control.details())
+            .span(1);
+        let (actual, can_write) = match setting {
+            Setting::DebugDark => return self.control.debug_dark.field(field),
+            Setting::Wifi => (s.wifi, self.managed && s.wifi_switch),
+            Setting::Bluetooth => (s.bluetooth, self.managed && s.bluetooth_switch.is_some()),
+            Setting::Mute => (
                 s.output_volume.as_ref().map(|r| r.level.muted),
                 self.managed,
             ),
-            QuickControl::Quiet => (Some(self.theme.quiet), true),
-            QuickControl::Hud => (Some(self.hud_enabled()), true),
-            QuickControl::Light => (Some(self.theme.light), true),
-            QuickControl::Keyboard => {
-                return field.value("打开").unavailable_if(
-                    self.focus.page_host(Role::Shell) == Role::Switcher,
-                    "请先切换到应用",
-                )
-            }
-            QuickControl::AutoKeyboard => (Some(self.control.keyboard.auto), true),
-            QuickControl::Reduced => (Some(self.theme.reduced), true),
+            Setting::Quiet => (Some(self.theme.quiet), true),
+            Setting::Hud => (Some(self.hud_enabled()), true),
+            Setting::Light => (Some(self.theme.light), true),
+            Setting::AutoKeyboard => (Some(self.control.keyboard.auto), true),
+            Setting::Reduced => (Some(self.theme.reduced), true),
         };
-        let pending = self.pages.quick_toggles.get(&control);
+        let pending = self.pages.quick_toggles.get(&setting);
         let confirmed = pending.map(|(_, old, _)| *old).or(actual);
-        let state = control.state_label(confirmed);
+        let state = setting.state_label(confirmed);
         if let Some(on) = confirmed.filter(|_| can_write || pending.is_some()) {
             field
                 .toggle(on)
@@ -465,40 +576,35 @@ impl Core {
         control: QuickControl,
         value: &str,
     ) -> Result<()> {
-        if control == QuickControl::Hud {
-            if let Ok(enabled) = value.parse::<bool>() {
-                self.set_hud_enabled(enabled)?;
-                self.update_quick()?;
+        let Ok(on) = value.parse::<bool>() else {
+            return Ok(());
+        };
+        match control.setting {
+            Setting::Hud => {
+                self.set_hud_enabled(on)?;
+                self.update_quick()
             }
-            return Ok(());
-        }
-        if control == QuickControl::Keyboard {
-            return self.open_keyboard();
-        }
-        if control == QuickControl::AutoKeyboard {
-            if let Ok(enabled) = value.parse::<bool>() {
-                db::set(&self.db, "auto_keyboard", &enabled)?;
-                self.control.keyboard.auto = enabled;
-                self.status();
-                self.update_quick()?;
+            Setting::AutoKeyboard => self.set_keyboard_preference(control.setting.key(), value),
+            Setting::DebugDark => self.debug_dark_field(value),
+            Setting::Light if !on => self.set_appearance("dark", value),
+            Setting::Quiet | Setting::Reduced | Setting::Light => {
+                self.set_appearance(control.setting.key(), value)
             }
-            return Ok(());
+            Setting::Wifi | Setting::Bluetooth if !on => {
+                let adapter = self.control.snapshot.bluetooth_switch.clone();
+                self.push(role, View::QuickDisconnect { control, adapter })
+            }
+            Setting::Wifi | Setting::Bluetooth | Setting::Mute => {
+                self.request_quick_toggle(role, control, on)
+            }
         }
-        if value.is_empty() {
-            return Ok(());
-        }
-        if control.radio() && value == "false" {
-            let adapter = self.control.snapshot.bluetooth_switch.clone();
-            return self.push(role, View::QuickDisconnect { control, adapter });
-        }
-        self.request_quick_toggle(role, control, value == "true")
     }
 
     fn request_quick_toggle(&mut self, role: Role, control: QuickControl, on: bool) -> Result<()> {
         let Some(scope) = self.pages.scope(role).cloned() else {
             return Ok(());
         };
-        self.queue_toggle(control, on, scope)
+        self.queue_toggle(control.setting, on, scope)
     }
 
     pub(crate) fn toggle_game_mute(&mut self) -> Result<()> {
@@ -510,23 +616,23 @@ impl Core {
         };
         let on = !output.level.muted;
         let scope = self.focus.mapped_audio();
-        self.queue_toggle(QuickControl::Mute, on, scope)
+        self.queue_toggle(Setting::Mute, on, scope)
     }
 
-    fn queue_toggle(&mut self, control: QuickControl, on: bool, scope: audio::Scope) -> Result<()> {
-        if !self.managed || self.pages.quick_toggles.contains_key(&control) {
+    fn queue_toggle(&mut self, setting: Setting, on: bool, scope: audio::Scope) -> Result<()> {
+        if !self.managed || self.pages.quick_toggles.contains_key(&setting) {
             return Ok(());
         }
         let s = &self.control.snapshot;
-        let (target, actual) = match control {
-            QuickControl::Wifi if s.wifi_switch => (QuickTarget::Wifi, s.wifi),
-            QuickControl::Bluetooth => {
+        let (target, actual) = match setting {
+            Setting::Wifi if s.wifi_switch => (QuickTarget::Wifi, s.wifi),
+            Setting::Bluetooth => {
                 let Some(adapter) = &s.bluetooth_switch else {
                     return Ok(());
                 };
                 (QuickTarget::Bluetooth(adapter.clone()), s.bluetooth)
             }
-            QuickControl::Mute => {
+            Setting::Mute => {
                 let Some(output) = &s.output_volume else {
                     return Ok(());
                 };
@@ -549,7 +655,7 @@ impl Core {
         }) {
             self.pages
                 .quick_toggles
-                .insert(control, (ticket, actual, scope));
+                .insert(setting, (ticket, actual, scope));
             self.update_quick()?;
         } else {
             self.inform("设备正忙，请稍后重试");
@@ -562,17 +668,17 @@ impl Core {
         ticket: u64,
         result: std::result::Result<QuickReadback, wdeck_device::DeviceError>,
     ) -> Result<()> {
-        let Some((control, live)) =
+        let Some((setting, live)) =
             self.pages
                 .quick_toggles
                 .iter()
-                .find_map(|(control, (id, _, scope))| {
-                    (*id == ticket).then(|| (*control, scope.live()))
+                .find_map(|(setting, (id, _, scope))| {
+                    (*id == ticket).then(|| (*setting, scope.live()))
                 })
         else {
             return Ok(());
         };
-        self.pages.quick_toggles.remove(&control);
+        self.pages.quick_toggles.remove(&setting);
         match result {
             Ok(QuickReadback::Audio(audio)) => {
                 self.control.snapshot.merge_audio(audio);
@@ -584,7 +690,7 @@ impl Core {
                 // A completed write can update shared status, but must not
                 // replace a menu or restart a newly opened card's discovery.
                 if live
-                    && self.pages.expanded_control() == Some(control)
+                    && self.pages.expanded_control().map(|c| c.setting) == Some(setting)
                     && self
                         .pages
                         .permits
@@ -598,7 +704,7 @@ impl Core {
                     return self.render_page(Role::Shell);
                 }
             }
-            Err(error) => self.inform(format!("{}未调整，{error}", control.definition().1)),
+            Err(error) => self.inform(format!("{}未调整，{error}", setting.label())),
         }
         self.update_quick()
     }
@@ -670,7 +776,19 @@ impl Core {
                 return self.push(r, View::QuickLayout)
             }
             (View::QuickLayout, _) => return self.quick_layout_field(r, key, &value),
-            (View::System(SettingsCategory::Appearance), "hud") => return self.push(r, View::Hud),
+            (View::System(SettingsCategory::Power), "startup.default") if r == SETTINGS => {
+                return self.set_startup(r, &value);
+            }
+            (View::System(SettingsCategory::Developer), crate::workers::debug_dark::SETTING)
+                if r == SETTINGS =>
+            {
+                return self.debug_dark_field(&value);
+            }
+            (View::System(SettingsCategory::Input), "keyboard.auto" | "keyboard.bottom")
+                if r == SETTINGS =>
+            {
+                return self.set_keyboard_preference(key, &value);
+            }
             (View::Hud | View::HudEditor, _) if r == SETTINGS => {
                 return self.hud_field(key, &value)
             }
@@ -690,34 +808,27 @@ impl Core {
             (_, "battery") => return self.push(r, View::Device("power".into())),
             (_, "theme") => return self.push(r, View::Theme),
             (_, "storage") => return self.open(r, Route::Storage),
-            (View::Storage | View::System(SettingsCategory::Storage), "hidden") => {
+            (View::System(SettingsCategory::Storage), "hidden") => {
                 return self.open(r, Route::Hidden)
             }
             (_, "power") => return self.push(r, View::Power),
             (_, "cancel") => return self.pop(r),
-            (_, "double") => {
-                let on = value == "true";
+            (View::System(SettingsCategory::Input), "double") => {
+                let on = value.parse()?;
                 db::set(&self.db, "double_home", &on)?;
+                self.control.double_home = on;
                 self.send_input(Input::SetDoubleClick(on))?;
             }
-            _ if key.starts_with("tint:")
-                || matches!(key, "quiet" | "light" | "dark" | "reduced" | "quick.light") =>
-            {
-                let mut theme = self.theme.clone();
-                match key {
-                    "quiet" => theme.quiet = value == "true",
-                    "reduced" => theme.reduced = value == "true",
-                    "quick.light" => theme.light = value == "true",
-                    "light" | "dark" => theme.light = key == "light",
-                    _ => theme.accent = key[5..].parse::<u8>()?.min(7),
-                }
-                return self.apply_theme(theme);
+            (View::System(SettingsCategory::Appearance), "quiet" | "reduced")
+            | (View::Theme, "light" | "dark") => return self.set_appearance(key, &value),
+            (View::Theme, tint) if tint.starts_with("tint:") => {
+                return self.set_appearance(key, &value);
             }
             (View::Storage, "root") => {
                 let path = db::library_root(&self.db, &self.paths)?;
                 return self.request_file_pick(r, crate::file_requests::Step::Root, path);
             }
-            (View::Storage, "game-pause") => {
+            (View::System(SettingsCategory::Storage), "game-pause") if r == SETTINGS => {
                 self.set_pause_default(if value.parse()? {
                     PauseMode::Auto
                 } else {
@@ -759,7 +870,7 @@ impl Core {
             (View::Power, _) => return self.push(r, View::Confirm(key.into())),
             (View::QuickDisconnect { control, adapter }, "yes") => {
                 self.pop(r)?;
-                if *control == QuickControl::Bluetooth
+                if control.setting == Setting::Bluetooth
                     && (adapter.is_none() || adapter != &self.control.snapshot.bluetooth_switch)
                 {
                     self.inform("蓝牙适配器已更换，请重新选择");
@@ -777,12 +888,7 @@ impl Core {
             (View::Shelf(ShelfTab::Controls), "brightness") => {
                 return self.request_main_brightness(value.parse()?);
             }
-            (View::Shelf(ShelfTab::Controls), crate::workers::debug_dark::KEY)
-                if r == Role::Shell =>
-            {
-                return self.debug_dark_field(&value);
-            }
-            (View::Shelf(ShelfTab::Controls), key) => {
+            (View::Shelf(ShelfTab::Controls), key) if r == Role::Shell => {
                 if let Some(control) = QuickControl::for_key(key) {
                     return self.quick_action(r, control, &value);
                 }
@@ -810,6 +916,41 @@ impl Core {
         }
         self.render_page(r)
     }
+    fn set_appearance(&mut self, key: &str, value: &str) -> Result<()> {
+        let mut theme = self.theme.clone();
+        match key {
+            "quiet" => theme.quiet = value.parse()?,
+            "reduced" => theme.reduced = value.parse()?,
+            "light" | "dark" => theme.light = key == "light",
+            _ if key.starts_with("tint:") => theme.accent = key[5..].parse::<u8>()?.min(7),
+            _ => return Ok(()),
+        }
+        self.apply_theme(theme)
+    }
+
+    fn set_keyboard_preference(&mut self, key: &str, value: &str) -> Result<()> {
+        let enabled = value.parse()?;
+        let keyboard = &mut self.control.keyboard;
+        let (preference, target) = match key {
+            "keyboard.auto" => ("auto_keyboard", &mut keyboard.auto),
+            "keyboard.bottom" if !keyboard.auto && self.ui.window(Role::Bottom).is_some() => {
+                ("bottom_keyboard", &mut keyboard.bottom)
+            }
+            _ => return Ok(()),
+        };
+        db::set(&self.db, preference, &enabled)?;
+        *target = enabled;
+        self.status();
+        self.refresh_shared_settings()
+    }
+
+    pub(crate) fn refresh_shared_settings(&mut self) -> Result<()> {
+        if self.pages.projects_shared_settings() {
+            self.render_page(SETTINGS)?;
+        }
+        self.update_quick()
+    }
+
     pub(crate) fn apply_theme(&mut self, theme: Theme) -> Result<()> {
         db::set(&self.db, "theme", &theme)?;
         self.theme = theme;
@@ -817,12 +958,7 @@ impl Core {
         if self.theme.quiet {
             self.hide_toast()?;
         }
-        // The broadcast updates the palette, not the values or revisions
-        // of toggle fields. Keep both page grants in sync even for shortcuts.
-        if self.pages.projects_shared_settings() {
-            self.render_page(SETTINGS)?;
-        }
-        self.update_quick()
+        self.refresh_shared_settings()
     }
 
     pub(crate) fn step_main_brightness(&mut self, up: bool) -> Result<()> {
@@ -1071,12 +1207,12 @@ mod tests {
 
     #[test]
     fn unavailable_radio_is_distinct_from_powered_off() {
-        for control in [QuickControl::Wifi, QuickControl::Bluetooth] {
+        for control in [Setting::Wifi, Setting::Bluetooth] {
             assert_eq!(control.state_label(None), "状态未知");
             assert_eq!(control.state_label(Some(false)), "已关闭");
             assert_eq!(control.state_label(Some(true)), "已开启");
         }
-        assert_eq!(QuickControl::Mute.state_label(None), "设备详情");
+        assert_eq!(Setting::Mute.state_label(None), "设备详情");
     }
 
     #[test]

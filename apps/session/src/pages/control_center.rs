@@ -1,17 +1,18 @@
 //! The expanded control is still a scoped device page. Only its first row
 //! belongs to the control center. Menu, confirmation and worker ownership
 //! stay with their original services.
-use super::{system::QuickControl, *};
+use super::{
+    system::{QuickControl, Setting},
+    *,
+};
 use wdeck_protocol::HudLayout;
 
 impl QuickControl {
     pub(super) fn detail_view(self) -> Option<View> {
-        match self {
-            Self::Hud => Some(View::QuickHud),
-            Self::Wifi | Self::Bluetooth | Self::Mute => {
-                Some(View::Device(self.definition().3.into()))
-            }
-            _ => None,
+        if self.setting == Setting::Hud {
+            Some(View::QuickHud)
+        } else {
+            self.device_section().map(|id| View::Device(id.into()))
         }
     }
 }
@@ -22,17 +23,15 @@ impl Pages {
         else {
             return None;
         };
-        match view {
-            View::QuickHud => Some(QuickControl::Hud),
-            View::Device(section) => QuickControl::ALL
-                .into_iter()
-                .find(|card| !section.is_empty() && card.definition().3 == section.as_str()),
-            _ => None,
-        }
+        QuickControl::ALL.into_iter().find(|card| match view {
+            View::QuickHud => card.setting == Setting::Hud,
+            View::Device(section) => card.device_section() == Some(section.as_str()),
+            _ => false,
+        })
     }
 }
 
-fn project_card(page: &mut Page, header: Field, single_adapter: Option<&str>) {
+fn project_card(page: &mut Page, setting: Setting, header: Field, single_adapter: Option<&str>) {
     if page.dialog() {
         return;
     }
@@ -40,11 +39,13 @@ fn project_card(page: &mut Page, header: Field, single_adapter: Option<&str>) {
     // expose a second power/mute command for the same target.
     page.fields.retain(|f| {
         f.key != header.key
-            && !matches!(
-                f.key.as_str(),
-                "device.wifi.power" | "device.audio.output.mute"
-            )
-            && single_adapter.is_none_or(|id| f.key.strip_prefix("device.bt.power.") != Some(id))
+            && match setting {
+                Setting::Wifi => f.key != "device.wifi.power",
+                Setting::Mute => f.key != setting.key(),
+                Setting::Bluetooth => single_adapter
+                    .is_none_or(|id| f.key.strip_prefix("device.bt.power.") != Some(id)),
+                _ => true,
+            }
     });
     if page.id == "busy" && page.error.is_empty() {
         page.note.clone_from(&page.title);
@@ -67,6 +68,7 @@ impl Core {
         if let Some(card) = self.pages.expanded_control() {
             project_card(
                 page,
+                card.setting,
                 self.control_header(card),
                 self.control.snapshot.bluetooth_switch.as_deref(),
             );
@@ -75,7 +77,7 @@ impl Core {
 
     pub(super) fn hud_control_page(&self) -> Page {
         let current = self.hud_layout();
-        Page::new("controls.hud", "性能显示").fields(HudLayout::ALL.map(|layout| {
+        Page::new("controls.hud", Setting::Hud.label()).fields(HudLayout::ALL.map(|layout| {
             Field::choice_row(
                 format!("hud.layout.{}", layout.index()),
                 layout.label(),
@@ -123,7 +125,7 @@ mod tests {
     #[test]
     fn only_an_expanded_card_projects_a_header_and_its_menu_keeps_the_original_owner() {
         let mut pages = Pages::default();
-        let wifi = QuickControl::Wifi;
+        let wifi = QuickControl::for_key("quick.wifi").unwrap();
         let section = wifi.detail_view().unwrap();
         pages.stacks.insert(Role::Shell, vec![section.clone()]);
         assert_eq!(pages.expanded_control(), None);
@@ -139,7 +141,7 @@ mod tests {
             Field::new("device.wifi.scan", "扫描").action(),
         ]);
         for _ in 0..2 {
-            project_card(&mut page, header.clone(), None);
+            project_card(&mut page, wifi.setting, header.clone(), None);
             assert_eq!(page.style, Style::ControlDetail);
             assert_eq!(page.fields.len(), 2);
             assert_eq!(page.fields[0], header);
@@ -148,7 +150,7 @@ mod tests {
         }
         let mut menu = Page::new("device.wifi.network.ap.actions", "网络").style(Style::Menu);
         let original = menu.clone();
-        project_card(&mut menu, header, None);
+        project_card(&mut menu, wifi.setting, header, None);
         assert_eq!(menu, original);
         pages.stacks.get_mut(&Role::Shell).unwrap().pop();
         assert_eq!(pages.expanded_control(), None);
@@ -163,6 +165,7 @@ mod tests {
         ]);
         project_card(
             &mut audio,
+            Setting::Mute,
             Field::new("quick.mute", "静音").toggle(true),
             None,
         );
@@ -175,9 +178,17 @@ mod tests {
             Field::new("device.bt.power.two", "蓝牙").toggle(false),
         ]);
         let header = Field::new("quick.bluetooth", "蓝牙");
-        project_card(&mut devices, header.clone(), None);
+        project_card(&mut devices, Setting::Bluetooth, header.clone(), None);
         assert_eq!(devices.fields.len(), 3);
-        project_card(&mut devices, header, Some("one"));
+        project_card(
+            &mut devices,
+            Setting::Bluetooth,
+            header.clone(),
+            Some("gone"),
+        );
+        assert!(devices.field("device.bt.power.one").is_some());
+        assert!(devices.field("device.bt.power.two").is_some());
+        project_card(&mut devices, Setting::Bluetooth, header, Some("one"));
         assert!(devices.field("device.bt.power.one").is_none());
         assert!(devices.field("device.bt.power.two").is_some());
     }
@@ -240,17 +251,16 @@ mod tests {
 
     #[test]
     fn card_capabilities_are_not_inferred_from_toggle_state() {
-        for control in QuickControl::ALL {
-            assert_eq!(
-                control.detail_view().is_some(),
-                !control.definition().3.is_empty()
-            );
+        let mut settings = HashSet::new();
+        for card in QuickControl::ALL {
+            assert_eq!(QuickControl::for_key(card.key), Some(card));
+            assert!(settings.insert(card.setting));
+            assert_eq!(card.detail_view().is_some(), !card.details().is_empty());
         }
-        assert_eq!(QuickControl::Hud.detail_view(), Some(View::QuickHud));
-        assert_eq!(
-            QuickControl::Mute.detail_view(),
-            Some(View::Device("audio".into()))
-        );
-        assert_eq!(QuickControl::Keyboard.detail_view(), None);
+        let view = |key| QuickControl::for_key(key).unwrap().detail_view();
+        assert_eq!(view("quick.hud"), Some(View::QuickHud));
+        assert_eq!(view("quick.mute"), Some(View::Device("audio".into())));
+        assert_eq!(view("quick.auto_keyboard"), None);
+        assert_eq!(QuickControl::for_key("quick.keyboard"), None);
     }
 }

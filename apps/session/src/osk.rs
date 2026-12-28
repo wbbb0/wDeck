@@ -177,27 +177,6 @@ impl Core {
         kb.probe = probe;
         kb.dismiss(false);
     }
-    pub(super) fn open_keyboard(&mut self) -> Result<()> {
-        if self.focus.nested_sidebar() {
-            // The cards have no text target. Never send simulated keys to
-            // the application underneath this overlay.
-            return Ok(());
-        }
-        if self.control.keyboard.backdrop.is_some() {
-            return self.return_from_layer();
-        }
-        let Some(base) = self.focus.base().cloned() else {
-            return Ok(());
-        };
-        if base.task.starts_with("window:") {
-            self.inform("当前窗口不支持模拟输入");
-            return Ok(());
-        }
-        let window = base.window;
-        self.request_focus(Scene { base, layer: None })?;
-        self.control.keyboard.pending = Some((self.focus.epoch, window));
-        Ok(())
-    }
     pub(super) fn keyboard_focus(&mut self, scene: &Scene) -> Result<()> {
         if scene.keyboard_host().is_some() && self.control.keyboard.automatic {
             return self.recheck_keyboard_editor(scene);

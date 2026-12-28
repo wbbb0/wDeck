@@ -934,40 +934,56 @@ pub enum SettingsCategory {
     #[default]
     Network,
     Display,
+    Audio,
     Input,
     Power,
     Storage,
     Appearance,
+    Developer,
 }
 impl SettingsCategory {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Network,
         Self::Display,
+        Self::Audio,
         Self::Input,
         Self::Power,
         Self::Storage,
         Self::Appearance,
+        Self::Developer,
     ];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Network => "network",
             Self::Display => "display",
+            Self::Audio => "audio",
             Self::Input => "input",
             Self::Power => "power",
             Self::Storage => "storage",
             Self::Appearance => "appearance",
+            Self::Developer => "developer",
+        }
+    }
+
+    /// Previews and live device sheets share the same cursor bookmark.
+    pub fn page_id(self) -> String {
+        match self {
+            Self::Display | Self::Audio => format!("device.{}", self.id()),
+            _ => format!("settings.{}", self.id()),
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Network => "网络与连接",
-            Self::Display => "显示与声音",
-            Self::Input => "手柄与输入",
-            Self::Power => "电源与睡眠",
-            Self::Storage => "游戏与存储",
-            Self::Appearance => "通知与外观",
+            Self::Network => "连接",
+            Self::Display => "显示",
+            Self::Audio => "声音",
+            Self::Input => "手柄与键盘",
+            Self::Power => "电源",
+            Self::Storage => "游戏",
+            Self::Appearance => "个性化",
+            Self::Developer => "开发者",
         }
     }
 
@@ -975,10 +991,12 @@ impl SettingsCategory {
         match self {
             Self::Network => "wifi",
             Self::Display => "sun",
+            Self::Audio => "volume",
             Self::Input => "gamepad",
             Self::Power => "power",
             Self::Storage => "storage",
             Self::Appearance => "palette",
+            Self::Developer => "settings",
         }
     }
 }
@@ -1038,9 +1056,10 @@ impl SettingsRoute {
         Some(Self::Category(match self {
             Self::Category(_) => return None,
             Self::Device(SettingsDevice::Wifi | SettingsDevice::Bluetooth) | Self::Proxy => Network,
-            Self::Device(SettingsDevice::Display | SettingsDevice::Audio) => Display,
+            Self::Device(SettingsDevice::Display) | Self::Hud => Display,
+            Self::Device(SettingsDevice::Audio) => Audio,
             Self::Device(SettingsDevice::Power) | Self::Idle => Power,
-            Self::Theme | Self::QuickLayout | Self::Hud => Appearance,
+            Self::Theme | Self::QuickLayout => Appearance,
             Self::HudEditor => return Some(Self::Hud),
         }))
     }

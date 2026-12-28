@@ -13,10 +13,26 @@ pub(super) struct Pending {
     origin: Option<View>,
 }
 
+// Settings keeps one history entry for a category. Its device transaction
+// still needs the same scope, ticket and checked writes as other device views.
+pub(super) fn device_category(view: &View) -> Option<SettingsCategory> {
+    let View::Device(section) = view else {
+        return None;
+    };
+    match SettingsDevice::from_section(section)? {
+        SettingsDevice::Display => Some(SettingsCategory::Display),
+        SettingsDevice::Audio => Some(SettingsCategory::Audio),
+        _ => None,
+    }
+}
+
 fn settings_route(view: &View) -> Option<SettingsRoute> {
     Some(match view {
         View::System(category) => SettingsRoute::Category(*category),
-        View::Device(section) => SettingsRoute::Device(SettingsDevice::from_section(section)?),
+        View::Device(section) => match device_category(view) {
+            Some(category) => SettingsRoute::Category(category),
+            None => SettingsRoute::Device(SettingsDevice::from_section(section)?),
+        },
         View::Theme => SettingsRoute::Theme,
         View::Idle => SettingsRoute::Idle,
         View::QuickLayout => SettingsRoute::QuickLayout,
@@ -29,6 +45,12 @@ fn settings_route(view: &View) -> Option<SettingsRoute> {
 
 fn settings_view(route: SettingsRoute) -> View {
     match route {
+        SettingsRoute::Category(SettingsCategory::Display) => {
+            View::Device(SettingsDevice::Display.section().into())
+        }
+        SettingsRoute::Category(SettingsCategory::Audio) => {
+            View::Device(SettingsDevice::Audio.section().into())
+        }
         SettingsRoute::Category(category) => View::System(category),
         SettingsRoute::Device(device) => View::Device(device.section().into()),
         SettingsRoute::Theme => View::Theme,
@@ -100,8 +122,26 @@ impl Pages {
     }
 
     pub(super) fn projects_shared_settings(&self) -> bool {
-        // Every category carries the other categories' instant previews.
+        // Only synchronous projections can be rebuilt without invalidating
+        // a live device transaction. Other previews never authorize edits.
         matches!(self.view(SETTINGS), Some(View::System(_) | View::Theme))
+    }
+
+    pub(super) fn can_select_category(&self, category: SettingsCategory) -> bool {
+        // The user can pass through several categories before a device read
+        // completes. Allow that read to be replaced, never a deep link,
+        // confirmation or editor. This grants no operation on the pending page.
+        if let Some(pending) = &self.pending_settings {
+            return pending.movement == SettingsMove::Category && self.settings_read_pending();
+        }
+        self.permits.get(&SETTINGS).is_some_and(|permit| {
+            self.settings_permit(permit.wire.revision).is_some()
+                && permit
+                    .wire
+                    .settings
+                    .as_ref()
+                    .is_some_and(|page| page.categories.iter().any(|(id, _)| *id == category))
+        })
     }
 
     pub(crate) fn settings_current(&self, role: Role, view: &View) -> bool {
@@ -195,16 +235,22 @@ impl Core {
             View::SettingsTarget { device, cursor } => {
                 (View::Device(device.section().into()), cursor)
             }
+            View::System(category) if !self.supports_category(category) => {
+                return Ok(());
+            }
+            View::System(category) => (settings_view(SettingsRoute::Category(category)), None),
             view => (view, None),
         };
         ensure!(settings_route(&view).is_some(), "not a settings page");
         let old = self.pages.view(SETTINGS);
-        if old.as_ref() == Some(&view)
-            && cursor.is_none()
-            && self.pages.permits.contains_key(&SETTINGS)
-        {
-            self.replay(SETTINGS);
-            return Ok(());
+        if old.as_ref() == Some(&view) && cursor.is_none() {
+            if self.pages.permits.contains_key(&SETTINGS) {
+                self.replay(SETTINGS);
+                return Ok(());
+            }
+            if movement == SettingsMove::Category && self.pages.settings_read_pending() {
+                return Ok(());
+            }
         }
         if old == Some(View::Proxy) && view != View::Proxy {
             if self.pages.proxy.exclusive() && movement == SettingsMove::Open {
@@ -233,7 +279,7 @@ impl Core {
         if view == View::Proxy && self.pages.proxy.needs_load() {
             self.proxy_request(proxy::Request::Load);
         }
-        if view == View::Idle {
+        if view == View::System(SettingsCategory::Power) {
             self.read_startup();
         }
         if let Err(error) = self.render_page(SETTINGS) {
@@ -363,7 +409,9 @@ mod tests {
             .into_iter()
             .map(SettingsRoute::Category)
             .chain([
-                SettingsRoute::Device(SettingsDevice::Audio),
+                SettingsRoute::Device(SettingsDevice::Wifi),
+                SettingsRoute::Device(SettingsDevice::Bluetooth),
+                SettingsRoute::Device(SettingsDevice::Power),
                 SettingsRoute::Theme,
                 SettingsRoute::Idle,
                 SettingsRoute::QuickLayout,
@@ -383,6 +431,81 @@ mod tests {
         ] {
             assert_eq!(settings_route(&invalid), None);
         }
+    }
+
+    #[test]
+    fn flat_devices_have_one_route_even_when_opened_from_an_old_device_target() {
+        for (device, category) in [
+            (SettingsDevice::Display, SettingsCategory::Display),
+            (SettingsDevice::Audio, SettingsCategory::Audio),
+        ] {
+            let view = View::Device(device.section().into());
+            let route = SettingsRoute::Category(category);
+            assert_eq!(settings_view(SettingsRoute::Device(device)), view);
+            assert_eq!(settings_view(route), view);
+            assert_eq!(settings_route(&view), Some(route));
+            assert_eq!(route.parent(), None);
+        }
+        assert_eq!(
+            SettingsRoute::Hud.parent(),
+            Some(SettingsRoute::Category(SettingsCategory::Display))
+        );
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn sidebar_actor_category_selection_retires_reads_but_never_authorizes_a_preview() -> Result<()>
+    {
+        use SettingsCategory::*;
+        ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+        core.navigate_settings(View::System(Network), SettingsMove::Open)?;
+        let original = core.pages.permits[&SETTINGS].wire.revision;
+        core.settings_category(Role::Shell, Display)?;
+        core.settings_category(SETTINGS, Developer)?;
+        assert_eq!(core.pages.permits[&SETTINGS].wire.revision, original);
+        core.settings_category(SETTINGS, Display)?;
+        let display = core.pages.device[&SETTINGS];
+        let scope = core.pages.scope(SETTINGS).unwrap().clone();
+        assert!(core
+            .pages
+            .authorize(SETTINGS, original, "wifi", "")
+            .is_none());
+        core.settings_category(SETTINGS, Display)?;
+        core.settings_category(SETTINGS, Developer)?;
+        assert_eq!(core.pages.device[&SETTINGS], display);
+        core.settings_category(SETTINGS, Audio)?;
+        let audio = core.pages.device[&SETTINGS];
+        assert_ne!(display, audio);
+        assert!(!scope.live());
+        core.device_page(
+            SETTINGS,
+            display,
+            Ok(Page::new("device.display", "显示")),
+            None,
+            false,
+        )?;
+        assert!(!core.pages.permits.contains_key(&SETTINGS));
+        core.device_page(SETTINGS, audio, Err("读取失败".into()), None, false)?;
+        let failed = &core.pages.permits[&SETTINGS].wire;
+        assert_eq!(failed.settings.as_ref().unwrap().active, Audio);
+        assert!(failed
+            .settings
+            .as_ref()
+            .unwrap()
+            .categories
+            .iter()
+            .all(|(_, preview)| preview.is_empty()));
+        core.settings_category(SETTINGS, Input)?;
+        assert_eq!(core.pages.view(SETTINGS), Some(View::System(Input)));
+        core.settings_category(SETTINGS, Display)?;
+        core.request_settings_back()?;
+        assert_eq!(core.pages.view(SETTINGS), Some(View::System(Input)));
+        assert!(!core.pages.device.contains_key(&SETTINGS));
+        Ok(())
     }
 
     #[test]
@@ -412,7 +535,7 @@ mod tests {
     #[test]
     fn only_settings_can_use_its_current_startup_or_proxy_grant() {
         let mut pages = Pages::default();
-        for view in [View::Idle, View::Proxy] {
+        for view in [View::System(SettingsCategory::Power), View::Proxy] {
             pages.stacks.insert(SETTINGS, vec![view.clone()]);
             pages.grant(SETTINGS, view.clone(), Page::new("settings", "设置"));
             assert!(pages.settings_current(SETTINGS, &view));

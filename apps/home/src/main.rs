@@ -153,7 +153,7 @@ impl Home {
                     .action()
                     .off(!self.current().filtered()),
                 Field::new("hidden", "已隐藏的游戏").glyph("hidden"),
-                Field::new("storage", "存储与游戏库").glyph("storage"),
+                Field::new("storage", "游戏库管理").glyph("storage"),
                 Field::new("steam-list", "Steam 游戏清单").glyph("steam"),
             ]),
         );

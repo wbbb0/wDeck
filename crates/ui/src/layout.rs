@@ -101,7 +101,7 @@ impl Metrics {
             ),
             _ if p.tabs && p.step == 1 => (if available >= 520. { 2 } else { 1 }, false),
             Style::Tiles => (2, true),
-            Style::Appearance => (4, true),
+            Style::Appearance => (4, false),
             Style::ControlCenter => (2, true),
             _ if p.dialog() || compact => (1, false),
             _ => (
@@ -225,6 +225,10 @@ impl Flow {
                     .is_some_and(|last| last.image == image && (image || f.inline))
             } else if metrics.control_center {
                 i > 0 && f.span < 2 && p.fields[i - 1].span < 2
+            } else if p.style == Style::Appearance {
+                i > 0
+                    && matches!(f.control, Control::Color(_))
+                        == matches!(p.fields[i - 1].control, Control::Color(_))
             } else {
                 metrics.grid || f.inline
             };
@@ -767,6 +771,30 @@ mod tests {
             assert_eq!(flow.scroll, 0.);
         }
     }
+    #[test]
+    fn appearance_modes_share_the_last_row_and_follow_the_swatch_centers() {
+        let mut page = Page::new("appearance", "主题").style(Style::Appearance);
+        for i in 0..8 {
+            let mut swatch = Field::new(format!("tint:{i}"), "");
+            swatch.control = Control::Color(i);
+            page.push(swatch);
+        }
+        page.push(Field::new("dark", "深色").action());
+        page.push(Field::new("light", "浅色").action());
+        for width in [410., 1280.] {
+            let mut flow = Flow::default();
+            flow.build(&page, Metrics::new(&page, width, false, true));
+            assert_eq!(flow.rows.len(), 3);
+            assert_eq!(flow.rows[2].fields, 8..10);
+            for column in 0..4 {
+                assert_eq!(flow.target(4 + column, Nav::Down), 8 + column / 2);
+            }
+            assert_eq!(flow.target(8, Nav::Right), 9);
+            assert_eq!(flow.target(9, Nav::Up), 6);
+            assert_eq!(flow.target(8, Nav::Down), 8);
+        }
+    }
+
     #[test]
     fn reflow_changes_both_navigation_and_geometry() {
         let mut p = Page::new("form", "Form");

@@ -106,7 +106,7 @@ fn bottom_time_fields(page: &mut Page, timeout: u32) {
         names.push(format!("{timeout} 秒"));
     }
     page.push(
-        Field::new("bottom.timeout", "副屏熄灯时间")
+        Field::new("bottom.timeout", "副屏熄屏时间")
             .keep_edit()
             .choice_with_values(
                 BOTTOM_PRESETS.iter().copied().chain([timeout]).zip(names),
@@ -126,25 +126,23 @@ fn bottom_time_fields(page: &mut Page, timeout: u32) {
     );
 }
 
-fn keyboard_fields(page: &mut Page, keyboard: &osk::Keyboard, bottom: bool) {
-    page.fields.retain(|f| !f.key.starts_with("keyboard."));
-    page.push(
-        Field::new("keyboard.auto", "自动弹出主屏键盘")
+fn keyboard_fields(fields: &mut Vec<Field>, keyboard: &osk::Keyboard, bottom: bool) {
+    fields.push(
+        system::Setting::AutoKeyboard
+            .field()
             .section("触摸键盘")
             .toggle(keyboard.auto)
-            .note("点按输入框时显示，Fn ＋ ↑ 可随时切换"),
+            .note("点按输入框时在主屏显示，Fn ＋ ↑ 可随时切换"),
     );
     if bottom && !keyboard.auto {
-        page.push(
-            Field::new("keyboard.bottom", "输入时切换到副屏键盘")
-                .section("触摸键盘")
+        fields.push(
+            Field::new("keyboard.bottom", "输入时使用副屏键盘")
                 .toggle(keyboard.bottom)
                 .note("结束输入时恢复副屏，手动切页后保留当前页"),
         );
     }
-    page.push(
+    fields.push(
         Field::new("keyboard.shortcuts", "键盘操作")
-            .section("触摸键盘")
             .readonly()
             .note("LT 大写 · X 退格 · LB / RB 移动光标 · RT 功能键 · 按住 Select 查看提示"),
     );
@@ -435,7 +433,7 @@ pub(super) struct Pages {
     scopes: HashMap<Role, DeviceViewScope>,
     audio: HashMap<Role, AudioStatus>,
     busy: HashMap<Role, (PendingAction, Page)>,
-    quick_toggles: HashMap<system::QuickControl, (u64, bool, audio::Scope)>,
+    quick_toggles: HashMap<system::Setting, (u64, bool, audio::Scope)>,
     pairing: HashMap<Role, PairingView>,
     wifi_scans: HashMap<Role, wifi::Scan>,
     reread_display: HashSet<Role>,
@@ -786,6 +784,7 @@ impl Core {
         }
         if r == SETTINGS {
             self.pages.retained_settings_device = false;
+            self.project_device_category(&view, &mut page);
         }
         if r == Role::Shell {
             if matches!(view, View::Shelf(_)) {
@@ -1405,10 +1404,8 @@ impl Core {
         role: Role,
         category: SettingsCategory,
     ) -> Result<()> {
-        if let Some(view @ View::System(_)) = self.pages.view(role) {
-            if self.pages.settings_current(role, &view) {
-                return self.navigate_settings(View::System(category), SettingsMove::Category);
-            }
+        if role == SETTINGS && self.pages.can_select_category(category) {
+            return self.navigate_settings(View::System(category), SettingsMove::Category);
         }
         Ok(())
     }
@@ -1429,9 +1426,7 @@ impl Core {
         };
         if role != Role::Shell
             || !permit.wire.field(key).is_some_and(|field| {
-                !field.disabled
-                    && !field.details.is_empty()
-                    && field.details == control.definition().3
+                !field.disabled && !field.details.is_empty() && field.details == control.details()
             })
         {
             return Ok(());
@@ -1549,13 +1544,6 @@ impl Core {
                             .any(|f| f.key == "device.display.bottom" && !f.disabled)
                     {
                         bottom_time_fields(&mut page, self.control.bottom_timeout);
-                    }
-                    if page.id == "device.display" {
-                        keyboard_fields(
-                            &mut page,
-                            &self.control.keyboard,
-                            self.ui.window(Role::Bottom).is_some(),
-                        );
                     }
                     if let Some(key) = cursor {
                         if page.field(&key).is_some_and(|field| !field.disabled) {
@@ -1744,7 +1732,7 @@ impl Core {
                 return self.update_quick();
             }
             if let Some(card) = self.pages.expanded_control() {
-                if key == card.definition().0 {
+                if key == card.key {
                     if self.pages.device.contains_key(&r) {
                         return Ok(());
                     }
@@ -1934,6 +1922,9 @@ impl Core {
                 self.save_result(outcome)
             }
             View::Device(section) => {
+                if r == SETTINGS && section == "display" && key == "hud" {
+                    return self.push(r, View::Hud);
+                }
                 let Some(action) = self.pages.permits.get(&r).and_then(|p| p.wire.field(key))
                 else {
                     return Ok(());
@@ -1944,11 +1935,8 @@ impl Core {
                 }
                 // The timeout is a session preference. An unrelated hardware
                 // read must not drop a verified edit after the UI submitted it.
-                let local_preference = section == "display"
-                    && matches!(
-                        key,
-                        "bottom.timeout" | "bottom.seconds" | "keyboard.auto" | "keyboard.bottom"
-                    );
+                let local_preference =
+                    section == "display" && matches!(key, "bottom.timeout" | "bottom.seconds");
                 if self.pages.device.contains_key(&r) && !local_preference {
                     if self.pages.busy.contains_key(&r)
                         && action.footer.is_some_and(|f| f.nav == Nav::B)
@@ -1968,32 +1956,6 @@ impl Core {
                     let mut page = self.pages.permits[&r].wire.clone();
                     page.revision = inner;
                     self.present(r, view, page);
-                    return Ok(());
-                }
-                if section == "display" && matches!(key, "keyboard.auto" | "keyboard.bottom") {
-                    let enabled: bool = value.parse()?;
-                    if key == "keyboard.auto" {
-                        db::set(&self.db, "auto_keyboard", &enabled)?;
-                        self.control.keyboard.auto = enabled;
-                    } else {
-                        db::set(&self.db, "bottom_keyboard", &enabled)?;
-                        self.control.keyboard.bottom = enabled;
-                    }
-                    self.status();
-                    let mut updated = self
-                        .pages
-                        .permits
-                        .get(&r)
-                        .context("missing display page")?
-                        .wire
-                        .clone();
-                    updated.revision = inner;
-                    keyboard_fields(
-                        &mut updated,
-                        &self.control.keyboard,
-                        self.ui.window(Role::Bottom).is_some(),
-                    );
-                    self.present(r, view, updated);
                     return Ok(());
                 }
                 if matches!(key, "bottom.timeout" | "bottom.seconds") {
@@ -2027,11 +1989,6 @@ impl Core {
                         )
                     });
                     bottom_time_fields(&mut updated, timeout);
-                    keyboard_fields(
-                        &mut updated,
-                        &self.control.keyboard,
-                        self.ui.window(Role::Bottom).is_some(),
-                    );
                     self.present(r, view, updated);
                     return Ok(());
                 }

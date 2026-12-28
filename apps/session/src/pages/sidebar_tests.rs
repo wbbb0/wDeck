@@ -236,8 +236,21 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         core.focus.phase = crate::focus::Phase::Idle;
         let role = core.focus.page_receiver(core.focus.epoch, host).unwrap();
         assert_eq!(role, Role::Shell);
-        let origin = View::System(SettingsCategory::Display);
+        let origin = View::Device("display".into());
+        let read_display = |core: &mut Core| {
+            let ticket = core.pages.device[&SETTINGS];
+            core.device_page(
+                SETTINGS,
+                ticket,
+                Ok(Page::new("device.display", "显示")),
+                None,
+                false,
+            )
+        };
         core.navigate_settings(origin.clone(), SettingsMove::Open)?;
+        if core.pages.device.contains_key(&SETTINGS) {
+            read_display(&mut core)?;
+        }
         let wifi = View::Device("wifi".into());
         core.pages.stacks.insert(role, vec![wifi.clone()]);
         core.pages.scopes.entry(role).or_default();
@@ -271,6 +284,8 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         core.present_management(SETTINGS, &task)?;
         assert_eq!(core.pages.view(SETTINGS), Some(wifi));
         let ticket = core.pages.device[&SETTINGS];
+        core.settings_category(SETTINGS, SettingsCategory::Audio)?;
+        assert_eq!(core.pages.device[&SETTINGS], ticket);
         core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false)?;
         // This fixture supplies its own window. Mirror the successful frame
         // commit which makes Files the return target in the real session.
@@ -297,7 +312,12 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
             let revision = core.pages.permits[&SETTINGS].wire.revision;
             core.request_settings_back()?;
             core.settings_return(revision, Some(SettingsRoute::Category(category)))?;
-            assert_eq!(core.pages.view(SETTINGS), Some(View::System(category)));
+            if category == SettingsCategory::Display {
+                assert_eq!(core.pages.view(SETTINGS), Some(origin.clone()));
+                read_display(&mut core)?;
+            } else {
+                assert_eq!(core.pages.view(SETTINGS), Some(View::System(category)));
+            }
         }
 
         // Replace the adapter at the same index with the same display name.
@@ -314,6 +334,7 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         assert_eq!(core.pages.device.get(&SETTINGS), Some(&next));
         core.device_page(SETTINGS, next, Ok(list(other)), None, false)?;
         assert_eq!(core.pages.view(SETTINGS), Some(origin));
+        read_display(&mut core)?;
         let restored = &core.pages.permits[&SETTINGS].wire;
         assert!(restored.field(other).is_none());
         assert!(core.pages.authorize(SETTINGS, old, selected, "").is_none());

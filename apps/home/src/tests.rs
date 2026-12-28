@@ -252,7 +252,7 @@ fn cancelled_frame_restores_each_draft_and_does_not_commit_the_temporary_entry()
 fn a_failed_settings_reposition_waits_for_a_fresh_sheet_before_restoring_the_source() {
     let mut state = Instance::<u32>::default();
     let kind = ManagementKind::Settings;
-    let mut page = Page::new("display", "显示");
+    let mut page = Page::new(SettingsCategory::Display.page_id(), "系统设置");
     page.revision = 1;
     page.settings_navigation = Some(SettingsNavigation {
         route: SettingsRoute::Category(SettingsCategory::Display),
@@ -273,6 +273,47 @@ fn a_failed_settings_reposition_waits_for_a_fresh_sheet_before_restoring_the_sou
         state.project(kind, A, &page, true, false, || unreachable!()),
         Projection::Restore(Some(42))
     ));
+}
+
+#[test]
+fn device_categories_refresh_in_place_and_reject_late_projections() {
+    use SettingsCategory::*;
+    let kind = ManagementKind::Settings;
+    let mut state = Instance::<()>::default();
+    let page = |id: SettingsCategory, revision| {
+        let mut page = Page::new(id.page_id(), "系统设置");
+        page.revision = revision;
+        page.settings_navigation = Some(SettingsNavigation {
+            route: SettingsRoute::Category(id),
+            movement: Move::Category,
+        });
+        page
+    };
+    for (id, revision) in [(Network, 1), (Display, 2), (Audio, 3), (Input, 4)] {
+        assert!(matches!(
+            state.project(
+                kind,
+                A,
+                &page(id, revision),
+                false,
+                false,
+                || unreachable!()
+            ),
+            Projection::Refresh
+        ));
+        assert!(matches!(
+            state.back(kind, revision),
+            Some(Command::SettingsReturn { target: None, .. })
+        ));
+    }
+    assert!(matches!(
+        state.project(kind, A, &page(Audio, 3), false, false, || unreachable!()),
+        Projection::Reject
+    ));
+    assert_eq!(
+        state.history.current,
+        Some(Route::Settings(SettingsRoute::Category(Input)))
+    );
 }
 
 #[test]

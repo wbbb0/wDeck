@@ -185,9 +185,9 @@ impl Section {
         let (key, title) = match self {
             Self::Network => ("device.network", "Wi-Fi"),
             Self::Bluetooth => ("device.bluetooth", "蓝牙"),
-            Self::Audio => ("device.audio", "音频"),
+            Self::Audio => ("device.audio", "声音"),
             Self::Display => ("device.display", "显示"),
-            Self::Power => ("device.power", "电池与供电"),
+            Self::Power => ("device.power", "电池信息"),
         };
         Page::new(key, title)
     }
@@ -957,8 +957,7 @@ impl Device {
     fn audio_page(&self) -> DevicePage {
         let mut page = DevicePage::new(Section::Audio.page());
         let read_only = self.session.is_none();
-        for (input, kind, label) in [(false, "output", "声音输出"), (true, "input", "声音输入")]
-        {
+        for (input, kind, section) in [(false, "output", "输出"), (true, "input", "输入")] {
             let Ok(nodes) = system::audio_nodes(input) else {
                 continue;
             };
@@ -968,9 +967,13 @@ impl Device {
                 let current = nodes.current.map(|i| nodes.nodes[i].target.clone());
                 let choices = nodes.nodes.iter().map(|node| node.target.clone()).collect();
                 page.add(
-                    Field::new(format!("device.audio.{kind}.device"), label)
-                        .choice(labels, nodes.current.map_or(0, |i| i + 1))
-                        .off(read_only),
+                    Field::new(
+                        format!("device.audio.{kind}.device"),
+                        format!("{section}设备"),
+                    )
+                    .section(section)
+                    .choice(labels, nodes.current.map_or(0, |i| i + 1))
+                    .off(read_only),
                     Action::AudioNode { current, choices },
                 );
             }
@@ -980,7 +983,7 @@ impl Device {
                 page.add(
                     Field::new(
                         format!("device.audio.{kind}.volume"),
-                        format!("{label}音量"),
+                        if input { "麦克风音量" } else { "音量" },
                     )
                     .range(0, 100, 1, i32::from(volume.percent.min(100)))
                     .default_value_if(reading.default_percent())
@@ -991,9 +994,12 @@ impl Device {
                     },
                 );
                 page.add(
-                    Field::new(format!("device.audio.{kind}.mute"), format!("{label}静音"))
-                        .toggle(volume.muted)
-                        .off(read_only),
+                    Field::new(
+                        format!("device.audio.{kind}.mute"),
+                        if input { "麦克风静音" } else { "静音" },
+                    )
+                    .toggle(volume.muted)
+                    .off(read_only),
                     Action::AudioLevel { target, mute: true },
                 );
                 if input {

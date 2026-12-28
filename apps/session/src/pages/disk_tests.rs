@@ -592,16 +592,18 @@ fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Res
     core.open_management(ManagementKind::Settings, None, Some(category.clone()))?;
     let settings = present_actor(&mut core, SETTINGS)?;
     let revision = core.pages.permits[&SETTINGS].wire.revision;
+    let enable = core.pause_default() != db::PauseMode::Auto;
+    core.field(SETTINGS, revision, "game-pause", enable.to_string())?;
+    assert_eq!(core.pause_default() == db::PauseMode::Auto, enable);
+    let revision = core.pages.permits[&SETTINGS].wire.revision;
     core.field(SETTINGS, revision, "storage", String::new())?;
-    let storage = present_actor(&mut core, STORAGE)?;
+    present_actor(&mut core, STORAGE)?;
     assert_eq!(core.pages.view(SETTINGS), Some(category.clone()));
     assert!(core.pages.view(HOME).is_none());
     assert!(core.push(HOME, View::Storage).is_err());
     assert!(core.push(STORAGE, View::Hidden).is_err());
-    let enable = core.pause_default() != db::PauseMode::Auto;
-    let revision = storage_page(&core).revision;
-    core.field(STORAGE, revision, "game-pause", enable.to_string())?;
-    assert_eq!(core.pause_default() == db::PauseMode::Auto, enable);
+    assert!(storage_page(&core).field("game-pause").is_none());
+    assert!(storage_page(&core).field("hidden").is_none());
 
     let mut root = storage_page(&core).clone();
     core.pages
@@ -620,7 +622,13 @@ fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Res
     core.legacy_complete(1, legacy::Inventory::default())?;
     assert_eq!(storage_page(&core).revision, root);
     let id = publish(&mut core)?.id();
-    storage_press(&mut core, "hidden")?;
+    let revision = storage_page(&core).revision;
+    core.back(STORAGE)?;
+    core.tool_return(STORAGE, revision, None)?;
+    assert_eq!(present_actor(&mut core, SETTINGS)?, settings);
+    assert_eq!(core.pages.view(SETTINGS), Some(category.clone()));
+    let revision = core.pages.permits[&SETTINGS].wire.revision;
+    core.field(SETTINGS, revision, "hidden", String::new())?;
     assert!(core.pages.view(HOME).is_none(), "no early Home mutation");
     core.present_home_page()?;
     core.finish_hidden_frame(core.focus.epoch, false);
@@ -646,8 +654,7 @@ fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Res
     assert!(!core.game(&id)?.hidden);
     assert!(core.pages.permits[&HOME].wire.field(&key).is_none());
 
-    // B resumes the exact source. That return must preserve the older
-    // Settings -> Storage call chain, even though both hosts stay alive.
+    // B resumes the Game category even while the library manager stays alive.
     core.back(HOME)?;
     assert_eq!(core.pages.view(HOME), Some(View::Hidden));
     core.abandon_management_entry("")?;
@@ -655,21 +662,9 @@ fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Res
     present_actor(&mut core, HOME)?;
     assert_eq!(core.pages.view(HOME), Some(View::Hidden));
     core.back(HOME)?;
-    assert_eq!(present_actor(&mut core, STORAGE)?, storage);
+    assert_eq!(present_actor(&mut core, SETTINGS)?, settings);
     assert!(core.pages.view(HOME).is_none());
     assert_eq!(core.pages.view(STORAGE), Some(View::Storage));
-    assert_eq!(storage_page(&core).field("hidden").unwrap().value, "0");
-    let revision = storage_page(&core).revision;
-    core.back(STORAGE)?;
-    core.tool_return(STORAGE, revision, None)?;
-    assert_eq!(present_actor(&mut core, SETTINGS)?, settings);
-    assert_eq!(core.pages.view(SETTINGS), Some(category.clone()));
-
-    let revision = core.pages.permits[&SETTINGS].wire.revision;
-    core.field(SETTINGS, revision, "hidden", String::new())?;
-    present_actor(&mut core, HOME)?;
-    core.back(HOME)?;
-    assert_eq!(present_actor(&mut core, SETTINGS)?, settings);
     assert_eq!(core.pages.view(SETTINGS), Some(category));
 
     // A lost source is not a new application entry. Local visits keep the

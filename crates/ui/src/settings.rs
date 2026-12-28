@@ -66,6 +66,7 @@ impl Context {
 
     pub fn park_settings(&mut self) -> SettingsSnapshot {
         self.cancel_order();
+        self.cancel_category_preview();
         let mut sheet = self.remote.take().filter(Panel::can_park);
         let mut underlay = self.underlay.take().filter(Panel::can_park);
         let draft = self
@@ -88,10 +89,7 @@ impl Context {
             sheet,
             underlay,
             choice,
-            categories: self.categories.take().map(|mut categories| {
-                categories.preview = categories.preview.filter(Panel::can_park);
-                categories
-            }),
+            categories: self.categories.take(),
             map_focus: std::mem::take(&mut self.map_focus),
             draft,
         }
@@ -198,41 +196,125 @@ pub(super) struct Categories {
 }
 
 impl Categories {
-    fn new(active: SettingsCategory) -> Self {
-        let mut rail = Panel::new(Page::new(RAIL_ID, "系统设置").fields(
-            SettingsCategory::ALL.map(|id| Field::new(id.id(), id.title()).glyph(id.icon())),
-        ));
-        rail.locate(active.id());
+    fn new(settings: &SettingsPage) -> Self {
+        let mut rail = Panel::new(Self::page(settings));
+        rail.locate(settings.active.id());
         Self {
             rail,
-            selected: active,
+            selected: settings.active,
             focused: true,
             preview: None,
         }
     }
 
-    fn selected_row(&self) -> SettingsCategory {
-        SettingsCategory::ALL[self.rail.index]
+    fn page(settings: &SettingsPage) -> Page {
+        Page::new(RAIL_ID, "系统设置").fields(
+            settings
+                .categories
+                .iter()
+                .map(|(id, _)| Field::new(id.id(), id.title()).glyph(id.icon())),
+        )
+    }
+
+    fn target_content(&mut self, page: &Page, previous: Option<&Panel>) {
+        // Direct links open the device pane, optionally at a specific row.
+        // A replay must not pull the user back out of the rail.
+        let Some(nav) = page.settings_navigation else {
+            return;
+        };
+        if nav.movement != SettingsMove::Open {
+            return;
+        }
+        let device = matches!(
+            nav.route,
+            SettingsRoute::Category(SettingsCategory::Display | SettingsCategory::Audio)
+        );
+        let target = page.cursor_request != 0
+            && previous.is_none_or(|old| old.has_new_cursor(page))
+            && page.field(&page.cursor).is_some_and(|f| !f.disabled);
+        if target
+            || device
+                && page.cursor_request == 0
+                && previous.is_none_or(|old| old.page.revision != page.revision)
+        {
+            self.preview = None;
+            self.focused = false;
+        }
+    }
+
+    fn refresh(&mut self, settings: &SettingsPage) {
+        let changed = !self
+            .rail
+            .page
+            .fields
+            .iter()
+            .map(|f| f.key.as_str())
+            .eq(settings.categories.iter().map(|(id, _)| id.id()));
+        if changed {
+            self.rail.replace(Self::page(settings));
+        }
+        // A response for an intermediate stop must not steal a later
+        // selection. Drop a pending destination if its capability disappeared.
+        if self.selected == settings.active || self.rail.page.field(self.selected.id()).is_none() {
+            self.preview = None;
+        }
+        let reset = self.preview.is_none() && self.selected != settings.active;
+        if reset {
+            self.selected = settings.active;
+        }
+        if changed || reset {
+            self.rail.locate(self.selected.id());
+        }
+    }
+
+    fn destination<'a>(
+        &self,
+        settings: &'a SettingsPage,
+    ) -> Option<(SettingsCategory, &'a [Field])> {
+        let key = self.rail.field()?.key.as_str();
+        settings
+            .categories
+            .iter()
+            .find(|(id, _)| id.id() == key)
+            .map(|(id, fields)| (*id, fields.as_slice()))
     }
 }
 
 impl Context {
-    pub(super) fn settings_received(&mut self, next: Option<&Page>) {
-        if let Some(page) = next {
-            if let Some(settings) = &page.settings {
-                let cats = self
-                    .categories
-                    .get_or_insert_with(|| Categories::new(settings.active));
-                if cats.selected == settings.active {
-                    cats.preview = None;
-                } else if cats.preview.is_none() {
-                    cats.selected = settings.active;
-                    cats.rail.locate(settings.active.id());
-                }
+    // A suspended request can be retired by the service without an answer.
+    // Keep only the last confirmed sheet when its input generation ends.
+    pub(super) fn cancel_category_preview(&mut self) {
+        let Some(cats) = &mut self.categories else {
+            return;
+        };
+        if cats.preview.take().is_some() {
+            if let Some(settings) = self.remote.as_ref().and_then(|p| p.page.settings.as_ref()) {
+                cats.refresh(settings);
             }
-        } else {
-            self.categories = None;
         }
+    }
+
+    pub(super) fn settings_received(&mut self, next: Option<&Page>) {
+        let Some(page) = next else {
+            self.categories = None;
+            return;
+        };
+        let Some(settings) = &page.settings else {
+            return;
+        };
+        if !settings
+            .categories
+            .iter()
+            .any(|(id, _)| *id == settings.active)
+        {
+            self.categories = None;
+            return;
+        }
+        let cats = self
+            .categories
+            .get_or_insert_with(|| Categories::new(settings));
+        cats.target_content(page, self.remote.as_ref());
+        cats.refresh(settings);
     }
 
     fn current_settings(&self) -> Option<&SettingsPage> {
@@ -263,37 +345,44 @@ impl Context {
         }
     }
 
-    fn choose_category(&mut self, selected: SettingsCategory, content: bool) {
-        let Some(template) = self.current_settings().cloned() else {
+    fn choose_category(&mut self, content: bool) {
+        let Some(settings) = self.remote.as_ref().and_then(|p| p.page.settings.as_ref()) else {
             return;
         };
         let Some(cats) = &mut self.categories else {
             return;
         };
+        let Some((selected, fields)) = cats.destination(settings) else {
+            return;
+        };
+        self.adjusting = None;
         cats.focused = !content;
         if cats.selected == selected {
             return;
         }
         cats.selected = selected;
-        let Some((_, fields)) = template
-            .categories
-            .iter()
-            .find(|(category, _)| *category == selected)
-        else {
-            return;
-        };
-        let id = format!("settings.{}", selected.id());
-        let mut preview = Page::new(&id, "系统设置").fields(fields.clone());
-        if let Some(key) = self
-            .memory
-            .get(&(self.task.clone(), id.clone(), None))
-            .and_then(|bookmark| bookmark.restore(&preview))
-        {
-            preview.cursor = key;
+        let id = selected.page_id();
+        let mut preview = Page::new(&id, "系统设置").fields(fields.iter().cloned());
+        if fields.is_empty() {
+            preview.note = "正在读取…".into();
         }
-        preview.settings = Some(template);
-        cats.preview = Some(Panel::new(preview));
-        self.adjusting = None;
+        // Reserve the rail width without cloning the other categories or
+        // retaining any of their fields in this visual-only panel.
+        preview.settings = Some(SettingsPage {
+            active: selected,
+            categories: Vec::new(),
+        });
+        let mut preview = Panel::new(preview);
+        if let Some(bookmark) = self.memory.get(&(self.task.clone(), id, None)) {
+            if let Some(key) = bookmark.restore(&preview.page) {
+                preview.locate(&key);
+                if let Some(offset) = bookmark.offset {
+                    preview.restore_anchor(offset);
+                }
+            }
+        }
+        cats.preview = Some(preview);
+        self.cancel_scroll(Surface::Sheet);
         self.send(Command::SettingsCategory(selected));
     }
 
@@ -307,8 +396,7 @@ impl Context {
         match event {
             Action::Custom(action) if action.starts_with("Settings:") => {
                 if cats.rail.locate(&action["Settings:".len()..]) {
-                    let id = cats.selected_row();
-                    self.choose_category(id, !self.w.get_settings_wide());
+                    self.choose_category(!self.w.get_settings_wide());
                 }
             }
             Action::Gesture(op, _, amount) if op == "categories-wheel" => {
@@ -318,8 +406,7 @@ impl Context {
                 if let Action::Nav(nav) = event {
                     cats.rail.step(*nav);
                 }
-                let id = cats.selected_row();
-                self.choose_category(id, false);
+                self.choose_category(false);
             }
             Action::Nav(Nav::A) if cats.focused => {
                 cats.focused = false;
@@ -329,12 +416,14 @@ impl Context {
                 cats.rail.locate(cats.selected.id());
             }
             Action::Nav(Nav::B) if cats.focused => {
+                self.cancel_category_preview();
                 self.send(Command::Back);
             }
-            Action::Wheel(..) => return self.settings_waiting(),
-            Action::Click(_) | Action::Range(..) | Action::Context(_) => {
-                return self.settings_waiting();
-            }
+            Action::Wheel(..)
+            | Action::Click(_)
+            | Action::Range(..)
+            | Action::Context(_)
+            | Action::Change(..) => return cats.preview.is_some(),
             Action::Nav(_) => return cats.focused || cats.preview.is_some(),
             _ => return false,
         }
@@ -350,17 +439,17 @@ impl Context {
         };
         let moved = cats.rail.pan(dy, dragging);
         if moved && cats.focused {
-            let id = cats.selected_row();
-            self.choose_category(id, false);
+            self.choose_category(false);
         }
         moved
     }
 
     pub(super) fn render_categories(&mut self) -> bool {
-        // Keep the settings arrangement behind a local choice dialog.
+        // Local choices and remote confirmations both keep their parent rail.
         let Some(cats) = self.categories.as_mut().filter(|_| {
-            self.remote
+            self.underlay
                 .as_ref()
+                .or(self.remote.as_ref())
                 .is_some_and(|p| p.page.settings.is_some())
         }) else {
             self.w.set_settings_page(false);
@@ -397,6 +486,102 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn menu(active: SettingsCategory, ids: &[SettingsCategory]) -> SettingsPage {
+        SettingsPage {
+            active,
+            categories: ids.iter().map(|id| (*id, Vec::new())).collect(),
+        }
+    }
+
+    #[test]
+    fn rail_follows_published_ids_and_reconciles_capability_changes() {
+        use SettingsCategory::*;
+        let standard = menu(Appearance, &SettingsCategory::ALL[..7]);
+        let mut cats = Categories::new(&standard);
+        assert_eq!(cats.rail.index, 6);
+        assert!(!cats.rail.step(Nav::Down));
+        assert!(!cats.rail.locate("developer"));
+        let expanded = menu(Appearance, &SettingsCategory::ALL);
+        cats.refresh(&expanded);
+        assert!(cats.rail.step(Nav::Down));
+        assert_eq!(cats.destination(&expanded).unwrap().0, Developer);
+        cats.selected = Developer;
+        cats.preview = Some(Panel::default());
+        cats.refresh(&standard);
+        assert!(cats.preview.is_none());
+        assert_eq!(cats.selected, Appearance);
+        assert_eq!(cats.rail.index, 6);
+        cats.refresh(&menu(Audio, &[Input, Audio, Network]));
+        assert_eq!(cats.rail.index, 1);
+        assert!(cats.rail.step(Nav::Down));
+        let partial = menu(Audio, &[Input, Audio, Network]);
+        assert_eq!(cats.destination(&partial).unwrap().0, Network);
+        assert!(cats.destination(&menu(Audio, &[Audio])).is_none());
+        cats.refresh(&menu(Audio, &[]));
+        assert!(cats.destination(&partial).is_none());
+    }
+
+    #[test]
+    fn explicit_display_target_focuses_the_editor_only_for_a_fresh_request() {
+        use SettingsCategory::*;
+        let settings = menu(Display, &[Network, Display, Audio]);
+        let mut page = Page::new(Display.page_id(), "系统设置").fields([
+            Field::new("device.display.main", "亮度").range(1, 100, 1, 50),
+            Field::new("bottom.seconds", "自定义秒数").edit(4),
+        ]);
+        page.settings = Some(settings.clone());
+        page.settings_navigation = Some(SettingsNavigation {
+            route: SettingsRoute::Category(Display),
+            movement: SettingsMove::Open,
+        });
+        page.cursor = "bottom.seconds".into();
+        page.cursor_request = 10;
+        let mut cats = Categories::new(&settings);
+        cats.target_content(&page, None);
+        assert!(!cats.focused);
+        let previous = Panel::new(page.clone());
+        assert_eq!(previous.field().unwrap().key, "bottom.seconds");
+        cats.focused = true;
+        cats.target_content(&page, Some(&previous));
+        assert!(cats.focused);
+        page.cursor_request += 1;
+        cats.target_content(&page, Some(&previous));
+        assert!(!cats.focused);
+        cats.focused = true;
+        page.fields.pop();
+        cats.target_content(&page, Some(&previous));
+        assert!(cats.focused);
+        page.cursor.clear();
+        page.cursor_request = 0;
+        cats.target_content(&page, None);
+        assert!(!cats.focused);
+        cats.focused = true;
+        page.settings_navigation.as_mut().unwrap().movement = SettingsMove::Replay;
+        cats.target_content(&page, None);
+        assert!(cats.focused);
+    }
+
+    #[test]
+    fn an_intermediate_device_response_does_not_steal_a_later_selection() {
+        use SettingsCategory::*;
+        let ids = [Network, Display, Audio, Input];
+        let mut cats = Categories::new(&menu(Network, &ids));
+        assert!(cats.rail.locate(Input.id()));
+        cats.selected = Input;
+        cats.focused = false;
+        cats.preview = Some(Panel::default());
+        for active in [Display, Audio] {
+            cats.refresh(&menu(active, &ids));
+            assert_eq!(cats.selected, Input);
+            assert_eq!(cats.rail.index, 3);
+            assert!(cats.preview.is_some());
+        }
+        cats.refresh(&menu(Input, &ids));
+        assert!(cats.preview.is_none());
+        assert!(!cats.focused);
+        assert_eq!(cats.selected, Input);
+    }
 
     fn entry(task: &str, id: u64) -> Page {
         let mut page = Page::new(format!("entry-{id}"), "页面");

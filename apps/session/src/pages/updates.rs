@@ -248,8 +248,8 @@ impl Core {
                 p.push(Field::new(k, label).value(value).readonly());
             }
         }
-        p.push(Field::new("storage", "存储与游戏库").glyph("storage"));
-        p.push(Field::new("display", "显示与亮度").glyph("sun"));
+        p.push(Field::new("storage", "游戏库管理").glyph("storage"));
+        p.push(Field::new("display", "显示").glyph("sun"));
         p
     }
     pub(super) fn runtime_list(&self, n: usize) -> Page {

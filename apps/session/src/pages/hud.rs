@@ -43,7 +43,7 @@ fn save(db: &Connection, confirmed: &mut HudConfig, next: HudConfig) -> Result<(
 
 pub(super) fn settings_page(config: &HudConfig) -> Page {
     let dock = DOCKS.iter().position(|(d, _)| *d == config.dock).unwrap();
-    Page::new("hud", "性能显示").fields([
+    Page::new("hud", "性能浮层").fields([
         Field::new("hud.enabled", "显示性能浮层").toggle(config.enabled),
         Field::new("hud.dock", "停靠位置").choice(DOCKS.map(|(_, label)| label), dock),
         Field::new("hud.editor", "布局与项目").value(config.layout.label()),
@@ -52,7 +52,7 @@ pub(super) fn settings_page(config: &HudConfig) -> Page {
 
 pub(super) fn editor_page(config: &HudConfig, layout: HudLayout) -> Page {
     let items = config.items(layout);
-    let mut page = Page::new(format!("hud.editor.{}", layout.index()), "性能显示").catalog_list(
+    let mut page = Page::new(format!("hud.editor.{}", layout.index()), "性能浮层").catalog_list(
         items.len(),
         HudItem::ALL
             .into_iter()
@@ -162,7 +162,7 @@ impl Core {
                     || old.items(old.layout) != next.items(next.layout));
         if let Err(error) = save(&self.db, &mut self.control.hud, next) {
             eprintln!("wDeck could not save the performance display configuration: {error}");
-            self.inform("无法保存性能显示设置");
+            self.inform("无法保存性能浮层设置");
             if settings {
                 self.replay(SETTINGS);
             }
@@ -236,6 +236,25 @@ mod tests {
         let apply = |core: &mut Core, key: &str, value: &str| {
             core.field(SETTINGS, revision(core), key, value.into())
         };
+        // The former location cannot open the HUD. Its actual entry remains
+        // usable even when the display hardware could not be read.
+        assert!(core.pages.permits[&SETTINGS].wire.field("hud").is_none());
+        core.settings_category(SETTINGS, SettingsCategory::Display)?;
+        let ticket = core.pages.device[&SETTINGS];
+        core.device_page(SETTINGS, ticket, Err("读取失败".into()), None, false)?;
+        apply(&mut core, "hud", "")?;
+        assert_eq!(core.pages.view(SETTINGS), Some(View::Hud));
+        let previous = revision(&core);
+        core.request_settings_back()?;
+        core.settings_return(previous, SettingsRoute::Hud.parent())?;
+        let ticket = core.pages.device[&SETTINGS];
+        core.device_page(
+            SETTINGS,
+            ticket,
+            Ok(Page::new("device.display", "显示")),
+            None,
+            false,
+        )?;
         apply(&mut core, "hud", "")?;
         assert_eq!(core.pages.view(SETTINGS), Some(View::Hud));
         apply(&mut core, "hud.dock", "3")?;

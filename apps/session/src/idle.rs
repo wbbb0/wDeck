@@ -546,7 +546,7 @@ fn timer_supported(key: &str, display: bool) -> bool {
 }
 
 fn timer_page(settings: &Settings, managed: bool, display: bool, protected: bool) -> Page {
-    let mut page = Page::new("idle-power", "电源与睡眠")
+    let mut page = Page::new("idle-power", if display { "熄屏与睡眠" } else { "自动睡眠" })
             .note(if !display {
                 "只在 wDeck 空闲时自动睡眠。运行游戏、播放媒体、传输文件或更新时保持唤醒。熄屏由系统管理。"
             } else if protected {
@@ -566,7 +566,7 @@ fn timer_page(settings: &Settings, managed: bool, display: bool, protected: bool
         (
             "idle.battery.sleep",
             "整机睡眠",
-            "使用电池",
+            if display { "" } else { "使用电池" },
             settings.battery_sleep,
         ),
         (
@@ -575,7 +575,12 @@ fn timer_page(settings: &Settings, managed: bool, display: bool, protected: bool
             "连接电源",
             settings.ac_display,
         ),
-        ("idle.ac.sleep", "整机睡眠", "连接电源", settings.ac_sleep),
+        (
+            "idle.ac.sleep",
+            "整机睡眠",
+            if display { "" } else { "连接电源" },
+            settings.ac_sleep,
+        ),
     ] {
         if !timer_supported(key, display) {
             continue;
@@ -614,22 +619,15 @@ pub(super) fn developer_dark(runtime: &std::path::Path) -> bool {
 }
 impl Core {
     pub(super) fn idle_page(&self) -> Page {
-        let mut page = timer_page(
+        timer_page(
             &self.control.idle.settings,
             self.managed,
             self.control.idle.display_control,
             developer_dark(&self.paths.runtime),
-        );
-        if self.startup_supported() {
-            page.push(self.control.startup.field());
-        }
-        page
+        )
     }
     pub(super) fn idle_field(&mut self, role: Role, key: &str, value: &str) -> Result<()> {
         ensure!(self.managed, "requires managed seat");
-        if key == "startup.default" {
-            return self.set_startup(role, value);
-        }
         if !timer_supported(key, self.control.idle.display_control) {
             return Ok(());
         }

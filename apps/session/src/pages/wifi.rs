@@ -84,7 +84,7 @@ impl Core {
             && self
                 .pages
                 .quick_toggles
-                .contains_key(&system::QuickControl::Wifi)
+                .contains_key(&system::Setting::Wifi)
         {
             return;
         }
@@ -245,7 +245,10 @@ mod tests {
                 .get_mut(&role)
                 .unwrap()
                 .insert(0, View::Shelf(ShelfTab::Controls));
-            assert_eq!(pages.expanded_control(), Some(system::QuickControl::Wifi));
+            assert_eq!(
+                pages.expanded_control().map(|card| card.setting),
+                Some(system::Setting::Wifi)
+            );
             scan
         };
         let old = enter_card(&mut pages);

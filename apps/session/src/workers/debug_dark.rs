@@ -21,7 +21,7 @@ use std::{
 };
 use wdeck_protocol::{DeviceKind, Field};
 
-pub(crate) const KEY: &str = "sidebar.debug-dark";
+pub(crate) const SETTING: &str = "developer.debug-dark";
 const PREFERENCE: &str = "debug_dark_on_usb";
 const ONLINE: &str = "/sys/class/power_supply/qcom-battmgr-usb/online";
 const SEAT: &str = "/run/systemd/seats/seat0";
@@ -74,11 +74,20 @@ impl State {
         Ok(state)
     }
 
+    #[cfg(test)]
+    pub(crate) fn missing_helper() -> Self {
+        Self {
+            enabled: true,
+            supported: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn supported(&self) -> bool {
         self.supported
     }
 
-    pub(crate) fn card(&self, base: Field) -> Field {
+    pub(crate) fn field(&self, base: Field) -> Field {
         let failed = self.enabled
             && self
                 .watcher
@@ -89,7 +98,7 @@ impl State {
         } else if failed {
             "供电监听未启动，请关闭后重新开启"
         } else {
-            ""
+            "重新接通 USB 电源时关闭主屏背光，按音量键唤醒"
         };
         base.toggle(self.enabled)
             .value(if failed {
@@ -144,7 +153,7 @@ impl Core {
             db::set(&self.db, PREFERENCE, &enabled)?;
             self.control.debug_dark.apply(enabled);
         }
-        self.render_page(wdeck_protocol::Role::Shell)
+        self.refresh_shared_settings()
     }
 }
 
@@ -539,12 +548,8 @@ mod tests {
 
     #[test]
     fn missing_watcher_is_visible_on_a_compact_card_and_can_be_disabled() {
-        let state = State {
-            enabled: true,
-            supported: true,
-            ..Default::default()
-        };
-        let card = state.card(Field::new(KEY, "插电调试暗屏"));
+        let state = State::missing_helper();
+        let card = state.field(Field::new(SETTING, "插电调试暗屏"));
         assert!(card.value.contains("失败"));
         assert!(card.checked("false"));
     }

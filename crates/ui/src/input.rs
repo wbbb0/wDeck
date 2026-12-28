@@ -541,6 +541,9 @@ impl Context {
     }
 
     pub(crate) fn pan_sheet(&mut self, dy: f32, dragging: bool) -> bool {
+        if self.settings_waiting() {
+            return false;
+        }
         self.adjusting = None;
         self.panel_mut()
             .is_some_and(|panel| panel.pan(dy, dragging))

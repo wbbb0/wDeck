@@ -1,6 +1,8 @@
 //! The user unit is the source of truth. Serialize reads and writes with
 //! system actions; a stale preferences row must never change the next boot.
 use super::*;
+use wdeck_protocol::SettingsCategory;
+const POWER: pages::View = pages::View::System(SettingsCategory::Power);
 use std::{path::Path, process::Command};
 
 #[derive(Default)]
@@ -48,9 +50,8 @@ impl Startup {
         matches!(self.pending, Some(Request::Set(_)))
     }
     pub(super) fn field(&self) -> Field {
-        let field = Field::new("startup.default", "开机进入 wDeck")
-            .section("启动")
-            .toggle(self.enabled.unwrap_or(false));
+        let field =
+            Field::new("startup.default", "开机进入 wDeck").toggle(self.enabled.unwrap_or(false));
         match (self.pending, self.enabled) {
             (Some(Request::Read), _) => field.unavailable_if(true, "正在读取…"),
             (Some(Request::Set(_)), _) => field.unavailable_if(true, "正在保存…"),
@@ -75,7 +76,7 @@ impl Core {
     pub(super) fn set_startup(&mut self, role: Role, value: &str) -> Result<()> {
         let enabled = value.parse::<bool>()?;
         let state = &self.control.startup;
-        if !self.pages.settings_current(role, &pages::View::Idle)
+        if !self.pages.settings_current(role, &POWER)
             || !self.startup_supported()
             || state.pending.is_some()
             || state.enabled != Some(!enabled)
@@ -101,7 +102,7 @@ impl Core {
                 self.inform("未能确认启动设置，请检查系统更新和启动配置");
             }
         }
-        if self.pages.view(pages::SETTINGS) == Some(pages::View::Idle) {
+        if self.pages.view(pages::SETTINGS) == Some(POWER) {
             self.render_page(pages::SETTINGS)?;
         }
         Ok(())

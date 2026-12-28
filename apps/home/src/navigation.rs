@@ -268,6 +268,25 @@ mod tests {
     }
 
     #[test]
+    fn hud_and_legacy_device_links_resolve_to_their_own_categories() {
+        let display = Route::Settings(SettingsRoute::Category(Cat::Display));
+        let audio = Route::Settings(SettingsRoute::Category(Cat::Audio));
+        let hud = Route::Settings(SettingsRoute::Hud);
+        assert_eq!(
+            Route::Settings(SettingsRoute::HudEditor).parent(),
+            Some(hud)
+        );
+        assert_eq!(hud.parent(), Some(display));
+        assert_eq!(DISPLAY.parent(), Some(display));
+        assert_eq!(
+            Route::Settings(SettingsRoute::Device(Dev::Audio)).parent(),
+            Some(audio)
+        );
+        assert_eq!(audio.parent(), None);
+        assert_eq!(display.parent(), None);
+    }
+
+    #[test]
     fn category_switch_and_replay_do_not_create_navigation_entries() {
         let mut stack = History::<u32>::default();
         stack.apply(NETWORK, Move::Open, false, || unreachable!());

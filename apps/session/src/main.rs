@@ -396,6 +396,7 @@ mod monitoring_tests {
 #[derive(Default)]
 struct Controls {
     keyboard: osk::Keyboard,
+    double_home: bool,
     power_menu: bool,
     startup: startup::Startup,
     leaving: Option<Role>,
@@ -539,9 +540,8 @@ impl Core {
             changed_at,
             banner: wdeck_input::SidebarBanner::None,
         })?;
-        let _ = services.input.send(Input::SetDoubleClick(
-            db::preference(&db, "double_home")?.unwrap_or(true),
-        ));
+        let double_home = db::preference(&db, "double_home")?.unwrap_or(true);
+        services.input.send(Input::SetDoubleClick(double_home))?;
         let games = db::list(&db)?;
         let maker_aliases = wdeck_workflow::makers::aliases(&db)?;
         let blurred_apps = db::preference(&db, "blurred_apps")?.unwrap_or_default();
@@ -623,6 +623,7 @@ impl Core {
             pages: Default::default(),
             control: Controls {
                 keyboard,
+                double_home,
                 quick_layout,
                 hud,
                 bottom_timeout,

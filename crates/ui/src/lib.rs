@@ -1620,6 +1620,7 @@ impl Runtime {
                     || sidebar_changed;
                 if changed {
                     c.cancel_order();
+                    c.cancel_category_preview();
                     c.keyboard.reset();
                     if c.edit.is_some() {
                         c.words.clear(&c.w);

@@ -70,7 +70,7 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
         );
     }
     let (key, label, note) = if key == "bottom.seconds" {
-        (BOTTOM_TIMEOUT.into(), "自定义副屏熄灯时间", "前往设置")
+        (BOTTOM_TIMEOUT.into(), "自定义副屏熄屏时间", "前往设置")
     } else if layout {
         (
             format!("{SETTINGS_KEY}layout.{index}"),

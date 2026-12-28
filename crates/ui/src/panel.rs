@@ -613,7 +613,7 @@ impl Panel {
             w.get_sidebar_width()
         } else if p.id == "settings.categories" {
             w.get_category_width()
-        } else if p.settings.is_some() && w.get_settings_wide() {
+        } else if p.settings.is_some() && w.get_settings_page() && w.get_settings_wide() {
             w.get_view_w() - w.get_category_width()
         } else {
             w.get_view_w()
@@ -759,7 +759,7 @@ impl Panel {
                 item.section = field.section.as_str().into();
                 item.column = column as i32;
                 item.columns = if row.image
-                    || matches!(p.style, Style::Tiles | Style::Appearance)
+                    || p.style == Style::Tiles
                     || p.style == Style::ControlCenter && field.span < 2
                 {
                     metrics.columns
@@ -1207,6 +1207,48 @@ mod tests {
         assert_eq!(p.index, 0);
         p.flow.reveal(p.index, &mut p.offset, 396.);
         assert_eq!(p.offset, 0);
+    }
+
+    #[test]
+    fn grouped_settings_restore_their_row_and_scroll_on_both_pane_sizes() {
+        use wdeck_protocol::{SettingsCategory, SettingsPage};
+        let active = SettingsCategory::Input;
+        let mut page = Page::new(active.page_id(), "系统设置");
+        page.settings = Some(SettingsPage {
+            active,
+            categories: vec![(active, Vec::new())],
+        });
+        for i in 0..24 {
+            let field = Field::new(format!("key.{i}"), "选项").toggle(true);
+            page.push(match i {
+                0 => field.section("手柄"),
+                4 => field.section("键盘"),
+                _ => field,
+            });
+        }
+        for (width, height) in [(410., 360.), (1280. * 0.68, 540.)] {
+            let mut panel = Panel::new(page.clone());
+            panel.viewport = Some((width, false, true));
+            panel.replace(page.clone());
+            assert_eq!(panel.flow.rows[4].y - panel.flow.rows[4].top, 26.);
+            assert_eq!(panel.flow.rows[5].y, panel.flow.rows[5].top);
+            for _ in 0..3 {
+                assert!(panel.step(Nav::Rt));
+            }
+            let (window, _) = panel.flow.reveal(panel.index, &mut panel.offset, height);
+            assert!(window.contains(&18) && panel.flow.scroll > 0.);
+            let saved = crate::Bookmark::capture(&panel).unwrap();
+            let scroll = panel.flow.scroll;
+            panel.replace(Page::new(SettingsCategory::Audio.page_id(), "系统设置"));
+            panel.replace(page.clone());
+            assert!(panel.locate(&saved.restore(&panel.page).unwrap()));
+            panel.restore_anchor(saved.offset.unwrap());
+            panel.flow.reveal(panel.index, &mut panel.offset, height);
+            assert_eq!(panel.index, 18);
+            assert_eq!(panel.flow.scroll, scroll);
+            assert!(panel.pan(-180., true));
+            assert!(panel.index < 18);
+        }
     }
 
     #[test]

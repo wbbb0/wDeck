@@ -332,7 +332,7 @@ def control_layout():
             return [(card["id"], card["visible"]) for card in json.loads(row[0])]
 
         default_order = ["quick.wifi", "quick.bluetooth", "quiet", "quick.mute", "quick.light", "reduced",
-                         "quick.keyboard", "quick.auto_keyboard", "sidebar.debug-dark", "quick.hud"]
+                         "quick.auto_keyboard", "sidebar.debug-dark", "quick.hud"]
         hidden = [(card, True) for card in default_order[1:]] + [("quick.wifi", False)]
         assert cards() == hidden
         # X grabs the focused inactive row. B cancels without leaving the page.
@@ -450,7 +450,7 @@ def preferences():
     assert json.loads(config.read_text()) == settings
     key("Escape")
     time.sleep(.3)
-    key("Down", "Down", "Return", "Down", "Down", "Return")
+    key("Down", "Down", "Down", "Return", "Return")
     assert wait("按键布局") == layouts_host
     assert clients("主页") == [origin]
     snap("layout-management")
@@ -516,10 +516,10 @@ def execute():
     key("Right","Return");snap("03-update")
     origin, settings = enter_settings()
     snap("04-system")
-    key("Down","Down","Down","Down","Down","Return")
+    key("Down", "Down", "Down", "Down", "Down", "Down", "Return", "Down", "Down", "Down")
     shared_quiet(settings)
-    key("Down","Down","Return");snap("05-theme")
-    key("Right","Return","Down","Down","Return");snap("06-light")
+    key("Up", "Up", "Up", "Return");snap("05-theme")
+    key("Right", "Return", "Down", "Down", "Right", "Return");snap("06-light")
     control_layout()
     key("Escape","Escape","Escape")
     recover_settings(origin, settings)

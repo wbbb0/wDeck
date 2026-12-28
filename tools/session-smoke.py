@@ -154,7 +154,7 @@ def covered_choice(origin, settings):
     time.sleep(.35)
     assert switch("后台", "Escape") == grid
     time.sleep(.35)
-    restored(switch("系统设置", "Return"))  # the only task card
+    restored(switch("系统设置", "Return"))  # resume the active task card
     assert switch("主页", "ctrl+alt+h") == origin
     restored(switch("系统设置", "Return"))  # reopen the same Home tile
     print("Cold and warm sidebar, nested sidebar, task card and Home restored Settings")
@@ -186,9 +186,18 @@ def shared_quiet(settings):
 
 
 def recover_settings(origin, settings):
-    # Root B returns to the original Home tile. The only remaining card is
-    # Settings, so choosing it from Home must resume the same live process.
+    # Leave only Settings in the grid. Layouts and Updates have their own
+    # persistent cards after root B, just like Settings.
     assert wait("主页") == origin
+    for name in ("按键布局", "更新中心"):
+        (client,) = clients(name)
+        assert owned(name, client)
+        x.request_close(client.window)
+        until = time.monotonic() + 5
+        while clients(name) and time.monotonic() < until:
+            time.sleep(.04)
+        assert not clients(name) and x.keyboard() == origin.window, name
+    assert clients("系统设置") == [settings]
     switch("后台", "alt+Tab")
     time.sleep(.35)
     assert switch("系统设置", "Return") == settings

@@ -8,7 +8,7 @@ fn seat_allows_inactive(command: &Command) -> bool {
         Command::TransitionDone(_)
             | Command::Back
             | Command::Editor { visible: false, .. }
-            | Command::SettingsEditor {
+            | Command::ManagementEditor {
                 revision: 0,
                 visible: false,
                 ..
@@ -248,19 +248,8 @@ impl Core {
             return Ok(());
         }
         match msg.command {
-            Command::SettingsEditor {
-                revision,
-                field,
-                token,
-                visible,
-            } if r == pages::SETTINGS => {
-                if revision == 0 && field.is_empty() && !visible {
-                    if self.pages.release_settings_token(token) {
-                        self.editor_target(r, 0, false)?;
-                    }
-                } else if self.pages.claim_settings_editor(token, revision, field) {
-                    self.editor_target(r, token, visible)?;
-                }
+            Command::ManagementEditor { task, revision, field, token, visible } if r.is_management() => {
+                self.management_editor(r, task, revision, field, token, visible)?;
             }
             Command::ManagementReturn { revision, target } if r.is_management() && r != pages::SETTINGS => {
                 self.tool_return(r, revision, target)?;

@@ -718,7 +718,8 @@ impl Context {
                     None | Some(Edit::Field { remote: true, .. }) => (0, String::new()),
                     _ => return,
                 };
-                self.send(Command::SettingsEditor {
+                self.send(Command::ManagementEditor {
+                    task: self.task.clone(),
                     revision,
                     field,
                     token: self.editor_token,
@@ -1161,7 +1162,7 @@ impl Runtime {
                     | Event::EditorKey { .. }
                     | Event::KeyboardPad { .. }
                     | Event::ToggleKeyboard
-                        if self.c.remote_suspended() =>
+                        if self.c.frame.pending() || self.c.remote_suspended() =>
                     {
                         return;
                     }
@@ -1712,7 +1713,7 @@ impl Runtime {
                     }
                 }
                 self.app.receive_page(c, page.take().map(|p| *p));
-                // A refreshed device grant may have suspended this editor.
+                // The page may have renewed or revoked the editor's field permit.
                 if renew && token == c.editor_token && c.edit.is_some() {
                     c.publish_editor();
                 }

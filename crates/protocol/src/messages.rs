@@ -244,7 +244,8 @@ pub enum Command {
         revision: u64,
         target: Option<u64>,
     },
-    SettingsEditor {
+    ManagementEditor {
+        task: String,
         revision: u64,
         field: String,
         token: u64,

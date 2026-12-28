@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod disk_tests;
 mod game;
+mod management_editor;
 #[cfg(test)]
 mod observation_tests;
 pub(crate) mod proxy;
@@ -397,8 +398,7 @@ pub(super) struct Pages {
     pending_settings: Option<settings_navigation::Pending>,
     settings_candidate: Option<settings_navigation::Candidate>,
     settings_back: Option<u64>,
-    // Client identity and focus generation are checked before dispatch.
-    settings_editor: Option<(u64, u64, String)>,
+    management_editor: Option<management_editor::Grant>,
     // Only the projection currently granted to the shared Saves window.
     // Other instances keep their own draft and generation in Archives.
     pub(super) archive: Option<wdeck_archive_ui::ViewRef>,
@@ -539,9 +539,9 @@ impl Pages {
         if role == UPDATES {
             self.update_link = None;
         }
+        self.forget_management_editor(role);
         if role == SETTINGS {
             self.settings_back = None;
-            self.settings_editor = None;
             self.pending_settings = None;
             self.settings_candidate = None;
             self.retained_settings_device = false;
@@ -1544,7 +1544,7 @@ impl Core {
                 }
                 if role == SETTINGS {
                     self.pages.settings_back = None;
-                    self.pages.settings_editor = None;
+                    self.pages.forget_management_editor(role);
                 }
             }
         }

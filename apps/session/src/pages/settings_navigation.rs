@@ -78,7 +78,7 @@ impl Pages {
         self.retire_device(SETTINGS);
         self.permits.remove(&SETTINGS);
         self.settings_back = None;
-        self.settings_editor = None;
+        self.forget_management_editor(SETTINGS);
         self.pending_settings = None;
         self.retained_settings_device = false;
         if let Some(view) = candidate.source {
@@ -141,35 +141,7 @@ impl Pages {
         self.settings_permit(revision).is_some()
     }
 
-    pub(crate) fn claim_settings_editor(&mut self, token: u64, revision: u64, key: String) -> bool {
-        if token == 0 || !self.settings_editor_allowed(revision, &key) {
-            return false;
-        }
-        self.settings_editor = Some((token, revision, key));
-        true
-    }
-
-    pub(crate) fn settings_editor_live(&self, token: u64) -> bool {
-        self.settings_editor
-            .as_ref()
-            .is_some_and(|(issued, revision, key)| {
-                token == *issued && self.settings_editor_allowed(*revision, key)
-            })
-    }
-
-    pub(crate) fn release_settings_token(&mut self, token: u64) -> bool {
-        if self
-            .settings_editor
-            .as_ref()
-            .is_some_and(|(current, ..)| *current == token)
-        {
-            self.settings_editor = None;
-            return true;
-        }
-        false
-    }
-
-    fn settings_editor_allowed(&self, revision: u64, key: &str) -> bool {
+    pub(super) fn settings_editor_allowed(&self, revision: u64, key: &str) -> bool {
         let Some(p) = self.settings_permit(revision) else {
             return false;
         };
@@ -533,18 +505,11 @@ mod tests {
             Page::new("device.wifi.password", "连接").fields([Field::new(key, "密码").password()]);
         let first = pages.grant(SETTINGS, view.clone(), challenge.clone());
         assert!(pages.settings_editor_allowed(first.revision, key));
-        assert!(pages.claim_settings_editor(17, first.revision, key.into()));
-        assert!(pages.settings_editor_live(17));
-        assert!(pages.claim_settings_editor(18, first.revision, key.into()));
-        assert!(!pages.release_settings_token(17));
-        assert!(!pages.settings_editor_live(17));
-        assert!(pages.settings_editor_live(18));
         assert!(!pages.settings_editor_allowed(first.revision, "device.bt.pin"));
         let mut disabled = challenge.clone();
         disabled.fields[0].disabled = true;
         let next = pages.grant(SETTINGS, view.clone(), disabled);
         assert!(!pages.settings_editor_allowed(first.revision, key));
-        assert!(!pages.settings_editor_live(18));
         assert!(!pages.settings_editor_allowed(next.revision, key));
         let plain = pages.grant(
             SETTINGS,

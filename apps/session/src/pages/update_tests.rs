@@ -426,21 +426,30 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     core.pop(UPDATES)?;
     core.updater.job.as_mut().unwrap().state = "done".into();
     core.updater.writable = true;
-    core.updater.system.local = Some(pending_armada());
+    let pending = pending_armada();
+    core.updater.system.local = Some(pending.clone());
     core.render_page(UPDATES)?;
     assert!(page(&core).field("armada.progress").is_none());
     press(&mut core, "armada.reboot")?;
+    let reboot = View::Updates(Screen::Reboot(updater::Reboot::Armada(Box::new(pending))));
     let stale = page(&core).revision;
-    assert!(page(&core).field("yes").is_some());
+    assert!(core.pages.tool_top(UPDATES, &reopened, &reboot));
+    assert!(core.pages.authorize(UPDATES, stale, "yes", "").is_some());
     core.visit_task(updater::CLIENT)?;
     assert_eq!(present_updates(&mut core)?, reopened);
-    assert_eq!(
-        page(&core).revision,
-        stale,
-        "a link cannot replace a confirmation"
-    );
+    // Rebinding renews the grant even when the link is refused. The same
+    // task must still be confirming the original Armada deployment.
+    assert!(core.pages.tool_top(UPDATES, &reopened, &reboot));
+    assert_eq!(page(&core).id, "confirm.restart");
+    let renewed = page(&core).revision;
+    assert!(core.pages.authorize(UPDATES, stale, "yes", "").is_none());
+    assert!(core.pages.authorize(UPDATES, renewed, "yes", "").is_some());
+
+    // A click already in flight must also recheck the deployment before
+    // executing, even if the changed version has not yet been rendered.
     core.updater.system.local.as_mut().unwrap().pending = Some("版本 C".into());
-    core.render_page(UPDATES)?;
+    core.field(UPDATES, renewed, "yes", String::new())?;
+    assert!(core.control.leaving.is_none());
     assert!(page(&core).field("yes").is_none());
     core.field(UPDATES, stale, "yes", String::new())?;
     assert!(core.control.leaving.is_none());

@@ -5,6 +5,13 @@ use wdeck_protocol::*;
 
 pub(super) const EDIT_CONFLICT: &str = "原值已更新，草稿未提交。请返回后重新核对";
 
+// A validated footer tap can toggle a card, but only a fresh physical
+// shortcut can bypass a newly shown confirmation's double-press guard.
+pub(super) enum YPress {
+    FreshShortcut,
+    Footer,
+}
+
 // System values may originate from a finer-grained control. Always send a
 // legal neighboring tick, even when the maximum isn't a multiple of step.
 fn range_value(
@@ -538,7 +545,7 @@ impl Context {
             .is_some_and(|panel| panel.pan(dy, dragging))
     }
 
-    pub(crate) fn filter(&mut self, mut event: Action, fresh_y: bool) -> Option<Action> {
+    pub(crate) fn filter(&mut self, mut event: Action, y_press: Option<YPress>) -> Option<Action> {
         if matches!(event, Action::Dismiss | Action::Context(_)) {
             self.adjusting = None;
         }
@@ -793,7 +800,7 @@ impl Context {
             };
             if let Some(card) = card.filter(|field| !field.details.is_empty()) {
                 if matches!(event, Action::Nav(Nav::Y)) {
-                    if fresh_y && matches!(card.control, Control::Toggle(_)) {
+                    if y_press.is_some() && matches!(card.control, Control::Toggle(_)) {
                         return self.field(None, 0);
                     }
                     return None;
@@ -881,7 +888,7 @@ impl Context {
             Action::Nav(n @ (Nav::B | Nav::X | Nav::Y | Nav::Select))
                 if self.panel()?.footer(n).is_some() =>
             {
-                self.page_shortcut(n, fresh_y)
+                self.page_shortcut(n, matches!(y_press, Some(YPress::FreshShortcut)))
             }
             Action::Nav(Nav::B) => {
                 if let Some(local) = self.local.take() {

@@ -3948,8 +3948,23 @@ def exercise_control_center(app, out, tmp):
             send(link, {"Ping": n})
             assert read(link)["command"] == {"Pong": n}
 
-        nav("y")
-        assert read(link)["command"] == {"Field": {"revision": 1, "key": "quick.wifi", "value": "false"}}
+        nav("y", "y")
+        wifi_toggle = {"Field": {"revision": 1, "key": "quick.wifi", "value": "false"}}
+        assert read(link)["command"] == wifi_toggle
+        idle(10)  # A held controller shortcut cannot toggle twice.
+        time.sleep(.24)
+        # The grid shows A then Y. Touch Y even just after a controller press.
+        xd("mousemove", 980, 685, "click", 1)
+        assert read(link)["command"] == wifi_toggle
+        # Both cards show the same label. A changed focus invalidates the press.
+        xd("mousemove", 980, 685, "mousedown", 1)
+        time.sleep(.05)
+        nav("right")
+        idle(11)
+        xd("mouseup", 1)
+        time.sleep(.04)
+        idle(12)
+        nav("left")
         fields[0] = dict(fields[0], disabled=True, unavailable="正在应用…")
         send(link, {"Page": dict(page, revision=2)})
         nav("a")
@@ -3966,7 +3981,12 @@ def exercise_control_center(app, out, tmp):
         nav("down", "a")
         assert read(link)["command"] == {"Field": {"revision": 3, "key": rows[0]["key"], "value": ""}}
         nav("up", "y")
-        assert read(link)["command"] == {"Field": {"revision": 3, "key": "quick.bluetooth", "value": "true"}}
+        bt_toggle = {"Field": {"revision": 3, "key": "quick.bluetooth", "value": "true"}}
+        assert read(link)["command"] == bt_toggle
+        # The expanded title shows Y then B. Its Y must still target the header.
+        time.sleep(.06)
+        xd("mousemove", 865, 685, "click", 1)
+        assert read(link)["command"] == bt_toggle
         nav(*(["down"] * len(rows)), "a")
         assert read(link)["command"] == {"Field": {"revision": 3, "key": rows[-1]["key"], "value": ""}}
         time.sleep(.27)
@@ -3974,8 +3994,19 @@ def exercise_control_center(app, out, tmp):
         # The title stays fixed while only the inner list scrolls.
         xd("mousemove", 954, 120, "click", 1)
         assert read(link)["command"] == {"Field": {"revision": 3, "key": "quick.bluetooth", "value": "true"}}
-        cancel = dict(label, key="cancel", control="Action", footer=dict(nav="b", emphasis="Normal"))
-        confirm = dict(label, key="yes", control="Action", footer=dict(nav="y", emphasis="Warning"))
+        cancel = dict(label, key="cancel", label="取消", control="Action", footer=dict(nav="b", emphasis="Normal"))
+        confirm = dict(label, key="yes", label="确定", control="Action", footer=dict(nav="y", emphasis="Warning"))
+        # A menu also has a clickable Y footer. It must never acquire the
+        # physical shortcut's exception to the new warning's 450 ms guard.
+        send(link, {"Page": dict(sample, id="menu.warning", style="Menu", revision=30,
+                                  fields=[rows[0], cancel, confirm])})
+        idle(13)
+        time.sleep(.06)
+        xd("mousemove", 170, 685, "click", 1)
+        idle(14)
+        time.sleep(.46)
+        xd("mousemove", 170, 685, "click", 1)
+        assert read(link)["command"] == {"Field": {"revision": 30, "key": "yes", "value": ""}}
         send(link, {"Page": dict(sample, id="confirm.quick.bluetooth", style="Confirm", revision=4,
                                   fields=[cancel, confirm])})
         nav("b")
@@ -3984,7 +4015,26 @@ def exercise_control_center(app, out, tmp):
         nav("b")
         assert read(link)["command"] == "Back"
         send(link, {"Page": dict(page, revision=4)})
+        # B then A may immediately reverse the motion with the controller.
+        nav("a")
+        assert read(link)["command"] == {"Details": {"revision": 4, "key": "quick.bluetooth"}}
+        send(link, {"Page": details})
+        time.sleep(.26)
         nav("b")
+        assert read(link)["command"] == "Back"
+        send(link, {"Page": dict(page, revision=4)})
+        idle(15)
+        # Press the second row while it is still covered by the outgoing detail.
+        # Releasing after the grid settles must neither toggle nor dismiss.
+        time.sleep(.1)
+        xd("mousemove", 1190, 210, "mousedown", 1)
+        time.sleep(.22)
+        xd("mouseup", 1)
+        time.sleep(.04)
+        idle(16)
+        xd("click", 1)
+        assert read(link)["command"] == {"Field": {"revision": 4, "key": "quick.mute", "value": "true"}}
+        nav("up", "b")
         assert read(link)["command"] == "Back"
         send(link, {"Page": None})
         for active in (False, True):

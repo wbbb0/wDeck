@@ -269,12 +269,12 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     assert!(core.pages.view(HOME).is_none());
     core.pages.root_picker = true;
     core.pending_files = Some((Some(Pick::Root), temp.path().to_owned()));
-    core.pages.layout = Some(HOME);
+    core.enter_management_page(LAYOUTS, View::Layout(None))?;
     core.forget_page_client(HOME)?;
     assert!(!core.pages.root_picker && core.pending_files.is_none());
-    assert!(core.pages.layout.is_none());
+    assert_eq!(core.pages.view(LAYOUTS), Some(View::Layout(None)));
     core.push(HOME, View::Power)?;
-    core.leave_layouts()?;
+    core.forget_page_client(LAYOUTS)?;
     assert_eq!(core.pages.view(HOME), Some(View::Power));
     Ok(())
 }

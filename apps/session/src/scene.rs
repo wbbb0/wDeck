@@ -733,6 +733,7 @@ impl Core {
         } else {
             Some(role)
         };
+        self.layout_focus_to(owner);
         self.exchange_focus_to(owner)?;
         self.files_tasks.retire_focus();
         self.plan_departure_preview(role == Role::Switcher || !role.is_layer());
@@ -855,6 +856,7 @@ impl Core {
         self.cancel_frame();
         self.remember_game_input();
         self.pages.cancel_sidebar_settings();
+        self.layout_focus_to(scene.active_host());
         self.keyboard_handoff(&mut scene);
         self.plan_departure_preview(
             self.focus.base() != Some(&scene.base)
@@ -990,24 +992,6 @@ impl Core {
     pub(super) fn map(&mut self) -> Result<()> {
         if self.wait_for_thaw()? {
             return Ok(());
-        }
-        // Home owns its page stack while covered or in the background. Only
-        // transient layout hosts are dismissed when their scene is replaced.
-        if self
-            .pages
-            .layout_host()
-            .is_some_and(|role| role != Role::Home)
-            && self
-                .focus
-                .current
-                .as_ref()
-                .zip(self.focus.target.as_ref())
-                .is_some_and(|(old, next)| {
-                    old.base.task != next.base.task
-                        || old.owner().role != next.owner().role && !old.covers_same_home(next)
-                })
-        {
-            self.leave_layouts()?;
         }
         for cmd in self.focus.commands() {
             self.send_x(cmd)?;
@@ -1890,7 +1874,7 @@ impl Core {
             Some(role)
         };
         if let Some(page) = page {
-            if self.pages.layout_host() == Some(page) {
+            if page == pages::LAYOUTS {
                 self.stop_layout_observation()?;
             }
             self.revoke_device_view(page);

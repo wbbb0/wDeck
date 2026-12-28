@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod disk_tests;
 mod game;
+mod layouts;
 #[cfg(test)]
 mod observation_tests;
 pub(crate) mod proxy;
@@ -25,6 +26,7 @@ mod warning_tests;
 mod wifi;
 use super::*;
 pub(super) use quick_layout::QuickLayout;
+pub(super) const LAYOUTS: Role = Role::App(ManagementKind::Layouts);
 pub(super) const SETTINGS: Role = Role::App(ManagementKind::Settings);
 use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
@@ -371,7 +373,7 @@ pub(super) struct Pages {
     wifi_scans: HashMap<Role, wifi::Scan>,
     reread_display: HashSet<Role>,
     proxy: proxy::State,
-    layout: Option<Role>,
+    layout_call: Option<(uuid::Uuid, uuid::Uuid)>,
     pub(super) shelf: ShelfTab,
     pub(super) pending_reader: Option<(u64, Reader)>,
     sidebar_settings: Option<(u64, sidebar_settings::Destination)>,
@@ -432,9 +434,6 @@ impl Pages {
         })
     }
 
-    pub(super) fn layout_host(&self) -> Option<Role> {
-        self.layout
-    }
     pub(super) fn showing_game_input(&self) -> bool {
         matches!(
             self.stacks.get(&Role::Shell).and_then(|s| s.last()),
@@ -798,8 +797,11 @@ impl Core {
         if role == SETTINGS && self.pages.proxy.idle() {
             self.pages.proxy = proxy::State::default();
         }
-        if self.pages.layout == Some(role) {
-            self.close_layout_editor()?;
+        if role == LAYOUTS {
+            self.pages.layout_call = None;
+            for command in self.layouts.close().commands {
+                self.send_input(command)?;
+            }
         }
         Ok(())
     }
@@ -810,9 +812,16 @@ impl Core {
         Ok(())
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
-        if self.pages.layout == Some(role) && self.pages.view(role).as_ref() != Some(&view) {
-            self.stop_layout_observation()?;
+        if role == LAYOUTS {
+            return self.enter_layout(view);
         }
+        if let View::Layout(owner) = view {
+            return self.open_layout(owner);
+        }
+        ensure!(
+            !matches!(view, View::LaunchLayout(_) | View::Sensitivity),
+            "layout host required"
+        );
         if role == SETTINGS {
             return self.push_settings(view);
         }
@@ -845,9 +854,7 @@ impl Core {
                 _ => {}
             }
         }
-        let prior = self.pages.layout;
         if let Err(error) = self.render_page(role) {
-            self.pages.layout = prior;
             if added {
                 self.pages.stacks.entry(role).or_default().pop();
             }
@@ -907,6 +914,15 @@ impl Core {
         match self.pages.view(role) {
             Some(View::Proxy) if self.pages.proxy.back() => self.render_page(role),
             Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout(_)) => {
+                ensure!(role == LAYOUTS, "layout host required");
+                if self
+                    .pages
+                    .permits
+                    .get(&role)
+                    .is_some_and(|p| p.wire.id == "layout.unavailable")
+                {
+                    return self.return_from_management(role);
+                }
                 let effect = self.layouts.back(&self.db)?;
                 self.layout_result(effect)
             }
@@ -950,7 +966,7 @@ impl Core {
                 let out = self.workflow.add(&self.db)?;
                 self.import_result(out, true)
             }
-            Route::Layouts => self.push(r, View::Layout(None)),
+            Route::Layouts => self.open_layout(None),
             Route::Files(path) => {
                 self.pending_files = path.map(|p| (None, p));
                 self.open_task("files")
@@ -991,17 +1007,6 @@ impl Core {
         let Some(view) = self.pages.view(r) else {
             return self.clear(r);
         };
-        if self.pages.layout == Some(r) {
-            let retained = match &view {
-                View::Layout(owner) => self.layouts.retained_page(owner.as_deref(), false),
-                View::LaunchLayout(owner) => self.layouts.retained_page(Some(owner), true),
-                _ => None,
-            };
-            if let Some(page) = retained {
-                self.present(r, view, page);
-                return Ok(());
-            }
-        }
         let p = match &view {
             View::SettingsTarget { .. } => anyhow::bail!("unresolved settings destination"),
             View::System(category) => self.system_page(*category)?,
@@ -1093,20 +1098,9 @@ impl Core {
                         .fields([Field::new("back", "返回").cancel()])
                 }
             }
-            View::LaunchLayout(id) => {
-                self.pages.layout = Some(r);
-                let effect = self.layouts.open_launch(&self.db, id)?;
-                return self.layout_result(effect);
-            }
-            View::Sensitivity => {
-                self.pages.layout = Some(r);
-                let effect = self.layouts.open_sensitivity(&self.db)?;
-                return self.layout_result(effect);
-            }
-            View::Layout(owner) => {
-                self.pages.layout = Some(r);
-                let effect = self.layouts.open(&self.db, owner.as_deref())?;
-                return self.layout_result(effect);
+            View::Layout(_) | View::LaunchLayout(_) | View::Sensitivity => {
+                ensure!(r == LAYOUTS, "layout host required");
+                return self.repaint_layout(view);
             }
             View::Import(id) => self.workflow.page(id).context("missing import")?,
             View::Shelf(tab) => match tab {
@@ -1544,7 +1538,20 @@ impl Core {
                 self.import_result(out, true)
             }
             View::Sensitivity | View::Layout(_) | View::LaunchLayout(_) => {
-                if self.pages.layout != Some(r) {
+                if r != LAYOUTS || !self.focus.confirmed || !self.focus.valid(self.focus.epoch, r) {
+                    return Ok(());
+                }
+                if !self.layout_target_live(&view) {
+                    return self.retire_missing_layout();
+                }
+                if key == "layout.launch"
+                    && !matches!(&view, View::LaunchLayout(id) if self.pages.layout_intent(id).is_some())
+                {
+                    return Ok(());
+                }
+                if matches!(key, "layout.name" | "layout.binding.keys")
+                    && !self.pages.layout_editor_allowed(revision, key)
+                {
                     return Ok(());
                 }
                 if self.layouts.observing_device() && !self.layout_observation_allowed() {
@@ -1892,102 +1899,6 @@ impl Core {
         }
         self.update_quick()
     }
-    pub(super) fn layout_observation_allowed(&self) -> bool {
-        self.pages.layout.is_some_and(|role| {
-            self.focus.confirmed
-                && self
-                    .focus
-                    .current
-                    .as_ref()
-                    .is_some_and(|scene| scene.active_host() == Some(self.focus.page_host(role)))
-                && matches!(
-                    self.pages.stacks.get(&role).and_then(|s| s.last()),
-                    Some(View::Layout(_) | View::LaunchLayout(_))
-                )
-        }) && self.monitor.seat.accepts_input()
-            && self.monitor.interactive(self.managed)
-            && self.control.leaving.is_none()
-            && !self.control.idle.input_blocked()
-            && !self.control.idle.sleep_in_progress(Instant::now())
-            && !self.control.keyboard.holds_surface()
-            && !self.has_internal_editor()
-    }
-
-    pub(super) fn stop_layout_observation(&mut self) -> Result<()> {
-        if self.layouts.observing_device() {
-            // Revoke the local token and page before issuing the matching stop.
-            let effect = self.layouts.stop_observation(&self.db)?;
-            self.layout_result(effect)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn layout_result(&mut self, effect: LayoutEffect) -> Result<()> {
-        for cmd in effect.commands {
-            self.send_input(cmd)?;
-        }
-        if let Some(observation) = effect.start_observation {
-            if !self.layout_observation_allowed() {
-                return self.stop_layout_observation();
-            }
-            self.send_input(Input::StartObservation {
-                generation: self.focus.epoch,
-                observation,
-            })?;
-        }
-        if effect.changed {
-            self.library();
-        }
-        if effect.changed || effect.speed_changed {
-            // Changing output mode must renew the route and the X11 menu
-            // policy together, including Native -> Native preset edits.
-            if let Some(scene) = self
-                .focus
-                .current
-                .clone()
-                .filter(|scene| self.focus.confirmed && scene.owner().role.is_none())
-            {
-                self.request_focus(scene)?;
-            }
-        }
-        if let Some(role) = self.pages.layout {
-            if effect.back {
-                self.pages.layout = None;
-                let origin = self.pages.view(role);
-                self.pop(role)?;
-                if let Some(id) = effect.launch {
-                    ensure!(
-                        role == Role::Home && origin == Some(View::LaunchLayout(id.clone())),
-                        "stale launch"
-                    );
-                    return self.game_action(&id, GameAction::Play);
-                }
-            } else if let Some(p) = effect.page {
-                if let Some(view @ (View::Sensitivity | View::Layout(_) | View::LaunchLayout(_))) =
-                    self.pages.view(role)
-                {
-                    self.present(role, view, p);
-                }
-            }
-        }
-        Ok(())
-    }
-    fn close_layout_editor(&mut self) -> Result<()> {
-        self.pages.layout = None;
-        for command in self.layouts.close().commands {
-            self.send_input(command)?;
-        }
-        Ok(())
-    }
-    pub(super) fn leave_layouts(&mut self) -> Result<()> {
-        if let Some(role) = self.pages.layout {
-            self.close_layout_editor()?;
-            if role == Role::Home {
-                self.pop(role)?;
-            }
-        }
-        Ok(())
-    }
     pub(super) fn choose_root(&mut self, path: PathBuf) -> Result<()> {
         ensure!(
             path.is_absolute() && path.parent().is_some() && !path.starts_with(&self.paths.data),
@@ -2103,7 +2014,7 @@ mod tests {
         wdeck_layouts::install_schema(&db).unwrap();
         let mut layouts = wdeck_layouts::Layouts::default();
         let mut pages = Pages::default();
-        let role = Role::Home;
+        let role = LAYOUTS;
         let view = View::Sensitivity;
         pages.stacks.insert(role, vec![view.clone()]);
         let mut wire = pages.grant(

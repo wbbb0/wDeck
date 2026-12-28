@@ -23,7 +23,7 @@ def active():
     return run("xdotool","getwindowfocus","getwindowname").removeprefix("wDeck · ")
 def ready(name):
     roles = {"主页": "home", "文件管理": "files", "导入游戏": "import:idle",
-             "后台": "switcher", "全局侧边栏": "shell"}
+             "后台": "switcher", "全局侧边栏": "shell", "按键布局": "layouts"}
     # Focus can precede the first drawable update. Require the UI's commit
     # receipt for this handoff before injecting the next ordinary command.
     lines = (out/"smoke.log").read_bytes()[session_start:].rpartition(b"timing session request ")[2]
@@ -314,8 +314,21 @@ def execute():
     p=start()
     wait("主页",12)
     snap("01-home")
-    key("e","e","Return");snap("02-layouts")
-    key("Escape","Right","Return");snap("03-update")
+    home_pid = focused_pid()
+    key("e","e","Return")
+    wait("按键布局", 12)
+    layouts_pid = focused_pid()
+    assert layouts_pid != home_pid, "Layouts opened inside Home"
+    snap("02-layouts")
+    key("Escape")
+    wait("主页")
+    assert focused_pid() == home_pid
+    key("Return")
+    wait("按键布局")
+    assert focused_pid() == layouts_pid, "hot entry created a second Layouts host"
+    key("Escape")
+    wait("主页")
+    key("Right","Return");snap("03-update")
     key("Escape","Down","Return");snap("04-system")
     key("Down","Down","Down","Down","Down","Return","Down","Down","Return");snap("05-theme")
     key("Right","Return","Down","Down","Return");snap("06-light")

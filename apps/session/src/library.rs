@@ -330,6 +330,7 @@ impl Core {
         let refresh_disk = self.disk.active && games != self.games;
         self.maker_aliases = wdeck_workflow::makers::aliases(&self.db)?;
         self.games = games;
+        self.refresh_layout_installations()?;
         self.monitor.playtime.recheck();
         self.protect_roots()?;
         if refresh_disk {

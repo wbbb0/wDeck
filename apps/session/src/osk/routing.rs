@@ -184,7 +184,7 @@ impl Core {
     pub(crate) fn editor_target(&mut self, role: Role, token: u64, visible: bool) -> Result<()> {
         if !matches!(
             role,
-            Role::Home | Role::Import | Role::Files | pages::SETTINGS
+            Role::Home | Role::Import | Role::Files | pages::SETTINGS | pages::LAYOUTS
         ) {
             return Ok(());
         }

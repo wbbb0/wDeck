@@ -3,7 +3,7 @@ use crate::speed::{Speed, DEFAULT};
 
 impl Layouts {
     pub fn open_sensitivity(&mut self, db: &Connection) -> Result<LayoutEffect> {
-        let mut effect = self.close();
+        let mut effect = self.suspend();
         self.owner = None;
         self.view = View::SystemSpeed;
         effect.page = self.publish(db, false)?.page;

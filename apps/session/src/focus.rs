@@ -114,6 +114,7 @@ impl Scene {
             .filter(|l| l.surface == Surface::Sidebar)
             .map(|l| l.window)
     }
+    #[cfg(test)]
     pub fn covers_same_home(&self, other: &Self) -> bool {
         self.base == other.base
             && self.base.role == Some(Role::Home)

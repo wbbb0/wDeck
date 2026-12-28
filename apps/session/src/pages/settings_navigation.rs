@@ -147,16 +147,9 @@ impl Core {
         // P6 will give these tools their own hosts. Until then they continue
         // in Home above its existing sheet, without extending Settings' grants.
         ensure!(
-            matches!(
-                view,
-                View::Storage | View::Hidden | View::Sensitivity | View::Layout(None) | View::Power
-            ),
+            matches!(view, View::Storage | View::Hidden | View::Power),
             "unexpected settings destination"
         );
-        if self.pages.layout.is_some() && matches!(view, View::Layout(_) | View::Sensitivity) {
-            self.inform("请先完成当前布局编辑");
-            return Ok(());
-        }
         self.push(Role::Home, view)?;
         self.go("home")
     }

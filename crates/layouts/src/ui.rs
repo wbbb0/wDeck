@@ -264,7 +264,16 @@ impl Sample {
     }
 }
 
+// Only domain state can survive a change of owner. Rebuild actions, field
+// permits and the device map from current data on every resume.
+struct Suspended {
+    view: View,
+    base: String,
+    draft: Option<Draft>,
+}
+
 pub struct Layouts {
+    suspended: BTreeMap<Option<String>, Suspended>,
     allow_virtual_gamepad: bool,
     native: bool,
     device: DeviceKind,
@@ -295,6 +304,7 @@ impl Default for Layouts {
 impl Layouts {
     pub fn new(allow_virtual_gamepad: bool) -> Self {
         Self {
+            suspended: BTreeMap::new(),
             allow_virtual_gamepad,
             native: false,
             device: DeviceKind::default(),
@@ -331,7 +341,7 @@ impl Layouts {
     }
     pub fn open_launch(&mut self, db: &Connection, owner: &str) -> Result<LayoutEffect> {
         let owner = store::owner_id(owner)?;
-        let mut effect = self.close();
+        let mut effect = self.suspend();
         self.owner = Some(owner);
         self.launching = true;
         self.view = View::Launch;
@@ -417,25 +427,81 @@ impl Layouts {
         Ok(self.temporary.remove(&owner).is_some())
     }
 
+    /// Explicitly start this owner over. Normal foreground changes use resume.
     pub fn open(&mut self, db: &Connection, owner: Option<&str>) -> Result<LayoutEffect> {
         let owner = owner.map(store::owner_id).transpose()?;
-        let mut effect = self.close();
+        let mut effect = self.suspend();
+        self.suspended.remove(&owner);
         self.owner = owner;
         self.view = View::Main;
         effect.page = self.publish(db, false)?.page;
         Ok(effect)
     }
 
-    /// Repainting a covered layout must not re-open it from its root. A
-    /// different installation or launch dialog still gets a fresh editor.
+    fn suspend(&mut self) -> LayoutEffect {
+        if !self.launching && !matches!(self.view, View::Closed | View::SystemSpeed | View::Main)
+        {
+            // A device must be selected again. Never resume an old confirmation
+            // about a shared preset that another context could have changed.
+            let view = match std::mem::replace(&mut self.view, View::Closed) {
+                View::Test(_) | View::Calibration(..) => View::Devices,
+                View::Delete(id) => View::Preset(id),
+                view => view,
+            };
+            self.suspended.insert(
+                self.owner.take(),
+                Suspended {
+                    view,
+                    base: std::mem::take(&mut self.base),
+                    draft: self.draft.take(),
+                },
+            );
+        }
+        self.end_view()
+    }
+
+    /// The singleton host has one ordinary editor per live installation, plus
+    /// the global editor. A launch selector and the settings shortcut may cover
+    /// any one of those editors, even for the very same installation.
+    pub fn resume(&mut self, db: &Connection, owner: Option<&str>) -> Result<LayoutEffect> {
+        let owner = owner.map(store::owner_id).transpose()?;
+        let mut effect = self.suspend();
+        self.owner = owner;
+        if let Some(saved) = self.suspended.remove(&self.owner) {
+            self.view = saved.view;
+            self.base = saved.base;
+            self.draft = saved.draft;
+        } else {
+            self.view = View::Main;
+        }
+        effect.page = match self.publish(db, false) {
+            Ok(out) => out.page,
+            Err(LayoutError::Missing | LayoutError::Changed) if self.draft.is_none() => {
+                self.view = View::Main;
+                self.base = store::DESKTOP_ID.into();
+                self.publish(db, false)?.page
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(effect)
+    }
+
+    pub fn retain_installations(&mut self, owners: impl Iterator<Item = Uuid>) {
+        if self.suspended.keys().any(Option::is_some) {
+            let live: std::collections::HashSet<_> = owners.collect();
+            self.suspended.retain(|owner, _| {
+                owner
+                    .as_ref()
+                    .is_none_or(|id| Uuid::try_parse(id).is_ok_and(|id| live.contains(&id)))
+            });
+        }
+    }
+
+    /// Repainting a covered layout must not re-open it from its root.
     pub fn retained_page(&self, owner: Option<&str>, launching: bool) -> Option<Page> {
         if owner != self.owner.as_deref()
             || self.launching != launching
-            || (self.draft.is_none()
-                && !matches!(
-                    self.view,
-                    View::Devices | View::Test(_) | View::Calibration(_, _)
-                ))
+            || matches!(self.view, View::Closed | View::SystemSpeed)
         {
             return None;
         }
@@ -490,6 +556,12 @@ impl Layouts {
     }
 
     pub fn close(&mut self) -> LayoutEffect {
+        self.suspended.clear();
+        self.end_view()
+    }
+
+    fn end_view(&mut self) -> LayoutEffect {
+        self.owner = None;
         self.launching = false;
         self.view = View::Closed;
         self.selected = None;
@@ -597,7 +669,7 @@ impl Layouts {
                     self.allow_virtual_gamepad,
                     self.native,
                 )?;
-                effect = self.close();
+                effect = self.end_view();
                 effect.changed = true;
                 effect.back = true;
                 effect.launch = Some(id);
@@ -768,7 +840,7 @@ impl Layouts {
             View::Sensitivity(Some(id)) => View::Preset(id.clone()),
             View::Sensitivity(None) => View::Main,
             View::SystemSpeed | View::Closed | View::Main | View::Launch => {
-                effect = self.close();
+                effect = self.end_view();
                 effect.back = true;
                 return Ok(effect);
             }
@@ -991,15 +1063,18 @@ impl Layouts {
 
     fn check_reset_target(&self, db: &Connection, part: MapPart) -> Result<()> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        if let Some(stamp) = &draft.xbox_stamp {
-            if Some(stamp)
-                != self
-                    .xbox_draft_stamp(db, &draft.target, draft.lower.mode)?
-                    .as_ref()
-                || !part.overridden(draft, &draft.effective()?.value)
-            {
-                return Err(LayoutError::Changed);
-            }
+        self.check_draft(db, draft)?;
+        if !part.overridden(draft, &draft.effective()?.value) {
+            return Err(LayoutError::Changed);
+        }
+        Ok(())
+    }
+
+    fn check_draft(&self, db: &Connection, draft: &Draft) -> Result<()> {
+        if draft.xbox_stamp != self.xbox_draft_stamp(db, &draft.target, draft.lower.mode)? {
+            return Err(LayoutError::Changed);
+        }
+        if draft.xbox_stamp.is_some() {
             return Ok(());
         }
         let (revision, lower) = match &draft.target {
@@ -1022,20 +1097,27 @@ impl Layouts {
                     .preset,
             ),
         };
-        if revision != draft.revision
-            || lower != draft.lower
-            || !part.overridden(draft, &lower.apply(&draft.patch)?.value)
-        {
+        if revision != draft.revision {
             return Err(LayoutError::Changed);
+        }
+        if lower != draft.lower {
+            // Speed is resolved separately on publication and output. An edit
+            // to it in Settings does not invalidate an otherwise intact draft.
+            let mut previous = draft.lower.clone();
+            let mut current = lower;
+            let speed = crate::speed::Speed::global(db)?;
+            speed.apply(&mut previous.value);
+            speed.apply(&mut current.value);
+            if previous != current {
+                return Err(LayoutError::Changed);
+            }
         }
         Ok(())
     }
 
     fn save_draft(&mut self, db: &Connection) -> Result<()> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        if draft.xbox_stamp != self.xbox_draft_stamp(db, &draft.target, draft.lower.mode)? {
-            return Err(LayoutError::Changed);
-        }
+        self.check_draft(db, draft)?;
         let target = match &draft.target {
             EditTarget::New(source) => {
                 let created = store::create(db, source, &draft.title, false, Some(&draft.patch))?;

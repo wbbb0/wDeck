@@ -2253,12 +2253,15 @@ def exercise_preview(app, tmp):
         card = dict(id="app:fixture", title="Window", subtitle="", art="",
                     preview=source, foreground=True, attention=False)
 
+        def is_preview(pixel):
+            return max(abs(a - b) for a, b in zip(pixel, (28, 39, 64))) < 4
+
         def expect_preview(visible):
             end = time.monotonic() + 2
             while time.monotonic() < end:
                 frame = ImageGrab.grab().convert("RGB")
                 p = frame.getpixel((frame.width//8, frame.height//8))
-                if (max(abs(a-b) for a,b in zip(p, (28,39,64))) < 4) == visible:
+                if is_preview(p) == visible:
                     return
                 time.sleep(.03)
             raise AssertionError(("preview", visible, p))
@@ -2273,7 +2276,35 @@ def exercise_preview(app, tmp):
             x.change(x.root, prop, "CARDINAL", 32, (xid * 1)(0), 1)
             x.bind("Sync", c.c_int, c.c_void_p, c.c_int)(x.display, 0)
 
+        def check_card_corners(link):
+            # Keep the focus ring on a neighbour. A rounded border alone can
+            # still leave the captured pixels visible outside the card.
+            neighbour = dict(id="other", title="Other", subtitle="", art="",
+                             foreground=False, attention=False)
+            send(link, {"Tasks": [card, neighbour]})
+            switcher_motion(link, 1, "enter", card["id"], card["id"])
+            time.sleep(.4)
+            send(link, {"Navigate": "right"})
+            time.sleep(.25)
+            frame = ImageGrab.grab().convert("RGB")
+            unit = min(frame.width / 960, frame.height / 536)
+            left, top = 32 * unit, 6 * unit
+            right = left + (frame.width - 48 * unit) / 3 - 16 * unit
+            bottom = top + (frame.height - 54 * unit) / 2 - 46 * unit
+            radius = 14 * unit
+            background = frame.getpixel((int(left / 2), int(top + radius)))
+            for x, dx in [(left, 1), (right, -1)]:
+                for y, dy in [(top, 1), (bottom, -1)]:
+                    def sample(fraction):
+                        return frame.getpixel((int(x + dx * radius * fraction),
+                                               int(y + dy * radius * fraction)))
+                    outer, inner = sample(.15), sample(.65)
+                    assert outer == background, ("square preview", x, y, outer)
+                    assert is_preview(inner), ("missing preview", x, y, inner)
+            send(link, {"Tasks": [card]})
+
         with client(app, "switcher", tmp, standby=True, before_show=capture_hidden) as (link, _):
+            check_card_corners(link)
             switcher_motion(link, 1, "hold_task", card["id"], token=321)
             assert read(link)["command"] == {"TransitionDone": 321}
             expect_preview(True)
@@ -2338,7 +2369,7 @@ def exercise_preview(app, tmp):
     finally:
         x.bind("DeleteProperty", c.c_int, c.c_void_p, xid, xid)(x.display, x.root, x.atom(prop))
         x.bind("CloseDisplay", c.c_int, c.c_void_p)(x.display)
-    print("XComposite task preview, pause retention and private surface revocation passed")
+    print("XComposite preview, rounded corners, pause retention and private surface revocation passed")
 
 
 def exercise_motion(app, tmp):

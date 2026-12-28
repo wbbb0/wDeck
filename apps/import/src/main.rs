@@ -46,7 +46,13 @@ impl wdeck_ui::Application for Wizard {
                     self.dismiss(c);
                 }
             }
-            Action::Receive(Event::Network(NetworkEvent::Selected)) => self.dismiss(c),
+            Action::Receive(Event::Network(NetworkEvent::Selected {
+                browser,
+                serial,
+                result: Ok(()),
+            })) if self.browser.as_ref().is_some_and(|b| b.network_selection(browser, serial)) => {
+                self.dismiss(c)
+            }
             Action::Receive(Event::Network(event)) => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.network_event(c, &event, true)

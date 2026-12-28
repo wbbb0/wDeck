@@ -54,6 +54,7 @@ impl Browser {
         if !matches!(self.picker, None | Some(Pick::Source)) {
             return;
         }
+        self.net.browser = self.id;
         let changed = matches!(event, NetworkEvent::Catalog(items) if self.net.catalog.as_ref() != Some(items));
         self.net.receive(c, event, self.picker.is_some(), visible);
         if changed && self.path.as_os_str().is_empty() {
@@ -63,6 +64,9 @@ impl Browser {
                 self.panel.locate(&key);
             }
         }
+    }
+    pub fn network_selection(&self, browser: u64, serial: u64) -> bool {
+        self.id == browser && self.net.selecting == Some(serial)
     }
     pub fn network_active(&self) -> bool {
         self.net.active
@@ -314,6 +318,9 @@ impl Browser {
     }
     pub fn cancel(&mut self, c: &mut Context) {
         self.net.close(c);
+        if self.id != 0 && matches!(self.picker, None | Some(Pick::Source)) {
+            network::send(c, NetworkCommand::Close { browser: self.id });
+        }
         if let Some(serial) = self
             .inspection
             .take()
@@ -796,6 +803,18 @@ impl SourceScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_selection_receipt_dismisses_only_the_submitting_browser_once() {
+        let mut browser = Browser::default();
+        browser.id = 19;
+        browser.net.selecting = Some(31);
+        assert!(!browser.network_selection(18, 31));
+        assert!(!browser.network_selection(19, 30));
+        assert!(browser.network_selection(19, 31));
+        browser.net.selecting = None;
+        assert!(!browser.network_selection(19, 31));
+    }
+
     #[test]
     fn changed_library_retires_the_old_locations_request_in_every_tab() {
         let mut tabs = [

@@ -582,6 +582,33 @@ mod tests {
     }
 
     #[test]
+    fn unpublished_connections_clean_up_on_refusal_but_keep_committed_records() -> Result<()> {
+        for outcome in [Err(NetworkError::Cancelled), Err(NetworkError::Unavailable), Ok(())] {
+            let temp = Temp::new();
+            let info = info();
+            let key = Key::new(&info).unwrap();
+            let vault = Vault::open(temp.0.clone());
+            let staged = vault.stage(key, record(&info))?;
+            vault.install(staged, &|| false)?;
+            let pool = Pool::with_vault(temp.0.clone());
+            let client = pool.access(&info);
+            let cancelled = std::cell::Cell::new(false);
+            let result = pool.finish_new(&info, &|| cancelled.get(), |_| {
+                // Cancellation after the catalog owner's decision cannot change it.
+                cancelled.set(true);
+                outcome
+            });
+            assert_eq!(result, outcome);
+            assert_eq!(client.matches(&info.root()), outcome.is_ok());
+            assert_eq!(
+                Vault::open(temp.0.clone()).summary(key, &info.endpoint).0,
+                outcome.is_ok()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_rotation_preserves_the_prior_record() {
         let temp = Temp::new();
         let info = info();

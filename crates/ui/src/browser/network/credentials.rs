@@ -171,7 +171,13 @@ impl Network {
             return;
         }
         if let Some(item) = self.current(&path) {
-            send(c, NetworkCommand::Forget(item.info.root()));
+            send(
+                c,
+                NetworkCommand::Forget {
+                    browser: self.browser,
+                    path: item.info.root(),
+                },
+            );
             self.issue = None;
             if self.path.as_ref().is_some_and(|p| p.key == path.key) {
                 self.clear_entries();

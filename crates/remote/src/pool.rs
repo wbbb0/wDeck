@@ -217,7 +217,7 @@ impl Slot {
             if let Ok(mut lane) = lane.try_lock() {
                 if lane.cached.as_ref().is_some_and(|cached| {
                     cached.generation != self.generation()
-                        || cached.last.elapsed() >= Duration::from_secs(60)
+                        || cached.last.elapsed() >= crate::BROWSE_IDLE
                 }) {
                     lane.cached = None;
                 }
@@ -228,12 +228,9 @@ impl Slot {
         }
         if !busy && !self.remember_session.load(Ordering::Relaxed) {
             let mut login = self.login.lock().unwrap();
-            if !login
-                .password
-                .as_ref()
-                .is_some_and(|password| password.keep_for_session)
-            {
+            if login.password.as_ref().is_some_and(|password| !password.keep_for_session) {
                 login.password = None;
+                self.generation.fetch_add(1, Ordering::AcqRel);
             }
         }
     }
@@ -296,6 +293,7 @@ impl Slot {
                     // failures. A manual login can retry either case.
                     login.blocked = true;
                     login.password = None;
+                    self.generation.fetch_add(1, Ordering::AcqRel);
                 }
                 Err(_) => (),
             }
@@ -486,8 +484,20 @@ impl Pool {
         })
     }
 
-    /// Only called by the catalog owner after rechecking cancellation and capacity.
     pub fn publish_new(&self, prepared: NewConnection) -> Result<()> {
+        self.publish_with(prepared, &|| false, |_| Ok(()))
+    }
+
+    /// Runs entirely on the creating worker. Only this worker knows the new
+    /// key until the catalog owner accepts it. No vault I/O holds the pool
+    /// lock. The owner may still refuse after installation (e.g. cancellation
+    /// or a failed SQLite transaction), in which case this worker rolls back.
+    pub fn publish_with(
+        &self,
+        prepared: NewConnection,
+        stop: &dyn Fn() -> bool,
+        commit: impl FnOnce(&ConnectionInfo) -> Result<()>,
+    ) -> Result<()> {
         let NewConnection {
             info,
             secret,
@@ -496,8 +506,7 @@ impl Pool {
         } = prepared;
         let mut entry = self.entry(&info);
         let slot = Arc::get_mut(&mut entry.slot).expect("unpublished slot");
-        let mut slots = self.slots.lock().unwrap();
-        if slots.contains_key(&info.key) {
+        if self.slots.lock().unwrap().contains_key(&info.key) {
             return Err(NetworkError::Changed);
         }
         let saved = if let Some(staged) = staged {
@@ -505,7 +514,7 @@ impl Pool {
                 self.vault
                     .as_ref()
                     .ok_or(NetworkError::Vault)?
-                    .install(staged, &|| false)?,
+                    .install(staged, stop)?,
             )
         } else {
             None
@@ -517,8 +526,35 @@ impl Pool {
             keep_for_session,
         });
         slot.cache(&mut slot.browse.lock().unwrap(), pipe, slot.generation());
-        slots.insert(info.key, entry);
-        Ok(())
+        {
+            let mut slots = self.slots.lock().unwrap();
+            if slots.contains_key(&info.key) {
+                drop(slots);
+                if !keep_for_session {
+                    self.remove_saved(&info)?;
+                }
+                return Err(NetworkError::Changed);
+            }
+            slots.insert(info.key.clone(), entry);
+        }
+        self.finish_new(&info, stop, commit)
+    }
+
+    pub(super) fn finish_new(
+        &self,
+        info: &ConnectionInfo,
+        stop: &dyn Fn() -> bool,
+        commit: impl FnOnce(&ConnectionInfo) -> Result<()>,
+    ) -> Result<()> {
+        let outcome = if stop() {
+            Err(NetworkError::Cancelled)
+        } else {
+            commit(info)
+        };
+        if outcome.is_err() {
+            self.remove(info)?;
+        }
+        outcome
     }
 
     pub fn probe(
@@ -562,6 +598,13 @@ pub struct LoginRevision {
 }
 
 impl LoginRevision {
+    /// Check the exact slot without reopening or retaining a dead connection.
+    pub fn current(&self) -> bool {
+        self.slot
+            .upgrade()
+            .is_some_and(|slot| self.matches(&slot, self.generation))
+    }
+
     fn matches(&self, slot: &Arc<Slot>, generation: u64) -> bool {
         self.generation == generation
             && !slot.stopped()
@@ -603,8 +646,28 @@ impl Client {
         parts: &[String],
         cancel: &dyn Fn() -> bool,
     ) -> Result<DirectoryListing> {
-        self.authenticate_secret(Secret::new(password)?, remember, !remember, parts, cancel)
-            .map(|(_, items)| items)
+        self.authenticate_listing(password, remember, parts, cancel)
+            .map(|(items, _)| items)
+    }
+
+    /// Capture the login that produced the listing. Reading the current
+    /// generation afterwards could authorize a result from another account.
+    pub fn authenticate_listing(
+        &self,
+        password: String,
+        remember: bool,
+        parts: &[String],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(DirectoryListing, LoginRevision)> {
+        let (generation, items) =
+            self.authenticate_secret(Secret::new(password)?, remember, !remember, parts, cancel)?;
+        Ok((
+            items,
+            LoginRevision {
+                slot: Arc::downgrade(&self.0),
+                generation,
+            },
+        ))
     }
 
     fn authenticate_secret(
@@ -805,6 +868,13 @@ pub struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    pub fn login_revision(&self) -> LoginRevision {
+        LoginRevision {
+            slot: Arc::downgrade(self.slot),
+            generation: self.generation,
+        }
+    }
+
     pub fn same_login(&self, authorized: &LoginRevision) -> bool {
         authorized.matches(self.slot, self.generation)
     }
@@ -949,6 +1019,23 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn directory_proof_expires_with_its_login_even_if_the_endpoint_did_not_change() {
+        let pool = Pool::default();
+        let info = info();
+        let client = pool.access(&info);
+        let proof = client.login_revision();
+        assert!(proof.current());
+        client.0.generation.fetch_add(1, Ordering::AcqRel);
+        assert!(!proof.current());
+        let replacement = client.login_revision();
+        assert!(replacement.current());
+        pool.disconnect(&info.key);
+        assert!(!replacement.current());
+        assert!(pool.access(&info).login_revision().current());
+        assert!(!replacement.current());
     }
 
     #[test]

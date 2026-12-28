@@ -1658,13 +1658,7 @@ impl Core {
                     self.refresh_task_notice(&id)?;
                     if !self.known_task(&id) {
                         refresh_notices |= self.notices.retire_task(&id);
-                        if self
-                            .last_scene
-                            .get(&Role::Import)
-                            .is_some_and(|(_, task)| task == &id)
-                        {
-                            self.network.forget_ui(Role::Import);
-                        }
+                        self.network.forget_import(&id);
                         self.focus.forget(&id);
                     }
                     self.base_closed(&id)?;
@@ -1695,7 +1689,9 @@ impl Core {
                     }
                 }
                 Outcome::OpenPicker(purpose, path) => {
-                    self.network.forget_ui(Role::Import);
+                    if let Some(task) = self.owner_task() {
+                        self.network.forget_import(&task);
+                    }
                     self.ui.emit(Role::Import, Event::Pick { purpose, path })
                 }
                 Outcome::Published(_) => self.reload()?,

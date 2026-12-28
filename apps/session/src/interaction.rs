@@ -49,8 +49,7 @@ impl Core {
         // queued. It may cancel its own request after the input handoff.
         if matches!(r, Role::Files | Role::Import) {
             if let Command::Network(command) = &msg.command {
-                if let NetworkCommand::Cancel(serial) = command.as_ref() {
-                    self.cancel_network_request(r, epoch, *serial);
+                if self.network_cleanup(r, epoch, command) {
                     return Ok(());
                 }
             }
@@ -287,17 +286,27 @@ impl Core {
                 result?;
             }
             Command::Network(request) if matches!(r, Role::Import | Role::Files) => {
+                let browser = match request.as_ref() {
+                    NetworkCommand::Forget { browser, .. }
+                    | NetworkCommand::Remove { browser, .. }
+                    | NetworkCommand::Disconnect { browser, .. }
+                    | NetworkCommand::Add { browser, .. }
+                    | NetworkCommand::Select { browser, .. } => Some(*browser),
+                    _ => None,
+                };
                 if let Err(error) = self.network_request(r, epoch, *request) {
-                    let message = error
-                        .downcast_ref::<NetworkError>()
-                        .map(|e| e.message())
-                        .unwrap_or("操作未完成，请重新选择连接");
-                    self.ui
-                        .emit(r, Event::Network(NetworkEvent::Error(message.into())));
+                    if let Some(browser) = browser {
+                        let error = error.downcast_ref::<NetworkError>()
+                            .copied().unwrap_or(NetworkError::Unavailable);
+                        self.ui.emit(r, Event::Network(NetworkEvent::Error { browser, error }));
+                    }
                 }
             }
             Command::FileAction(command) if r == Role::Files => self.file_action(epoch, command)?,
             Command::Browse(request) if matches!(r, Role::Import | Role::Files) => {
+                if r == Role::Import {
+                    self.bind_network_picker(epoch, request.browser);
+                }
                 if request.path.as_os_str().is_empty() {
                     self.network_catalog(r);
                 }
@@ -323,7 +332,7 @@ impl Core {
             Command::FinishFileTab { last, result } if r == Role::Files => {
                 let previous = self.focus.epoch;
                 match result {
-                    FileTabResult::CancelConnection => self.finish_add(None)?,
+                    FileTabResult::CancelConnection => return Ok(()),
                     FileTabResult::Pick { purpose, selection }
                         if self.transfers.match_picker(purpose) =>
                     {
@@ -378,13 +387,13 @@ impl Core {
             Command::DismissPicker if r == Role::Import => {
                 if let Some(key) = self.owner_task() {
                     self.workflow.dismiss_picker(&key);
-                    self.network.forget_ui(r);
+                    self.network.forget_import(&key);
                 }
             }
             Command::Select { purpose, selection } if r == Role::Import => {
                 if let Some(key) = self.owner_task() {
                     let result = self.workflow.select(&self.db, &key, purpose, selection)?;
-                    self.network.forget_ui(r);
+                    self.network.forget_import(&key);
                     self.import_result(result, true)?;
                 }
             }

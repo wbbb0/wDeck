@@ -1685,13 +1685,6 @@ impl Core {
                     .map(|p| p.1.clone())
                     .unwrap_or_else(|| role.task().into())
             };
-            // A transition can replace the base while the switcher still owns focus.
-            if role == Role::Import {
-                if let Some((_, old)) = self.last_scene.get(&role).filter(|(_, old)| *old != task) {
-                    self.workflow.dismiss_picker(old);
-                    self.network.forget_ui(role);
-                }
-            }
             self.last_scene.insert(role, (active, task.clone()));
             self.ui.emit(
                 role,
@@ -1734,7 +1727,6 @@ impl Core {
             Some(Role::Files) => {
                 self.ui
                     .emit(Role::Files, Event::FileAction(FileActionEvent::Available));
-                self.network_add_page();
                 if let Some((pick, path)) = self.pending_files.take() {
                     self.ui.emit(
                         Role::Files,

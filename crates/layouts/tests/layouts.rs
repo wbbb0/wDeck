@@ -496,7 +496,14 @@ fn group_menu_returns_to_the_original_category_and_rejects_stale_actions() {
         .edit(&db, parent.revision, "layout.binding.disable", "")
         .is_err());
     page = ui.back(&db).unwrap().page.unwrap();
-    assert_eq!(page.fields, parent.fields);
+    // The menu leaves the text editor. Returning must renew only the
+    // text grant, with all settings and the category unchanged.
+    let mut expected = parent.fields;
+    let keys = expected.iter_mut().find(|f| f.key == "layout.binding.keys").unwrap();
+    assert_eq!(keys.edit_generation, parent.revision);
+    assert_ne!(page.revision, parent.revision);
+    keys.edit_generation = page.revision;
+    assert_eq!(page.fields, expected);
     assert_eq!(page.cursor, "layout.binding.group");
     assert!(ui
         .edit(&db, menu_revision, "layout.group.scroll", "")

@@ -47,9 +47,12 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
         (View::Shelf(ShelfTab::System) | View::Details(_), "settings")
     );
     let proxy = matches!(view, View::System(SettingsCategory::Network)) && key == "proxy";
-    let pair =
-        matches!(view, View::Device(section) if section == "bluetooth") && key == "device.bt.pair";
-    if !matches!(field.control, Control::Text { .. }) && !layout && !game && !pair && !proxy {
+    // Open and OWE networks can create profiles without showing an editor.
+    // Like a password or first pairing, creating that profile belongs in Settings.
+    let new_connection = matches!(view, View::Device(section)
+        if (section == "bluetooth" && key == "device.bt.pair")
+            || (section == "wifi" && key == "device.wifi.connect"));
+    if !matches!(field.control, Control::Text { .. }) && !layout && !game && !new_connection && !proxy {
         return None;
     }
     if proxy {
@@ -71,6 +74,7 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
         )
     } else {
         let (label, note) = match key {
+            "device.wifi.connect" => ("连接新网络", "前往设置连接"),
             "device.wifi.password" => ("输入 Wi-Fi 密码", "前往设置连接"),
             "device.bt.pair" | "device.bt.pin" => ("配对蓝牙设备", "前往设置配对"),
             _ if game => (field.label.as_str(), ""),
@@ -284,6 +288,27 @@ mod tests {
         assert!(pages
             .authorize(Role::Shell, next.revision, key, "")
             .is_some());
+    }
+
+    #[test]
+    fn new_connections_only_send_a_named_target_but_saved_connections_stay_local() {
+        for (section, row, create, connect) in [
+            ("wifi", "device.wifi.network.ap", "device.wifi.connect", "device.wifi.saved.profile"),
+            ("bluetooth", "device.bt.device.pad", "device.bt.pair", "device.bt.connect"),
+        ] {
+            let view = View::Device(section.into());
+            let mut menu = Page::new(format!("{row}.actions"), "").style(Style::Menu).fields([
+                Field::new(create, "new").action().value("old"),
+                Field::new(connect, "known").action(),
+            ]);
+            project(&view, &mut menu);
+            assert!(menu.field(create).is_none());
+            assert!(menu.fields[0].value.is_empty());
+            assert!(menu.accepts(menu.revision, "sidebar.settings.open.0", ""));
+            assert!(!menu.accepts(menu.revision, "sidebar.settings.open.0", "old"));
+            assert!(menu.accepts(menu.revision, connect, ""));
+            assert_eq!(device_cursor(section, &menu).as_deref(), Some(row));
+        }
     }
 
     #[test]

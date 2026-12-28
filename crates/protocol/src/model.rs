@@ -498,6 +498,7 @@ pub enum Style {
     Browser,
     Quick,
     ControlCenter,
+    ControlDetail,
     Preview,
     Detail,
     /// Time-stamped previews; only the entries participate in directional focus.
@@ -736,6 +737,10 @@ impl Field {
     pub fn keep_edit(mut self) -> Self {
         self.keep_edit = true;
         self
+    }
+    /// One option of a single-selection list, inline or in a popup.
+    pub fn choice_row(key: impl Into<String>, label: impl Into<String>, selected: bool) -> Self {
+        Self::new(key, label).value(if selected { "✓" } else { "" }).action()
     }
     pub fn action(mut self) -> Self {
         self.control = Control::Action;

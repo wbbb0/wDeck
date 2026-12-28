@@ -157,6 +157,7 @@ export component Deck inherits Window {
     in property <MapData> map-data;
     in property <bool> subpage;
     in property <SheetData> data;
+    in property <SheetData> previous-control;
     in property <SheetData> switcher-data;
     in property <SheetData> category-data;
     in property <SheetData> detail-data;
@@ -605,6 +606,7 @@ export component Deck inherits Window {
     }
     if sidebar-view && active && !wide-editor && !floating-reader : Sidebar {
         actions-height:root.sidebar-actions-height;notice-progress:root.notice-progress;
+        previous-control:root.previous-control;
         tabs:root.shelf-tabs;power=>{root.action("Power");}
         indicators:root.status-indicators;quiet:root.quiet;
         warning-interactive:root.warning-interactive;

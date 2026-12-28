@@ -65,6 +65,7 @@ component RailButton inherits Rectangle {
 }
 
 export component Sidebar inherits Rectangle {
+    in property <SheetData> previous-control;
     in property <bool> focus-active;
     in property <float> progress;
     in property <StatusIndicators> indicators;
@@ -121,7 +122,24 @@ export component Sidebar inherits Rectangle {
                 activate=>{root.power();}
             }
         }
+        // At most one outgoing sheet is painted, only while moving. It has
+        // no input callbacks. The live Sheet remains the only input owner.
+        property <bool> expanded:root.data.style=="controldetail";
+        property <SheetData> grid:expanded ? root.previous-control : root.data;
+        property <float> amount:expanded ? 1 : 0;
+        animate amount {duration:panel.grid.style=="controlcenter" ? Palette.smooth : 0ms;easing:ease-out;}
+        // The dismiss target sits below the entire panel. During expansion
+        // the outgoing cards must not turn into an outside tap.
+        if panel.expanded && panel.amount<1 : TouchArea {
+            x:content.x;y:content.y;width:content.width;height:content.height;
+        }
+        if panel.expanded && panel.amount<1 && panel.grid.style=="controlcenter" : Sheet {
+            x:content.x;y:content.y;width:content.width;height:content.height;
+            compact:true;interactive:false;focus-active:false;
+            data:panel.grid;control-grid:panel.grid;expansion:panel.amount;
+        }
         content:=Sheet {
+            control-grid:panel.grid;expansion:panel.amount;
             x:rail.width;y:Palette.sidebar-status-height;width:parent.width - self.x;
             height:parent.height - self.y - root.actions-height;
             visible:!root.modal || root.backed-dialog;
@@ -131,6 +149,11 @@ export component Sidebar inherits Rectangle {
             compact:true; data:root.data;pan(phase,dy)=>{root.pan(phase,dy);} click(id)=>{root.click(id);} menu(id)=>{root.menu(id);}
             details(id)=>{root.details(id);}
             amount(id,n)=>{root.amount(id,n);} outside=>{root.outside();} wheel(n)=>{root.wheel(n);}}
+        if !panel.expanded && panel.amount>0 && root.previous-control.style=="controldetail" : Sheet {
+            x:content.x;y:content.y;width:content.width;height:content.height;
+            compact:true;interactive:false;focus-active:false;
+            data:root.previous-control;control-grid:panel.grid;expansion:panel.amount;
+        }
         if panel.focus-active && root.notice-progress>=1 && (root.on-rail || content.has-focus-target) : FocusRing {
             property <length> margin:4*Palette.u;
             x:root.on-rail ? power-button.x - self.margin : content.x + content.focus-x;
@@ -144,7 +167,8 @@ export component Sidebar inherits Rectangle {
         }
         if !root.modal && root.actions-height>0px : Footer {
             x:rail.width;width:parent.width - self.x;height:root.actions-height;y:parent.height - self.height;
-            actions:root.hints;compact:true;show-keys:false;context:root.footer-context;
+            actions:root.hints;compact:true;context:root.footer-context;
+            show-keys:panel.expanded || root.data.style=="controlcenter";
             hit(action,context)=>{root.hit(action,context);}}
         SidebarStatus {
             x:0px;y:0px;width:parent.width;data:root.indicators;quiet:root.quiet;

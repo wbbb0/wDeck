@@ -1901,6 +1901,7 @@ impl Runtime {
         if compact && !remote_modal && !dropdown && !c.w.get_floating_reader() {
             c.w.set_sidebar_actions(c.remote.as_ref().is_some_and(|p| {
                 !p.page.shelf_root()
+                    || p.page.style == Style::ControlCenter
                     || reset.is_some()
                     || ((!c.w.get_on_rail() || p.page.style == Style::Feed) && p.has_footer_actions())
             }));

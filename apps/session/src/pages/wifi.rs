@@ -79,6 +79,10 @@ impl Pages {
 
 impl Core {
     pub(super) fn start_wifi_scan(&mut self, role: Role, automatic: bool) {
+        // The list may finish loading between confirmation and power-off.
+        if role == Role::Shell && self.pages.quick_toggles.contains_key(&system::QuickControl::Wifi) {
+            return;
+        }
         if self.pages.wifi_scans.contains_key(&role) {
             if !automatic {
                 self.inform("正在扫描附近的网络");
@@ -223,6 +227,30 @@ mod tests {
         let (_, previous) = &pages.busy[&role];
         assert!(previous.accepts(refresh.revision, SCAN, ""));
         assert!(previous.accepts(refresh.revision, REFRESH, ""));
+    }
+
+    #[test]
+    fn closing_and_reopening_a_wireless_card_retires_the_previous_scan() {
+        let mut pages = Pages::default();
+        let role = Role::Shell;
+        let enter_card = |pages: &mut Pages| {
+            let scan = enter(pages, role);
+            pages.stacks.get_mut(&role).unwrap().insert(0, View::Shelf(ShelfTab::Controls));
+            assert_eq!(pages.expanded_control(), Some(system::QuickControl::Wifi));
+            scan
+        };
+        let old = enter_card(&mut pages);
+        pages.retire_device(role);
+        pages.stacks.get_mut(&role).unwrap().pop();
+        assert!(!old.live());
+        pages.finish_scan(role, &old, Ok(()));
+        assert!(pages.take_scan(role).is_none());
+        assert_eq!(pages.expanded_control(), None);
+        let current = enter_card(&mut pages);
+        pages.finish_scan(role, &old, Ok(()));
+        assert!(pages.take_scan(role).is_none());
+        pages.finish_scan(role, &current, Ok(()));
+        assert!(pages.take_scan(role).is_some());
     }
 
     #[test]

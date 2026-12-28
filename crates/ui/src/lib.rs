@@ -976,8 +976,8 @@ impl Runtime {
                 if let Some(contact) = self
                     .c
                     .contact
-                    .take()
-                    .filter(|p| p.surface == surface && p.moved)
+                    .take_if(|p| p.surface == surface)
+                    .filter(|p| p.moved)
                 {
                     self.c.start_scroll(surface, contact.samples.velocity(now));
                 }

@@ -37,7 +37,12 @@ export component ScrollSurface inherits TouchArea {
     private property <bool> braking;
     private property <string> captured;
     private property <int> captured-context;
-    out property <bool> sliding: self.tracking && self.dragged && self.horizontal
+    private property <bool> current-press: self.captured-context==self.input-context;
+    // Rust keeps the sheet contact across layout-compatible refreshes and
+    // retires it on focus, task or layout changes. A new revision can continue
+    // that vertical pan, but cannot authorize a tap, slider or raw gesture.
+    private property <bool> can-track: self.current-press || (!self.raw && self.surface=="sheet");
+    out property <bool> sliding: self.tracking && self.current-press && self.dragged && self.horizontal
         && self.captured-slider && self.captured==self.identity;
     private property <length> anchor-x;
     private property <length> anchor-y;
@@ -60,7 +65,7 @@ export component ScrollSurface inherits TouchArea {
             self.horizontal=abs(self.absolute-x - self.anchor-x)>abs(self.absolute-y - self.anchor-y);
             self.dragged=true;
         }
-        if self.horizontal && self.captured-slider && self.captured==self.identity && (self.live-slide || commit) {
+        if self.horizontal && self.current-press && self.captured-slider && self.captured==self.identity && (self.live-slide || commit) {
             self.slide(self.captured);
         } else if !self.horizontal && self.previous-y!=self.absolute-y {
             self.delta=self.previous-y - self.absolute-y;
@@ -85,7 +90,7 @@ export component ScrollSurface inherits TouchArea {
             if self.raw {self.gesture(self.braking ? "brake" : "down",self.px,self.py);}
         } else if e.kind==PointerEventKind.up && self.tracking && e.button!=PointerEventButton.right {
             self.tracking=false;
-            if self.captured-context!=self.input-context {
+            if !self.can-track {
                 self.dragged=false;
                 return;
             }
@@ -93,7 +98,7 @@ export component ScrollSurface inherits TouchArea {
             else {
                 self.update-drag(true);
                 self.pan("up",0);
-                if !self.braking && !self.dragged && self.captured==self.identity && self.mouse-x>=0px && self.mouse-x<self.width && self.mouse-y>=0px && self.mouse-y<self.height {
+                if self.current-press && !self.braking && !self.dragged && self.captured==self.identity && self.mouse-x>=0px && self.mouse-x<self.width && self.mouse-y>=0px && self.mouse-y<self.height {
                     if self.captured-slider && self.can-slide {self.slide(self.captured);}
                     else {self.tap();}
                 }
@@ -107,7 +112,7 @@ export component ScrollSurface inherits TouchArea {
         }
     }
     moved=>{
-        if self.tracking && self.captured-context==self.input-context {
+        if self.tracking && self.can-track {
             if self.raw {self.gesture("move",self.px,self.py);}
             else {self.update-drag(false);}
         }

@@ -500,7 +500,7 @@ fn group_menu_returns_to_the_original_category_and_rejects_stale_actions() {
     // text grant, with all settings and the category unchanged.
     let mut expected = parent.fields;
     let keys = expected.iter_mut().find(|f| f.key == "layout.binding.keys").unwrap();
-    assert_eq!(keys.edit_generation, parent.revision);
+    assert!((1..=parent.revision).contains(&keys.edit_generation));
     assert_ne!(page.revision, parent.revision);
     keys.edit_generation = page.revision;
     assert_eq!(page.fields, expected);

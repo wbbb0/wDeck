@@ -389,8 +389,9 @@ impl Core {
                 shift,
             } if granted == Some(token) => {
                 if let Ok(key) = serde_json::from_value(serde_json::Value::String(code)) {
-                    self.send_input(Input::TouchKey {
+                    self.send_input(Input::RoutedKey {
                         generation: self.focus.epoch,
+                        revision: self.monitor.pad_routes.revision(),
                         key,
                         ctrl,
                         alt,

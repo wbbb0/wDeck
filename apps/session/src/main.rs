@@ -206,6 +206,7 @@ struct Monitoring {
     controller_missing: Option<Instant>,
     controller_notified: bool,
     route: gamepads::Route,
+    pad_routes: scene::Routes,
     input_history: gamepads::History,
     warnings: warnings::Warnings,
     power_failed: bool,

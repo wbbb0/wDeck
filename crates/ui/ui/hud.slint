@@ -1,0 +1,83 @@
+import { Label, Palette } from "theme.slint";
+
+export struct HudReading { label: string, value: string, available: bool }
+export struct HudData {
+    rows: [HudReading], columns: int, width: float, height: float,
+    vertical: bool, curve: image, scale-label: string, right: bool, bottom: bool,
+}
+export struct HudRect { x: float, y: float, width: float, height: float }
+export struct HudArea {
+    width: float, height: float, panel-width: float, panel-height: float,
+    right: bool, bottom: bool, blocked: [HudRect],
+}
+
+// The editor and overlay both provide a rectangle. Preserve the template's
+// aspect ratio and typography inside that rectangle, even in a narrow preview.
+// This content never has an input surface, including when drawn over Switcher.
+export component HudPanel inherits Rectangle {
+    in property <HudData> data;
+    width: data.width * Palette.u;
+    height: data.height * Palette.u;
+    private property <length> u: max(0px, min(Palette.u, self.width / max(1, data.width),
+        self.height / max(1, data.height)));
+    private property <int> columns: max(1, data.columns);
+    visible: data.rows.length > 0 && u > 0px;
+    panel := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.data.width * root.u;
+        height: root.data.height * root.u;
+        background: Palette.paper.with-alpha(0.94);
+        border-color: Palette.line; border-width: 1px;
+        border-radius: 9 * root.u;
+        clip: true;
+
+        if root.data.vertical : Rectangle {
+            x: 11 * root.u; y: 5 * root.u;
+            width: parent.width - 2 * self.x; height: 74 * root.u;
+            Label {
+                x: 0px; y: 0px; text: "帧时"; height: 20 * root.u; width: parent.width / 2;
+                font-size: 12 * root.u; font-weight: 650;
+            }
+            Label {
+                x: 0px; y: 0px; text: root.data.scale-label; height: 20 * root.u; width: parent.width;
+                horizontal-alignment: right; font-size: 11 * root.u; color: Palette.subtle;
+            }
+            Rectangle {
+                y: 21 * root.u; height: 48 * root.u; width: parent.width;
+                background: Palette.raised; border-radius: 4 * root.u;
+                Rectangle {
+                    y: parent.height / 2; width: parent.width; height: 1px;
+                    background: Palette.line;
+                }
+                if root.data.curve.width > 0 : Image {
+                    width: parent.width; height: parent.height;
+                    source: root.data.curve; colorize: Palette.accent-edge; image-fit: fill;
+                }
+            }
+        }
+
+        for reading[i] in root.data.rows : Rectangle {
+            width: (panel.width - 10 * root.u) / root.columns;
+            height: 22 * root.u;
+            x: 5 * root.u + mod(i, root.columns) * self.width;
+            y: (root.data.vertical ? 79 : 5) * root.u + floor(i / root.columns) * self.height;
+            if mod(i, root.columns) > 0 : Rectangle {
+                x: 0px; y: 4 * root.u; width: 1px; height: parent.height - 2 * self.y;
+                background: Palette.line;
+            }
+            Label {
+                x: 6 * root.u; width: max(0px, number.x - self.x - 3 * root.u);
+                height: parent.height; text: reading.label;
+                font-size: 11 * root.u; color: Palette.subtle;
+            }
+            number := Label {
+                width: min(parent.width * 0.62, self.preferred-width + root.u);
+                x: parent.width - self.width - 6 * root.u; height: parent.height;
+                text: reading.value; horizontal-alignment: right;
+                font-size: 13 * root.u; font-weight: 700;
+                color: reading.available ? Palette.accent-ink : Palette.subtle;
+            }
+        }
+    }
+}

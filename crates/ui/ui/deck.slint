@@ -23,6 +23,9 @@ import {DeviceMapView, MapData, MapFace} from "device-map.slint";
 import {MapKey} from "device-keys.slint";
 export {MapData, MapKey, MapFace}
 export {LaunchVisual}
+import {TaskGrid} from "layers.slint";
+import {HudPanel, HudData, HudReading, HudArea, HudRect} from "hud.slint";
+export {HudData, HudReading, HudArea, HudRect}
 export {Palette, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect}
 
 export component Deck inherits Window {
@@ -247,7 +250,16 @@ export component Deck inherits Window {
     in property <bool> floating-reader;
     out property <float> notice-width:(Palette.notice-width - 2px)/Palette.u;
     out property <float> notice-view-height:(self.height - 2*Palette.notice-margin - 2px)/Palette.u - 53;
+    in property <HudData> hud;
+    in property <HudData> hud-preview;
+    pure callback hud-position(HudArea) -> HudRect;
+    private property <bool> toast-visible: root.toast.id!="" && ((root.role=="shell" && !root.active)
+        || (root.role=="switcher" && root.active && !root.nested-sidebar));
     in property <bool> volume-visible;
+    private property <length> volume-width: min(220*Palette.u, self.width - 36*Palette.u);
+    private property <length> volume-left: role=="switcher" ? (self.width - volume-width)/2 : 18*Palette.u;
+    private property <length> volume-top: head + 18*Palette.u;
+    private property <length> volume-height: 44*Palette.u;
     in property <int> volume-percent;
     in property <bool> volume-muted;
     in property <bool> editor-keys;
@@ -312,7 +324,8 @@ export component Deck inherits Window {
     // Anchor to the focused cell, including inline fields and nested dialogs.
     private property <SheetData> source-sheet: dropdown-in-dialog ? dialog-data : data;
     private property <Line> source-row: source-sheet.lines[max(0,source-sheet.focus - source-sheet.offset)];
-    private property <length> source-width: dropdown-in-dialog ? min(self.width - 38*Palette.u,466*Palette.u)
+    private property <length> dialog-width: min(self.width - 38*Palette.u,466*Palette.u);
+    private property <length> source-width: dropdown-in-dialog ? dialog-width
         : !sheet-mode ? Palette.sidebar-content : self.width - (settings-page && settings-wide ? category-width*Palette.u : 0px)
             - (source-sheet.capacity.map-width + source-sheet.capacity.gutter + source-sheet.inset)*Palette.u;
     private property <length> source-height: self.height - (dialog-buttons ? 0px : dialog-foot);
@@ -398,7 +411,8 @@ export component Deck inherits Window {
         grid-hero:root.grid-hero;grid-previous:root.grid-previous;grid-blend:root.grid-blend;
         displacement:root.displacement;dragging:root.dragging;
     }
-    if switcher-visible && !resume-from-home && motion-mode!=MotionPhase.hold-task : Switcher {
+    private property <bool> task-grid: switcher-visible && !resume-from-home && motion-mode!=MotionPhase.hold-task;
+    if task-grid : Switcher {
         y:0px;width:root.width;height:root.height;data:root.switcher-data;
         closing:root.motion-busy && !root.nested-sidebar;direction:root.direction;footer-height:root.switcher-footer;
         motion-mode:root.motion-mode;entry:root.enter-progress;travel:root.slide-progress;
@@ -726,13 +740,55 @@ export component Deck inherits Window {
         waiting:root.launch-open;handoff:root.launch-handoff;can-back:root.launch-can-back;context:root.launch-context;
         back=>{root.action("LaunchBack");}
     }
+    // Above Switcher's scene and moving task art. The other surfaces keep
+    // their own paint and input; this panel only uses their occupied bounds.
+    if hud.rows.length > 0 && (role=="shell" || role=="switcher") : HudPanel {
+        data: root.hud;
+        private property <float> side: root.sidebar-view && root.active
+            ? (Palette.sidebar-content + Palette.sidebar-rail) / Palette.u : 0;
+        private property <float> footer: root.switcher-visible ? root.switcher-footer / Palette.u
+            : root.modal ? root.dialog-foot / Palette.u : 0;
+        private property <float> dialog: root.modal || root.dialog-progress > 0
+            ? root.dialog-width / Palette.u : 0;
+        private property <float> notice: (Palette.notice-margin + Palette.notice-width) / Palette.u;
+        // Switcher uses two equal rows and a direct, fractional row scroll.
+        // A partially visible third row may also expose its close controls.
+        private property <float> row-height: root.switcher-height / 2;
+        private property <float> row-top: (floor(root.switcher-data.scroll) - root.switcher-data.scroll) * row-height
+            + (root.motion-mode==MotionPhase.enter && root.anchor-card.id==""
+                ? (1 - root.enter-progress)*TaskGrid.entry-shift/Palette.u : 0);
+        private property <float> controls: root.task-grid && root.switcher-data.total>0
+            ? (TaskGrid.card-top + TaskGrid.close-inset + TaskGrid.close-size)/Palette.u : 0;
+        private property <HudRect> bounds: root.hud-position({
+            width: root.view-w, height: root.full-h,
+            panel-width: root.hud.width, panel-height: root.hud.height,
+            right: root.hud.right, bottom: root.hud.bottom,
+            blocked: [
+                {x: root.view-w - self.side, y: 0, width: self.side, height: root.full-h},
+                {x: 0, y: root.full-h - self.footer, width: root.view-w, height: self.footer},
+                {x: 0, y: root.keyboard-y / Palette.u, width: root.view-w,
+                    height: root.keyboard-progress > 0 ? root.keyboard-height / Palette.u : 0},
+                {x: (root.view-w - self.dialog) / 2, y: 0, width: self.dialog, height: root.full-h},
+                {x: root.view-w - self.notice, y: 0, width: self.notice,
+                    height: root.toast-visible ? (Palette.notice-height + Palette.notice-margin) / Palette.u : 0},
+                {x: root.view-w - self.notice, y: root.full-h - 119, width: self.notice,
+                    height: root.active && root.message != "" ? 56 : 0},
+                {x: root.volume-left / Palette.u, y: root.volume-top / Palette.u, width: root.volume-width / Palette.u,
+                    height: root.volume-visible ? root.volume-height / Palette.u : 0},
+                {x: 0, y: self.row-top, width: root.view-w, height: self.controls},
+                {x: 0, y: self.row-top + self.row-height, width: root.view-w, height: self.controls},
+                {x: 0, y: self.row-top + 2*self.row-height, width: root.view-w, height: self.controls},
+            ],
+        });
+        x: self.bounds.x * Palette.u; y: self.bounds.y * Palette.u;
+        width: self.bounds.width * Palette.u; height: self.bounds.height * Palette.u;
+    }
     if message!="" && active && !progress-open : Banner {
         x:root.width - self.width - Palette.notice-margin;y:root.height - self.height - 63*Palette.u;
         message:root.message;hit=>{root.action("ClearMessage");}
     }
     // Session chooses exactly one owner. Neither host installs a hit area.
-    if root.toast.id!="" && ((root.role=="shell" && !root.active)
-        || (root.role=="switcher" && root.active && !root.nested-sidebar)) : NoticeContent {
+    if root.toast-visible : NoticeContent {
         x:root.width - self.width - Palette.notice-margin;y:Palette.notice-margin;
         width:Palette.notice-width;height:Palette.notice-height;data:root.toast;prompt:1;
     }
@@ -748,9 +804,8 @@ export component Deck inherits Window {
         data:root.data.lines[0];prompt:1 - t;expanded:true;selected:root.data.focus==0;
     }
     if volume-visible : Rectangle {
-        x:root.role=="switcher" ? (parent.width - self.width)/2 : 18*Palette.u;
-        y:root.head + 18*Palette.u;
-        width:min(220*Palette.u, root.width - 36*Palette.u); height:44*Palette.u;
+        x:root.volume-left; y:root.volume-top;
+        width:root.volume-width; height:root.volume-height;
         border-radius:12*Palette.u; border-width:1px; border-color:Palette.line;
         background:Palette.paper;
         Glyph { kind:"volume"; x:12*Palette.u; y:(parent.height - self.height)/2; ink:root.volume-muted ? Palette.subtle : Palette.ink; }

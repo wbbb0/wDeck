@@ -5,6 +5,7 @@ pub mod browser;
 mod capacity;
 mod device_map;
 mod frame;
+mod hud;
 mod images;
 mod import_context;
 mod input;
@@ -311,6 +312,7 @@ pub struct Context {
     pub local: Option<Panel>,
     link: Link,
     frame: frame::Gate,
+    hud: hud::State,
     contacts: std::rc::Rc<window::Contacts>,
     art: Cache,
     edit: Option<Edit>,
@@ -873,6 +875,11 @@ impl Context {
         if self.role.is_layer() {
             self.notice_page(p.as_ref());
         }
+        if self.role == Role::App(ManagementKind::Settings) && !p.as_ref().is_some_and(Page::dialog)
+        {
+            self.hud
+                .editor(&self.w, p.as_ref().and_then(|page| page.hud_editor.as_ref()));
+        }
         if let Some(old) = self.remote.as_ref() {
             // Management entries have their own live snapshots. A page-name
             // bookmark would leak the cursor into a different entry.
@@ -1158,6 +1165,14 @@ impl Runtime {
     }
 
     fn handle(&mut self, event: Action) {
+        // Overlay traffic must not re-enter the current application, rebuild
+        // the sheet, disturb a press or participate in first-frame admission.
+        if let Action::Receive(Event::Hud(view)) = event {
+            if self.c.role.is_layer() {
+                self.c.hud.receive(&self.c.w, view);
+            }
+            return;
+        }
         if let Action::Receive(event) = &event {
             if self.c.frame_event(event, self.app.as_mut()) {
                 if matches!(event, Event::CommitFrame(_)) && !self.c.frame.pending()

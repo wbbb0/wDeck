@@ -189,6 +189,14 @@ export component TaskArt inherits Rectangle {
     Rectangle {opacity:root.decoration;border-width:1px;border-color:Palette.line;border-radius:parent.border-radius;}
 }
 
+// Painting, hit testing and passive overlays use the same close-button bounds.
+export global TaskGrid {
+    out property <length> card-top: 6*Palette.u;
+    out property <length> close-inset: 7*Palette.u;
+    out property <length> close-size: 38*Palette.u;
+    out property <length> entry-shift: 18*Palette.u;
+}
+
 export component Switcher inherits Rectangle {
     in property <bool> focus-active;
     in property <bool> interactive;
@@ -219,8 +227,8 @@ export component Switcher inherits Rectangle {
     private property <length> line:max(1px, root.card-area/2);
     private property <length> card-width:max(1px, root.pitch - 16*Palette.u);
     private property <length> art-height:max(1px,root.line - 46*Palette.u);
-    private property <length> close-size:38*Palette.u;
-    private property <length> close-inset:7*Palette.u;
+    private property <length> close-size:TaskGrid.close-size;
+    private property <length> close-inset:TaskGrid.close-inset;
     private property <length> close-x:root.card-width - root.close-size - root.close-inset;
     private property <bool> home-entry:root.motion-mode==MotionPhase.enter && root.anchor-card.id=="";
     private property <bool> reveal:root.motion-mode==MotionPhase.reveal-home;
@@ -230,7 +238,7 @@ export component Switcher inherits Rectangle {
     private property <float> shape:root.motion-mode==MotionPhase.enter ? root.entry : 1-root.travel;
     private property <float> cards-opacity:root.home-entry ? clamp((root.entry - 0.32)/0.68,0,1)
         : root.reveal ? 1-clamp(root.travel*1.9,0,1) : root.shrink-home ? 0 : 1;
-    private property <length> shift:root.home-entry ? (1-root.entry)*18*Palette.u : 0px;
+    private property <length> shift:root.home-entry ? (1-root.entry)*TaskGrid.entry-shift : 0px;
 
     Rectangle {
         x:0px;y:0px;width:root.width;height:root.height;
@@ -249,7 +257,7 @@ export component Switcher inherits Rectangle {
             for task[i] in root.data.lines : Rectangle {
                 property <bool> show-status:task.kind=="task-paused" || task.kind=="task-ending";
                 x:32*Palette.u + mod(i + root.data.offset,3)*root.pitch;
-                y:6*Palette.u + floor((i + root.data.offset)/3)*root.line + root.shift;
+                y:TaskGrid.card-top + floor((i + root.data.offset)/3)*root.line + root.shift;
                 width:root.card-width; height:root.art-height + 34*Palette.u;
                 opacity:root.cards-opacity;
                 accessible-role:button;accessible-label:self.show-status ? task.title + " · " + task.note : task.title;
@@ -296,7 +304,7 @@ export component Switcher inherits Rectangle {
             enabled:root.interactive;input-context:root.input-context;
             surface:"switcher";
             property <length> hit-x:self.mouse-x - 32*Palette.u;
-            property <length> hit-y:self.mouse-y + track.offset-y - 6*Palette.u - root.shift;
+            property <length> hit-y:self.mouse-y + track.offset-y - TaskGrid.card-top - root.shift;
             property <int> card-column:floor(self.hit-x/root.pitch);
             property <int> card-row:floor(self.hit-y/root.line);
             property <int> index:self.card-row*3 + self.card-column - root.data.offset;
@@ -322,7 +330,7 @@ export component Switcher inherits Rectangle {
     }
     if root.task-move : TaskArt {
         x:root.shape*(32*Palette.u + mod(root.origin-index,3)*root.pitch);
-        y:root.shape*clamp(6*Palette.u + (floor(root.origin-index/3) - root.origin-scroll)*root.line,
+        y:root.shape*clamp(TaskGrid.card-top + (floor(root.origin-index/3) - root.origin-scroll)*root.line,
             -root.art-height + 8*Palette.u,root.card-area - 8*Palette.u);
         width:root.width + root.shape*(root.card-width - root.width);
         height:root.height + root.shape*(root.art-height - root.height);

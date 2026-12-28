@@ -115,7 +115,7 @@ impl Core {
         let Some(scene) = self.focus.target.clone() else {
             return Ok(());
         };
-        if role == Role::Import && !self.switchable_task(&target.task) {
+        if (role == Role::Import || role.is_management()) && !self.switchable_task(&target.task) {
             return self.abort_frame();
         }
         // Only the page builders see this provisional target. current, history,
@@ -248,7 +248,7 @@ impl Core {
             };
             if !plan.bound(&self.focus, &self.ui)
                 || !self.monitor.seat.accepts_input()
-                || (host == Role::Import && !self.switchable_task(&plan.target.task))
+                || ((host == Role::Import || host.is_management()) && !self.switchable_task(&plan.target.task))
             {
                 return self.abort_frame();
             }
@@ -258,9 +258,13 @@ impl Core {
                 return self.request_focus(scene.clone());
             }
         }
+        let same_task = self.focus.current.as_ref().is_some_and(|old| old.base.task == scene.base.task);
         let Some(scene) = self.focus.commit(generation) else {
             return Ok(());
         };
+        if scene.active_host().is_some_and(Role::is_management) {
+            self.management.commit(&scene.base.task, same_task.then_some(&scene.base.task));
+        }
         self.trace("active");
         if let Some(plan) = self.monitor.frame.take() {
             if plan.host == Role::Home {
@@ -301,6 +305,9 @@ impl Core {
         let Some(plan) = &self.monitor.frame else {
             return Ok(());
         };
+        if plan.host.is_management() {
+            self.management.abandon_other_entry("home");
+        }
         let source = self.focus.current.clone().filter(|s| {
             s.active_host().and_then(|r| self.ui.epoch(r)) == plan.source_epoch
                 && self.switcher_target(&s.base.task).as_ref() == Some(&s.base)

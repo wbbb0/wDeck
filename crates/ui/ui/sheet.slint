@@ -351,7 +351,7 @@ export component Sheet inherits Rectangle {
     private property <Line> target:header-focus ? data.control-header : data.lines[max(0,position)];
     private property <Line> origin:control-grid.lines[max(0,control-grid.focus - control-grid.offset)];
     private property <float> remaining:expanded && control-grid.style=="controlcenter" && origin.id==data.control-header.id ? 1 - expansion : 0;
-    private property <length> grid-cell:(width + (control-grid.gap - 2*control-grid.pad)*Palette.u)/max(1,origin.columns);
+    private property <length> grid-cell:(root.width + (control-grid.gap - 2*control-grid.pad)*Palette.u)/max(1,origin.columns);
     // The sidebar also moves to controls outside the scroll clip. Share the
     // same row geometry and project its destination into the parent panel.
     in property <bool> external-focus;

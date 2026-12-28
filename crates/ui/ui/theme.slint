@@ -99,7 +99,7 @@ export component Glyph inherits Rectangle {
     width: 24*Palette.u; height: self.width;
     Image {
         width:parent.width;height:parent.height;
-        colorize:root.ink;image-fit:contain;rotation-angle:root.turn;
+        colorize:root.ink;image-fit:contain;transform-rotation:root.turn;
         source:
         root.kind=="volume" ? @image-url("tabler/volume.svg") :
         root.kind=="sun" ? @image-url("tabler/sun.svg") :

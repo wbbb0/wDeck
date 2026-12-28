@@ -1816,7 +1816,7 @@ impl Core {
             }
             Some(Role::Shell) => {
                 if let Some(n) = promotion {
-                    self.open_notice_in_shelf(&n.id, n.generation)?;
+                    self.open_shelf(Some(pages::Reader::Banner { id: n.id.clone(), generation: n.generation }))?;
                 } else if popup.is_some() {
                     self.open_shelf(popup)?;
                 } else {

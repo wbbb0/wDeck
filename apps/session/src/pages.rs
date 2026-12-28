@@ -378,6 +378,7 @@ pub(super) struct Pages {
     retained_home_device: bool,
     retained_settings_device: bool,
     pending_settings: Option<settings_navigation::Pending>,
+    settings_candidate: Option<settings_navigation::Candidate>,
     settings_back: Option<u64>,
     // Client identity and focus generation are checked before dispatch.
     settings_editor: Option<(u64, u64, String)>,
@@ -495,10 +496,9 @@ impl Pages {
             self.settings_back = None;
             self.settings_editor = None;
             self.pending_settings = None;
+            self.settings_candidate = None;
             self.retained_settings_device = false;
-            if self.proxy.idle() {
-                self.proxy = proxy::State::default();
-            }
+            self.proxy.release();
         }
     }
 
@@ -795,9 +795,6 @@ impl Core {
                 self.pending_files = None;
             }
         }
-        if role == SETTINGS && self.pages.proxy.idle() {
-            self.pages.proxy = proxy::State::default();
-        }
         if self.pages.layout == Some(role) {
             self.close_layout_editor()?;
         }
@@ -1076,6 +1073,11 @@ impl Core {
                     {
                         self.inform("系统忙，请稍后重试");
                         self.cancel_settings_target();
+                        return Ok(());
+                    }
+                    if r == SETTINGS && self.pages.settings_candidate.is_some() {
+                        // No scoped request was queued. Leave the old controls
+                        // untouched and let the frame owner recover its source.
                         return Ok(());
                     }
                     Page::new("busy", "系统忙，请稍后重试")

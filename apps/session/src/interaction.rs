@@ -666,6 +666,9 @@ impl Core {
                         self.workers.queue(Work::WakeBottom { request: 0 });
                 }
                 self.device_page(role, ticket, result.map(|p| *p), audio, wifi_scan_due)?;
+                if role == pages::SETTINGS {
+                    self.resume_settings_frame()?;
+                }
             }
             Update::Pairing { role, view, page } => self.pairing_page(role, view, *page),
             Update::Volume(reply) => {

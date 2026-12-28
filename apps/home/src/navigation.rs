@@ -1,12 +1,20 @@
 //! Local Settings history. Session issues a fresh page and validates every
 //! field before an entry can receive input again.
-use wdeck_protocol::{SettingsMove as Move, SettingsRoute as Route};
+use wdeck_protocol::{SettingsMove as Move, SettingsNavigation, SettingsRoute as Route};
+
+struct Candidate<S> {
+    plan: SettingsNavigation,
+    dirty: bool,
+    source: S,
+    reused: Option<usize>,
+}
 
 pub(super) struct History<S> {
     pub(super) current: Option<Route>,
     trail: Vec<(Route, S)>,
     // Entries below this index predate the last external jump.
     temporary: Option<usize>,
+    candidate: Option<Candidate<S>>,
 }
 
 impl<S> Default for History<S> {
@@ -15,11 +23,49 @@ impl<S> Default for History<S> {
             current: None,
             trail: Vec::new(),
             temporary: None,
+            candidate: None,
         }
     }
 }
 
 impl<S> History<S> {
+    pub(super) fn staging(&self) -> bool {
+        self.candidate.is_some()
+    }
+
+    pub(super) fn shown(&self) -> Option<Route> {
+        self.candidate.as_ref().map(|candidate| candidate.plan.route).or(self.current)
+    }
+
+    /// Borrow a parked target for rendering without moving the back stack.
+    /// The frame gate forbids user navigation until this candidate settles.
+    pub(super) fn stage(&mut self, plan: SettingsNavigation, dirty: bool, source: S) -> Option<S>
+    where S: Default {
+        let (dirty, source) = if let Some(previous) = self.candidate.take() {
+            if let Some(index) = previous.reused {
+                self.trail[index].1 = source;
+            }
+            (previous.dirty, previous.source)
+        } else {
+            (dirty, source)
+        };
+        let reused = self.trail.iter().rposition(|(route, _)| *route == plan.route);
+        self.candidate = Some(Candidate { plan, dirty, source, reused });
+        reused.map(|index| std::mem::take(&mut self.trail[index].1))
+    }
+
+    pub(super) fn finish(&mut self, commit: bool, park: impl FnOnce() -> S) -> Option<S> {
+        let Candidate { plan, dirty, source, reused } = self.candidate.take()?;
+        if commit {
+            self.apply(plan.route, plan.movement, dirty, || source);
+            return None;
+        }
+        if let Some(index) = reused {
+            self.trail[index].1 = park();
+        }
+        Some(source)
+    }
+
     pub(super) fn previous(&self) -> Option<Route> {
         // A parent created by a deep link has no presentation state yet.
         // Derive it from the destination instead of stacking placeholders.
@@ -172,6 +218,25 @@ mod tests {
             stack.apply(WIFI, Move::Back, false, || unreachable!()),
             Some(4)
         );
+    }
+
+    #[test]
+    fn a_failed_frame_restores_the_previous_route_and_the_parked_target() {
+        let mut stack = History::<u32>::default();
+        stack.apply(DISPLAY, Move::Open, false, || unreachable!());
+        stack.apply(WIFI, Move::Open, true, || 10);
+        let plan = SettingsNavigation { route: DISPLAY, movement: Move::Open };
+        assert_eq!(stack.stage(plan, true, 20), Some(10));
+        assert_eq!(stack.current, Some(WIFI));
+        assert_eq!(stack.finish(false, || 11), Some(20));
+        assert_eq!(stack.current, Some(WIFI));
+        assert_eq!(stack.previous(), Some(NETWORK));
+        assert_eq!(stack.stage(plan, true, 21), Some(11));
+        assert!(stack.finish(true, || unreachable!()).is_none());
+        assert_eq!(stack.current, Some(DISPLAY));
+        assert_eq!(stack.finish(false, || unreachable!()), None);
+        stack.apply(Route::Category(Cat::Display), Move::Back, false, || unreachable!());
+        assert_eq!(stack.apply(WIFI, Move::Back, false, || unreachable!()), Some(21));
     }
 
     #[test]

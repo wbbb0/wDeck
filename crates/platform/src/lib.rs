@@ -218,6 +218,12 @@ pub enum Event {
     ExternalFocus {
         window: Option<u32>,
     },
+    /// A client asked to activate a top-level window. Neither focus nor input
+    /// permission has changed. The session decides whether to start a handoff.
+    ActivationRequested {
+        generation: u64,
+        window: u32,
+    },
     Windows(Vec<WindowInfo>),
     Shortcut(Shortcut),
     Sidebar(SidebarShortcut),

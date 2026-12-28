@@ -68,7 +68,7 @@ pub(crate) fn spawn(display: Option<String>, control: crate::FocusControl) -> io
                 verify_requested: None,
             };
             actor.register_shortcuts();
-            actor.scan();
+            actor.scan(None);
             actor.observe_focus(false);
             loop {
                 let mut handled = 0;
@@ -162,11 +162,14 @@ impl Actor {
         }
     }
 
-    fn scan(&mut self) {
+    fn scan(&mut self, activation: Option<u32>) {
         match self.display.scan() {
             Ok(Some(windows)) => self.report(Event::Windows(windows)),
             Ok(None) => (),
-            Err(message) => self.report(Event::Error(message)),
+            Err(message) => return self.report(Event::Error(message)),
+        }
+        if let (Some(window), Some((generation, _))) = (activation, self.confirmed) {
+            self.report(Event::ActivationRequested { generation, window });
         }
     }
 
@@ -300,6 +303,7 @@ impl Actor {
         let mut scan = std::mem::take(&mut self.scan_requested);
         let mut titles = BTreeSet::new();
         let mut inspect_focus = scan;
+        let mut activation = None;
         let mut keyboard_mapping = false;
         let mut shortcuts = Vec::new();
         let mut full_batch = true;
@@ -314,6 +318,14 @@ impl Actor {
                 break;
             };
             match &event {
+                // A pinned Gamescope base can take focus back before the end
+                // of this batch. Keep the last explicit client request separate
+                // from the actual keyboard focus and refresh its identity first.
+                XEvent::ClientMessage(event) if self.display.client_activation(event) => {
+                    activation = self.confirmed.and_then(|(_, expected)| {
+                        (event.window != expected.keyboard).then_some(event.window)
+                    });
+                }
                 XEvent::FocusIn(_) | XEvent::FocusOut(_) => inspect_focus = true,
                 XEvent::DestroyNotify(event) => {
                     self.display.forget(event.window);
@@ -375,10 +387,11 @@ impl Actor {
                 }
             }
         }
-        inspect_focus |= self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| !shortcuts.is_empty() || Instant::now() >= pending.deadline);
+        inspect_focus |= activation.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !shortcuts.is_empty() || Instant::now() >= pending.deadline);
         if inspect_focus {
             scan = self.observe_focus(scan);
         }
@@ -389,13 +402,13 @@ impl Actor {
             self.register_shortcuts();
         }
         let renamed = !titles.is_empty();
-        if scan || (renamed && full_batch) {
-            self.scan();
+        if scan || (renamed && full_batch) || (activation.is_some() && self.confirmed.is_some()) {
+            self.scan(activation);
         } else if renamed {
             match self.display.refresh_titles(titles) {
                 Ok(Some(windows)) => self.report(Event::Windows(windows)),
                 Ok(None) => (),
-                Err(_) => self.scan(),
+                Err(_) => self.scan(None),
             }
         }
         let verify = self.verify_requested.take();
@@ -472,7 +485,7 @@ impl Actor {
             // When a newly mapped child has become the focus, the catalog must
             // identify it before the session attempts to recover its owner.
             self.display.force_scan();
-            self.scan();
+            self.scan(None);
             scan = false;
             actual = self.observed_focus();
         }

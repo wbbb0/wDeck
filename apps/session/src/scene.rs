@@ -223,6 +223,52 @@ fn role_of(task: &str) -> Option<Role> {
     }
 }
 
+// _NET_ACTIVE_WINDOW is only a hint. A pinned desktop client can ask to
+// activate a sibling without ever retaining X keyboard focus. Require two
+// live, ordinary windows of the very same verified foreground process.
+fn requested_sibling(
+    focus: &focus::Focus,
+    tasks: &Tasks,
+    generation: u64,
+    window: u32,
+) -> Option<Target> {
+    let base = focus.game_target(focus.epoch)?;
+    if generation != focus.compositor
+        || focus.phase != Phase::Idle
+        || focus.closing.is_some()
+        || base.window == window
+        || base.app_id == 0
+        || tasks.install(&base.task).is_some()
+        || focus
+            .current
+            .as_ref()?
+            .layer
+            .as_ref()
+            .is_some_and(|l| !l.passthrough())
+    {
+        return None;
+    }
+    let ordinary = |xid| {
+        tasks.windows.iter().find(|w| {
+            w.window == xid
+                && w.mapped
+                && !w.overlay
+                && w.kind == platform::WindowKind::Normal
+                && !w.dialog()
+                && w.supports_delete
+                && !tasks.ephemeral(w)
+                && w.app_id == base.app_id
+                && tasks.owner(w) == Some(&base.task)
+        })
+    };
+    let parent = ordinary(base.window)?;
+    let child = ordinary(window)?;
+    (child.pid == parent.pid && child.start_time == parent.start_time).then(|| Target {
+        window,
+        ..base.clone()
+    })
+}
+
 pub(super) fn owns_target(
     ui: &clients::Clients,
     tasks: &Tasks,
@@ -1295,6 +1341,20 @@ impl Core {
             X::ExternalFocus { window } if self.monitor.seat.accepts_input() => {
                 self.external_focus(window)?
             }
+            X::ActivationRequested { generation, window }
+                if self.managed
+                    && self.monitor.seat.accepts_input()
+                    && self.control.leaving.is_none()
+                    && !self.switching.blocks_commands()
+                    && self.waiting.is_none() =>
+            {
+                if let Some(base) = requested_sibling(&self.focus, &self.tasks, generation, window)
+                {
+                    if !self.ending_task(&base.task) {
+                        self.request_focus(Scene { base, layer: None })?;
+                    }
+                }
+            }
             X::Sidebar(_) | X::Shortcut(_) if self.switching.blocks_commands() => (),
             X::Sidebar(edge) => self.x_sidebar(edge)?,
             X::Shortcut(_)
@@ -2344,6 +2404,91 @@ mod tests {
         assert_eq!(focus.history.iter().collect::<Vec<_>>(), vec!["game"]);
         guard.cancel();
         assert!(!guard.menu_active(epoch));
+    }
+
+    #[test]
+    fn explicit_activation_only_targets_an_ordinary_sibling_of_the_current_desktop_client() {
+        let mut tasks = Tasks::default();
+        let mut main = tasks::tests::window();
+        main.app_id = 42;
+        let task = "app:fixture";
+        let owner = ProcessIdentity {
+            pid: main.pid,
+            start_ticks: main.start_time.unwrap(),
+        };
+        tasks.groups.insert(task.into(), vec![owner]);
+        let mut sibling = main.clone();
+        sibling.window += 1;
+        let mut focus = focus::Focus::default();
+        focus.compositor = 8;
+        focus.epoch = 3;
+        focus.confirmed = true;
+        focus.current = Some(Scene {
+            base: Target {
+                task: task.into(),
+                role: None,
+                window: main.window,
+                app_id: main.app_id,
+            },
+            layer: None,
+        });
+        let request = |f: &focus::Focus, t: &Tasks| {
+            requested_sibling(f, t, 8, sibling.window).map(|w| w.window)
+        };
+        tasks.windows = vec![main.clone(), sibling.clone()];
+        tasks.select(task, main.window);
+        assert_eq!(tasks.owned_window(task).unwrap().window, main.window);
+        assert_eq!(request(&focus, &tasks), Some(sibling.window));
+        assert!(requested_sibling(&focus, &tasks, 8, main.window).is_none());
+        assert!(requested_sibling(&focus, &tasks, 7, sibling.window).is_none());
+        tasks.windows[1].mapped = false;
+        assert!(request(&focus, &tasks).is_none());
+        tasks.windows.pop();
+        assert!(request(&focus, &tasks).is_none());
+        tasks.windows.push(sibling.clone());
+        assert_eq!(request(&focus, &tasks), Some(sibling.window));
+        for change in 0..10 {
+            let mut invalid = sibling.clone();
+            match change {
+                0 => invalid.pid_verified = false,
+                1 => invalid.start_time = Some(50),
+                2 => invalid.app_id += 1,
+                3 => invalid.override_redirect = true,
+                4 => invalid.kind = platform::WindowKind::Menu,
+                5 => invalid.kind = platform::WindowKind::Tooltip,
+                6 => invalid.modal = true,
+                7 => invalid.transient_for = Some(main.window),
+                8 => invalid.overlay = true,
+                _ => invalid.supports_delete = false,
+            }
+            tasks.windows[1] = invalid;
+            assert!(request(&focus, &tasks).is_none(), "change {change}");
+        }
+        tasks.windows[1] = sibling.clone();
+        let other = ProcessIdentity {
+            pid: owner.pid + 1,
+            ..owner
+        };
+        tasks.windows[1].pid = other.pid;
+        tasks.groups.insert("background".into(), vec![other]);
+        assert!(request(&focus, &tasks).is_none());
+        tasks.groups.remove("background");
+        tasks.groups.get_mut(task).unwrap().push(other);
+        assert!(request(&focus, &tasks).is_none());
+        tasks.windows[1].pid = owner.pid;
+        tasks.groups.insert("other".into(), vec![owner]);
+        assert!(request(&focus, &tasks).is_none());
+        tasks.groups.remove("other");
+        focus.closing = Some(main.window);
+        assert!(request(&focus, &tasks).is_none());
+        focus.closing = None;
+        for role in [Role::Shell, Role::Switcher] {
+            focus.current.as_mut().unwrap().layer = Some(Layer::new(role, 19, false));
+            assert!(request(&focus, &tasks).is_none());
+        }
+        focus.current.as_mut().unwrap().layer = None;
+        focus.confirmed = false;
+        assert!(request(&focus, &tasks).is_none());
     }
 
     #[test]

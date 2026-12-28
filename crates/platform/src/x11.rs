@@ -177,6 +177,15 @@ impl Display {
             });
     }
 
+    pub fn client_activation(&self, event: &ClientMessageEvent) -> bool {
+        self.gamescope
+            && self.focus_control == crate::FocusControl::SessionOwner
+            && event.type_ == self.atoms._NET_ACTIVE_WINDOW
+            && event.format == 32
+            && event.data.as_data32()[0] == 1
+            && event.window > 1
+    }
+
     pub fn property_interest(
         &mut self,
         window: Window,

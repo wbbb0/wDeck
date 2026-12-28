@@ -1544,6 +1544,113 @@ fn override_redirect_menu_outside_client_list_is_observed_without_stealing_focus
 
 #[test]
 #[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
+fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
+    use x11rb::protocol::xproto::ClientMessageEvent;
+
+    let server = Server::start();
+    let (c, root) = server.connect();
+    let base = window(&c, root, b"parent", true);
+    let child = window(&c, root, b"auxiliary", false);
+    let replacement = window(&c, root, b"auxiliary", false);
+    for w in [base, child, replacement] {
+        set(&c, w, b"STEAM_GAME", &[42]);
+        c.change_property32(
+            PropMode::REPLACE,
+            w,
+            atom(&c, b"_NET_WM_WINDOW_TYPE"),
+            AtomEnum::ATOM,
+            &[atom(&c, b"_NET_WM_WINDOW_TYPE_NORMAL")],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    }
+    set(&c, root, b"GAMESCOPE_FOCUSED_WINDOW", &[base]);
+    set(&c, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[42]);
+    focus(&c, base);
+    let platform = wdeck_platform::spawn_with_focus(
+        Some(server.display.clone()),
+        wdeck_platform::FocusControl::SessionOwner,
+    )
+    .unwrap();
+    platform
+        .commands
+        .send(Command::Focus {
+            generation: 1,
+            window: base,
+            app_id: 42,
+        })
+        .unwrap();
+    wait_event(&platform, |event| {
+        matches!(event, Event::Focused { generation: 1, .. })
+    });
+
+    let active = atom(&c, b"_NET_ACTIVE_WINDOW");
+    let request = |window, source| {
+        let message = ClientMessageEvent::new(32, window, active, [source, CURRENT_TIME, 0, 0, 0]);
+        c.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+            message,
+        )
+        .unwrap()
+        .ignore_error();
+    };
+    for (round, child) in [child, child, replacement].into_iter().enumerate() {
+        // The pinned compositor can return focus to the parent in the same
+        // X batch. A remapped window must receive its own fresh request.
+        c.grab_server().unwrap().check().unwrap();
+        c.map_window(child).unwrap().ignore_error();
+        request(child, 1);
+        c.set_input_focus(InputFocus::PARENT, child, CURRENT_TIME)
+            .unwrap()
+            .ignore_error();
+        c.set_input_focus(InputFocus::PARENT, base, CURRENT_TIME)
+            .unwrap()
+            .ignore_error();
+        c.ungrab_server().unwrap().check().unwrap();
+        let mut mapped = false;
+        wait_event(&platform, |event| match event {
+            Event::Windows(windows) => {
+                mapped |= windows
+                    .iter()
+                    .any(|w| w.window == child && w.mapped && w.pid_verified);
+                false
+            }
+            Event::ActivationRequested {
+                generation: 1,
+                window,
+            } => {
+                assert!(mapped && *window == child);
+                true
+            }
+            Event::ExternalFocus { .. } => panic!("a request is not actual keyboard focus"),
+            _ => false,
+        });
+        // X11 cannot commit a focus change without the session's handoff.
+        assert_eq!(get(&c, root, b"GAMESCOPECTRL_BASELAYER_WINDOW"), [base]);
+        request(base, 1);
+        request(child, 2);
+        c.unmap_window(child).unwrap().check().unwrap();
+        wait_event(&platform, |event| {
+            assert!(!matches!(event, Event::ActivationRequested { .. }));
+            matches!(event, Event::Windows(windows) if windows.iter().any(|w| w.window == child && !w.mapped))
+        });
+        if round == 1 {
+            c.destroy_window(child).unwrap().check().unwrap();
+            wait_event(
+                &platform,
+                |event| matches!(event, Event::Windows(windows) if windows.iter().all(|w| w.window != child)),
+            );
+        }
+    }
+    platform.commands.send(Command::Shutdown).unwrap();
+    platform.thread.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
 fn keyboard_mouse_menu_keeps_base_until_ownership_changes() {
     let server = Server::start();
     let (c, root) = server.connect();

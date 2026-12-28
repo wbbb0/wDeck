@@ -69,6 +69,24 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
     click(&mut core, "list-draft-save", "")?;
     finish(&mut core)?;
     assert_eq!(core.pages.permits[&STEAM_LIST].wire.title, "本机合成清单");
+    click(&mut core, "list-add", "")?;
+    let url = "https://store.steampowered.com/app/77/";
+    click(&mut core, "list-text", url)?;
+    click(&mut core, "list-title", "合成游戏")?;
+    click(&mut core, "list-source", "1")?;
+    let original = core.pages.permits[&STEAM_LIST].wire.clone();
+    assert!(!original.accepts(original.revision, "list-text", &"a".repeat(541)));
+    assert!(!original.accepts(original.revision, "list-title", &"a".repeat(121)));
+    core.exchange_focus_to(Some(Role::Files))?;
+    core.exchange_focus_to(Some(STEAM_LIST))?;
+    let restored = &core.pages.permits[&STEAM_LIST].wire;
+    assert_ne!(original.revision, restored.revision);
+    for key in ["list-text", "list-title", "list-source"] {
+        assert!(original.preserves_edit(restored, key));
+    }
+    assert_eq!(restored.field("list-text").unwrap().value, url);
+    assert_eq!(restored.field("list-title").unwrap().value, "合成游戏");
+    core.back(STEAM_LIST)?;
     click(&mut core, "list-pick", "")?;
     let purpose = core.file_requests.last_pick().context("picker request")?;
     assert!(core.steam_list_picker_matches(purpose));
@@ -130,6 +148,12 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
     core.exchange_focus_to(Some(STEAM_LIST))?;
     assert!(core.pages.permits[&STEAM_LIST].wire.field("list-app/77").is_some());
     assert!(core.pages.permits[&STEAM_LIST].wire.field("list-app/42").is_none());
+    click(&mut core, "list-app/77", "")?;
+    click(&mut core, "list-edit", "")?;
+    let edit = &core.pages.permits[&STEAM_LIST].wire;
+    assert!(!edit.accepts(edit.revision, "list-text", "78"));
+    assert!(edit.accepts(edit.revision, "list-title", "new title"));
+    core.back(STEAM_LIST)?;
     click(&mut core, "list-pick", "")?;
     let closing = core.file_requests.last_pick().context("closing picker")?;
     core.close_management(&task)?;
@@ -143,6 +167,9 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
     finish(&mut core)?;
     assert_eq!(core.pages.permits[&STEAM_LIST].wire.id, "steam-lists");
     assert!(core.pages.permits[&STEAM_LIST].wire.fields.iter().any(|f| f.key.starts_with("list-open/")));
+    core.lost_management(STEAM_LIST)?;
+    assert!(core.management.role(&next).is_none());
+    assert!(core.pages.view(STEAM_LIST).is_none());
     assert_eq!(std::fs::read_to_string(source)?.lines().count(), 85);
     Ok(())
 }

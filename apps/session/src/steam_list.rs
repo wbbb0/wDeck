@@ -783,11 +783,7 @@ impl Core {
         };
         let Some(presence) = list.presence.clone().filter(|proof| {
             proof.state(receipt.app) == SteamPresenceKind::Absent
-                && proof
-                    .scan
-                    .products
-                    .get(&receipt.app)
-                    .is_none_or(|product| product.game)
+                && proof.game_entry(receipt.app)
         }) else {
             list.message = "本机安装状态已变化，请返回重新检查";
             return Ok(());

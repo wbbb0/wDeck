@@ -498,6 +498,21 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
     assert!(!core.waiting_steam_library(), "lost foreground intent");
     core.launch_focused("steam");
 
+    // A stale installed row must not turn a known non-game into a Game entry.
+    let proof = Arc::get_mut(core.steam_list.presence.as_mut().unwrap()).unwrap();
+    proof.scan.products.insert(77, wdeck_launcher::SteamProduct {
+        name: None,
+        game: false,
+    });
+    let non_game = core.steam_list_page();
+    assert!(non_game.field("list-client").is_some());
+    assert!(non_game.field("list-game-details").is_none());
+    assert!(non_game.field("list-install").is_none());
+    core.steam_list_field("list-game-details", "")?;
+    assert_eq!(core.management_cards().count(), 1);
+    let proof = Arc::get_mut(core.steam_list.presence.as_mut().unwrap()).unwrap();
+    proof.scan.products.remove(&77);
+
     // The record may change after the page was granted.
     let id = db::steam_id("77").unwrap();
     let record = core.games.iter_mut().find(|r| r.install.id == id).unwrap();
@@ -525,5 +540,45 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
     assert!(core.pages.view(Role::Home).is_none());
     assert!(matches!(core.steam_list.screen, Screen::Detail(77)));
     assert_eq!(core.management.role(&task), Some(ROLE));
+    core.focus.current = Some(crate::focus::Scene {
+        base: crate::focus::Target::ui(role, 2, game),
+        layer: None,
+    });
+    core.focus.confirmed = true;
+    core.return_from_management(role)?;
+    assert!(matches!(&core.waiting, Some((ROLE, destination, ..)) if destination == &task));
+    core.present_management(ROLE, &task)?;
+    assert!(matches!(core.steam_list.screen, Screen::Detail(77)));
     Ok(())
+}
+
+#[test]
+fn a_claimed_write_outlives_its_host_without_restoring_the_old_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = State::new(temp.path(), temp.path().to_owned());
+    let (send, jobs) = crossbeam_channel::bounded(1);
+    state.send = send;
+    let content = Arc::new(Content::empty());
+    state.write(None, "Saved".into(), WriteBody::Content(content.clone()), Update::Edit);
+    let (serial, Job::Write { permit, .. }) = jobs.try_recv().unwrap() else {
+        panic!("missing write");
+    };
+    let saved = Store::new(temp.path()).create("Saved", &content, &permit).unwrap();
+    state.close();
+    assert!(state.blocks_power());
+    state.open();
+    assert!(jobs.is_empty());
+    assert!(state.report(
+        Report {
+            serial,
+            kind: BusyKind::Write,
+            result: Ok(Output::Written(None, Some(saved), content, Index::default())),
+        },
+        true,
+        true,
+    ));
+    assert!(!state.blocks_power());
+    assert!(matches!(state.screen, Screen::Lists));
+    assert!(state.selected.is_none() && state.content.is_none());
+    assert!(matches!(jobs.try_recv(), Ok((_, Job::List))));
 }

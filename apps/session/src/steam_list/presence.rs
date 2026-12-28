@@ -20,6 +20,11 @@ pub(super) struct Presence {
 }
 
 impl Presence {
+    // Unknown product types may still be resolved by the Steam client.
+    pub(super) fn game_entry(&self, app: u32) -> bool {
+        self.scan.products.get(&app).is_none_or(|product| product.game)
+    }
+
     pub(super) fn state(&self, app: u32) -> SteamPresenceKind {
         let state = self.scan.state(app);
         if state == SteamPresenceKind::Absent

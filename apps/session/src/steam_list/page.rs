@@ -143,6 +143,7 @@ impl State {
         records: &'a [db::Record],
     ) -> Option<&'a db::Record> {
         if self.status(app) != SteamPresenceKind::Installed
+            || !self.presence.as_ref()?.game_entry(app)
             || !self.content.as_ref()?.games.contains_key(&app)
         {
             return None;
@@ -276,7 +277,9 @@ impl State {
                         .note(state_label(state))
                         .readonly(),
                 ];
-                if state == SteamPresenceKind::Installed {
+                if kind.is_some_and(|kind| !kind.game) {
+                    fields.push(Field::new("app-kind", "本机目录将该条目标为非游戏").readonly());
+                } else if state == SteamPresenceKind::Installed {
                     match self.library_game(*id, records) {
                         Some(r) => fields.push(action(
                             "list-game-details",
@@ -288,8 +291,6 @@ impl State {
                         )),
                         None => fields.push(Field::new("sync", "游戏库同步中").readonly()),
                     }
-                } else if kind.is_some_and(|kind| !kind.game) {
-                    fields.push(Field::new("app-kind", "本机目录将该条目标为非游戏").readonly());
                 } else if state == SteamPresenceKind::Absent {
                     fields.push(action("list-install", "用 Steam 安装"));
                     if kind.is_none() {

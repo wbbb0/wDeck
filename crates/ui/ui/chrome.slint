@@ -240,17 +240,92 @@ export component Footer inherits Rectangle {
     }
 }
 
-// Transient operation feedback stays dismissible and never opens the shelf.
-export component Banner inherits Rectangle {
-    in property <string> message;
+// Both transient surfaces own the entire gesture that started on them.
+// Keep hit testing outside the transformed artwork as it shrinks.
+export component EdgePopup inherits Rectangle {
+    in property <length> edge;
+    in property <bool> open;
+    in property <bool> enter:true;
+    in property <bool> live:true;
+    in property <bool> accepting:true;
+    in property <int> input-context;
+    private property <bool> painted;
+    out property <bool> pending:!painted && live && open && slide>0;
+    out property <bool> held:live && pad.armed && pad.captured==input-context;
+    out property <float> slide:open ? 1 : 0;
+    public function cancel() { pad.armed=false; }
+    public function replace() {root.cancel();root.painted=false;}
+    public function presented() {if root.pending {root.painted=true;}}
     callback hit();
-    width:Palette.notice-width;height:56*Palette.u;
-    border-radius:14*Palette.u;border-width:1px;border-color:Palette.line;
-    background:Palette.raised;
-    Rectangle {x:14*Palette.u;y:16*Palette.u;width:3*Palette.u;height:parent.height - 2*self.y;background:Palette.accent;border-radius:3*Palette.u;}
-    Label {
-        x:32*Palette.u;width:root.width - 52*Palette.u;height:parent.height;
-        vertical-alignment:center;wrap:word-wrap;font-size:13*Palette.u;text:root.message;
+    width:Palette.notice-width;
+    x:edge - (self.width + Palette.notice-margin)*slide;
+    opacity:slide;
+    visible:live && slide>0;
+    animate slide {
+        duration:!root.live || Palette.reduced || (root.open && !root.enter) ? 0ms : root.open ? 210ms : 165ms;
+        easing:Curves.surface;
     }
-    TouchArea {clicked=>{root.hit();}}
+    @children
+    pad:=TouchArea {
+        private property <bool> armed;
+        private property <int> captured;
+        private property <bool> inside:self.mouse-x>=0px && self.mouse-y>=0px && self.mouse-x<self.width && self.mouse-y<self.height;
+        moved=>{if !self.inside {self.armed=false;}}
+        pointer-event(e)=>{
+            if e.kind==PointerEventKind.down {
+                self.captured=root.input-context;
+                self.armed=e.button==PointerEventButton.left && root.painted && root.accepting;
+            } else if e.kind==PointerEventKind.up {
+                let commit=root.held && self.inside && root.accepting && e.button==PointerEventButton.left;
+                self.armed=false;
+                if commit {root.hit();}
+            } else if e.kind==PointerEventKind.cancel {
+                self.armed=false;
+            }
+        }
+    }
+}
+
+// Operation feedback has no notification action. A held press defers its
+// automatic exit. Replacing even identical text cancels the old gesture.
+export component Banner inherits EdgePopup {
+    private property <string> message;
+    private property <bool> expired;
+    private property <bool> dismissing;
+    private property <float> fade:dismissing ? 1 : 0;
+    out property <bool> showing:message!="" && self.live && self.slide>0 && fade<1;
+    public function show-message(text:string) {
+        root.replace();
+        root.dismissing=false;
+        root.expired=false;
+        root.message=text;
+    }
+    public function expire() {
+        if !root.dismissing {root.expired=true;}
+    }
+    height:56*Palette.u;
+    visible:showing;
+    open:message!="" && (!expired || self.held || dismissing);
+    accepting:message!="" && !dismissing && (!expired || self.held);
+    hit=>{root.dismissing=true;}
+    animate fade { duration:root.dismissing && !Palette.reduced ? 155ms : 0ms;easing:Curves.fade; }
+    Timer {
+        running:root.message!="" && (root.dismissing || (root.expired && !root.held));
+        interval:Palette.reduced ? 1ms : root.dismissing ? 155ms : 165ms;
+        triggered=>{root.message="";}
+    }
+    if root.showing : Rectangle {
+        private property <float> zoom:Palette.reduced ? 1 : root.dismissing ? 1.03 : root.held ? 0.95 : 1;
+        animate zoom {duration:Palette.reduced ? 0ms : root.dismissing ? 155ms : 80ms;easing:Curves.navigation;}
+        transform-scale:zoom;
+        transform-origin:{x:self.width/2,y:self.height/2};
+        opacity:1 - root.fade;
+        border-radius:14*Palette.u;border-width:1px;border-color:Palette.line;
+        background:Palette.raised;
+        Rectangle {x:14*Palette.u;y:16*Palette.u;width:3*Palette.u;height:parent.height - 2*self.y;background:Palette.accent;border-radius:3*Palette.u;}
+        Label {
+            x:32*Palette.u;width:root.width - 52*Palette.u;height:parent.height;
+            vertical-alignment:center;wrap:word-wrap;font-size:13*Palette.u;text:root.message;
+        }
+    }
 }

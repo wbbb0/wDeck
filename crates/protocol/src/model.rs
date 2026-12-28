@@ -482,6 +482,16 @@ pub struct Toast {
     pub generation: u64,
 }
 
+/// One presentation on one host, with the remainder of Session's deadline.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NoticeBanner {
+    #[serde(flatten)]
+    pub toast: Toast,
+    pub ticket: u64,
+    pub remaining_ms: u32,
+    pub enter: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VolumeIndicator {
     pub percent: u8,

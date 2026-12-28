@@ -1305,9 +1305,9 @@ fn keyboard_region_routes_each_drag_once_and_releases_to_the_sidebar() {
             thread::sleep(Duration::from_millis(2));
         }
     };
-    let drag = |y: i16, release_y: i16, owner: Window| {
+    let drag_at = |x: i16, y: i16, release_y: i16, owner: Window| {
         for (kind, detail, pos) in [(6, 0, y), (4, 1, y), (6, 0, release_y), (5, 1, release_y)] {
-            app.xtest_fake_input(kind, detail, 0, root, 80, 30 + pos, 0)
+            app.xtest_fake_input(kind, detail, 0, root, x, 30 + pos, 0)
                 .unwrap()
                 .check()
                 .unwrap();
@@ -1329,6 +1329,40 @@ fn keyboard_region_routes_each_drag_once_and_releases_to_the_sidebar() {
             }
         }
     };
+    let drag = |y: i16, release_y: i16, owner: Window| drag_at(80, y, release_y, owner);
+    let authorize = |ticket| {
+        platform
+            .commands
+            .send(Command::BannerInput {
+                window: overlay,
+                ticket,
+            })
+            .unwrap();
+    };
+    let publish = |ticket, x| {
+        set(
+            &shell,
+            overlay,
+            b"_WDECK_BANNER_REGION",
+            &[ticket, 0, x, 10, 345, 53],
+        );
+    };
+    let wait_banner = |expected: Option<i16>| {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let rects = shell
+                .shape_get_rectangles(overlay, SK::INPUT)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .rectangles;
+            if rects.iter().find(|r| r.y == 10).map(|r| r.x) == expected {
+                return;
+            }
+            assert!(Instant::now() < until, "wrong banner region {rects:?}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
     region(98, 200);
     layer(1, LayerMode::Keyboard);
     wait_region(98, 200);
@@ -1346,7 +1380,38 @@ fn keyboard_region_routes_each_drag_once_and_releases_to_the_sidebar() {
     drag(20, 190, overlay);
     layer(3, LayerMode::Keyboard);
     wait_region(98, 200);
+    publish(8, 190);
+    authorize(8);
+    wait_banner(Some(190));
+    drag_at(300, 20, 90, overlay);
+    drag_at(300, 80, 20, base);
+    drag(120, 20, overlay);
+    drag(22, 22, base);
+    region(0, 201);
+    authorize(0);
+    wait_region(98, 200);
+    drag_at(300, 20, 20, base);
+    drag(120, 20, overlay);
+    region(102, 200);
+    wait_region(102, 200);
+    authorize(8);
+    wait_banner(Some(190));
     layer(4, LayerMode::Passthrough);
+    wait_banner(Some(190));
+    publish(8, 265);
+    wait_banner(Some(265));
+    drag_at(230, 20, 20, base);
+    drag_at(300, 20, 120, overlay);
+    authorize(9);
+    wait_banner(None);
+    publish(9, 0);
+    drag_at(300, 20, 20, base);
+    publish(9, 190);
+    wait_banner(Some(190));
+    authorize(0);
+    wait_banner(None);
+    drag_at(300, 20, 20, base);
+    assert_eq!(app.get_input_focus().unwrap().reply().unwrap().focus, base);
     region(0, 102);
     drag(10, 10, base);
     drag(170, 170, base);

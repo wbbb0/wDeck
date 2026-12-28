@@ -1,4 +1,4 @@
-import {Header, Banner, Footer} from "chrome.slint";
+import {Header, Banner, EdgePopup, Footer} from "chrome.slint";
 import {ImportSteps, TransferDetails} from "transfer.slint";
 import {TransferView, PreviewView} from "theme.slint";
 export {TransferView, PreviewView}
@@ -249,8 +249,31 @@ export component Deck inherits Window {
     in property <float> application-cell-width:100;
     in property <float> application-row-height:92;
     in property <float> application-heading-height:49;
-    in property <string> message;
-    in property <Line> toast;
+    public function show-message(text:string) {feedback.show-message(text);}
+    public function expire-message() {feedback.expire();}
+    public function cancel-popups() {feedback.cancel();notification.cancel();}
+    out property <bool> pending-popup:feedback.pending || notification.pending;
+    public function present-popups() {feedback.presented();notification.presented();}
+    private property <Line> toast;
+    private property <bool> banner-enter;
+    private property <bool> banner-exiting;
+    private property <float> ripple-target;
+    private property <float> ripple:ripple-target;
+    animate ripple {duration:root.toast-visible && root.banner-enter && !Palette.reduced ? 1600ms : 0ms;easing:linear;}
+    public function show-banner(data:Line,enter:bool) {
+        notification.replace();
+        root.toast=data;
+        root.banner-enter=enter;
+        root.banner-exiting=false;
+        if enter && !Palette.reduced {
+            root.ripple-target=root.ripple + (root.ripple>0 ? -1 : 1);
+        }
+    }
+    public function expire-banner() {if !Palette.reduced {root.banner-exiting=true;}}
+    out property <LaunchBounds> banner-bounds:{
+        x:notification.x/1px,y:notification.y/1px,width:notification.width/1px,height:notification.height/1px,
+        visible:root.toast-visible && notification.slide>0,
+    };
     in property <bool> notice-landing;
     private property <bool> joining-notice:notice-landing && sidebar-view && active && !modal && !dropdown
         && data.style=="feed" && data.offset==0 && data.lines.length>0 && data.marked==data.lines[0].id;
@@ -372,6 +395,7 @@ export component Deck inherits Window {
     callback action(string);
     callback menu-key();
     callback open-warnings();
+    callback open-banner();
     callback footer-action(string,int);
     callback click(string);
     callback context(string);
@@ -494,7 +518,7 @@ export component Deck inherits Window {
                 {x: root.view-w - self.notice, y: 0, width: self.notice,
                     height: root.toast-visible ? (Palette.notice-height + Palette.notice-margin) / Palette.u : 0},
                 {x: root.view-w - self.notice, y: root.full-h - 119, width: self.notice,
-                    height: root.active && root.message != "" ? 56 : 0},
+                    height: feedback.showing ? 56 : 0},
                 {x: root.volume-left / Palette.u, y: root.volume-top / Palette.u, width: root.volume-width / Palette.u,
                     height: root.volume-visible ? root.volume-height / Palette.u : 0},
                 {x: 0, y: self.row-top, width: root.view-w, height: self.controls},
@@ -803,14 +827,20 @@ export component Deck inherits Window {
         waiting:root.launch-open;handoff:root.launch-handoff;can-back:root.launch-can-back;context:root.launch-context;
         back=>{root.action("LaunchBack");}
     }
-    if message!="" && active && !progress-open : Banner {
-        x:root.width - self.width - Palette.notice-margin;y:root.height - self.height - 63*Palette.u;
-        message:root.message;hit=>{root.action("ClearMessage");}
+    feedback:=Banner {
+        live:root.active && !root.progress-open;
+        edge:root.width;y:root.height - self.height - 63*Palette.u;
+        input-context:root.dialog-context;
     }
-    // Session chooses exactly one owner. Neither host installs a hit area.
-    if root.toast-visible : NoticeContent {
-        x:root.width - self.width - Palette.notice-margin;y:Palette.notice-margin;
-        width:Palette.notice-width;height:Palette.notice-height;data:root.toast;prompt:1;
+    notification:=EdgePopup {
+        edge:root.width;y:Palette.notice-margin;height:Palette.notice-height;
+        live:root.toast-visible;open:root.toast-visible && !root.banner-exiting;
+        enter:root.banner-enter;input-context:root.dialog-context;
+        hit=>{root.open-banner();}
+        if root.toast-visible : NoticeContent {
+            data:root.toast;prompt:1;
+            wave:root.banner-enter && !Palette.reduced ? clamp(1 - abs(root.ripple-target - root.ripple),0,1) : 1;
+        }
     }
     if root.joining-notice && root.notice-progress<1 : NoticeContent {
         private property <float> t:root.notice-progress;

@@ -67,6 +67,8 @@ pub(super) struct State {
     // Toast(None) can precede Page. Keep only one identity for matching
     // the transfer, never the expired body or a second countdown.
     banner: Option<(String, u64)>,
+    pub(super) ticket: u64,
+    exit: slint::Timer,
     moving: Option<(String, u64)>,
     pending: Option<View>,
     painted: Option<View>,
@@ -143,17 +145,44 @@ impl State {
 }
 
 impl Context {
-    pub(super) fn set_notice_banner(&mut self, toast: Option<Toast>) {
-        let line = toast.map_or_else(Line::default, |t| {
-            self.notices.banner = Some((t.id.clone(), t.generation));
+    pub(super) fn set_notice_banner(&mut self, banner: Option<NoticeBanner>) {
+        self.notices.exit.stop();
+        self.notices.ticket = 0;
+        let Some(b) = banner.filter(|b| b.ticket != 0 && b.remaining_ms != 0) else {
+            self.w.invoke_show_banner(Line::default(), false);
+            return;
+        };
+        self.notices.ticket = b.ticket;
+        let t = b.toast;
+        self.notices.banner = Some((t.id.clone(), t.generation));
+        self.w.invoke_show_banner(
             Line {
                 id: t.id.into(),
                 title: t.title.into(),
                 note: t.body.into(),
                 ..Default::default()
-            }
-        });
-        self.w.set_toast(line);
+            },
+            b.enter,
+        );
+        self.w.window().request_redraw();
+        // Begin the slide before Session removes this host. A transfer or a
+        // replacement cancels the timer and never extends the authorization.
+        let weak = self.w.as_weak();
+        self.notices.exit.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(u64::from(b.remaining_ms.saturating_sub(165))),
+            move || {
+                if let Some(w) = weak.upgrade() {
+                    w.invoke_expire_banner();
+                }
+            },
+        );
+    }
+
+    pub(super) fn open_banner(&mut self) {
+        if self.notices.ticket != 0 && self.w.get_banner_bounds().visible && !self.frame.pending() {
+            self.send(Command::OpenBanner(self.notices.ticket));
+        }
     }
 
     pub(super) fn notice_page(&mut self, next: Option<&Page>) {

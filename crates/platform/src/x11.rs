@@ -34,7 +34,7 @@ atom_manager! {
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_DIALOG,
         _NET_WM_WINDOW_TYPE_MENU, _NET_WM_WINDOW_TYPE_DROPDOWN_MENU, _NET_WM_WINDOW_TYPE_POPUP_MENU,
         _NET_WM_WINDOW_TYPE_TOOLTIP, _NET_WM_WINDOW_TYPE_COMBO, _NET_WM_WINDOW_TYPE_DND,
-        _NET_WM_STATE, _NET_WM_STATE_MODAL, _WDECK_KEYBOARD_REGION,
+        _NET_WM_STATE, _NET_WM_STATE_MODAL, _WDECK_KEYBOARD_REGION, _WDECK_BANNER_REGION,
         STEAM_GAME, STEAM_OVERLAY, STEAM_INPUT_FOCUS, GAMESCOPE_EXTERNAL_OVERLAY, _NET_WM_WINDOW_OPACITY,
         GAMESCOPE_FOCUSED_WINDOW, GAMESCOPE_FOCUSED_APP_GFX, GAMESCOPE_FOCUSABLE_WINDOWS,
         GAMESCOPE_CURSOR_VISIBLE_FEEDBACK,
@@ -79,7 +79,9 @@ struct Layer {
     original_mapped: bool,
     mapped: bool,
     shape: Option<Vec<Rectangle>>,
-    keyboard: bool,
+    mode: LayerMode,
+    band: Option<Rectangle>,
+    banner_ticket: u64,
     base: Option<Window>,
 }
 
@@ -211,12 +213,23 @@ impl Display {
                 WindowChange::None
             };
             (change, focus || new_backend)
-        } else if atom == a._WDECK_KEYBOARD_REGION {
-            // The compositor owns the input shape. A late frame cannot narrow
-            // a sidebar, or make a hidden/banner-only window interactive.
-            if self.layers.get(&window).is_some_and(|l| l.keyboard) {
-                if let Err(error) = self.shape_layer(window, LayerMode::Keyboard) {
-                    eprintln!("wDeck keyboard region: {error}");
+        } else if atom == a._WDECK_KEYBOARD_REGION || atom == a._WDECK_BANNER_REGION {
+            // A geometry update never grants a surface permission by itself.
+            if let Some(layer) = self.layers.get(&window).filter(|l| {
+                if atom == a._WDECK_KEYBOARD_REGION {
+                    l.mode == LayerMode::Keyboard
+                } else {
+                    l.banner_ticket != 0
+                        && matches!(l.mode, LayerMode::Passthrough | LayerMode::Keyboard)
+                }
+            }) {
+                let result = if atom == a._WDECK_KEYBOARD_REGION {
+                    self.shape_layer(window, layer.mode)
+                } else {
+                    self.apply_shape(window, layer.mode, layer.band)
+                };
+                if let Err(error) = result {
+                    eprintln!("wDeck overlay region: {error}");
                 }
             }
             (WindowChange::None, false)
@@ -716,7 +729,9 @@ impl Display {
             original_mapped: initial,
             mapped: initial,
             shape: None,
-            keyboard: false,
+            mode: LayerMode::Hidden,
+            band: None,
+            banner_ticket: 0,
             base: None,
         });
         let expected = if mode == LayerMode::Active {
@@ -740,13 +755,17 @@ impl Display {
             && same_base
             && self.keyboard_focus()? == Some(window);
         if !mapped {
+            self.layers
+                .get_mut(&window)
+                .expect("known overlay")
+                .banner_ticket = 0;
             if self.gamescope {
                 // Gamescope stops watching properties on UnmapNotify, but may
                 // still use the cached inputFocusMode and overlay commit.
                 // Keep our overlay mapped, fully transparent and non-interactive.
                 self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[0])?;
                 self.write_leased(window, self.atoms._NET_WM_WINDOW_OPACITY, &[0])?;
-                self.shape_layer(window, LayerMode::Passthrough)?;
+                self.shape_layer(window, LayerMode::Hidden)?;
                 self.restore_lease(window, self.atoms.STEAM_GAME)?;
             } else {
                 self.map_layer(window, false)?;
@@ -799,7 +818,7 @@ impl Display {
                 }
                 if mode == LayerMode::Active {
                     self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[1])?;
-                } else if mode == LayerMode::Keyboard {
+                } else if mode == LayerMode::Keyboard || self.layers[&window].banner_ticket != 0 {
                     self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[2])?;
                 }
             }
@@ -884,15 +903,97 @@ impl Display {
         })
     }
 
+    pub(super) fn banner_input(&mut self, window: Window, ticket: u64) -> Result<(), String> {
+        let Some(layer) = self.layers.get_mut(&window) else {
+            return Ok(());
+        };
+        let mode = layer.mode;
+        if !matches!(mode, LayerMode::Passthrough | LayerMode::Keyboard) {
+            layer.banner_ticket = 0;
+            return Ok(());
+        }
+        let changed = (layer.banner_ticket == 0) != (ticket == 0);
+        layer.banner_ticket = ticket;
+        // A malformed new keyboard report must not block revocation of
+        // the banner. Leave the last accepted keyboard region untouched.
+        let band = layer.band;
+        self.apply_shape(window, mode, band)?;
+        if self.gamescope && changed && mode == LayerMode::Passthrough {
+            // As with the main keyboard, preserve key focus on the base.
+            self.write_leased(
+                window,
+                self.atoms.STEAM_INPUT_FOCUS,
+                &[if ticket == 0 { 0 } else { 2 }],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn banner_region(&self, window: Window, ticket: u64) -> Option<Rectangle> {
+        let geometry = self.connection.get_geometry(window).ok()?;
+        let reply = self
+            .connection
+            .get_property(
+                false,
+                window,
+                self.atoms._WDECK_BANNER_REGION,
+                AtomEnum::CARDINAL,
+                0,
+                6,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        let size = geometry.reply().ok()?;
+        if reply.bytes_after != 0 || reply.value_len != 6 {
+            return None;
+        }
+        let mut words = reply.value32()?;
+        let painted = u64::from(words.next()?) | u64::from(words.next()?) << 32;
+        let (left, top, right, bottom) =
+            (words.next()?, words.next()?, words.next()?, words.next()?);
+        if painted != ticket
+            || left >= right
+            || top >= bottom
+            || right > u32::from(size.width)
+            || bottom > u32::from(size.height) / 3
+            || left < u32::from(size.width) / 4
+        {
+            return None;
+        }
+        Some(Rectangle {
+            x: left.try_into().ok()?,
+            y: top.try_into().ok()?,
+            width: (right - left) as u16,
+            height: (bottom - top) as u16,
+        })
+    }
+
     fn shape_layer(&mut self, window: Window, mode: LayerMode) -> Result<(), String> {
         let keyboard = mode == LayerMode::Keyboard;
         let band = keyboard
             .then(|| self.keyboard_region(window))
             .transpose()?
             .filter(|r| r.height != 0);
+        self.apply_shape(window, mode, band)
+    }
+
+    fn apply_shape(
+        &mut self,
+        window: Window,
+        mode: LayerMode,
+        band: Option<Rectangle>,
+    ) -> Result<(), String> {
+        let ticket = self.layers[&window].banner_ticket;
+        let banner = (ticket != 0 && matches!(mode, LayerMode::Passthrough | LayerMode::Keyboard))
+            .then(|| self.banner_region(window, ticket))
+            .flatten();
         let layer = self.layers.get_mut(&window).expect("known overlay");
-        let restricted = keyboard || mode == LayerMode::Passthrough;
-        if !keyboard && !layer.keyboard && restricted == layer.shape.is_some() {
+        let restricted = mode == LayerMode::Keyboard
+            || mode == LayerMode::Passthrough
+            || self.gamescope && mode == LayerMode::Hidden;
+        if !restricted && layer.shape.is_none() {
+            layer.mode = mode;
             return Ok(());
         }
         let original = if restricted && layer.shape.is_none() {
@@ -907,8 +1008,16 @@ impl Display {
         } else {
             None
         };
+        let both;
         let rectangles = if restricted {
-            band.as_slice()
+            match (band, banner) {
+                (Some(a), Some(b)) => {
+                    both = [a, b];
+                    &both[..]
+                }
+                (None, _) => banner.as_slice(),
+                _ => band.as_slice(),
+            }
         } else {
             layer.shape.as_deref().expect("original input region")
         };
@@ -926,7 +1035,8 @@ impl Display {
             .check()
             .map_err(xerror)?;
         // Commit the cached policy only after X11 accepted the change.
-        layer.keyboard = keyboard;
+        layer.mode = mode;
+        layer.band = band;
         if !restricted || original.is_some() {
             layer.shape = original;
         }

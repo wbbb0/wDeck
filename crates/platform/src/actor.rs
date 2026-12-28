@@ -186,6 +186,12 @@ impl Actor {
             } if generation > self.generation => {
                 (generation, self.display.layer(window, base, app_id, mode))
             }
+            Command::BannerInput { window, ticket } => {
+                if let Err(message) = self.display.banner_input(window, ticket) {
+                    self.report(Event::Error(message));
+                }
+                return;
+            }
             Command::Close {
                 window,
                 pid,

@@ -1089,6 +1089,20 @@ fn home_tap_settles_before_a_press_at_the_double_click_deadline() {
 }
 
 #[test]
+fn home_release_before_hold_is_a_single_tap_even_without_double_click() {
+    let start = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.0; 6], start);
+    focus(&mut engine, GAME, Preset::default());
+    engine.configure(InputCommand::SetDoubleClick(false), start);
+    button(&mut engine, 1, Button::Home, true, start);
+    button(&mut engine, 1, Button::Home, false, at(start, 399));
+    assert_eq!(home(&mut engine), [HomeAction::ShowHome]);
+    engine.tick(at(start, 700));
+    assert!(home(&mut engine).is_empty());
+}
+
+#[test]
 fn home_hold_wins_at_the_deadline_even_on_the_second_press() {
     let cases = [(false, false), (false, true), (true, false), (true, true)];
     for (second_press, timer_first) in cases {
@@ -1116,10 +1130,10 @@ fn home_hold_wins_at_the_deadline_even_on_the_second_press() {
         };
         button(&mut engine, 1, Button::Home, true, pressed_at);
         button(&mut engine, 1, Button::Home, true, at(pressed_at, 260));
-        engine.tick(at(pressed_at, 519));
+        engine.tick(at(pressed_at, 399));
         assert!(home(&mut engine).is_empty());
 
-        let deadline = at(pressed_at, 520);
+        let deadline = at(pressed_at, 400);
         if timer_first {
             engine.tick(deadline);
             assert_eq!(home(&mut engine), [HomeAction::ToggleSwitcher]);

@@ -15,7 +15,7 @@ const KEYBOARD_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 const SYSTEM_REPEAT_INTERVAL: Duration = Duration::from_millis(150);
 const DPAD_POINTER_SPEED: f32 = 1000.0;
 const DOUBLE: Duration = Duration::from_millis(230);
-const HOLD: Duration = Duration::from_millis(520);
+const HOLD: Duration = Duration::from_millis(400);
 
 pub(crate) enum Effect {
     Event(InputEvent),

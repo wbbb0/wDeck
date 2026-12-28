@@ -109,6 +109,10 @@ fn patch_actor_from_game_to_confirmed_files() -> Result<()> {
         ])
         .env("HOME", home.path())
         .env("WD_PATCH_TEST_HOME", home.path())
+        // Keep lazy graphics caches out of the directory whose listing
+        // identity is being checked by the source picker.
+        .env("XDG_CACHE_HOME", home.path().join(".local/cache"))
+        .env("XDG_CONFIG_HOME", home.path().join(".local/config"))
         .env_remove("WDECK_PLATFORM")
         .env_remove("XDG_DATA_HOME")
         .status()?;
@@ -155,6 +159,7 @@ fn isolated_game_wizard() -> Result<()> {
     present_actor(&mut core, GAME)?;
     core.patch_focus_changed()?;
     settle(&mut core)?;
+    core.assert_power_draft("游戏补丁");
     let i = row(&core, "主目录");
     act(&mut core, PatchAction::Open(i))?;
     let i = row(&core, "patch");
@@ -166,6 +171,7 @@ fn isolated_game_wizard() -> Result<()> {
     assert_eq!(shown(&core).id, "patch.preview");
     let first = click(&mut core, "patch.target")?;
     settle(&mut core)?;
+    core.assert_power_draft("游戏补丁");
     let i = row(&core, "Content");
     act(&mut core, PatchAction::Select(i))?;
     assert_eq!(shown(&core).id, "patch.preview");
@@ -179,6 +185,7 @@ fn isolated_game_wizard() -> Result<()> {
         .running(record.install.id)
         .context("missing install job")?;
     assert!(core.patch_reserves(&record) && core.busy());
+    assert!(core.power_blocker().is_some());
     core.field(GAME, approved, "patch.install", String::new())?;
     assert_eq!(core.patch_jobs.running(record.install.id), Some(job));
     core.game_action(&id, GameAction::Play)?;

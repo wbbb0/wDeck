@@ -43,6 +43,13 @@ impl Patches {
         })
     }
 
+    pub(super) fn open_edits(&self) -> impl Iterator<Item = (PatchTicket, &str)> {
+        self.drafts
+            .values()
+            .filter(|d| !matches!(d.screen, Screen::Success(_) | Screen::Finished))
+            .map(|d| (d.ticket, d.name.as_str()))
+    }
+
     pub(super) fn has_draft(&self, install: Uuid) -> bool {
         self.drafts.contains_key(&install)
     }

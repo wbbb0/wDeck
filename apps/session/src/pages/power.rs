@@ -7,10 +7,33 @@ const CHANGED: &str = "应用、会话或更新状态已变化，请重新确认
 const WAIT: &str = "请等待启动、存档、更新或其他后台任务完成";
 
 #[derive(PartialEq, Eq)]
-struct Draft {
-    key: String,
-    title: String,
-    identity: Option<wdeck_workflow::ClosePolicy>,
+enum Draft {
+    Import {
+        task: String,
+        title: String,
+        policy: wdeck_workflow::ClosePolicy,
+        picker: Option<(u64, u64, u64)>,
+    },
+    File(u64, FilePurpose),
+    Patch(PatchTicket, String),
+    Editor(&'static str),
+}
+
+impl Draft {
+    fn row(&self) -> (&str, &'static str) {
+        match self {
+            Self::Import {
+                title,
+                picker: Some(_),
+                ..
+            } => (title, "仍在选择网络来源，当前选择可能丢失"),
+            Self::File(_, FilePurpose::Network(_)) => ("网络连接", "新建连接的选择尚未完成"),
+            Self::File(..) => ("文件管理", "受托的文件或目录选择尚未完成"),
+            Self::Patch(_, title) => (title, "补丁选择或编辑尚未完成"),
+            Self::Editor(title) => (title, "有未完成的编辑或选择"),
+            Self::Import { title, .. } => (title, "导入草稿尚未完成"),
+        }
+    }
 }
 
 pub(crate) struct Exit {
@@ -84,11 +107,10 @@ impl Exit {
             );
             page
         };
-        let rows = self.batch.unfinished().chain(
-            self.drafts
-                .iter()
-                .map(|d| (d.title.as_str(), "有未保存的编辑或草稿")),
-        );
+        let rows = self
+            .batch
+            .unfinished()
+            .chain(self.drafts.iter().map(Draft::row));
         let mut remaining = EVENT_LIMIT.saturating_sub(16 * 1024);
         for (i, (name, reason)) in rows.enumerate() {
             let Some(room) = remaining.checked_sub(2048 + name.len().saturating_mul(6)) else {
@@ -132,32 +154,51 @@ impl Core {
             return Some(WAIT);
         }
         if self.repair.running()
-            || self.file_requests.has_delegation()
-            || self.patch_picker_ticket(Role::Files).is_some()
-            || self.patch_picker_ticket(GAME).is_some()
-            || self.network.blocks_switch()
+            || self.file_requests.checking_selection()
             || !self.pages.proxy.idle()
             || !self.pages.busy.is_empty()
             || !self.pages.quick_toggles.is_empty()
             || !self.pages.pairing.is_empty()
         {
-            return Some("请先完成修复、文件选择、连接或设备设置操作");
+            return Some("请等待修复、文件选择校验或设备设置完成");
         }
         None
     }
 
     fn power_drafts(&self) -> Vec<Draft> {
         let mut drafts = Vec::new();
-        for card in self.workflow.cards() {
-            let identity = self.workflow.close_policy(&card.id);
-            if identity.is_some_and(|p| p.action == ImportClose::DiscardDraft) {
-                drafts.push(Draft {
-                    key: card.id,
+        let mut cards = self.workflow.cards();
+        cards.sort_by(|a, b| a.id.cmp(&b.id));
+        for card in cards {
+            let picker = self.network.picker_for(&card.id);
+            if let Some(policy) = self
+                .workflow
+                .close_policy(&card.id)
+                .filter(|p| p.action == ImportClose::DiscardDraft || picker.is_some())
+            {
+                drafts.push(Draft::Import {
+                    task: card.id,
                     title: format!("导入 · {}", card.title),
-                    identity,
+                    policy,
+                    picker,
                 });
             }
         }
+        drafts.extend(
+            self.file_requests
+                .open_selections()
+                .map(|(id, purpose)| Draft::File(id, purpose)),
+        );
+        if let Some(ticket) = self.patch_picker_ticket(Role::Files) {
+            drafts.push(Draft::Patch(ticket, "游戏补丁 · 选择游戏".into()));
+        }
+        let mut edits: Vec<_> = self.patches.open_edits().collect();
+        edits.sort_by_key(|(ticket, _)| ticket.request);
+        drafts.extend(
+            edits
+                .into_iter()
+                .map(|(ticket, name)| Draft::Patch(ticket, format!("游戏补丁 · {name}"))),
+        );
         for (held, title) in [
             (self.repair.blocks_switch(), "游戏修复"),
             (self.layouts.has_draft(), "按键布局"),
@@ -167,23 +208,18 @@ impl Core {
             (self.steam_list.blocks_switch(), "Steam 清单"),
             (self.archives.blocks_switch(), "存档管理"),
             (self.transfers.blocks_switch(), "移动游戏"),
-            (
-                self.games
-                    .iter()
-                    .any(|g| self.patches.has_draft(g.install.id)),
-                "游戏补丁",
-            ),
         ] {
             if held {
-                drafts.push(Draft {
-                    key: title.into(),
-                    title: title.into(),
-                    identity: None,
-                });
+                drafts.push(Draft::Editor(title));
             }
         }
-        drafts.sort_by(|a, b| a.key.cmp(&b.key));
         drafts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_power_draft(&self, name: &str) {
+        assert_eq!(self.power_blocker(), None);
+        assert!(self.power_drafts().iter().any(|d| d.row().0.contains(name)));
     }
 
     pub(super) fn begin_power_exit(

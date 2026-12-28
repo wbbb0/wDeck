@@ -1353,6 +1353,7 @@ mod tests {
         clear(&mut core)?;
         core.network.forget_ui(Role::Files);
         assert!(core.network.writing() && core.busy() && !core.frontend_available());
+        assert!(core.power_blocked("off") && core.power_blocked("restart"));
         core.execute(Role::Home, "return")?;
         assert!(!core.done && core.control.leaving.is_none());
         let report = core.network.rx.recv_timeout(Duration::from_secs(3))?;

@@ -288,7 +288,43 @@ fn stop_actor_power_only_stops_confirmed_games_and_waits_for_backup() -> Result<
 #[ignore = "requires isolated X11 and built Home"]
 fn stop_actor_power_drafts_require_consent_and_focus_loss_revokes_it() -> Result<()> {
     let mut rig = Rig::new()?;
-    rig.core.workflow.add(&rig.core.db)?;
+    let added = rig.core.workflow.add(&rig.core.db)?;
+    let [wdeck_workflow::Outcome::Show(task)] = added.as_slice() else {
+        anyhow::bail!("missing import")
+    };
+    let rev = rig.core.workflow.page(task).unwrap().revision;
+    rig.core.workflow.field(
+        &rig.core.db,
+        task,
+        rev,
+        "pick-source",
+        String::new(),
+        |_, _, _| Ok(()),
+    )?;
+    let home = rig.core.focus.current.take();
+    rig.core.focus.current = Some(focus::Scene {
+        base: focus::Target::ui(Role::Import, 2, task.clone()),
+        layer: None,
+    });
+    rig.core.bind_network_picker(8, 81);
+    rig.core.focus.current = home;
+    assert!(rig.core.network.blocks_switch() && !rig.core.network.writing());
+    rig.begin("off")?;
+    rig.core.power_tick()?;
+    rig.core.power_tick()?;
+    rig.review();
+    assert!(rig
+        .page()
+        .field("power.item.0")
+        .unwrap()
+        .detail
+        .contains("网络来源"));
+    rig.core.network.forget_import(task);
+    rig.click("power.force")?;
+    assert!(
+        rig.core.control.power_exit.is_none() && rig.runtime.is_empty() && rig.system.is_empty()
+    );
+    rig.core.back(HOME)?;
     rig.begin("off")?;
     rig.core.power_tick()?;
     rig.core.power_tick()?;

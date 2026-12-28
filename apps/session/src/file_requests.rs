@@ -110,6 +110,21 @@ struct Receipt {
 }
 
 impl Requests {
+    // A submitted selection may commit a new root on completion. A tab
+    // that is merely displaying choices has no such write in flight.
+    pub(super) fn checking_selection(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry.phase, Phase::Checking { .. }))
+    }
+
+    pub(super) fn open_selections(&self) -> impl Iterator<Item = (u64, FilePurpose)> + '_ {
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry.phase, Phase::Opening(_) | Phase::Active))
+            .map(|entry| (entry.id, entry.step.purpose()))
+    }
+
     pub(super) fn has_delegation(&self) -> bool {
         self.entries
             .iter()
@@ -971,12 +986,21 @@ mod tests {
             },
         )?;
         let ticket = core.patch_picker_ticket(files).context("missing grid")?;
+        core.assert_power_draft("游戏补丁");
         core.show_file_requests();
         assert_eq!(core.patch_picker_ticket(files), Some(ticket));
         let delegated = request(&mut core.file_requests, 1, Pick::Source);
         core.show_file_requests();
         assert!(core.patch_picker_ticket(files).is_none());
         assert!(core.file_requests.bind(delegated, epoch, 9));
+        core.assert_power_draft("文件管理");
+        assert!(!core.file_requests.checking_selection());
+        core.file_requests.entries[0].phase = Phase::Checking {
+            generation: 1,
+            until: Instant::now() + CHECK_TIMEOUT,
+            uninterrupted: true,
+        };
+        assert!(core.file_requests.checking_selection());
         assert!(core.retire_file_request(delegated).is_some());
         core.file_tab_lifecycle(
             epoch,

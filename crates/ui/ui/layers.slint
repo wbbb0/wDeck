@@ -187,6 +187,9 @@ export component Sidebar inherits Rectangle {
 export component TaskArt inherits Rectangle {
     in property <Line> item;
     in property <float> decoration:1;
+    // Slint lowers clip in this component. Bind the radius here too so
+    // the caller's rounded corners apply to the children and the border.
+    border-radius:0px;
     background:Palette.raised;clip:true;
     if item.pix.width>0 && item.kind!="task-icon" && item.snapshot.width==0 : Image {
         x:0px;y:0px;width:parent.width;height:parent.height;source:root.item.pix;image-fit:cover;

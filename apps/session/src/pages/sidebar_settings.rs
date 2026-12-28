@@ -40,9 +40,7 @@ pub(super) enum Destination {
 impl Destination {
     fn legacy_views(self) -> Option<(Option<View>, View)> {
         Some(match self {
-            Self::Settings(_) | Self::Game(_) => return None,
-            Self::Layout(Some(id)) => (None, View::Layout(Some(id))),
-            Self::Layout(None) => (None, View::Layout(None)),
+            Self::Settings(_) | Self::Game(_) | Self::Layout(_) => return None,
             Self::Saves(id) => (None, View::Saves(id)),
         })
     }
@@ -223,6 +221,9 @@ impl Core {
         let Some(destination) = destination(view, action, owner) else {
             return Ok(());
         };
+        if let Destination::Layout(owner) = destination {
+            return self.open_layout(owner);
+        }
         if let Destination::Settings(mut target) = destination {
             if let View::SettingsTarget { device, cursor } = &mut target {
                 *cursor = device_cursor(device.section(), &self.pages.permits[&role].wire);
@@ -456,7 +457,12 @@ mod tests {
     #[test]
     fn settings_handoff_is_one_shot_and_accepts_only_its_focus_generation() {
         let mut pages = Pages::default();
-        let display = || Destination::Layout(None);
+        assert!(Destination::Layout(None).legacy_views().is_none());
+        assert!(Destination::Layout(Some("game".into()))
+            .legacy_views()
+            .is_none());
+        assert!(Destination::Game("game".into()).legacy_views().is_none());
+        let display = || Destination::Saves("game".into());
         pages.sidebar_settings = Some((10, display()));
         assert_eq!(pages.take_sidebar_settings(11), None);
         assert_eq!(pages.take_sidebar_settings(10), None);
@@ -466,7 +472,7 @@ mod tests {
         pages.sidebar_settings = Some((13, display()));
         assert_eq!(
             pages.take_sidebar_settings(13).unwrap().legacy_views(),
-            Some((None, View::Layout(None)))
+            Some((None, View::Saves("game".into())))
         );
         assert_eq!(pages.take_sidebar_settings(13), None);
     }

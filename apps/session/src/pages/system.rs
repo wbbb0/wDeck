@@ -634,8 +634,10 @@ impl Core {
             (View::System(_), "idle") => {
                 return self.push(r, View::Idle);
             }
-            (View::System(_), "sensitivity") => return self.push(r, View::Sensitivity),
-            (View::System(_), "layouts") => return self.push(r, View::Layout(None)),
+            (View::System(_), "sensitivity") => {
+                return self.open_management(ManagementKind::Layouts, None, Some(View::Sensitivity))
+            }
+            (View::System(_), "layouts") => return self.open_layout(None),
             (View::Idle, _) => return self.idle_field(r, key, &value),
             (View::Proxy, _) => return self.proxy_field(r, key, &value),
             (_, "wifi" | "bluetooth" | "audio" | "display") => {

@@ -345,6 +345,7 @@ impl Core {
         if refresh_game && self.pages.view(pages::GAME).is_some() {
             self.render_page(pages::GAME)?;
         }
+        self.refresh_layout_installations()?;
         self.monitor.playtime.recheck();
         self.protect_roots()?;
         if refresh_disk {
@@ -1059,7 +1060,7 @@ impl Core {
                 }
             }
             GameAction::Details => self.open_game_view(r.install.id, View::Details(id.into()))?,
-            GameAction::Profile => self.push(home, View::Layout(Some(id.into())))?,
+            GameAction::Profile => self.open_layout(Some(id.into()))?,
             GameAction::Saves if r.steam.is_none() => self.push(home, View::Saves(id.into()))?,
             GameAction::Saves => self.inform("Steam 游戏使用客户端管理的存档"),
             GameAction::Favorite => {

@@ -548,7 +548,7 @@ impl Core {
             "runner" if !g.hidden && g.install.runner.platform().is_some() => {
                 return self.open_runner(&g, false);
             }
-            "layout" => return self.push(role, View::Layout(Some(id.into()))),
+            "layout" => return self.open_layout(Some(id.into())),
             "saves" => {
                 if matches!(role, Role::Shell | GAME) {
                     self.push(Role::Home, View::Saves(id.into()))?;

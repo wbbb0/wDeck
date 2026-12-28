@@ -11,7 +11,7 @@ use std::{
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -270,7 +270,9 @@ impl SteamPresence {
                 .map(|app| (app, SteamPresenceKind::Unknown)),
         );
         let observed = Instant::now();
-        complete &= unchanged(&watches);
+        complete &= watches
+            .iter()
+            .all(|(path, stamp)| Stamp::of(path).ok().as_ref() == Some(stamp));
         Ok(Self {
             root,
             libraries,
@@ -288,23 +290,18 @@ impl SteamPresence {
     }
 
     pub fn read_products(root: &Path, candidates: &BTreeSet<u32>) -> BTreeMap<u32, SteamProduct> {
-        appinfo::read_info_limited(
-            root,
-            candidates,
-            96 * 1024 * 1024,
-            Instant::now() + Duration::from_millis(750),
-        )
-        .into_iter()
-        .map(|(id, info)| {
-            (
-                id,
-                SteamProduct {
-                    name: info.name,
-                    game: info.kind != appinfo::Kind::Other,
-                },
-            )
-        })
-        .collect()
+        appinfo::read_info_limited(root, candidates, &|| false)
+            .into_iter()
+            .map(|(id, info)| {
+                (
+                    id,
+                    SteamProduct {
+                        name: info.name,
+                        game: info.kind != appinfo::Kind::Other,
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn state(&self, id: u32) -> SteamPresenceKind {
@@ -352,12 +349,6 @@ impl SteamPresence {
         }
         Ok(())
     }
-}
-
-pub(crate) fn unchanged(watches: &[(PathBuf, Option<Stamp>)]) -> bool {
-    watches
-        .iter()
-        .all(|(path, stamp)| Stamp::of(path).ok().as_ref() == Some(stamp))
 }
 
 fn watch(watches: &mut Vec<(PathBuf, Option<Stamp>)>, path: &Path) -> bool {

@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,25 +19,26 @@ pub(crate) struct AppInfo {
 }
 
 pub(crate) fn read_info(root: &Path, wanted: &BTreeSet<u32>) -> BTreeMap<u32, AppInfo> {
-    read_info_inner(root, wanted, u64::MAX, None)
+    read_info_inner(root, wanted, u64::MAX, &|| false)
 }
 
 pub(crate) fn read_info_limited(
     root: &Path,
     wanted: &BTreeSet<u32>,
-    bytes: u64,
-    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
 ) -> BTreeMap<u32, AppInfo> {
-    read_info_inner(root, wanted, bytes, Some(deadline))
+    let deadline = Instant::now() + Duration::from_millis(750);
+    let stop = || cancelled() || Instant::now() >= deadline;
+    read_info_inner(root, wanted, 96 * 1024 * 1024, &stop)
 }
 
 fn read_info_inner(
     root: &Path,
     wanted: &BTreeSet<u32>,
     mut budget: u64,
-    deadline: Option<Instant>,
+    stop: &dyn Fn() -> bool,
 ) -> BTreeMap<u32, AppInfo> {
-    if wanted.is_empty() {
+    if wanted.is_empty() || stop() {
         return BTreeMap::new();
     }
     let mut result = BTreeMap::new();
@@ -48,7 +49,7 @@ fn read_info_inner(
             shards.entry(shard_for(id)).or_default().insert(id);
         }
         for (index, apps) in shards {
-            if deadline.is_some_and(|limit| Instant::now() >= limit) || budget == 0 {
+            if stop() || budget == 0 {
                 break;
             }
             let path = cache
@@ -57,7 +58,7 @@ fn read_info_inner(
             let limit = budget.min(32 * 1024 * 1024);
             if let Ok(bytes) = read_bounded(&path, limit as usize) {
                 budget -= bytes.len() as u64;
-                read_shard(index, &bytes, &apps, &mut result);
+                read_shard(index, &bytes, &apps, &mut result, stop);
             }
         }
     }
@@ -72,7 +73,7 @@ fn read_info_inner(
             &remaining,
             &mut result,
             budget,
-            deadline,
+            stop,
         );
     }
     result
@@ -91,9 +92,9 @@ fn read_monolithic(
     wanted: &BTreeSet<u32>,
     result: &mut BTreeMap<u32, AppInfo>,
     budget: u64,
-    deadline: Option<Instant>,
+    stop: &dyn Fn() -> bool,
 ) -> Option<()> {
-    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+    if stop() {
         return None;
     }
     let file = regular_file(path).ok()?;
@@ -130,7 +131,7 @@ fn read_monolithic(
     let record_prefix = if version == 39 { 40 } else { 60 };
     let mut found = 0;
     while position + 8 <= limit && found < wanted.len() {
-        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        if stop() {
             break;
         }
         reader.read_exact(&mut header).ok()?;
@@ -163,6 +164,7 @@ fn read_shard(
     bytes: &[u8],
     wanted: &BTreeSet<u32>,
     result: &mut BTreeMap<u32, AppInfo>,
+    stop: &dyn Fn() -> bool,
 ) -> Option<()> {
     if u32_at(bytes, 0)? != 0x0756442A
         || u32_at(bytes, 8)? != u32::from(index)
@@ -183,7 +185,10 @@ fn read_shard(
     )?;
     let mut entries = bytes.get(44..table_start)?;
     let data = bytes.get(data_start..data_end)?;
-    for _ in 0..count {
+    for entry in 0..count {
+        if entry % 256 == 0 && stop() {
+            return None;
+        }
         let id = u32_at(entries, 0)?;
         let offset = u32_at(entries, 4)? as usize;
         let length = u32_at(entries, 8)? as usize;
@@ -399,7 +404,10 @@ mod tests {
         shard.extend_from_slice(table);
         shard.extend_from_slice(&blob);
         let mut metadata = BTreeMap::new();
-        read_shard(index, &shard, &BTreeSet::from([id]), &mut metadata).unwrap();
+        let wanted = BTreeSet::from([id]);
+        assert!(read_shard(index, &shard, &wanted, &mut metadata, &|| true).is_none());
+        assert!(metadata.is_empty());
+        read_shard(index, &shard, &wanted, &mut metadata, &|| false).unwrap();
         assert_eq!(metadata[&id].name.as_deref(), Some("Sharded game"));
         assert_eq!(metadata[&id].kind, Kind::Game);
     }

@@ -337,3 +337,149 @@ fn contradictory_index_and_equivalent_install_aliases_block_selection() {
     .unwrap();
     assert!(lib.capture().is_err());
 }
+
+// The monolithic reader checks cancellation with its own file still open.
+// Change the fixture at that boundary, without sleeps or a racing thread.
+fn reading_appinfo(lib: &Library) -> bool {
+    let cache = lib.root.join("appcache/appinfo.vdf");
+    fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .flatten()
+        .any(|entry| fs::read_link(entry.path()).is_ok_and(|path| path == cache))
+}
+
+#[test]
+fn rechecks_common_existing_and_absent_installations_after_appinfo() {
+    use std::cell::Cell;
+    for change in ["existing", "absent", "common"] {
+        let lib = Library::new();
+        let common = lib.root.join("steamapps/common");
+        let other = common.join("Other");
+        let absent = change == "absent";
+        manifest(&lib.root, 7, "Other", if absent { 1 } else { 4 }, 123);
+        if absent {
+            fs::remove_dir(&other).unwrap();
+        }
+        let target = lib.capture().unwrap();
+        let changed = Cell::new(false);
+        let result = target.revalidate_cancellable(&lib.root, &|| {
+            if !changed.get() && reading_appinfo(&lib) {
+                changed.set(true);
+                if change == "common" {
+                    let moved = lib.root.join("saved");
+                    fs::rename(&common, &moved).unwrap();
+                    symlink(moved, &common).unwrap();
+                } else {
+                    if !absent {
+                        fs::remove_dir(&other).unwrap();
+                    }
+                    symlink(&lib.game, &other).unwrap();
+                }
+            }
+            false
+        });
+        assert!(changed.get(), "{change}");
+        assert_eq!(
+            result.unwrap_err(),
+            LauncherError::SteamLibraryChanged,
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn cancelled_scans_and_oversized_appinfo_never_grant_a_handle() {
+    let lib = Library::new();
+    let target = lib.capture().unwrap();
+    assert!(SteamPatchTarget::capture_cancellable(&lib.root, "42", &lib.game, &|| true).is_err());
+    assert!(target
+        .revalidate_cancellable(&lib.root, &|| reading_appinfo(&lib))
+        .is_err());
+    target.revalidate(&lib.root).unwrap();
+    let cache = lib.root.join("appcache/appinfo.vdf");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(cache)
+        .unwrap()
+        .set_len(96 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(target.revalidate(&lib.root).is_err());
+}
+
+#[test]
+#[ignore = "run under unshare --mount --propagation private with bind mount permission"]
+fn bind_mount_nested_libraries_and_mid_scan_remounts() {
+    use std::{cell::Cell, process::Command};
+    assert_ne!(
+        fs::read_link("/proc/self/ns/mnt").unwrap(),
+        fs::read_link("/proc/1/ns/mnt").unwrap()
+    );
+    let table = fs::read("/proc/self/mountinfo").unwrap();
+    assert!(!table
+        .split(|&b| b == b' ')
+        .any(|field| field.starts_with(b"shared:")));
+    let bind = |source: &Path, at: &Path| {
+        assert!(Command::new("mount")
+            .args(["-n", "--bind"])
+            .arg(source)
+            .arg(at)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let unmount = |at: &Path| {
+        assert!(Command::new("umount")
+            .arg("-n")
+            .arg(at)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let lib = Library::new();
+    let other = lib.root.join("steamapps/common/Other");
+    manifest(&lib.root, 7, "Other", 4, 123);
+    fs::write(
+        lib.root.join("appcache/appinfo.vdf"),
+        binary_info(&[(42, "Game", "Test"), (7, "Game", "Other")]),
+    )
+    .unwrap();
+    let select_other = || SteamPatchTarget::capture(&lib.root, "7", &other);
+    let target = lib.capture().unwrap();
+    select_other().unwrap();
+    for path in [
+        &other,
+        &lib.root.join("steamapps/common"),
+        &lib.root,
+        &lib.acf,
+    ] {
+        let changed = Cell::new(false);
+        let result = target.revalidate_cancellable(&lib.root, &|| {
+            if !changed.get() && reading_appinfo(&lib) {
+                changed.set(true);
+                bind(path, path);
+            }
+            false
+        });
+        assert!(changed.get());
+        unmount(path);
+        assert!(result.is_err(), "{}", path.display());
+        target.revalidate(&lib.root).unwrap();
+    }
+
+    // The bind mount uses the same device and a different inode. Neither
+    // namespace path is a prefix of the other game's directory.
+    let nested = other.join("nested library");
+    manifest(&nested, 42, "游戏", 4, 123);
+    bind(&nested, &lib.disk);
+    let outer = select_other();
+    let inner = lib.capture();
+    unmount(&lib.disk);
+    assert_eq!(outer.unwrap_err(), LauncherError::SteamLibraryChanged);
+    assert_eq!(inner.unwrap_err(), LauncherError::SteamLibraryChanged);
+    let unrelated = lib.root.join("unrelated library");
+    fs::rename(&nested, &unrelated).unwrap();
+    bind(&unrelated, &lib.disk);
+    lib.capture().unwrap();
+    select_other().unwrap();
+    unmount(&lib.disk);
+}

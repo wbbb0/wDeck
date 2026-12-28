@@ -231,7 +231,7 @@ pub(crate) fn scan_manifests(root: &Path) -> Result<ManifestSnapshot> {
     let (libraries, mut complete) = library_roots(&root);
     let mut entries = Vec::new();
     for library in &libraries {
-        complete &= visit_manifests(&library.root.join("steamapps"), |path, id| {
+        complete &= visit_manifests(&library.root.join("steamapps"), &|| false, |path, id| {
             let Some(id) = id else { return Ok(true) };
             if let Some(manifest) = manifest(path, &library.root, id) {
                 entries.push(manifest);
@@ -253,6 +253,7 @@ pub(crate) fn scan_manifests(root: &Path) -> Result<ManifestSnapshot> {
 /// Tolerant callers can ignore malformed names, strict callers cannot.
 pub(crate) fn visit_manifests(
     directory: &Path,
+    stopped: &dyn Fn() -> bool,
     mut visit: impl FnMut(&Path, Option<u32>) -> Result<bool>,
 ) -> Result<bool> {
     let Ok(children) = fs::read_dir(directory) else {
@@ -260,7 +261,7 @@ pub(crate) fn visit_manifests(
     };
     let mut complete = true;
     for (index, entry) in children.enumerate() {
-        if index == 8192 {
+        if index == 8192 || (index % 64 == 0 && stopped()) {
             return Ok(false);
         }
         let Ok(entry) = entry else {

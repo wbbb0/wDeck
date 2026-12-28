@@ -1,9 +1,8 @@
 //! Read-only evidence for one selected installation. Run on a worker, never
 //! on the session loop. The session owns launch/task exclusion and visibility.
 use crate::{
-    app_id, appinfo, catalogue, read_file_bounded,
-    steam_presence::{unchanged, Stamp},
-    LauncherError, Result, SteamRoot,
+    app_id, appinfo, catalogue, read_file_bounded, steam_presence::Stamp, LauncherError, Result,
+    SteamRoot,
 };
 use std::{
     collections::BTreeSet,
@@ -15,7 +14,11 @@ use std::{
         unix::fs::MetadataExt,
     },
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
+
+mod volume;
+use volume::{Mounts, VolumePath};
 
 const CHANGED: LauncherError = LauncherError::SteamLibraryChanged;
 const UNKNOWN: LauncherError = LauncherError::SteamActivityUnknown;
@@ -36,26 +39,64 @@ impl SteamPatchTarget {
     /// path nor a database row establishes eligibility. Never resolve aliases
     /// on behalf of the library index or pick the first matching AppID.
     pub fn capture(steam_root: &Path, app: &str, selected: &Path) -> Result<Self> {
+        Self::capture_cancellable(steam_root, app, selected, &|| false)
+    }
+
+    /// Cancellation is cooperative between filesystem operations. A cancelled
+    /// or expired check never supplies a handle, even if appinfo returned data.
+    pub fn capture_cancellable(
+        steam_root: &Path,
+        app: &str,
+        selected: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self> {
         let id = app_id(app)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stopped = || cancelled() || Instant::now() >= deadline;
+        check(&stopped)?;
         let mut scan = Scan::default();
-        let paths = scan.libraries(steam_root, app, selected)?;
-        let library_path = paths
+        let mounts = Mounts::read(&stopped)?;
+        let mut primary = Library::open(steam_root, &mounts)?;
+        let paths = primary.paths(app, selected, &mut scan)?;
+        let mut libraries = vec![primary];
+        for path in paths {
+            check(&stopped)?;
+            if path != steam_root {
+                libraries.push(Library::open(&path, &mounts)?);
+            }
+        }
+        let library = libraries
             .iter()
-            .find(|root| selected.parent() == Some(&root.join("steamapps/common")))
+            .find(|lib| selected.parent() == Some(&lib.root.path().join("steamapps/common")))
             .ok_or(CHANGED)?;
-        let (location, directory) = Location::open(steam_root, library_path, selected)?;
-        let (build, manifest) = scan.check_manifests(&paths, id, selected, &directory)?;
-        let info = appinfo::read_info(steam_root, &BTreeSet::from([id]));
+        let relative = selected
+            .strip_prefix(library.root.path())
+            .map_err(|_| CHANGED)?;
+        let directory =
+            open(Some(&library.directory), relative, libc::O_DIRECTORY).map_err(|_| CHANGED)?;
+        let install = identity(selected, &directory)?;
+        let location = Location {
+            steam: libraries[0].root.clone(),
+            library: library.root.clone(),
+            volume: mounts.locate(&install)?,
+            install,
+        };
+        drop(mounts);
+        let (build, manifest) =
+            scan.check_manifests(&mut libraries, id, &location, &directory, &stopped)?;
+        let info = appinfo::read_info_limited(steam_root, &BTreeSet::from([id]), &stopped);
         if !info
             .get(&id)
             .is_some_and(|info| info.kind != appinfo::Kind::Other)
         {
             return Err(UNKNOWN);
         }
-        let (current, _) = Location::open(steam_root, library_path, selected)?;
-        if current != location || !unchanged(&scan.watched) {
-            return Err(CHANGED);
+        check(&stopped)?;
+        let current = Mounts::read(&stopped)?;
+        for library in &libraries {
+            library.verify(&current, &stopped)?;
         }
+        check(&stopped)?;
         Ok(Self {
             app: id,
             build,
@@ -81,7 +122,16 @@ impl SteamPatchTarget {
     /// Repeat at every boundary with the currently discovered Steam root.
     /// Use the returned pinned handle for relative access, not a path reopen.
     pub fn revalidate(&self, steam_root: &Path) -> Result<File> {
-        let now = Self::capture(steam_root, &self.app.to_string(), self.path())?;
+        self.revalidate_cancellable(steam_root, &|| false)
+    }
+
+    pub fn revalidate_cancellable(
+        &self,
+        steam_root: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<File> {
+        let now =
+            Self::capture_cancellable(steam_root, &self.app.to_string(), self.path(), cancelled)?;
         if self.location != now.location
             || self.manifest != now.manifest
             || self.build != now.build
@@ -89,6 +139,7 @@ impl SteamPatchTarget {
         {
             return Err(CHANGED);
         }
+        check(cancelled)?;
         Ok(now.directory)
     }
 }
@@ -98,49 +149,45 @@ struct Location {
     steam: SteamRoot,
     library: SteamRoot,
     install: SteamRoot,
+    volume: VolumePath,
 }
 
-impl Location {
-    fn open(steam_root: &Path, library: &Path, selected: &Path) -> Result<(Self, File)> {
-        let primary = open(None, steam_root, true).map_err(|_| CHANGED)?;
-        let root = open(None, library, true).map_err(|_| CHANGED)?;
-        let relative = selected.strip_prefix(library).map_err(|_| CHANGED)?;
-        let directory = open(Some(&root), relative, true).map_err(|_| CHANGED)?;
-        Ok((
-            Self {
-                steam: identity(steam_root, &primary)?,
-                library: identity(library, &root)?,
-                install: identity(selected, &directory)?,
-            },
-            directory,
-        ))
+fn check(stopped: &dyn Fn() -> bool) -> Result<()> {
+    if stopped() {
+        Err(UNKNOWN)
+    } else {
+        Ok(())
     }
 }
 
-#[derive(Default)]
-struct Scan {
+struct Library {
+    root: SteamRoot,
+    directory: File,
+    volume: VolumePath,
     watched: Vec<(PathBuf, Option<Stamp>)>,
-    bytes: usize,
 }
 
-impl Scan {
-    fn libraries(
-        &mut self,
-        steam_root: &Path,
-        app: &str,
-        selected: &Path,
-    ) -> Result<BTreeSet<PathBuf>> {
-        let primary = open(None, steam_root, true).map_err(|_| CHANGED)?;
-        primary
-            .metadata()
-            .and_then(|meta| self.record(steam_root, &meta))
-            .map_err(|_| UNKNOWN)?;
+impl Library {
+    fn open(path: &Path, mounts: &Mounts) -> Result<Self> {
+        let directory = open(None, path, libc::O_DIRECTORY).map_err(|_| UNKNOWN)?;
+        let root = identity(path, &directory)?;
+        let volume = mounts.locate(&root)?;
+        Ok(Self {
+            root,
+            directory,
+            volume,
+            watched: Vec::new(),
+        })
+    }
+
+    fn paths(&mut self, app: &str, selected: &Path, scan: &mut Scan) -> Result<BTreeSet<PathBuf>> {
         let index = catalogue::read_library_index(|name, max| {
-            self.read(&primary, steam_root, Path::new(name), max)
+            self.read(Path::new(name), max, scan)
                 .map(|(bytes, _)| bytes)
         })
         .ok_or(UNKNOWN)?;
-        let mut paths = BTreeSet::from([steam_root.to_owned()]);
+        let steam_root = self.root.path();
+        let mut paths = BTreeSet::new();
         let mut consistent = !steam_root.starts_with(selected);
         let indexed = catalogue::visit_libraries(&index, |key, path, entry| {
             if key.is_empty() || (key == "0" && path != steam_root) || path.starts_with(selected) {
@@ -161,45 +208,115 @@ impl Scan {
         Ok(paths)
     }
 
+    fn observe_dir(&mut self, path: &Path) -> Result<Option<File>> {
+        let file = match open(Some(&self.directory), path, libc::O_DIRECTORY) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return Err(UNKNOWN),
+        };
+        let stamp = file
+            .as_ref()
+            .map(File::metadata)
+            .transpose()
+            .map_err(|_| UNKNOWN)?
+            .as_ref()
+            .map(Stamp::from);
+        self.watched.push((path.to_owned(), stamp));
+        Ok(file)
+    }
+
+    fn read(&mut self, name: &Path, max: usize, scan: &mut Scan) -> io::Result<(Vec<u8>, Stamp)> {
+        let file = open(Some(&self.directory), name, libc::O_RDONLY).inspect_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                self.watched.push((name.to_owned(), None));
+            }
+        })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || scan.files == 8192 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let stamp = Stamp::from(&meta);
+        self.watched.push((name.to_owned(), Some(stamp.clone())));
+        let bytes = read_file_bounded(file, max.min(128 * 1024 * 1024 - scan.bytes))?;
+        scan.files += 1;
+        scan.bytes += bytes.len();
+        Ok((bytes, stamp))
+    }
+
+    // Reopen relative to the current root. A path-only stat would follow
+    // replaced ancestors and would miss a bind mount of the original inode.
+    fn verify(&self, mounts: &Mounts, stopped: &dyn Fn() -> bool) -> Result<()> {
+        check(stopped)?;
+        let current = Self::open(self.root.path(), mounts)?;
+        if self.root != current.root || self.volume != current.volume {
+            return Err(CHANGED);
+        }
+        for (name, expected) in &self.watched {
+            check(stopped)?;
+            let actual = match open(Some(&current.directory), name, libc::O_PATH) {
+                Ok(file) => Some(Stamp::from(&file.metadata().map_err(|_| CHANGED)?)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => return Err(CHANGED),
+            };
+            if actual != *expected {
+                return Err(CHANGED);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Scan {
+    files: usize,
+    bytes: usize,
+}
+
+impl Scan {
     fn check_manifests(
         &mut self,
-        paths: &BTreeSet<PathBuf>,
+        libraries: &mut [Library],
         id: u32,
-        selected: &Path,
+        selected: &Location,
         directory: &File,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<(String, Stamp)> {
         let target = directory.metadata().map_err(|_| CHANGED)?;
-        let download = Path::new("downloading").join(id.to_string());
+        let download = Path::new("steamapps/downloading").join(id.to_string());
         let mut found = None;
-        for path in paths {
-            let root = open(None, path, true).map_err(|_| UNKNOWN)?;
-            let apps = open(Some(&root), Path::new("steamapps"), true).map_err(|_| UNKNOWN)?;
-            let base = path.join("steamapps");
-            apps.metadata()
-                .and_then(|meta| self.record(&base, &meta))
-                .map_err(|_| UNKNOWN)?;
-            match open(Some(&apps), &download, true) {
-                Ok(_) => return Err(LauncherError::SteamBusy),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    self.watched.push((base.join(&download), None));
-                }
-                Err(_) => return Err(UNKNOWN),
+        for lib in libraries {
+            check(stopped)?;
+            if selected.volume.contains(&lib.volume) {
+                return Err(CHANGED);
+            }
+            let apps = lib.observe_dir(Path::new("steamapps"))?.ok_or(UNKNOWN)?;
+            lib.observe_dir(Path::new("steamapps/common"))?;
+            if lib.observe_dir(&download)?.is_some() {
+                return Err(LauncherError::SteamBusy);
             }
             let pinned = PathBuf::from(format!("/proc/self/fd/{}", apps.as_raw_fd()));
-            let complete = catalogue::visit_manifests(&pinned, |file, candidate| {
+            let complete = catalogue::visit_manifests(&pinned, stopped, |file, candidate| {
+                check(stopped)?;
                 let candidate = candidate.ok_or(UNKNOWN)?;
-                let name = Path::new(file.file_name().ok_or(UNKNOWN)?);
-                let (bytes, stamp) = self
-                    .read(&apps, &base, name, catalogue::MANIFEST_LIMIT)
+                let name = Path::new("steamapps").join(file.file_name().ok_or(UNKNOWN)?);
+                let (bytes, stamp) = lib
+                    .read(&name, catalogue::MANIFEST_LIMIT, self)
                     .map_err(|_| UNKNOWN)?;
-                let manifest = catalogue::parse_manifest(&bytes, path, candidate).ok_or(UNKNOWN)?;
+                let manifest =
+                    catalogue::parse_manifest(&bytes, lib.root.path(), candidate).ok_or(UNKNOWN)?;
                 if manifest.directory.contains('/') {
                     return Err(UNKNOWN);
                 }
-                let raw = Path::new("common").join(&manifest.directory);
-                let location = base.join(&raw);
+                let raw = Path::new("steamapps/common").join(&manifest.directory);
+                let location = lib.root.path().join(&raw);
+                let volume = lib.volume.child(&raw);
+                let dir = lib.observe_dir(&raw)?;
                 if candidate == id {
-                    if found.is_some() || location.as_os_str() != selected.as_os_str() {
+                    if found.is_some()
+                        || location.as_os_str() != selected.install.path().as_os_str()
+                        || volume != selected.volume
+                        || identity(&location, &dir.ok_or(CHANGED)?)? != selected.install
+                    {
                         return Err(CHANGED);
                     }
                     manifest.check_patch_state()?;
@@ -209,21 +326,24 @@ impl Scan {
                         .ok_or(UNKNOWN)?;
                     found = Some((build, stamp));
                 } else {
-                    // Include tools, pending installs and unclassified products.
-                    if selected.starts_with(&location) || location.starts_with(selected) {
+                    let path = selected.install.path();
+                    if path.starts_with(&location)
+                        || location.starts_with(path)
+                        || volume.contains(&selected.volume)
+                        || selected.volume.contains(&volume)
+                    {
                         return Err(CHANGED);
                     }
-                    match open(Some(&apps), &raw, true) {
-                        Ok(dir) => {
-                            let other = dir.metadata().map_err(|_| UNKNOWN)?;
-                            if other.dev() == target.dev() && other.ino() == target.ino() {
-                                return Err(CHANGED);
-                            }
+                    if let Some(dir) = dir {
+                        // An alias on a case-insensitive volume can otherwise
+                        // conceal the physical prefix of another library.
+                        SteamRoot::verify_path(&location, &dir).map_err(|_| UNKNOWN)?;
+                        let other = dir.metadata().map_err(|_| UNKNOWN)?;
+                        if other.dev() == target.dev() && other.ino() == target.ino() {
+                            return Err(CHANGED);
                         }
-                        Err(error)
-                            if error.kind() == io::ErrorKind::NotFound
-                                && !manifest.expects_install() => {}
-                        Err(_) => return Err(UNKNOWN),
+                    } else if manifest.expects_install() {
+                        return Err(UNKNOWN);
                     }
                 }
                 Ok(true)
@@ -234,39 +354,6 @@ impl Scan {
         }
         found.ok_or(CHANGED)
     }
-
-    fn record(&mut self, path: &Path, metadata: &std::fs::Metadata) -> io::Result<Stamp> {
-        if self.watched.len() >= 8192 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let stamp = Stamp::from(metadata);
-        self.watched.push((path.to_owned(), Some(stamp.clone())));
-        Ok(stamp)
-    }
-
-    fn read(
-        &mut self,
-        dir: &File,
-        base: &Path,
-        name: &Path,
-        max: usize,
-    ) -> io::Result<(Vec<u8>, Stamp)> {
-        let file = open(Some(dir), name, false).inspect_err(|err| {
-            // When using the legacy index, a newly created primary index
-            // must invalidate this scan.
-            if err.kind() == io::ErrorKind::NotFound {
-                self.watched.push((base.join(name), None));
-            }
-        })?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let stamp = self.record(&base.join(name), &meta)?;
-        let bytes = read_file_bounded(file, max.min(128 * 1024 * 1024 - self.bytes))?;
-        self.bytes += bytes.len();
-        Ok((bytes, stamp))
-    }
 }
 
 fn identity(path: &Path, file: &File) -> Result<SteamRoot> {
@@ -275,7 +362,7 @@ fn identity(path: &Path, file: &File) -> Result<SteamRoot> {
 
 /// Library roots may be mounted volumes. Below one, resolve every component
 /// on that mount, including bind mounts with the same device number.
-fn open(parent: Option<&File>, path: &Path, directory: bool) -> io::Result<File> {
+fn open(parent: Option<&File>, path: &Path, flags: i32) -> io::Result<File> {
     if path.is_absolute() != parent.is_none() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -283,8 +370,12 @@ fn open(parent: Option<&File>, path: &Path, directory: bool) -> io::Result<File>
     // SAFETY: open_how consists of integer fields, with zero reserved for
     // unused fields as required by the kernel ABI.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags =
-        (libc::O_CLOEXEC | libc::O_NONBLOCK | if directory { libc::O_DIRECTORY } else { 0 }) as u64;
+    let flags = if flags == libc::O_PATH {
+        flags
+    } else {
+        flags | libc::O_NONBLOCK
+    };
+    how.flags = (libc::O_CLOEXEC | flags) as u64;
     how.resolve = libc::RESOLVE_NO_SYMLINKS;
     if parent.is_some() {
         how.resolve |= libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV;

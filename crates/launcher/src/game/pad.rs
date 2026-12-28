@@ -1,4 +1,4 @@
-use super::{executable, Command, LaunchedGame, LauncherError, Path, Result};
+use super::{bwrap_command, executable, Command, File, LaunchedGame, LauncherError, Path, Result};
 use crate::{
     steam_game::{FileIdentity, PrivateNode},
     ProcessIdentity,
@@ -8,15 +8,24 @@ use wdeck_input::Gamepad;
 
 // Keep the existing runner/host and its environment inside the device view. The
 // launcher still owns the outer PID and scope. No separate PID or network tree.
-pub(super) fn isolate(inner: Command, node: Option<&Path>) -> Result<Command> {
+pub(super) fn isolate(
+    inner: Command,
+    node: Option<&Path>,
+    input: Option<(&File, &Path)>,
+) -> Result<Command> {
     let path =
         executable(Path::new("/usr/bin/bwrap")).map_err(|_| LauncherError::ControllerIsolation)?;
-    Ok(wrap(&path, inner, node))
+    Ok(wrap(&path, inner, node, input))
 }
 
-fn wrap(path: &Path, inner: Command, node: Option<&Path>) -> Command {
-    let mut command = Command::new(path);
-    command.args(["--dev-bind", "/", "/", "--tmpfs", "/dev/input"]);
+fn wrap(
+    path: &Path,
+    inner: Command,
+    node: Option<&Path>,
+    input: Option<(&File, &Path)>,
+) -> Command {
+    let mut command = bwrap_command(path, &["--dev-bind", "/", "/"], input);
+    command.args(["--tmpfs", "/dev/input"]);
     if let Some(device) = node {
         command.arg("--dev-bind").arg(device).arg(device);
     }
@@ -91,6 +100,7 @@ mod tests {
             Path::new("/bin/bwrap"),
             inner,
             Some(Path::new("/dev/input/event99")),
+            None,
         );
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),
@@ -116,7 +126,7 @@ mod tests {
         assert!(cmd
             .get_envs()
             .any(|(k, v)| k == "WAYLAND_DISPLAY" && v.is_none()));
-        let empty = wrap(Path::new("/bin/bwrap"), Command::new("/game"), None);
+        let empty = wrap(Path::new("/bin/bwrap"), Command::new("/game"), None, None);
         assert_eq!(
             empty.get_args().collect::<Vec<_>>(),
             [

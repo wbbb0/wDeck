@@ -83,6 +83,8 @@ pub struct LaunchedGame {
     gamepad: Option<pad::LocalPad>,
     #[cfg(target_os = "linux")]
     input_wrapper: bool,
+    #[cfg(target_os = "linux")]
+    _input_mount: Option<tempfile::TempPath>,
     nested_host: Option<PathBuf>,
     identity: RunIdentity,
     child: Child,
@@ -348,6 +350,33 @@ pub fn launch_checked(
     };
     launch_with(spec, nested, check)
 }
+
+// Pin the file before entering a user namespace. A child inside the input
+// sandbox may no longer open the session's /proc/<pid>/fd, and a nested
+// compositor can close inherited FDs. Only fixed shell code runs here.
+#[cfg(target_os = "linux")]
+fn bwrap_command(path: &Path, mounts: &[&str], input: Option<(&File, &Path)>) -> Command {
+    use std::os::fd::AsRawFd;
+    if let Some((file, target)) = input {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-ec", r#"exec 8<"$1"; shift; exec "$@""#, "wdeck-input"])
+            .arg(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                file.as_raw_fd()
+            ))
+            .arg(path)
+            .args(mounts)
+            .args(["--ro-bind-fd", "8"])
+            .arg(target);
+        cmd
+    } else {
+        let mut cmd = Command::new(path);
+        cmd.args(mounts);
+        cmd
+    }
+}
+
 fn launch_with(
     spec: &LaunchSpec,
     nested: Option<crate::nested::Nested>,
@@ -396,6 +425,11 @@ fn launch_with(
             return Err(LauncherError::InvalidLocale);
         }
     }
+    #[cfg(target_os = "linux")]
+    let input_wrapper =
+        std::env::var_os("WDECK_MANAGED").as_deref() == Some(std::ffi::OsStr::new("1"));
+    #[cfg(target_os = "linux")]
+    let mut input_mount = None;
     let mut prefix = None;
     let mut lock = None;
     let mut runtime = None;
@@ -406,9 +440,18 @@ fn launch_with(
             if !spec.args.is_empty() || spec.working_dir.is_some() || spec.locale.is_some() {
                 return Err(LauncherError::InvalidArguments);
             }
-            let (command, file) = game.launch(&entry)?;
-            // The inner sandbox reopens this descriptor after the gamepad and
-            // optional Gamescope wrappers have closed inherited descriptors.
+            if input_wrapper {
+                // Only the outer mount namespace sees the pinned file here.
+                // Keep the empty mountpoint alive until the game exits.
+                input_mount = Some(
+                    tempfile::Builder::new()
+                        .prefix(".wdeck-input-")
+                        .tempfile_in("/tmp")
+                        .map_err(|_| LauncherError::LaunchFailed)?
+                        .into_temp_path(),
+                );
+            }
+            let (command, file) = game.launch(&entry, input_mount.as_deref())?;
             lock = Some(file);
             command
         }
@@ -508,12 +551,13 @@ fn launch_with(
         None
     };
     #[cfg(target_os = "linux")]
-    let input_wrapper =
-        std::env::var_os("WDECK_MANAGED").as_deref() == Some(std::ffi::OsStr::new("1"));
-    #[cfg(target_os = "linux")]
     let gamepad = if input_wrapper {
         let pad = pad::LocalPad::create();
-        command = pad::isolate(command, pad.as_ref().map(|p| p.device.node()))?;
+        command = pad::isolate(
+            command,
+            pad.as_ref().map(|p| p.device.node()),
+            lock.as_ref().zip(input_mount.as_deref()),
+        )?;
         pad
     } else {
         None
@@ -587,6 +631,8 @@ fn launch_with(
         gamepad,
         #[cfg(target_os = "linux")]
         input_wrapper,
+        #[cfg(target_os = "linux")]
+        _input_mount: input_mount,
         nested_host,
         identity,
         child,

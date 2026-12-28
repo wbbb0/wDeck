@@ -2,10 +2,7 @@
 //! user's library is never mounted. Only the selected inode is visible.
 use super::{regular_file, Command, File, LauncherError, Path, PathBuf, Result};
 use serde::{Deserialize, Serialize};
-use std::{
-    os::unix::{fs::MetadataExt, io::AsRawFd},
-    process,
-};
+use std::os::unix::fs::MetadataExt;
 use wdeck_proxy::Route;
 
 const BWRAP: &str = "/usr/bin/bwrap";
@@ -55,23 +52,8 @@ fn alias(title: u64) -> String {
     format!("/game/Game [{title:016X}].nup")
 }
 
-fn base(file: Option<(&File, u64)>, headless: bool) -> Command {
-    let mut cmd = if let Some((file, title)) = file {
-        // The gamepad and Gamescope wrappers may both close inherited FDs.
-        // Re-open only our pinned, read-only handle. bwrap checks the mounted
-        // file against fd 8 before executing AppRun. No path enters shell code.
-        let mut c = Command::new("/bin/sh");
-        c.args([
-            "-ec",
-            r#"exec 8<"$1"; shift; exec /usr/bin/bwrap "$@""#,
-            "wdeck-banana",
-        ])
-        .arg(format!("/proc/{}/fd/{}", process::id(), file.as_raw_fd()))
-        .args(["--ro-bind-fd", "8", &alias(title)]);
-        c
-    } else {
-        Command::new(BWRAP)
-    };
+fn base(file: Option<(&File, &Path)>, headless: bool) -> Command {
+    let mut cmd = super::bwrap_command(Path::new(BWRAP), &[], file);
     cmd.args(["--die-with-parent", "--unshare-uts"]);
     // XRes reports the host PID. Keep the graphical client's _NET_WM_PID
     // in that namespace so the session can verify and route its window.
@@ -179,7 +161,8 @@ pub fn prepare(
     file: &File,
     route: &Route,
 ) -> Command {
-    let mut cmd = base(Some((file, title)), true);
+    let target = alias(title);
+    let mut cmd = base(Some((file, Path::new(&target))), true);
     cmd.env_clear();
     guard_stage(&mut cmd, packs);
     route.apply(&mut cmd);
@@ -206,13 +189,17 @@ pub fn prepare(
             "--",
             APP_RUN,
             "--prepare",
-            &alias(title),
+            &target,
         ]);
     cmd
 }
 
 impl Game {
-    pub(super) fn launch(&self, entry: &Path) -> Result<(Command, File)> {
+    pub(super) fn launch(
+        &self,
+        entry: &Path,
+        input_mount: Option<&Path>,
+    ) -> Result<(Command, File)> {
         if self.title == 0
             || !entry
                 .extension()
@@ -232,7 +219,14 @@ impl Game {
                 return Err(LauncherError::RuntimeUnavailable);
             }
         }
-        let mut cmd = base(Some((&file, self.title)), false);
+        let target = alias(self.title);
+        let mut cmd = base(
+            input_mount.is_none().then_some((&file, Path::new(&target))),
+            false,
+        );
+        if let Some(source) = input_mount {
+            cmd.arg("--ro-bind").arg(source).arg(&target);
+        }
         // The outer wrappers preserve individual env_remove directives. Keep
         // the X server address and locale, and let launch_with set run tokens.
         for (key, _) in std::env::vars_os() {
@@ -293,7 +287,7 @@ impl Game {
             cmd.args(["--dev-bind-try", node, node]);
         }
         // The game's outer input view exposes only its assigned virtual pad.
-        if std::env::var_os("WDECK_MANAGED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        if input_mount.is_some() {
             cmd.args(["--dev-bind-try", "/dev/input", "/dev/input"]);
         }
         cmd.arg("--ro-bind")
@@ -319,7 +313,7 @@ impl Game {
                 "--",
                 APP_RUN,
                 "/pack",
-                &alias(self.title),
+                &target,
             ]);
         Ok((cmd, file))
     }
@@ -375,13 +369,104 @@ mod tests {
             title: 1,
             input: Identity::capture(&File::open(&nup).unwrap()).unwrap(),
         };
-        let (cmd, _) = game.launch(&nup).unwrap();
+        let (cmd, _) = game.launch(&nup, None).unwrap();
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
         assert!(args.ends_with(&[APP_RUN, "/pack", "/game/Game [0000000000000001].nup"]));
         assert!(args.contains(&"/home/player/data/banananative/0000000000000001"));
         assert!(args.contains(&"--unshare-net"));
         assert!(!args.contains(&"--unshare-pid"));
+
+        let relay = dir.join("private mount");
+        let (inner, file) = game.launch(&nup, Some(&relay)).unwrap();
+        assert_eq!(inner.get_program(), BWRAP);
+        let inner_args: Vec<_> = inner.get_args().collect();
+        assert!(!inner_args.iter().any(|arg| *arg == "--ro-bind-fd"));
+        assert!(inner_args.windows(3).any(|a| {
+            a[0] == "--ro-bind" && a[1] == relay && a[2] == "/game/Game [0000000000000001].nup"
+        }));
+        assert!(!inner_args
+            .iter()
+            .any(|a| a.to_string_lossy().starts_with("/proc/")));
+        assert_eq!(Identity::capture(&file).unwrap(), game.input);
         std::fs::write(&nup, b"new data").unwrap();
-        assert_eq!(game.launch(&nup).unwrap_err(), LauncherError::InvalidEntry);
+        for mount in [None, Some(relay.as_path())] {
+            assert_eq!(
+                game.launch(&nup, mount).unwrap_err(),
+                LauncherError::InvalidEntry
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Bubblewrap with user namespaces"]
+    fn mounted_input_survives_an_outer_controller_view_and_closed_fds() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let nup = dir.join("name $(ignored).nup");
+        let source = b"selected";
+        std::fs::write(&nup, source).unwrap();
+        let game = Game {
+            app: dir.join("app"),
+            pack: dir.join("pack"),
+            tools: dir.join("tools"),
+            data: dir.join("data"),
+            title: 1,
+            input: Identity::capture(&File::open(&nup).unwrap()).unwrap(),
+        };
+        for path in [
+            &game.app,
+            &game.pack,
+            &game.tools,
+            &game.data,
+            &game.data.join("config"),
+        ] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::write(game.pack.join("pack.tsv"), "fixture").unwrap();
+        let app = game.app.join("AppRun");
+        std::fs::write(
+            &app,
+            r#"#!/bin/sh
+set -eu
+test "$1" = /pack
+test "$2" = '/game/Game [0000000000000001].nup'
+test "$(cat "$2")" = selected
+test "$(ls -A /game)" = 'Game [0000000000000001].nup'
+test -d /dev/input
+test -z "$(ls -A /dev/input)"
+if (echo changed >"$2") 2>/dev/null; then exit 45; fi
+echo ok
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(app, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for nested in [false, true] {
+            let mount = tempfile::NamedTempFile::new_in("/tmp")
+                .unwrap()
+                .into_temp_path();
+            let (mut command, file) = game.launch(&nup, Some(&mount)).unwrap();
+            if nested {
+                // A compositor can close inherited descriptors before launching the game.
+                let mut wrapper = Command::new("/bin/sh");
+                wrapper
+                    .args(["-ec", r#"exec 8<&-; exec "$@""#, "display"])
+                    .arg(command.get_program())
+                    .args(command.get_args());
+                command = wrapper;
+            }
+            let result = super::super::pad::isolate(command, None, Some((&file, &mount)))
+                .unwrap()
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(result.stdout, b"ok\n");
+            assert_eq!(std::fs::read(&nup).unwrap(), source);
+            assert_eq!(std::fs::metadata(&mount).unwrap().len(), 0);
+        }
     }
 }

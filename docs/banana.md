@@ -33,7 +33,7 @@ wDeck 在 Linux ARM64 正式会话中提供 Banana Native。可先离线导入�
 
 如果下载、准备或切换过程中断，下一次启动会在后台分批回收已确认归属且未使用的暂存和孤立目录。正在使用、有索引引用或归属不明的目录会保留。索引损坏时停止自动回收对应目录。
 
-同一本体的不同安装各自持有准备包与存档。脚本获得私有 HOME 和 XDG 目录，游戏输入通过只读文件描述符映射，用户无需改名。首版支持本体内已有的附加内容，不会把同目录中的其他文件交给运行器。脚本自行调整 CPU 频率的功能已关闭。
+同一本体的不同安装各自持有准备包与存档。脚本获得私有 HOME 和 XDG 目录，用户无需修改游戏文件名。受管启动先在手柄隔离环境中只读挂载已核验的文件，再把它映射到运行器的私有路径。中间的显示进程即使关闭继承的文件描述符，也不会改变游戏来源。首版支持本体内已有的附加内容，不会把同目录中的其他文件交给运行器。脚本自行调整 CPU 频率的功能已关闭。
 
 ## 开发验证
 
@@ -47,6 +47,7 @@ cargo test --locked -p wdeck-session banana
 额外的隔离测试需在临时 HOME、独立会话总线和 Xvfb 中运行，启用 Bubblewrap 用户命名空间，确保 `/tmp/.X11-unix` 在启动 Xvfb 时可写。构建 `wdeck-home` 与 `wdeck-session` 后设置 `WD_ISOLATED=1` 并将 `WD_STORAGE_BIN` 指向构建目录。
 
 ```sh
+cargo test --locked -p wdeck-launcher mounted_input_survives -- --ignored
 cargo test --locked -p wdeck-session banana_actor -- --ignored
 cargo test --locked -p wdeck-session compatible_pack_needs -- --ignored
 cargo test --locked -p wdeck-session recovery_waits_for_a_lingering -- --ignored

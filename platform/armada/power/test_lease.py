@@ -1,0 +1,232 @@
+"""Armada power lease regressions without system settings or device access."""
+from configparser import ConfigParser
+from contextlib import nullcontext
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+
+loader = SourceFileLoader("power_lease", str(Path(__file__).with_name("lease")))
+lease = module_from_spec(spec_from_loader(loader.name, loader))
+loader.exec_module(lease)
+
+OWNER = [1000, 123, 456]
+SETTINGS = {
+    "profile.balanced": {
+        "cpu_underclock": "custom", "cpu_max_policy0": "1200000", "cpu_max_policy6": "1800000",
+        "gpu_min": "0.0", "gpu_max_mhz": "600", "fan_curve": "35:25,55:80",
+    },
+}
+ORIGINAL = {
+    "profile": "Balanced", "default_profile": "Eco", "gpu_level": "auto",
+    "fan_mode": "managed", "suspended": "False", "cpu_underclock": "medium",
+    "cpu_caps": {"policy0": 1700000, "policy6": 2000000}, "gpu_auto_max": "1000",
+    "manual_gpu_clock": "800",
+}
+APPLIED = {
+    **ORIGINAL, "cpu_underclock": "custom",
+    "cpu_caps": {"policy0": 1200000, "policy6": 1800000}, "gpu_auto_max": "600",
+}
+
+
+class LeaseTest(unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(temp)
+        self.state = self.root / "state"
+        self.factory = self.root / "factory"
+        self.override = self.root / "override"
+        self.enterContext(patch.multiple(lease, STATE=self.state, FACTORY=self.factory,
+                                        OVERRIDE=self.override))
+        self.enterContext(patch.object(lease, "trusted", side_effect=lambda info, kind: (
+            kind(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+        )))
+        self.enterContext(patch.object(lease, "require_host_mounts"))
+        lease.prepare_state()
+        self.factory.write_text("# defaults\n", encoding="utf-8")
+        self.contents = ("[general]\nlabel = My settings 100%\n\n"
+                         "[profile.balanced]\ngpu_min_mhz = 345\nextra = retained\n"
+                         "[profile.eco]\ngpu_min_mhz = 400\n[sleep]\nvalue = 3\n")
+        self.override.write_text(self.contents, encoding="utf-8")
+
+    def seed_lease(self):
+        lease.save_record({"owner": OWNER, "before": ORIGINAL,
+                           "original": lease.original_config()})
+        lease.write_overlay(SETTINGS)
+
+    def test_overlay_preserves_unrelated_settings_and_original_bytes(self):
+        lease.write_overlay(SETTINGS)
+        config = ConfigParser(interpolation=None)
+        config.read(self.state / "profiles.conf")
+        self.assertEqual(config["general"]["label"], "My settings 100%")
+        self.assertEqual(config["sleep"]["value"], "3")
+        self.assertEqual(config["profile.balanced"]["extra"], "retained")
+        self.assertEqual(config["profile.balanced"]["gpu_max_mhz"], "600")
+        self.assertEqual(config["profile.balanced"]["fan_curve"], "35:25,55:80")
+        self.assertNotIn("gpu_min_mhz", config["profile.balanced"])
+        self.assertEqual(config["profile.eco"]["gpu_min_mhz"], "400")
+        self.assertEqual(self.override.read_text(encoding="utf-8"), self.contents)
+
+    def test_checks_actual_current_limits_and_keeps_manual_clock(self):
+        lease.check_applied(SETTINGS, ORIGINAL, APPLIED)
+        for wrong in ({"cpu_caps": {}}, {"cpu_underclock": "medium"},
+                      {"gpu_auto_max": "700"}, {"profile": "Eco"}, {"fan_mode": "manual"}):
+            with self.subTest(wrong=wrong), self.assertRaises(lease.Refused):
+                lease.check_applied(SETTINGS, ORIGINAL, {**APPLIED, **wrong})
+        manual = {**ORIGINAL, "gpu_level": "manual"}
+        with self.assertRaises(lease.Refused):
+            lease.check_applied(SETTINGS, manual,
+                                {**APPLIED, "gpu_level": "manual", "manual_gpu_clock": "600"})
+
+    def test_stale_release_never_stops_or_restores_current_lease(self):
+        self.seed_lease()
+        with patch.object(lease, "service_busy", return_value=True) as busy:
+            with self.assertRaisesRegex(lease.Refused, "another Armada power lease"):
+                lease.release([1000, 123, 455])
+        busy.assert_not_called()
+        self.assertEqual(lease.record()["owner"], OWNER)
+
+    def test_failed_recovery_during_acquire_still_blocks_new_supervisor_release(self):
+        self.seed_lease()
+        new_owner = [1000, 124, 457]
+        with patch.multiple(
+            lease, owner_event=Mock(return_value=nullcontext()),
+            service_busy=Mock(return_value=False), unmount_overlay=Mock(),
+            daemon_pid=Mock(side_effect=lease.Refused("Armada power service is unavailable")),
+            run=Mock(),
+        ):
+            with self.assertRaisesRegex(lease.Refused, "service is unavailable"):
+                lease.acquire(new_owner)
+            self.assertEqual(lease.record()["owner"], OWNER)
+            with self.assertRaisesRegex(lease.Refused, "another Armada power lease"):
+                lease.release(new_owner)
+            lease.service_busy.assert_called_once_with()
+            lease.unmount_overlay.assert_called_once_with()
+            lease.run.assert_not_called()
+        self.assertTrue((self.state / "profiles.conf").exists())
+
+    def test_release_rejects_unregistered_overlay(self):
+        lease.release(OWNER)
+        lease.write_overlay(SETTINGS)
+        with self.assertRaisesRegex(lease.Refused, "unregistered power overlay"):
+            lease.release(OWNER)
+        self.assertTrue((self.state / "profiles.conf").exists())
+
+    def test_unmount_precedes_reload_and_state_is_retained_if_restore_fails(self):
+        self.seed_lease()
+        steps = Mock()
+        with patch.multiple(lease, unmount_overlay=steps.unmount, run=steps.run,
+                            daemon_pid=Mock(return_value=91), status=Mock(return_value=APPLIED),
+                            overlay_mounts=Mock(return_value=[])):
+            with self.assertRaisesRegex(lease.Refused, "did not restore"):
+                lease.restore(OWNER)
+        self.assertEqual([call[0] for call in steps.mock_calls], ["unmount", "run"])
+        self.assertEqual(lease.record()["owner"], OWNER)
+        self.assertTrue((self.state / "profiles.conf").exists())
+
+    def test_external_override_is_respected_at_exit(self):
+        self.seed_lease()
+        self.override.write_text("[profile.balanced]\ncpu_underclock = none\n", encoding="utf-8")
+        updated = {**ORIGINAL, "cpu_underclock": "none"}
+        with patch.multiple(lease, unmount_overlay=Mock(), run=Mock(),
+                            daemon_pid=Mock(return_value=91), status=Mock(side_effect=[APPLIED, updated]),
+                            overlay_mounts=Mock(return_value=[])):
+            lease.restore(OWNER)
+        self.assertIsNone(lease.record())
+        self.assertFalse((self.state / "profiles.conf").exists())
+        self.assertIn("cpu_underclock = none", self.override.read_text(encoding="utf-8"))
+
+    def test_foreign_or_stacked_mount_is_not_removed(self):
+        self.seed_lease()
+        for mounts in (["foreign"], ["first", "second"]):
+            with self.subTest(mounts=mounts), patch.multiple(
+                lease, overlay_mounts=Mock(return_value=mounts), run=Mock(),
+            ), patch.object(lease.ctypes, "CDLL") as libc:
+                with self.assertRaisesRegex(lease.Refused, "foreign mount"):
+                    lease.restore(OWNER)
+            libc.assert_not_called()
+            self.assertIsNotNone(lease.record())
+
+    def test_pidfd_wakes_on_owner_kill_and_rejects_stale_start(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            fields = Path(f"/proc/{child.pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+            owner = [os.getuid(), child.pid, int(fields[19])]
+            with self.assertRaises(lease.Refused), lease.owner_event([*owner[:2], owner[2] + 1]):
+                self.fail("accepted a different process start time")
+            with lease.owner_event(owner) as event:
+                self.assertFalse(event.poll(0))
+                child.kill()
+                self.assertTrue(event.poll(2000))
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+    def test_supervisor_releases_after_per_game_restore_and_before_leaving(self):
+        script = Path(__file__).resolve().parents[1] / "supervise"
+        journal = self.root / "performance.json"
+        journal.touch()
+        fixture = r'''
+source "$1"
+HOME=$2 run_state=$2 WDECK_HEARTBEAT=$2/heartbeat WDECK_PERF_JOURNAL=$2/performance.json
+oled_owner='' controller_prepared=0 created_oled_alias=0
+core=/usr/bin/true perf_recover=/usr/bin/true transition=90
+finish_controller_watch() { :; }
+finish_child() { :; }
+recover_stock_power() { :; }
+timeout() { printf 'game recovery\n'; }
+owns_current_seat() { return 0; }
+issue_system_action() { printf 'desktop\n'; }
+unset WDECK_PLATFORM WDECK_HAS_BOTTOM
+release_result=$3
+release_power_profiles() { printf 'power restore\n'; return "$release_result"; }
+cleanup_supervisor 0
+'''
+        for code, last in (("0", ["desktop"]), ("1", [])):
+            result = subprocess.run(["/usr/bin/bash", "-c", fixture, "test", str(script),
+                                     str(self.root), code], check=True, capture_output=True,
+                                    text=True, timeout=5)
+            self.assertEqual(result.stdout.splitlines(), ["game recovery", "power restore"] + last)
+
+    def test_supervisor_distinguishes_sudo_denial_from_uncertain_start(self):
+        sudo = self.root / "sudo"
+        sudo.write_text(r'''#!/usr/bin/bash
+if [[ "$4" == acquire ]]; then
+    printf '%s' "$RECEIPT"
+    exit "$RESULT"
+fi
+printf 'released\n'
+''', encoding="utf-8")
+        sudo.chmod(0o700)
+        script = Path(__file__).resolve().parents[1] / "supervise"
+        copy = self.root / "supervise"
+        copy.write_text(script.read_text(encoding="utf-8").replace("/usr/bin/sudo", str(sudo)),
+                        encoding="utf-8")
+        fixture = r'''
+source "$1"
+unset WDECK_PLATFORM WDECK_TRIAL
+WDECK_RUN_DIR=$2 power_helper=$2/helper power_owner_start=''
+trusted_power_helper() { :; }
+acquire_power_profiles
+release_power_profiles
+'''
+        for code, receipt, released in (("1", "", ""), ("1", "received", "released\n"),
+                                        ("124", "", "released\n"), ("0", "received", "released\n")):
+            with self.subTest(code=code, receipt=receipt):
+                result = subprocess.run(
+                    ["/usr/bin/bash", "-c", fixture, "test", str(copy), str(self.root)],
+                    env={**os.environ, "RESULT": code, "RECEIPT": receipt}, check=True,
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.stdout, released)
+
+
+if __name__ == "__main__":
+    unittest.main()

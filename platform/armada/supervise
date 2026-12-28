@@ -94,6 +94,43 @@ linux_entry() {
     [[ ${WDECK_PLATFORM:-} == gamescope-x86_64 ]]
 }
 
+trusted_power_helper() {
+    local path uid mode
+    [[ -f "$power_helper" && -x "$power_helper" && ! -L "$power_helper" ]] || return 1
+    path=$(/usr/bin/realpath -e -- "$power_helper") || return 1
+    while :; do
+        read -r uid mode < <(/usr/bin/stat -c '%u %a' -- "$path") || return 1
+        [[ "$uid" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#022) == 0 )) || return 1
+        [[ "$path" != / ]] || return 0
+        path=${path%/*}
+        path=${path:-/}
+    done
+}
+
+acquire_power_profiles() {
+    if linux_entry || [[ -z ${WDECK_RUN_DIR:-} || ${WDECK_TRIAL:-0} == 1 || ! -x /usr/bin/sudo ]] ||
+       ! trusted_power_helper; then
+        return 0
+    fi
+    local receipt result=0
+    power_owner_start=$(process_start "$$") || return 0
+    receipt=$(/usr/bin/timeout --foreground -k 2s 48s /usr/bin/sudo -n -- \
+        "$power_helper" acquire "$$" "$power_owner_start") || result=$?
+    if (( result != 0 )); then
+        # sudo exits with 1 on denial. A helper that reached the request can
+        # already have handed work to systemd, even if it did not finish.
+        if (( result == 1 )) && [[ "$receipt" != received ]]; then power_owner_start=''; fi
+        say 'session power profiles unavailable; using Armada profiles'
+    fi
+}
+
+release_power_profiles() {
+    [[ -n ${power_owner_start:-} ]] || return 0
+    trusted_power_helper || return 1
+    /usr/bin/timeout --foreground -k 2s 42s /usr/bin/sudo -n -- \
+        "$power_helper" release "$$" "$power_owner_start"
+}
+
 verify_linux() {
     /usr/bin/timeout -k 1 5 /usr/bin/python3 -I -B \
         "$resolved_release/platform/armada/linux-entry.py" "$1"
@@ -151,6 +188,7 @@ cleanup_supervisor() {
             say 'performance recovery left a pending journal'
         fi
     fi
+    release_power_profiles || { clean=0; say 'Armada power profile recovery is pending'; }
     if (( controller_prepared )) && declare -F wdeck_restore >/dev/null; then
         wdeck_restore || { clean=0; say 'controller cleanup did not complete'; }
     fi
@@ -212,6 +250,7 @@ supervise_main() {
     local child_pid='' child_start='' oled_alias='' oled_owner='' created_oled_alias=0 controller_prepared=0
     local controller_pid='' controller_start=''
     local run_state core perf_recover wayland_socket oled_helper
+    local power_helper=/var/usrlocal/libexec/wdeck-power-session power_owner_start=''
     [[ -n ${WDECK_SESSION_ID:-} && -n ${WDECK_RELEASE_DIR:-} && -n ${DISPLAY:-} &&
        -n ${GAMESCOPE_WAYLAND_DISPLAY:-} && -n ${XDG_RUNTIME_DIR:-} ]] || { say 'managed session environment is incomplete'; return 1; }
     resolved_release=$(realpath -e -- "$WDECK_RELEASE_DIR") || return 1
@@ -272,6 +311,7 @@ supervise_main() {
             controller_start=$(process_start "$controller_pid" 2>/dev/null || true)
         fi
     fi
+    acquire_power_profiles
     # The one-shot unit override has already expired. A child scope delegates
     # only this incarnation. systemd-run --scope execs in place, preserving PID.
     if linux_entry; then

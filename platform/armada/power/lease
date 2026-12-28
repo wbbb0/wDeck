@@ -1,0 +1,378 @@
+#!/usr/bin/python3 -IBS
+"""Administrator-installed lease for wDeck's Armada power profiles."""
+import ast
+from configparser import ConfigParser, Error as ConfigError
+from contextlib import contextmanager
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import stat
+import subprocess
+import sys
+
+
+HELPER = "/var/usrlocal/libexec/wdeck-power-session"
+DATA = Path("/var/usrlocal/libexec/wdeck-armada-power")
+STATE = Path("/run/wdeck-armada-power")
+SYSTEMCTL = "/usr/bin/systemctl"
+ARMADA_POWER = "/usr/bin/armada-power"
+DAEMON = "armada-powerd.service"
+UNIT = "wdeck-armada-power-session.service"
+FACTORY = Path("/usr/share/armada/power-profiles.conf")
+OVERRIDE = Path("/etc/armada/power-profiles.conf")
+ENV = {"HOME": "/root", "PATH": "/usr/sbin:/usr/bin", "LANG": "C.UTF-8"}
+CONFIG_LIMIT = 256 * 1024
+
+
+class Refused(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Refused(message)
+
+
+def run(*argv, timeout=3):
+    try:
+        return subprocess.run(argv, check=True, cwd="/", env=ENV, timeout=timeout,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True).stdout
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise Refused(f"{Path(argv[0]).name} failed or timed out") from None
+
+
+def properties(result):
+    return dict(line.split("=", 1) for line in result.splitlines() if "=" in line)
+
+
+def trusted(info, kind):
+    return kind(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+
+
+def trusted_directory(path):
+    real = path.resolve(strict=True)
+    for directory in (*real.parents, real):
+        require(trusted(directory.lstat(), stat.S_ISDIR), "untrusted parent directory")
+    return real
+
+
+def regular_file(path):
+    info = path.lstat()
+    require(trusted(info, stat.S_ISREG), "expected a root-owned regular file")
+    return info
+
+
+def fingerprint(path):
+    info = regular_file(path)
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def original_config(allow_missing_override=False):
+    try:
+        override = fingerprint(OVERRIDE)
+    except FileNotFoundError:
+        if not allow_missing_override:
+            raise
+        override = None
+    return [fingerprint(FACTORY), override]
+
+
+def prepare_state():
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    info = STATE.lstat()
+    require(trusted(info, stat.S_ISDIR) and stat.S_IMODE(info.st_mode) == 0o700,
+            "unsafe runtime directory")
+
+
+@contextmanager
+def request_lock():
+    fd = os.open(STATE / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def record():
+    try:
+        return json.loads((STATE / "lease").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def save_record(value):
+    # The same filesystem holds the recovery record and overlay.
+    stage = STATE / "lease.new"
+    stage.write_text(json.dumps(value), encoding="utf-8")
+    stage.replace(STATE / "lease")
+
+
+def owner_from_args(uid, pid, start):
+    require(re.fullmatch(r"[1-9][0-9]{0,9}", uid or "") and
+            re.fullmatch(r"[1-9][0-9]{0,9}", pid) and re.fullmatch(r"[0-9]{1,20}", start),
+            "invalid owner")
+    return [int(uid), int(pid), int(start)]
+
+
+@contextmanager
+def owner_event(owner):
+    uid, pid, start = owner
+    event = select.poll()
+    fd = os.pidfd_open(pid)
+    try:
+        event.register(fd, select.POLLIN)
+        proc = Path("/proc") / str(pid)
+        fields = (proc / "stat").read_bytes().rsplit(b") ", 1)[-1].split()
+        require(proc.stat().st_uid == uid and int(fields[19]) == start and not event.poll(0),
+                "owner has exited or changed")
+        yield event
+    finally:
+        os.close(fd)
+
+
+def require_host_mounts():
+    require(os.path.samefile("/proc/self/ns/mnt", "/proc/1/ns/mnt"),
+            "expected the system mount namespace")
+
+
+def daemon_pid():
+    result = properties(run(SYSTEMCTL, "show", "-p", "MainPID", "-p", "ActiveState", DAEMON))
+    pid = int(result.get("MainPID", "0"))
+    require(result.get("ActiveState") == "active" and pid > 0, "Armada power service is unavailable")
+    require_host_mounts()
+    require(os.path.samefile("/proc/self/ns/mnt", f"/proc/{pid}/ns/mnt"),
+            "Armada power service uses a different mount namespace")
+    return pid
+
+
+def overlay_mounts():
+    # The fixed target contains no whitespace requiring mountinfo unescaping.
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+        return [line for line in mounts if line.split(" ", 5)[4] == str(OVERRIDE)]
+
+
+def mount_overlay():
+    source = STATE / "profiles.conf"
+    mount = ctypes.CDLL(None, use_errno=True).mount
+    mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                      ctypes.c_ulong, ctypes.c_void_p]
+    if mount(os.fsencode(source), os.fsencode(OVERRIDE), None, 4096, None) != 0:  # MS_BIND
+        raise Refused("cannot bind the temporary Armada settings")
+
+
+def owned_mount(mounts):
+    return (len(mounts) == 1 and os.path.samefile(STATE / "profiles.conf", OVERRIDE))
+
+
+def unmount_overlay():
+    mounts = overlay_mounts()
+    if not mounts:
+        return
+    require(owned_mount(mounts), "a foreign mount covers the Armada settings")
+    unmount = ctypes.CDLL(None, use_errno=True).umount2
+    unmount.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    require(unmount(os.fsencode(OVERRIDE), 0) == 0 and not overlay_mounts(),
+            "cannot unmount the temporary Armada settings")
+
+
+def settings_for_board():
+    data = trusted_directory(DATA)
+    require(data == trusted_directory(DATA.parent) / DATA.name, "unexpected settings directory")
+    for name in ("handheld.py", "profiles.py"):
+        regular_file(data / name)
+    sys.path.insert(0, str(data))
+    from handheld import detect
+    from profiles import for_board
+
+    return for_board(detect().compatible)
+
+
+def write_overlay(settings):
+    config = ConfigParser(interpolation=None)
+    with OVERRIDE.open(encoding="utf-8") as source:
+        config.read_file(source)
+    for section, values in settings.items():
+        if not config.has_section(section):
+            config.add_section(section)
+        config.remove_option(section, "gpu_min_mhz")
+        config[section].update(values)
+    with (STATE / "profiles.conf").open("x", encoding="utf-8") as output:
+        config.write(output)
+
+
+def status():
+    values = properties(run(ARMADA_POWER, "status"))
+    fields = ("profile", "default_profile", "cpu_underclock", "cpu_caps", "gpu_level",
+              "gpu_auto_max", "manual_gpu_clock", "fan_mode", "suspended")
+    require(all(name in values for name in fields), "unsupported Armada power status")
+    # Dictionary notation is emitted by Armada. Only the literal is read.
+    require(len(values["cpu_caps"]) <= 256, "unsupported Armada CPU status")
+    values["cpu_caps"] = ast.literal_eval(values["cpu_caps"])
+    require(isinstance(values["cpu_caps"], dict), "unsupported Armada CPU status")
+    return {name: values[name] for name in fields}
+
+
+def same_modes(before, after):
+    modes = ["profile", "default_profile", "gpu_level", "fan_mode", "suspended"]
+    if before["gpu_level"] != "auto":
+        modes.append("manual_gpu_clock")
+    return all(before[name] == after[name] for name in modes)
+
+
+def check_applied(settings, before, after):
+    require(same_modes(before, after), "Armada power mode changed during reload")
+    values = settings.get("profile." + after["profile"].lower())
+    require(values, "unsupported Armada profile")
+    caps = {key.removeprefix("cpu_max_"): int(value) for key, value in values.items()
+            if key.startswith("cpu_max_policy")}
+    require(caps and after["cpu_caps"] == caps and
+            after["cpu_underclock"] == values["cpu_underclock"] and
+            after["gpu_auto_max"] == values["gpu_max_mhz"],
+            "Armada did not apply the requested profile limits")
+
+
+def notify_ready():
+    address = os.environ["NOTIFY_SOCKET"]
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.sendto(b"READY=1", address)
+
+
+def watch(owner):
+    require(record() == {"owner": owner}, "lease registration changed")
+    with owner_event(owner) as event:
+        require(not Path("/sys/fs/selinux/enforce").exists(), "unsupported SELinux policy")
+        for path in (FACTORY, OVERRIDE):
+            require(trusted_directory(path.parent) == path.parent, "unexpected Armada settings path")
+        require(not overlay_mounts(), "a mount already covers the Armada settings")
+        require(regular_file(OVERRIDE).st_size <= CONFIG_LIMIT, "Armada settings are too large")
+        pid = daemon_pid()
+        original = original_config()
+        before = status()
+        settings = settings_for_board()
+        require("profile." + before["profile"].lower() in settings, "unsupported Armada profile")
+        write_overlay(settings)
+        require(not event.poll(0) and pid == daemon_pid() and not overlay_mounts() and
+                original == original_config(), "Armada power environment changed before reload")
+        save_record({"owner": owner, "original": original, "before": before})
+        mount_overlay()
+        try:
+            require(owned_mount(overlay_mounts()) and pid == daemon_pid(),
+                    "Armada settings mount was interrupted")
+            run(ARMADA_POWER, "reload")
+        finally:
+            unmount_overlay()
+        require(pid == daemon_pid() and original == original_config(),
+                "Armada power environment changed during reload")
+        check_applied(settings, before, status())
+        require(not event.poll(0), "owner exited during reload")
+        notify_ready()
+        event.poll()
+
+
+def restore(owner):
+    saved = record()
+    if saved is None or saved["owner"] != owner:
+        return
+    source = STATE / "profiles.conf"
+    if "original" in saved:
+        require_host_mounts()
+        unmount_overlay()
+        pid = daemon_pid()
+        original = original_config(allow_missing_override=True)
+        before = status()
+        run(ARMADA_POWER, "reload")
+        after = status()
+        require(pid == daemon_pid() and not overlay_mounts() and
+                original == original_config(allow_missing_override=True) and same_modes(before, after),
+                "Armada power environment changed during restore")
+        baseline = saved["before"]
+        if original == saved["original"] and after["profile"] == baseline["profile"]:
+            require(all(after[key] == baseline[key] for key in
+                        ("cpu_underclock", "cpu_caps", "gpu_auto_max")),
+                    "Armada did not restore the original profile limits")
+    source.unlink(missing_ok=True)
+    (STATE / "lease").unlink()
+
+
+def service_busy():
+    fields = properties(run(SYSTEMCTL, "show", "-p", "LoadState", "-p", "ActiveState",
+                            "-p", "Transient", "-p", "FragmentPath", UNIT))
+    if fields.get("LoadState") == "not-found":
+        return False
+    require(fields.get("Transient") == "yes" and
+            fields.get("FragmentPath") == "/run/systemd/transient/" + UNIT,
+            "another system service occupies the lease name")
+    return fields.get("ActiveState") not in {"inactive", "failed"}
+
+
+def acquire(owner):
+    with owner_event(owner), request_lock():
+        require(not service_busy(), "a power lease is already active")
+        saved = record()
+        if saved is not None:
+            restore(saved["owner"])
+        require(not (STATE / "profiles.conf").exists(), "unregistered power overlay")
+        save_record({"owner": owner})
+        arguments = list(map(str, owner))
+        run("/usr/bin/systemd-run", "--quiet", "--collect", "--unit=" + UNIT,
+            "--property=Type=notify", "--property=NotifyAccess=main",
+            "--property=UMask=0077", "--property=After=" + DAEMON,
+            "--property=TimeoutStartSec=24s", "--property=TimeoutStopSec=18s",
+            "--property=ExecStopPost=" + " ".join([HELPER, "_restore", *arguments]),
+            "--", HELPER, "_watch", *arguments, timeout=45)
+
+
+def release(owner):
+    with request_lock():
+        saved = record()
+        if saved is None:
+            require(not (STATE / "profiles.conf").exists(), "unregistered power overlay")
+            return
+        # A failed recovery can leave the previous owner in the record when
+        # the new supervisor tries to acquire. Only that owner may stop its unit.
+        require(saved["owner"] == owner, "another Armada power lease or recovery is pending")
+        if service_busy():
+            run(SYSTEMCTL, "stop", UNIT, timeout=38)
+            require(record() is None, "Armada power recovery is pending")
+        else:
+            restore(owner)
+
+
+def main(argv):
+    require(os.geteuid() == 0, "root is required")
+    os.umask(0o077)
+    if len(argv) == 3 and argv[0] in {"acquire", "release"}:
+        operation = acquire if argv[0] == "acquire" else release
+        owner = owner_from_args(os.environ.get("SUDO_UID"), *argv[1:])
+        if operation is acquire:
+            # The supervisor distinguishes denial by sudo from interruption
+            # after the helper has been reached.
+            print("received", flush=True)
+    elif len(argv) == 4 and argv[0] in {"_watch", "_restore"}:
+        require("INVOCATION_ID" in os.environ and "SUDO_UID" not in os.environ,
+                "service action requires systemd")
+        operation = watch if argv[0] == "_watch" else restore
+        owner = owner_from_args(*argv[1:])
+    else:
+        raise Refused("expected acquire or release with a supervisor PID and start time")
+    prepare_state()
+    operation(owner)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (Refused, OSError, ConfigError, ValueError, SyntaxError, RuntimeError, KeyError,
+            IndexError) as error:
+        # Files can contain administrator settings, and status may include them.
+        message = str(error) if isinstance(error, Refused) else type(error).__name__
+        raise SystemExit("wDeck Armada power: " + message) from None

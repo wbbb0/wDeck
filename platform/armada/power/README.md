@@ -1,0 +1,36 @@
+# Armada 会话性能配置
+
+支持 Pocket DS 和 Odin 3 的正式 wDeck 会话。管理员安装租约助手后，wDeck 启动核心前请 Armada 加载三档的 CPU、GPU 自动上限与风扇曲线。继续使用原厂档位选择、风扇控制和热保护。试运行、其他机型和未安装助手时沿用原有配置。
+
+## 管理员安装
+
+从同一已审核的源码版本取得以下三个文件。在可信构建环境记录 SHA-256，传到设备上仅管理员可写的目录并复核摘要。以下命令在 wDeck 会话之外执行。
+
+```sh
+sha256sum platform/armada/power/lease platform/armada/power/profiles.py platform/armada/handheld.py
+sudo install -d -o root -g root -m 0755 \
+    /var/usrlocal/libexec /var/usrlocal/libexec/wdeck-armada-power
+sudo install -o root -g root -m 0644 platform/armada/power/profiles.py platform/armada/handheld.py \
+    /var/usrlocal/libexec/wdeck-armada-power/
+sudo install -o root -g root -m 0755 platform/armada/power/lease \
+    /var/usrlocal/libexec/wdeck-power-session
+```
+
+助手只用设备已有的非交互 sudo 权限。安装不新增授权规则、启动服务或替换 Armada 文件。用户安装包不会激活助手。服务使用 Python pidfd 和 systemd；只在正式会话申请租约后启动。启用需要 root 管理且已存在的 `/etc/armada/power-profiles.conf`、Armada 电源服务与 PID 1 共用的挂载命名空间、可用的同步 Reload，以及目前支持的 SELinux 禁用部署。
+
+## 作用与恢复
+
+- 助手保留原个人配置的其它设置，生成仅 root 可读的临时文件。读取期间绑定到原厂覆盖路径，Reload 返回即卸载绑定。它回读当前档位、CPU 上限和 GPU 自动上限。原文件内容及厂商配置无需改动。
+- 同一时刻只有一个租约。正常退出先清理 wDeck 的每游戏性能状态，再从未覆盖的厂商与管理员文件同步 Reload。恢复失败会阻止由 wDeck 发起的桌面切换、关机或重启，上一会话留下的恢复记录也适用。服务通过 pidfd 等待监督进程退出，systemd 的 `ExecStopPost` 在监督进程或服务异常时负责恢复。恢复只卸载经确认属于此租约的绑定挂载。
+- 避免在申请或恢复时同时重载 Armada 电源服务、编辑电源配置或更新系统。这些管理员操作不使用 wDeck 的互斥锁。已有挂载、环境变化或校验失败会拒绝或撤回会话配置。普通退出会使用当时存在的原配置，因此外部有意修改的配置仍然生效。
+- 若日志提示恢复待处理，先查看 `journalctl -u wdeck-armada-power-session.service` 与 `findmnt --mountpoint /etc/armada/power-profiles.conf`，排查冲突或恢复原厂服务后再重新进入正式会话。运行时记录保存在 `/run/wdeck-armada-power` 供下一次启动恢复。不要直接删除记录或盲目卸载未知挂载。
+
+移除或更新助手前，先退出 wDeck 并核对临时服务已停止、绑定已移除且恢复记录已清空。此后可删除 `/var/usrlocal/libexec/wdeck-power-session` 和 `/var/usrlocal/libexec/wdeck-armada-power` 中上面安装的两个 Python 文件。
+
+## 验证
+
+```sh
+python3 -I -B platform/armada/power/test_lease.py
+```
+
+测试覆盖个人配置保留、CPU/GPU 校验、恢复失败保留记录、拒绝旧所有者和外部挂载、pidfd 退出通知。实机仍需核对三档切换的有效上限、温度下的风扇响应，以及正常退出和监督进程异常退出后的原厂状态。

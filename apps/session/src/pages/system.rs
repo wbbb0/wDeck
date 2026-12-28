@@ -150,7 +150,7 @@ impl QuickControl {
 }
 
 impl Controls {
-    fn request_exit(
+    pub(super) fn request_exit(
         &mut self,
         role: Role,
         action: SystemAction,
@@ -405,6 +405,7 @@ impl Core {
     // The service itself owns the busy state until its result has been consumed.
     pub(crate) fn admit_task(&mut self) -> bool {
         self.control.leaving.is_none()
+            && !self.switching.exclusive()
             && !self.done
             && self.monitor.seat.accepts_input()
             && !self.updater.frontend.writing()
@@ -415,14 +416,21 @@ impl Core {
         self.updater.frontend.writing() || self.busy_except_frontend()
     }
     pub(crate) fn busy_except_frontend(&self) -> bool {
+        self.switching.exclusive()
+            || !self.tasks.groups.is_empty()
+            || !self.pending_backups.is_empty()
+            || self.update_conflict()
+    }
+
+    // Stable running applications do not contend with installing a signed tree.
+    // The switch executor owns its own shutdown and backup receipts.
+    pub(crate) fn update_conflict(&self) -> bool {
         self.disk.busy()
             || self.updater.active()
             || self.updater.banana.writing()
             || self.run.steam_starting
             || self.updater.restart.is_some()
             || self.control.startup.writing()
-            || !self.tasks.groups.is_empty()
-            || !self.pending_backups.is_empty()
             || self.monitor.install_pending
             || self.steam_list.blocks_power()
             || !self.pending_launch.is_empty()
@@ -462,7 +470,9 @@ impl Core {
     }
 
     fn power_blocked(&self, key: &str) -> bool {
-        self.updater.frontend.writing() || (key != "sleep" && self.busy_except_frontend())
+        self.switching.exclusive()
+            || self.updater.frontend.writing()
+            || (key != "sleep" && self.busy_except_frontend())
     }
     pub(super) fn confirm_page(&self, key: &str) -> Page {
         let blocked = self.power_blocked(key);

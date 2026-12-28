@@ -113,9 +113,153 @@ fn stop_actor_authorizes_only_the_current_run_and_waits_for_thaw() -> Result<()>
         requests.try_recv()?,
         Start::ShutdownSteam {
             busy: false,
-            restart: None
+            restart: None,
+            switch: None,
         }
     ));
+    assert!(requests.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn stop_actor_switch_withdraws_queued_permission_and_requires_backup() -> Result<()> {
+    use crate::{
+        run::Update,
+        switch_tasks::{Permit, Progress},
+    };
+    use wdeck_launcher::EndDelivery;
+
+    fn advance(core: &mut Core) -> Result<Progress> {
+        core.fixture_switch_check_due();
+        core.advance_switch_close()
+    }
+
+    fn preflight(core: &mut Core, requests: &crossbeam_channel::Receiver<Start>) -> Result<Permit> {
+        assert!(matches!(advance(core)?, Progress::Working { .. }));
+        let Start::SwitchProbe {
+            permit: Some(permit),
+            reply,
+            ..
+        } = requests.try_recv()?
+        else {
+            anyhow::bail!("missing fresh activity check");
+        };
+        reply.send(Ok(()))?;
+        assert!(matches!(advance(core)?, Progress::Working { .. }));
+        Ok(permit)
+    }
+
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+    let (sender, requests) = crossbeam_channel::unbounded();
+    core.run.requests = sender;
+    let game = super::disk_tests::publish(&mut core)?.id();
+    core.focus.current = Some(Scene {
+        base: Target::ui(Role::Home, 1, "home".into()),
+        layer: None,
+    });
+    core.focus.confirmed = true;
+
+    let process = ProcessIdentity {
+        pid: 105,
+        start_ticks: 44,
+    };
+    let run = Uuid::new_v4();
+    core.tasks.stoppable.insert(game.clone(), run);
+    core.tasks.local_runs.insert(game.clone(), run);
+    core.tasks.groups.insert(game.clone(), vec![process]);
+    core.fixture_paused_game(&game, run);
+    let ordinary = "app:browser.desktop";
+    core.tasks.groups.insert(
+        ordinary.into(),
+        vec![ProcessIdentity {
+            pid: 106,
+            start_ticks: 45,
+        }],
+    );
+
+    let plan = core.switch_plan();
+    assert!(plan.blockers.is_empty());
+    assert_eq!(
+        plan.entries.len(),
+        1,
+        "the background game is required and the browser is retained"
+    );
+    assert!(matches!(plan.entries[0].action, TaskClose::EndGame { .. }));
+    core.start_switch_close(plan.clone())?;
+    let queued = preflight(&mut core, &requests)?;
+    assert!(matches!(advance(&mut core)?, Progress::Working { .. }));
+    assert!(requests.is_empty(), "no stop is queued before thaw");
+    core.cancel_switch_close("fixture cancellation");
+    assert!(!queued.current());
+    core.fixture_thaw_reply(&game, true)?;
+    assert!(
+        requests.is_empty(),
+        "the old thaw acknowledgement cannot send a stop"
+    );
+    assert!(matches!(advance(&mut core)?, Progress::Failed { .. }));
+
+    for delivered in [EndDelivery::Partial, EndDelivery::Complete] {
+        core.start_switch_close(plan.clone())?;
+        let _ = preflight(&mut core, &requests)?;
+        assert!(matches!(advance(&mut core)?, Progress::Working { .. }));
+        let Start::Terminate {
+            task,
+            run: delivered_run,
+            deadline,
+            permit: Some(permit),
+            ..
+        } = requests.try_recv()?
+        else {
+            anyhow::bail!("missing permitted stop request");
+        };
+        assert_eq!(task, game);
+        assert_eq!(delivered_run, run);
+        assert!(permit.current());
+        core.runtime(Update::EndResult {
+            task: game.clone(),
+            run,
+            deadline,
+            result: Ok(delivered),
+        })?;
+        if delivered == EndDelivery::Partial {
+            assert!(
+                matches!(advance(&mut core)?, Progress::Failed { completed, .. } if completed.is_empty())
+            );
+            assert!(!permit.current());
+            assert!(requests.is_empty());
+        }
+    }
+    assert!(
+        matches!(advance(&mut core)?, Progress::Working { .. }),
+        "delivery alone cannot complete"
+    );
+    core.runtime(Update::LocalExited {
+        task: game.clone(),
+        run,
+    })?;
+    core.runtime(Update::Finished(game.clone()))?;
+    assert!(matches!(
+        advance(&mut core)?,
+        Progress::Working {
+            stage: "正在等待存档备份",
+            ..
+        }
+    ));
+    let status = serde_json::from_value(serde_json::json!({"at": 1, "result": "Disabled"}))?;
+    core.runtime(Update::Backup {
+        task: game,
+        run,
+        status,
+    })?;
+    assert!(
+        matches!(advance(&mut core)?, Progress::Complete { completed } if completed.len() == 1)
+    );
+    assert!(core.tasks.present(ordinary));
     assert!(requests.is_empty());
     Ok(())
 }

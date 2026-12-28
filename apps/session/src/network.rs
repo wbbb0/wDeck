@@ -256,6 +256,10 @@ impl State {
         }
         None
     }
+    pub(super) fn blocks_switch(&self) -> bool {
+        !self.pending.is_empty() || !self.pickers.is_empty()
+    }
+
     pub(super) fn writing(&self) -> bool {
         self.pending
             .values()

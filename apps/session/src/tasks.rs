@@ -2,7 +2,7 @@
 //! unambiguous process identity from both XRes and the launch tracker.
 use crate::{db::Record, focus::Target};
 use std::collections::{HashMap, HashSet};
-use wdeck_launcher::ProcessIdentity as Process;
+use wdeck_launcher::{ProcessIdentity as Process, SteamClientLease};
 use wdeck_platform::WindowInfo;
 use wdeck_protocol::{Card, Role, TaskClose, WindowPreview};
 
@@ -73,6 +73,9 @@ pub struct Tasks {
     pub(super) steam_census_current: bool,
     pub(super) local_census_lost: bool,
     pub steam_ready: bool,
+    pub(super) steam_lease: Option<SteamClientLease>,
+    pub(super) local_runs: HashMap<String, uuid::Uuid>,
+    pub(super) desktop_runs: HashMap<String, crate::switch_tasks::DesktopRun>,
     selected: HashMap<String, WindowIdentity>,
     ephemeral: HashSet<WindowIdentity>,
     ids: HashMap<String, u32>,
@@ -101,7 +104,12 @@ impl Tasks {
     // The shelf and the switcher use the same run. Steam controller
     // isolation by itself does not prove ownership of an entire container.
     // The launch worker rechecks the live process set before delivery.
-    fn game_run(&self, id: &str, game: &Record, window: Option<&WindowInfo>) -> Option<uuid::Uuid> {
+    pub(super) fn game_run(
+        &self,
+        id: &str,
+        game: &Record,
+        window: Option<&WindowInfo>,
+    ) -> Option<uuid::Uuid> {
         let Some(app) = &game.steam else {
             return self
                 .stoppable
@@ -162,12 +170,15 @@ impl Tasks {
     }
     pub fn remove(&mut self, id: &str) {
         self.pads.remove(id);
+        self.local_runs.remove(id);
+        self.desktop_runs.remove(id);
         self.groups.remove(id);
         self.stoppable.remove(id);
         self.nested.remove(id);
         self.selected.remove(id);
         self.steam_games.remove(id);
         if id == "steam" {
+            self.steam_lease = None;
             self.expire_steam_census();
         }
         self.ids.remove(id);
@@ -306,6 +317,21 @@ impl Tasks {
             app_id,
         })
     }
+    pub(super) fn window_close(w: &WindowInfo) -> Option<TaskClose> {
+        (w.supports_delete && w.pid != 0).then_some(TaskClose::Window {
+            window: w.window,
+            pid: w.pid,
+            start_time: w.start_time?,
+        })
+    }
+
+    pub(super) fn steam_app_id(&self, task: &str) -> Option<u32> {
+        self.steam_games
+            .contains(task)
+            .then(|| self.ids.get(task).copied())
+            .flatten()
+    }
+
     pub fn cards(
         &self,
         games: &[Record],
@@ -321,13 +347,7 @@ impl Tasks {
                 subtitle: "运行中".into(),
                 ..Default::default()
             };
-            if w.supports_delete && w.pid != 0 {
-                card.close = w.start_time.map(|start_time| TaskClose::Window {
-                    window: w.window,
-                    pid: w.pid,
-                    start_time,
-                });
-            }
+            card.close = Self::window_close(w);
             if key == "steam" {
                 card.title = "Steam".into();
                 card.preview = preview(w, blurred_apps.contains(":steam"));

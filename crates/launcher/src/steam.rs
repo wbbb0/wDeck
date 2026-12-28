@@ -463,6 +463,18 @@ impl SteamClient {
         run: Uuid,
         deadline: Instant,
     ) -> Result<crate::EndDelivery> {
+        self.terminate_game_checked(lease, app, run, deadline, || true)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn terminate_game_checked(
+        &self,
+        lease: &SteamClientLease,
+        app: &str,
+        run: Uuid,
+        deadline: Instant,
+        authorize: impl FnOnce() -> bool,
+    ) -> Result<crate::EndDelivery> {
         if Instant::now() >= deadline {
             return Err(LauncherError::ProcessUnavailable);
         }
@@ -474,7 +486,7 @@ impl SteamClient {
         self.game_broker
             .as_ref()
             .ok_or(LauncherError::CgroupUnavailable)?
-            .terminate(lease.client, app, run, deadline)
+            .terminate(lease.client, app, run, deadline, authorize)
     }
 
     fn check_lease(&self, lease: &SteamClientLease) -> Result<()> {
@@ -674,10 +686,57 @@ impl SteamClient {
         active_game_known_to_session: bool,
         check: impl FnOnce() -> Result<()>,
     ) -> Result<SteamShutdown> {
+        self.shutdown_with(
+            None,
+            active_game_known_to_session,
+            check,
+            None::<fn() -> Result<()>>,
+        )
+    }
+
+    pub fn shutdown_checked_for(
+        &mut self,
+        lease: &SteamClientLease,
+        active_game_known_to_session: bool,
+        check: impl FnOnce() -> Result<()>,
+        final_check: impl FnOnce() -> Result<()>,
+    ) -> Result<SteamShutdown> {
+        self.check_lease(lease)?;
+        self.shutdown_with(
+            Some(lease.client),
+            active_game_known_to_session,
+            check,
+            Some(final_check),
+        )
+    }
+
+    fn shutdown_with(
+        &mut self,
+        expected: Option<ProcessIdentity>,
+        active_game_known_to_session: bool,
+        check: impl FnOnce() -> Result<()>,
+        final_check: Option<impl FnOnce() -> Result<()>>,
+    ) -> Result<SteamShutdown> {
         if self.stopping.is_some() {
-            return self.poll_shutdown();
+            return if expected.is_some() {
+                Err(LauncherError::SteamNotReady)
+            } else {
+                self.poll_shutdown()
+            };
         }
-        let state = self.status()?;
+        let state = if let Some(expected) = expected {
+            let (processes, state) = self.census()?;
+            if state == SteamStatus::Stopped {
+                if !process::exited(expected) || self.has_steam_helpers(&processes) {
+                    return Err(LauncherError::SteamNotReady);
+                }
+                crate::steam_paths::verify_native_game_activity(&processes, None)?;
+                return Ok(SteamShutdown::Complete);
+            }
+            state
+        } else {
+            self.status()?
+        };
         let SteamStatus::Ready { client } = state else {
             return match state {
                 SteamStatus::Stopped => Ok(SteamShutdown::Complete),
@@ -685,6 +744,9 @@ impl SteamClient {
                 _ => Err(LauncherError::SteamNotReady),
             };
         };
+        if expected.is_some_and(|owner| owner != client) {
+            return Err(LauncherError::SteamExternalClient);
+        }
         if active_game_known_to_session {
             return Err(LauncherError::SteamActiveGame);
         }
@@ -698,21 +760,27 @@ impl SteamClient {
         {
             return Err(LauncherError::SteamActiveGame);
         }
-        let native = self.native_profile();
-        if native {
+        let guarded = self.native_profile() || expected.is_some();
+        if guarded {
             crate::steam_paths::verify_native_game_activity(&processes, Some(client))?;
         }
         verify_idle(&self.settings.steam_root)?;
-        self.send_checked(client, &["-ifrunning", "-shutdown"], None, || {
-            check()?;
-            if native {
-                crate::steam_paths::verify_native_game_activity(
-                    &process::snapshot()?,
-                    Some(client),
-                )?;
-            }
-            Ok(())
-        })?;
+        self.send_revalidated(
+            client,
+            &["-ifrunning", "-shutdown"],
+            None,
+            || {
+                check()?;
+                if guarded {
+                    crate::steam_paths::verify_native_game_activity(
+                        &process::snapshot()?,
+                        Some(client),
+                    )?;
+                }
+                Ok(())
+            },
+            final_check,
+        )?;
         self.stopping = Some(Instant::now());
         Ok(SteamShutdown::Requested)
     }
@@ -1042,6 +1110,17 @@ impl SteamClient {
         deadline: Option<Instant>,
         check: impl FnOnce() -> Result<()>,
     ) -> Result<ProcessIdentity> {
+        self.send_revalidated(expected, args, deadline, check, None::<fn() -> Result<()>>)
+    }
+
+    fn send_revalidated(
+        &mut self,
+        expected: ProcessIdentity,
+        args: &[&str],
+        deadline: Option<Instant>,
+        check: impl FnOnce() -> Result<()>,
+        final_check: Option<impl FnOnce() -> Result<()>>,
+    ) -> Result<ProcessIdentity> {
         if self.helpers.len() >= 8 {
             return Err(LauncherError::SteamNotReady);
         }
@@ -1053,7 +1132,7 @@ impl SteamClient {
             return Err(LauncherError::SteamNotReady);
         }
         check()?;
-        if self.native_profile() {
+        if self.native_profile() || final_check.is_some() {
             let (_, status) = self.census()?;
             if Self::owner_from(status)? != expected {
                 return Err(LauncherError::SteamExternalClient);
@@ -1061,6 +1140,9 @@ impl SteamClient {
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(LauncherError::SteamNotReady);
+        }
+        if let Some(check) = final_check {
+            check()?;
         }
         let mut child = self.spawn_control(args)?;
         let identity = process::inspect_process(child.id());
@@ -1544,11 +1626,15 @@ pub(crate) fn game_app_matches(env: &Environment, app: &str) -> bool {
 }
 
 pub fn verify_idle(steam_root: &Path) -> Result<()> {
+    verify_idle_except(steam_root, &[])
+}
+
+pub(crate) fn verify_idle_except(steam_root: &Path, planned_apps: &[u32]) -> Result<()> {
     let snapshot = scan_manifests(steam_root)?;
     if snapshot
         .entries
         .iter()
-        .any(|manifest| manifest.app_running())
+        .any(|manifest| manifest.app_running() && !planned_apps.contains(&manifest.id))
     {
         return Err(LauncherError::SteamActiveGame);
     }

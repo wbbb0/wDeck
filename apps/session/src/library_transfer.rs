@@ -384,6 +384,10 @@ impl Transfers {
         }
     }
 
+    pub(super) fn blocks_switch(&self) -> bool {
+        self.busy() || !self.drafts.is_empty() || self.reviewing.is_some() || self.routing.is_some()
+    }
+
     pub(super) fn busy(&self) -> bool {
         // Only the approved second review can create a destination directory.
         // Closing the draft requests cancellation but does not finish that write.

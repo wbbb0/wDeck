@@ -447,6 +447,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn blocks_switch(&self) -> bool {
+        self.worker.is_some() || !self.drafts.is_empty()
+    }
+
     fn blocks(&self, install: Uuid) -> bool {
         self.worker
             .as_ref()

@@ -1,11 +1,13 @@
 """Exercise the delivery wrapper against a disposable Git history, without compiling."""
 
 import os
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools/verify-release"
@@ -36,7 +38,8 @@ test -z "${WDECK_PREBUILT-}"
 test ! -e fail
 cp marker "$TMPDIR/checked"
 """)
-        (tools / "package-delivery.py").write_text("""import os, sys
+        (tools / "package-delivery.py").write_text("""import os
+import runpy, sys
 from pathlib import Path
 arch, tag, dest = sys.argv[1:]
 data = Path("marker").read_text()
@@ -89,6 +92,42 @@ Path(dest).mkdir()
         self.verify(self.first, "arm64", "link/../bundle")
         self.assertTrue((parent / "bundle/result").is_file())
         self.assertFalse((self.work / "bundle").exists())
+
+
+    def test_serial_suffix_uses_the_verified_commit(self):
+        self.verify(self.first, "arm64", self.output.name, "104")
+        self.assertEqual((self.output / "result").read_text(), f"arm64 wd-104-{self.first[:12]} first")
+        for invalid in ("0", "01", "x", "-5", "9223372036854775808"):
+            self.verify(self.first, "arm64", "another-output", invalid, succeeds=False)
+
+
+class IssueRelease(unittest.TestCase):
+    def test_shared_serial_is_monotone_and_never_reinitialized(self):
+        api = runpy.run_path(str(SCRIPT.with_name("issue-release.py")))
+        with tempfile.TemporaryDirectory() as root:
+            issuer = Path(root) / "issuer"
+            api["initialize"](issuer, 103)
+            self.assertEqual(api["reserve"](issuer), 104)
+            with self.assertRaises(FileExistsError):
+                api["initialize"](issuer, 1)
+            self.assertEqual(api["reserve"](issuer), 105)
+            with ThreadPoolExecutor(max_workers=4) as readers:
+                actual = list(readers.map(lambda _: api["reserve"](issuer), range(4)))
+            self.assertEqual(sorted(actual), [106, 107, 108, 109])
+
+    def test_armada_handoff_files_are_a_pair_and_arm_only(self):
+        api = runpy.run_path(str(SCRIPT.with_name("install-armada.py")))
+        required = api["required_files"]("armada-aarch64")
+        handoff = api["ARM_HANDOFF"]
+        marker = b"armada-aarch64\n"
+        api["compatible"](required, marker, "aarch64")
+        api["compatible"](required | handoff, marker, "aarch64")
+        only_one = {next(iter(handoff))}
+        with self.assertRaises(SystemExit):
+            api["compatible"](required | only_one, marker, "aarch64")
+        x86 = api["required_files"]("gamescope-x86_64")
+        with self.assertRaises(SystemExit):
+            api["compatible"](x86 | handoff, b"gamescope-x86_64\n", "x86_64")
 
 
 if __name__ == "__main__":

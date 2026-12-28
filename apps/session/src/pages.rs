@@ -21,6 +21,7 @@ mod steam_list;
 mod steam_list_tests;
 #[cfg(test)]
 mod stop_tests;
+pub(crate) mod switch;
 mod system;
 mod tool_navigation;
 mod update_center;
@@ -1099,6 +1100,9 @@ impl Core {
     }
     pub(super) fn back(&mut self, role: Role) -> Result<()> {
         match self.pages.view(role) {
+            Some(View::Updates(updater::Screen::SwitchCore)) if role == UPDATES => {
+                self.dismiss_core_switch()
+            }
             Some(View::Updates(updater::Screen::Hub)) if role == UPDATES => {
                 self.return_from_management(role)
             }

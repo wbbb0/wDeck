@@ -68,6 +68,7 @@ impl Core {
             && !self.monitor.motion.closing(generation)
             && !self.control.idle.sleep_in_progress(Instant::now())
             && !self.updater.frontend.writing()
+            && !self.switching.exclusive()
             && self.launch_handoff_allowed()
     }
 
@@ -166,7 +167,14 @@ impl Core {
         }
         // Preserve keepalives, but consume no new commands while a confirmed
         // session exit is outstanding, including requests already in flight.
-        if self.control.leaving.is_some() {
+        if self.control.leaving.is_some()
+            || self.switching.blocks_commands()
+            || self.switching.exclusive()
+                && !(r == pages::UPDATES
+                    && matches!(&msg.command,
+                    Command::Field { key, .. } if key == "cancel")
+                    || matches!(msg.command, Command::Back | Command::Exit | Command::Home))
+        {
             return Ok(());
         }
         // Heartbeats and transaction cleanup still cross the IPC boundary
@@ -714,10 +722,22 @@ impl Core {
                 action,
                 seat,
             } => {
+                if let workers::SystemAction::SwitchCore(id) = action {
+                    if !self.owns_core_exit(id) {
+                        return Ok(());
+                    }
+                }
                 let Some(role) = self.control.leaving.take() else {
                     return Ok(());
                 };
-                if result.is_ok() && self.may_finish_exit(&seat) {
+                if matches!(action, workers::SystemAction::SwitchCore(_)) {
+                    if result.is_ok() && seat.current() && self.may_switch_core() {
+                        self.control.transition = Some((role, action, seat));
+                        self.done = true;
+                    } else {
+                        self.reject_core_exit()?;
+                    }
+                } else if result.is_ok() && self.may_finish_exit(&seat) {
                     self.control.transition = Some((role, action, seat));
                     self.done = true;
                 } else {

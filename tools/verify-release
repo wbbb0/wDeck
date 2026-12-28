@@ -2,17 +2,26 @@
 # Build the same Git snapshot that passed the offline checks.
 set -euo pipefail
 umask 077
-if (( $# > 3 || $# == 2 )) || [[ $# == 3 && $2 != arm64 && $2 != x86_64 ]]; then
-    echo 'usage: bash tools/verify-release [REVISION [arm64|x86_64 NEW-OUTPUT-DIR]]' >&2
+if (( $# > 4 || $# == 2 )) || [[ $# -ge 3 && $2 != arm64 && $2 != x86_64 ]]; then
+    echo 'usage: bash tools/verify-release [REVISION [arm64|x86_64 NEW-OUTPUT-DIR [SERIAL]]]' >&2
     exit 2
 fi
-if (( $# == 3 )); then
+if (( $# >= 3 )); then
     [[ -n $3 && ! -e $3 && ! -L $3 ]] || { echo 'Choose a new delivery directory' >&2; exit 2; }
     output=$(realpath -m -- "$3")
 fi
+serial=""
+if (( $# == 4 )); then
+    export LC_ALL=C
+    if [[ ! $4 =~ ^[1-9][0-9]{0,18}$ || ${#4} -eq 19 && $4 > 9223372036854775807 ]]; then
+        echo 'Invalid release serial' >&2
+        exit 2
+    fi
+    serial="$4-"
+fi
 root=$(cd "$(dirname -- "$0")/.." && pwd -P)
 revision=$(git -C "$root" rev-parse --verify --end-of-options "${1-HEAD}^{commit}")
-tag="wd-${revision:0:12}"
+tag="wd-$serial${revision:0:12}"
 echo "wDeck $revision ($tag)"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/wdeck-verify.XXXXXXXX")
@@ -26,7 +35,7 @@ unset WDECK_PREBUILT CARGO_BUILD_BUILD_DIR
 export CARGO_TARGET_DIR="$work/target" TMPDIR="$work"
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-1}" LP_NUM_THREADS="${LP_NUM_THREADS:-4}"
 bash tools/check-linux --ui
-if (( $# == 3 )); then
+if (( $# >= 3 )); then
     python3 -IB tools/package-delivery.py "$2" "$tag" "$output"
 fi
 echo "Verified $revision"

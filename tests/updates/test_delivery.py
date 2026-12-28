@@ -22,7 +22,7 @@ class Delivery(unittest.TestCase):
         self.root = Path(work.name)
         self.output = self.root / "delivery"
 
-    def bundle(self, arch, archive, *, replace=None, missing=None):
+    def bundle(self, arch, archive, *, replace=None, missing=None, handoff=False):
         machine = DELIVERY["ARCH"][arch]
         target = API["TARGETS"][machine]
         elf = b"\x7fELF\x02\x01" + bytes(12) + INSTALL["ELF_MACHINES"][machine].to_bytes(2, "little")
@@ -35,7 +35,10 @@ class Delivery(unittest.TestCase):
                 entry.size = len(data)
                 tar.addfile(entry, io.BytesIO(data))
 
-            for name in sorted(INSTALL["required_files"](target) - {"SHA256SUMS"}):
+            members = INSTALL["required_files"](target) - {"SHA256SUMS"}
+            if handoff:
+                members |= INSTALL["ARM_HANDOFF"]
+            for name in sorted(members):
                 base = Path(name).name
                 if base == missing:
                     continue
@@ -126,6 +129,41 @@ class Delivery(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 DELIVERY["build"]("arm64", "safe", self.output)
         self.assertEqual(list(self.root.iterdir()), [])
+
+
+    def test_public_release_preparation_and_readback_verify_same_three_assets(self):
+        issue = runpy.run_path(str(TOOLS / "issue-release.py"))
+        issuer = self.root / "issuer"
+        issue["initialize"](issuer, 103)
+        private, public = self.root / "fixture.pem", self.root / "fixture.pub"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", private], check=True)
+        subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        real = subprocess.run
+
+        def build(args, **opts):
+            if args[0] != "bash":
+                return real(args, **opts)
+            self.assertEqual(args[1:4], [TOOLS / "verify-release", commit, "arm64"])
+            directory, serial = args[4:]
+            directory.mkdir()
+            self.bundle("arm64", directory / f"wd-{serial}-{commit[:12]}.tar.xz", handoff=True)
+
+        with patch.object(subprocess, "check_output", return_value=commit + "\n"):
+            with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(2, "verify-release")):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    issue["prepare"](issuer, "candidate", private, 14)
+            with patch.object(subprocess, "run", build):
+                issue["prepare"](issuer, "candidate", private, 14)
+        tag = f"wd-105-{commit[:12]}"
+        assets = issuer / tag / "assets"
+        self.assertEqual({p.name for p in assets.iterdir()}, {f"{tag}.tar.xz", "release.json", "release.sig"})
+        issue["verify"](assets, public)
+        archive = assets / f"{tag}.tar.xz"
+        with archive.open("ab") as file:
+            file.write(b"changed after upload")
+        with self.assertRaisesRegex(SystemExit, "does not match"):
+            issue["verify"](assets, public)
 
 
 if __name__ == "__main__":

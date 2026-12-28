@@ -28,11 +28,12 @@ OPTIONAL |= {"platform/armada/" + f for f in ("wdeck-update.py", "install-armada
 OPTIONAL |= {"bin/wdeck-rar-recovery", "licenses/UnRAR-rs.txt"}
 OPTIONAL |= {"bin/wdeck-network-transfer", "licenses/curl.txt", "licenses/OpenSSL.txt", "licenses/zlib.txt"}
 ARM_OLED = {"platform/armada/armada-oled"}
+ARM_HANDOFF = {"platform/armada/" + name for name in ("core-handoff.py", "core-supervisor.py")}
 TARGETS = {"aarch64": "armada-aarch64", "x86_64": "gamescope-x86_64"}
 ELF_MACHINES = {"aarch64": 183, "x86_64": 62}
 ARM_ONLY = ARM_OLED | {"platform/armada/" + name for name in ("arm", "entry", "enter", "startup", "buttons.py")}
 X86_ONLY = {"platform/armada/" + name for name in ("ally.py", "ally.json", "compositor.py", "linux-entry.py", "wdeck-login", "wdeck.desktop")}
-ALLOWED = FILES | OPTIONAL | X86_ONLY | ARM_OLED
+ALLOWED = FILES | OPTIONAL | X86_ONLY | ARM_OLED | ARM_HANDOFF
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
 SHELL_COMMANDS = {"arm", "entry", "enter", "supervise", "startup", "wdeck-login"}
 EXECUTABLES = ARM_OLED | {name for name in ALLOWED if name.startswith("bin/") or Path(name).name in SHELL_COMMANDS}
@@ -45,7 +46,7 @@ def check(condition, reason):
 
 def required_files(target):
     check(target in TARGETS.values(), "unsupported build target")
-    return (FILES | OPTIONAL | ARM_OLED) if target == TARGETS["aarch64"] else ALLOWED - ARM_ONLY
+    return (FILES | OPTIONAL | ARM_OLED) if target == TARGETS["aarch64"] else ALLOWED - ARM_ONLY - ARM_HANDOFF
 
 def compatible(installed, marker, machine):
     check(machine in TARGETS, "unsupported machine")
@@ -56,6 +57,8 @@ def compatible(installed, marker, machine):
         target = TARGETS[machine]
         check(marker == (target + "\n").encode(), "unexpected build target")
         expected = required_files(target)
+        if machine == "aarch64" and installed & ARM_HANDOFF:
+            expected |= ARM_HANDOFF
         check(installed == expected or machine == "aarch64" and installed == expected - ARM_OLED,
               "incomplete or mixed platform release")
 
@@ -144,7 +147,7 @@ def verify_scripts(root, installed):
     for name in SHELL_COMMANDS | {"controller.sh"}:
         if "platform/armada/" + name in installed:
             subprocess.run(["/usr/bin/bash", "-n", root/"platform/armada"/name], check=True, timeout=8)
-    for name in ARM_OLED & installed:
+    for name in (ARM_OLED | ARM_HANDOFF) & installed:
         compile((root / name).read_bytes(), name, "exec", dont_inherit=True)
 
 def sync_dir(path):
@@ -369,6 +372,8 @@ def main():
     current = base / "current"
     with os.fdopen(os.open(base/"install.lock", os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW, 0o600), "r+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if any(os.path.lexists(base / name) for name in ("update-state.json", "update-trust.json")):
+            raise SystemExit("Use the signed update tool to install or withdraw a registered release")
         check(current.is_symlink() or not current.exists(), "current is not a symlink")
         if opt.archive:
             check(not final.exists() and not final.is_symlink(), "release already exists")

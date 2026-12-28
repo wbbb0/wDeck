@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Produce a signed, short-lived wDeck release index for a private channel.
+"""Produce a signed, short-lived wDeck release index.
 
 The release key belongs to the publisher. Nothing is generated or uploaded here.
 """

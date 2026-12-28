@@ -112,6 +112,53 @@ impl WindowInfo {
     }
 }
 
+/// The display actor consumes this request after verifying the window identity.
+/// Sharing the result with the caller does not grant any window authority.
+#[derive(Clone)]
+pub struct CheckedClose(std::sync::Arc<CloseCheck>);
+
+struct CloseCheck {
+    authorized: Box<dyn Fn() -> bool + Send + Sync>,
+    result: std::sync::OnceLock<bool>,
+}
+
+impl CheckedClose {
+    pub fn new(authorized: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(CloseCheck {
+            authorized: Box::new(authorized),
+            result: std::sync::OnceLock::new(),
+        }))
+    }
+
+    pub fn result(&self) -> Option<bool> {
+        self.0.result.get().copied()
+    }
+
+    fn check(&self) -> bool {
+        self.result().is_none() && (self.0.authorized)()
+    }
+
+    fn complete(&self, sent: bool) {
+        let _ = self.0.result.set(sent);
+    }
+}
+
+impl std::fmt::Debug for CheckedClose {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckedClose")
+            .field("result", &self.result())
+            .finish()
+    }
+}
+
+impl PartialEq for CheckedClose {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CheckedClose {}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
     Focus {
@@ -130,6 +177,13 @@ pub enum Command {
         window: u32,
         pid: u32,
         start_time: u64,
+    },
+    CheckedClose {
+        generation: u64,
+        window: u32,
+        pid: u32,
+        start_time: u64,
+        request: CheckedClose,
     },
     /// Allow verified native popup menus during this keyboard/mouse lease.
     FollowMenus {
@@ -175,6 +229,18 @@ pub struct Platform {
 /// send WM_DELETE to the compositor itself as a fallback.
 #[cfg(unix)]
 pub fn close_inner_window(display: &str, owners: &[(u32, u64)]) -> Result<(), String> {
+    close_inner(display, owners, false)
+}
+
+/// A switch may only request closure of a normal game window. An already
+/// pending modal remains intact for the user to resolve in the game.
+#[cfg(unix)]
+pub fn close_inner_window_for_switch(display: &str, owners: &[(u32, u64)]) -> Result<(), String> {
+    close_inner(display, owners, true)
+}
+
+#[cfg(unix)]
+fn close_inner(display: &str, owners: &[(u32, u64)], switch: bool) -> Result<(), String> {
     if !display.strip_prefix(':').is_some_and(|id| {
         !id.is_empty()
             && id.len() <= 12
@@ -189,13 +255,17 @@ pub fn close_inner_window(display: &str, owners: &[(u32, u64)]) -> Result<(), St
     let mut inner = x11::Display::connect(Some(display))?;
     let windows = inner.scan()?.ok_or("no nested windows")?;
     let focused = inner.keyboard_focus()?;
-    let mut owned = windows.iter().filter(|w| {
+    let owned = windows.iter().filter(|w| {
         w.mapped
             && !w.overlay
             && w.pid_verified
             && w.start_time
                 .is_some_and(|start| owners.contains(&(w.pid, start)))
     });
+    if switch && owned.clone().any(WindowInfo::dialog) {
+        return Err("nested window has an application dialog".into());
+    }
+    let mut owned = owned;
     let picked = if let Some(id) = focused {
         owned.find(|w| w.window == id)
     } else {

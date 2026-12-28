@@ -390,9 +390,18 @@ pub(crate) fn verify_native_game_activity(
     processes: &std::collections::BTreeMap<u32, crate::process::Process>,
     client: Option<crate::ProcessIdentity>,
 ) -> Result<()> {
+    verify_native_game_activity_except(processes, client, &[])
+}
+
+fn verify_native_game_activity_except(
+    processes: &std::collections::BTreeMap<u32, crate::process::Process>,
+    client: Option<crate::ProcessIdentity>,
+    planned_members: &[crate::ProcessIdentity],
+) -> Result<()> {
     let game = processes.values().any(|process| {
         !process.dead()
             && Some(process.identity) != client
+            && !planned_members.contains(&process.identity)
             && crate::process::environment(process).is_some_and(|env| {
                 let is_uuid = |key| {
                     env.get(key)
@@ -422,6 +431,30 @@ pub(crate) fn verify_native_game_activity(
     } else {
         Ok(())
     }
+}
+
+/// Read-only switch preflight. Exemptions describe exact game members and
+/// manifest IDs already covered by a plan. They confer no lifetime authority.
+pub fn verify_switch_steam(
+    lease: Option<&crate::SteamClientLease>,
+    planned_apps: &[u32],
+    planned_members: &[crate::ProcessIdentity],
+) -> Result<()> {
+    let processes = crate::process::snapshot()?;
+    let Some(lease) = lease else {
+        return login_allowed(&discover_for_session(false), &processes);
+    };
+    let mut clients = processes
+        .values()
+        .filter(|p| crate::steam::main_candidate(p));
+    if clients.next().is_none_or(|p| p.identity != lease.client)
+        || clients.next().is_some()
+        || steam_root_state().ready() != Some(&lease.root)
+    {
+        return Err(LauncherError::SteamExternalClient);
+    }
+    verify_native_game_activity_except(&processes, Some(lease.client), planned_members)?;
+    crate::steam::verify_idle_except(lease.root.path(), planned_apps)
 }
 
 pub(crate) fn native_client_binary(root: &SteamRoot, executable: Option<&Path>) -> bool {

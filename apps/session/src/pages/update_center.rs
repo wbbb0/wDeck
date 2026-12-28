@@ -154,6 +154,7 @@ impl Core {
                 Screen::Confirm(_)
                     | Screen::RestartSteam
                     | Screen::Reboot(_)
+                    | Screen::SwitchCore
                     | Screen::PrepareFrontend(_)
                     | Screen::BananaInstall(_)
                     | Screen::BananaPrepare(_)
@@ -177,6 +178,9 @@ impl Core {
                 Screen::Banana(Some(install), uuid::Uuid::new_v4())
             }
         };
+        if screen == Screen::Frontend && self.frontend_pending().is_some() {
+            self.schedule_switch_link();
+        }
         if current == Some(View::Updates(screen.clone())) {
             return self.render_page(UPDATES);
         }
@@ -495,7 +499,7 @@ impl Core {
         page
     }
 
-    fn frontend_pending(&self) -> Option<&str> {
+    pub(super) fn frontend_pending(&self) -> Option<&str> {
         let f = &self.updater.frontend;
         let running = f.running()?;
         let selected = f.status.as_ref()?.selected.as_str();
@@ -509,16 +513,24 @@ impl Core {
         } else if let Some(version) = self.frontend_pending() {
             page.push(row("frontend.selected", "下次启动 wDeck 生效", version));
             page.push(
-                Field::new("frontend.reboot", "重启设备")
+                Field::new("frontend.switch", "现在切换")
                     .action()
                     .primary()
-                    .unavailable_if(self.updater.unverified_deployment(), REBOOT_UNVERIFIED),
+                    .unavailable_if(!self.switching.supported(), "下次进入 wDeck 生效"),
             );
         } else if let Some(offer) = f.offer(false) {
+            let timing = if self.switching.supported() {
+                "下次启动生效。安装后可立即切换"
+            } else {
+                "下次进入 wDeck 生效"
+            };
             let note = offer.bytes.map_or_else(
-                || "下次启动生效".into(),
-                |bytes| format!("下载 {} · 下次启动生效", amount(bytes)),
+                || timing.into(),
+                |bytes| format!("下载 {} · {timing}", amount(bytes)),
             );
+            if let Some(notes) = f.status.as_ref().and_then(|s| s.notes.as_deref()) {
+                page.push(Field::new("frontend.notes", "更新说明").note(notes));
+            }
             page.push(
                 Field::new("frontend.install", "更新 wDeck")
                     .action()
@@ -686,9 +698,6 @@ impl Core {
                     .filter(|l| l.pending.is_some() || l.rollback)?;
                 Some(Reboot::Armada(Box::new(local.clone())))
             }
-            "frontend.reboot" if !u.frontend.busy() => self
-                .frontend_pending()
-                .map(|v| Reboot::Frontend(v.to_owned())),
             _ => None,
         }
     }
@@ -696,7 +705,6 @@ impl Core {
     fn reboot_key(reboot: &Reboot) -> &'static str {
         match reboot {
             Reboot::Armada(_) => "armada.reboot",
-            Reboot::Frontend(_) => "frontend.reboot",
         }
     }
 
@@ -719,6 +727,14 @@ impl Core {
             Screen::ArmadaAdvanced => self.armada_advanced(),
             Screen::Steam => self.steam_page(),
             Screen::Frontend => self.frontend_page(),
+            Screen::FrontendNotes => {
+                let mut page = Page::new("updates.frontend.notes", "wDeck 更新说明").style(Style::Reader);
+                let status = u.frontend.status.as_ref();
+                page.note = status.and_then(|s| s.candidate.clone()).unwrap_or_default();
+                page.body = status.and_then(|s| s.notes.clone()).unwrap_or_else(|| "当前版本说明已变化，请返回重新检查".into());
+                page
+            }
+            Screen::SwitchCore => self.core_switch_page(),
             Screen::FrontendAdvanced => self.frontend_advanced(),
             Screen::Banana(game, _) => self.banana_page(*game),
             Screen::BananaAdvanced => self.banana_advanced(),
@@ -786,17 +802,23 @@ impl Core {
         }
     }
     fn submit_frontend(&mut self, proposal: &crate::updater::frontend::Proposal) -> bool {
-        let Some(seat) = self
-            .monitor
-            .seat
-            .power_seat()
-            .filter(|_| self.frontend_available())
-        else {
-            self.inform(UPDATE_BUSY);
+        let Some(seat) = self.monitor.seat.power_seat().filter(|_| {
+            self.frontend_available()
+                && (proposal.action != updater::frontend::Action::Rollback
+                    || self.tasks.groups.is_empty())
+        }) else {
+            self.inform(if proposal.action == updater::frontend::Action::Install {
+                "请等待启动、备份或系统任务完成"
+            } else {
+                UPDATE_BUSY
+            });
             return false;
         };
         self.updater.frontend.submit(proposal, seat);
-        true
+        if self.updater.frontend.installing() {
+            self.remember_install_page();
+        }
+        self.updater.frontend.writing()
     }
 
     pub(super) fn update_field(
@@ -819,6 +841,12 @@ impl Core {
             return if key == "cancel" { self.pop(r) } else { Ok(()) };
         }
         match (screen, key) {
+            (Screen::SwitchCore, "cancel") => return self.dismiss_core_switch(),
+            (Screen::SwitchCore, "yes") => return self.confirm_core_switch(),
+            (Screen::Hub | Screen::Frontend, "frontend.switch") => return self.open_core_switch(),
+            (Screen::Hub | Screen::Frontend, "frontend.notes") => {
+                return self.push(r, View::Updates(Screen::FrontendNotes));
+            }
             (_, "cancel") => return self.pop(r),
             (Screen::Hub, "updates.banana") => {
                 return self.push(r, View::Updates(Screen::Banana(None, uuid::Uuid::new_v4())));
@@ -925,8 +953,7 @@ impl Core {
                     self.updater.client_probe(&self.paths.home, Request::Check);
                 }
             }
-            (Screen::Hub | Screen::Armada, "armada.reboot")
-            | (Screen::Hub | Screen::Frontend, "frontend.reboot") => {
+            (Screen::Hub | Screen::Armada, "armada.reboot") => {
                 if let Some(reboot) = self.reboot_offer(key) {
                     return self.push(r, View::Updates(Screen::Reboot(reboot)));
                 }

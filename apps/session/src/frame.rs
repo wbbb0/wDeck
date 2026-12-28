@@ -226,7 +226,7 @@ impl Core {
     }
 
     pub(super) fn release_frame_output(&mut self) -> Result<()> {
-        let controls_ready = self.monitor.controls_ready();
+        let controls_ready = self.monitor.controls_ready() && !self.switching.restore_pending;
         let Some(plan) = &mut self.monitor.frame else {
             return Ok(());
         };

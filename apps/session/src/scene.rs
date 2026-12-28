@@ -5,6 +5,9 @@ use wdeck_input::{
     HomeAction, InputErrorKind, Navigation, OutputLoss, Preset, Target as ReceiverTarget,
 };
 
+mod routes;
+pub(crate) use routes::Routes;
+
 fn navigation(action: Navigation) -> Nav {
     use Navigation::*;
     match action {
@@ -292,7 +295,6 @@ impl focus::OutputPreparation {
         layouts: &wdeck_layouts::Layouts,
         installation: Option<&str>,
         preset: Preset,
-        keyboard_capture: Option<u64>,
     ) -> Input {
         monitor
             .route
@@ -301,7 +303,7 @@ impl focus::OutputPreparation {
         Input::ConfirmFocus {
             generation: self.input_epoch,
             seat_sequence: monitor.seat.active_sequence(),
-            keyboard_capture,
+            keyboard_capture: None,
             target: if self.target.role.is_some() {
                 ReceiverTarget::Ui { window }
             } else {
@@ -1090,13 +1092,13 @@ impl Core {
                         })?;
                     }
                     let keyboard_capture = self.reserve_keyboard_return();
-                    let command = output.confirm(
-                        &mut self.monitor,
-                        &self.layouts,
-                        id,
-                        preset,
+                    let command = output.confirm(&mut self.monitor, &self.layouts, id, preset);
+                    let routes = self.monitor.pad_routes.publish(
+                        output.input_epoch,
+                        output.target.role,
                         keyboard_capture,
                     );
+                    self.send_input(routes)?;
                     self.send_input(command)?;
                 }
             }
@@ -1301,8 +1303,7 @@ impl Core {
                     | InputEvent::System { .. }
                     | InputEvent::MappedSystem { .. }
                     | InputEvent::QuickAccess { .. }
-                    | InputEvent::Navigate { .. }
-                    | InputEvent::KeyboardPad { .. }
+                    | InputEvent::Routed { .. }
                     | InputEvent::BottomEditorContact { .. }
                     | InputEvent::BottomEditorKey { .. }
             )
@@ -1388,55 +1389,19 @@ impl Core {
                     }
                 }
             }
-            InputEvent::Navigate {
+            InputEvent::Routed {
                 generation,
-                action: Navigation::Back,
-                pressed: true,
-            } if generation == self.focus.epoch && self.monitor.motion.closing(generation) => {
-                if let Some(role) = self.focus.active().and_then(|owner| owner.role) {
-                    self.reverse_exit(role)?;
-                }
-            }
-            InputEvent::Navigate {
-                generation,
-                action: Navigation::Back,
-                pressed: true,
-            } if self.focus.valid(generation, Role::Home) && self.waiting_launch().is_some() => {
-                if !self.control.idle.input_blocked() {
-                    self.dismiss_launch_card();
-                }
-            }
-            InputEvent::Navigate {
-                generation,
+                owner,
                 action,
-                pressed: true,
-            } if generation == self.focus.epoch && !self.monitor.motion.closing(generation) => {
-                if let Some(role) = self.focus.active().and_then(|a| a.role) {
-                    let nav = match action {
-                        Navigation::Select if role == Role::Files => Nav::Close,
-                        Navigation::Select if matches!(role, Role::Import | Role::Home) => {
-                            Nav::Select
-                        }
-                        Navigation::Select | Navigation::RightTrigger => return Ok(()),
-                        _ => navigation(action),
-                    };
-                    self.trace("nav");
-                    self.emit_page(role, Event::Navigate(nav));
-                }
-            }
-            InputEvent::KeyboardPad {
-                generation,
-                token,
-                action,
-                pressed,
+                phase,
             } => {
-                self.keyboard_pad(generation, token, navigation(action), pressed)?;
+                self.route_navigation(generation, owner, action, phase)?;
             }
-            InputEvent::KeyboardCaptureReady { generation, token } if seat_active => {
-                self.keyboard_ready(generation, token)?;
-            }
-            InputEvent::KeyboardPadReset { generation, token } => {
-                self.keyboard_reset(generation, token)?;
+            InputEvent::RoutesReady {
+                generation,
+                revision,
+            } if seat_active => {
+                self.apply_route_receipt(generation, revision)?;
             }
             InputEvent::BottomEditorContact {
                 generation,
@@ -1959,7 +1924,7 @@ mod tests {
             let output = focus.ack_window(compositor, 42).unwrap();
             if let Some(preset) = preset {
                 let mode = preset.mode;
-                let command = output.confirm(&mut monitor, &layouts, Some(&task), preset, None);
+                let command = output.confirm(&mut monitor, &layouts, Some(&task), preset);
                 assert!(matches!(command, Input::ConfirmFocus {
                     generation, target: ReceiverTarget::Game { window: 42 }, ..
                 } if generation == epoch));

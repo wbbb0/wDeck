@@ -121,11 +121,12 @@ impl Core {
         {
             return Ok(());
         }
+        let old = routes.capture.and_then(|g| routes.controller_target(g.id));
         let token = routes.reserve(target);
-        self.send_input(Input::KeyboardCapture {
-            generation: self.focus.epoch,
-            token,
-        })
+        if let Some(to) = old {
+            self.emit_page(to.role, Event::KeyboardReset { token: to.token });
+        }
+        self.refresh_pad_routes((token != 0).then_some(token))
     }
 
     pub(in crate::osk) fn claim_overlay(&mut self) -> Result<bool> {
@@ -196,10 +197,7 @@ impl Core {
         {
             // Fn+Up must not reopen the keyboard over a modal, nor leave
             // the input worker waiting for a capture until its timeout.
-            return self.send_input(Input::KeyboardCapture {
-                generation: self.focus.epoch,
-                token: 0,
-            });
+            return self.refresh_pad_routes(None);
         }
         if self.control.keyboard.busy() {
             return self.hide_keyboard();
@@ -253,6 +251,12 @@ impl Core {
         }
         Ok(())
     }
+    pub(crate) fn cancel_keyboard_press(&self, id: u64) {
+        if let Some(to) = self.control.keyboard.routing.controller_target(id) {
+            self.emit_page(to.role, Event::KeyboardReset { token: to.token });
+        }
+    }
+
     pub(crate) fn keyboard_reset(&mut self, generation: u64, id: u64) -> Result<()> {
         if generation != self.focus.epoch {
             return Ok(());
@@ -401,10 +405,7 @@ impl Core {
                 .opening_since
                 .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(4))
         }) {
-            self.send_input(Input::KeyboardCapture {
-                generation: self.focus.epoch,
-                token: 0,
-            })?;
+            self.refresh_pad_routes(None)?;
             self.keyboard_reset(self.focus.epoch, grant.id)?;
             self.inform("键盘未就绪，请重试");
             return Ok(());
@@ -475,8 +476,9 @@ impl Core {
             return Ok(());
         }
         if self.control.keyboard.routing.external_key(id) {
-            return self.send_input(Input::TouchKey {
+            return self.send_input(Input::RoutedKey {
                 generation,
+                revision: self.monitor.pad_routes.revision(),
                 key,
                 ctrl,
                 alt,

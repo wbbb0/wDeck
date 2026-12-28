@@ -475,10 +475,16 @@ impl Panel {
     pub(crate) fn focused_button(&self) -> Option<Nav> {
         self.button
     }
-    pub(crate) fn has_footer_actions(&self) -> bool {
-        self.footer
-            .iter()
-            .any(|f| f.footer.is_some_and(|a| a.show_hint))
+    // Ordinary Back stays bound without a sidebar prompt. Menus present
+    // paired cancel/confirm actions here, other dialogs use their own buttons.
+    pub(crate) fn sidebar_hint(&self, nav: Nav) -> bool {
+        nav != Nav::B || self.page.style == Style::Menu && self.footer(Nav::Y).is_some()
+    }
+    pub(crate) fn has_sidebar_footer_actions(&self) -> bool {
+        self.footer.iter().any(|f| {
+            f.footer
+                .is_some_and(|a| a.show_hint && self.sidebar_hint(a.nav))
+        })
     }
     pub(crate) fn footer(&self, nav: Nav) -> Option<(&Field, Emphasis)> {
         let mut fields = self.footer.iter().filter_map(|field| {
@@ -995,6 +1001,23 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_hides_plain_back_but_keeps_the_command_and_paired_confirmation() {
+        let mut menu = Page::new("wireless", "").style(Style::Menu);
+        menu.push(Field::new("close", "返回").cancel());
+        let mut panel = Panel::new(menu.clone());
+        assert!(!panel.has_sidebar_footer_actions());
+        assert!(!panel.sidebar_hint(Nav::B));
+        assert_eq!(
+            panel.footer_command(Nav::B, Instant::now(), false),
+            Some((menu.revision, "close".into()))
+        );
+        menu.push(Field::new("apply", "确认").confirm(Emphasis::Warning));
+        panel.replace(menu);
+        assert!(panel.sidebar_hint(Nav::B));
+        assert!(panel.has_sidebar_footer_actions());
+    }
+
+    #[test]
     fn footer_commands_are_not_rows_and_survive_picker_round_trip() {
         let mut page = Page::new("draft", "导入").style(Style::Wizard);
         page.revision = 7;
@@ -1009,7 +1032,7 @@ mod tests {
         ]);
         let mut p = Panel::new(page);
         assert_eq!(p.page.fields.len(), 3);
-        assert!(p.has_footer_actions());
+        assert!(p.has_sidebar_footer_actions());
         assert!(!p.locate("next") && !p.locate("prev"));
         assert!(p.step(Nav::Right));
         assert!(p.step(Nav::Down));

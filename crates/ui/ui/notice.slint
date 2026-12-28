@@ -11,7 +11,7 @@ export component NoticeContent inherits Rectangle {
     private property <length> inset:(13 + 19*prompt)*Palette.u;
     private property <length> text-width:max(1px,self.width - inset - (13 + 45*prompt)*Palette.u);
     clip:true;
-    background:Palette.raised;
+    background:expanded ? Palette.raised.mix(Palette.paper,prompt*100%) : Palette.raised;
     if selected || hovered : Rectangle {background:Palette.pick;opacity:1 - root.prompt;}
     border-radius:14*Palette.u*prompt;
     border-width:prompt*1px;border-color:Palette.line;
@@ -59,10 +59,9 @@ export component NoticeContent inherits Rectangle {
 // only variable-height part of a feed, independent of its history length.
 export component NoticeBody inherits Rectangle {
     in property <string> content;
-    // Fade the colors directly. A long body does not need a translucent
-    // off-screen layer the size of the entire paragraph.
+    // Leave the sheet visible behind the text. Fade the ink directly so
+    // a long paragraph does not need a translucent off-screen layer.
     in property <float> reveal:1;
-    background:Palette.raised.with-alpha(reveal);
     height:content=="" ? 0px : paragraph.height + 20*Palette.u;
     paragraph:=Text {
         x:13*Palette.u;y:3*Palette.u;width:max(1px,parent.width - 2*self.x);

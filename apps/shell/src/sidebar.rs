@@ -120,6 +120,17 @@ impl wdeck_ui::Application for Sidebar {
             c.w.set_shelf_tabs(model(tabs.collect()));
         }
         c.w.set_tab(self.tab.index() as i32);
+        // Panel has already restored a surviving row and split off shortcuts.
+        // A hidden header while reading is still a row. A tab switch can also
+        // leave the previous (empty) sheet on screen until the reply arrives.
+        if c.w.get_sidebar_focus() == SidebarFocus::Content
+            && c.remote.as_ref().is_some_and(|panel| {
+                panel.page.fields.is_empty()
+                    && panel.page.id.strip_prefix("rail.") == Some(self.tab.id())
+            })
+        {
+            c.w.set_sidebar_focus(SidebarFocus::Tab);
+        }
         // A card can have two independent actions. Keep the same footer
         // height when crossing grid cells or moving to its inner list.
         if c.w.get_floating_reader() {
@@ -144,15 +155,9 @@ impl wdeck_ui::Application for Sidebar {
                 Some(f) if !f.details.is_empty() => &[(Nav::A, "展开")],
                 Some(f) if matches!(f.control, Control::Range { .. }) => &[(Nav::A, "调整")],
                 Some(f) if matches!(f.control, Control::Toggle(_)) => &[(Nav::A, "切换")],
-                _ => &[(Nav::B, "关闭")],
+                _ => &[],
             };
             hints(&c.w, actions);
-        } else if c
-            .remote
-            .as_ref()
-            .is_some_and(|p| !p.page.shelf_root() && !p.page.dialog())
-        {
-            hints(&c.w, &[(Nav::B, "返回")]);
         } else {
             hints(&c.w, &[]);
         }

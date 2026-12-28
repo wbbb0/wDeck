@@ -855,6 +855,7 @@ fn drain(
                     | InputEvent::KeyboardPadReset { .. }
                     | InputEvent::DeviceAdded(_)
                     | InputEvent::DeviceRemoved { .. }
+                    | InputEvent::ObservationLost(_)
                     | InputEvent::Error { .. }
                     | InputEvent::GamepadState { state: PadState::Neutral | PadState::FunctionLayer | PadState::WaitingRelease, .. }
                     // The backlight handshake is independent of the current

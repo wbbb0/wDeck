@@ -176,6 +176,7 @@ pub enum Phase {
     Thaw,
     Compositor,
     Output,
+    Preparing,
     /// Render the candidate with its own page context, without granting input.
     Present,
     Frame,
@@ -240,8 +241,23 @@ impl Focus {
         }
         scene.owner().role
     }
+    // Page updates follow the candidate after its Activation, including while
+    // the compositor rechecks the output. They never grant action authority.
+    fn displayed_scene(&self) -> Option<&Scene> {
+        match self.phase {
+            Phase::Present | Phase::Frame | Phase::Output | Phase::Verify => self.target.as_ref(),
+            _ if self.confirmed => self.current.as_ref(),
+            _ => None,
+        }
+    }
+    pub fn displayed_base(&self) -> Option<&Target> {
+        self.displayed_scene().map(|scene| &scene.base)
+    }
+    pub fn displayed_page(&self) -> Option<Target> {
+        self.displayed_scene().map(Scene::owner)
+    }
     pub fn page_host(&self, role: Role) -> Role {
-        if role == Role::Shell && self.nested_sidebar() {
+        if role == Role::Shell && self.displayed_scene().is_some_and(Scene::sidebar_over_switcher) {
             Role::Switcher
         } else {
             role
@@ -425,7 +441,9 @@ impl Focus {
     }
     pub fn scene_to_validate(&self) -> Option<&Scene> {
         match self.phase {
-            Phase::Output | Phase::Present | Phase::Frame | Phase::Verify => self.target.as_ref(),
+            Phase::Preparing | Phase::Output | Phase::Present | Phase::Frame | Phase::Verify => {
+                self.target.as_ref()
+            }
             Phase::Idle if self.confirmed => self.current.as_ref(),
             _ => None,
         }
@@ -699,6 +717,35 @@ mod tests {
         assert_eq!(focus_state.page_host(Role::Shell), Role::Shell);
         assert_eq!(focus_state.history, history);
     }
+    #[test]
+    fn pending_page_refresh_does_not_authorize_a_candidate() {
+        let mut f = Focus::default();
+        focus(&mut f, scene("home", 1));
+        let mut next = scene("import:next", 2);
+        next.base.role = Some(Role::Import);
+        f.request(next.clone());
+        assert!(f.displayed_page().is_none());
+        f.phase = Phase::Preparing;
+        assert!(f.displayed_page().is_none());
+        for phase in [Phase::Frame, Phase::Output, Phase::Verify] {
+            f.phase = phase;
+            assert_eq!(f.displayed_page(), Some(next.owner()));
+            assert!(f.active().is_none());
+            assert!(!f.valid(f.epoch, Role::Import));
+            assert!(f.page_receiver(f.epoch, Role::Import).is_none());
+            assert_eq!(f.base().unwrap().task, "home");
+        }
+        next.layer = Some(Layer::new(Role::Switcher, 77, false));
+        f.request(next.with_sidebar(true).unwrap());
+        for phase in [Phase::Frame, Phase::Output, Phase::Verify] {
+            f.phase = phase;
+            assert_eq!(f.page_host(Role::Shell), Role::Switcher);
+            assert_eq!(f.displayed_page().unwrap().role, Some(Role::Shell));
+            assert!(f.page_receiver(f.epoch, Role::Switcher).is_none());
+            assert!(!f.valid(f.epoch, Role::Shell));
+        }
+    }
+
     #[test]
     fn stale_generation_and_history() {
         let mut f = Focus::default();

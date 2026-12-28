@@ -425,7 +425,7 @@ impl Core {
         Ok(())
     }
 
-    fn send_x(&self, x: Display) -> Result<()> {
+    pub(super) fn send_x(&self, x: Display) -> Result<()> {
         self.services
             .display
             .send(x)
@@ -447,11 +447,15 @@ impl Core {
     }
     /// Resolve the application under overlays, never the selected task card.
     pub(crate) fn focused_install(&self) -> Option<(&str, &db::Record)> {
-        let base = self.focus.base()?;
-        if !self.focus.confirmed
-            || base.role.is_some()
-            || !owns_target(&self.ui, &self.tasks, base, &self.tasks.windows)
-        {
+        if !self.focus.confirmed {
+            return None;
+        }
+        self.displayed_install()
+    }
+    /// Read-only identity for sidebar presentation while the seat is gated.
+    pub(crate) fn displayed_install(&self) -> Option<(&str, &db::Record)> {
+        let base = self.focus.displayed_base()?;
+        if base.role.is_some() || !owns_target(&self.ui, &self.tasks, base, &self.tasks.windows) {
             return None;
         }
         let id = self.tasks.install(&base.task)?;

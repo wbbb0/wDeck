@@ -731,7 +731,8 @@ impl Core {
         self.idle_tick()?;
         self.refresh_game_input()?;
         self.release_unused_importer();
-        for (role, epoch) in self.ui.slow() {
+        let drawing = self.monitor.frame.as_ref().and_then(frame::Plan::drawing);
+        for (role, epoch) in self.ui.slow(drawing) {
             self.lost(role, epoch)?;
         }
         if let Some((role, _, _, at)) = self.waiting.clone() {
@@ -859,14 +860,7 @@ impl Core {
             let pause_due = self.pause.timer.as_ref().unwrap_or(&never);
             let preview = self.monitor.preview_timer.as_ref().unwrap_or(&never);
             let launched = self.monitor.launch_timer.as_ref().unwrap_or(&never);
-            // An animation timeout is not a first-frame acknowledgement.
-            let motion = self
-                .monitor
-                .motion
-                .timer
-                .as_ref()
-                .filter(|_| self.monitor.frame.is_none())
-                .unwrap_or(&never);
+            let motion = self.monitor.motion.timer.as_ref().unwrap_or(&never);
             let keyboard = self.control.keyboard.events();
             let keyboard_exit = self.control.keyboard.exit.as_ref().unwrap_or(&never);
             crossbeam_channel::select! {

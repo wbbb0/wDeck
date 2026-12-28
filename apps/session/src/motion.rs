@@ -191,15 +191,27 @@ impl Motion {
                 .as_ref()
                 .is_some_and(|e| e.generation == generation && e.role == role)
     }
-    fn start(&mut self, exit: Exit) -> u64 {
+    fn stage(&mut self, exit: Exit) -> u64 {
         self.serial = self.serial.wrapping_add(1).max(1);
+        self.timer = None;
+        self.exit = Some(exit);
+        self.serial
+    }
+    fn start(&mut self, exit: Exit) -> u64 {
+        let generation = exit.generation;
+        let token = self.stage(exit);
+        self.arm(generation);
+        token
+    }
+    pub(super) fn arm(&mut self, generation: u64) {
+        let Some(exit) = self.exit.as_ref().filter(|exit| exit.generation == generation) else {
+            return;
+        };
         let timeout = match exit.step {
             ExitStep::Depart => Duration::from_millis(500),
             _ => Duration::from_millis(250),
         };
-        self.exit = Some(exit);
-        self.timer = Some(crossbeam_channel::after(timeout));
-        self.serial
+        self.timer.get_or_insert_with(|| crossbeam_channel::after(timeout));
     }
     fn finish(&mut self, epoch: u64, role: Option<Role>) -> Option<Exit> {
         self.timer = None;
@@ -355,7 +367,12 @@ impl Core {
         let destination = exit.destination.clone();
         let direction = exit.direction;
         let visual = exit.visual.clone();
-        let token = self.monitor.motion.start(exit);
+        // The candidate cannot submit TransitionDone until CommitFrame.
+        let token = if self.monitor.frame.is_some() {
+            self.monitor.motion.stage(exit)
+        } else {
+            self.monitor.motion.start(exit)
+        };
         self.emit_page(
             role,
             Event::Transition {
@@ -946,6 +963,29 @@ mod tests {
         assert!(matches!(painted.step, ExitStep::Prepared(_)));
         motion.refresh_focus(8, 9, false);
         assert!(!motion.accepts(9, Role::Switcher, first));
+        assert!(motion.timer.is_none());
+    }
+
+    #[test]
+    fn cold_switcher_timeout_is_armed_only_for_the_committed_generation() {
+        let mut motion = Motion::default();
+        let token = motion.stage(Exit {
+            generation: 8,
+            role: Role::Switcher,
+            destination: "home".into(),
+            direction: 0,
+            visual: None,
+            launch_target: None,
+            step: ExitStep::Prepared(shrink_home()),
+        });
+        assert!(motion.timer.is_none());
+        motion.arm(7);
+        assert!(motion.timer.is_none());
+        motion.arm(8);
+        assert!(motion.timer.is_some());
+        assert!(motion.accepts(8, Role::Switcher, token));
+        motion.cancel();
+        motion.arm(8);
         assert!(motion.timer.is_none());
     }
 

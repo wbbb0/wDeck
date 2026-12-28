@@ -1615,7 +1615,7 @@ impl Core {
         Ok(())
     }
     pub(super) fn refresh_import(&mut self) -> Result<()> {
-        if let Some(t) = self.focus.active().filter(|a| a.role == Some(Role::Import)) {
+        if let Some(t) = self.focus.displayed_page().filter(|a| a.role == Some(Role::Import)) {
             if !self.has_internal_editor() && !self.control.keyboard.busy() {
                 self.workflow.show_pending_failure(&t.task);
             }
@@ -1632,7 +1632,7 @@ impl Core {
         if let [Outcome::Progress(key)] = items.as_slice() {
             if self
                 .focus
-                .active()
+                .displayed_page()
                 .is_some_and(|a| a.role == Some(Role::Import) && a.task == *key)
             {
                 if let Some(header) = self.workflow.import_header(key) {

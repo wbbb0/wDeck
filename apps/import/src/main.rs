@@ -33,6 +33,12 @@ impl Wizard {
     }
 }
 impl wdeck_ui::Application for Wizard {
+    fn discard_setup(&mut self, command: &Command) {
+        if let Some(tab) = &mut self.browser {
+            tab.discard_setup(command);
+        }
+    }
+
     fn scroll(&mut self, surface: Surface, dy: f32) -> bool {
         surface == Surface::Sheet && self.browser.as_mut().is_some_and(|b| b.scroll(dy))
     }

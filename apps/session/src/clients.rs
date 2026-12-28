@@ -275,9 +275,20 @@ impl Clients {
             }
         }
     }
-    pub fn slow(&mut self) -> Vec<(Role, u64)> {
+    pub fn frame_received(&mut self, role: Role, epoch: u64) {
+        if let Some(c) = self.active.get_mut(&role).filter(|c| c.epoch == epoch) {
+            c.probe = None;
+            c.healthy = Instant::now();
+        }
+    }
+    pub fn slow(&mut self, drawing: Option<(Role, u64)>) -> Vec<(Role, u64)> {
         let mut stale = Vec::new();
         for (&role, c) in &mut self.active {
+            // A synchronous first draw cannot answer Ping. Its own bounded
+            // deadline applies only to this exact client until FrameReady.
+            if drawing == Some((role, c.epoch)) {
+                continue;
+            }
             if c.window == 0 && !c.standby {
                 if c.spawned.elapsed() > Duration::from_secs(14) {
                     stale.push((role, c.epoch));
@@ -345,6 +356,28 @@ impl Drop for Clients {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_pending_frame_can_extend_its_clients_probe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (tx, _rx) = bounded(64);
+        let mut clients = Clients::new(tx);
+        for role in [Role::Home, Role::Files] {
+            std::os::unix::fs::symlink("/bin/cat", dir.path().join(role.program()))?;
+            clients.start(dir.path(), role, &Theme::default(), &Status::default())?;
+            assert!(clients.online(role, 7));
+            clients.active.get_mut(&role).unwrap().probe =
+                Some((1, Instant::now() - Duration::from_secs(9)));
+        }
+        let home = clients.epoch(Role::Home).unwrap();
+        let files = clients.epoch(Role::Files).unwrap();
+        assert_eq!(clients.slow(Some((Role::Home, home))), vec![(Role::Files, files)]);
+        clients.frame_received(Role::Home, home + 1);
+        assert!(clients.slow(None).contains(&(Role::Home, home)));
+        clients.frame_received(Role::Home, home);
+        assert_eq!(clients.slow(None), vec![(Role::Files, files)]);
+        Ok(())
+    }
 
     #[test]
     fn planned_closes_do_not_consume_or_reset_the_crash_budget() -> Result<()> {

@@ -477,6 +477,48 @@ def browse_applied(link):
     assert event == {"Pong":90}, event
 
 
+def exercise_files_frame_setup(app, tmp):
+    with client(app, "files", tmp) as (link, window):
+        initial = read(link)["command"]["Browse"]
+        browse_reply(link, initial, [])
+        browse_applied(link)
+
+        def candidate(generation, *events):
+            target = dict(window=window, task="files", generation=generation, sidebar=False)
+            write(link, {"PrepareFrame": target})
+            frame_reply(link, "FramePrepared", target)
+            write(link, {"Activation": dict(generation=generation, active=True,
+                                             visible=True, task="files")})
+            for event in events:
+                write(link, event)
+            frame = dict(target=target, content=sum("Pick" in event for event in events))
+            write(link, {"PresentFrame": frame})
+            frame_reply(link, "FrameReady", frame)
+            write(link, {"Ping": generation})
+            assert read(link)["command"] == {"Pong": generation}, "setup escaped before commit"
+            return frame
+
+        cancelled = candidate(2, {"Pick": dict(purpose="Root", path="/tmp")})
+        write(link, {"CancelFrame": cancelled["target"]})
+        retry = candidate(3)
+        write(link, {"CommitFrame": retry})
+        request = read(link)["command"]["Browse"]
+        assert request["path"] == "/tmp"
+        browse_reply(link, request, [])
+        browse_applied(link)
+        write(link, {"Navigate": "close"})
+        assert "FinishFileTab" in read(link)["command"]
+
+        cancelled = candidate(4, {"Network": "Add"})
+        write(link, {"CancelFrame": cancelled["target"]})
+        add = candidate(5, {"Network": "Add"})
+        write(link, {"CommitFrame": add})
+        query = read(link)["command"]["Network"]["Query"]
+        assert query["query"] == "Discover" and query["password"] is None
+        write(link, {"Ping": 6})
+        assert read(link)["command"] == {"Pong": 6}, "cancelled discovery was replayed"
+
+
 def exercise_files(app, out, tmp, brand):
     with client(app, "files", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 文件管理"
@@ -3456,6 +3498,7 @@ if __name__=="__main__":
         if not args.shell_only:
             brand=exercise(home, args.out, Path(path))
             exercise_dialog(home,args.out,Path(path))
+            exercise_files_frame_setup(home.with_name("wdeck-files"), Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_file_actions(home.with_name("wdeck-files"), Path(path))
             exercise_network(home.with_name("wdeck-files"), args.out, Path(path))

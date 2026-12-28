@@ -1011,6 +1011,12 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
         managed || std::env::args().nth(1).as_deref() == Some("--preview"),
         "Use the session supervisor or supply --preview on an isolated X display"
     );
+    let recover_audio =
+        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--recover-audio"));
+    ensure!(
+        !recover_audio || !wdeck_launcher::gamescope_x86(),
+        "--recover-audio is only supported by the Armada supervisor"
+    );
     if managed && cfg!(target_arch = "x86_64") {
         handheld::verify_login()?;
     }
@@ -1023,9 +1029,8 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
         return workers::recover_main(&paths, std::env::var("WDECK_SESSION_ID")?);
     }
     if managed && !wdeck_launcher::gamescope_x86() {
-        let cleanup = std::env::args().nth(1).as_deref() == Some("--recover-audio");
         let recovered = wdeck_device::recover_interrupted_audio();
-        if cleanup {
+        if recover_audio {
             return recovered.map_err(Into::into);
         }
         if let Err(e) = recovered {

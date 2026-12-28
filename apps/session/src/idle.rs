@@ -517,8 +517,11 @@ impl State {
         self.reliable = None;
     }
 
+    fn resumed(&self, offset: Duration) -> bool {
+        offset.saturating_sub(self.suspend_offset) >= RESUME_DELTA
+    }
     fn observe_power(&mut self, plugged: Option<bool>, offset: Duration, now: Instant) -> bool {
-        let resumed = offset.saturating_sub(self.suspend_offset) >= RESUME_DELTA;
+        let resumed = self.resumed(offset);
         let changed = self.plugged != plugged || resumed;
         if resumed {
             self.accepted_sleep_until = None;
@@ -767,6 +770,9 @@ impl Core {
             self.workers.queue(Work::ReadMain);
         }
         if self.control.idle.display.gate_closed != blocked {
+            if blocked {
+                self.stop_layout_observation()?;
+            }
             self.send_input(Input::SetMainAwake(!blocked))?;
             if blocked {
                 self.discard_covered_keyboard();
@@ -783,6 +789,9 @@ impl Core {
             return Ok(());
         }
         let offset = suspend_offset();
+        if self.control.idle.resumed(offset) {
+            self.stop_layout_observation()?;
+        }
         let plugged = self.control.snapshot.power.plugged;
         if self
             .control
@@ -919,6 +928,7 @@ impl Core {
                 let generation = self.control.idle.generation.clone();
                 let expected = generation.load(Ordering::Acquire);
                 let pending = PendingSleep::new(offset);
+                self.stop_layout_observation()?;
                 if self.workers.queue(Work::AutoSleep {
                     claim: pending.claim.clone(),
                     seat,

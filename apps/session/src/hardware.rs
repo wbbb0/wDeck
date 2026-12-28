@@ -311,6 +311,7 @@ impl Core {
             return Ok(());
         }
         self.idle_activity()?;
+        self.stop_layout_observation()?;
         self.control.idle.begin_explicit_sleep();
         if self.workers.queue(Work::Sleep { lid, menu, seat }) {
             self.control.suspended_at = Some(Instant::now());

@@ -123,6 +123,9 @@ impl Core {
         }
         let old = routes.capture.and_then(|g| routes.controller_target(g.id));
         let token = routes.reserve(target);
+        if target.is_some() {
+            self.stop_layout_observation()?;
+        }
         if let Some(to) = old {
             self.emit_page(to.role, Event::KeyboardReset { token: to.token });
         }

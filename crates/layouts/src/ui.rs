@@ -6,7 +6,7 @@ use std::{
 };
 use uuid::Uuid;
 use wdeck_input::{
-    Axis, AxisCalibration, Binding, Button, DeviceInfo, InputCommand, InputEvent, Key, MouseButton,
+    Axis, AxisCalibration, Binding, Button, DeviceInfo, DeviceSample, InputCommand, InputEvent, Key, MouseButton, Observation,
     OutputMode, Preset, StickConfig, StickMode, StickSide, XboxStick,
 };
 use wdeck_protocol::{DeviceKind, Field, Page, Style};
@@ -23,6 +23,8 @@ use groups::{BindingSource, ButtonScheme, GroupSource, StickOutput};
 pub struct LayoutEffect {
     pub page: Option<Page>,
     pub commands: Vec<InputCommand>,
+    /// Session attaches its confirmed focus generation after sending any old stop.
+    pub start_observation: Option<Observation>,
     /// The caller should restore the page that opened layout management.
     pub back: bool,
     /// Recompute the effective preset for the caller's confirmed foreground installation.
@@ -277,7 +279,8 @@ pub struct Layouts {
     xbox_runs: BTreeMap<String, Uuid>,
     xbox_temporary: BTreeMap<Uuid, LayoutPatch>,
     devices: BTreeMap<u64, DeviceInfo>,
-    observed: Option<u64>,
+    observed: Option<Observation>,
+    observation_generation: u64,
     live: Live,
     sample: Sample,
 }
@@ -307,6 +310,7 @@ impl Layouts {
             xbox_temporary: BTreeMap::new(),
             devices: BTreeMap::new(),
             observed: None,
+            observation_generation: 0,
             live: Live::default(),
             sample: Sample::default(),
         }
@@ -421,10 +425,55 @@ impl Layouts {
         Ok(effect)
     }
 
+    /// Repainting a covered layout must not re-open it from its root. A
+    /// different installation or launch dialog still gets a fresh editor.
+    pub fn retained_page(&self, owner: Option<&str>, launching: bool) -> Option<Page> {
+        if owner != self.owner.as_deref() || self.launching != launching
+            || (self.draft.is_none() && !matches!(self.view, View::Devices | View::Test(_) | View::Calibration(_, _))) {
+            return None;
+        }
+        self.active.as_ref().map(|model| model.page.clone())
+    }
+
     /// A modal overlay may cover a draft, but must never leave a hardware
     /// test or calibration recording the buttons used in that overlay.
     pub fn observing_device(&self) -> bool {
         self.observed.is_some()
+    }
+
+    fn retire_observation(&mut self) -> LayoutEffect {
+        let mut effect = LayoutEffect::default();
+        if let Some(old) = self.observed.take() {
+            self.live = Live::default();
+            self.sample = Sample::default();
+            effect.commands.push(InputCommand::StopObservation(old));
+        }
+        effect
+    }
+
+    /// Covering the UI revokes sampling, not the mapping draft. Returning to the
+    /// device list requires an explicit new selection before any samples can land.
+    pub fn stop_observation(&mut self, db: &Connection) -> Result<LayoutEffect> {
+        if self.observed.is_none() {
+            return Ok(LayoutEffect::default());
+        }
+        let mut effect = self.retire_observation();
+        self.view = View::Devices;
+        effect.page = self.publish(db, false)?.page;
+        Ok(effect)
+    }
+
+    fn start_observation(&mut self, db: &Connection, device: u64) -> Result<LayoutEffect> {
+        if !self.devices.contains_key(&device) {
+            return Err(LayoutError::Missing);
+        }
+        let preset = self.preset(db, self.owner.as_deref())?;
+        self.observation_generation = self.observation_generation.checked_add(1).ok_or(LayoutError::Changed)?;
+        let mut effect = self.retire_observation();
+        self.live.preset = Some(preset);
+        self.observed = Some(Observation { device, generation: self.observation_generation });
+        effect.start_observation = self.observed;
+        Ok(effect)
     }
 
     pub fn close(&mut self) -> LayoutEffect {
@@ -434,12 +483,7 @@ impl Layouts {
         self.base = store::DESKTOP_ID.into();
         self.active = None;
         self.draft = None;
-        self.sample = Sample::default();
-        let mut effect = LayoutEffect::default();
-        if self.observed.take().is_some() {
-            effect.commands.push(InputCommand::ObserveDevice(None));
-        }
-        effect
+        self.retire_observation()
     }
 
     pub fn edit(
@@ -645,30 +689,16 @@ impl Layouts {
             }
             Action::TriggerReset => self.change_patch(|patch, _, _, _| patch.triggers = None)?,
             Action::Observe(device) => {
-                if !self.devices.contains_key(&device) {
-                    return Err(LayoutError::Missing);
-                }
-                let preset = self.preset(db, self.owner.as_deref())?;
-                self.observed = Some(device);
-                self.live = Live {
-                    preset: Some(preset),
-                    ..Live::default()
-                };
+                effect = self.start_observation(db, device)?;
                 self.view = View::Test(device);
-                effect
-                    .commands
-                    .push(InputCommand::ObserveDevice(Some(device)));
             }
             Action::Calibration(axis) => {
-                let device = self.observed.ok_or(LayoutError::Missing)?;
-                if !self
-                    .devices
-                    .get(&device)
-                    .is_some_and(|device| device.axes.contains(&axis))
-                {
+                let device = self.observed.ok_or(LayoutError::Missing)?.device;
+                if !self.devices.get(&device).is_some_and(|device| device.axes.contains(&axis)) {
                     return Err(LayoutError::Missing);
                 }
-                self.sample = Sample::default();
+                // The test page and calibration page never share queued samples.
+                effect = self.start_observation(db, device)?;
                 self.view = View::Calibration(device, axis);
             }
             Action::SampleCenter => {
@@ -695,10 +725,8 @@ impl Layouts {
                     axis,
                     calibration,
                 )?;
-                self.observed = None;
+                effect = self.retire_observation();
                 self.view = View::Devices;
-                self.sample = Sample::default();
-                effect.commands.push(InputCommand::ObserveDevice(None));
                 effect.commands.push(InputCommand::SetCalibration {
                     device,
                     axis,
@@ -745,66 +773,48 @@ impl Layouts {
             View::Custom(group, _) | View::ConfirmCustom(group) => group.back(),
             View::ConfirmXboxArrows(right) => View::Stick(*right),
             View::ConfirmPointerEdit(source, tab, _) => View::Binding(*source, *tab),
-            View::Test(_) => {
-                self.observed = None;
-                effect.commands.push(InputCommand::ObserveDevice(None));
-                View::Devices
-            }
+            View::Test(_) => return self.stop_observation(db),
             View::Calibration(device, _) => {
-                self.sample = Sample::default();
-                View::Test(*device)
+                let device = *device;
+                effect = self.start_observation(db, device)?;
+                View::Test(device)
             }
         };
         effect.page = self.publish(db, false)?.page;
         Ok(effect)
     }
 
+    fn devices_changed(&mut self, db: &Connection) -> Result<LayoutEffect> {
+        // DeviceInfo describes an input node. A sibling node can be part
+        // of the same physical controller, whose neutral state changed.
+        if self.observing_device() {
+            return self.stop_observation(db);
+        }
+        if matches!(self.view, View::Devices)
+            || (self.device == DeviceKind::Generic && matches!(self.view, View::Editor | View::EditorOptions))
+        {
+            return self.publish(db, false);
+        }
+        Ok(LayoutEffect::default())
+    }
+
     pub fn event(&mut self, db: &Connection, event: &InputEvent) -> Result<LayoutEffect> {
         match event {
-            InputEvent::DeviceAdded(device) => {
-                if self.devices.len() < 32 || self.devices.contains_key(&device.id) {
-                    self.devices.insert(device.id, device.clone());
-                }
-                if matches!(self.view, View::Devices)
-                    || (self.device == DeviceKind::Generic
-                        && matches!(self.view, View::Editor | View::EditorOptions))
-                {
-                    return self.publish(db, false);
-                }
+            InputEvent::DeviceAdded(device) if self.devices.len() < 32 || self.devices.contains_key(&device.id) => {
+                self.devices.insert(device.id, device.clone());
+                return self.devices_changed(db);
             }
             InputEvent::DeviceRemoved { device } => {
                 self.devices.remove(device);
-                if self.observed == Some(*device) {
-                    self.observed = None;
-                    self.sample = Sample::default();
-                    self.view = View::Devices;
-                    let mut effect = self.publish(db, false)?;
-                    effect.commands.push(InputCommand::ObserveDevice(None));
-                    return Ok(effect);
-                }
-                if matches!(self.view, View::Devices)
-                    || (self.device == DeviceKind::Generic
-                        && matches!(self.view, View::Editor | View::EditorOptions))
-                {
-                    return self.publish(db, false);
-                }
+                return self.devices_changed(db);
             }
-            InputEvent::PhysicalButton {
-                device,
-                button,
-                pressed,
-            } if self.observed == Some(*device) => {
+            InputEvent::Observed { observation, sample: DeviceSample::Button { button, pressed } }
+                if self.observed == Some(*observation) && matches!(self.view, View::Test(_)) => {
                 self.live.buttons.insert(*button, *pressed);
-                if matches!(self.view, View::Test(_)) {
-                    return self.publish(db, true);
-                }
+                return self.publish(db, true);
             }
-            InputEvent::PhysicalAxis {
-                device,
-                axis,
-                raw,
-                normalized,
-            } if self.observed == Some(*device) => {
+            InputEvent::Observed { observation, sample: DeviceSample::Axis {axis, raw, normalized} }
+                if self.observed == Some(*observation) => {
                 if !normalized.is_finite() {
                     return Ok(LayoutEffect::default());
                 }

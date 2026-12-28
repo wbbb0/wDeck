@@ -296,13 +296,6 @@ impl Core {
         }))
     }
 
-    pub(super) fn exchange_focus_to(&mut self, role: Option<Role>) -> Result<()> {
-        if self.steam_list_focus(role) {
-            self.render_page(Role::Home)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn archive_visible(&self, owner: wdeck_archive_ui::ViewRef) -> bool {
         self.management_install(crate::pages::SAVES) == Some(owner.install)
             && self.pages.archive == Some(owner)

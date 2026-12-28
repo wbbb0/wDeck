@@ -264,14 +264,7 @@ impl Core {
         // Preserve open editors and their outstanding requests across a handoff.
         let retained = self.file_requests.pending_for(Role::Home)
             || self.pages.stacks.get(&Role::Home).is_some_and(|stack| {
-                stack.iter().any(|view| {
-                    matches!(
-                        view,
-                        View::Repair(_)
-                            | View::LibraryTransfer(_)
-                            | View::SteamList
-                    )
-                })
+                stack.iter().any(|view| matches!(view, View::Repair(_)))
             });
         if !retained {
             self.clear(Role::Home)?;

@@ -787,7 +787,9 @@ impl Core {
             }
             self.open_task("steam")
         } else {
-            self.launch("steam", request, Some(769))
+            self.launch("steam", request, Some(769))?;
+            self.expect_steam_library();
+            Ok(())
         }
     }
     pub(super) fn application(&mut self, id: &str, pin: bool) -> Result<()> {
@@ -1222,7 +1224,8 @@ impl Core {
         }
         if let Some(target) = target.filter(|_| {
             decision == LaunchDecision::Focus
-                && self.waiting_launch() == Some(id.as_str())
+                && (self.waiting_launch() == Some(id.as_str())
+                    || (id == "steam" && self.waiting_steam_library()))
                 && self.application_launch_active(&id)
                 && self.launch_handoff_allowed()
         }) {

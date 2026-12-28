@@ -11,6 +11,7 @@ mod settings_navigation;
 mod sidebar_settings;
 #[cfg(test)]
 mod sidebar_tests;
+mod steam_list;
 #[cfg(test)]
 mod steam_list_tests;
 #[cfg(test)]
@@ -24,6 +25,7 @@ mod updates;
 mod warning_tests;
 mod wifi;
 use super::*;
+use crate::steam_list::ROLE as STEAM_LIST;
 pub(super) use quick_layout::QuickLayout;
 pub(super) const SETTINGS: Role = Role::App(ManagementKind::Settings);
 pub(super) const STORAGE: Role = Role::App(ManagementKind::Storage);
@@ -791,7 +793,6 @@ impl Core {
     }
     fn release_tool_view(&mut self, view: View) {
         match view {
-            View::SteamList => self.steam_list_leave(),
             View::Repair(id) => self.release_repair(id),
             View::LibraryTransfer(id) => self.release_transfer(id),
             View::Saves(id) => {
@@ -812,6 +813,9 @@ impl Core {
 
     pub(super) fn forget_page_client(&mut self, role: Role) -> Result<()> {
         self.withdraw_file_client(role);
+        if role == STEAM_LIST {
+            self.steam_list.close();
+        }
         if matches!(role, Role::Home | Role::App(ManagementKind::Game)) {
             self.transfers.revoke_route();
         }
@@ -840,6 +844,12 @@ impl Core {
         Ok(())
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
+        if view == View::SteamList {
+            ensure!(role == STEAM_LIST, "wrong Steam list host");
+            if self.pages.view(role).is_none() {
+                self.steam_list.open();
+            }
+        }
         if self.pages.layout == Some(role) && self.pages.view(role).as_ref() != Some(&view) {
             self.stop_layout_observation()?;
         }
@@ -860,7 +870,6 @@ impl Core {
             View::Repair(_)
                 | View::LibraryTransfer(_)
                 | View::Saves(_)
-                | View::SteamList
                 | View::Storage
                 | View::Disk(disk::Screen::Overview)
         )
@@ -1037,7 +1046,10 @@ impl Core {
             Route::Storage => {
                 self.open_management(ManagementKind::Storage, None, Some(View::Storage))
             }
-            Route::SteamList if r == Role::Home => self.open_steam_list(),
+            Route::SteamList if r == Role::Home => {
+                let first = self.pages.view(STEAM_LIST).is_none().then_some(View::SteamList);
+                self.open_management(ManagementKind::SteamList, None, first)
+            }
             Route::SteamList => Ok(()),
             Route::Disk if r == Role::Home && self.pages.view(r).is_none() => {
                 self.open_management(

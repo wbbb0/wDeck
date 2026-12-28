@@ -421,7 +421,8 @@ impl Core {
                 owner.role == pages::SAVES && self.archives.picker_owner(purpose) == Some(view)
             }
             Step::Steam(purpose) => {
-                self.pages.contains_view(owner.role, &View::SteamList)
+                owner.role == crate::steam_list::ROLE
+                    && self.pages.contains_view(owner.role, &View::SteamList)
                     && self.steam_list_picker_matches(purpose)
             }
             Step::Network(_) => true,

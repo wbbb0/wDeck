@@ -200,6 +200,26 @@ impl Panel {
         v.replace(page);
         v
     }
+    pub(crate) fn can_park(&self) -> bool {
+        let page = &self.page;
+        if page.dialog() && (page.style == Style::Confirm || page.management_navigation.is_none()) {
+            return false;
+        }
+        // A Settings category preview can carry more fields than the active
+        // sheet. Inspect it and the footer before retaining the model.
+        let categories = page
+            .settings
+            .iter()
+            .flat_map(|s| s.categories.iter())
+            .flat_map(|(_, fields)| fields);
+        !page
+            .fields
+            .iter()
+            .chain(&self.footer)
+            .chain(categories)
+            .any(|f| matches!(f.control, Control::Text { secret: true, .. }))
+    }
+
     /// Suspend a page while a picker owns the screen. Footer commands must
     /// survive this round trip just like the editable fields.
     pub fn into_page(mut self) -> Page {
@@ -1107,6 +1127,60 @@ mod tests {
         assert_eq!(p.index, 0);
         p.flow.reveal(p.index, &mut p.offset, 396.);
         assert_eq!(p.offset, 0);
+    }
+
+    #[test]
+    fn a_management_entry_restores_a_stable_choice_only_in_its_own_task() {
+        use wdeck_protocol::{ManagementNavigation, SettingsMove};
+        let choice = |options, index| {
+            Field::new("mode", "模式")
+                .keep_edit()
+                .choice_with_values(options, index)
+        };
+        let field = choice([("one", "同名"), ("two", "同名")], 0);
+        let mut page = Page::new("edit", "").fields([field.clone()]);
+        page.revision = 7;
+        page.management_navigation = Some(ManagementNavigation {
+            task: "app:a".into(),
+            entry: 3,
+            movement: SettingsMove::Open,
+        });
+        let mut parent = Panel::new(page.clone());
+        let mut menu = Panel::dropdown(&field, 7, &mut None).unwrap();
+        menu.step(Nav::Down);
+        page.revision = 8;
+        page.fields[0] = choice([("two", "二"), ("one", "一")], 1);
+        menu.refresh_choice(&parent, &page).unwrap();
+        assert_eq!(menu.field().unwrap().key, "two");
+        assert_eq!(menu.choice.as_ref().unwrap().revision, 8);
+        parent.replace(page.clone());
+        page.management_navigation.as_mut().unwrap().entry = 4;
+        assert!(menu.refresh_choice(&parent, &page).is_none());
+        page.management_navigation.as_mut().unwrap().entry = 3;
+        page.management_navigation.as_mut().unwrap().task = "app:b".into();
+        assert!(menu.refresh_choice(&parent, &page).is_none());
+    }
+
+    #[test]
+    fn snapshots_exclude_private_fields_even_in_footers_and_previews() {
+        use wdeck_protocol::{SettingsCategory, SettingsPage};
+        let secret = Field::new("pin", "").password();
+        let plain = Page::new("edit", "").fields([Field::new("name", "").edit(32)]);
+        assert!(Panel::new(plain.clone()).can_park());
+        assert!(!Panel::new(plain.clone().style(Style::Confirm)).can_park());
+        let mut page = plain.clone();
+        page.fields.push(secret.clone());
+        assert!(!Panel::new(page).can_park());
+        let mut page = plain.clone();
+        page.fields.push(secret.clone().footer(Nav::Y, Emphasis::Primary));
+        assert!(!Panel::new(page).can_park());
+        let mut page = plain;
+        let active = SettingsCategory::Display;
+        page.settings = Some(SettingsPage {
+            active,
+            categories: vec![(active, vec![secret])],
+        });
+        assert!(!Panel::new(page).can_park());
     }
 
     #[test]

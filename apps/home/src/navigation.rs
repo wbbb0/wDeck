@@ -1,6 +1,23 @@
-//! Local Settings history. Session issues a fresh page and validates every
-//! field before an entry can receive input again.
-use wdeck_protocol::{SettingsMove as Move, SettingsRoute as Route};
+//! Presentation history belongs to one instance. A return target is a hint
+//! to the service, never an operation or a reusable grant.
+use wdeck_protocol::{SettingsMove as Move, SettingsRoute};
+
+const MAX_DEPTH: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Route {
+    Settings(SettingsRoute),
+    Entry(u64),
+}
+
+impl Route {
+    fn parent(self) -> Option<Self> {
+        match self {
+            Self::Settings(route) => route.parent().map(Self::Settings),
+            Self::Entry(_) => None,
+        }
+    }
+}
 
 pub(super) struct History<S> {
     pub(super) current: Option<Route>,
@@ -26,6 +43,14 @@ impl<S> History<S> {
         self.current
             .and_then(Route::parent)
             .or_else(|| self.trail.last().map(|(route, _)| *route))
+    }
+
+    pub(super) fn full(&self, route: Route, movement: Move, dirty: bool) -> bool {
+        self.current != Some(route)
+            && self.trail.len() + 1 >= MAX_DEPTH
+            && matches!(movement, Move::Open | Move::Push)
+            && !(movement == Move::Open && !dirty && self.temporary.is_some())
+            && !self.trail.iter().any(|(saved, _)| *saved == route)
     }
 
     pub(super) fn apply(
@@ -96,9 +121,44 @@ mod tests {
     use super::*;
     use wdeck_protocol::{SettingsCategory as Cat, SettingsDevice as Dev};
 
-    const DISPLAY: Route = Route::Device(Dev::Display);
-    const WIFI: Route = Route::Device(Dev::Wifi);
-    const NETWORK: Route = Route::Category(Cat::Network);
+    const DISPLAY: Route = Route::Settings(SettingsRoute::Device(Dev::Display));
+    const WIFI: Route = Route::Settings(SettingsRoute::Device(Dev::Wifi));
+    const NETWORK: Route = Route::Settings(SettingsRoute::Category(Cat::Network));
+
+    #[test]
+    fn distinct_entries_of_the_same_page_keep_their_own_selection() {
+        let mut stack = History::<&str>::default();
+        stack.apply(Route::Entry(1), Move::Replay, false, || unreachable!());
+        stack.apply(Route::Entry(2), Move::Push, true, || "first");
+        stack.apply(Route::Entry(3), Move::Push, true, || "second");
+        stack.apply(Route::Entry(3), Move::Replay, false, || unreachable!());
+        for (id, selected) in [(2, "second"), (1, "first")] {
+            let target = Route::Entry(id);
+            assert_eq!(stack.previous(), Some(target));
+            assert_eq!(
+                stack.apply(target, Move::Back, false, || unreachable!()),
+                Some(selected)
+            );
+        }
+        assert_eq!(stack.previous(), None);
+    }
+
+    #[test]
+    fn depth_budget_allows_reuse_without_evicting_a_draft() {
+        let mut stack = History::default();
+        for id in 1..=MAX_DEPTH as u64 {
+            assert!(!stack.full(Route::Entry(id), Move::Push, true));
+            stack.apply(Route::Entry(id), Move::Push, true, || id - 1);
+        }
+        assert!(stack.full(Route::Entry(99), Move::Open, true));
+        assert!(!stack.full(Route::Entry(1), Move::Push, true));
+        assert_eq!(
+            stack.apply(Route::Entry(1), Move::Push, true, || MAX_DEPTH as u64),
+            Some(1)
+        );
+        assert_eq!(stack.trail.len(), MAX_DEPTH - 1);
+        assert_eq!(stack.previous(), Some(Route::Entry(MAX_DEPTH as u64)));
+    }
 
     #[test]
     fn direct_jump_returns_via_its_parent_and_keeps_the_original_sheet() {
@@ -113,7 +173,10 @@ mod tests {
             stack.apply(DISPLAY, Move::Back, false, || unreachable!()),
             Some(47)
         );
-        assert_eq!(stack.previous(), Some(Route::Category(Cat::Display)));
+        assert_eq!(
+            stack.previous(),
+            Some(Route::Settings(SettingsRoute::Category(Cat::Display)))
+        );
     }
 
     #[test]
@@ -121,7 +184,7 @@ mod tests {
         let mut stack = History::<u32>::default();
         stack.apply(NETWORK, Move::Open, false, || unreachable!());
         stack.apply(
-            Route::Category(Cat::Power),
+            Route::Settings(SettingsRoute::Category(Cat::Power)),
             Move::Category,
             false,
             || unreachable!(),
@@ -142,7 +205,7 @@ mod tests {
     fn replace_only_the_unedited_temporary_segment() {
         let mut stack = History::<u32>::default();
         stack.apply(
-            Route::Category(Cat::Display),
+            Route::Settings(SettingsRoute::Category(Cat::Display)),
             Move::Open,
             false,
             || unreachable!(),
@@ -150,7 +213,7 @@ mod tests {
         stack.apply(DISPLAY, Move::Push, false, || 1);
         stack.apply(WIFI, Move::Open, false, || 2);
         stack.apply(
-            Route::Device(Dev::Bluetooth),
+            Route::Settings(SettingsRoute::Device(Dev::Bluetooth)),
             Move::Open,
             false,
             || unreachable!(),
@@ -161,9 +224,9 @@ mod tests {
             Some(2)
         );
         stack.apply(WIFI, Move::Open, false, || 3);
-        stack.apply(Route::Theme, Move::Open, true, || 4);
+        stack.apply(Route::Settings(SettingsRoute::Theme), Move::Open, true, || 4);
         stack.apply(
-            Route::Category(Cat::Appearance),
+            Route::Settings(SettingsRoute::Category(Cat::Appearance)),
             Move::Back,
             false,
             || unreachable!(),

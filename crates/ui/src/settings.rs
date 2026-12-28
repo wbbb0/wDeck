@@ -2,12 +2,14 @@ use super::*;
 
 const RAIL_ID: &str = "settings.categories";
 
-/// A parked Settings sheet is never rendered or dispatched directly. It
+/// A parked management sheet is never rendered or dispatched directly. It
 /// participates only in set_page's reconciliation with a fresh projection.
 pub struct SettingsSnapshot {
     sheet: Option<Panel>,
+    underlay: Option<Panel>,
     choice: Option<Panel>,
     categories: Option<Categories>,
+    map_focus: device_map::MapFocus,
     draft: Option<(Edit, SharedString)>,
 }
 
@@ -20,46 +22,117 @@ impl Context {
             })
     }
 
+    pub fn management_can_return(&self, revision: u64) -> bool {
+        self.management_current(revision)
+            && self.local.is_none()
+            && self.edit.is_none()
+            && self.adjusting.is_none()
+            && !self.settings_waiting()
+    }
+
+    pub(super) fn management_current(&self, revision: u64) -> bool {
+        self.active
+            && !self.remote_suspended()
+            && self.remote.as_ref().is_some_and(|p| {
+                p.page.revision == revision
+                    && p.page
+                        .management_navigation
+                        .as_ref()
+                        .is_none_or(|n| n.task == self.task)
+            })
+    }
+
     pub fn park_settings(&mut self) -> SettingsSnapshot {
         self.cancel_order();
+        let mut sheet = self.remote.take().filter(Panel::can_park);
+        let mut underlay = self.underlay.take().filter(Panel::can_park);
         let draft = self
             .edit
             .take()
-            .filter(|e| !self.w.get_secret() && matches!(e, Edit::Field { remote: true, .. }))
-            .map(|e| (e, self.w.get_value()));
-        let choice = self.local.take().filter(|p| p.choice.is_some());
-        // Never park a private challenge, dialog or its authorization.
-        let sheet = self
-            .remote
-            .take()
-            .filter(|p| {
-                !p.page.dialog()
-                    && !p
-                        .page
-                        .fields
-                        .iter()
-                        .any(|f| matches!(f.control, Control::Text { secret: true, .. }))
+            .filter(|e| {
+                sheet.is_some()
+                    && !self.w.get_secret()
+                    && matches!(e, Edit::Field { remote: true, .. })
             })
-            .or_else(|| self.underlay.take());
+            .map(|e| (e, self.w.get_value()));
+        let choice = self.local.take().filter(|p| {
+            sheet.is_some() && p.choice.as_ref().is_some_and(|c| c.local_parent.is_none())
+        });
+        // Never attach a private dialog's draft or menu to its public parent.
+        if sheet.is_none() {
+            sheet = underlay.take();
+        }
         SettingsSnapshot {
             sheet,
+            underlay,
             choice,
-            categories: self.categories.take(),
+            categories: self.categories.take().map(|mut categories| {
+                categories.preview = categories.preview.filter(Panel::can_park);
+                categories
+            }),
+            map_focus: std::mem::take(&mut self.map_focus),
             draft,
         }
     }
 
-    pub fn restore_settings(&mut self, saved: Option<SettingsSnapshot>, page: Option<Page>) {
+    fn detach_management(&mut self) {
+        self.input_epoch = self.input_epoch.saturating_add(1);
         self.invalidate_dialog_press();
         self.cancel_scroll(Surface::Sheet);
+        self.cancel_scroll(Surface::Categories);
+        self.last_y = None;
+        self.end_adjustment();
         self.clear();
         self.remote = None;
         self.underlay = None;
         self.categories = None;
+        self.map_focus = Default::default();
+    }
+
+    /// Do not leave the previous task's display models in the shared window
+    /// while waiting for its successor's projection.
+    pub fn clear_management(&mut self) {
+        self.detach_management();
+        self.w.set_editor_title("".into());
+        self.w.set_data(Default::default());
+        self.w.set_map_data(Default::default());
+        self.w.set_dialog_data(Default::default());
+        self.w.set_dropdown_data(Default::default());
+        self.w.set_category_data(Default::default());
+        self.w.set_detail_data(Default::default());
+        self.w.set_message("".into());
+    }
+
+    pub fn forget_management(&mut self, task: &str) {
+        self.memory.retain(|(owner, _, _), _| owner != task);
+        self.revoked_through.remove(task);
+        if self.task == task {
+            self.clear_management();
+        }
+    }
+
+    pub fn restore_settings(&mut self, saved: Option<SettingsSnapshot>, page: Option<Page>) {
+        let Some(page) = page else {
+            self.clear_management();
+            return;
+        };
+        // set_page must never reject a projection *after* the old sheet has
+        // been attached. Only that projection can make a field interactive.
+        if !self.accepts_page(&page)
+            || saved
+                .as_ref()
+                .and_then(|s| s.sheet.as_ref())
+                .is_some_and(|old| old.page.revision > page.revision)
+        {
+            return;
+        }
+        self.detach_management();
         let mut value = None;
         if let Some(saved) = saved {
             self.remote = saved.sheet;
+            self.underlay = saved.underlay;
             self.categories = saved.categories;
+            self.map_focus = saved.map_focus;
             if self.remote.is_some() {
                 self.local = saved.choice;
                 if let Some((edit, text)) = saved.draft {
@@ -68,7 +141,7 @@ impl Context {
                 }
             }
         }
-        self.set_page(page);
+        self.set_page(Some(page));
         // Only services that renewed the same non-private edit may receive
         // this draft. The keyboard always gets a new local editor token.
         let Some(value) = value else { return };

@@ -44,6 +44,12 @@ impl Gate {
         if !self.pending() {
             return Some(cmd);
         }
+        if matches!(cmd, Command::SettingsEditor { .. }) {
+            // Replays may renew a field more than once before presentation.
+            // Only the last binding (or its release) is still meaningful.
+            self.setup
+                .retain(|c| !matches!(c, Command::SettingsEditor { .. }));
+        }
         match cmd {
             Command::Pong(_) | Command::PrivateSurface(_) | Command::CancelBrowse { .. } => {
                 Some(cmd)
@@ -56,6 +62,7 @@ impl Gate {
             Command::Browse(_)
             | Command::FileAction(FileActionCommand::Browser(_))
             | Command::Editor { .. }
+            | Command::SettingsEditor { .. }
             | Command::TransitionDone(_) => {
                 if self.setup.len() < 32 {
                     self.setup.push(cmd);

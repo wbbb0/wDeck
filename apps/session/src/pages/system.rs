@@ -797,14 +797,22 @@ impl Core {
             self.inform("系统正忙，请稍后重试");
             return Ok(());
         }
+        self.show_exit_wait(role, key);
+        Ok(())
+    }
+
+    pub(super) fn show_exit_wait(&mut self, role: Role, key: &str) {
+        let view = View::Confirm(key.to_owned());
+        if let Some(current) = self.pages.stacks.get_mut(&role).and_then(|s| s.last_mut()) {
+            *current = view.clone();
+        }
         self.present(
             role,
-            View::Confirm(key.to_owned()),
+            view,
             Page::new("leaving", power_label(key))
                 .style(Style::Dialog)
                 .fields([Field::new("waiting", "正在等待系统响应…").readonly()]),
         );
-        Ok(())
     }
 }
 

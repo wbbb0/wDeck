@@ -243,6 +243,13 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
         page(&core).field("armada.reboot").unwrap().detail,
         "重启后使用 版本 C"
     );
+    press(&mut core, "armada.reboot")?;
+    // Project the already authorized exit without queuing a real power action.
+    core.show_exit_wait(HOME, "restart");
+    assert!(core.pages.waiting_for_exit(HOME));
+    assert_eq!(page(&core).id, "leaving");
+    core.pop(HOME)?;
+    assert_eq!(page(&core).id, "updates");
     Ok(())
 }
 

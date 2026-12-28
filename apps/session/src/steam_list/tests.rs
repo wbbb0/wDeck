@@ -515,12 +515,14 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
     record.hidden = true;
     core.render_page(ROLE)?;
     core.steam_list_field("list-game-details", "")?;
+    assert_eq!(crate::pages::present_actor(&mut core, Role::Home)?, "home");
     assert_eq!(core.pages.view(Role::Home), Some(View::Hidden));
     assert_eq!(core.management_cards().count(), 1);
     assert!(matches!(core.steam_list.screen, Screen::Detail(77)));
     core.back(Role::Home)?;
-    core.go(&task)?;
     assert_eq!(crate::pages::present_actor(&mut core, ROLE)?, task);
+    assert!(core.pages.view(Role::Home).is_none());
+    assert!(matches!(core.steam_list.screen, Screen::Detail(77)));
     core.games.iter_mut().find(|r| r.install.id == id).unwrap().hidden = false;
     core.steam_list_field("list-game-details", "")?;
     let role = Role::App(ManagementKind::Game);

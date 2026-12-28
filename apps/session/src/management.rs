@@ -22,6 +22,9 @@ pub(super) struct Instances {
     // Only an explicit cross-application entry carries a return path. Focus
     // acquisition can span several turns while a cold host is starting.
     entry: Option<Entry>,
+    // Home is a permanent root, not a live task card. Only its Hidden
+    // sheet can be called from a management application.
+    hidden_origin: Option<String>,
 }
 
 impl Instances {
@@ -68,7 +71,18 @@ impl Instances {
         self.live.remove(task)
     }
 
+    pub(super) fn entering_hidden(&self) -> bool {
+        self.destination(Role::Home.task()) == Some(View::Hidden)
+    }
+
+    pub(super) fn forget_hidden_origin(&mut self) {
+        self.hidden_origin = None;
+    }
+
     pub(super) fn forget_source(&mut self, task: &str) {
+        if self.hidden_origin.as_deref() == Some(task) {
+            self.forget_hidden_origin();
+        }
         if let Some(e) = self
             .entry
             .as_mut()
@@ -86,6 +100,12 @@ impl Instances {
     }
 
     fn set_origin(&mut self, task: &str, mut origin: Option<String>) {
+        if task == Role::Home.task() {
+            // Home -> Settings -> Hidden is a valid round trip. The sheet
+            // closes on return, so it is not an ancestor in the task graph.
+            self.hidden_origin = origin;
+            return;
+        }
         if origin.as_deref() == Some(task) {
             return;
         }
@@ -115,6 +135,9 @@ impl Instances {
     }
 
     fn take_source(&mut self, task: &str) -> Option<String> {
+        if task == Role::Home.task() {
+            return self.hidden_origin.take();
+        }
         self.live.get_mut(task)?.origin.take()
     }
 }
@@ -139,6 +162,61 @@ impl Core {
         if let Some(view) = view {
             self.abandon_storage_entry(&view);
         }
+    }
+
+    pub(super) fn open_hidden_games(&mut self, role: Role) -> Result<()> {
+        let Some(active) = self.focus.active().filter(|active| {
+            self.focus.confirmed
+                && active.role == Some(role)
+                && self.management.role(&active.task) == Some(role)
+                && self.switchable_task(&active.task)
+        }) else {
+            return Ok(());
+        };
+        let home = Role::Home.task();
+        self.abandon_management_entry("")?;
+        self.management.entry = Some(Entry {
+            task: home.into(),
+            view: Some(View::Hidden),
+            origin: Some(active.task),
+        });
+        if let Err(error) = self.go(home) {
+            self.abandon_management_entry("")?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn leave_hidden_games(&mut self) -> Result<()> {
+        let Some(origin) = self
+            .management
+            .hidden_origin
+            .as_ref()
+            .filter(|task| self.management.role(task).is_some() && self.switchable_task(task))
+            .cloned()
+        else {
+            return self.pop(Role::Home);
+        };
+        // Keep the sheet until the caller actually presents. A failed return
+        // still has its original grant and can be attempted again.
+        self.management.returning = Some((Role::Home.task().into(), origin.clone()));
+        self.resume_management_source(&origin)
+    }
+
+    pub(super) fn finish_app_return(&mut self, task: &str) -> Result<()> {
+        let close_hidden = self
+            .management
+            .returning
+            .as_ref()
+            .is_some_and(|(from, target)| from == Role::Home.task() && target == task);
+        self.management.finish_return(task);
+        if task != Role::Home.task() {
+            self.management.forget_hidden_origin();
+        }
+        if close_hidden && self.pages.view(Role::Home) == Some(View::Hidden) {
+            self.pop(Role::Home)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn resume_file_owner(&mut self, task: &str) -> Result<()> {
@@ -331,6 +409,38 @@ mod tests {
         assert!(live.take_source(&saves).is_none());
         assert_ne!(a, live.resolve(ManagementKind::Game, Some(install))?);
         assert!(live.role(&b).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_sheet_preserves_its_callers_origin_until_the_return_commits() -> Result<()> {
+        let mut live = Instances::default();
+        let home = Role::Home.task();
+        let settings = live.resolve(ManagementKind::Settings, None)?;
+        live.set_origin(&settings, Some(home.into()));
+        live.entry = Some(Entry {
+            task: home.into(),
+            origin: Some(settings.clone()),
+            view: Some(View::Hidden),
+        });
+        assert!(live.entering_hidden());
+        assert!(live.hidden_origin.is_none());
+        live.commit(home, Some(&settings));
+        assert_eq!(live.hidden_origin.as_ref(), Some(&settings));
+        live.returning = Some((home.into(), settings.clone()));
+        let _ = live.abandon_other_entry(home);
+        live.commit(home, Some(home));
+        assert_eq!(live.hidden_origin.as_ref(), Some(&settings));
+        live.returning = Some((home.into(), settings.clone()));
+        live.finish_return(&settings);
+        assert!(live.hidden_origin.is_none());
+        assert_eq!(live.take_source(&settings).as_deref(), Some(home));
+        live.set_origin(home, Some(settings.clone()));
+        live.commit(home, Some("files"));
+        assert!(live.hidden_origin.is_none(), "ordinary switch");
+        live.set_origin(home, Some(settings.clone()));
+        live.forget(&settings);
+        assert!(live.hidden_origin.is_none(), "retired caller");
         Ok(())
     }
 

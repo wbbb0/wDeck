@@ -342,6 +342,9 @@ impl Core {
         }) {
             self.cancel_launch_intent();
         }
+        if self.pages.view(Role::Home) == Some(View::Hidden) {
+            self.render_page(Role::Home)?;
+        }
         if refresh_game && self.pages.view(pages::GAME).is_some() {
             self.render_page(pages::GAME)?;
         }

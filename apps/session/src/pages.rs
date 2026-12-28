@@ -67,7 +67,7 @@ pub(super) fn fixture_paths(home: &std::path::Path) -> Result<Paths> {
 pub(super) fn present_actor(core: &mut Core, role: Role) -> Result<String> {
     let (requested, task, passive, _) = core.waiting.take().context("missing application entry")?;
     assert_eq!(requested, role);
-    assert!(!passive && role.is_management());
+    assert!(!passive && (role.is_management() || role == Role::Home));
     let previous = core.focus.current.as_ref().map(|s| s.base.task.clone());
     core.focus.target = Some(focus::Scene {
         base: focus::Target::ui(role, role.app_id(), task.clone()),
@@ -75,12 +75,18 @@ pub(super) fn present_actor(core: &mut Core, role: Role) -> Result<String> {
     });
     core.focus.phase = focus::Phase::Present;
     core.last_scene.insert(role, (true, task.clone()));
-    core.present_management(role, &task)?;
+    if role == Role::Home {
+        core.present_home_page()?;
+    } else {
+        core.present_management(role, &task)?;
+    }
     core.focus.phase = focus::Phase::Verify;
     core.focus
         .commit(core.focus.compositor)
         .context("application activation failed")?;
     core.management.commit(&task, previous.as_deref());
+    core.finish_hidden_frame(core.focus.epoch, true);
+    core.finish_app_return(&task)?;
     Ok(task)
 }
 
@@ -215,6 +221,7 @@ impl View {
 
     fn accepts_data_host(&self, role: Role) -> bool {
         match self {
+            View::Hidden => role == Role::Home,
             View::Saves(_) => role == SAVES,
             View::SteamList => role == STEAM_LIST,
             View::Storage | View::Disk(_) | View::Legacy | View::LibraryTransfer(_) => {
@@ -441,6 +448,9 @@ pub(super) struct Pages {
     pub(super) pending_reader: Option<(u64, Reader)>,
     sidebar_settings: Option<(u64, sidebar_settings::Destination)>,
     retained_home_device: bool,
+    // Only the newly pushed Home sheet is provisional. Never undo an
+    // existing local visit when a second entry is canceled.
+    hidden_candidate: Option<u64>,
     retained_settings_device: bool,
     pending_settings: Option<settings_navigation::Pending>,
     settings_candidate: Option<settings_navigation::Candidate>,
@@ -701,6 +711,7 @@ impl Pages {
     fn authorize(&self, r: Role, revision: u64, key: &str, value: &str) -> Option<(View, u64)> {
         let p = self.permits.get(&r)?;
         if !p.view.accepts_data_host(r)
+            || (p.view == View::Hidden && self.hidden_candidate.is_some())
             || p.scope.as_ref().is_some_and(|scope| !scope.live())
             || self.view(r).as_ref() != Some(&p.view)
         {
@@ -897,6 +908,8 @@ impl Core {
         }
         if role == Role::Home {
             self.pages.retained_home_device = false;
+            self.pages.hidden_candidate = None;
+            self.management.forget_hidden_origin();
         }
         if role == LAYOUTS {
             self.cancel_launch_host(role);
@@ -913,6 +926,10 @@ impl Core {
         Ok(())
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
+        ensure!(
+            view != View::Hidden || role == Role::Home,
+            "wrong hidden games host"
+        );
         ensure!(view.update_view() == (role == UPDATES), "wrong update host");
         if view == View::SteamList {
             ensure!(role == STEAM_LIST, "wrong Steam list host");
@@ -1095,6 +1112,7 @@ impl Core {
             }
             Some(View::LibraryTransfer(_)) => self.transfer_back(),
             Some(View::SteamList) => self.steam_list_back(),
+            Some(View::Hidden) if role == Role::Home => self.leave_hidden_games(),
             Some(View::Import(ref id)) => {
                 let out = self.workflow.back(&self.db, id)?;
                 self.import_result(out, true)
@@ -1145,7 +1163,13 @@ impl Core {
                 )
             }
             Route::Disk => Ok(()),
-            Route::Hidden => self.push(r, View::Hidden),
+            Route::Hidden if r == Role::Home && self.pages.view(r).is_none() => {
+                self.push(r, View::Hidden)
+            }
+            Route::Hidden if matches!(r, SETTINGS | STORAGE | STEAM_LIST) => {
+                self.open_hidden_games(r)
+            }
+            Route::Hidden => Ok(()),
             Route::Library => self.go("home"),
             Route::Appearance => {
                 self.open_management(ManagementKind::Settings, None, Some(View::Theme))
@@ -1619,15 +1643,36 @@ impl Core {
             && !self.pages.device.contains_key(&role)
     }
 
-    /// Home may be opening a different settings route after focus is confirmed.
-    /// Restore the previous device page only when that handoff did not happen.
-    pub(super) fn restore_home_device_view(&mut self) -> Result<()> {
-        if self.needs_device_page(Role::Home) {
-            self.render_page(Role::Home)?;
+    pub(super) fn present_home_page(&mut self) -> Result<()> {
+        let home = Role::Home;
+        if self.management.entering_hidden() && self.pages.view(home) != Some(View::Hidden) {
+            self.push(home, View::Hidden)?;
+            self.pages.hidden_candidate = Some(self.focus.epoch);
+            return Ok(());
+        }
+        // Rollback drops the provisional grant. Rebuild the old sheet from
+        // live domain state instead of reviving its old permission.
+        if self.pages.view(home).is_some()
+            && !self.pages.permits.contains_key(&home)
+            && !self.pages.device.contains_key(&home)
+        {
+            self.render_page(home)?;
         } else {
-            self.refresh_display(Role::Home);
+            self.refresh_display(home);
+            self.replay(home);
         }
         Ok(())
+    }
+
+    pub(super) fn finish_hidden_frame(&mut self, generation: u64, committed: bool) {
+        if self.pages.hidden_candidate != Some(generation) {
+            return;
+        }
+        self.pages.hidden_candidate = None;
+        if !committed && self.pages.view(Role::Home) == Some(View::Hidden) {
+            self.pages.permits.remove(&Role::Home);
+            self.pages.stacks.get_mut(&Role::Home).unwrap().pop();
+        }
     }
 
     pub(super) fn field(&mut self, r: Role, revision: u64, key: &str, value: String) -> Result<()> {

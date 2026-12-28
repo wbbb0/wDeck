@@ -333,9 +333,13 @@ impl Core {
         let Some(scene) = self.focus.commit(generation) else {
             return Ok(());
         };
-        if scene.active_host().is_some_and(Role::is_management) {
+        if matches!(scene.active_host(), Some(Role::Home | Role::App(_))) {
             self.management
                 .commit(&scene.base.task, same_task.then_some(&scene.base.task));
+        }
+        self.finish_hidden_frame(generation, true);
+        if scene.layer.is_none() {
+            self.finish_app_return(&scene.base.task)?;
         }
         self.pages.finish_tool_frame(generation, true);
         self.trace("active");
@@ -373,6 +377,7 @@ impl Core {
 
     pub(super) fn cancel_frame(&mut self) {
         if let Some(plan) = self.monitor.frame.take() {
+            self.finish_hidden_frame(plan.target.generation, false);
             self.pages.finish_tool_frame(plan.target.generation, false);
             if plan.host == pages::SETTINGS {
                 self.pages

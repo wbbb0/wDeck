@@ -27,11 +27,23 @@ pub(crate) struct FileActionPage {
     pub rows: Vec<Option<wdeck_storage::file_actions::Row>>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum BrowseUse {
+    Read,
+    Actions,
+    Picker,
+}
+
+pub(crate) enum PageProof {
+    Actions(FileActionPage),
+    Picker(crate::file_requests::PickPage),
+}
+
 struct Job {
     key: Key,
     request: BrowseRequest,
     root: PathBuf,
-    file_action: bool,
+    usage: BrowseUse,
 }
 
 struct Pending {
@@ -207,7 +219,7 @@ impl DirectoryWorkers {
                     role,
                     page,
                     epoch,
-                    file_action: None,
+                    proof: None,
                 });
             }
             let disconnected = match deadline {
@@ -234,7 +246,7 @@ impl DirectoryWorkers {
         epoch: u64,
         request: BrowseRequest,
         root: PathBuf,
-        file_action: bool,
+        usage: BrowseUse,
     ) -> bool {
         let key = Key(role, epoch, request.browser);
         let serial = request.serial;
@@ -257,7 +269,7 @@ impl DirectoryWorkers {
                 key,
                 request,
                 root,
-                file_action,
+                usage,
             })
             .is_ok()
         {
@@ -350,8 +362,11 @@ fn authorize_page(
     snapshot: &Snapshot,
     job: &Job,
     home: &Path,
-) -> Option<FileActionPage> {
-    if !job.file_action
+) -> Option<PageProof> {
+    if job.usage == BrowseUse::Picker {
+        return crate::file_requests::PickPage::from_snapshot(page, snapshot).map(PageProof::Picker);
+    }
+    if job.usage != BrowseUse::Actions
         || page.path.as_os_str().is_empty()
         || !page.error.is_empty()
         || wdeck_browse::uses_remote_lane(&page.path)
@@ -380,7 +395,7 @@ fn authorize_page(
             item.size = row.size();
         }
     }
-    Some(FileActionPage { folder, rows })
+    Some(PageProof::Actions(FileActionPage { folder, rows }))
 }
 
 fn finish(
@@ -389,7 +404,7 @@ fn finish(
     job: &Job,
     page: Listing,
     snapshot: Option<Arc<Snapshot>>,
-    file_action: Option<FileActionPage>,
+    proof: Option<PageProof>,
 ) {
     let snapshot = snapshot.filter(|_| page.error.is_empty());
     let discarded = {
@@ -406,7 +421,7 @@ fn finish(
         role,
         page,
         epoch,
-        file_action,
+        proof,
     });
 }
 
@@ -430,7 +445,7 @@ mod tests {
                 ..Default::default()
             },
             root: root.into(),
-            file_action: false,
+            usage: BrowseUse::Read,
         };
         let old = job(Role::Import, 2, 1);
         let newer = job(Role::Import, 3, 1);
@@ -510,7 +525,7 @@ mod tests {
                     ..Default::default()
                 },
                 root.join("configured"),
-                false,
+                BrowseUse::Read,
             ));
         };
         for serial in 1..=3 {

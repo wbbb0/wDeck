@@ -381,7 +381,6 @@ pub(super) struct Pages {
     settings_back: Option<u64>,
     // Client identity and focus generation are checked before dispatch.
     settings_editor: Option<(u64, u64, String)>,
-    pub(super) root_picker: bool,
     pub(super) archive: Option<wdeck_archive_ui::ViewRef>,
 }
 
@@ -441,6 +440,10 @@ impl Pages {
             Some(View::Shelf(ShelfTab::System))
         )
     }
+    pub(super) fn contains_view(&self, role: Role, view: &View) -> bool {
+        self.stacks.get(&role).is_some_and(|stack| stack.contains(view))
+    }
+
     pub(super) fn view(&self, r: Role) -> Option<View> {
         self.stacks.get(&r)?.last().cloned()
     }
@@ -756,15 +759,6 @@ impl Core {
             View::LibraryTransfer(id) => self.release_transfer(id),
             View::Saves(id) => {
                 if let Ok(install) = uuid::Uuid::parse_str(&id) {
-                    if self
-                        .pending_files
-                        .as_ref()
-                        .and_then(|(pick, _)| *pick)
-                        .and_then(|pick| self.archives.picker_owner(pick))
-                        .is_some_and(|owner| owner.install == install)
-                    {
-                        self.pending_files = None;
-                    }
                     self.archives.close_view(install);
                     if self
                         .pages
@@ -780,6 +774,7 @@ impl Core {
     }
 
     pub(super) fn forget_page_client(&mut self, role: Role) -> Result<()> {
+        self.withdraw_file_client(role);
         if role == Role::Home {
             self.transfers.revoke_route();
             for view in self.pages.stacks.remove(&role).unwrap_or_default() {
@@ -790,10 +785,6 @@ impl Core {
         if role == Role::Home {
             self.disk.leave();
             self.pages.retained_home_device = false;
-            self.pages.root_picker = false;
-            if matches!(self.pending_files, Some((Some(Pick::Root), _))) {
-                self.pending_files = None;
-            }
         }
         if role == SETTINGS && self.pages.proxy.idle() {
             self.pages.proxy = proxy::State::default();
@@ -820,7 +811,7 @@ impl Core {
         let added = stack.last() != Some(&view);
         let reuse = matches!(
             view,
-            View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_)
+            View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_) | View::SteamList
         )
         .then(|| stack.iter().position(|entry| entry == &view))
         .flatten();
@@ -891,6 +882,7 @@ impl Core {
             self.pages.proxy = proxy::State::default();
         }
         if let Some(view) = removed {
+            self.withdraw_file_view(role, &view);
             if role == Role::Home {
                 self.transfers.revoke_route();
             }
@@ -926,7 +918,6 @@ impl Core {
             None => match role {
                 Role::Shell | Role::Switcher => self.return_from_layer(),
                 Role::Files | Role::Import => {
-                    self.pages.root_picker = false;
                     self.go("home")
                 }
                 _ => Ok(()),
@@ -951,10 +942,7 @@ impl Core {
                 self.import_result(out, true)
             }
             Route::Layouts => self.push(r, View::Layout(None)),
-            Route::Files(path) => {
-                self.pending_files = path.map(|p| (None, p));
-                self.open_task("files")
-            }
+            Route::Files(path) => self.open_files(path),
             Route::Updates => self.push(r, View::Updates(updater::Screen::Hub)),
             Route::System => self.open_management(ManagementKind::Settings, None, None),
             Route::Storage => self.push(r, View::Storage),
@@ -2006,9 +1994,10 @@ impl Core {
             self.ui.emit(role, Event::LocationsChanged);
         }
         self.library();
-        self.pages.root_picker = false;
-        self.render_page(Role::Home)?;
-        self.go("home")
+        if self.pages.view(Role::Home) == Some(View::Storage) {
+            self.render_page(Role::Home)?;
+        }
+        Ok(())
     }
 }
 #[cfg(test)]

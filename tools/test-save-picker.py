@@ -16,19 +16,6 @@ def navigate(link, button):
     smoke.send(link, {"Navigate": button})
 
 
-def picked(link, purpose, path, directory):
-    actual = smoke.read(link)["command"]
-    assert actual == {
-        "FinishFileTab": {
-            "last": False,
-            "result": {"Pick": {
-                "purpose": purpose,
-                "selection": {"path": path, "directory": directory} if path else None,
-            }},
-        },
-    }, actual
-
-
 with tempfile.TemporaryDirectory(prefix="wdeck-save-picker-") as workspace:
     location = Path(workspace)
     with smoke.client(files, "files", location) as (link, _):
@@ -39,8 +26,7 @@ with tempfile.TemporaryDirectory(prefix="wdeck-save-picker-") as workspace:
         folder = dict(name="transfer", path="/exchange/transfer", directory=True, size=None, detail="", icon="")
         package = dict(name="test.wdsave", path="/exchange/test.wdsave", directory=False, size=64, detail="", icon="")
         purpose = {"LocalFile": 17}
-        smoke.send(link, {"Pick": {"purpose": purpose, "path": "/exchange"}})
-        listing = smoke.read(link)["command"]["Browse"]
+        listing = smoke.file_request(link, 17, purpose, "/exchange")
         smoke.browse_reply(link, listing, [folder, package])
         smoke.browse_applied(link)
         navigate(link, "y")
@@ -48,28 +34,26 @@ with tempfile.TemporaryDirectory(prefix="wdeck-save-picker-") as workspace:
         navigate(link, "down")
         smoke.browse_applied(link)
         smoke.key("Return")
-        picked(link, purpose, package["path"], False)
+        smoke.finish_file_request(link, 17, listing, {"Row": 1})
         smoke.browse_applied(link)
 
         purpose = {"LocalDirectory": 18}
-        smoke.send(link, {"Pick": {"purpose": purpose, "path": "/exchange"}})
-        listing = smoke.read(link)["command"]["Browse"]
+        listing = smoke.file_request(link, 18, purpose, "/exchange")
         smoke.browse_reply(link, listing, [package, folder])
         smoke.browse_applied(link)
         navigate(link, "y")
         smoke.browse_applied(link)
         navigate(link, "down")
         navigate(link, "y")
-        picked(link, purpose, folder["path"], True)
+        smoke.finish_file_request(link, 18, listing, {"Row": 1})
         smoke.browse_applied(link)
 
         purpose = {"LocalFile": 19}
-        smoke.send(link, {"Pick": {"purpose": purpose, "path": "/exchange"}})
-        listing = smoke.read(link)["command"]["Browse"]
+        listing = smoke.file_request(link, 19, purpose, "/exchange")
         smoke.browse_reply(link, listing, [package])
         smoke.browse_applied(link)
         navigate(link, "close")
-        picked(link, purpose, None, False)
+        smoke.finish_file_request(link, 19, listing)
 
     with smoke.client(home, "home", location) as (link, _):
         for name in ("review", "restore"):

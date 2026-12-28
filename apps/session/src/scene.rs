@@ -954,6 +954,12 @@ impl Core {
             .start(&self.paths.bin, role, &self.theme, &self.status)
         {
             if role.is_builtin_app() && role != Role::Home {
+                self.waiting = None;
+                if role == Role::Files {
+                    self.close_file_provider()?;
+                } else if role.is_management() {
+                    self.lost_management(role)?;
+                }
                 self.inform("应用未能启动，请稍后重试");
                 return self.go("home");
             }
@@ -1600,6 +1606,9 @@ impl Core {
     }
     pub(super) fn retire_client(&mut self, role: Role) {
         debug_assert!(role.is_builtin_app() && role != Role::Home);
+        if role == Role::Import {
+            self.withdraw_file_client(role);
+        }
         if matches!(role, Role::Import | Role::Files) {
             if let Some(epoch) = self.ui.epoch(role) {
                 self.workers.retire_browser(role, epoch);
@@ -1798,16 +1807,7 @@ impl Core {
                 self.ui
                     .emit(Role::Files, Event::FileAction(FileActionEvent::Available));
                 self.network_add_page();
-                if let Some((pick, path)) = self.pending_files.take() {
-                    self.ui.emit(
-                        Role::Files,
-                        if let Some(purpose) = pick {
-                            Event::Pick { purpose, path }
-                        } else {
-                            Event::OpenPath(path)
-                        },
-                    );
-                }
+                self.show_file_requests();
             }
             Some(Role::Shell) if expanding => {
                 self.ui.emit(Role::Shell, Event::Toast(None));
@@ -1861,11 +1861,14 @@ impl Core {
         if matches!(role, Role::Import | Role::Files) {
             self.workers.retire_browser(role, epoch);
         }
+        if role == Role::Import {
+            self.withdraw_file_client(role);
+        }
         if role == Role::Home {
             self.forget_page_client(role)?;
             self.exchange_focus_to(None)?;
         } else if role == Role::Files {
-            self.cancel_storage_pickers()?;
+            self.close_file_provider()?;
         }
         let failed_frame = self
             .monitor

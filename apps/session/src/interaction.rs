@@ -17,14 +17,7 @@ fn seat_allows_inactive(command: &Command) -> bool {
             | Command::LaunchAnchor { rect: None, .. }
             | Command::CancelBrowse { .. }
             | Command::FileAction(FileActionCommand::Cancel | FileActionCommand::ClearMark)
-            | Command::FinishFileTab {
-                result: FileTabResult::CancelConnection
-                    | FileTabResult::Pick {
-                        selection: None,
-                        ..
-                    },
-                ..
-            }
+            | Command::FileTab(FileTabCommand::Finish { selection: None, .. })
             | Command::Bottom {
                 event: Touch::Contacts(0)
                     | Touch::Key { down: false, .. }
@@ -59,6 +52,13 @@ impl Core {
                 return self.frame_failed(r, epoch, target, content)
             }
             _ => {}
+        }
+        if r == Role::Files {
+            if let Command::FileTab(command) = &msg.command {
+                if !matches!(command, FileTabCommand::Finish { .. }) {
+                    return self.file_tab_lifecycle(epoch, *command);
+                }
+            }
         }
         // A Files tab can lose focus while a credential check is still
         // queued. It may cancel its own request after the input handoff.
@@ -347,13 +347,20 @@ impl Core {
                 if request.path.as_os_str().is_empty() {
                     self.network_catalog(r);
                 }
-                let file_action = r == Role::Files && self.files_tasks.browsing(epoch, &request);
+                use workers::directory::BrowseUse;
+                let usage = if r == Role::Files && self.file_requests.browsing(epoch, &request) {
+                    BrowseUse::Picker
+                } else if r == Role::Files && self.files_tasks.browsing(epoch, &request) {
+                    BrowseUse::Actions
+                } else {
+                    BrowseUse::Read
+                };
                 if !self.workers.browse(
                     r,
                     epoch,
                     request.clone(),
                     self.workflow.root().into(),
-                    file_action,
+                    usage,
                 ) {
                     self.ui.emit(
                         r,
@@ -366,50 +373,10 @@ impl Core {
             {
                 self.workers.cancel_browse(r, epoch, browser, serial);
             }
-            Command::FinishFileTab { last, result } if r == Role::Files => {
-                let previous = self.focus.epoch;
-                match result {
-                    FileTabResult::CancelConnection => self.finish_add(None)?,
-                    FileTabResult::Pick { purpose, selection }
-                        if self.transfers.match_picker(purpose) =>
-                    {
-                        self.transfer_selected(purpose, selection)?;
-                    }
-                    FileTabResult::Pick { purpose, selection }
-                        if self.steam_list_picker_matches(purpose) =>
-                    {
-                        self.steam_list_picked(purpose, selection)?;
-                    }
-                    FileTabResult::Pick { purpose, selection } if purpose.is_local() => {
-                        self.archive_selection(purpose, selection)?;
-                    }
-                    FileTabResult::Pick { purpose, selection } if purpose.is_repair() => {
-                        self.repair_selection(purpose, selection)?;
-                    }
-                    FileTabResult::Pick {
-                        purpose: Pick::Root,
-                        selection: Some(selection),
-                    } if self.pages.root_picker => self.choose_root(selection.path)?,
-                    FileTabResult::Pick {
-                        purpose: Pick::Source,
-                        selection: Some(selection),
-                    } => {
-                        let result = self.workflow.add_from(&self.db, selection)?;
-                        self.import_result(result, true)?;
-                    }
-                    FileTabResult::Pick {
-                        selection: None, ..
-                    } => self.back(r)?,
-                    _ => {}
+            Command::FileTab(FileTabCommand::Finish { request, browser, serial, selection })
+                if r == Role::Files => {
+                    self.finish_file_request(epoch, generation, request, browser, serial, selection)?;
                 }
-                if last {
-                    if self.focus.epoch == previous {
-                        self.close_internal("files")?;
-                    } else {
-                        self.retire_files()?;
-                    }
-                }
-            }
             Command::DismissPicker if r == Role::Import => {
                 if let Some(key) = self.owner_task() {
                     self.workflow.dismiss_picker(&key);
@@ -518,16 +485,22 @@ impl Core {
     pub(super) fn work(&mut self, event: Update) -> Result<()> {
         match event {
             Update::Memory(generation, tasks) => self.memory_ready(generation, tasks),
+            Update::VerifiedFile(request, result) => self.verified_file(request, result)?,
             Update::Listed {
                 role,
                 page,
                 epoch,
-                file_action,
+                proof,
             } if self.ui.epoch(role) == Some(epoch) => {
-                let permit = file_action.and_then(|proof| {
-                    self.files_tasks
-                        .offered(epoch, page.browser, page.serial, proof)
-                });
+                use workers::directory::PageProof;
+                let permit = match proof {
+                    Some(PageProof::Actions(proof)) => self.files_tasks.offered(epoch, page.browser, page.serial, proof),
+                    Some(PageProof::Picker(proof)) if role == Role::Files => {
+                        self.file_requests.listed(epoch, &page, proof);
+                        None
+                    }
+                    _ => None,
+                };
                 self.ui.emit(role, Event::Browse(page));
                 if let Some(permit) = permit {
                     self.ui.emit(role, Event::FileAction(permit));

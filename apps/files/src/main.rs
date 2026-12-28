@@ -15,8 +15,18 @@ fn main() -> anyhow::Result<()> {
 struct Files {
     tabs: Vec<Browser>,
     index: usize,
+    links: Vec<Attached>,
+    latest_request: u64,
     source_scope: SourceScope,
     organize: Organize,
+}
+
+struct Attached {
+    request: u64,
+    browser: u64,
+    origin: Option<u64>,
+    purpose: FilePurpose,
+    initial: PathBuf,
 }
 
 #[derive(Default)]
@@ -83,31 +93,79 @@ impl Organize {
 }
 
 impl Files {
-    // Local exchange pickers hold a one-focus authorization in Session.
-    // Retiring that tab is not a user cancellation: no command may be sent
-    // for the expired ticket. Keep unrelated tabs and their selection intact.
-    fn retire_pickers(
-        &mut self,
-        matches: impl Fn(Pick) -> bool,
-        mut release: impl FnMut(&mut Browser),
-    ) -> bool {
-        let mut active_retired = false;
-        let mut next = self.index;
-        let mut pos = 0usize;
-        self.tabs.retain_mut(|tab| {
-            let remove = tab.picker.is_some_and(&matches);
-            if remove {
-                release(tab);
-                active_retired |= pos == self.index;
-                if pos < self.index {
-                    next -= 1;
-                }
+    fn current(&self) -> Option<u64> {
+        self.tabs.get(self.index).map(|tab| tab.browser_ref().0)
+    }
+
+    fn find_tab(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.browser_ref().0 == id)
+    }
+
+    fn link(&self, browser: u64) -> Option<&Attached> {
+        self.links.iter().find(|link| link.browser == browser)
+    }
+
+    fn has_ordinary_slot(&self) -> bool {
+        self.tabs.len() - self.links.len() < FILE_TABS
+    }
+
+    fn attach(&mut self, request: u64, purpose: FilePurpose, path: PathBuf) -> Option<(u64, bool)> {
+        if let Some(prior) = self.links.iter().find(|link| link.request == request) {
+            if prior.purpose != purpose || prior.initial != path {
+                return None;
             }
-            pos += 1;
-            !remove
+            self.index = self.find_tab(prior.browser)?;
+            return Some((prior.browser, false));
+        }
+        if request <= self.latest_request {
+            return None;
+        }
+        self.latest_request = request;
+        if self.links.len() >= FILE_REQUESTS {
+            return None;
+        }
+        let mut tab = Browser::default();
+        if let FilePurpose::Pick(pick) = purpose {
+            tab.picker = Some(pick);
+        }
+        let browser = tab.ensure_id();
+        self.links.push(Attached {
+            request,
+            browser,
+            origin: self.current(),
+            purpose,
+            initial: path.clone(),
         });
-        self.index = next.min(self.tabs.len().saturating_sub(1));
-        active_retired
+        tab.path = path;
+        self.index = self.tabs.len();
+        self.tabs.push(tab);
+        Some((browser, true))
+    }
+
+    fn remove_tab(&mut self, index: usize) -> Browser {
+        let current = self.current();
+        let tab = self.tabs.remove(index);
+        let removed = tab.browser_ref().0;
+        let origin = self.links.iter().position(|link| link.browser == removed)
+            .and_then(|at| self.links.remove(at).origin);
+        let restore = if current == Some(removed) { origin } else { current };
+        self.index = restore.and_then(|id| self.find_tab(id))
+            .unwrap_or_else(|| index.min(self.tabs.len().saturating_sub(1)));
+        tab
+    }
+
+    fn retire(&mut self, c: &mut Context, request: u64) {
+        if let Some(index) = self.links.iter().find(|link| link.request == request)
+            .and_then(|link| self.find_tab(link.browser)) {
+            if index == self.index {
+                c.clear();
+            }
+            let mut tab = self.remove_tab(index);
+            // An authoritative retirement never initiates a second cancellation.
+            tab.take_network_add();
+            tab.cancel(c);
+        }
+        c.send(Command::FileTab(FileTabCommand::Closed { request, empty: self.tabs.is_empty() }));
     }
 
     fn active_browser(&mut self, c: &mut Context) {
@@ -116,10 +174,8 @@ impl Files {
         }
         self.organize.permit = None;
         self.organize.revision = None;
-        let tab = self
-            .tabs
-            .get_mut(self.index)
-            .filter(|tab| tab.picker.is_none());
+        let ordinary = self.current().is_some_and(|id| self.link(id).is_none());
+        let tab = self.tabs.get_mut(self.index).filter(|_| ordinary);
         let browser = tab.as_ref().map(|tab| tab.browser_ref().0);
         c.send(Command::FileAction(FileActionCommand::Browser(browser)));
         if let Some(tab) = tab {
@@ -224,52 +280,67 @@ impl Files {
             });
         }
     }
-    fn open(&mut self, c: &mut Context, path: PathBuf, force: bool, picker: Option<Pick>) {
+    fn open(&mut self, c: &mut Context, path: PathBuf, force: bool) {
         if self.source_scope.dismiss() {
             c.clear();
         }
         if !force {
-            if let Some(n) = self
-                .tabs
-                .iter()
-                .position(|b| !b.network_active() && b.path == path && b.picker == picker)
-            {
+            if let Some(n) = self.tabs.iter().position(|b| {
+                self.link(b.browser_ref().0).is_none() && !b.network_active() && b.path == path
+            }) {
                 self.index = n;
                 self.tabs[n].refresh(c);
                 return;
             }
         }
-        if self.tabs.len() >= 9 && !picker.is_some_and(|pick| pick.is_repair() || pick.is_local()) {
+        if !self.has_ordinary_slot() {
             c.message("已有 9 个标签页，请先关闭一个");
             return;
         }
-        let mut b = Browser::default();
-        b.picker = picker;
-        b.path = path;
-        b.refresh(c);
+        let mut tab = Browser::default();
+        tab.path = path;
+        tab.refresh(c);
         self.index = self.tabs.len();
-        self.tabs.push(b);
+        self.tabs.push(tab);
     }
-    fn close(&mut self, c: &mut Context, selection: Option<PickedPath>) {
-        let tab = &mut self.tabs[self.index];
-        let result = if tab.take_network_add() {
-            Some(FileTabResult::CancelConnection)
+
+    fn open_ordinary(&mut self, c: &mut Context) {
+        if self.current().is_some_and(|id| self.link(id).is_none()) {
+            return;
+        }
+        if let Some(index) = self.tabs.iter().position(|tab| self.link(tab.browser_ref().0).is_none()) {
+            self.index = index;
         } else {
-            tab.picker
-                .take()
-                .map(|purpose| FileTabResult::Pick { purpose, selection })
-        };
-        // Cancel pending reads while this process still holds its focus lease.
+            self.open(c, PathBuf::new(), true);
+        }
+    }
+
+    fn close(&mut self, c: &mut Context, selection: Option<PickedPath>) {
+        let tab = &self.tabs[self.index];
+        let (browser, serial) = tab.browser_ref();
+        if let Some(link) = self.link(browser) {
+            if selection.is_some() && tab.path.as_os_str().is_empty() {
+                c.message("请先打开目标文件夹，再选择当前位置");
+                return;
+            }
+            let selection = selection.map(|path| {
+                tab.selected_row().filter(|_| tab.selected().is_some_and(|item| item.path == path.path))
+                    .map_or(FileChoice::Current, FileChoice::Row)
+            });
+            c.send(Command::FileTab(FileTabCommand::Finish {
+                request: link.request, browser, serial, selection,
+            }));
+            // Keep the tab until Session acknowledges settlement. A rejected
+            // late command cannot leave an invisible, still-live request.
+            return;
+        }
+        let mut tab = self.remove_tab(self.index);
         tab.cancel(c);
-        let last = self.tabs.len() == 1;
-        if let Some(result) = result {
-            c.send(Command::FinishFileTab { last, result });
-        } else if last {
+        if self.tabs.is_empty() {
             c.send(Command::Exit);
         }
-        self.tabs.remove(self.index);
-        self.index = self.index.min(self.tabs.len().saturating_sub(1));
     }
+
 }
 impl wdeck_ui::Application for Files {
     fn scroll(&mut self, surface: Surface, dy: f32) -> bool {
@@ -281,27 +352,21 @@ impl wdeck_ui::Application for Files {
     }
 
     fn handle(&mut self, c: &mut Context, event: Action) {
-        let previous = self.index;
-        let browser = self
-            .tabs
-            .get(previous)
-            .map(Browser::browser_ref)
-            .map(|(id, _)| id);
+        let browser = self.current();
         match event {
             Action::Receive(Event::FileAction(event)) => self.file_event(c, event),
             Action::Receive(Event::Network(event)) => {
-                if matches!(event, NetworkEvent::Add)
-                    && (self.tabs.is_empty() || self.tabs[self.index].picker.is_some())
-                {
-                    if self.tabs.len() >= 9 {
-                        c.send(Command::Network(Box::new(NetworkCommand::CancelAdd)));
-                        c.message("标签页已满，请先关闭一个标签");
-                        return;
+                let active = c.active;
+                if let NetworkEvent::Add { request, browser } = &event {
+                    if self.link(*browser).is_some_and(|entry| entry.purpose == FilePurpose::Network(*request)) {
+                        if let Some(index) = self.find_tab(*browser) {
+                            self.tabs[index].network_event(c, &event, active && index == self.index);
+                        }
                     }
-                    self.open(c, PathBuf::new(), true, None)
-                }
-                for (index, tab) in self.tabs.iter_mut().enumerate() {
-                    tab.network_event(c, &event, index == self.index);
+                } else {
+                    for (index, tab) in self.tabs.iter_mut().enumerate() {
+                        tab.network_event(c, &event, active && index == self.index);
+                    }
                 }
             }
             Action::Receive(Event::LocationsChanged) => {
@@ -309,23 +374,25 @@ impl wdeck_ui::Application for Files {
                     tab.invalidate_locations();
                 }
             }
-            Action::Receive(Event::OpenPath(path)) => self.open(c, path, false, None),
-            Action::Receive(Event::Pick { path, purpose }) => {
-                if purpose.is_repair() || purpose.is_local() {
-                    self.retire_pickers(
-                        |pick| {
-                            (purpose.is_repair() && pick.is_repair())
-                                || (purpose.is_local() && pick.is_local())
-                        },
-                        |tab| tab.cancel(c),
-                    );
+            Action::Receive(Event::OpenPath(path)) => self.open(c, path, false),
+            Action::Receive(Event::OpenFiles) => self.open_ordinary(c),
+            Action::Receive(Event::FileRequest { request, purpose, path }) => {
+                let Some((browser, fresh)) = self.attach(request, purpose, path) else {
+                    c.send(Command::FileTab(FileTabCommand::Busy { request }));
+                    return;
+                };
+                if self.source_scope.dismiss() {
+                    c.clear();
                 }
-                self.open(c, path, false, Some(purpose))
+                c.send(Command::FileTab(FileTabCommand::Opened { request, browser }));
+                if fresh && matches!(purpose, FilePurpose::Pick(_)) {
+                    self.tabs[self.index].refresh(c);
+                }
             }
+            Action::Receive(Event::RetireFileRequest(request)) => self.retire(c, request),
             Action::Receive(Event::Activation { active, .. }) => {
                 if !active {
-                    let expired = self.retire_pickers(Pick::is_local, |tab| tab.cancel(c));
-                    if self.organize.revision.take().is_some() || expired {
+                    if self.organize.revision.take().is_some() {
                         c.clear();
                     }
                     self.organize = Organize::default();
@@ -335,8 +402,6 @@ impl wdeck_ui::Application for Files {
                 }
                 if !active && self.source_scope.dismiss() {
                     c.clear();
-                } else if active && self.tabs.is_empty() {
-                    self.open(c, PathBuf::new(), false, None);
                 }
             }
             Action::Receive(Event::Browse(page)) => {
@@ -362,9 +427,9 @@ impl wdeck_ui::Application for Files {
                 if self.tabs[self.index].picker.is_none()
                     && !self.tabs[self.index].editing_connection() =>
             {
-                self.open(c, PathBuf::new(), true, None)
+                self.open(c, PathBuf::new(), true)
             }
-            Action::Nav(Nav::New) => self.open(c, PathBuf::new(), true, None),
+            Action::Nav(Nav::New) => self.open(c, PathBuf::new(), true),
             Action::Nav(Nav::Close) => self.close(c, None),
             Action::Tab(i) if i < self.tabs.len() => self.index = i,
             Action::Change(id, _) if id.starts_with("scope-") => {
@@ -421,19 +486,14 @@ impl wdeck_ui::Application for Files {
                 }
             }
         }
-        if self
-            .tabs
-            .get(self.index)
-            .map(Browser::browser_ref)
-            .map(|(id, _)| id)
-            != browser
-        {
-            self.active_browser(c);
-        }
-        if previous != self.index {
-            if let Some(tab) = self.tabs.get_mut(previous) {
-                tab.leave_connection_editor(c, true);
+        if self.current() != browser {
+            if let Some(index) = browser.and_then(|id| self.find_tab(id)) {
+                self.tabs[index].leave_connection_editor(c, true);
             }
+            if !self.links.is_empty() {
+                c.send(Command::FileTab(FileTabCommand::Current { browser: self.current() }));
+            }
+            self.active_browser(c);
         }
     }
     fn render(&mut self, c: &mut Context) {
@@ -477,29 +537,60 @@ impl wdeck_ui::Application for Files {
 mod tests {
     use super::*;
 
+    fn ordinary(files: &mut Files) -> u64 {
+        assert!(files.has_ordinary_slot());
+        let mut browser = Browser::default();
+        let id = browser.ensure_id();
+        files.index = files.tabs.len();
+        files.tabs.push(browser);
+        id
+    }
+
+    fn attach(files: &mut Files, id: u64, pick: Pick) -> u64 {
+        files.attach(id, FilePurpose::Pick(pick), "/same".into()).unwrap().0
+    }
+
     #[test]
-    fn expired_local_picker_leaves_normal_tabs_and_import_sources_in_place() {
+    fn nine_ordinary_tabs_and_two_requests_have_independent_capacity() {
         let mut files = Files::default();
-        for pick in [
-            None,
-            Some(Pick::LocalDirectory(7)),
-            Some(Pick::Source),
-            Some(Pick::RepairEntry(3)),
-        ] {
-            let mut tab = Browser::default();
-            tab.picker = pick;
-            files.tabs.push(tab);
-        }
-        files.index = 2;
-        let mut released = Vec::new();
-        assert!(!files.retire_pickers(Pick::is_local, |tab| released.push(tab.picker)));
-        assert_eq!(released, [Some(Pick::LocalDirectory(7))]);
-        assert_eq!(files.index, 1);
-        assert_eq!(files.tabs[1].picker, Some(Pick::Source));
-        assert_eq!(files.tabs[2].picker, Some(Pick::RepairEntry(3)));
-        files.tabs[1].picker = Some(Pick::LocalFile(10));
-        assert!(files.retire_pickers(Pick::is_local, |_| {}));
-        assert_eq!(files.index, 1);
-        assert_eq!(files.tabs.len(), 2);
+        let ordinary: Vec<_> = (0..9).map(|_| ordinary(&mut files)).collect();
+        assert!(!files.has_ordinary_slot());
+        let a = attach(&mut files, 1, Pick::Root);
+        let b = attach(&mut files, 2, Pick::LocalDirectory(22));
+        assert_ne!(a, b);
+        assert_eq!(files.tabs.len(), 11);
+        assert!(files.attach(3, FilePurpose::Pick(Pick::LocalFile(23)), "/same".into()).is_none());
+        assert_eq!(attach(&mut files, 1, Pick::Root), a);
+        assert_eq!(files.tabs.len(), 11);
+        assert!(files.attach(1, FilePurpose::Pick(Pick::LocalFile(23)), "/same".into()).is_none());
+        assert_eq!(attach(&mut files, 2, Pick::LocalDirectory(22)), b);
+        files.remove_tab(files.index);
+        assert_eq!(files.current(), Some(a));
+        files.remove_tab(files.index);
+        assert_eq!(files.current(), ordinary.last().copied());
+        assert_eq!(files.tabs.iter().map(|b| b.browser_ref().0).collect::<Vec<_>>(), ordinary);
+        assert!(files.attach(1, FilePurpose::Pick(Pick::Root), "/same".into()).is_none());
+    }
+
+    #[test]
+    fn background_close_preserves_identity_and_missing_source_uses_the_neighbour() {
+        let mut files = Files::default();
+        let left = ordinary(&mut files);
+        let middle = ordinary(&mut files);
+        let right = ordinary(&mut files);
+        files.index = 1;
+        files.remove_tab(1);
+        assert_eq!(files.current(), Some(right));
+        assert!(files.find_tab(middle).is_none());
+        let a = attach(&mut files, 10, Pick::LocalFile(100));
+        let b = attach(&mut files, 11, Pick::LocalFile(101));
+        files.remove_tab(files.find_tab(a).unwrap());
+        assert_eq!(files.current(), Some(b));
+        files.remove_tab(files.index);
+        assert_eq!(files.current(), Some(right));
+        files.remove_tab(files.index);
+        assert_eq!(files.current(), Some(left));
+        files.remove_tab(0);
+        assert!(files.current().is_none());
     }
 }

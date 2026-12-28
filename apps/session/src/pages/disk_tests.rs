@@ -144,10 +144,7 @@ fn storage_actor_archive_replies_follow_the_install_and_generation() -> Result<(
     press(&mut core, "manual-add")?;
     press(&mut core, "exchange-open")?;
     press(&mut core, "exchange-export")?;
-    let ticket = core
-        .pending_files
-        .as_ref()
-        .and_then(|(pick, _)| *pick)
+    let ticket = core.file_requests.last_pick()
         .context("missing archive ticket")?;
     let first_owner = core.pages.archive.unwrap();
     core.push(HOME, b.clone())?;
@@ -200,16 +197,15 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     core.start_repair(HOME, first.clone(), repair::Kind::Entry)?;
     let a = core.pages.view(HOME);
     press(&mut core, "choose")?;
-    let ticket = core
-        .pending_files
-        .as_ref()
-        .and_then(|(pick, _)| *pick)
+    let ticket = core.file_requests.last_pick()
         .context("missing repair ticket")?;
     core.start_repair(HOME, second.clone(), repair::Kind::Entry)?;
     let b = core.pages.view(HOME);
     assert_ne!(a, b);
+    let Some(View::Repair(a_id)) = a else { anyhow::bail!("missing first repair draft"); };
+    let Some(View::Repair(b_id)) = b else { anyhow::bail!("missing second repair draft"); };
     core.repair_selection(
-        ticket,
+        a_id, ticket,
         Some(PickedPath {
             entry_hint: None,
             path: replacement,
@@ -220,13 +216,10 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     assert!(!core.repairing(second.install.id));
     assert!(!core.archive_available(&first.id())?);
     press(&mut core, "choose")?;
-    let other = core
-        .pending_files
-        .as_ref()
-        .and_then(|(pick, _)| *pick)
+    let other = core.file_requests.last_pick()
         .context("missing other repair ticket")?;
     core.repair_selection(
-        other,
+        b_id, other,
         Some(PickedPath {
             entry_hint: None,
             path: second.install.root.join("other"),
@@ -256,26 +249,69 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     assert_eq!(db::get(&core.db, &first.id())?, Some(first));
     assert!(page(&core).field("apply").is_none());
     press(&mut core, "choose")?;
-    let ticket = core
-        .pending_files
-        .as_ref()
-        .and_then(|(pick, _)| *pick)
+    let ticket = core.file_requests.last_pick()
         .context("missing second ticket")?;
-    core.cancel_storage_pickers()?;
-    core.repair_selection(ticket, None)?;
-    assert!(core.pending_files.is_none());
+    core.close_file_provider()?;
+    core.repair_selection(a_id, ticket, None)?;
+    assert!(core.file_requests.last_pick().is_none());
     assert_eq!(core.pages.view(HOME), a);
     core.forget_page_client(HOME)?;
     assert!(core.pages.view(HOME).is_none());
-    core.pages.root_picker = true;
-    core.pending_files = Some((Some(Pick::Root), temp.path().to_owned()));
     core.pages.layout = Some(HOME);
     core.forget_page_client(HOME)?;
-    assert!(!core.pages.root_picker && core.pending_files.is_none());
     assert!(core.pages.layout.is_none());
     core.push(HOME, View::Power)?;
     core.leave_layouts()?;
     assert_eq!(core.pages.view(HOME), Some(View::Power));
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs isolated Xvfb, network namespace and built Home"]
+fn storage_actor_file_delegates_settle_independently_and_forget_a_lost_owner() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(actor_paths(&temp)?, false, tx, updates)?;
+    let first = publish(&mut core)?.install.id;
+    let second = publish_named(&mut core, "Second")?.install.id;
+    let mut offers = Vec::new();
+    for (id, browser) in [(first, 8), (second, 9)] {
+        core.begin_transfer(id)?;
+        press(&mut core, "transfer-choose")?;
+        let events = core.file_requests.offer(70);
+        let [Event::FileRequest { request, purpose: FilePurpose::Pick(pick), .. }] = events.as_slice()
+        else { anyhow::bail!("expected one new ticket"); };
+        offers.push((*request, *pick));
+        core.file_tab_lifecycle(70, FileTabCommand::Opened { request: *request, browser })?;
+    }
+    let (a, a_pick) = offers[0];
+    let (b, b_pick) = offers[1];
+    core.finish_file_request(70, 0, a, 9, 0, None)?;
+    core.finish_file_request(69, 0, b, 9, 0, None)?;
+    assert!(core.transfers.picker_matches(first, a_pick));
+    assert!(core.transfers.picker_matches(second, b_pick));
+    core.finish_file_request(70, 0, b, 9, 0, None)?;
+    assert!(!core.transfers.picker_matches(second, b_pick));
+    assert!(core.transfers.picker_matches(first, a_pick));
+    core.file_tab_lifecycle(70, FileTabCommand::Current { browser: Some(8) })?;
+    core.finish_file_request(70, 0, b, 9, 0, None)?;
+    core.finish_file_request(70, 0, a, 8, 0, None)?;
+    assert!(!core.transfers.picker_matches(first, a_pick));
+    assert_eq!(core.pages.view(HOME), Some(View::LibraryTransfer(second)));
+
+    core.push(HOME, View::Storage)?;
+    press(&mut core, "root")?;
+    let root = core.workflow.root().to_owned();
+    let offered = core.file_requests.offer(70);
+    let [Event::FileRequest { request, purpose: FilePurpose::Pick(Pick::Root), .. }] = offered.as_slice()
+    else { anyhow::bail!("missing library root request"); };
+    core.file_tab_lifecycle(70, FileTabCommand::Opened { request: *request, browser: 11 })?;
+    core.forget_page_client(HOME)?;
+    assert!(core.file_requests.last_pick().is_none());
+    core.finish_file_request(70, 0, *request, 11, 8, Some(FileChoice::Current))?;
+    assert_eq!(core.workflow.root(), root);
     Ok(())
 }
 
@@ -292,35 +328,29 @@ fn storage_actor_files_retirement_revokes_the_ticket_before_window_teardown() ->
     let revision = page(&core).revision;
     core.field(HOME, revision, "transfer-name", "Edited".into())?;
     press(&mut core, "transfer-choose")?;
-    let old = core
-        .pending_files
-        .as_ref()
-        .and_then(|(pick, _)| *pick)
+    let old = core.file_requests.last_pick()
         .context("missing first picker")?;
-    assert!(core.transfers.match_picker(old));
+    assert!(core.transfers.picker_matches(game.install.id, old));
 
     // Closing the task removes input authority immediately, even when the
     // compositor must keep its last frame until the next activation.
     core.retire_files()?;
     assert!(core.remove_after.contains(&Role::Files));
-    assert!(!core.transfers.match_picker(old));
-    assert!(!core.transfer_selected(old, None)?);
+    assert!(!core.transfers.picker_matches(game.install.id, old));
+    assert!(!core.transfer_selected(game.install.id, old, None)?);
     assert_eq!(page(&core).field("transfer-name").unwrap().value, "Edited");
 
     // An old window finishing its transition must not sweep a new request.
     press(&mut core, "transfer-choose")?;
-    let next = core
-        .pending_files
-        .as_ref()
-        .and_then(|(pick, _)| *pick)
+    let next = core.file_requests.last_pick()
         .context("missing second picker")?;
     assert_ne!(old, next);
     core.retire_client(Role::Files);
     assert!(!core.remove_after.contains(&Role::Files));
-    assert!(core.transfers.match_picker(next));
-    assert!(!core.transfer_selected(old, None)?);
-    core.cancel_storage_pickers()?;
-    assert!(!core.transfers.match_picker(next));
+    assert!(core.transfers.picker_matches(game.install.id, next));
+    assert!(!core.transfer_selected(game.install.id, old, None)?);
+    core.close_file_provider()?;
+    assert!(!core.transfers.picker_matches(game.install.id, next));
     assert_eq!(page(&core).field("transfer-name").unwrap().value, "Edited");
     Ok(())
 }
@@ -472,10 +502,9 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     core.push(HOME, View::Details(original.id()))?;
     press(&mut core, "library-transfer")?;
     press(&mut core, "transfer-choose")?;
-    let Some((Some(Pick::LocalDirectory(serial)), _)) = &core.pending_files else {
+    let Some(Pick::LocalDirectory(serial)) = core.file_requests.last_pick() else {
         anyhow::bail!("missing local directory picker");
     };
-    let serial = *serial;
     let selection = || {
         Some(PickedPath {
             entry_hint: None,
@@ -483,9 +512,9 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
             directory: true,
         })
     };
-    assert!(!core.transfer_selected(Pick::LocalDirectory(serial + 1), selection())?);
-    assert!(core.transfer_selected(Pick::LocalDirectory(serial), selection())?);
-    assert!(!core.transfer_selected(Pick::LocalDirectory(serial), selection())?);
+    assert!(!core.transfer_selected(id, Pick::LocalDirectory(serial + 1), selection())?);
+    assert!(core.transfer_selected(id, Pick::LocalDirectory(serial), selection())?);
+    assert!(!core.transfer_selected(id, Pick::LocalDirectory(serial), selection())?);
     core.exchange_focus_to(Some(Role::Shell))?;
     core.render_page(HOME)?;
     assert!(page(&core).field("transfer-review").is_some());

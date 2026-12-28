@@ -453,10 +453,8 @@ impl State {
             })
     }
 
-    pub(super) fn cancel_pickers(&mut self) {
-        for draft in self.drafts.values_mut() {
-            draft.picker = None;
-        }
+    pub(super) fn picker_matches(&self, id: Uuid, purpose: Pick) -> bool {
+        self.drafts.get(&id).is_some_and(|draft| draft.picker == Some(purpose))
     }
 
     fn cancel(&self, id: Uuid) {
@@ -717,15 +715,7 @@ impl Core {
     }
 
     pub(super) fn release_repair(&mut self, id: Uuid) {
-        if let Some(draft) = self.repair.drafts.remove(&id) {
-            if draft.picker.is_some()
-                && self
-                    .pending_files
-                    .as_ref()
-                    .is_some_and(|(pick, _)| *pick == draft.picker)
-            {
-                self.pending_files = None;
-            }
+        if self.repair.drafts.remove(&id).is_some() {
             self.repair.cancel(id);
         }
     }
@@ -758,7 +748,7 @@ impl Core {
                         return self.render_page(Role::Home);
                     }
                 }
-                let purpose = draft.kind.picker();
+                let purpose = draft.picker.unwrap_or_else(|| draft.kind.picker());
                 let path = if draft.kind == Kind::Entry {
                     draft.record.install.root.clone()
                 } else {
@@ -766,9 +756,8 @@ impl Core {
                 };
                 draft.stage = Stage::Choose;
                 draft.picker = Some(purpose);
-                self.pending_files = Some((Some(purpose), path));
                 self.render_page(Role::Home)?;
-                self.go("files")
+                self.request_file_pick(Role::Home, file_requests::Step::Repair { draft: id, purpose }, path)
             }
             "check" => {
                 let Stage::Selected(change) = &draft.stage else {
@@ -790,17 +779,14 @@ impl Core {
 
     pub(super) fn repair_selection(
         &mut self,
+        id: Uuid,
         purpose: Pick,
         selection: Option<PickedPath>,
     ) -> Result<()> {
-        let Some(draft) =
-            self.repair.drafts.values().find(|draft| {
-                draft.home == self.ui.epoch(Role::Home) && draft.picker == Some(purpose)
-            })
+        let Some(draft) = self.repair_draft(id).filter(|draft| draft.picker == Some(purpose))
         else {
             return Ok(());
         };
-        let id = draft.id;
         let change =
             selection.map(|selection| Change::from_selection(&draft.record, draft.kind, selection));
         self.repair.drafts.get_mut(&id).unwrap().picker = None;
@@ -808,9 +794,6 @@ impl Core {
             Some(Ok(change)) => self.queue_repair(id, change, None)?,
             Some(Err(error)) => self.repair_error(id, error)?,
             None => self.refresh_repair(id)?,
-        }
-        if self.pages.view(Role::Home) == Some(View::Repair(id)) {
-            self.go("home")?;
         }
         Ok(())
     }

@@ -440,12 +440,16 @@ impl State {
         }
     }
 
-    fn stop(&mut self) {
+    fn revoke_writes(&mut self) {
         self.cancel_install();
         self.show_write_result = false;
         if let Some(permit) = self.write_permit.take() {
             permit.revoke();
         }
+    }
+
+    fn stop(&mut self) {
+        self.revoke_writes();
         if let Some(cancel) = self.reading.take() {
             cancel.cancel();
         }
@@ -646,7 +650,9 @@ impl State {
 
 impl Core {
     pub(super) fn open_steam_list(&mut self) -> Result<()> {
-        self.steam_list.open();
+        if !self.pages.contains_view(Role::Home, &View::SteamList) {
+            self.steam_list.open();
+        }
         self.push(Role::Home, View::SteamList)
     }
 
@@ -654,34 +660,26 @@ impl Core {
         let foreground = self.pages.view(Role::Home) == Some(View::SteamList);
         let focused =
             foreground && self.focus.active().and_then(|target| target.role) == Some(Role::Home);
-        if self.steam_list.report(report, foreground, focused) {
+        let alive = self.pages.contains_view(Role::Home, &View::SteamList);
+        if self.steam_list.report(report, alive, focused) && foreground {
             self.render_page(Role::Home)?;
         }
         Ok(())
     }
 
     pub(super) fn steam_list_picker_matches(&self, purpose: Pick) -> bool {
-        self.pages.view(Role::Home) == Some(View::SteamList)
-            && matches!(self.steam_list.screen, Screen::Pick(wanted, _) if wanted == purpose)
+        matches!(self.steam_list.screen, Screen::Pick(wanted, _) if wanted == purpose)
     }
 
-    pub(super) fn steam_list_focus(&mut self, owner: Option<Role>, handoff: Option<Pick>) -> bool {
-        if self.pages.view(Role::Home) != Some(View::SteamList) {
-            return false;
-        }
-        if owner == Some(Role::Home) {
-            if matches!(self.steam_list.screen, Screen::Pick(..)) {
-                self.steam_list.show_contents();
-            }
+    pub(super) fn steam_list_focus(&mut self, owner: Option<Role>) -> bool {
+        if owner == Some(Role::Home) && self.pages.view(Role::Home) == Some(View::SteamList) {
             return self.steam_list.resume_presence() | std::mem::take(&mut self.steam_list.redraw);
         }
-        let already_files = self.focus.active().and_then(|t| t.role) == Some(Role::Files);
-        if owner == Some(Role::Files)
-            && matches!(self.steam_list.screen, Screen::Pick(token, _) if handoff == Some(token) || already_files)
-        {
-            return false;
+        self.steam_list.revoke_writes();
+        if let Screen::Install(receipt) = self.steam_list.screen {
+            self.steam_list.screen = Screen::Detail(receipt.app);
+            self.steam_list.redraw = true;
         }
-        self.steam_list.suspend();
         false
     }
 
@@ -705,8 +703,9 @@ impl Core {
         if let Some(value) = value.filter(|value| !value.directory) {
             if !self.steam_mutations_allowed() {
                 self.steam_list.show_contents();
-                self.go("home")?;
-                self.render_page(Role::Home)?;
+                if self.pages.view(Role::Home) == Some(View::SteamList) {
+                    self.render_page(Role::Home)?;
+                }
                 self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);
                 return Ok(());
             }
@@ -727,18 +726,21 @@ impl Core {
         } else {
             self.steam_list.show_contents();
         }
-        self.go("home")?;
-        self.render_page(Role::Home)
+        if self.pages.view(Role::Home) == Some(View::SteamList) {
+            self.render_page(Role::Home)?;
+        }
+        Ok(())
     }
 
     fn steam_list_choose(&mut self, name: Option<String>) -> Result<()> {
         let pick = Pick::LocalFile(Uuid::new_v4().as_u128() as u64);
         self.steam_list.screen = Screen::Pick(pick, name);
-        self.pending_files = Some((Some(pick), PathBuf::new()));
-        self.open_task("files")
+        self.render_page(Role::Home)?;
+        self.request_file_pick(Role::Home, crate::file_requests::Step::Steam(pick), PathBuf::new())
     }
 
     pub(super) fn steam_list_back(&mut self) -> Result<()> {
+        self.withdraw_file_view(Role::Home, &View::SteamList);
         self.steam_list.stop();
         match self.steam_list.screen {
             Screen::Lists => self.pop(Role::Home),

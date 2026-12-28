@@ -171,8 +171,12 @@ fn destination(view: &View, action: SidebarAction, owner: Option<String>) -> Opt
         }
         (View::Game(id) | View::Details(id), SidebarAction::Open) => Destination::Game(id.clone()),
         (View::System(_), SidebarAction::Layout) => Destination::Layout(None),
-        (View::System(category), SidebarAction::Open) => Destination::Settings(View::System(*category)),
-        (View::System(SettingsCategory::Network), SidebarAction::Proxy) => Destination::Settings(View::Proxy),
+        (View::System(category), SidebarAction::Open) => {
+            Destination::Settings(View::System(*category))
+        }
+        (View::System(SettingsCategory::Network), SidebarAction::Proxy) => {
+            Destination::Settings(View::Proxy)
+        }
         (_, SidebarAction::Proxy) => return None,
         (View::Device(section), _) => Destination::Settings(View::SettingsTarget {
             device: SettingsDevice::from_section(section)?,
@@ -272,7 +276,9 @@ impl Core {
         if !retained {
             self.clear(Role::Home)?;
         }
-        let Some((parent, target)) = destination.legacy_views() else { return Ok(false) };
+        let Some((parent, target)) = destination.legacy_views() else {
+            return Ok(false);
+        };
         if let Some(parent) = parent.filter(|_| !retained) {
             self.pages.stacks.insert(Role::Home, vec![parent]);
         }
@@ -381,7 +387,8 @@ mod tests {
         assert_eq!(
             destination(&view, SidebarAction::Open, None),
             Some(Destination::Settings(View::SettingsTarget {
-                device: SettingsDevice::Bluetooth, cursor: None,
+                device: SettingsDevice::Bluetooth,
+                cursor: None,
             }))
         );
 

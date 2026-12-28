@@ -336,8 +336,14 @@ mod tests {
     #[test]
     fn only_the_current_consumer_and_editor_can_complete_the_shield() {
         let mut gate = FilesPreview::default();
-        let first = PreviewShield { client: 7, token: 1 };
-        let next = PreviewShield { client: 7, token: 2 };
+        let first = PreviewShield {
+            client: 7,
+            token: 1,
+        };
+        let next = PreviewShield {
+            client: 7,
+            token: 2,
+        };
         assert!(gate.begin(first, Some(3)));
         assert!(!gate.cleared(first, 4));
         gate.end(7, 1);
@@ -348,7 +354,10 @@ mod tests {
         assert!(!gate.cleared(first, 3));
         assert!(gate.cleared(next, 3));
         assert!(!gate.cleared(next, 3));
-        let replacement = PreviewShield { client: 8, token: 2 };
+        let replacement = PreviewShield {
+            client: 8,
+            token: 2,
+        };
         assert!(gate.begin(replacement, Some(4)));
         assert!(!gate.cleared(next, 4));
         assert!(gate.cleared(replacement, 4));
@@ -374,8 +383,17 @@ mod tests {
         gate.stage((window, first));
         assert!(gate.publish((window, first)));
         assert!(!gate.publish((window, first)));
-        assert!(gate.begin(PreviewShield { client: 7, token: 4 }, Some(3)));
-        let frame = FilesFrame { privacy: 4, ..first };
+        assert!(gate.begin(
+            PreviewShield {
+                client: 7,
+                token: 4
+            },
+            Some(3)
+        ));
+        let frame = FilesFrame {
+            privacy: 4,
+            ..first
+        };
         gate.stage((window, frame));
         assert!(!gate.publish((window, frame)));
         assert!(!gate.end(7, 3));
@@ -386,8 +404,14 @@ mod tests {
         for stale in [
             first,
             FilesFrame { client: 8, ..frame },
-            FilesFrame { generation: 2, ..frame },
-            FilesFrame { content: 3, ..frame },
+            FilesFrame {
+                generation: 2,
+                ..frame
+            },
+            FilesFrame {
+                content: 3,
+                ..frame
+            },
         ] {
             assert!(!gate.publish((window, stale)));
         }
@@ -404,7 +428,13 @@ mod tests {
         // Interruption between submission and receipt retires either kind
         // of proof, including a genuine first frame for a previous visit.
         gate.stage((window, frame));
-        assert!(gate.begin(PreviewShield { client: 7, token: 5 }, None));
+        assert!(gate.begin(
+            PreviewShield {
+                client: 7,
+                token: 5
+            },
+            None
+        ));
         assert!(gate.end(7, 5));
         assert!(!gate.publish((window, frame)));
         assert!(gate.public.is_none());
@@ -464,7 +494,13 @@ mod tests {
         window.start_time = Some(46);
         assert!(gate.source(1, &window, true).is_none());
         window.start_time = Some(45);
-        gate.begin(PreviewShield { client: 1, token: 1 }, None);
+        gate.begin(
+            PreviewShield {
+                client: 1,
+                token: 1,
+            },
+            None,
+        );
         gate.end(1, 1);
         assert!(gate.source(1, &window, true).is_none());
         let (preview, implicit) = plan(&card, &window, false).unwrap();

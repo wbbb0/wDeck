@@ -127,7 +127,10 @@ pub(super) enum View {
     QuickLayout,
     Device(String),
     // Trusted deep link, resolved before installing a page permit.
-    SettingsTarget { device: SettingsDevice, cursor: Option<String> },
+    SettingsTarget {
+        device: SettingsDevice,
+        cursor: Option<String>,
+    },
     Storage,
     Disk(disk::Screen),
     Hidden,
@@ -464,8 +467,12 @@ impl Pages {
     /// Retain presentation only. Pending reads, pairing scopes and all
     /// device write authority expire as soon as this host loses ownership.
     fn suspend_device(&mut self, role: Role) -> Option<u64> {
-        let revision = self.permits.get(&role)
-            .filter(|p| matches!(p.view, View::Device(_)) && self.view(role).as_ref() == Some(&p.view))
+        let revision = self
+            .permits
+            .get(&role)
+            .filter(|p| {
+                matches!(p.view, View::Device(_)) && self.view(role).as_ref() == Some(&p.view)
+            })
             .map(|p| p.wire.revision);
         if revision.is_some() || self.scope(role).is_some() {
             self.retire_device(role);
@@ -718,7 +725,10 @@ impl Core {
         }
         let mut p = self.pages.grant(r, view, page);
         if r == SETTINGS {
-            let movement = self.pages.pending_settings.take()
+            let movement = self
+                .pages
+                .pending_settings
+                .take()
                 .map_or(SettingsMove::Replay, |intent| intent.movement);
             self.pages.settings_wire(&mut p, movement);
         }
@@ -726,8 +736,10 @@ impl Core {
     }
     pub(super) fn replay(&self, r: Role) {
         if (r == Role::Home && self.pages.retained_home_device)
-            || (r == SETTINGS && (self.pages.retained_settings_device
-                || self.pages.pending_settings.is_some() || self.pages.device.contains_key(&r)))
+            || (r == SETTINGS
+                && (self.pages.retained_settings_device
+                    || self.pages.pending_settings.is_some()
+                    || self.pages.device.contains_key(&r)))
         {
             return;
         }
@@ -955,7 +967,9 @@ impl Core {
             Route::Disk => Ok(()),
             Route::Hidden => self.push(r, View::Hidden),
             Route::Library => self.go("home"),
-            Route::Appearance => self.open_management(ManagementKind::Settings, None, Some(View::Theme)),
+            Route::Appearance => {
+                self.open_management(ManagementKind::Settings, None, Some(View::Theme))
+            }
             Route::Steam => self.steam(),
         }
     }
@@ -1053,7 +1067,13 @@ impl Core {
                     if r == Role::Home {
                         self.pages.retained_home_device = false;
                     }
-                    if r == SETTINGS && self.pages.pending_settings.as_ref().is_some_and(|p| p.movement == SettingsMove::Open) {
+                    if r == SETTINGS
+                        && self
+                            .pages
+                            .pending_settings
+                            .as_ref()
+                            .is_some_and(|p| p.movement == SettingsMove::Open)
+                    {
                         self.inform("系统忙，请稍后重试");
                         self.cancel_settings_target();
                         return Ok(());
@@ -1239,12 +1259,20 @@ impl Core {
         }
         self.pages.device.remove(&r);
         let cursor = if r == SETTINGS {
-            self.pages.pending_settings.as_ref().and_then(|p| p.cursor.clone())
+            self.pages
+                .pending_settings
+                .as_ref()
+                .and_then(|p| p.cursor.clone())
         } else {
             None
         };
-        if r == SETTINGS && result.is_err()
-            && self.pages.pending_settings.as_ref().is_some_and(|p| p.movement == SettingsMove::Open)
+        if r == SETTINGS
+            && result.is_err()
+            && self
+                .pages
+                .pending_settings
+                .as_ref()
+                .is_some_and(|p| p.movement == SettingsMove::Open)
         {
             self.inform("目标已更新，请重新选择");
             self.cancel_settings_target();
@@ -2116,7 +2144,9 @@ mod tests {
             for revision in &old {
                 assert!(pages.authorize(role, *revision, "name", "old").is_none());
             }
-            assert!(pages.authorize(role, fresh.revision, "name", "new").is_some());
+            assert!(pages
+                .authorize(role, fresh.revision, "name", "new")
+                .is_some());
             old.push(fresh.revision);
         }
     }

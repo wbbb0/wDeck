@@ -8,7 +8,11 @@ fn seat_allows_inactive(command: &Command) -> bool {
         Command::TransitionDone(_)
             | Command::Back
             | Command::Editor { visible: false, .. }
-            | Command::SettingsEditor { revision: 0, visible: false, .. }
+            | Command::SettingsEditor {
+                revision: 0,
+                visible: false,
+                ..
+            }
             | Command::HideKeyboard { .. }
             | Command::LaunchAnchor { rect: None, .. }
             | Command::CancelBrowse { .. }
@@ -213,7 +217,12 @@ impl Core {
             return Ok(());
         }
         match msg.command {
-            Command::SettingsEditor { revision, field, token, visible } if r == pages::SETTINGS => {
+            Command::SettingsEditor {
+                revision,
+                field,
+                token,
+                visible,
+            } if r == pages::SETTINGS => {
                 if revision == 0 && field.is_empty() && !visible {
                     if self.pages.release_settings_token(token) {
                         self.editor_target(r, 0, false)?;
@@ -247,7 +256,10 @@ impl Core {
                     }
                 }
                 Role::App(_) => {
-                    if let Some(key) = self.owner_task().filter(|key| self.management.role(key) == Some(r)) {
+                    if let Some(key) = self
+                        .owner_task()
+                        .filter(|key| self.management.role(key) == Some(r))
+                    {
                         self.close_internal(&key)?;
                     }
                 }
@@ -284,7 +296,9 @@ impl Core {
                 self.update_task(true)?
             }
             Command::Switch { id }
-                if r == Role::Switcher && self.switchable_task(&id) && !self.imports.hidden(&id) =>
+                if r == Role::Switcher
+                    && self.switchable_task(&id)
+                    && !self.imports.hidden(&id) =>
             {
                 self.depart(&id, 0)?
             }

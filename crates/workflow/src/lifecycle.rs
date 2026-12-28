@@ -25,7 +25,10 @@ impl Task {
         CancelTarget {
             id: self.id,
             step: self.step,
-            job: self.prepared.as_ref().map(|job| (job.generation, job.state)),
+            job: self
+                .prepared
+                .as_ref()
+                .map(|job| (job.generation, job.state)),
             issue: self.issue,
         }
     }

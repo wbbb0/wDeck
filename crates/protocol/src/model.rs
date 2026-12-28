@@ -981,9 +981,15 @@ impl SettingsDevice {
     }
 
     pub fn from_section(value: &str) -> Option<Self> {
-        [Self::Wifi, Self::Bluetooth, Self::Display, Self::Audio, Self::Power]
-            .into_iter()
-            .find(|d| d.section() == value)
+        [
+            Self::Wifi,
+            Self::Bluetooth,
+            Self::Display,
+            Self::Audio,
+            Self::Power,
+        ]
+        .into_iter()
+        .find(|d| d.section() == value)
     }
 }
 

@@ -293,9 +293,9 @@ impl Clients {
                 .any(|(&(role, _), c)| role != Role::Bottom && excludes(c.process, c.window, w))
     }
     pub fn verified(&self, role: Role, w: &WindowInfo) -> bool {
-        self.active.get(&role).is_some_and(|c| {
-            c.bound && !c.failed.load(Ordering::Acquire) && c.matches(role, w)
-        })
+        self.active
+            .get(&role)
+            .is_some_and(|c| c.bound && !c.failed.load(Ordering::Acquire) && c.matches(role, w))
     }
     pub fn observe_windows(&mut self, windows: &[WindowInfo]) {
         for (&role, c) in &mut self.active {
@@ -303,9 +303,8 @@ impl Clients {
                 c.bound = windows.iter().any(|w| c.matches(role, w));
             }
         }
-        self.retiring.retain(|_, c| {
-            !c.reaped || windows.iter().any(|w| excludes(c.process, c.window, w))
-        });
+        self.retiring
+            .retain(|_, c| !c.reaped || windows.iter().any(|w| excludes(c.process, c.window, w)));
     }
     pub fn online(&mut self, role: Role, window: u32) -> bool {
         if window <= 1
@@ -452,9 +451,8 @@ impl Clients {
                 let _ = c.child.kill();
                 let _ = c.child.wait();
             }
-            let success = clean
-                && status.is_some_and(|s| s.success())
-                && c.exit_sent.load(Ordering::Acquire);
+            let success =
+                clean && status.is_some_and(|s| s.success()) && c.exit_sent.load(Ordering::Acquire);
             drop(scope);
             let _ = sink.send(Reaped {
                 role,

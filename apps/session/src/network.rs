@@ -1136,6 +1136,7 @@ mod tests {
         let second = core.network.items[1].root();
         for (serial, path) in [(4, first.clone()), (5, second.clone())] {
             core.network.snapshots.push_back(Snapshot {
+                import: Some("import:fixture".into()),
                 ticket: (Role::Import, 2, serial),
                 path,
                 listing: DirectoryListing::default(),

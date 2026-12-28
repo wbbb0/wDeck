@@ -302,9 +302,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
         contact: None,
         fling: None,
     };
-    RT.with(|r| {
-        *r.borrow_mut() = Some(Runtime { app, c })
-    });
+    RT.with(|r| *r.borrow_mut() = Some(Runtime { app, c }));
     slint::run_event_loop_until_quit()?;
     RT.with(|r| r.borrow_mut().take());
     Ok(())

@@ -76,9 +76,10 @@ fn scope(core: &Core) -> Option<Scope> {
         return None;
     }
     let keyboard = scene.owner().window;
-    let bottom = core.ui.window(Role::Bottom).filter(|_| {
-        core.control.bottom_lit && scene.layer.as_ref().is_none_or(|l| l.passive())
-    });
+    let bottom = core
+        .ui
+        .window(Role::Bottom)
+        .filter(|_| core.control.bottom_lit && scene.layer.as_ref().is_none_or(|l| l.passive()));
     Some(Scope {
         generation: core.focus.epoch,
         keyboard,
@@ -125,7 +126,10 @@ impl Server {
         // Paths::open has verified the private 0700 runtime directory. Never
         // replace a pre-existing socket, even after a previous session crashed.
         let session = wdeck_launcher::inspect_process(std::process::id())?;
-        let path = runtime.join(format!("focus-{}-{}.sock", session.pid, session.start_ticks));
+        let path = runtime.join(format!(
+            "focus-{}-{}.sock",
+            session.pid, session.start_ticks
+        ));
         let endpoint = Endpoint {
             listener: UnixListener::bind(&path)?,
             path,

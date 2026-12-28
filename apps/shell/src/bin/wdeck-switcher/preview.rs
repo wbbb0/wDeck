@@ -558,7 +558,14 @@ mod tests {
         assert_eq!(pins.source.line.snapshot.size().width, 0);
         assert_eq!(pins.anchor.line.snapshot.size().width, 0);
         let mut reused = old.clone();
-        reused.preview.as_mut().unwrap().files.as_mut().unwrap().privacy += 1;
+        reused
+            .preview
+            .as_mut()
+            .unwrap()
+            .files
+            .as_mut()
+            .unwrap()
+            .privacy += 1;
         switcher.cards[0] = reused.clone();
         worker.complete(&mut switcher.previews, Some(pixels(5, 3)), &switcher.cards);
         assert!(!switcher.previews.capturing_files());

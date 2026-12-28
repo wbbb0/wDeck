@@ -134,11 +134,13 @@ impl Draft {
                 .fields([
                     Field::new("name", "名称")
                         .value(name)
-                        .keep_edit().edit(wdeck_proxy::MAX_NAME_CHARS),
+                        .keep_edit()
+                        .edit(wdeck_proxy::MAX_NAME_CHARS),
                     Field::new("url", "代理 URL")
                         .value(url)
                         .note("http://主机:端口")
-                        .keep_edit().edit(Endpoint::MAX_LENGTH),
+                        .keep_edit()
+                        .edit(Endpoint::MAX_LENGTH),
                 ]);
                 if let Some(id) = id {
                     let hooks = integration::external_hooks_supported();
@@ -168,7 +170,8 @@ impl Draft {
                 )
                 .fields([Field::new("address", "域名、IP 或网段")
                     .value(value)
-                    .keep_edit().edit(wdeck_proxy::MAX_BYPASS_CHARS)]);
+                    .keep_edit()
+                    .edit(wdeck_proxy::MAX_BYPASS_CHARS)]);
                 if old.is_some() {
                     page.push(delete_action());
                 }

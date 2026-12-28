@@ -340,12 +340,18 @@ pub enum Event {
     PresentFrame(Frame),
     CommitFrame(Frame),
     CancelFrame(FrameTarget),
-    SettingsBack { revision: u64 },
+    SettingsBack {
+        revision: u64,
+    },
     ImportProgress(crate::ImportHeader),
     /// Retire only this task's window state, even when another task owns the host.
-    ImportClosed { task: String },
+    ImportClosed {
+        task: String,
+    },
     /// A workflow transition invalidated the selection step, not the task.
-    ImportPickerClosed { task: String },
+    ImportPickerClosed {
+        task: String,
+    },
     Network(crate::NetworkEvent),
     ToggleKeyboard,
     KeyboardPad {

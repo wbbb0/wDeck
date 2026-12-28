@@ -679,12 +679,19 @@ impl Context {
         if self.active && self.status.keyboard_routing {
             if self.role == Role::App(ManagementKind::Settings) {
                 let (revision, field) = match &self.edit {
-                    Some(Edit::Field { revision, key, remote: true, .. }) => (*revision, key.clone()),
+                    Some(Edit::Field {
+                        revision,
+                        key,
+                        remote: true,
+                        ..
+                    }) => (*revision, key.clone()),
                     None => (0, String::new()),
                     _ => return,
                 };
                 self.send(Command::SettingsEditor {
-                    revision, field, token: self.editor_token,
+                    revision,
+                    field,
+                    token: self.editor_token,
                     visible: self.edit.is_some() && self.w.get_editor_keys(),
                 });
                 return;
@@ -1115,12 +1122,16 @@ impl Runtime {
         };
         if self.c.pending_secret.is_some() {
             match &event {
-                Action::Nav(Nav::B) | Action::Receive(Event::Navigate(Nav::B)) | Action::Dismiss => {
+                Action::Nav(Nav::B)
+                | Action::Receive(Event::Navigate(Nav::B))
+                | Action::Dismiss => {
                     self.c.end_edit();
                     return;
                 }
                 Action::Receive(Event::Navigate(_)) => return,
-                Action::Receive(Event::Activation { .. } | Event::OpenPath(_) | Event::Pick { .. })
+                Action::Receive(
+                    Event::Activation { .. } | Event::OpenPath(_) | Event::Pick { .. },
+                )
                 | Action::WindowBlur => self.c.end_edit(),
                 Action::Receive(_) | Action::Render | Action::Resize => {}
                 _ => return,

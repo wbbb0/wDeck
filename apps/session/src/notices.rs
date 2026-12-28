@@ -369,8 +369,10 @@ impl Notices {
     }
 
     pub fn links_to_task(&self, route: &str) -> bool {
-        self.history.iter().any(|item| matches!(&item.source,
-            Source::Task(Some(task)) if task == route))
+        self.history.iter().any(|item| {
+            matches!(&item.source,
+            Source::Task(Some(task)) if task == route)
+        })
     }
 
     pub fn task(&self, id: &str) -> Option<String> {

@@ -15,7 +15,11 @@ pub struct Management {
 
 impl Management {
     pub fn new(kind: ManagementKind) -> Self {
-        Self { kind, history: History::default(), revision: 0 }
+        Self {
+            kind,
+            history: History::default(),
+            revision: 0,
+        }
     }
 }
 
@@ -30,9 +34,11 @@ impl Application for Management {
             }
             if let Some(plan) = page.as_mut().and_then(|p| p.settings_navigation.take()) {
                 if self.history.current != Some(plan.route) {
-                    let state = self.history.apply(
-                        plan.route, plan.movement, c.settings_dirty(), || c.park_settings(),
-                    );
+                    let state =
+                        self.history
+                            .apply(plan.route, plan.movement, c.settings_dirty(), || {
+                                c.park_settings()
+                            });
                     if plan.movement != SettingsMove::Category {
                         c.restore_settings(state, page);
                         return;
@@ -50,9 +56,14 @@ impl Application for Management {
         match event {
             Action::Receive(Event::SettingsBack { revision })
                 if self.kind == ManagementKind::Settings
-                    && c.remote.as_ref().is_some_and(|p| p.page.revision == revision) =>
+                    && c.remote
+                        .as_ref()
+                        .is_some_and(|p| p.page.revision == revision) =>
             {
-                c.send(Command::SettingsReturn { revision, target: self.history.previous() });
+                c.send(Command::SettingsReturn {
+                    revision,
+                    target: self.history.previous(),
+                });
             }
             Action::Nav(Nav::B) => c.send(Command::Back),
             Action::Custom(action) if action == "Exit" => c.send(Command::Exit),

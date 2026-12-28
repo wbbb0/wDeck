@@ -33,21 +33,34 @@ fn settings_view(route: SettingsRoute) -> View {
 
 impl Pages {
     pub(super) fn settings_wire(&self, p: &mut Page, movement: SettingsMove) {
-        let Some(route) = self.view(SETTINGS).as_ref().and_then(settings_route) else { return };
+        let Some(route) = self.view(SETTINGS).as_ref().and_then(settings_route) else {
+            return;
+        };
         p.settings_navigation = Some(SettingsNavigation { route, movement });
     }
 
     pub(crate) fn settings_current(&self, role: Role, view: &View) -> bool {
-        role == SETTINGS && self.permits.get(&role).is_some_and(|p|
-            &p.view == view && self.settings_permit(p.wire.revision).is_some())
+        role == SETTINGS
+            && self
+                .permits
+                .get(&role)
+                .is_some_and(|p| &p.view == view && self.settings_permit(p.wire.revision).is_some())
     }
 
     pub(super) fn abandon_settings_navigation(&mut self) {
-        let Some(pending) = self.pending_settings.take() else { return };
-        let fallback = pending.origin.or_else(|| {
-            self.view(SETTINGS).as_ref().and_then(settings_route)
-                .and_then(SettingsRoute::parent).map(settings_view)
-        }).unwrap_or(View::System(SettingsCategory::Network));
+        let Some(pending) = self.pending_settings.take() else {
+            return;
+        };
+        let fallback = pending
+            .origin
+            .or_else(|| {
+                self.view(SETTINGS)
+                    .as_ref()
+                    .and_then(settings_route)
+                    .and_then(SettingsRoute::parent)
+                    .map(settings_view)
+            })
+            .unwrap_or(View::System(SettingsCategory::Network));
         self.stacks.insert(SETTINGS, vec![fallback]);
     }
 
@@ -76,13 +89,19 @@ impl Pages {
     }
 
     pub(crate) fn settings_editor_live(&self, token: u64) -> bool {
-        self.settings_editor.as_ref().is_some_and(|(issued, revision, key)| {
-            token == *issued && self.settings_editor_allowed(*revision, key)
-        })
+        self.settings_editor
+            .as_ref()
+            .is_some_and(|(issued, revision, key)| {
+                token == *issued && self.settings_editor_allowed(*revision, key)
+            })
     }
 
     pub(crate) fn release_settings_token(&mut self, token: u64) -> bool {
-        if self.settings_editor.as_ref().is_some_and(|(current, ..)| *current == token) {
+        if self
+            .settings_editor
+            .as_ref()
+            .is_some_and(|(current, ..)| *current == token)
+        {
             self.settings_editor = None;
             return true;
         }
@@ -90,9 +109,15 @@ impl Pages {
     }
 
     fn settings_editor_allowed(&self, revision: u64, key: &str) -> bool {
-        let Some(p) = self.settings_permit(revision) else { return false };
-        let Some(field) = p.wire.field(key).filter(|field| !field.disabled) else { return false };
-        let Control::Text { secret, .. } = field.control else { return false };
+        let Some(p) = self.settings_permit(revision) else {
+            return false;
+        };
+        let Some(field) = p.wire.field(key).filter(|field| !field.disabled) else {
+            return false;
+        };
+        let Control::Text { secret, .. } = field.control else {
+            return false;
+        };
         match &p.view {
             View::Device(section) if p.scope.is_some() => matches!(
                 (section.as_str(), key, secret),
@@ -121,8 +146,13 @@ impl Core {
         }
         // P6 will give these tools their own hosts. Until then they continue
         // in Home above its existing sheet, without extending Settings' grants.
-        ensure!(matches!(view, View::Storage | View::Hidden | View::Sensitivity
-            | View::Layout(None) | View::Power), "unexpected settings destination");
+        ensure!(
+            matches!(
+                view,
+                View::Storage | View::Hidden | View::Sensitivity | View::Layout(None) | View::Power
+            ),
+            "unexpected settings destination"
+        );
         if self.pages.layout.is_some() && matches!(view, View::Layout(_) | View::Sensitivity) {
             self.inform("请先完成当前布局编辑");
             return Ok(());
@@ -133,12 +163,17 @@ impl Core {
 
     pub(super) fn navigate_settings(&mut self, view: View, movement: SettingsMove) -> Result<()> {
         let (view, cursor) = match view {
-            View::SettingsTarget { device, cursor } => (View::Device(device.section().into()), cursor),
+            View::SettingsTarget { device, cursor } => {
+                (View::Device(device.section().into()), cursor)
+            }
             view => (view, None),
         };
         ensure!(settings_route(&view).is_some(), "not a settings page");
         let old = self.pages.view(SETTINGS);
-        if old.as_ref() == Some(&view) && cursor.is_none() && self.pages.permits.contains_key(&SETTINGS) {
+        if old.as_ref() == Some(&view)
+            && cursor.is_none()
+            && self.pages.permits.contains_key(&SETTINGS)
+        {
             self.replay(SETTINGS);
             return Ok(());
         }
@@ -160,7 +195,11 @@ impl Core {
         self.pages.retire_device(SETTINGS);
         self.pages.permits.remove(&SETTINGS);
         self.pages.retained_settings_device = false;
-        self.pages.pending_settings = Some(Pending { movement, cursor, origin });
+        self.pages.pending_settings = Some(Pending {
+            movement,
+            cursor,
+            origin,
+        });
         self.pages.stacks.insert(SETTINGS, vec![view.clone()]);
         if view == View::Proxy && self.pages.proxy.needs_load() {
             self.proxy_request(proxy::Request::Load);
@@ -199,7 +238,11 @@ impl Core {
         Ok(())
     }
 
-    pub(crate) fn settings_return(&mut self, revision: u64, target: Option<SettingsRoute>) -> Result<()> {
+    pub(crate) fn settings_return(
+        &mut self,
+        revision: u64,
+        target: Option<SettingsRoute>,
+    ) -> Result<()> {
         if !self.pages.accept_settings_back(revision) {
             return Ok(());
         }
@@ -210,7 +253,8 @@ impl Core {
     }
 
     pub(crate) fn restore_settings_device_view(&mut self) -> Result<()> {
-        if self.pages.view(SETTINGS).is_some() && !self.pages.permits.contains_key(&SETTINGS)
+        if self.pages.view(SETTINGS).is_some()
+            && !self.pages.permits.contains_key(&SETTINGS)
             && !self.pages.device.contains_key(&SETTINGS)
         {
             self.render_page(SETTINGS)?;
@@ -227,15 +271,26 @@ mod tests {
 
     #[test]
     fn only_public_settings_routes_can_be_returned_by_the_app() {
-        for route in SettingsCategory::ALL.into_iter().map(SettingsRoute::Category)
-            .chain([SettingsRoute::Device(SettingsDevice::Audio), SettingsRoute::Theme,
-                SettingsRoute::Idle, SettingsRoute::QuickLayout, SettingsRoute::Proxy])
+        for route in SettingsCategory::ALL
+            .into_iter()
+            .map(SettingsRoute::Category)
+            .chain([
+                SettingsRoute::Device(SettingsDevice::Audio),
+                SettingsRoute::Theme,
+                SettingsRoute::Idle,
+                SettingsRoute::QuickLayout,
+                SettingsRoute::Proxy,
+            ])
         {
             assert_eq!(settings_route(&settings_view(route)), Some(route));
         }
-        for invalid in [View::Device("private".into()), View::Storage, View::Power,
-            View::Confirm("shutdown".into()), View::Layout(None)]
-        {
+        for invalid in [
+            View::Device("private".into()),
+            View::Storage,
+            View::Power,
+            View::Confirm("shutdown".into()),
+            View::Layout(None),
+        ] {
             assert_eq!(settings_route(&invalid), None);
         }
     }
@@ -257,7 +312,9 @@ mod tests {
     #[test]
     fn suspending_a_pending_deep_link_forgets_its_target_not_the_origin() {
         let mut pages = Pages::default();
-        pages.stacks.insert(SETTINGS, vec![View::Device("wifi".into())]);
+        pages
+            .stacks
+            .insert(SETTINGS, vec![View::Device("wifi".into())]);
         pages.pending_settings = Some(Pending {
             origin: Some(View::Device("display".into())),
             movement: SettingsMove::Open,
@@ -302,10 +359,17 @@ mod tests {
             }
             for secret in [true, false] {
                 let field = Field::new(key, "输入");
-                let field = if secret { field.password() } else { field.edit(24) };
+                let field = if secret {
+                    field.password()
+                } else {
+                    field.edit(24)
+                };
                 let page = Page::new("settings", "设置").fields([field]);
                 let issued = pages.grant(SETTINGS, view.clone(), page);
-                assert_eq!(pages.settings_editor_allowed(issued.revision, key), private == secret);
+                assert_eq!(
+                    pages.settings_editor_allowed(issued.revision, key),
+                    private == secret
+                );
             }
         }
     }
@@ -317,8 +381,8 @@ mod tests {
         pages.stacks.insert(SETTINGS, vec![view.clone()]);
         pages.scopes.entry(SETTINGS).or_default();
         let key = "device.wifi.password";
-        let challenge = Page::new("device.wifi.password", "连接")
-            .fields([Field::new(key, "密码").password()]);
+        let challenge =
+            Page::new("device.wifi.password", "连接").fields([Field::new(key, "密码").password()]);
         let first = pages.grant(SETTINGS, view.clone(), challenge.clone());
         assert!(pages.settings_editor_allowed(first.revision, key));
         assert!(pages.claim_settings_editor(17, first.revision, key.into()));
@@ -334,8 +398,11 @@ mod tests {
         assert!(!pages.settings_editor_allowed(first.revision, key));
         assert!(!pages.settings_editor_live(18));
         assert!(!pages.settings_editor_allowed(next.revision, key));
-        let plain = pages.grant(SETTINGS, view.clone(), Page::new("device.wifi", "网络")
-            .fields([Field::new(key, "密码").edit(16)]));
+        let plain = pages.grant(
+            SETTINGS,
+            view.clone(),
+            Page::new("device.wifi", "网络").fields([Field::new(key, "密码").edit(16)]),
+        );
         assert!(!pages.settings_editor_allowed(plain.revision, key));
         let last = pages.grant(SETTINGS, view, challenge);
         assert_eq!(pages.suspend_device(SETTINGS), Some(last.revision));

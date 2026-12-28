@@ -217,7 +217,8 @@ fn start_worker() -> Sender<Submission> {
                         Submission::First(frame) => frame,
                         Submission::Public(proof) => {
                             if presented && c.public_files(proof) {
-                                c.link.send(Command::PrivateSurface(Privacy::Presented(proof)));
+                                c.link
+                                    .send(Command::PrivateSurface(Privacy::Presented(proof)));
                             }
                             return;
                         }

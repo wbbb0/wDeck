@@ -15,8 +15,8 @@ mod gamepads;
 mod handheld;
 mod hardware;
 mod idle;
-mod interaction;
 mod imports;
+mod interaction;
 mod legacy;
 mod library;
 mod library_transfer;
@@ -1089,7 +1089,9 @@ fn session_entry(arg: Option<&str>, managed: bool, gamescope_x86: bool) -> Resul
         (Some("--recover-bottom"), true, false) => Ok(SessionEntry::Bottom),
         (Some("--recover-main-idle"), true, false) => Ok(SessionEntry::MainIdle),
         (Some("--recover-audio"), true, false) => Ok(SessionEntry::Audio),
-        (Some("--recover-audio"), _, _) => anyhow::bail!("--recover-audio requires an Armada supervisor"),
+        (Some("--recover-audio"), _, _) => {
+            anyhow::bail!("--recover-audio requires an Armada supervisor")
+        }
         _ => anyhow::bail!("unsupported session command or platform"),
     }
 }

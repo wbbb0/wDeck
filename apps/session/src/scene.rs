@@ -531,7 +531,8 @@ impl Core {
         // A failed compositor reply can precede the Windows event. Revalidate
         // the host and base together on a fresh scan, even for a UI base.
         if let Some(role) = scene.base.role.filter(|_| scene.switcher().is_none()) {
-            if (role == Role::Import || role.is_management()) && !self.known_task(&scene.base.task) {
+            if (role == Role::Import || role.is_management()) && !self.known_task(&scene.base.task)
+            {
                 return self.go("home");
             }
             if let Some(epoch) = self
@@ -1254,7 +1255,9 @@ impl Core {
         Ok(())
     }
     fn previous(&mut self) -> Result<()> {
-        let key = self.focus.last(|k| self.switchable_task(k) && !self.imports.hidden(k));
+        let key = self
+            .focus
+            .last(|k| self.switchable_task(k) && !self.imports.hidden(k));
         self.slide_task(&key)
     }
     fn shortcut(&mut self, action: Shortcut) -> Result<()> {
@@ -1745,7 +1748,10 @@ impl Core {
             };
             // A task switch revokes the old page, not the workflow selection step.
             if role == Role::Import
-                && self.last_scene.get(&role).is_some_and(|(_, old)| *old != task)
+                && self
+                    .last_scene
+                    .get(&role)
+                    .is_some_and(|(_, old)| *old != task)
             {
                 self.pages.forget_client(role);
             }

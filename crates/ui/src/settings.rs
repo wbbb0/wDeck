@@ -13,7 +13,8 @@ pub struct SettingsSnapshot {
 
 impl Context {
     pub fn settings_dirty(&self) -> bool {
-        self.edit.is_some() || self.local.is_some()
+        self.edit.is_some()
+            || self.local.is_some()
             || self.remote.as_ref().is_some_and(|p| {
                 p.page.dialog() || matches!(p.page.id.as_str(), "proxy.profile" | "proxy.exception")
             })
@@ -21,15 +22,31 @@ impl Context {
 
     pub fn park_settings(&mut self) -> SettingsSnapshot {
         self.cancel_order();
-        let draft = self.edit.take()
+        let draft = self
+            .edit
+            .take()
             .filter(|e| !self.w.get_secret() && matches!(e, Edit::Field { remote: true, .. }))
             .map(|e| (e, self.w.get_value()));
         let choice = self.local.take().filter(|p| p.choice.is_some());
         // Never park a private challenge, dialog or its authorization.
-        let sheet = self.remote.take().filter(|p| !p.page.dialog()
-            && !p.page.fields.iter().any(|f| matches!(f.control, Control::Text { secret: true, .. })))
+        let sheet = self
+            .remote
+            .take()
+            .filter(|p| {
+                !p.page.dialog()
+                    && !p
+                        .page
+                        .fields
+                        .iter()
+                        .any(|f| matches!(f.control, Control::Text { secret: true, .. }))
+            })
             .or_else(|| self.underlay.take());
-        SettingsSnapshot { sheet, choice, categories: self.categories.take(), draft }
+        SettingsSnapshot {
+            sheet,
+            choice,
+            categories: self.categories.take(),
+            draft,
+        }
     }
 
     pub fn restore_settings(&mut self, saved: Option<SettingsSnapshot>, page: Option<Page>) {
@@ -56,11 +73,23 @@ impl Context {
         // this draft. The keyboard always gets a new local editor token.
         let Some(value) = value else { return };
         let Some(edit) = self.edit.take() else { return };
-        let Edit::Field { key, .. } = &edit else { return };
-        let Some(field) = self.remote.as_ref()
-            .and_then(|p| p.page.field(key)).filter(|f| !f.disabled).cloned()
-        else { return };
-        if let Control::Text { secret: false, limit } = field.control {
+        let Edit::Field { key, .. } = &edit else {
+            return;
+        };
+        let Some(field) = self
+            .remote
+            .as_ref()
+            .and_then(|p| p.page.field(key))
+            .filter(|f| !f.disabled)
+            .cloned()
+        else {
+            return;
+        };
+        if let Control::Text {
+            secret: false,
+            limit,
+        } = field.control
+        {
             self.editor(&field.label, &value, limit, false, edit);
         }
     }

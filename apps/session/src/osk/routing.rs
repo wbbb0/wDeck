@@ -182,7 +182,10 @@ impl Core {
     }
 
     pub(crate) fn editor_target(&mut self, role: Role, token: u64, visible: bool) -> Result<()> {
-        if !matches!(role, Role::Home | Role::Import | Role::Files | pages::SETTINGS) {
+        if !matches!(
+            role,
+            Role::Home | Role::Import | Role::Files | pages::SETTINGS
+        ) {
             return Ok(());
         }
         let target = (token != 0).then_some(Destination { role, token });

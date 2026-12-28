@@ -1293,6 +1293,23 @@ impl Core {
             .last(|k| self.switchable_task(k) && !self.imports.hidden(k));
         self.slide_task(&key)
     }
+    fn home_tap(&mut self) -> Result<()> {
+        // Only the physical tap can resume from Home. Explicit Home requests
+        // and the no-history fallback in previous() must stay idempotent.
+        let epoch = self.focus.epoch;
+        if self.focus.confirmed
+            && self.focus.valid(epoch, Role::Home)
+            && self.pages.view(Role::Home).is_none()
+            && !self.monitor.motion.closing(epoch)
+            && self.waiting_launch().is_none()
+            && !self.has_internal_editor()
+            && !self.control.keyboard.holds_surface()
+        {
+            self.previous()
+        } else {
+            self.show_home()
+        }
+    }
     fn shortcut(&mut self, action: Shortcut) -> Result<()> {
         if !self.monitor.seat.accepts_input() || self.control.leaving.is_some() {
             return Ok(());
@@ -1472,7 +1489,7 @@ impl Core {
             {
                 match action {
                     HomeAction::ToggleSwitcher => self.toggle(Role::Switcher)?,
-                    HomeAction::ShowHome => self.show_home()?,
+                    HomeAction::ShowHome => self.home_tap()?,
                     HomeAction::PreviousTask => self.previous()?,
                 }
             }
@@ -2037,6 +2054,59 @@ impl Core {
 mod tests {
     use super::*;
     use wdeck_launcher::ProcessIdentity;
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn frame_actor_home_tap_resumes_only_from_the_home_root() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+        core.theme.reduced = true;
+        let tap = |generation| InputEvent::Home {
+            generation,
+            action: HomeAction::ShowHome,
+        };
+        pages::present_actor(&mut core, Role::Home)?;
+        let initial = core.focus.epoch;
+        core.input(tap(initial))?;
+        assert!(core.focus.valid(initial, Role::Home));
+
+        core.open(Role::Home, Route::Layouts)?;
+        let task = pages::present_actor(&mut core, pages::LAYOUTS)?;
+        core.input(tap(core.focus.epoch))?;
+        pages::present_actor(&mut core, Role::Home)?;
+        let home = core.focus.epoch;
+        core.input(tap(initial))?;
+        core.shortcut(Shortcut::Home)?;
+        core.mapped_action(wdeck_input::SystemAction::Home)?;
+        assert!(core.focus.valid(home, Role::Home));
+
+        core.open(Role::Home, Route::Power)?;
+        core.input(tap(home))?;
+        assert_eq!(core.pages.view(Role::Home), Some(pages::View::Power));
+        core.back(Role::Home)?;
+        assert!(core.show_launch_card(&task, None));
+        core.input(tap(home))?;
+        assert!(core.waiting_launch().is_none());
+        assert!(core.focus.valid(home, Role::Home));
+
+        // A passive banner does not own the press. Skip expired history
+        // entries and resume the original application, even with taps only.
+        core.focus.history.push_front("gone".into());
+        core.focus.banner(17, true).unwrap();
+        core.focus
+            .ack_banner(core.focus.compositor, Role::Home.app_id())
+            .unwrap();
+        core.control.double_home = false;
+        core.input(tap(home))?;
+        let resumed = pages::present_actor(&mut core, pages::LAYOUTS).context("resume Layouts")?;
+        assert_eq!(resumed, task);
+        core.input(tap(home))?;
+        assert!(core.focus.valid(core.focus.epoch, pages::LAYOUTS));
+        Ok(())
+    }
 
     #[test]
     fn output_authority_uses_the_input_epoch_even_after_passive_compositor_work() {

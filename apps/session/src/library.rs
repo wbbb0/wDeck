@@ -393,6 +393,7 @@ impl Core {
                 ..Default::default()
             });
         }
+        list.extend(self.management_cards());
         list.extend(self.workflow.cards());
         list.extend(self.tasks.cards(
             &self.games,
@@ -530,6 +531,7 @@ impl Core {
         Ok(())
     }
     pub(super) fn retire_files(&mut self) {
+        self.management.forget_source("files");
         self.monitor.motion.forget_anchor("files");
         self.focus.forget("files");
         self.pending_files = None;
@@ -600,6 +602,7 @@ impl Core {
                     self.retire_client(Role::Files);
                 }
             }
+            k if self.management.role(k).is_some() => self.close_management(k)?,
             k if k.starts_with("import:") => {
                 let outcomes = self.workflow.cancel(&self.db, k)?;
                 self.import_result(outcomes, true)?;

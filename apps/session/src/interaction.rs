@@ -210,6 +210,11 @@ impl Core {
                         self.close_internal(&key)?;
                     }
                 }
+                Role::App(_) => {
+                    if let Some(key) = self.owner_task().filter(|key| self.management.role(key) == Some(r)) {
+                        self.close_internal(&key)?;
+                    }
+                }
                 Role::Home => self.open(r, Route::Power)?,
                 _ => self.resume()?,
             },

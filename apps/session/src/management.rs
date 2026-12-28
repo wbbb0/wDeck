@@ -1,0 +1,240 @@
+//! An instance is an entry in the task switcher, independent of both the
+//! owning process and any installation the service is operating on.
+use super::*;
+use pages::View;
+use uuid::Uuid;
+
+struct Instance {
+    role: Role,
+    install: Option<Uuid>,
+    origin: Option<String>,
+}
+
+struct Entry {
+    task: String,
+    view: Option<View>,
+    origin: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Instances {
+    live: HashMap<String, Instance>,
+    // Only an explicit cross-application entry carries a return path. Focus
+    // acquisition can span several turns while a cold host is starting.
+    entry: Option<Entry>,
+}
+
+impl Instances {
+    fn resolve(&mut self, kind: ManagementKind, install: Option<Uuid>) -> Result<String> {
+        let role = Role::App(kind);
+        ensure!(
+            matches!(role.instance_policy(), InstancePolicy::PerInstallation) == install.is_some(),
+            "wrong instance key"
+        );
+        if let Some((task, _)) = self.live.iter().find(|(_, item)| item.role == role && item.install == install) {
+            return Ok(task.clone());
+        }
+        let task = format!("app:{}", Uuid::new_v4());
+        self.live.insert(task.clone(), Instance { role, install, origin: None });
+        Ok(task)
+    }
+
+    pub(super) fn role(&self, task: &str) -> Option<Role> {
+        self.live.get(task).map(|item| item.role)
+    }
+
+    pub(super) fn abandon_other_entry(&mut self, task: &str) {
+        if self.entry.as_ref().is_some_and(|e| e.task != task) {
+            self.entry = None;
+        }
+    }
+
+    fn forget(&mut self, task: &str) -> Option<Instance> {
+        if self.entry.as_ref().is_some_and(|e| e.task == task) {
+            self.entry = None;
+        }
+        self.forget_source(task);
+        self.live.remove(task)
+    }
+
+    pub(super) fn forget_source(&mut self, task: &str) {
+        if let Some(e) = self.entry.as_mut().filter(|e| e.origin.as_deref() == Some(task)) {
+            e.origin = None;
+        }
+        for item in self.live.values_mut().filter(|item| item.origin.as_deref() == Some(task)) {
+            item.origin = None;
+        }
+    }
+
+    fn set_origin(&mut self, task: &str, mut origin: Option<String>) {
+        if origin.as_deref() == Some(task) {
+            return;
+        }
+        // Returning to an ancestor completes that part of the call chain.
+        let mut next = origin.as_deref();
+        while let Some(id) = next {
+            if id == task {
+                origin = None;
+                break;
+            }
+            next = self.live.get(id).and_then(|i| i.origin.as_deref());
+        }
+        if let Some(item) = self.live.get_mut(task) {
+            item.origin = origin;
+        }
+    }
+
+    fn take_source(&mut self, task: &str) -> Option<String> {
+        self.live.get_mut(task)?.origin.take()
+    }
+}
+
+impl Core {
+    pub(crate) fn open_management(
+        &mut self,
+        kind: ManagementKind,
+        install: Option<Uuid>,
+        view: Option<View>,
+    ) -> Result<()> {
+        if let Some(id) = install {
+            ensure!(self.games.iter().any(|g| g.install.id == id), "installation missing");
+        }
+        let task = self.management.resolve(kind, install)?;
+        let origin = self.focus.base().filter(|_| self.focus.confirmed)
+            .filter(|base| self.switchable_task(&base.task))
+            .map(|base| base.task.clone());
+        self.management.entry = Some(Entry { task: task.clone(), view, origin });
+        self.go(&task)
+    }
+
+    pub(super) fn present_management(&mut self, role: Role, task: &str) -> Result<()> {
+        ensure!(self.management.role(task) == Some(role), "retired application");
+        let explicit = self.management.entry.as_ref().is_some_and(|e| e.task == task);
+        let entry = if explicit { self.management.entry.take() } else { None };
+        let mut view = None;
+        if let Some(entry) = entry {
+            self.management.set_origin(task, entry.origin);
+            view = entry.view;
+        } else if self.owner_task().as_deref() != Some(task) {
+            self.management.set_origin(task, None);
+        }
+        if view.is_none() && role == pages::SETTINGS && self.pages.view(role).is_none() {
+            view = Some(View::System(SettingsCategory::Network));
+        }
+        if let Some(view) = view {
+            self.enter_management_page(role, view)?;
+        } else {
+            if role == pages::SETTINGS {
+                self.restore_settings_device_view()?;
+            }
+            self.replay(role);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn return_from_management(&mut self, role: Role) -> Result<()> {
+        let Some(active) = self.focus.active().filter(|t| t.role == Some(role)
+            && self.management.role(&t.task) == Some(role)) else {
+            return Ok(());
+        };
+        let origin = self.management.take_source(&active.task)
+            .filter(|task| self.switchable_task(task));
+        if let Some(task) = &origin {
+            if self.management.role(task).is_some() {
+                self.management.entry = Some(Entry { task: task.clone(), view: None, origin: Some(task.clone()) });
+            }
+        }
+        self.go(origin.as_deref().unwrap_or("home"))
+    }
+
+    pub(super) fn management_cards(&self) -> impl Iterator<Item = Card> + '_ {
+        self.management.live.iter().map(|(task, item)| {
+            let subtitle = item.install.and_then(|id| self.games.iter().find(|g| g.install.id == id))
+                .map(|g| g.install.name.clone()).unwrap_or_default();
+            Card {
+                id: task.clone(),
+                title: item.role.caption().into(),
+                subtitle,
+                close: Some(TaskClose::Internal { label: "关闭".into() }),
+                ..Default::default()
+            }
+        })
+    }
+
+    pub(super) fn close_management(&mut self, task: &str) -> Result<()> {
+        let Some(item) = self.management.forget(task) else { return Ok(()); };
+        self.focus.forget(task);
+        let role = item.role;
+        let current = self.owner_task().as_deref() == Some(task);
+        if !self.management.live.values().any(|i| i.role == role) {
+            self.forget_page_client(role)?;
+            if current {
+                self.remove_after.insert(role);
+            } else {
+                self.retire_client(role);
+            }
+        }
+        if current {
+            self.base_closed(task)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn lost_management(&mut self, role: Role) -> Result<()> {
+        let retired: Vec<_> = self.management.live.iter().filter(|(_, i)| i.role == role)
+            .map(|(task, _)| task.clone()).collect();
+        for task in retired {
+            self.focus.forget(&task);
+            self.management.forget(&task);
+        }
+        self.remove_after.remove(&role);
+        self.forget_page_client(role)?;
+        self.cards();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_ids_are_scoped_to_live_instances_and_cannot_be_reused() -> Result<()> {
+        let mut live = Instances::default();
+        let install = Uuid::new_v4();
+        let a = live.resolve(ManagementKind::Game, Some(install))?;
+        let b = live.resolve(ManagementKind::Game, Some(Uuid::new_v4()))?;
+        let saves = live.resolve(ManagementKind::Saves, Some(install))?;
+        assert_ne!(a, b);
+        assert_ne!(a, saves);
+        assert_eq!(a, live.resolve(ManagementKind::Game, Some(install))?);
+        assert!(live.resolve(ManagementKind::Game, None).is_err());
+        assert!(live.resolve(ManagementKind::Settings, Some(install)).is_err());
+        assert_eq!(live.role("app:settings"), None);
+        live.set_origin(&saves, Some(a.clone()));
+        live.forget(&a);
+        assert_eq!(live.role(&a), None);
+        assert!(live.take_source(&saves).is_none());
+        assert_ne!(a, live.resolve(ManagementKind::Game, Some(install))?);
+        assert!(live.role(&b).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn returning_to_an_ancestor_cannot_loop_and_ordinary_switches_do_not_retarget() -> Result<()> {
+        let mut live = Instances::default();
+        let a = live.resolve(ManagementKind::Settings, None)?;
+        let b = live.resolve(ManagementKind::Storage, None)?;
+        let c = live.resolve(ManagementKind::Updates, None)?;
+        live.set_origin(&b, Some(a.clone()));
+        live.set_origin(&c, Some(b.clone()));
+        live.set_origin(&a, Some(c.clone()));
+        assert!(live.take_source(&a).is_none());
+        live.entry = Some(Entry { task: b.clone(), origin: Some(a.clone()), view: Some(View::Storage) });
+        live.abandon_other_entry(&c);
+        assert!(live.entry.is_none());
+        assert_eq!(live.take_source(&c), Some(b));
+        assert!(live.take_source(&c).is_none());
+        Ok(())
+    }
+}

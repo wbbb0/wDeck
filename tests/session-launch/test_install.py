@@ -20,8 +20,11 @@ SPEC = runpy.run_path(str(INSTALL))
 SHORTCUT = runpy.run_path(str(INSTALL.with_name("desktop-shortcut.py")))
 
 class Installer(unittest.TestCase):
+    scratch = None
+    cli_timeout = 30
+
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
+        temp = tempfile.TemporaryDirectory(dir=self.scratch)
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
         self.root = self.home / ".local/share/wdeck"
@@ -66,7 +69,7 @@ class Installer(unittest.TestCase):
         if restore:
             cmd.append("--restore-previous")
         result = subprocess.run(cmd, env={**os.environ, "HOME": str(self.home), "XDG_RUNTIME_DIR":str(self.runtime), "XDG_DATA_HOME":str(self.home/".local/share")},
-                                text=True, capture_output=True, timeout=30)
+                                text=True, capture_output=True, timeout=self.cli_timeout)
         self.assertEqual(success, result.returncode == 0, result.stderr[-500:])
         return result
 
@@ -445,11 +448,12 @@ class Installer(unittest.TestCase):
         self.run_cli("five")
         self.assertEqual(self.current.readlink(), Path("releases/five"))
 
-    def _filesystem_upgrade(self, source, target):
+    def _filesystem_upgrade(self, source, target, *, game=None):
         self.migration_fixture()
         self.run_cli(f"v{target}", self.pack(library_version=target))
         previous = self.root / f"library-v{target}-00000000-0000-4000-8000-{target:012d}.sqlite"
-        game = '{"install":{"root":"/library/fixture","entry":"bin/game","origin":{"fixture":true}}}'
+        if game is None:
+            game = '{"install":{"root":"/library/fixture","entry":"bin/game","origin":{"fixture":true}}}'
         file_tables = """
             CREATE TABLE file_actions (id TEXT PRIMARY KEY, settled INTEGER);
             CREATE TABLE library_transfers (id TEXT PRIMARY KEY, settled INTEGER);
@@ -486,12 +490,15 @@ class Installer(unittest.TestCase):
 
     def _assert_filesystem_rollback(self, source, target):
         previous, digest, game = self._filesystem_upgrade(source, target)
+        self._restore_filesystem(source, target, previous, digest, game)
+
+    def _restore_filesystem(self, source, target, previous, digest, game):
         rejected = self.run_cli(f"v{target}", success=False)
         self.assertIn("release cannot open this database", rejected.stderr)
         self.assertEqual(self.current.readlink(), Path(f"releases/v{source}"))
         self.assertFalse(list(self.root.glob(f"library-v{source}-*.sqlite")))
 
-        # The synthetic release supplies a real ELF verifier executable which exits zero.
+        # The opt-in real-release suite supplies the actual session for this step.
         self.run_cli(f"v{target}", restore=True)
         self.assertEqual(self.current.readlink(), Path(f"releases/v{target}"))
         with closing(sqlite3.connect(self.library)) as db:

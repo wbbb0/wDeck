@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Run trusted native release archives without granting the test account access to the build tree.
+set -euo pipefail
+umask 077
+if (( EUID != 0 || $# < 3 || $# > 4 )); then
+    echo "usage (root): bash tests/updates/check-real-release OLD-TOOLS BASE.tar.xz NEXT.tar.xz [V7.tar.xz]" >&2
+    exit 2
+fi
+old=$(realpath -e -- "$1")
+base=$(realpath -e -- "$2")
+next=$(realpath -e -- "$3")
+previous=
+if (( $# == 4 )); then previous=$(realpath -e -- "$4"); fi
+cd "$(dirname -- "$0")/../.."
+uid=$(shuf -i 40000-59999 -n 1)
+if getent passwd "$uid" >/dev/null || getent group "$uid" >/dev/null || pgrep -u "$uid" >/dev/null; then
+    echo "Test identity $uid is in use, rerun to pick another" >&2
+    exit 2
+fi
+stage=$(mktemp -d /tmp/wdeck-r07.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+identity=$(cargo test --locked --offline -p wdeck-storage --test rollback_identity --no-run \
+    --message-format=json | python3 -I -B -c '
+import json, sys
+path, = [row["executable"] for row in map(json.loads, sys.stdin)
+         if row.get("executable") and row["target"]["name"] == "rollback_identity"]
+print(path)')
+install -d -m 0750 -g "$uid" "$stage" "$stage"/{tools,old-tools,tests,tests/updates,tests/session-launch}
+install -d -m 0700 -o "$uid" -g "$uid" "$stage/work"
+install -m 0550 -g "$uid" "$identity" "$stage/identity"
+install -m 0440 -g "$uid" tools/{install-armada.py,wdeck-update.py,sign-update.py,desktop-shortcut.py,armada-oled} "$stage/tools/"
+install -m 0440 -g "$uid" "$old"/{install-armada.py,wdeck-update.py,sign-update.py} "$stage/old-tools/"
+install -m 0440 -g "$uid" tests/updates/{test_real_release.py,test_frontend.py} "$stage/tests/updates/"
+install -m 0440 -g "$uid" tests/session-launch/test_install.py "$stage/tests/session-launch/"
+install -m 0440 -g "$uid" "$base" "$stage/base.tar.xz"
+install -m 0440 -g "$uid" "$next" "$stage/next.tar.xz"
+options=()
+if [[ -n "$previous" ]]; then
+    install -m 0440 -g "$uid" "$previous" "$stage/previous.tar.xz"
+    options=(--rollback-base previous.tar.xz)
+fi
+cd "$stage"
+timeout -k 10s 600s unshare --net -- setpriv --reuid="$uid" --regid="$uid" --clear-groups \
+    --no-new-privs env -i HOME="$stage/work" TMPDIR="$stage/work" LC_ALL=C.UTF-8 PATH=/usr/bin:/bin \
+    python3 -I -B tests/updates/test_real_release.py base.tar.xz next.tar.xz --old-tools old-tools \
+    --scratch "$stage/work" --rollback-identity identity "${options[@]}"

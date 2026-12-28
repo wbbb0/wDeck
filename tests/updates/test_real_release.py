@@ -1,10 +1,11 @@
 #!/usr/bin/python3
-"""Opt-in offline acceptance test for real, same-schema x86_64 wDeck bundles.
+"""Opt-in offline acceptance test for real, native Linux wDeck bundles.
 
 Run as a disposable numeric account in a private network namespace with only
 loopback. Give --scratch a private directory owned by that account. Packages
 are read-only inputs copied into the isolated test as needed. The optional
-second package defaults to a second label for the first archive.
+second package defaults to a second label for the first archive. See
+tests/updates/README.md for two-version, foreign-target and rollback checks.
 
     timeout -k 10s 300s python3 -I -B tests/updates/test_real_release.py A.tar.xz [B.tar.xz] --scratch /private/work
 
@@ -29,11 +30,14 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
 FIXTURE = runpy.run_path(str(Path(__file__).with_name("test_frontend.py")))
 TOOLS = FIXTURE["TOOLS"]
+TARGETS = FIXTURE["INSTALL"]["TARGETS"]
+Installer = runpy.run_path(str(TOOLS.parent / "tests/session-launch/test_install.py"))["Installer"]
 PY = FIXTURE["PY"]
 sha = FIXTURE["sha"]
 write_private = FIXTURE["write_private"]
@@ -50,8 +54,10 @@ class RealRelease(unittest.TestCase):
     tool = FIXTURE["Frontend"].tool
     enroll = FIXTURE["Frontend"].enroll
 
-    def __init__(self, base, next_release, scratch):
+    def __init__(self, base, next_release, scratch, old_tools):
         super().__init__()
+        self.old_tools = old_tools
+        self.target = TARGETS[os.uname().machine]
         self.base_input = base
         self.next_input = next_release
         self.scratch = scratch
@@ -90,7 +96,7 @@ class RealRelease(unittest.TestCase):
         return result
 
     def install_first(self, digest):
-        installer = (*PY, TOOLS / "install-armada.py")
+        installer = (*PY, (self.old_tools or TOOLS) / "install-armada.py")
         malformed = self.home / "not-a-package.tar.xz"
         write_private(malformed, b"This disposable file is not an XZ package.\n")
         bad = self.run_tool(*installer, "malformed", "--archive", malformed,
@@ -101,7 +107,7 @@ class RealRelease(unittest.TestCase):
         self.run_tool(*installer, FIRST, "--archive", self.base_input, "--sha256", digest)
         self.assertEqual(self.current.resolve(strict=True), self.old)
         self.assertEqual((self.old / "platform/armada/build-target").read_text(),
-                         "gamescope-x86_64\n")
+                         self.target + "\n")
         self.assertEqual(list(self.releases.iterdir()), [self.old])
 
     def create_library(self):
@@ -133,6 +139,10 @@ class RealRelease(unittest.TestCase):
     def runTest(self):
         first_hash, next_hash = sha(self.base_input), sha(self.next_input)
         self.install_first(first_hash)
+        if self.old_tools:
+            self.assertNotEqual(first_hash, next_hash, "the two archives are identical")
+            for name in ("install-armada.py", "wdeck-update.py"):
+                self.assertEqual(sha(self.old / "platform/armada" / name), sha(self.old_tools / name))
         self.create_library()
         self.run_tool("/usr/bin/openssl", "genpkey", "-algorithm", "ED25519", "-out", self.private)
         self.run_tool("/usr/bin/openssl", "pkey", "-in", self.private, "-pubout", "-out", self.public)
@@ -144,7 +154,7 @@ class RealRelease(unittest.TestCase):
         self.private.unlink()
         manifest = json.loads((self.feed / "release.json").read_bytes())
         self.assertEqual((manifest["target"], manifest["sha256"], manifest["schema"]),
-                         ("gamescope-x86_64", next_hash, self.schema))
+                         (self.target, next_hash, self.schema))
 
         offer = self.call("check")
         self.assertEqual(offer["candidate"], NEXT)
@@ -196,26 +206,163 @@ class RealRelease(unittest.TestCase):
         print(f"Packages verified: {first_hash} -> {next_hash}", flush=True)
 
 
+class RealRollback(Installer):
+    """The target may be a fixture. Only the unmodified candidate may verify it."""
+
+    cli_timeout = 150
+
+    def __init__(self, scratch, candidate, identity, previous):
+        super().__init__()
+        self.scratch = scratch
+        self.archives = {7: previous, 8: candidate}
+        self.identity = identity
+
+    def pack(self, *, library_version=1):
+        archive = self.archives.get(library_version)
+        if archive is not None:
+            self.bundle = archive
+            return sha(archive)
+        self.bundle = self.home / "fixture.tar.xz"
+        return super().pack(library_version=library_version)
+
+    def runTest(self):
+        root = self.home / "测试安装 A"
+        entry = "bin/game.exe"
+        (root / entry).parent.mkdir(parents=True)
+        write_private(root / entry, b"identical fixture entry\n")
+        env = {"HOME": str(self.home), "XDG_RUNTIME_DIR": str(self.runtime),
+               "XDG_DATA_HOME": str(self.home / ".local/share"), "TMPDIR": str(self.home),
+               "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
+        proof = subprocess.run(
+            [self.identity, "--ignored", "--exact", "print_rollback_origin", "--nocapture",
+             "--test-threads=1"], env={**env, "WDECK_ROLLBACK_ROOT": str(root)},
+            timeout=20, capture_output=True, text=True)
+        self.assertEqual(proof.returncode, 0, proof.stdout + proof.stderr)
+        marker = "WDECK_ROLLBACK_ORIGIN="
+        line, = [line for line in proof.stdout.splitlines() if marker in line]
+        origin = json.loads(line.partition(marker)[2])
+        self.assertEqual(origin["inode"], root.stat().st_ino)
+        binding = {"root": str(root), "entry": entry, "origin": origin}
+        record = json.dumps({"install": binding})
+        previous, digest, game = self._filesystem_upgrade(8, 7, game=record)
+        for version in self.archives:
+            release = self.root / f"releases/v{version}"
+            self.assertEqual((release / "platform/armada/library-version").read_text(), f"{version}\n")
+        selected = self.root / "releases/v8"
+        self.assertEqual(self.current.resolve(strict=True), selected)
+        save = self.root / "saves/game/save.bin"
+        save.parent.mkdir(parents=True)
+        write_private(save, b"saved before rollback\n")
+        protected = {p: file_identity(p) for p in (save, previous, selected / "bin/wdeck-session")}
+
+        def verify(expected):
+            result = subprocess.run(
+                [selected / "bin/wdeck-session", "--verify-rollback-installations"],
+                input=json.dumps([binding]), text=True, timeout=20, capture_output=True, env=env)
+            self.assertEqual(result.returncode, expected, result.stderr)
+
+        verify(0)
+        original = self.home / "original"
+        root.rename(original)
+        (root / entry).parent.mkdir(parents=True)
+        shutil.copyfile(original / entry, root / entry)
+        self.assertNotEqual(original.stat().st_ino, root.stat().st_ino)
+        verify(1)
+        unchanged = file_identity(self.library)
+        rejected = self.run_cli("v7", success=False, restore=True)
+        self.assertIn("a rollback installation does not match its recorded disk location", rejected.stderr)
+        self.assertEqual(self.current.resolve(strict=True), selected)
+        self.assertEqual(file_identity(self.library), unchanged)
+        with closing(sqlite3.connect(self.library.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(db.execute("SELECT record FROM library").fetchall(), [(record,)])
+            self.assertEqual(db.execute("SELECT value FROM preferences").fetchall(), [("new-theme",)])
+        self.assertFalse(list(self.root.glob(".current-*")))
+        self.assertFalse(list(self.root.glob("library-v8-*.sqlite")))
+        root.rename(self.home / "replacement")
+        original.rename(root)
+        verify(0)
+        self._restore_filesystem(8, 7, previous, digest, game)
+        kept, = self.root.glob("library-v8-*.sqlite")
+        with closing(sqlite3.connect(kept.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT record FROM library").fetchall(), [(record,)])
+        for path, identity in protected.items():
+            self.assertEqual(file_identity(path), identity)
+        target = "supplied v7 archive" if self.archives[7] else "synthetic v7 marker"
+        print(f"Rollback from real v8 to {target} on fixture databases: replacement rejected, original restored")
+
+
+def inspect_pair(base, upgrade, old_tools, target):
+    """Validate both archives without executing or extracting foreign binaries."""
+    inspectors = [runpy.run_path(str(directory / "sign-update.py")) for directory in (old_tools, TOOLS)]
+    check = unittest.TestCase()
+    trees = []
+    for archive, tools in ((base, old_tools), (upgrade, TOOLS)):
+        old, new = [inspector["inspect_package"](archive) for inspector in inspectors]
+        check.assertEqual(old, new)
+        release, hashes = new
+        check.assertEqual(release["target"], target)
+        for name in ("install-armada.py", "wdeck-update.py"):
+            check.assertEqual(hashes["platform/armada/" + name], sha(tools / name))
+        trees.append(release["tree"])
+        total = largest = 0
+        with tarfile.open(archive, "r|xz") as bundle:
+            for member in bundle:
+                if not member.isreg():
+                    continue
+                for inspector in inspectors:
+                    executables = inspector["api"]["INSTALL"]["EXECUTABLES"]
+                    check.assertEqual(bool(member.mode & 0o100), member.name in executables, member.name)
+                check.assertFalse(member.mode & 0o022, member.name)
+                total += member.size
+                largest = max(largest, member.size)
+        reserved = max(i["api"]["MAX_BYTES"] + i["api"]["RESERVE"] for i in inspectors)
+        print(json.dumps({**release, "files": len(hashes) + 1, "largest": largest,
+                          "unpacked": total, "minimum_free": release["size"] + reserved}))
+    check.assertNotEqual(*trees, "the two release trees are identical")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", type=Path)
     parser.add_argument("upgrade", nargs="?", type=Path)
-    parser.add_argument("--scratch", type=Path, required=True)
+    parser.add_argument("--old-tools", type=Path, help="retained tools directory matching the base package")
+    parser.add_argument("--inspect-only", choices=TARGETS.values(), help="static two-version package checks")
+    parser.add_argument("--scratch", type=Path)
+    parser.add_argument("--rollback-identity", type=Path, help="native rollback_identity test executable")
+    parser.add_argument("--rollback-base", type=Path, help="real v7 target instead of the synthetic marker")
     args = parser.parse_args()
+    old_tools = args.old_tools.resolve(strict=True) if args.old_tools else None
+    base = args.base.resolve(strict=True)
+    next_release = args.upgrade.resolve(strict=True) if args.upgrade else base
+    previous = args.rollback_base.resolve(strict=True) if args.rollback_base else None
+    for path in (base, next_release, previous):
+        if path is not None and not (path.is_file() and path.name.endswith(".tar.xz")):
+            parser.error("inputs must be regular .tar.xz package files")
+    if args.old_tools and not args.upgrade:
+        parser.error("--old-tools requires a distinct upgrade package")
+    if previous and not args.rollback_identity:
+        parser.error("--rollback-base requires --rollback-identity")
+    if args.inspect_only:
+        if not old_tools or args.rollback_identity:
+            parser.error("--inspect-only requires two packages and --old-tools, without rollback execution")
+        inspect_pair(base, next_release, old_tools, args.inspect_only)
+        return 0
+    if not args.scratch:
+        parser.error("--scratch is required for native execution")
     if os.getuid() == 0 or os.getuid() != os.geteuid():
         parser.error("run as a disposable non-root numeric account")
-    if os.uname().machine != "x86_64" or any(name != "lo" for _, name in socket.if_nameindex()):
-        parser.error("requires x86_64 Linux in a private network namespace with only loopback")
+    if os.uname().machine not in TARGETS or any(name != "lo" for _, name in socket.if_nameindex()):
+        parser.error("requires supported native Linux in a private network namespace with only loopback")
     scratch = args.scratch.resolve(strict=True)
     if (args.scratch != scratch or not scratch.is_dir()
             or scratch.stat().st_uid != os.getuid() or scratch.stat().st_mode & 0o077):
         parser.error("--scratch must be an absolute private directory owned by this account")
-    base = args.base.resolve(strict=True)
-    next_release = args.upgrade.resolve(strict=True) if args.upgrade else base
-    if not all(p.is_file() and p.name.endswith(".tar.xz") for p in (base, next_release)):
-        parser.error("inputs must be regular .tar.xz package files")
     os.umask(0o077)
-    suite = unittest.TestSuite([RealRelease(base, next_release, scratch)])
+    suite = unittest.TestSuite([RealRelease(base, next_release, scratch, old_tools)])
+    if args.rollback_identity:
+        identity = args.rollback_identity.resolve(strict=True)
+        suite.addTest(RealRollback(scratch, next_release, identity, previous))
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
 

@@ -5,6 +5,24 @@ use crate::workers::{QuickReadback, QuickTarget, SystemAction};
 use wdeck_layouts::BuiltinLayout;
 
 const LAYOUTS: [BuiltinLayout; 2] = [BuiltinLayout::Xbox, BuiltinLayout::Desktop];
+const TEST_NOTIFICATION: &str = "developer.test-notification";
+const TEST_TOAST: &str = "developer.test-toast";
+
+fn developer_fields(debug_dark: &crate::workers::debug_dark::State) -> Vec<Field> {
+    let mut fields = Vec::with_capacity(3);
+    if debug_dark.supported() {
+        fields.push(debug_dark.field(Setting::DebugDark.field()));
+    }
+    fields.extend([
+        Field::new(TEST_NOTIFICATION, "发送测试通知")
+            .action()
+            .note("保留在侧边栏，免打扰时不弹出横幅"),
+        Field::new(TEST_TOAST, "发送测试 Toast")
+            .action()
+            .note("仅在当前页面短暂显示"),
+    ]);
+    fields
+}
 
 fn default_pause_field(mode: PauseMode) -> Field {
     Field::new("game-pause", "自动冻结后台游戏")
@@ -174,7 +192,6 @@ impl Core {
         let device = matches!(active, SettingsCategory::Display | SettingsCategory::Audio);
         let categories = SettingsCategory::ALL
             .into_iter()
-            .filter(|&id| self.supports_category(id))
             .map(|id| {
                 (
                     id,
@@ -187,10 +204,6 @@ impl Core {
             })
             .collect();
         SettingsPage { active, categories }
-    }
-
-    pub(super) fn supports_category(&self, category: SettingsCategory) -> bool {
-        category != SettingsCategory::Developer || self.control.debug_dark.supported()
     }
 
     fn settings_fields(&self, category: SettingsCategory) -> Vec<Field> {
@@ -274,7 +287,7 @@ impl Core {
                     })
                     .readonly(),
             ],
-            Developer => vec![self.control.debug_dark.field(Setting::DebugDark.field())],
+            Developer => developer_fields(&self.control.debug_dark),
         }
     }
 
@@ -779,10 +792,19 @@ impl Core {
             (View::System(SettingsCategory::Power), "startup.default") if r == SETTINGS => {
                 return self.set_startup(r, &value);
             }
-            (View::System(SettingsCategory::Developer), crate::workers::debug_dark::SETTING)
-                if r == SETTINGS =>
-            {
-                return self.debug_dark_field(&value);
+            (View::System(SettingsCategory::Developer), key) if r == SETTINGS => {
+                match key {
+                    crate::workers::debug_dark::SETTING => return self.debug_dark_field(&value),
+                    TEST_NOTIFICATION => self.local_banner(
+                        "测试通知",
+                        "这条通知来自开发者设置，可以在侧边栏展开查看或清空。",
+                    ),
+                    TEST_TOAST => {
+                        self.emit_page(r, Event::Message("这是来自开发者设置的测试 Toast".into()))
+                    }
+                    _ => {}
+                }
+                return Ok(());
             }
             (View::System(SettingsCategory::Input), "keyboard.auto" | "keyboard.bottom")
                 if r == SETTINGS =>
@@ -1046,6 +1068,102 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn developer_test_actions_need_no_hardware_or_quick_control() {
+        use crate::workers::debug_dark;
+
+        let actions = developer_fields(&debug_dark::State::default());
+        let supported = developer_fields(&debug_dark::State::missing_helper());
+        assert_eq!(supported[0].key, debug_dark::SETTING);
+        assert_eq!(&supported[1..], actions);
+        assert_eq!(actions.len(), 2);
+        for (field, key) in actions.iter().zip([TEST_NOTIFICATION, TEST_TOAST]) {
+            assert_eq!(field.key, key);
+            assert_eq!(field.control, Control::Action);
+            assert!(field.checked("") && !field.checked("true"));
+            assert!(QuickControl::for_key(key).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home and Shell"]
+    fn sidebar_actor_developer_tests_respect_grants_quiet_and_notice_history() -> Result<()> {
+        use SettingsCategory::{Appearance, Developer};
+
+        ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+        present_actor(&mut core, Role::Home)?;
+        core.open(Role::Home, Route::System)?;
+        present_actor(&mut core, SETTINGS)?;
+        let revision = |core: &Core, role| core.pages.permits[&role].wire.revision;
+        let preview = revision(&core, SETTINGS);
+        for key in [TEST_NOTIFICATION, TEST_TOAST] {
+            assert!(core.pages.authorize(SETTINGS, preview, key, "").is_none());
+        }
+        core.settings_category(SETTINGS, Developer)?;
+        let old = revision(&core, SETTINGS);
+        core.settings_category(SETTINGS, Appearance)?;
+        core.settings_category(SETTINGS, Developer)?;
+        let current = revision(&core, SETTINGS);
+        for key in [TEST_NOTIFICATION, TEST_TOAST] {
+            assert!(core.pages.authorize(SETTINGS, old, key, "").is_none());
+            assert!(core
+                .pages
+                .authorize(Role::Shell, current, key, "")
+                .is_none());
+            assert!(core.pages.authorize(SETTINGS, current, key, "").is_some());
+            core.field(SETTINGS, old, key, String::new())?;
+        }
+        for _ in 0..2 {
+            core.field(SETTINGS, current, TEST_TOAST, String::new())?;
+        }
+        assert!(core.overlays.live().is_none());
+        assert!(core.notices.page(false).fields.is_empty());
+
+        core.field(SETTINGS, current, TEST_NOTIFICATION, String::new())?;
+        let first = core.overlays.live().unwrap().clone();
+        core.field(SETTINGS, current, TEST_NOTIFICATION, String::new())?;
+        let second = core.overlays.live().unwrap().clone();
+        assert_ne!(first.id, second.id);
+        assert!(core.notices.contains(&first.id));
+        core.field(SETTINGS, current, TEST_TOAST, String::new())?;
+        assert_eq!(core.overlays.live(), Some(&second));
+        core.settings_category(SETTINGS, Appearance)?;
+        core.field(SETTINGS, revision(&core, SETTINGS), "quiet", "true".into())?;
+        core.settings_category(SETTINGS, Developer)?;
+        core.field(
+            SETTINGS,
+            revision(&core, SETTINGS),
+            TEST_NOTIFICATION,
+            String::new(),
+        )?;
+        assert!(core.overlays.live().is_none());
+
+        let shell = Role::Shell;
+        core.focus.current.as_mut().unwrap().layer = Some(focus::Layer::new(shell, 2, false));
+        core.pages.shelf = ShelfTab::Notices;
+        core.open_shelf(None)?;
+        let page = &core.pages.permits[&shell].wire;
+        assert_eq!(
+            page.fields.iter().filter(|f| f.label == "测试通知").count(),
+            3
+        );
+        let latest = page.fields[0].key.clone();
+        core.field(shell, page.revision, &latest, String::new())?;
+        let expanded = &core.pages.permits[&shell].wire;
+        assert_eq!(expanded.notice_expanded, latest);
+        assert!(expanded.body.contains("开发者设置"));
+        let rev = expanded.revision;
+        core.notice_presented(shell, core.focus.epoch, rev, latest);
+        core.field(shell, rev, "notices.clear", String::new())?;
+        assert!(core.notices.page(false).fields.is_empty());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires an isolated Home client and X server"]
     fn storage_actor_system_guard_rechecks_business_state_and_seat() -> Result<()> {

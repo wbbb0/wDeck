@@ -235,9 +235,6 @@ impl Core {
             View::SettingsTarget { device, cursor } => {
                 (View::Device(device.section().into()), cursor)
             }
-            View::System(category) if !self.supports_category(category) => {
-                return Ok(());
-            }
             View::System(category) => (settings_view(SettingsRoute::Category(category)), None),
             view => (view, None),
         };
@@ -465,7 +462,6 @@ mod tests {
         core.navigate_settings(View::System(Network), SettingsMove::Open)?;
         let original = core.pages.permits[&SETTINGS].wire.revision;
         core.settings_category(Role::Shell, Display)?;
-        core.settings_category(SETTINGS, Developer)?;
         assert_eq!(core.pages.permits[&SETTINGS].wire.revision, original);
         core.settings_category(SETTINGS, Display)?;
         let display = core.pages.device[&SETTINGS];
@@ -475,7 +471,7 @@ mod tests {
             .authorize(SETTINGS, original, "wifi", "")
             .is_none());
         core.settings_category(SETTINGS, Display)?;
-        core.settings_category(SETTINGS, Developer)?;
+        core.settings_category(Role::Shell, Developer)?;
         assert_eq!(core.pages.device[&SETTINGS], display);
         core.settings_category(SETTINGS, Audio)?;
         let audio = core.pages.device[&SETTINGS];

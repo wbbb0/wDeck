@@ -375,7 +375,7 @@ mod tests {
         let (updates, _clients) = crossbeam_channel::unbounded();
         let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
         let dev = SettingsCategory::Developer;
-        assert!(!core.supports_category(dev));
+        assert!(core.system_page(dev)?.field(debug_dark::SETTING).is_none());
         core.managed = true;
         core.control.debug_dark = debug_dark::State::missing_helper();
         db::set(&core.db, "debug_dark_on_usb", &true)?;

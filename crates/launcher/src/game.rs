@@ -153,7 +153,7 @@ impl LaunchedGame {
     pub fn can_terminate(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            self.termination_targets()
+            self.termination_targets(None)
                 .is_ok_and(|(_, targets)| !targets.is_empty())
         }
         #[cfg(not(target_os = "linux"))]
@@ -171,7 +171,7 @@ impl LaunchedGame {
             if std::time::Instant::now() >= deadline {
                 return Err(LauncherError::ProcessUnavailable);
             }
-            let (group, targets) = self.termination_targets()?;
+            let (group, targets) = self.termination_targets(Some(deadline))?;
             let scope = self
                 .scope
                 .as_ref()
@@ -186,34 +186,38 @@ impl LaunchedGame {
     }
 
     #[cfg(target_os = "linux")]
-    fn termination_targets(&self) -> Result<(String, Vec<process::TerminationTarget>)> {
+    fn termination_targets(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(String, Vec<process::TerminationTarget>)> {
         let scope = self
             .scope
             .as_ref()
             .ok_or(LauncherError::CgroupUnavailable)?;
-        let (group, members) = scope.members(&self.identity)?;
-        let nested = self
-            .is_nested()
-            .then(|| self.nested_windows())
-            .transpose()?;
-        let targets = process::termination_targets(
-            &self.identity,
-            &group,
-            &members,
-            nested.as_ref().map(|n| n.owners.as_slice()),
-        )?;
-        if let Some(before) = nested {
-            let current = self.nested_windows()?;
-            if before != current {
-                return Err(LauncherError::ProcessUnavailable);
-            }
-        }
-        // Resolve all pidfds and recheck that the scope is stable before
-        // sending any signal. Callers can retry harmless membership churn.
-        if scope.members(&self.identity)? != (group.clone(), members) {
-            return Err(LauncherError::ProcessUnavailable);
-        }
-        Ok((group, targets))
+        stable_targets(
+            deadline
+                .filter(|_| !self.is_nested())
+                .map(|end| (self.identity.root, end)),
+            || scope.members(&self.identity),
+            |group, members| {
+                let nested = self
+                    .is_nested()
+                    .then(|| self.nested_windows())
+                    .transpose()?;
+                let targets = process::termination_targets(
+                    &self.identity,
+                    group,
+                    members,
+                    nested.as_ref().map(|n| n.owners.as_slice()),
+                )?;
+                if let Some(before) = nested {
+                    if before != self.nested_windows()? {
+                        return Err(LauncherError::ProcessUnavailable);
+                    }
+                }
+                Ok(targets)
+            },
+        )
     }
 
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
@@ -226,6 +230,53 @@ impl LaunchedGame {
         self.child
             .wait()
             .map_err(|_| LauncherError::ProcessUnavailable)
+    }
+}
+
+// A timer that expired while frozen can replace several short-lived helpers
+// on thaw. Only a direct stop may retry, once, before any signal is sent.
+#[cfg(target_os = "linux")]
+fn stable_targets<T>(
+    mut retry: Option<(process::ProcessIdentity, std::time::Instant)>,
+    mut members: impl FnMut() -> Result<(String, std::collections::BTreeSet<u32>)>,
+    mut resolve: impl FnMut(&str, &std::collections::BTreeSet<u32>) -> Result<T>,
+) -> Result<(String, T)> {
+    use std::time::{Duration, Instant};
+    const SETTLE: Duration = Duration::from_millis(25);
+    let (group, mut before) = members()?;
+    loop {
+        // A helper may disappear during the census or pidfd_open itself.
+        let targets = match resolve(&group, &before) {
+            Err(err) if retry.is_none() => return Err(err),
+            result => result,
+        };
+        let (path, after) = members()?;
+        if path != group {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        if before == after {
+            return targets.map(|targets| (group, targets));
+        }
+        drop(targets);
+        let (root, deadline) = retry.take().ok_or(LauncherError::ProcessUnavailable)?;
+        if !before.contains(&root.pid)
+            || !after.contains(&root.pid)
+            || deadline.saturating_duration_since(Instant::now()) <= SETTLE
+        {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        // Only the launch worker waits. A fresh census must independently
+        // prove every member, with the same live root in the pinned scope.
+        std::thread::sleep(SETTLE);
+        let (path, fresh) = members()?;
+        if path != group
+            || !fresh.contains(&root.pid)
+            || !process::same_process(root)
+            || Instant::now() >= deadline
+        {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        before = fresh;
     }
 }
 
@@ -835,6 +886,89 @@ pub(crate) fn sanitize_environment(command: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_rebuilds_the_entire_target_set_after_helper_turnover() {
+        use std::time::{Duration, Instant};
+        let root = process::inspect_process(std::process::id()).unwrap();
+        for first_fails in [true, false] {
+            let mut helpers = [2, 3, 4, 4].into_iter();
+            let mut probes = 0;
+            let (_, selected) = stable_targets(
+                Some((root, Instant::now() + Duration::from_secs(3))),
+                || {
+                    Ok((
+                        "game".into(),
+                        [root.pid, root.pid + helpers.next().unwrap()].into(),
+                    ))
+                },
+                |_, ids| {
+                    probes += 1;
+                    if probes == 1 && first_fails {
+                        return Err(LauncherError::ProcessUnavailable);
+                    }
+                    Ok(ids.clone())
+                },
+            )
+            .unwrap();
+            assert_eq!(probes, 2);
+            assert_eq!(selected, [root.pid, root.pid + 4].into());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_retry_is_bounded_to_a_live_root_in_the_original_scope() {
+        use std::time::{Duration, Instant};
+        let root = process::inspect_process(std::process::id()).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let live = Some((root, end));
+        let mut reused = root;
+        reused.start_ticks += 1;
+        let a = ("game", [root.pid, root.pid + 1]);
+        let b = ("game", [root.pid, root.pid + 2]);
+        let foreign = ("other", b.1);
+        let lost = ("game", [root.pid + 1, root.pid + 2]);
+        for (retry, snapshots, expected_probes) in [
+            (None, vec![a, b], 1),
+            (Some((root, Instant::now())), vec![a, b], 1),
+            (Some((reused, end)), vec![a, b, b], 1),
+            (live, vec![a, foreign], 1),
+            (live, vec![lost, a], 1),
+            (live, vec![a, lost], 1),
+            (live, vec![a, b, lost], 1),
+            (live, vec![a, b, foreign], 1),
+            (live, vec![a, b, b, a], 2),
+        ] {
+            let mut snapshots = snapshots.into_iter();
+            let mut probes = 0;
+            let result = stable_targets(
+                retry,
+                || {
+                    let (name, ids) = snapshots.next().unwrap();
+                    Ok((name.into(), ids.into()))
+                },
+                |_, _| {
+                    probes += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Err(LauncherError::ProcessUnavailable));
+            assert_eq!(probes, expected_probes);
+        }
+        let mut denied = 0;
+        let result = stable_targets(
+            live,
+            || Ok(("game".into(), a.1.into())),
+            |_, _| {
+                denied += 1;
+                Err::<(), _>(LauncherError::ProcessUnavailable)
+            },
+        );
+        assert_eq!(result, Err(LauncherError::ProcessUnavailable));
+        assert_eq!(denied, 1);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -1,3 +1,5 @@
+pub(super) mod diagnostics;
+
 use anyhow::{ensure, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::{

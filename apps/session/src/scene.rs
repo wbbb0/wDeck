@@ -249,7 +249,12 @@ pub(super) fn owns_target(
     }
 }
 
-fn owns_scene(ui: &clients::Clients, tasks: &Tasks, scene: &Scene, windows: &[WindowInfo]) -> bool {
+pub(super) fn owns_scene(
+    ui: &clients::Clients,
+    tasks: &Tasks,
+    scene: &Scene,
+    windows: &[WindowInfo],
+) -> bool {
     owns_target(ui, tasks, &scene.base, windows)
         && scene
             .layer
@@ -450,7 +455,8 @@ impl Core {
             .map(|game| (id, game))
     }
     pub(super) fn window_for(&self, role: Role) -> Option<u32> {
-        self.ui.window(role)
+        // Main-display scenes cannot address an XID on the secondary server.
+        self.ui.window(role).filter(|_| role != Role::Bottom)
     }
     pub(super) fn ending_task(&self, id: &str) -> bool {
         self.activity.ending(id) || self.pause.awaiting_close(id)

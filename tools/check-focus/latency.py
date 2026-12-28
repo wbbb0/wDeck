@@ -11,6 +11,8 @@ import subprocess
 import threading
 import time
 from controller_check import diagnostic, check, X11, virtual_pad, step
+from focus_check import online
+from ui_check import input_window
 from present import Feedback
 
 
@@ -45,7 +47,8 @@ def main():
     args=cli.parse_args()
     info=diagnostic()
     x=X11(info['display'])
-    home=x.word(x.keyboard(),'_NET_WM_PID')
+    window = input_window(x, info, "home", online(info), gamepad=True)
+    home=x.word(window,'_NET_WM_PID')
     refresh=x.word(x.root,'GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK')
     check(refresh and home,'missing feedback')
     os.environ["WAYLAND_DISPLAY"]=next(s.split(b'=',1)[1].decode() for s in

@@ -9,6 +9,8 @@ import re
 import secrets
 import select
 import shlex
+import socket
+import struct
 import stat
 import subprocess
 import sys
@@ -22,11 +24,9 @@ from x11 import CONTROL, ALT, LOCK
 
 WINDOW_MARKER = "_WDECK_FOCUS_CHECK"
 UI_MARKER = "_WDECK_CLIENT"
-HOME, SHELL, SWITCHER = 902611, 902614, 902615
-# Files and Import stay mapped even after returning to a game. They may be
-# present in the background, but are never expected keyboard targets.
-UI_PROCESSES = {HOME: "wdeck-home", SHELL: "wdeck-shell", SWITCHER: "wdeck-switcher",
-                902612: "wdeck-files", 902613: "wdeck-import"}
+# Only these overlays are input targets during the two-window exercise.
+# The same constants drive the private Xvfb simulator, which has no Session.
+SHELL, SWITCHER = 902614, 902615
 MAX_TRACE = 1024 * 1024
 SCRIPT = Path(__file__).resolve()
 
@@ -59,7 +59,8 @@ def read_environment(pid):
     with Path(f"/proc/{pid}/environ").open("rb") as stream:
         raw = stream.read(256 * 1024 + 1)
     assert_condition(len(raw) <= 256 * 1024, "Process environment is too large to check")
-    keys = {b"DISPLAY", b"WDECK_MANAGED", b"WDECK_HEARTBEAT", b"WDECK_APP_RUN_ID", b"WDECK_GAME_RUN_ID"}
+    keys = {b"DISPLAY", b"GAMESCOPE_WAYLAND_DISPLAY", b"WDECK_MANAGED", b"WDECK_TRIAL",
+            b"WDECK_HEARTBEAT", b"WDECK_APP_RUN_ID", b"WDECK_GAME_RUN_ID", b"WDECK_SESSION_ID"}
     return {key.decode(): value.decode() for entry in raw.split(b"\0") for key, _, value in [entry.partition(b"=")]
             if key in keys}
 
@@ -106,6 +107,7 @@ def session_for(pid):
     env = read_environment(pid)
     assert_condition(executable_name(pid) == "wdeck-session" and env.get("WDECK_MANAGED") == "1",
                      "PID is not a managed wdeck-session")
+    assert_condition(env.get("WDECK_TRIAL") == "1", "A managed trial is required for focus diagnostics")
     assert_condition(bool(env.get("WDECK_HEARTBEAT")), "Managed wDeck heartbeat path is unavailable")
     heartbeat(pid, env["WDECK_HEARTBEAT"])
     return {"kind": "managed", "pid": pid, "start": start, "display": display_name(env.get("DISPLAY")),
@@ -121,9 +123,104 @@ def guard_session(config, *, check_heartbeat=False, allow_xvfb=False):
                          executable_name(config["pid"]) == "wdeck-session", "The original managed wDeck session ended")
         if check_heartbeat:
             env = read_environment(config["pid"])
-            assert_condition(env.get("WDECK_MANAGED") == "1" and display_name(env.get("DISPLAY")) == config["display"] and
+            assert_condition(env.get("WDECK_MANAGED") == "1" and env.get("WDECK_TRIAL") == "1" and
+                             display_name(env.get("DISPLAY")) == config["display"] and
                              env.get("WDECK_HEARTBEAT") == config["heartbeat"], "Saved state no longer matches the managed display")
             heartbeat(config["pid"], config["heartbeat"])
+            return env
+
+
+def guard_seat(expected):
+    # ARM does not have the continuous seat ticket used by x86 controllers.
+    # Check logind before fetching the snapshot, outside the X server grab.
+    assert_condition(expected, "The managed session has no seat identity")
+    try:
+        import dbus
+    except ImportError:
+        raise Refused("Managed diagnostics require python-dbus") from None
+    login = "org.freedesktop.login1"
+    try:
+        bus = dbus.SystemBus()
+        owner = bus.get_name_owner(login)
+
+        def properties(path):
+            return dbus.Interface(bus.get_object(owner, path, introspect=False),
+                                  "org.freedesktop.DBus.Properties")
+
+        seat = properties("/org/freedesktop/login1/seat/seat0")
+        current, path = seat.Get(login + ".Seat", "ActiveSession", timeout=0.5)
+        assert_condition(current == expected, "Managed session lost the active seat")
+        info = properties(path).GetAll(login + ".Session", timeout=0.5)
+        assert_condition(info["Id"] == expected and info["User"][0] == os.geteuid()
+                         and info["Seat"][0] == "seat0" and info["Type"] in ("wayland", "x11")
+                         and info["Active"] and not info["Remote"] and not info["LockedHint"]
+                         and owner == bus.get_name_owner(login), "The local session is inactive or locked")
+    except (dbus.DBusException, KeyError, IndexError, ValueError, TypeError):
+        raise Refused("Cannot verify the active seat") from None
+
+
+def online(cfg):
+    """One fresh actor snapshot. Never wait for the actor while X11 is grabbed."""
+    env = guard_session(cfg, check_heartbeat=True)
+    guard_seat(env.get("WDECK_SESSION_ID"))
+    root = private_directory(Path(cfg["heartbeat"]).parent)
+    path = root / f"focus-{cfg['pid']}-{cfg['start']}.sock"
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(0.5)
+        conn.connect(os.fspath(path))
+        peer = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        pid, uid, _ = struct.unpack("3i", peer)
+        assert_condition((pid, uid) == (cfg["pid"], os.geteuid()), "Unexpected binding publisher")
+        with conn.makefile("rb") as stream:
+            raw = stream.read(16385)
+    assert_condition(0 < len(raw) <= 16384, "Missing or oversized window bindings")
+    snapshot = json.loads(raw)
+    assert_condition(snapshot["session"] == {"pid": cfg["pid"], "start_ticks": cfg["start"]},
+                     "The diagnostic session changed")
+    hosts = snapshot["hosts"]
+    assert_condition(0 < len(hosts) <= 64 and len({h["app_id"] for h in hosts}) == len(hosts),
+                     "Ambiguous window registry")
+    return snapshot
+
+
+def host_name(host):
+    role = host["role"]
+    return role["app"] if isinstance(role, dict) else role
+
+
+def verified_host(x, cfg, snapshot, window):
+    marker = x.word(window, UI_MARKER)
+    host = next((h for h in snapshot["hosts"] if h["app_id"] == marker), None)
+    if host is None or not host["binding"]:
+        return None
+    binding = host["binding"]
+    pid = binding["pid"]
+    if (window != binding["window"] or binding["epoch"] <= 0 or
+            x.word(window, "_NET_WM_PID") != pid or process_stat(pid)[0] != binding["start"] or
+            not descendant(pid, cfg["pid"]) or executable_name(pid) != host["program"]):
+        return None
+    name = host_name(host)
+    env = read_environment(pid)
+    display = display_name(env.get("DISPLAY"))
+    if display != display_name(x.display_name):
+        return None
+    if name == "bottom":
+        if display == cfg["display"] or env.get("GAMESCOPE_WAYLAND_DISPLAY") != "gamescope-secondary":
+            return None
+    elif display != cfg["display"]:
+        return None
+    if name not in ("shell", "switcher") and x.word(window, "STEAM_GAME") != marker:
+        return None
+    # Keep the original binding for this test. Even a valid new generation
+    # needs a new run instead of inheriting a partially executed input script.
+    evidence = (marker, pid, binding["start"], binding["epoch"], window)
+    observed = cfg.setdefault("_observed", {})
+    keys = (("role", marker), (display, window))
+    if any(observed.get(key, evidence) != evidence for key in keys):
+        return None
+    for key in keys:
+        observed[key] = evidence
+    return host
 
 
 def allocate(root, config):
@@ -292,11 +389,11 @@ class Trial:
     def __init__(self, x, folder, cfg, fixtures, timeout, *, simulator=None):
         self.x, self.folder, self.cfg, self.fixtures, self.timeout = x, folder, cfg, fixtures, timeout
         self.simulator = simulator
+        self.simulated_windows = {}
         self.record = Recorder(folder)
         self.switches, self.overlays = [], {}
         self.sent = 0
         self.phase = "preflight"
-        self.expected_ui = {}
         self.probes = 0
         self.self_checks = {}
 
@@ -317,44 +414,48 @@ class Trial:
         assert_condition(len(set(tokens)) == len(tokens), "A and B must belong to separate wDeck tasks")
         assert_condition(len({info["window"] for info in self.fixtures.values()}) == 2, "Expected two distinct fixture windows")
 
-    def ui_role(self, window):
-        kind = self.x.word(window, UI_MARKER)
-        if kind not in UI_PROCESSES:
-            return None
-        pid = self.x.word(window, "_NET_WM_PID")
-        if not pid:
-            return None
-        cached = self.expected_ui.get(window)
-        if cached is not None:
-            return kind if cached == (kind, pid, process_stat(pid)[0]) else None
-        if self.simulator is None:
-            if not descendant(pid, self.cfg["pid"]) or executable_name(pid) != UI_PROCESSES[kind]:
-                return None
-        elif pid != self.simulator.pid:
-            return None
-        self.expected_ui[window] = kind, pid, process_stat(pid)[0]
-        return kind
+    def snapshot(self):
+        return None if self.simulator is not None else online(self.cfg)
 
-    def verify_windows(self):
+    def ui_role(self, window, snapshot):
+        if self.simulator is not None:
+            kind = self.x.word(window, UI_MARKER)
+            if kind in (SHELL, SWITCHER) and self.x.word(window, "_NET_WM_PID") == self.simulator.pid:
+                identity = kind, self.simulator.pid, process_stat(self.simulator.pid)[0]
+                if self.simulated_windows.setdefault(window, identity) == identity:
+                    return kind
+            return None
+        host = verified_host(self.x, self.cfg, snapshot, window)
+        return host["app_id"] if host else None
+
+    def verify_windows(self, snapshot=None):
+        if snapshot is None:
+            snapshot = self.snapshot()
         own = {info["window"] for info in self.fixtures.values()}
         for window in self.x.children():
             attrs = self.x.attrs(window)
             if attrs is None or attrs.map_state != 2 or attrs.window_class != 1:
                 continue
-            if window in own or self.ui_role(window):
+            if window in own or self.ui_role(window, snapshot):
                 continue
             if attrs.width > 32 and attrs.height > 32 or self.x.word(window, "_NET_WM_PID") is not None:
                 raise Refused(f"A separate application or overlay is visible on the test display (XID {window})")
 
-    def focus(self, side, ui=None):
+    def focus(self, side, ui=None, snapshot=None):
+        if snapshot is None:
+            snapshot = self.snapshot()
         base = self.fixtures[side]["window"]
         current = self.x.keyboard()
         screen = self.x.graphics()
         if screen != (base, self.cfg["app_ids"][side]):
             return False
+        if self.simulator is None:
+            scope = snapshot["scope"]
+            if not scope or scope["keyboard"] != current or tuple(scope["graphics"]) != screen:
+                return False
         if ui is None:
             return current == base
-        return ui in (SHELL, SWITCHER) and self.ui_role(current) == ui
+        return ui in (SHELL, SWITCHER) and self.ui_role(current, snapshot) == ui
 
     def wait_focus(self, side, ui=None):
         deadline = time.monotonic() + self.timeout
@@ -378,10 +479,11 @@ class Trial:
         actions = [(codes[name], True) for name in mods]
         actions += [(codes[key], True), (codes[key], False)]
         actions += [(codes[name], False) for name in reversed(mods)]
+        snapshot = self.snapshot()
         with self.x.grabbed():
             self.check_scope()
-            self.verify_windows()
-            assert_condition(self.focus(side, ui), "Guard rejected a changed keyboard or graphics target")
+            self.verify_windows(snapshot)
+            assert_condition(self.focus(side, ui, snapshot), "Guard rejected a changed keyboard or graphics target")
             assert_condition(not self.x.any_key_down(codes.values()), "Release fixture keys and modifiers before running the check")
             if ui is None:
                 expected = actions if not mods else [item for item in actions if item[0] != codes[key]]
@@ -479,6 +581,7 @@ def trial(folder, cfg, switches, timeout, simulator=None, fixture_processes=()):
 
 def prepare(arguments):
     cfg = session_for(arguments.session_pid)
+    online(cfg)
     core_runtime = Path(cfg["heartbeat"]).parent
     folder, cfg = allocate(core_runtime, cfg)
     print(json.dumps({"directory": str(folder), "display": cfg["display"],

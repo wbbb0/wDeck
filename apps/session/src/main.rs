@@ -787,6 +787,7 @@ impl Core {
         let steam_list_reports = self.steam_list.reports.clone();
         let system = self.notices.events().clone();
         let exits = self.ui.exits.clone();
+        let mut diagnostics = clients::diagnostics::Server::open(self);
         let never = crossbeam_channel::never();
         while !self.done && !STOP.load(Ordering::Acquire) {
             let pause_due = self.pause.timer.as_ref().unwrap_or(&never);
@@ -809,6 +810,7 @@ impl Core {
                     self.find_launch()?;
                 },
                 recv(exits)->exit=>self.client_reaped(exit?)?,
+                recv(diagnostics.requests)->request=>diagnostics.answer(self, request),
                 recv(clients)->event=>match event?{
                     clients::Update::Lost(r,e)=>self.lost(r,e)?,
                     clients::Update::Request(r,e,msg)=>{
@@ -984,6 +986,55 @@ fn main() -> Result<std::process::ExitCode> {
     Ok(std::process::ExitCode::from(status))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SessionEntry {
+    Managed,
+    Preview,
+    Bottom,
+    MainIdle,
+    Audio,
+}
+
+fn session_entry(arg: Option<&str>, managed: bool, gamescope_x86: bool) -> Result<SessionEntry> {
+    match (arg, managed, gamescope_x86) {
+        (None, true, _) => Ok(SessionEntry::Managed),
+        (Some("--preview"), false, _) => Ok(SessionEntry::Preview),
+        (Some("--recover-bottom"), true, false) => Ok(SessionEntry::Bottom),
+        (Some("--recover-main-idle"), true, false) => Ok(SessionEntry::MainIdle),
+        (Some("--recover-audio"), true, false) => Ok(SessionEntry::Audio),
+        _ => anyhow::bail!("unsupported session command or platform"),
+    }
+}
+
+#[test]
+fn session_entry_rejects_foreign_recovery_and_mode_combinations() {
+    use SessionEntry::*;
+    assert_eq!(session_entry(None, true, true).unwrap(), Managed);
+    assert_eq!(
+        session_entry(Some("--preview"), false, false).unwrap(),
+        Preview
+    );
+    for (arg, expected) in [
+        ("--recover-audio", Audio),
+        ("--recover-main-idle", MainIdle),
+        ("--recover-bottom", Bottom),
+    ] {
+        assert_eq!(session_entry(Some(arg), true, false).unwrap(), expected);
+    }
+    for arg in [
+        "--recover-audio",
+        "--recover-main-idle",
+        "--recover-bottom",
+        "--recover-unknown",
+        "--check-unknown",
+    ] {
+        assert!(session_entry(Some(arg), true, true).is_err());
+        assert!(session_entry(Some(arg), false, false).is_err());
+    }
+    assert!(session_entry(Some("--preview"), true, false).is_err());
+    assert!(session_entry(None, false, false).is_err());
+}
+
 fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--close-inner")) {
         return run::deliver_inner_close();
@@ -994,45 +1045,52 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
         libc::signal(libc::SIGINT, terminate as *const () as libc::sighandler_t);
         libc::signal(libc::SIGHUP, terminate as *const () as libc::sighandler_t);
     }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-system-idle")) {
-        return update_guard::check().map_err(|e| anyhow::anyhow!("{}", run::reason(e)));
-    }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-steam-idle")) {
-        return wdeck_launcher::verify_session_steam_idle()
-            .map_err(|e| anyhow::anyhow!("{}", run::reason(e)));
-    }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-login")) {
-        return wdeck_launcher::verify_login_steam_stopped()
-            .map_err(|e| anyhow::anyhow!("{}", run::reason(e)));
-    }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-runtime")) {
-        return catalog::check_runtime();
+    let mut arguments = std::env::args_os().skip(1);
+    let first = arguments.next();
+    ensure!(arguments.next().is_none(), "unexpected session arguments");
+    let arg = first
+        .as_ref()
+        .map(|s| s.to_str().context("invalid session argument"))
+        .transpose()?;
+    match arg {
+        Some("--check-system-idle") => {
+            return update_guard::check().map_err(|e| anyhow::anyhow!("{}", run::reason(e)));
+        }
+        Some("--check-steam-idle") => {
+            return wdeck_launcher::verify_session_steam_idle()
+                .map_err(|e| anyhow::anyhow!("{}", run::reason(e)));
+        }
+        Some("--check-login") => {
+            return wdeck_launcher::verify_login_steam_stopped()
+                .map_err(|e| anyhow::anyhow!("{}", run::reason(e)));
+        }
+        Some("--check-runtime") => return catalog::check_runtime(),
+        _ => {}
     }
     let managed = enabled("WDECK_MANAGED");
-    ensure!(
-        managed || std::env::args().nth(1).as_deref() == Some("--preview"),
-        "Use the session supervisor or supply --preview on an isolated X display"
-    );
+    let gamescope_x86 = wdeck_launcher::gamescope_x86();
+    let entry = session_entry(arg, managed, gamescope_x86)?;
     if managed && cfg!(target_arch = "x86_64") {
         handheld::verify_login()?;
     }
     let paths = Paths::open()?;
     let _lock = paths.lock()?;
-    if managed && std::env::args().nth(1).as_deref() == Some("--recover-bottom") {
-        return workers::recover_backlight(&paths, std::env::var("WDECK_SESSION_ID")?);
-    }
-    if managed && std::env::args().nth(1).as_deref() == Some("--recover-main-idle") {
-        return workers::recover_main(&paths, std::env::var("WDECK_SESSION_ID")?);
-    }
-    if managed && !wdeck_launcher::gamescope_x86() {
-        let cleanup = std::env::args().nth(1).as_deref() == Some("--recover-audio");
-        let recovered = wdeck_device::recover_interrupted_audio();
-        if cleanup {
-            return recovered.map_err(Into::into);
+    match entry {
+        SessionEntry::Bottom => {
+            return workers::recover_backlight(&paths, std::env::var("WDECK_SESSION_ID")?);
         }
-        if let Err(e) = recovered {
-            eprintln!("wDeck: audio recovery pending: {e}");
+        SessionEntry::MainIdle => {
+            return workers::recover_main(&paths, std::env::var("WDECK_SESSION_ID")?);
         }
+        SessionEntry::Audio => {
+            return wdeck_device::recover_interrupted_audio().map_err(Into::into);
+        }
+        SessionEntry::Managed if !gamescope_x86 => {
+            if let Err(e) = wdeck_device::recover_interrupted_audio() {
+                eprintln!("wDeck: audio recovery pending: {e}");
+            }
+        }
+        SessionEntry::Managed | SessionEntry::Preview => {}
     }
     paths.verify_selection(enabled("WDECK_TRIAL"))?;
     let (tx, rx) = bounded(512);

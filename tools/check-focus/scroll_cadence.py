@@ -8,7 +8,8 @@ import threading
 import time
 
 from present import Feedback
-from ui_check import INT, PTR, UINT, XID, X11, check, diagnostic, guard_session, identify, key
+from focus_check import online
+from ui_check import INT, PTR, UINT, XID, X11, check, diagnostic, input_window, key
 
 
 def now():
@@ -20,13 +21,13 @@ def wait(until):
 
 
 def drag(x, info, window):
-    guard_session(info, check_heartbeat=True)
+    snapshot = online(info)
     move = x.xtest.XTestFakeMotionEvent
     move.argtypes = [PTR, INT, INT, INT, XID]
     button = x.xtest.XTestFakeButtonEvent
     button.argtypes = [PTR, UINT, INT, XID]
     with x.grabbed():
-        check(x.keyboard() == window and identify(x, info, window) == "files", "focus changed")
+        check(input_window(x, info, "files", snapshot) == window, "focus changed")
         check(move(x.display, -1, 850, 893, 0), "motion failed")
         x.sync()
         root, child = XID(), XID()
@@ -38,8 +39,12 @@ def drag(x, info, window):
     try:
         for n in range(1, 41):
             wait(start + n * 1000 / 120)
-            check(move(x.display, -1, 850, 893 - 15 * n, 0), "motion failed")
-            x.sync()
+            current = online(info)
+            with x.grabbed():
+                check(input_window(x, info, "files", current) == window and
+                      current["scope"]["generation"] == snapshot["scope"]["generation"], "focus changed")
+                check(move(x.display, -1, 850, 893 - 15 * n, 0), "motion failed")
+                x.sync()
     finally:
         button(x.display, 1, 0, 0)
         x.sync()
@@ -65,8 +70,7 @@ def report(segments, frames, renders, movements):
 def main():
     info = diagnostic()
     x = X11(info["display"], xtest=True)
-    window = x.keyboard()
-    check(identify(x, info, window) == "files", "open the trial Files list first")
+    window = input_window(x, info, "files", online(info))
     attrs = x.attrs(window)
     check((attrs.width, attrs.height) == (1920, 1080), "expected a 1080p trial")
     pid = x.word(window, "_NET_WM_PID")

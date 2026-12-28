@@ -36,34 +36,45 @@ def exercise(t,pad,cycles):
             time.sleep(.005)
         raise RuntimeError(f'unexpected pointer mask {buttons}, expected {want}')
 
+    def verify(snapshot):
+        t.check_scope()
+        t.verify_windows(snapshot)
+        check(t.focus(side, snapshot=snapshot) and snapshot["scope"]["gamepad"], "focus changed")
+
     for n in range(cycles):
         other='B' if side=='A' else 'A'
-        with x.grabbed():
-            t.check_scope()
-            t.verify_windows()
-            check(t.focus(side),'focus changed')
-            w=t.fixtures[side]['window']
-            attrs=x.attrs(w)
-            move=x.xtest.XTestFakeMotionEvent
-            move.argtypes=[PTR,INT,INT,INT,XID]
-            check(move(x.display,-1,attrs.width//2,attrs.height//2,0),'motion rejected')
-            x.sync()
-            check(pointer(x)==(w,0),'pointer is not on the test window')
         first,second=(LB,RB) if n%2==0 else (RB,LB)
+        snapshot = t.snapshot()
+        pressed = False
         try:
-            report(pad,(BUTTON,first,1),(BUTTON,second,1))
+            with x.grabbed():
+                verify(snapshot)
+                w=t.fixtures[side]['window']
+                attrs=x.attrs(w)
+                move=x.xtest.XTestFakeMotionEvent
+                move.argtypes=[PTR,INT,INT,INT,XID]
+                check(move(x.display,-1,attrs.width//2,attrs.height//2,0),'motion rejected')
+                x.sync()
+                check(pointer(x)==(w,0),'pointer is not on the test window')
+                pressed = True
+                report(pad,(BUTTON,first,1),(BUTTON,second,1))
             state(0x100)
             report(pad,(BUTTON,first,0))
             time.sleep(.023)
             state(0x100)
-            report(pad,(BUTTON,first,1))
+            current = t.snapshot()
+            with x.grabbed():
+                verify(current)
+                check(current["scope"]["generation"] == snapshot["scope"]["generation"], "new input epoch")
+                report(pad,(BUTTON,first,1))
             time.sleep(.023)
             t.batch(side,'left',('ctrl','alt'))
             t.wait_focus(other)
             state(0)
             t.record.complete(t.timeout)
         finally:
-            report(pad,(BUTTON,first,0),(BUTTON,second,0))
+            if pressed:
+                report(pad,(BUTTON,first,0),(BUTTON,second,0))
         time.sleep(.025)
         state(0)
         t.probe(other)

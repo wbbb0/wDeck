@@ -69,6 +69,7 @@ fn warnings_actor_shares_one_reader_and_never_steals_focus() -> Result<()> {
     core.back(shell)?;
     assert_eq!(core.pages.view(shell), Some(View::Shelf(ShelfTab::Notices)));
     let current = core.pages.permits[&shell].wire.revision;
+    core.notice_presented(shell, core.focus.epoch, current, String::new());
     core.field(shell, current, "notices.clear", String::new())?;
     assert!(!core.notices.contains(&item.id));
     assert!(core.monitor.warnings.visible());

@@ -29,7 +29,7 @@ const MAX_ACTIONS: usize = 12;
 const BRIDGE_START_TIMEOUT: Duration = Duration::from_secs(4);
 const BRIDGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1850);
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct SourceAction {
     pub key: String,
     pub label: String,
@@ -84,6 +84,9 @@ struct NativeNotice {
     id: u32,
     generation: u64,
     app: String,
+    // First native generation of this uninterrupted, ordered action list.
+    // Presentation only. Invocation always uses the current generation.
+    action_generation: u64,
     actions: Vec<SourceAction>,
     deadline: Option<Instant>,
     pending: Option<Pending>,
@@ -216,25 +219,35 @@ impl Notices {
                     Instant::now() + Duration::from_millis(u64::from(timeout.min(60_000)))
                 });
                 let pop = self.owned() && deadline.is_none_or(|deadline| Instant::now() < deadline);
+                // Only the same sender can reuse a live ID. A progress
+                // update keeps the presentation identity of its operations,
+                // never the old bridge request or authorization.
+                let prior = self.history.iter().enumerate().find_map(|(index, item)| {
+                    match &item.source {
+                        Source::System(old)
+                            if !item.closed && old.instance == instance && old.id == id =>
+                        {
+                            Some((index, old))
+                        }
+                        _ => None,
+                    }
+                });
+                let action_generation = prior
+                    .filter(|(_, old)| old.active() && old.actions == actions)
+                    .map_or(generation, |(_, old)| old.action_generation);
                 let native = NativeNotice {
                     instance,
                     id,
                     generation,
                     app,
+                    action_generation,
                     actions,
                     deadline,
                     pending: None,
                     clear_queued: false,
                     error: None,
                 };
-                // The bridge reuses a live ID only for the same sender.
-                // A replacement keeps its position and first arrival, but
-                // inherits neither actions nor pending requests.
-                let prior = self.history.iter().position(|notice| {
-                    !notice.closed && matches!(&notice.source, Source::System(old)
-                        if old.instance == native.instance && old.id == id)
-                });
-                let toast = if let Some(index) = prior {
+                let toast = if let Some((index, _)) = prior {
                     self.history[index].source = Source::System(native);
                     self.replace(index, title, body)
                 } else {
@@ -1122,8 +1135,12 @@ mod tests {
         let native = n.handle(wire(1, "Native")).unwrap();
         expand(&mut n, &native);
         n.issued(4, 55);
+        assert!(!n.clear_snapshot(4, 55));
+        assert!(n.presented(4, 55, &header(&native)));
         let later = n.push_local("稍后到达", "保留");
         n.issued(4, 56);
+        assert!(!n.clear_snapshot(4, 56));
+        assert!(sent.is_empty());
         assert!(!n.clear_snapshot(3, 55));
         assert!(!n.clear_snapshot(4, 54));
         assert!(n.clear_snapshot(4, 55));
@@ -1165,6 +1182,67 @@ mod tests {
     }
 
     #[test]
+    fn native_action_identity_tracks_the_ordered_operations_without_exposing_keys() {
+        fn update(n: &mut Notices, generation: u64, actions: &[(&str, &str)]) -> Toast {
+            let mut message = wire(generation, "Transfer");
+            if let Wire::Notify { actions: list, body, .. } = &mut message {
+                *body = format!("Progress {generation}");
+                *list = actions
+                    .iter()
+                    .map(|&(key, label)| SourceAction {
+                        key: key.into(),
+                        label: label.into(),
+                    })
+                    .collect();
+            }
+            n.handle(message).unwrap()
+        }
+
+        fn identity(n: &Notices) -> u64 {
+            let page = n.page(false);
+            assert!(!serde_json::to_string(&page).unwrap().contains("private:"));
+            let first = page.field("notices.action.0").unwrap().edit_generation;
+            assert_ne!(first, 0);
+            assert_eq!(page.field("notices.action.1").unwrap().edit_generation, first);
+            first
+        }
+
+        let (mut n, sent) = managed();
+        let a = ("private:pause", "暂停");
+        let b = ("private:stop", "停止");
+        let same_label = ("private:cancel", "暂停");
+        let first = update(&mut n, 1, &[a, b]);
+        expand(&mut n, &first);
+        let initial = identity(&n);
+        let progress = update(&mut n, 2, &[a, b]);
+        assert_eq!(first.id, progress.id);
+        assert_eq!(identity(&n), initial);
+        n.push_local("新通知", "另一项任务");
+        assert_eq!(identity(&n), initial);
+        let before = n.page(false);
+        update(&mut n, 3, &[same_label, b]);
+        let changed = identity(&n);
+        assert_ne!(changed, initial);
+        assert!(n.action(before.revision, "notices.action.0").is_err());
+        assert!(sent.is_empty());
+        update(&mut n, 4, &[b, same_label]);
+        let reordered = identity(&n);
+        assert_ne!(reordered, changed);
+        update(&mut n, 5, &[b, ("private:cancel", "取消")]);
+        let renamed = identity(&n);
+        assert_ne!(renamed, reordered);
+        update(&mut n, 6, &[]);
+        assert!(n.page(false).field("notices.action.0").is_none());
+        update(&mut n, 7, &[a, b]);
+        assert_ne!(identity(&n), initial);
+        assert_eq!(n.page(false).notice_expanded, header(&first));
+        n.action(n.serial, "notices.action.0").unwrap();
+        let invoke = sent.try_recv().unwrap();
+        assert_eq!(invoke["key"], "private:pause");
+        assert_eq!(invoke["generation"], 7);
+    }
+
+    #[test]
     fn a_live_replacement_retires_both_action_and_close_capabilities() {
         let (mut n, sent) = managed();
         let first = n.handle(wire(1, "Same title")).unwrap();
@@ -1190,6 +1268,7 @@ mod tests {
         n.handle(result(invoke["request"].as_u64().unwrap(), false));
         assert!(n.page(false).error.is_empty());
         n.issued(1, 11);
+        assert!(n.presented(1, 11, &header(&second)));
         assert!(n.clear_snapshot(1, 11));
         let close = sent.try_recv().unwrap();
         assert_eq!(close["generation"], 2);
@@ -1232,6 +1311,7 @@ mod tests {
         n.action(n.serial, "notices.action.0").unwrap();
         let invoke = sent.try_recv().unwrap();
         n.issued(1, 7);
+        assert!(n.presented(1, 7, ""));
         assert!(n.clear_snapshot(1, 7));
         assert!(sent.is_empty());
         n.handle(result(invoke["request"].as_u64().unwrap(), true));
@@ -1274,6 +1354,7 @@ mod tests {
             n.handle(message);
         }
         n.issued(1, 7);
+        assert!(n.presented(1, 7, ""));
         assert!(n.clear_snapshot(1, 7));
         assert_eq!(sent.len(), COMMAND_LIMIT);
         let mut ids = HashSet::new();

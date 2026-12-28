@@ -204,6 +204,10 @@ impl Backend for LinuxBackend {
     fn gamepad_quiet(&self) -> bool {
         self.retiring.is_none() && self.private.as_ref().is_none_or(|route| !route.active)
     }
+    fn gamepad_settled(&self) -> bool {
+        self.retiring.is_none()
+    }
+
     fn managed_sources(&self) -> Option<[u64; 2]> {
         self.private
             .as_ref()

@@ -111,6 +111,10 @@ pub(crate) trait Backend: Send + 'static {
     fn gamepad_quiet(&self) -> bool {
         true
     }
+    /// A route revision may deliberately preserve an active foreground pad.
+    fn gamepad_settled(&self) -> bool {
+        self.gamepad_quiet()
+    }
     fn gamepad_off_center(&self) -> bool {
         false
     }
@@ -285,7 +289,8 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         Ok(PhysicalEvent::Connect { ref info, .. })
                             if retired.contains(&info.id) => {}
                         Ok(
-                            PhysicalEvent::Button { device, .. }
+                            PhysicalEvent::Timed { device, .. }
+                            | PhysicalEvent::Button { device, .. }
                             | PhysicalEvent::Axis { device, .. }
                             | PhysicalEvent::NativeControl { device, .. }
                             | PhysicalEvent::MappedFrameStart { device }
@@ -314,9 +319,11 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                             }
                             continue;
                         }
-                        Ok(event @ (PhysicalEvent::Button { .. } | PhysicalEvent::Axis { .. }))
-                            if frame_device.is_some() =>
-                        {
+                        Ok(
+                            event @ (PhysicalEvent::Timed { .. }
+                            | PhysicalEvent::Button { .. }
+                            | PhysicalEvent::Axis { .. }),
+                        ) if frame_device.is_some() => {
                             mapped_frame.push(event);
                             continue;
                         }
@@ -358,7 +365,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                 engine.tick_game_output(now);
                 engine.repeat_navigation(now);
                 let result = output_fault.map_or(Ok(()), Err).and_then(|()| {
-                    if engine.keyboard_captured() && now >= next_keyboard_focus_check {
+                    if engine.keyboard_intercepting() && now >= next_keyboard_focus_check {
                         backend.verify_focus()?;
                         next_keyboard_focus_check = now + Duration::from_millis(50);
                     }
@@ -551,7 +558,9 @@ fn handle(
     now: Instant,
 ) {
     let result = match command {
-        InputCommand::TouchKey { .. }
+        InputCommand::RoutedKey { .. }
+        | InputCommand::Contact { .. }
+        | InputCommand::TouchKey { .. }
         | InputCommand::BottomAction { .. }
         | InputCommand::BottomEditorKey { .. }
         | InputCommand::RouteGamepad { pad: Some(_), .. }
@@ -646,6 +655,19 @@ fn handle(
                 .map(|()| {
                     engine.apply_preset(preset, target);
                 })
+        }
+        InputCommand::SetRoutes { generation, routes } => {
+            let previous = engine.foreground_instance();
+            engine.configure(InputCommand::SetRoutes { generation, routes }, now);
+            if engine.private_route.wanted && engine.foreground_instance() != previous {
+                // A private pad names a particular application, even if the XID is shared.
+                engine.private_route.wanted = false;
+                engine.revoke_mapped(false);
+                engine.set_mapped_sources(None);
+                backend.close_gamepad()
+            } else {
+                Ok(())
+            }
         }
         InputCommand::ConfigureDevices(selectors) => {
             engine.private_route.wanted = false;
@@ -752,6 +774,7 @@ fn drain(
     outgoing.retain(|event| {
         let generation = match event {
             InputEvent::Stopped { generation }
+            | InputEvent::RoutesReady { generation, .. }
             | InputEvent::FocusReady { generation }
             | InputEvent::KeyboardCaptureReady { generation, .. }
             | InputEvent::System {
@@ -768,6 +791,14 @@ fn drain(
         if generation != engine.generation {
             return false;
         }
+        if let InputEvent::RoutesReady { revision, .. } = event {
+            if engine.route_revision() != Some(*revision) {
+                return false;
+            }
+            if backend.gamepad_settled() {
+                return true;
+            }
+        }
         if result.is_ok() && !backend.gamepad_quiet() {
             engine.event(event.clone());
             return false;
@@ -779,22 +810,47 @@ fn drain(
             matches!(
                 event,
                 InputEvent::Navigate { pressed: true, .. }
+                    | InputEvent::Routed {
+                        phase: InputPhase::Press
+                            | InputPhase::Repeat
+                            | InputPhase::Move
+                            | InputPhase::Release,
+                        ..
+                    }
+                    | InputEvent::RoutesReady { .. }
                     | InputEvent::KeyboardPad { pressed: true, .. }
                     | InputEvent::KeyboardCaptureReady { .. }
                     | InputEvent::BottomEditorContact { .. }
                     | InputEvent::BottomEditorKey { .. }
                     | InputEvent::System { .. }
+                    | InputEvent::SidebarGesture {
+                        press: SidebarPress {
+                            source: SidebarSource::Mapping { .. },
+                            ..
+                        },
+                        ..
+                    }
                     | InputEvent::MappedSystem { .. }
             )
         })
     {
         result = backend.verify_focus();
     }
-    for event in outgoing {
+    for mut event in outgoing {
+        if result.is_err() {
+            // A release was already removed from the hold table. It cannot
+            // be reconstructed when fault() cancels the remaining presses.
+            if let InputEvent::Routed { phase, .. } = &mut event {
+                if *phase == InputPhase::Release {
+                    *phase = InputPhase::Cancel;
+                }
+            }
+        }
         if result.is_ok()
             || matches!(
                 event,
                 InputEvent::Navigate { pressed: false, .. }
+                    | InputEvent::Routed { phase: InputPhase::Cancel, .. }
                     | InputEvent::KeyboardPad { pressed: false, .. }
                     | InputEvent::KeyboardPadReset { .. }
                     | InputEvent::DeviceAdded(_)
@@ -829,10 +885,20 @@ fn fault(
         Effect::Event(event) => !matches!(
             event,
             InputEvent::Navigate { pressed: true, .. }
+                | InputEvent::RoutesReady { .. }
+                | InputEvent::Routed {
+                    phase: InputPhase::Press
+                        | InputPhase::Repeat
+                        | InputPhase::Move
+                        | InputPhase::Release,
+                    ..
+                }
+                | InputEvent::Observed { .. }
                 | InputEvent::KeyboardPad { pressed: true, .. }
                 | InputEvent::KeyboardCaptureReady { .. }
                 | InputEvent::Home { .. }
                 | InputEvent::QuickAccess { .. }
+                | InputEvent::SidebarGesture { .. }
                 | InputEvent::BottomEditorContact { .. }
                 | InputEvent::BottomEditorKey { .. }
                 | InputEvent::System { .. }
@@ -1094,6 +1160,10 @@ mod fault_tests {
 
         fn gamepad_quiet(&self) -> bool {
             !self.gamepad_stopping && !self.gamepad_active
+        }
+
+        fn gamepad_settled(&self) -> bool {
+            !self.gamepad_stopping
         }
 
         fn open_gamepad(&mut self, _pad: Arc<Gamepad>) -> Result<(), OutputLoss> {
@@ -1768,6 +1838,96 @@ mod fault_tests {
             now,
         );
         (engine, FailingOutput::default())
+    }
+
+    #[test]
+    fn native_route_updates_wait_for_neutralization_and_never_reuse_an_old_instance() {
+        let now = Instant::now();
+        let (send, events) = mpsc::channel();
+        let mut engine = Engine::default();
+        let mut backend = FailingOutput::default();
+        let mut table = InputRoutes::new(1);
+        let foreground = InputOwner {
+            layer: InputLayer::Foreground,
+            instance: 1,
+        };
+        let keyboard = InputOwner {
+            layer: InputLayer::Keyboard,
+            instance: 2,
+        };
+        let snapshot = |table: &InputRoutes| InputCommand::SetRoutes {
+            generation: 7,
+            routes: Box::new(table.clone()),
+        };
+        table
+            .set(foreground, &[InputRule::receive(InputMask::ALL)])
+            .unwrap();
+        engine.begin_focus(7);
+        handle(&mut engine, &mut backend, &send, snapshot(&table), now);
+        engine
+            .confirm_focus(7, Target::Game { window: 46 }, Preset::native(), None)
+            .unwrap();
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::RouteGamepad {
+                generation: 7,
+                request: 1,
+                pad: Some(Gamepad::test_handle()),
+            },
+            now,
+        );
+        sync_gamepad(&mut engine, &mut backend, now, true).unwrap();
+        drain(&mut engine, &mut backend, &send).unwrap();
+        let _ = events.try_iter().count();
+        assert!(backend.gamepad_active);
+        table.revision = 2;
+        handle(&mut engine, &mut backend, &send, snapshot(&table), now);
+        assert!(backend.gamepad_active);
+        assert_eq!(
+            events.try_recv().unwrap(),
+            InputEvent::RoutesReady {
+                generation: 7,
+                revision: 2
+            }
+        );
+        table.revision = 3;
+        table
+            .set(keyboard, &[InputRule::receive(InputMask::GAMEPAD)])
+            .unwrap();
+        backend.gamepad_stopping = true;
+        handle(&mut engine, &mut backend, &send, snapshot(&table), now);
+        assert!(!backend.gamepad_active);
+        assert!(!events
+            .try_iter()
+            .any(|e| matches!(e, InputEvent::RoutesReady { .. })));
+        table.revision = 4;
+        handle(&mut engine, &mut backend, &send, snapshot(&table), now);
+        backend.gamepad_stopping = false;
+        drain(&mut engine, &mut backend, &send).unwrap();
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [InputEvent::RoutesReady {
+                generation: 7,
+                revision: 4
+            }]
+        );
+        table.revision = 5;
+        table.disable(keyboard).unwrap();
+        table
+            .set(
+                InputOwner {
+                    instance: 2,
+                    ..foreground
+                },
+                &[InputRule::receive(InputMask::ALL)],
+            )
+            .unwrap();
+        handle(&mut engine, &mut backend, &send, snapshot(&table), now);
+        sync_gamepad(&mut engine, &mut backend, now, true).unwrap();
+        assert!(!backend.gamepad_open);
+        assert!(!backend.gamepad_active);
     }
 
     #[test]

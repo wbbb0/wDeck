@@ -1,0 +1,932 @@
+use super::*;
+
+#[test]
+fn dark_screen_retires_an_accepted_bottom_contact() {
+    let mut engine = Engine::default();
+    let now = Instant::now();
+    focus(&mut engine, UI, Preset::desktop());
+    engine.configure(InputCommand::SetBottomState(BottomState::On), now);
+    engine.configure(
+        InputCommand::BottomContacts {
+            generation: 1,
+            sequence: 1,
+            count: 1,
+            editor: Some(11),
+        },
+        now,
+    );
+    engine.configure(InputCommand::SetMainAwake(false), now);
+    engine.configure(InputCommand::SetMainAwake(true), now);
+    take(&mut engine);
+    engine.configure(
+        InputCommand::BottomEditorKey {
+            generation: 1,
+            sequence: 1,
+            token: 11,
+            key: Key::A,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        },
+        now,
+    );
+    assert_eq!(take(&mut engine), (vec![], vec![]));
+}
+
+#[test]
+fn changing_focus_retires_the_previous_layout_observer() {
+    let mut engine = Engine::default();
+    let now = Instant::now();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, UI, Preset::desktop());
+    engine.configure(InputCommand::ObserveDevice(Some(1)), now);
+    focus(&mut engine, GAME, Preset::desktop());
+    take(&mut engine);
+    button(&mut engine, 1, Button::South, true, now);
+    assert_eq!(take(&mut engine), (vec![], vec![key(Key::Enter, true)]));
+}
+
+fn owner(layer: InputLayer, instance: u64) -> InputOwner {
+    InputOwner { layer, instance }
+}
+
+fn routes(revision: u64) -> InputRoutes {
+    let mut table = InputRoutes::new(revision);
+    table
+        .set(
+            owner(InputLayer::Foreground, 1),
+            &[InputRule::receive(InputMask::ALL)],
+        )
+        .unwrap();
+    table
+}
+
+fn install(engine: &mut Engine, routes: InputRoutes, now: Instant) {
+    engine.configure(
+        InputCommand::SetRoutes {
+            generation: engine.generation,
+            routes: Box::new(routes),
+        },
+        now,
+    );
+}
+
+#[test]
+fn partial_takeover_preserves_other_sources_and_blocks_replay() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, GAME, Preset::desktop());
+    install(&mut engine, routes(1), now);
+    for b in [Button::LeftShoulder, Button::RightShoulder, Button::Right] {
+        button(&mut engine, 1, b, true, now);
+    }
+    assert_eq!(take(&mut engine).1, [mouse(true), key(Key::Right, true)]);
+    let sidebar = owner(InputLayer::Sidebar, 2);
+    let mut next = routes(2);
+    next.set(
+        sidebar,
+        &[InputRule::receive(InputMask::button(Button::LeftShoulder))],
+    )
+    .unwrap();
+    install(&mut engine, next, now);
+    assert!(take(&mut engine).1.is_empty());
+    button(&mut engine, 1, Button::RightShoulder, false, now);
+    assert_eq!(take(&mut engine).1, [mouse(false)]);
+    let mut next = routes(3);
+    next.set(sidebar, &[InputRule::receive(InputMask::ALL)])
+        .unwrap();
+    install(&mut engine, next, now);
+    assert_eq!(take(&mut engine).1, [key(Key::Right, false)]);
+    let mut next = routes(4);
+    next.disable(sidebar).unwrap();
+    install(&mut engine, next, now);
+    button(&mut engine, 1, Button::Right, true, now);
+    button(&mut engine, 1, Button::Right, false, now);
+    assert!(take(&mut engine).1.is_empty());
+    button(&mut engine, 1, Button::Right, true, now);
+    assert_eq!(take(&mut engine).1, [key(Key::Right, true)]);
+}
+
+#[test]
+fn replaced_or_hidden_layer_cancels_instead_of_clicking() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, UI, Preset::desktop());
+    let first = owner(InputLayer::Sidebar, 2);
+    let second = owner(InputLayer::Sidebar, 3);
+    let plan = |rev, receiver| {
+        let mut table = routes(rev);
+        table
+            .set(receiver, &[InputRule::receive(InputMask::ALL)])
+            .unwrap();
+        table
+    };
+    install(&mut engine, plan(1, first), now);
+    button(&mut engine, 1, Button::South, true, now);
+    let event = |owner, phase| InputEvent::Routed {
+        generation: 1,
+        owner,
+        action: RoutedAction::Navigation(Navigation::Confirm),
+        phase,
+    };
+    assert!(take(&mut engine)
+        .0
+        .contains(&event(first, InputPhase::Press)));
+    install(&mut engine, plan(2, second), now);
+    let events = take(&mut engine).0;
+    assert!(events.contains(&event(first, InputPhase::Cancel)));
+    assert!(!events.contains(&event(first, InputPhase::Release)));
+    button(&mut engine, 1, Button::South, false, now);
+    install(&mut engine, plan(3, first), now);
+    let mut stale = routes(4);
+    stale.disable(first).unwrap();
+    install(&mut engine, stale, now);
+    engine.configure(
+        InputCommand::SetRoutes {
+            generation: 0,
+            routes: Box::new(plan(5, first)),
+        },
+        now,
+    );
+    button(&mut engine, 1, Button::South, true, now);
+    assert_eq!(take(&mut engine).0, [event(second, InputPhase::Press)]);
+    engine.configure(InputCommand::SetMainAwake(false), now);
+    assert!(take(&mut engine)
+        .0
+        .contains(&event(second, InputPhase::Cancel)));
+}
+
+#[test]
+fn observation_requires_a_fresh_generation_and_neutral_device() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, UI, Preset::desktop());
+    let first = Observation {
+        device: 1,
+        generation: 1,
+    };
+    let second = Observation {
+        device: 1,
+        generation: 2,
+    };
+    let start = |observation| InputCommand::StartObservation {
+        generation: 1,
+        observation,
+    };
+    engine.configure(start(first), now);
+    axis(&mut engine, 1, Axis::LeftX, 0.9, now);
+    engine.configure(InputCommand::StopObservation(first), now);
+    engine.configure(start(second), now);
+    engine.configure(start(first), now);
+    engine.configure(InputCommand::StopObservation(first), now);
+    engine.configure(InputCommand::ObserveDevice(None), now);
+    take(&mut engine);
+    axis(&mut engine, 1, Axis::LeftX, 1.0, now);
+    axis(&mut engine, 1, Axis::LeftX, 0.0, now);
+    assert!(take(&mut engine).0.is_empty());
+    axis(&mut engine, 1, Axis::LeftX, 0.65, now);
+    assert_eq!(
+        take(&mut engine).0,
+        [InputEvent::Observed {
+            observation: second,
+            sample: DeviceSample::Axis {
+                axis: Axis::LeftX,
+                raw: 0,
+                normalized: 0.65,
+            },
+        }]
+    );
+    engine.configure(InputCommand::StopObservation(second), now);
+    engine.configure(start(second), now);
+    button(&mut engine, 1, Button::South, true, now);
+    assert!(matches!(
+        take(&mut engine).0.as_slice(),
+        [InputEvent::Navigate { pressed: true, .. }]
+    ));
+}
+
+#[test]
+fn quick_access_binds_before_release_and_never_substitutes_the_latest_banner() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach_at(
+        &mut engine,
+        1,
+        "inputplumber:keyboard",
+        vec![],
+        [0.; 6],
+        now,
+    );
+    focus(&mut engine, GAME, Preset::native());
+    let notice = |generation| {
+        std::sync::Arc::new(Notice {
+            id: "same-id".into(),
+            generation,
+            visible_until: at(now, 100),
+        })
+    };
+    let a = notice(1);
+    let b = notice(2);
+    let record = |time, n| InputCommand::RecordSidebarBanner {
+        changed_at: at(now, time),
+        banner: SidebarBanner::Visible(n),
+    };
+    engine.configure(record(1, a.clone()), at(now, 1));
+    engine.configure(record(5, b.clone()), at(now, 5));
+    take(&mut engine);
+    engine.physical(
+        PhysicalEvent::Timed {
+            device: 1,
+            at: at(now, 3),
+            sample: DeviceSample::Button {
+                button: Button::QuickAccess,
+                pressed: true,
+            },
+        },
+        at(now, 6),
+    );
+    engine.configure(record(7, notice(3)), at(now, 7));
+    button(&mut engine, 1, Button::BackLeft, true, at(now, 8));
+    button(&mut engine, 1, Button::QuickAccess, false, at(now, 9));
+    let events = take(&mut engine).0;
+    let [InputEvent::SidebarGesture {
+        press,
+        fn_held: true,
+    }] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!(press.banner, SidebarBanner::Visible(a.clone()));
+    assert!(press.resolve(Some(&b), at(now, 9)).is_none());
+    assert!(press.resolve(Some(&a), at(now, 100)).is_none());
+    assert_eq!(
+        press.resolve(Some(&a), at(now, 9)),
+        Some(SidebarTarget::Notice(&a))
+    );
+    button(&mut engine, 1, Button::QuickAccess, true, at(now, 10));
+    button(&mut engine, 1, Button::QuickAccess, false, at(now, 11));
+    assert!(matches!(
+        take(&mut engine).0.as_slice(),
+        [InputEvent::SidebarGesture {
+            press: SidebarPress {
+                banner: SidebarBanner::Unknown,
+                ..
+            },
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn sidebar_timeline_never_guesses_outside_its_history() {
+    let now = Instant::now();
+    let mut timeline = SidebarTimeline::default();
+    let capture = |t: &SidebarTimeline, ms| {
+        t.capture(
+            4,
+            1,
+            SidebarSource::XShortcut {
+                source_generation: 7,
+                event_ms: u32::MAX,
+            },
+            Some(at(now, ms)),
+        )
+    };
+    timeline.record(now, SidebarBanner::None);
+    let ordinary = capture(&timeline, 2);
+    let n = std::sync::Arc::new(Notice {
+        id: "new".into(),
+        generation: 2,
+        visible_until: at(now, 80),
+    });
+    timeline.record(at(now, 3), SidebarBanner::Visible(n.clone()));
+    assert_eq!(
+        ordinary.resolve(Some(&n), at(now, 702)),
+        Some(SidebarTarget::Sidebar)
+    );
+    assert!(ordinary.resolve(Some(&n), at(now, 703)).is_none());
+    for ms in 4..25 {
+        timeline.record(at(now, ms), SidebarBanner::None);
+    }
+    assert_eq!(capture(&timeline, 2).banner, SidebarBanner::Unknown);
+    timeline.record(at(now, 10), SidebarBanner::None);
+    assert_eq!(capture(&timeline, 24).banner, SidebarBanner::Unknown);
+}
+
+#[test]
+fn worker_stages_the_table_then_acknowledges_a_no_change_keyboard_revision() {
+    let (worker, physical, output) = spawn_simulated().unwrap();
+    let recv = || worker.events.recv_timeout(Duration::from_secs(2)).unwrap();
+    let send = |command| worker.send(command).unwrap();
+    let press = |button, pressed| {
+        physical
+            .send(PhysicalEvent::Button {
+                device: 1,
+                button,
+                pressed,
+            })
+            .unwrap()
+    };
+    send(InputCommand::BeginFocus {
+        generation: 1,
+        seat_sequence: None,
+    });
+    assert_eq!(recv(), InputEvent::Stopped { generation: 1 });
+    let configure = |revision, keyboard| {
+        let mut table = routes(revision);
+        if keyboard {
+            table
+                .set(
+                    owner(InputLayer::Keyboard, 2),
+                    &[InputRule::receive(InputMask::GAMEPAD)],
+                )
+                .unwrap();
+        }
+        send(InputCommand::SetRoutes {
+            generation: 1,
+            routes: Box::new(table),
+        });
+    };
+    let ready = |revision| InputEvent::RoutesReady {
+        generation: 1,
+        revision,
+    };
+    configure(1, false);
+    send(InputCommand::ConfirmFocus {
+        generation: 1,
+        seat_sequence: None,
+        target: GAME,
+        preset: Preset::desktop(),
+        keyboard_capture: None,
+    });
+    assert_eq!(recv(), ready(1));
+    assert_eq!(recv(), InputEvent::FocusReady { generation: 1 });
+    physical
+        .send(PhysicalEvent::Connect {
+            info: DeviceInfo {
+                id: 1,
+                name: "fake".into(),
+                path: "fake".into(),
+                buttons: Button::ALL.to_vec(),
+                axes: vec![],
+            },
+            held: vec![],
+            axes: [0.; 6],
+        })
+        .unwrap();
+    assert!(matches!(recv(), InputEvent::DeviceAdded(_)));
+    for (revision, keyboard) in [(2, false), (3, true), (4, true)] {
+        press(Button::BackLeft, true);
+        press(Button::Up, true);
+        assert_eq!(
+            recv(),
+            InputEvent::System {
+                generation: 1,
+                action: SystemAction::ToggleKeyboard
+            }
+        );
+        configure(revision, keyboard);
+        assert_eq!(recv(), ready(revision));
+        press(Button::Up, false);
+        press(Button::BackLeft, false);
+        press(Button::South, true);
+        press(Button::South, false);
+        if keyboard {
+            for phase in [InputPhase::Press, InputPhase::Release] {
+                assert_eq!(
+                    recv(),
+                    InputEvent::Routed {
+                        generation: 1,
+                        owner: owner(InputLayer::Keyboard, 2),
+                        action: RoutedAction::Navigation(Navigation::Confirm),
+                        phase
+                    }
+                );
+            }
+            assert!(output.try_recv().is_err());
+        } else {
+            for pressed in [true, false] {
+                assert_eq!(
+                    output.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    key(Key::Enter, pressed)
+                );
+            }
+        }
+    }
+    send(InputCommand::Shutdown);
+    worker.thread.join().unwrap();
+}
+
+#[test]
+fn rules_are_bounded_ordered_and_cannot_claim_reserved_buttons() {
+    assert_eq!(InputLayer::ORDER.map(|l| l as u8), [90, 80, 70, 60, 50]);
+    let mut table = routes(1);
+    let controlled = owner(InputLayer::Keyboard, 19);
+    let active = (InputMask::ABXY | InputMask::DPAD) - InputMask::button(Button::East);
+    let rules = [
+        InputRule::receive(active),
+        InputRule {
+            action: RuleAction::Pass,
+            ..InputRule::receive(InputMask::TOUCH)
+        },
+        InputRule {
+            action: RuleAction::Block,
+            ..InputRule::receive(InputMask::POINTER)
+        },
+    ];
+    for _ in 0..2 {
+        table.set(controlled, &rules).unwrap();
+    }
+    assert_eq!(
+        table.set(controlled, &[rules[0]; RULES_PER_LAYER + 1]),
+        Err(RouteError::TooManyRules)
+    );
+    let lookup = |mask| table.resolve(mask, Screen::Main, Some((1, 1)));
+    assert_eq!(lookup(InputMask::button(Button::Down)), Some(controlled));
+    assert_eq!(
+        lookup(InputMask::button(Button::East)),
+        Some(owner(InputLayer::Foreground, 1))
+    );
+    assert_eq!(
+        lookup(InputMask::TOUCH),
+        Some(owner(InputLayer::Foreground, 1))
+    );
+    assert_eq!(lookup(InputMask::MOUSE), None);
+    assert_eq!(lookup(InputMask::button(Button::QuickAccess)), None);
+    assert_eq!(lookup(InputMask::button(Button::Home)), None);
+    assert_eq!(
+        table.disable(owner(InputLayer::Keyboard, 18)),
+        Err(RouteError::InvalidInstance)
+    );
+    table.disable(controlled).unwrap();
+    assert!(table.set(controlled, &rules).is_err());
+}
+
+#[test]
+fn crossing_contacts_keep_their_origins_and_only_displaced_contacts_cancel() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    focus(&mut engine, UI, Preset::desktop());
+    let keyboard = owner(InputLayer::Keyboard, 1);
+    let fg = owner(InputLayer::Foreground, 1);
+    let mut table = routes(1);
+    let inside = InputRule {
+        screen: Some(Screen::Main),
+        region: Some(HitRegion {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        }),
+        ..InputRule::receive(InputMask::POINTER)
+    };
+    table.set(keyboard, &[inside]).unwrap();
+    assert_eq!(
+        table.resolve(InputMask::TOUCH, Screen::Bottom, Some((99, 0))),
+        Some(fg)
+    );
+    install(&mut engine, table.clone(), now);
+    take(&mut engine);
+    let send = |engine: &mut Engine, press, kind, x, phase| {
+        engine.configure(
+            InputCommand::Contact {
+                generation: 1,
+                revision: 1,
+                contact: Contact {
+                    press,
+                    device: 1,
+                    kind,
+                    bottom_group: None,
+                    point: (x, 0),
+                },
+                phase,
+            },
+            now,
+        )
+    };
+    let left = ContactKind::Touch(1);
+    let right = ContactKind::Touch(2);
+    let mouse = ContactKind::Mouse(MouseButton::Left);
+    let events = |engine: &mut Engine| {
+        take(engine)
+            .0
+            .into_iter()
+            .filter_map(|event| match event {
+                InputEvent::Routed {
+                    owner,
+                    action: RoutedAction::Contact(c),
+                    phase,
+                    ..
+                } => Some((owner, c.press, phase)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    send(&mut engine, 1, left, 99, InputPhase::Press);
+    send(&mut engine, 2, right, 100, InputPhase::Press);
+    send(&mut engine, 3, mouse, 100, InputPhase::Press);
+    send(&mut engine, 1, left, 101, InputPhase::Move);
+    send(&mut engine, 2, right, 50, InputPhase::Move);
+    send(&mut engine, 3, mouse, 50, InputPhase::Move);
+    assert_eq!(
+        events(&mut engine),
+        [
+            (keyboard, 1, InputPhase::Press),
+            (fg, 2, InputPhase::Press),
+            (fg, 3, InputPhase::Press),
+            (keyboard, 1, InputPhase::Move),
+            (fg, 2, InputPhase::Move),
+            (fg, 3, InputPhase::Move)
+        ]
+    );
+    table.revision = 2;
+    table.disable(keyboard).unwrap();
+    install(&mut engine, table, now);
+    send(&mut engine, 1, left, 99, InputPhase::Release);
+    send(&mut engine, 1, left, 99, InputPhase::Press);
+    send(&mut engine, 2, right, 50, InputPhase::Release);
+    engine.physical(PhysicalEvent::Disconnect { device: 1 }, now);
+    send(&mut engine, 3, mouse, 50, InputPhase::Release);
+    assert_eq!(
+        events(&mut engine),
+        [
+            (keyboard, 1, InputPhase::Cancel),
+            (fg, 2, InputPhase::Release),
+            (fg, 3, InputPhase::Cancel)
+        ]
+    );
+}
+
+#[test]
+fn analog_capture_centers_only_lost_axes_and_requires_rearming() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, GAME, Preset::gamepad());
+    install(&mut engine, routes(1), now);
+    let left = Axis::LeftX;
+    let right = Axis::RightY;
+    let trigger = Axis::LeftTrigger;
+    for a in [left, right, trigger] {
+        axis(&mut engine, 1, a, 1., now);
+    }
+    assert_eq!(
+        take(&mut engine).1,
+        [
+            OutputEvent::Axis(left, 1.),
+            OutputEvent::Axis(right, 1.),
+            OutputEvent::Axis(trigger, 1.)
+        ]
+    );
+    let mut table = routes(2);
+    let sidebar = owner(InputLayer::Sidebar, 1);
+    table.set(sidebar, &[]).unwrap();
+    install(&mut engine, table.clone(), now);
+    assert!(take(&mut engine).1.is_empty());
+    table.revision = 3;
+    table
+        .set(
+            sidebar,
+            &[InputRule::receive(
+                InputMask::LEFT_STICK | InputMask::axis(trigger),
+            )],
+        )
+        .unwrap();
+    install(&mut engine, table.clone(), now);
+    assert_eq!(
+        take(&mut engine).1,
+        [OutputEvent::Axis(left, 0.), OutputEvent::Axis(trigger, 0.)]
+    );
+    table.revision = 4;
+    table.disable(sidebar).unwrap();
+    install(&mut engine, table, now);
+    take(&mut engine);
+    for a in [left, trigger] {
+        axis(&mut engine, 1, a, 0.9, now);
+    }
+    assert_eq!(take(&mut engine), (vec![], vec![]));
+    for a in [left, trigger] {
+        axis(&mut engine, 1, a, 0., now);
+        axis(&mut engine, 1, a, 1., now);
+    }
+    assert_eq!(
+        take(&mut engine).1,
+        [OutputEvent::Axis(left, 1.), OutputEvent::Axis(trigger, 1.)]
+    );
+}
+
+#[test]
+fn keyboard_repeats_are_owned_and_old_characters_cannot_follow_a_new_lease() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, GAME, Preset::desktop());
+    let mut table = routes(1);
+    let keyboard = owner(InputLayer::Keyboard, 2);
+    table
+        .set(keyboard, &[InputRule::receive(InputMask::GAMEPAD)])
+        .unwrap();
+    install(&mut engine, table.clone(), now);
+    let chord = |revision| InputCommand::RoutedKey {
+        generation: 1,
+        revision,
+        key: Key::A,
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+    engine.configure(chord(1), now);
+    assert_eq!(take(&mut engine).1, [key(Key::A, true), key(Key::A, false)]);
+    for b in [Button::West, Button::Right] {
+        button(&mut engine, 1, b, true, now);
+    }
+    take(&mut engine);
+    engine.repeat_navigation(at(now, 361));
+    let repeats = take(&mut engine).0;
+    assert_eq!(repeats.len(), 2);
+    assert!(repeats.iter().all(
+        |e| matches!(e,InputEvent::Routed{owner,phase:InputPhase::Repeat,..} if *owner==keyboard)
+    ));
+    table.revision = 2;
+    table
+        .set(
+            owner(InputLayer::Sidebar, 1),
+            &[InputRule::receive(InputMask::ALL)],
+        )
+        .unwrap();
+    install(&mut engine, table.clone(), now);
+    assert_eq!(
+        take(&mut engine)
+            .0
+            .iter()
+            .filter(|ev| matches!(
+                ev,
+                InputEvent::Routed {
+                    phase: InputPhase::Cancel,
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    engine.repeat_navigation(at(now, 900));
+    engine.configure(chord(1), now);
+    engine.configure(chord(2), now);
+    assert_eq!(take(&mut engine), (vec![], vec![]));
+    table.revision = 3;
+    table.disable(owner(InputLayer::Sidebar, 1)).unwrap();
+    install(&mut engine, table, now);
+    engine.configure(chord(1), now);
+    assert!(take(&mut engine).1.is_empty());
+}
+
+#[test]
+fn observation_stops_for_pad_capture_but_not_for_an_empty_banner() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, UI, Preset::desktop());
+    install(&mut engine, routes(1), now);
+    let observation = Observation {
+        device: 1,
+        generation: 1,
+    };
+    engine.configure(
+        InputCommand::StartObservation {
+            generation: 1,
+            observation,
+        },
+        now,
+    );
+    let mut table = routes(2);
+    let sidebar = owner(InputLayer::Sidebar, 1);
+    table.set(sidebar, &[]).unwrap();
+    install(&mut engine, table.clone(), now);
+    take(&mut engine);
+    button(&mut engine, 1, Button::South, true, now);
+    assert_eq!(
+        take(&mut engine).0,
+        [InputEvent::Observed {
+            observation,
+            sample: DeviceSample::Button {
+                button: Button::South,
+                pressed: true
+            }
+        }]
+    );
+    table.revision = 3;
+    table
+        .set(sidebar, &[InputRule::receive(InputMask::ALL)])
+        .unwrap();
+    install(&mut engine, table, now);
+    take(&mut engine);
+    button(&mut engine, 1, Button::South, false, now);
+    engine.configure(
+        InputCommand::StartObservation {
+            generation: 1,
+            observation,
+        },
+        now,
+    );
+    button(&mut engine, 1, Button::South, true, now);
+    assert_eq!(
+        take(&mut engine).0,
+        [InputEvent::Routed {
+            generation: 1,
+            owner: sidebar,
+            action: RoutedAction::Navigation(Navigation::Confirm),
+            phase: InputPhase::Press,
+        }]
+    );
+}
+
+#[test]
+fn a_staged_table_cannot_accept_motion_before_focus_and_recenter() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    engine.begin_focus(1);
+    let mut table = routes(1);
+    let keyboard = owner(InputLayer::Keyboard, 3);
+    table
+        .set(keyboard, &[InputRule::receive(InputMask::GAMEPAD)])
+        .unwrap();
+    install(&mut engine, table, now);
+    take(&mut engine);
+    axis(&mut engine, 1, Axis::LeftX, 1., now);
+    engine.repeat_navigation(at(now, 361));
+    assert_eq!(take(&mut engine), (vec![], vec![]));
+    engine
+        .confirm_focus(1, GAME, Preset::desktop(), None)
+        .unwrap();
+    take(&mut engine);
+    axis(&mut engine, 1, Axis::LeftX, 0.9, now);
+    assert_eq!(take(&mut engine), (vec![], vec![]));
+    axis(&mut engine, 1, Axis::LeftX, 0., now);
+    axis(&mut engine, 1, Axis::LeftX, 1., now);
+    assert_eq!(
+        take(&mut engine).0,
+        [InputEvent::Routed {
+            generation: 1,
+            owner: keyboard,
+            action: RoutedAction::Navigation(Navigation::Right),
+            phase: InputPhase::Press,
+        }]
+    );
+}
+
+#[test]
+fn mapped_capture_preserves_the_other_stick_and_never_replays_the_old_trigger() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, GAME, Preset::mapped_xbox());
+    install(&mut engine, routes(1), now);
+    engine.set_mapped_sources(Some([1, 2]));
+    engine.private_route.request = Some(1);
+    engine.set_mapped_active(true);
+    let frame = |engine: &mut Engine, raw: i32| {
+        let mut events = [Axis::LeftX, Axis::RightX, Axis::LeftTrigger]
+            .map(|axis| PhysicalEvent::Axis {
+                device: 1,
+                axis,
+                raw,
+                normalized: if raw == 0 { 0. } else { 1. },
+            })
+            .to_vec();
+        engine.mapped_frame(1, &mut events, now);
+    };
+    frame(&mut engine, 255);
+    assert_eq!(take(&mut engine).1.len(), 3);
+    let mut table = routes(2);
+    let sidebar = owner(InputLayer::Sidebar, 3);
+    table
+        .set(
+            sidebar,
+            &[InputRule::receive(
+                InputMask::LEFT_STICK | InputMask::axis(Axis::LeftTrigger),
+            )],
+        )
+        .unwrap();
+    install(&mut engine, table.clone(), now);
+    assert_eq!(
+        take(&mut engine).1,
+        [
+            OutputEvent::RawAxis(Axis::LeftX, 0),
+            OutputEvent::RawAxis(Axis::LeftTrigger, 0)
+        ]
+    );
+    table.revision = 3;
+    table.disable(sidebar).unwrap();
+    install(&mut engine, table, now);
+    frame(&mut engine, 254);
+    assert_eq!(
+        take(&mut engine).1,
+        [OutputEvent::RawAxis(Axis::RightX, 254)]
+    );
+    frame(&mut engine, 0);
+    take(&mut engine);
+    frame(&mut engine, 255);
+    assert_eq!(take(&mut engine).1.len(), 3);
+}
+
+#[test]
+fn mapped_sidebar_snapshot_is_once_only_and_preserves_the_source_timestamp() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    let mut preset = Preset::mapped_xbox();
+    preset.bindings.insert(
+        Button::South,
+        Binding::System {
+            action: SystemAction::Sidebar,
+        },
+    );
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, GAME, preset);
+    engine.set_mapped_sources(Some([1, 2]));
+    engine.private_route.request = Some(11);
+    engine.set_mapped_active(true);
+    engine.configure(
+        InputCommand::RecordSidebarBanner {
+            changed_at: now,
+            banner: SidebarBanner::None,
+        },
+        now,
+    );
+    take(&mut engine);
+    let mut events = [true, true, false]
+        .map(|pressed| PhysicalEvent::Timed {
+            device: 1,
+            at: at(now, 1),
+            sample: DeviceSample::Button {
+                button: Button::South,
+                pressed,
+            },
+        })
+        .to_vec();
+    engine.mapped_frame(1, &mut events, at(now, 10));
+    let events = take(&mut engine).0;
+    let [InputEvent::SidebarGesture { press, .. }] = events.as_slice() else {
+        panic!("expected exactly one mapped gesture, got {events:?}");
+    };
+    assert_eq!(
+        press.source,
+        SidebarSource::Mapping {
+            device: 1,
+            request: Some(11),
+        }
+    );
+    assert_eq!(press.pressed_at, Some(at(now, 1)));
+    assert_eq!(press.banner, SidebarBanner::None);
+}
+
+#[test]
+fn capacity_never_evicts_an_active_contact_or_replays_an_overflow() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    focus(&mut engine, UI, Preset::desktop());
+    install(&mut engine, routes(1), now);
+    take(&mut engine);
+    let send = |engine: &mut Engine, press, phase| {
+        engine.configure(
+            InputCommand::Contact {
+                generation: 1,
+                revision: 1,
+                contact: Contact {
+                    press,
+                    device: 1,
+                    kind: ContactKind::Touch(press),
+                    bottom_group: None,
+                    point: (0, 0),
+                },
+                phase,
+            },
+            now,
+        );
+    };
+    for press in 1..=33 {
+        send(&mut engine, press, InputPhase::Press);
+    }
+    assert_eq!(take(&mut engine).0.len(), 32);
+    send(&mut engine, 1, InputPhase::Release);
+    send(&mut engine, 33, InputPhase::Press);
+    send(&mut engine, 33, InputPhase::Release);
+    send(&mut engine, 34, InputPhase::Press);
+    let events = take(&mut engine).0;
+    assert_eq!(events.len(), 2);
+    let expected = [(1, InputPhase::Release), (34, InputPhase::Press)];
+    for (event, (id, edge)) in events.iter().zip(expected) {
+        let InputEvent::Routed {
+            action: RoutedAction::Contact(contact),
+            phase,
+            ..
+        } = event
+        else {
+            panic!("unexpected contact event {event:?}");
+        };
+        assert_eq!((contact.press, *phase), (id, edge));
+    }
+}

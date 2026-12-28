@@ -92,8 +92,16 @@ impl Runtime {
 
 pub(super) fn modifier_edge(event: &PhysicalEvent, modifier: Button) -> bool {
     match event {
-        PhysicalEvent::Button { button, .. } => *button == modifier,
-        PhysicalEvent::Axis { axis, .. } if axis.trigger() => trigger_button(*axis) == modifier,
+        PhysicalEvent::Button { button, .. }
+        | PhysicalEvent::Timed {
+            sample: DeviceSample::Button { button, .. },
+            ..
+        } => *button == modifier,
+        PhysicalEvent::Axis { axis, .. }
+        | PhysicalEvent::Timed {
+            sample: DeviceSample::Axis { axis, .. },
+            ..
+        } if axis.trigger() => trigger_button(*axis) == modifier,
         _ => false,
     }
 }
@@ -136,6 +144,14 @@ impl Engine {
         self.effects.retain(|effect| match effect {
             Effect::Output(OutputEvent::Button(_, false) | OutputEvent::RawAxis(_, 0)) => true,
             Effect::Output(_) => false,
+            Effect::Event(InputEvent::SidebarGesture {
+                press:
+                    SidebarPress {
+                        source: SidebarSource::Mapping { .. },
+                        ..
+                    },
+                ..
+            }) => false,
             Effect::Event(InputEvent::MappedSystem { action, .. }) => {
                 keep_keyboard_request && *action == SystemAction::ToggleKeyboard
             }
@@ -160,20 +176,33 @@ impl Engine {
             let mut edge = None;
             for event in events.iter().filter(|event| modifier_edge(event, modifier)) {
                 match *event {
-                    PhysicalEvent::Button { pressed, .. } => edge = Some(pressed),
+                    PhysicalEvent::Button { pressed, .. }
+                    | PhysicalEvent::Timed {
+                        sample: DeviceSample::Button { pressed, .. },
+                        ..
+                    } => edge = Some(pressed),
                     PhysicalEvent::Axis {
                         axis,
                         raw,
                         normalized,
                         ..
+                    }
+                    | PhysicalEvent::Timed {
+                        sample:
+                            DeviceSample::Axis {
+                                axis,
+                                raw,
+                                normalized,
+                            },
+                        ..
                     } => {
                         if let Some(value) = self.sample_axis(device, axis, raw, normalized, now) {
                             let state = self.devices.get_mut(&device).expect("sampled modifier");
-                            let held = edge.unwrap_or_else(|| state.held.contains(&modifier));
+                            let held = edge.unwrap_or_else(|| state.held.contains(modifier));
                             edge = Some(sample_trigger(
                                 state,
                                 axis,
-                                raw,
+                                self.preset.mode,
                                 value,
                                 self.preset.triggers,
                                 held,
@@ -195,7 +224,7 @@ impl Engine {
         self.mapped_axes();
     }
 
-    fn mapped_axes(&mut self) {
+    pub(super) fn mapped_axes(&mut self) {
         let Some([id, _]) = self.mapped.sources.filter(|_| self.mapped.active) else {
             return;
         };
@@ -209,7 +238,10 @@ impl Engine {
         for source in StickSide::ALL {
             let index = source.index();
             let config = self.preset.stick_for_layer(index, device.fn_active);
-            if config.mode != StickMode::Gamepad || device.stick_center[index].is_some() {
+            if !self.game_axis(Axis::ALL[index * 2])
+                || config.mode != StickMode::Gamepad
+                || device.stick_center[index].is_some()
+            {
                 continue;
             }
             let policy = self.preset.xbox_stick_for_layer(*source, device.fn_active);
@@ -233,7 +265,10 @@ impl Engine {
             if self.mapped.digital_triggers[index] {
                 next[source.index()] = 255;
             }
-            if device.trigger_center[index] || !device.analog_triggers[index] {
+            if !self.game_axis(source)
+                || device.trigger_center[index]
+                || !device.analog_triggers[index]
+            {
                 continue;
             }
             let button = trigger_button(source);

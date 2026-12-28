@@ -123,6 +123,10 @@ impl BottomGate {
         None
     }
 
+    pub fn accepted(&self) -> Option<u64> {
+        self.accepted.filter(|&seq| self.accepts(seq))
+    }
+
     pub fn accepts(&self, sequence: u64) -> bool {
         self.state == BottomState::On && !self.drain && self.accepted == Some(sequence)
     }

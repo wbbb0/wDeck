@@ -1,9 +1,11 @@
 mod mapped;
+mod routing;
+use self::routing::Routing;
 
 use crate::{bottom::BottomGate, *};
 use mapped::Action as BindingAction;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     time::{Duration, Instant},
 };
 
@@ -42,6 +44,47 @@ enum Destination {
     Navigation(Navigation),
     Keyboard(u64, Navigation),
     System(SystemAction),
+    Routed(InputOwner, Navigation),
+}
+
+impl Destination {
+    fn navigation_event(self, generation: u64, phase: InputPhase) -> InputEvent {
+        let pressed = matches!(phase, InputPhase::Press | InputPhase::Repeat);
+        match self {
+            Self::Navigation(action) => InputEvent::Navigate {
+                generation,
+                action,
+                pressed,
+            },
+            Self::Keyboard(token, action) => InputEvent::KeyboardPad {
+                generation,
+                token,
+                action,
+                pressed,
+            },
+            Self::Routed(owner, action) => InputEvent::Routed {
+                generation,
+                owner,
+                action: RoutedAction::Navigation(action),
+                phase,
+            },
+            _ => unreachable!("only navigation can repeat"),
+        }
+    }
+
+    fn keyboard(self) -> bool {
+        matches!(
+            self,
+            Self::Keyboard(..)
+                | Self::Routed(
+                    InputOwner {
+                        layer: InputLayer::Keyboard,
+                        ..
+                    },
+                    _
+                )
+        )
+    }
 }
 
 struct Held {
@@ -65,10 +108,51 @@ impl Controller {
     }
 }
 
+/// Physical state includes reserved buttons, unlike the public ordinary-input mask.
+#[derive(Clone, Copy, Default)]
+struct Buttons(u32);
+
+impl Buttons {
+    fn contains(self, button: Button) -> bool {
+        self.0 & (1_u32 << button as u8) != 0
+    }
+
+    fn insert(&mut self, button: Button) -> bool {
+        let old = self.0;
+        self.0 |= 1_u32 << button as u8;
+        self.0 != old
+    }
+
+    fn remove(&mut self, button: Button) -> bool {
+        let old = self.0;
+        self.0 &= !(1_u32 << button as u8);
+        self.0 != old
+    }
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn has_reserved(self) -> bool {
+        self.contains(Button::Home) || self.contains(Button::QuickAccess)
+    }
+}
+
+impl FromIterator<Button> for Buttons {
+    fn from_iter<T: IntoIterator<Item = Button>>(buttons: T) -> Self {
+        let mut state = Self::default();
+        for button in buttons {
+            state.insert(button);
+        }
+        state
+    }
+}
+
 struct Device {
     controller: Controller,
-    held: BTreeSet<Button>,
-    blocked: BTreeSet<Button>,
+    quick_press: Option<SidebarPress>,
+    held: Buttons,
+    blocked: Buttons,
     axes: [f32; 6],
     raw_axes: [i32; 6],
     analog_triggers: [bool; 2],
@@ -152,21 +236,27 @@ pub(crate) struct Engine {
     preset: Preset,
     devices: BTreeMap<u64, Device>,
     holds: Vec<Held>,
-    repeat: Option<(Navigation, Instant)>,
+    repeat: Option<(Destination, Instant)>,
+    routing: Routing,
     keyboard_token: Option<u64>,
     keyboard_pending_until: Option<Instant>,
     latest_keyboard_token: u64,
-    keyboard_repeats: BTreeMap<Navigation, Instant>,
+    keyboard_repeats: [Option<(Destination, Instant)>; 3],
     pub(crate) private_route: crate::worker::GamepadRoute,
     mapped: mapped::Runtime,
     system_repeats: BTreeMap<SystemAction, Instant>,
     gamepad: Option<u64>,
     gamepad_axes: [f32; 6],
     notice: Option<Notice>,
+    sidebar: Option<Box<SidebarTimeline>>,
+    sidebar_serial: u64,
+    source_time: Option<Instant>,
     quiet: bool,
     double: bool,
     home: Option<HomePress>,
-    observe: Option<u64>,
+    observe: Option<Observation>,
+    latest_observation: u64,
+    waiting_neutral: bool,
     bottom: BottomGate,
     idle_tracking: bool,
     main_awake: bool,
@@ -189,20 +279,26 @@ impl Default for Engine {
             devices: BTreeMap::new(),
             holds: Vec::new(),
             repeat: None,
+            routing: Routing::default(),
             keyboard_token: None,
             keyboard_pending_until: None,
             latest_keyboard_token: 0,
-            keyboard_repeats: BTreeMap::new(),
+            keyboard_repeats: [None; 3],
             private_route: crate::worker::GamepadRoute::default(),
             mapped: mapped::Runtime::default(),
             system_repeats: BTreeMap::new(),
             gamepad: None,
             gamepad_axes: [0.0; 6],
             notice: None,
+            sidebar: None,
+            sidebar_serial: 0,
+            source_time: None,
             quiet: false,
             double: true,
             home: None,
             observe: None,
+            latest_observation: 0,
+            waiting_neutral: false,
             bottom: BottomGate::default(),
             idle_tracking: false,
             main_awake: true,
@@ -234,7 +330,8 @@ impl Engine {
         self.effects.push(Effect::Output(event));
     }
 
-    fn emit_hold(&mut self, destination: Destination, pressed: bool, exact_focus: bool) {
+    fn emit_hold(&mut self, destination: Destination, phase: InputPhase, exact_focus: bool) {
+        let pressed = phase == InputPhase::Press;
         match destination {
             Destination::Output(OutputButton::Key(key)) if exact_focus => {
                 self.effects.push(Effect::KeyboardOutput { key, pressed });
@@ -246,17 +343,9 @@ impl Engine {
                 self.mapped.digital_triggers[usize::from(button == Button::RightTrigger)] = pressed;
             }
             Destination::Output(button) => self.out(OutputEvent::Button(button, pressed)),
-            Destination::Navigation(action) => self.event(InputEvent::Navigate {
-                generation: self.generation,
-                action,
-                pressed,
-            }),
-            Destination::Keyboard(token, action) => self.event(InputEvent::KeyboardPad {
-                generation: self.generation,
-                token,
-                action,
-                pressed,
-            }),
+            Destination::Navigation(_) | Destination::Keyboard(..) | Destination::Routed(..) => {
+                self.event(destination.navigation_event(self.generation, phase));
+            }
             Destination::System(action) if pressed => self.emit_system(action),
             Destination::System(_) => (),
         }
@@ -264,7 +353,10 @@ impl Engine {
 
     fn emit_system(&mut self, action: SystemAction) {
         if self.mapped_mode() {
-            if let Some(request) = self.private_route.request.filter(|_| self.mapped.active) {
+            if let Some(request) = self.private_route.request.filter(|_| {
+                self.mapped.active
+                    || action == SystemAction::ToggleKeyboard && self.keyboard_intercepting()
+            }) {
                 self.event(InputEvent::MappedSystem {
                     generation: self.generation,
                     request,
@@ -283,7 +375,7 @@ impl Engine {
         if self.mapped_mode() && self.keyboard_pending_until.is_some() {
             return;
         }
-        if self.keyboard_token.is_none() && self.keyboard_pending_until.is_none() {
+        if !self.keyboard_intercepting() && self.keyboard_pending_until.is_none() {
             self.reset_pad_gate();
             self.keyboard_pending_until = Some(now + KEYBOARD_REQUEST_TIMEOUT);
         }
@@ -322,14 +414,26 @@ impl Engine {
             exact_focus,
         });
         if !already {
-            self.emit_hold(destination, true, exact_focus);
+            self.emit_hold(destination, InputPhase::Press, exact_focus);
         }
     }
 
     fn release(&mut self, remove: impl Fn(Source) -> bool) {
+        self.end_holds_if(|source, _| remove(source), false);
+    }
+
+    fn cancel(&mut self, remove: impl Fn(Source) -> bool) {
+        self.end_holds_if(|source, _| remove(source), true);
+    }
+
+    fn end_holds_if(
+        &mut self,
+        remove: impl Fn(Source, &BTreeMap<u64, Device>) -> bool,
+        cancelled: bool,
+    ) {
         // Reverse physical binding order so a chord releases its base key first.
         for index in (0..self.holds.len()).rev() {
-            if !remove(self.holds[index].source) {
+            if !remove(self.holds[index].source, &self.devices) {
                 continue;
             }
             let Held {
@@ -342,18 +446,25 @@ impl Engine {
                 .iter()
                 .any(|held| held.destination == destination)
             {
-                if self.repeat.is_some_and(|(active, _)| {
-                    matches!(destination, Destination::Navigation(action) | Destination::Keyboard(_, action) if action == active)
-                }) {
+                if self.repeat.is_some_and(|(active, _)| active == destination) {
                     self.repeat = None;
                 }
                 if let Destination::System(action) = destination {
                     self.system_repeats.remove(&action);
                 }
-                if let Destination::Keyboard(_, action) = destination {
-                    self.keyboard_repeats.remove(&action);
+                if destination.keyboard() {
+                    for slot in &mut self.keyboard_repeats {
+                        if slot.is_some_and(|(active, _)| active == destination) {
+                            *slot = None;
+                        }
+                    }
                 }
-                self.emit_hold(destination, false, exact_focus);
+                let phase = if cancelled {
+                    InputPhase::Cancel
+                } else {
+                    InputPhase::Release
+                };
+                self.emit_hold(destination, phase, exact_focus);
             }
         }
     }
@@ -382,30 +493,25 @@ impl Engine {
                 self.mapped.includes(id)
             } else {
                 device.controller == Controller::InputPlumber
-            }) && (device.fn_active
-                || self
-                    .modifier()
-                    .is_some_and(|key| device.held.contains(&key)))
+            }) && (device.fn_active || self.modifier().is_some_and(|b| device.held.contains(b)))
         })
     }
 
     pub(crate) fn wants_private_gamepad(&self) -> bool {
         self.can_route_gamepad()
+            && self.private_pad_allowed()
             && self.main_awake
             && self.keyboard_token.is_none()
             && self.keyboard_pending_until.is_none()
             && !self.devices.iter().any(|(&id, device)| {
                 if self.mapped_mode() {
-                    self.mapped.includes(id)
-                        && (self.observing(id)
-                            || device.held.iter().any(|button| button.reserved()))
+                    self.mapped.includes(id) && (self.observing(id) || device.held.has_reserved())
                 } else {
                     device.controller == Controller::InputPlumber
                         && (self.observing(id)
                             || device.fn_active
-                            || device.held.iter().any(|&button| {
-                                button.reserved() || self.modifier() == Some(button)
-                            }))
+                            || device.held.has_reserved()
+                            || self.modifier().is_some_and(|b| device.held.contains(b)))
                 }
             })
     }
@@ -444,7 +550,7 @@ impl Engine {
     }
 
     pub fn keyboard_capture(&mut self, generation: u64, token: u64) -> bool {
-        if generation != self.generation {
+        if generation != self.generation || self.routing.routes.is_some() {
             return false;
         }
         if token == 0 {
@@ -466,10 +572,14 @@ impl Engine {
     }
 
     fn can_start_keyboard_capture(&self, target: Target, token: u64) -> bool {
-        self.main_awake && target != Target::Disabled && token > self.latest_keyboard_token
+        self.routing.routes.is_none()
+            && self.main_awake
+            && target != Target::Disabled
+            && token > self.latest_keyboard_token
     }
 
     fn start_keyboard_capture(&mut self, token: u64) {
+        self.observe = None;
         self.keyboard_pending_until = None;
         self.reset_pad_gate();
         self.keyboard_token = Some(token);
@@ -478,7 +588,7 @@ impl Engine {
 
     fn reset_pad_gate(&mut self) {
         self.repeat = None;
-        self.release(|_| true);
+        self.cancel(|_| true);
         self.neutralize_gamepad();
         self.gamepad = None;
         self.mapped.axes = [0; 6];
@@ -488,14 +598,16 @@ impl Engine {
         self.last_tick = None;
         for device in self.devices.values_mut() {
             let pass_globals =
-                [Button::Home, Button::QuickAccess].map(|button| !device.blocked.contains(&button));
+                [Button::Home, Button::QuickAccess].map(|button| !device.blocked.contains(button));
+            let quick = device.quick_press.take();
             block_device(device, &self.preset);
+            device.quick_press = quick;
             for (button, pass) in [Button::Home, Button::QuickAccess]
                 .into_iter()
                 .zip(pass_globals)
             {
                 if pass {
-                    device.blocked.remove(&button);
+                    device.blocked.remove(button);
                 }
             }
         }
@@ -511,16 +623,24 @@ impl Engine {
     fn release_navigation(&mut self, source: Source, now: Instant) {
         let repeating = self.repeat.is_some();
         self.release(|held| held == source);
-        if repeating && self.repeat.is_none() {
+        if repeating {
+            self.resume_direction(now);
+        }
+    }
+
+    fn resume_direction(&mut self, now: Instant) {
+        if self.repeat.is_none() {
             self.repeat = self
                 .holds
                 .iter()
                 .rev()
                 .find_map(|held| match held.destination {
-                    Destination::Navigation(action) | Destination::Keyboard(_, action)
+                    Destination::Navigation(action)
+                    | Destination::Keyboard(_, action)
+                    | Destination::Routed(_, action)
                         if Self::direction(action) =>
                     {
-                        Some((action, now + REPEAT_DELAY))
+                        Some((held.destination, now + REPEAT_DELAY))
                     }
                     _ => None,
                 });
@@ -528,24 +648,32 @@ impl Engine {
     }
 
     fn navigate(&mut self, source: Source, action: Navigation, now: Instant) {
-        self.hold(source, self.navigation_destination(action));
+        let destination = self.navigation_destination(source, action);
+        self.hold(source, destination);
         if Self::direction(action) {
-            if self.repeat.is_none_or(|(active, _)| active != action) {
-                self.repeat = Some((action, now + REPEAT_DELAY));
+            if self.repeat.is_none_or(|(active, _)| active != destination) {
+                self.repeat = Some((destination, now + REPEAT_DELAY));
             }
-        } else if self.keyboard_token.is_none() {
+        } else if !destination.keyboard() {
             self.repeat = None;
-        } else if matches!(
-            action,
-            Navigation::Options | Navigation::PreviousTab | Navigation::NextTab
-        ) {
-            self.keyboard_repeats
-                .entry(action)
-                .or_insert(now + REPEAT_DELAY);
+        } else {
+            let slot = match action {
+                Navigation::Options => 0,
+                Navigation::PreviousTab => 1,
+                Navigation::NextTab => 2,
+                _ => return,
+            };
+            self.keyboard_repeats[slot].get_or_insert((destination, now + REPEAT_DELAY));
         }
     }
 
-    fn navigation_destination(&self, action: Navigation) -> Destination {
+    fn navigation_destination(&self, source: Source, action: Navigation) -> Destination {
+        if self.routing.routes.is_some() {
+            return Destination::Routed(
+                self.source_owner(source).expect("admitted control"),
+                action,
+            );
+        }
         self.keyboard_token
             .map_or(Destination::Navigation(action), |token| {
                 Destination::Keyboard(token, action)
@@ -554,25 +682,17 @@ impl Engine {
 
     /// Poll after physical releases. A stalled loop must never replay a backlog.
     pub fn repeat_navigation(&mut self, now: Instant) {
-        if let Some(token) = self.keyboard_token {
-            for (&action, due) in &mut self.keyboard_repeats {
-                if now >= *due {
-                    self.effects.push(Effect::Event(InputEvent::KeyboardPad {
-                        generation: self.generation,
-                        token,
-                        action,
-                        pressed: true,
-                    }));
-                    *due = now + NAV_REPEAT_INTERVAL;
-                }
-            }
-        }
-        if let Some((action, due)) = self.repeat {
-            if now >= due
-                && (self.keyboard_token.is_some() || matches!(self.target, Target::Ui { .. }))
-            {
-                self.emit_hold(self.navigation_destination(action), true, false);
-                self.repeat = Some((action, now + NAV_REPEAT_INTERVAL));
+        for (destination, due) in self
+            .keyboard_repeats
+            .iter_mut()
+            .chain([&mut self.repeat])
+            .flatten()
+        {
+            if now >= *due {
+                self.effects.push(Effect::Event(
+                    destination.navigation_event(self.generation, InputPhase::Repeat),
+                ));
+                *due = now + NAV_REPEAT_INTERVAL;
             }
         }
     }
@@ -584,12 +704,14 @@ impl Engine {
     }
 
     pub fn close_gate(&mut self) {
+        self.cancel_contacts(|_, _| true);
+        self.observe = None;
         self.revoke_mapped(false);
         self.keyboard_pending_until = None;
         self.clear_keyboard_capture(true);
         self.suspended = false;
         self.repeat = None;
-        self.release(|_| true);
+        self.cancel(|_| true);
         self.neutralize_gamepad();
         self.gamepad = None;
         self.home = None;
@@ -608,6 +730,7 @@ impl Engine {
         }
         self.close_gate();
         self.generation = generation;
+        self.routing = Routing::default();
         self.latest_keyboard_token = 0;
         self.pending = true;
         true
@@ -637,6 +760,17 @@ impl Engine {
         }
         self.target = target;
         self.pending = false;
+        if let Some(routes) = self
+            .routing
+            .routes
+            .as_ref()
+            .filter(|_| target != Target::Disabled)
+        {
+            self.event(InputEvent::RoutesReady {
+                generation,
+                revision: routes.revision,
+            });
+        }
         self.event(InputEvent::FocusReady { generation });
         Ok(())
     }
@@ -665,6 +799,10 @@ impl Engine {
 
     pub fn configure(&mut self, command: InputCommand, now: Instant) {
         match command {
+            InputCommand::RecordSidebarBanner { changed_at, banner } => self
+                .sidebar
+                .get_or_insert_with(Default::default)
+                .record(changed_at, banner),
             InputCommand::SetNotice(notice) => self.notice = notice,
             InputCommand::SetQuiet(quiet) => {
                 self.quiet = quiet;
@@ -678,16 +816,25 @@ impl Engine {
                 }
                 self.double = enabled;
             }
-            InputCommand::ObserveDevice(device) => {
-                if self.observe != device {
-                    if let Some(previous) = self.observe {
-                        self.stop_controller(previous);
-                    }
-                    self.observe = device;
-                }
-                if let Some(id) = device {
-                    self.stop_controller(id);
-                }
+            InputCommand::SetRoutes { generation, routes } if generation == self.generation => {
+                self.install_routes(routes, now)
+            }
+            InputCommand::Contact {
+                generation,
+                revision,
+                contact,
+                phase,
+            } if generation == self.generation => self.contact(revision, contact, phase),
+            InputCommand::StartObservation {
+                generation,
+                observation,
+            } if generation == self.generation => self.start_observation(observation),
+            InputCommand::StopObservation(observation) => self.stop_observation(observation),
+            InputCommand::ObserveDevice(device) if self.latest_observation == 0 => {
+                self.change_observation(device.map(|device| Observation {
+                    device,
+                    generation: 0,
+                }));
             }
             InputCommand::SetBottomTimeout(seconds) => self.bottom.set_timeout(seconds, now),
             InputCommand::SetIdleTracking(enabled) => {
@@ -697,9 +844,12 @@ impl Engine {
             InputCommand::SetMainAwake(awake) => {
                 self.main_awake = awake;
                 if !awake {
+                    self.cancel_contacts(|_, _| true);
+                    self.bottom.invalidate();
+                    self.observe = None;
                     self.keyboard_pending_until = None;
                     self.clear_keyboard_capture(true);
-                    self.release(|_| true);
+                    self.cancel(|_| true);
                     self.neutralize_gamepad();
                     self.home = None;
                     self.motion = RelativeMotion::default();
@@ -712,6 +862,7 @@ impl Engine {
                 self.event(InputEvent::MainGate { awake });
             }
             InputCommand::SetBottomState(state) => {
+                self.cancel_contacts(|c, _| c.screen() == Screen::Bottom);
                 self.release(|source| matches!(source, Source::Bottom(_)));
                 if let Some(request) = self.bottom.set_state(state, now) {
                     self.event(InputEvent::BottomWake { request });
@@ -727,13 +878,22 @@ impl Engine {
                     self.activity(now);
                 }
                 let permitted = self.target != Target::Disabled && self.main_awake;
+                let prior = self.bottom.accepted();
                 if let Some(request) = self.bottom.contacts(sequence, count, permitted, now) {
                     self.event(InputEvent::BottomWake { request });
+                }
+                if let Some(group) = prior.filter(|&group| !self.bottom.accepts(group)) {
+                    self.cancel_contacts(|c, _| c.bottom_group == Some(group));
+                    self.release(|source| matches!(source, Source::Bottom(_)));
                 }
                 // Keep contact and release in the same FIFO. A later contact
                 // must not overtake a fast typist's previous key.
                 if let Some(token) = editor.filter(|_| {
-                    count == 1 && permitted && !self.pending && self.bottom.accepts(sequence)
+                    count == 1
+                        && permitted
+                        && !self.pending
+                        && self.bottom_allowed()
+                        && self.bottom.accepts(sequence)
                 }) {
                     self.event(InputEvent::BottomEditorContact {
                         generation,
@@ -745,6 +905,26 @@ impl Engine {
             InputCommand::BottomBrightness { request, restored } => {
                 self.bottom.brightness(request, restored, now)
             }
+            InputCommand::RoutedKey {
+                generation,
+                revision,
+                key,
+                ctrl,
+                alt,
+                shift,
+            } if generation == self.generation
+                && self
+                    .routing
+                    .routes
+                    .as_ref()
+                    .is_some_and(|r| r.revision == revision)
+                && self.main_awake
+                && !self.pending
+                && self.target != Target::Disabled
+                && self.bottom_allowed() =>
+            {
+                self.type_key(key, ctrl, alt, shift)
+            }
             InputCommand::TouchKey {
                 generation,
                 key,
@@ -753,26 +933,12 @@ impl Engine {
                 shift,
             } if generation == self.generation
                 && !self.suspended
+                && self.routing.routes.is_none()
                 && self.main_awake
                 && !self.pending
                 && self.target != Target::Disabled =>
             {
-                // One atomic tap. Do not release keys still held by another source.
-                for key in [
-                    ctrl.then_some(Key::Control),
-                    alt.then_some(Key::Alt),
-                    shift.then_some(Key::Shift),
-                    Some(key),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    self.hold(
-                        Source::Keyboard,
-                        Destination::Output(OutputButton::Key(key)),
-                    );
-                }
-                self.release(|source| source == Source::Keyboard);
+                self.type_key(key, ctrl, alt, shift)
             }
             InputCommand::BottomAction {
                 generation,
@@ -781,6 +947,7 @@ impl Engine {
             } if generation == self.generation
                 && self.target != Target::Disabled
                 && self.main_awake
+                && self.bottom_allowed()
                 && self.bottom.accepts(sequence) =>
             {
                 self.bottom_action(action)
@@ -797,6 +964,7 @@ impl Engine {
                 && self.target != Target::Disabled
                 && !self.pending
                 && self.main_awake
+                && self.bottom_allowed()
                 && self.bottom.accepts(sequence) =>
             {
                 self.event(InputEvent::BottomEditorKey {
@@ -813,10 +981,29 @@ impl Engine {
         }
     }
 
+    fn type_key(&mut self, key: Key, ctrl: bool, alt: bool, shift: bool) {
+        // One atomic tap. Do not release keys still held by another source.
+        for key in [
+            ctrl.then_some(Key::Control),
+            alt.then_some(Key::Alt),
+            shift.then_some(Key::Shift),
+            Some(key),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.hold(
+                Source::Keyboard,
+                Destination::Output(OutputButton::Key(key)),
+            );
+        }
+        self.release(|source| source == Source::Keyboard);
+    }
+
     fn bottom_action(&mut self, action: BottomAction) {
         if matches!(self.target, Target::Game { .. })
             && (self.preset.mode == OutputMode::Gamepad
-                || self.mapped_mode() && !self.mapped.active && self.keyboard_token.is_none())
+                || self.mapped_mode() && !self.mapped.active && !self.keyboard_intercepting())
         {
             return;
         }
@@ -852,6 +1039,30 @@ impl Engine {
         );
         let was_moving = control_edge && self.continuous_game_output();
         match event {
+            PhysicalEvent::Timed { device, at, sample } => {
+                self.source_time = (at <= now).then_some(at);
+                self.physical(
+                    match sample {
+                        DeviceSample::Button { button, pressed } => PhysicalEvent::Button {
+                            device,
+                            button,
+                            pressed,
+                        },
+                        DeviceSample::Axis {
+                            axis,
+                            raw,
+                            normalized,
+                        } => PhysicalEvent::Axis {
+                            device,
+                            axis,
+                            raw,
+                            normalized,
+                        },
+                    },
+                    now,
+                );
+                self.source_time = None;
+            }
             PhysicalEvent::NativeControl { .. }
             | PhysicalEvent::MappedFrameStart { .. }
             | PhysicalEvent::MappedFrameEnd { .. } => {}
@@ -881,13 +1092,17 @@ impl Engine {
                         .iter()
                         .find(|(_, device)| device.controller == controller)
                     {
+                        if self.observing(peer) {
+                            self.observe = None;
+                        }
                         self.stop_controller(peer);
                     }
                 }
                 let mut device = Device {
                     controller,
+                    quick_press: None,
                     held: held.into_iter().collect(),
-                    blocked: BTreeSet::new(),
+                    blocked: Buttons::default(),
                     axes,
                     raw_axes: [0; 6],
                     analog_triggers: [Axis::LeftTrigger, Axis::RightTrigger]
@@ -915,7 +1130,11 @@ impl Engine {
                 held,
                 mut axes,
             } => {
-                self.release(|source| source.belongs(id));
+                self.cancel(|source| source.belongs(id));
+                self.cancel_contacts(|c, _| c.device == id);
+                if self.observing(id) {
+                    self.change_observation(None);
+                }
                 if self.home.as_ref().is_some_and(|press| press.device == id) {
                     self.home = None;
                 }
@@ -929,23 +1148,25 @@ impl Engine {
                             device.held.insert(trigger_button(axis));
                         }
                     }
-                    device.blocked.clear();
+                    device.blocked = Buttons::default();
+                    device.quick_press = None;
                     device.axes = axes;
                     device.raw_axes.fill(0);
                     block_device(device, &self.preset);
                 }
             }
             PhysicalEvent::Disconnect { device } => {
+                self.cancel_contacts(|c, _| c.device == device);
                 if !self.devices.contains_key(&device) {
                     return;
                 }
                 self.end_keyboard_request();
                 self.clear_keyboard_capture(true);
                 self.stop_controller(device);
-                self.devices.remove(&device);
-                if self.observe == Some(device) {
+                if self.observing(device) {
                     self.observe = None;
                 }
+                self.devices.remove(&device);
                 self.event(InputEvent::DeviceRemoved { device });
             }
             PhysicalEvent::Button {
@@ -978,7 +1199,7 @@ impl Engine {
 
     fn observing(&self, id: u64) -> bool {
         self.observe
-            .is_some_and(|observed| self.shares_controller(observed, id))
+            .is_some_and(|observed| self.shares_controller(observed.device, id))
     }
 
     fn stop_controller(&mut self, id: u64) {
@@ -988,7 +1209,7 @@ impl Engine {
             .copied()
             .filter(|other| self.shares_controller(id, *other))
             .collect();
-        self.release(|source| sources.iter().any(|&id| source.belongs(id)));
+        self.cancel(|source| sources.iter().any(|&id| source.belongs(id)));
         if self.gamepad.is_some_and(|owner| sources.contains(&owner)) {
             self.gamepad = None;
             self.neutralize_gamepad();
@@ -1019,9 +1240,10 @@ impl Engine {
         let active = self.devices.iter().any(|(&id, device)| {
             device.controller == controller
                 && (!mapped || self.mapped.includes(id))
-                && device.held.contains(&button)
-                && !device.blocked.contains(&button)
+                && device.held.contains(button)
+                && !device.blocked.contains(button)
         });
+        let game_sticks = [self.game_axis(Axis::LeftX), self.game_axis(Axis::RightX)];
         let mut changed_sticks = Vec::new();
         for (&id, device) in &mut self.devices {
             if device.controller != controller
@@ -1052,7 +1274,10 @@ impl Engine {
                     }
                 }
             }
-            for index in 0..2 {
+            for (index, game_stick) in game_sticks.iter().enumerate() {
+                if !game_stick {
+                    continue;
+                }
                 let before = self.preset.stick_for_layer(index, was_active);
                 let after = self.preset.stick_for_layer(index, active);
                 let same_output = if before.mode == StickMode::Directions
@@ -1097,13 +1322,14 @@ impl Engine {
 
     fn button(&mut self, id: u64, button: Button, pressed: bool, now: Instant) {
         let observing = self.observing(id);
+        let owner = self.source_owner(Source::Pad(id, button));
         let Some(device) = self.devices.get_mut(&id) else {
             return;
         };
         let changed = if pressed {
             device.held.insert(button)
         } else {
-            device.held.remove(&button)
+            device.held.remove(button)
         };
         if !changed {
             return;
@@ -1115,7 +1341,7 @@ impl Engine {
         let blocked = if pressed {
             let blocked = !self.main_awake
                 || (self.target == Target::Disabled && !(self.suspended && button.reserved()))
-                || observing && !button.reserved()
+                || (observing || owner.is_none()) && !button.reserved()
                 || match button {
                     Button::LeftTrigger => device.trigger_blocked[0] || device.trigger_center[0],
                     Button::RightTrigger => device.trigger_blocked[1] || device.trigger_center[1],
@@ -1126,7 +1352,7 @@ impl Engine {
             }
             blocked
         } else {
-            device.blocked.remove(&button)
+            device.blocked.remove(button)
         };
         let fn_layer = device.fn_active;
         if !pressed
@@ -1137,12 +1363,8 @@ impl Engine {
             self.motion
                 .discard(|source, kind| source == id && kind == RelativeSource::Dpad);
         }
-        if self.observe == Some(id) {
-            self.event(InputEvent::PhysicalButton {
-                device: id,
-                button,
-                pressed,
-            });
+        if observing {
+            self.observe_sample(id, DeviceSample::Button { button, pressed });
         }
         if blocked {
             return;
@@ -1150,20 +1372,46 @@ impl Engine {
         if button == Button::Home {
             self.home_button(id, pressed, now);
         } else if button == Button::QuickAccess {
-            if !pressed {
-                self.event(InputEvent::QuickAccess {
-                    generation: self.generation,
-                    fn_held: self.can_route_gamepad() && self.private_fn_held(),
-                });
+            if pressed {
+                let press = self.sidebar_press(SidebarSource::QuickAccess { device: id });
+                self.devices.get_mut(&id).expect("connected").quick_press = press;
+            } else {
+                let fn_held = self.can_route_gamepad() && self.private_fn_held();
+                if let Some(press) = self
+                    .devices
+                    .get_mut(&id)
+                    .expect("connected")
+                    .quick_press
+                    .take()
+                {
+                    self.event(InputEvent::SidebarGesture { press, fn_held });
+                } else if self.sidebar.is_none() {
+                    self.event(InputEvent::QuickAccess {
+                        generation: self.generation,
+                        fn_held,
+                    });
+                }
             }
-        } else if self.modifier() == Some(button) {
+        } else if self.modifier() == Some(button)
+            && owner
+                .is_some_and(|o| matches!(o.layer, InputLayer::Foreground | InputLayer::Keyboard))
+        {
             self.update_fn(id, button);
         } else if pressed {
             let source = Source::Pad(id, button);
-            if self.keyboard_shortcut(button, fn_layer)
-                && (!self.mapped_mode() || self.mapped_input(id))
+            let keyboard = owner.is_some_and(|o| o.layer == InputLayer::Keyboard);
+            if owner
+                .is_some_and(|o| matches!(o.layer, InputLayer::Foreground | InputLayer::Keyboard))
+                && self.keyboard_shortcut(button, fn_layer)
+                && (!self.mapped_mode()
+                    || self.mapped_input(id)
+                    || keyboard && self.mapped.includes(id))
             {
                 self.toggle_keyboard(now);
+            } else if owner.is_some_and(|o| o.layer != InputLayer::Foreground) {
+                if let Some(action) = navigation(button) {
+                    self.navigate(source, action, now);
+                }
             } else if self.keyboard_pending_until.is_some() {
                 self.devices
                     .get_mut(&id)
@@ -1197,6 +1445,17 @@ impl Engine {
         } else {
             self.release_navigation(Source::Pad(id, button), now);
         }
+    }
+
+    fn sidebar_press(&mut self, source: SidebarSource) -> Option<SidebarPress> {
+        let timeline = self.sidebar.as_ref()?;
+        self.sidebar_serial = self.sidebar_serial.checked_add(1)?;
+        Some(timeline.capture(
+            self.generation,
+            self.sidebar_serial,
+            source,
+            self.source_time,
+        ))
     }
 
     fn modifier(&self) -> Option<Button> {
@@ -1249,7 +1508,32 @@ impl Engine {
                 } else if matches!(self.target, Target::Game { .. })
                     && self.preset.mode.game_mappings()
                 {
-                    if action.repeats() {
+                    if action == SystemAction::Sidebar && self.sidebar.is_some() {
+                        let (Source::Pad(device, _) | Source::StickDirection(device, ..)) = source
+                        else {
+                            return;
+                        };
+                        let request = if self.mapped_mode() {
+                            let Some(request) = self
+                                .private_route
+                                .request
+                                .filter(|_| self.mapped_input(device))
+                            else {
+                                return;
+                            };
+                            Some(request)
+                        } else {
+                            None
+                        };
+                        if let Some(press) =
+                            self.sidebar_press(SidebarSource::Mapping { device, request })
+                        {
+                            self.event(InputEvent::SidebarGesture {
+                                press,
+                                fn_held: false,
+                            });
+                        }
+                    } else if action.repeats() {
                         // Share one repeat deadline between sources holding the same action.
                         self.hold(source, Destination::System(action));
                         self.system_repeats
@@ -1385,13 +1669,15 @@ impl Engine {
                 return None;
             }
         }
-        if self.main_awake && self.observe == Some(id) {
-            self.event(InputEvent::PhysicalAxis {
-                device: id,
-                axis,
-                raw,
-                normalized,
-            });
+        if self.main_awake && self.observing(id) {
+            self.observe_sample(
+                id,
+                DeviceSample::Axis {
+                    axis,
+                    raw,
+                    normalized,
+                },
+            );
         }
         Some(normalized)
     }
@@ -1407,10 +1693,10 @@ impl Engine {
             let down = sample_trigger(
                 device,
                 axis,
-                raw,
+                self.preset.mode,
                 normalized,
                 self.preset.triggers,
-                device.held.contains(&button),
+                device.held.contains(button),
             );
             self.button(id, button, down, now);
         } else {
@@ -1430,10 +1716,17 @@ impl Engine {
 
     fn update_stick(&mut self, id: u64, index: usize, now: Instant) {
         let observed = self.observing(id);
-        let keyboard = self.keyboard_token.is_some();
-        let mapped = self.mapped_input(id);
+        let owner = self.source_owner(Source::Stick(id, index));
+        let keyboard =
+            self.keyboard_token.is_some() || owner.is_some_and(|o| o.layer == InputLayer::Keyboard);
+        let overlay = owner.is_some_and(|o| o.layer != InputLayer::Foreground);
+        let mapped = self.mapped_input(id) && !overlay;
         let device = self.devices.get_mut(&id).expect("existing device");
-        if self.keyboard_pending_until.is_some() {
+        if self.pending
+            || self.target == Target::Disabled
+            || owner.is_none()
+            || self.keyboard_pending_until.is_some() && !overlay
+        {
             let deadzone = self
                 .preset
                 .stick_for_layer(index, device.fn_active)
@@ -1441,7 +1734,7 @@ impl Engine {
             block_stick(device, index, deadzone);
             return;
         }
-        let config = if keyboard {
+        let config = if keyboard || overlay {
             StickConfig::for_mode(StickMode::Directions)
         } else {
             self.preset.stick_for_layer(
@@ -1466,7 +1759,7 @@ impl Engine {
         let direction = if (if keyboard {
             index == 0
         } else {
-            matches!(self.target, Target::Ui { .. })
+            overlay || matches!(self.target, Target::Ui { .. })
         }) && !observed
             && device.stick_active[index]
             && device.stick_center[index].is_none()
@@ -1490,6 +1783,7 @@ impl Engine {
         let previous = device.stick_directions[index];
         let digital = if matches!(self.target, Target::Game { .. })
             && !keyboard
+            && !overlay
             && (self.preset.mode == OutputMode::KeyboardMouse || mapped)
             && config.mode == StickMode::Directions
             && !observed
@@ -1559,6 +1853,7 @@ impl Engine {
         for index in 0..2 {
             let config = self.preset.stick_for_layer(index, false);
             if config.mode == StickMode::Gamepad
+                && self.game_axis(Axis::ALL[index * 2])
                 && device.stick_active[index]
                 && device.stick_center[index].is_none()
             {
@@ -1573,6 +1868,8 @@ impl Engine {
                 Button::RightTrigger
             };
             if !device.trigger_blocked[index]
+                && !device.trigger_center[index]
+                && self.game_axis(Axis::ALL[axis])
                 && self.preset.binding(button) == (Binding::GamepadButton { button })
             {
                 axes[axis] = device.axes[axis];
@@ -1605,6 +1902,7 @@ impl Engine {
         }
         self.settle_home(now);
         if self.bottom.idle(now) {
+            self.cancel_contacts(|c, _| c.screen() == Screen::Bottom);
             self.release(|source| matches!(source, Source::Bottom(_)));
             self.event(InputEvent::BottomIdle);
         }
@@ -1623,7 +1921,8 @@ impl Engine {
                     && (up != down
                         || right != left
                         || (0..2).any(|index| {
-                            device.stick_active[index]
+                            self.game_axis(Axis::ALL[index * 2])
+                                && device.stick_active[index]
                                 && device.stick_center[index].is_none()
                                 && matches!(
                                     self.preset.stick_for_layer(index, device.fn_active).mode,
@@ -1639,7 +1938,7 @@ impl Engine {
             self.home.as_ref().map(|press| press.due),
             self.repeat.map(|(_, due)| due),
             self.bottom.deadline(),
-            self.keyboard_captured()
+            self.keyboard_intercepting()
                 .then_some(now + Duration::from_millis(50)),
             self.continuous_game_output()
                 .then_some(now + Duration::from_millis(5)),
@@ -1649,7 +1948,7 @@ impl Engine {
         deadlines
             .into_iter()
             .flatten()
-            .chain(self.keyboard_repeats.values().copied())
+            .chain(self.keyboard_repeats.iter().flatten().map(|&(_, due)| due))
             .chain(self.system_repeats.values().copied())
             .min()
             .map_or(Duration::from_millis(750), |due| {
@@ -1722,7 +2021,10 @@ impl Engine {
             }
             for index in 0..2 {
                 let config = self.preset.stick_for_layer(index, device.fn_active);
-                if !device.stick_active[index] || device.stick_center[index].is_some() {
+                if !self.game_axis(Axis::ALL[index * 2])
+                    || !device.stick_active[index]
+                    || device.stick_center[index].is_some()
+                {
                     continue;
                 }
                 let strongest = match config.mode {
@@ -1764,7 +2066,8 @@ fn sanitize_axis(axis: Axis, value: f32) -> f32 {
 }
 
 fn block_device(device: &mut Device, preset: &Preset) {
-    device.blocked.extend(&device.held);
+    device.blocked = device.held;
+    device.quick_press = None;
     device.nav = [None; 2];
     device.dpad_pointer = [false; 4];
     let fn_active = std::mem::take(&mut device.fn_active);
@@ -1774,8 +2077,15 @@ fn block_device(device: &mut Device, preset: &Preset) {
         block_stick(device, index, before.deadzone.min(base.deadzone));
         let axis = Axis::LeftTrigger.index() + index;
         device.trigger_blocked[index] = device.axes[axis] > preset.triggers.release;
-        device.trigger_center[index] =
-            preset.mode == OutputMode::MappedXbox && device.raw_axes[axis] != 0;
+        device.trigger_center[index] = trigger_needs_center(device, preset.mode, axis);
+    }
+}
+
+fn trigger_needs_center(device: &Device, mode: OutputMode, axis: usize) -> bool {
+    match mode {
+        OutputMode::Gamepad => device.axes[axis] != 0.0,
+        OutputMode::MappedXbox => device.raw_axes[axis] != 0,
+        _ => false,
     }
 }
 
@@ -1790,7 +2100,7 @@ fn block_stick(device: &mut Device, index: usize, deadzone: f32) {
 fn sample_trigger(
     device: &mut Device,
     axis: Axis,
-    raw: i32,
+    mode: OutputMode,
     normalized: f32,
     thresholds: TriggerConfig,
     held: bool,
@@ -1799,7 +2109,7 @@ fn sample_trigger(
     if normalized <= thresholds.release {
         device.trigger_blocked[trigger] = false;
     }
-    if raw == 0 {
+    if !trigger_needs_center(device, mode, axis.index()) {
         device.trigger_center[trigger] = false;
     }
     if held {

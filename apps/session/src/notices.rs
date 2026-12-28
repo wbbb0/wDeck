@@ -368,6 +368,11 @@ impl Notices {
         Some(popup)
     }
 
+    pub fn links_to_task(&self, route: &str) -> bool {
+        self.history.iter().any(|item| matches!(&item.source,
+            Source::Task(Some(task)) if task == route))
+    }
+
     pub fn task(&self, id: &str) -> Option<String> {
         self.get(id).and_then(|notice| match &notice.source {
             Source::Task(task) => task.clone(),

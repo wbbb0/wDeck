@@ -1,26 +1,31 @@
+use std::collections::HashMap;
 use wdeck_protocol::*;
 use wdeck_ui::{
     browser::{Browser, Operation, SourceScope},
     scroll::Surface,
-    Action, Context,
+    Action, Context, ImportContext,
 };
 
 fn main() -> anyhow::Result<()> {
-    wdeck_ui::run(Role::Import, Wizard::default())
+    wdeck_ui::run(Role::Import, Importer::default())
 }
 
 #[derive(Default)]
 struct Wizard {
     browser: Option<Browser>,
-    task: String,
+    suspended: Option<ImportContext>,
     page: Option<Page>,
     source_scope: SourceScope,
 }
 impl Wizard {
-    fn dismiss(&mut self, c: &mut Context) {
+    fn retire_browser(&mut self, c: &mut Context) {
         if let Some(mut browser) = self.browser.take() {
             browser.cancel(c);
         }
+    }
+
+    fn dismiss(&mut self, c: &mut Context) {
+        self.retire_browser(c);
         if self.source_scope.dismiss() {
             c.clear();
         }
@@ -32,29 +37,134 @@ impl Wizard {
         c.send(Command::Select { purpose, selection });
     }
 }
-impl wdeck_ui::Application for Wizard {
+#[derive(Default)]
+struct Importer {
+    task: String,
+    current: Wizard,
+    others: HashMap<String, Wizard>,
+}
+
+impl Importer {
+    fn switch(&mut self, c: &mut Context, task: String) {
+        if task == self.task {
+            return;
+        }
+        let mut previous = std::mem::take(&mut self.current);
+        let old = std::mem::replace(&mut self.task, task);
+        if old.starts_with("import:")
+            && (previous.suspended.is_some() || previous.browser.is_some() || c.busy())
+        {
+            // Another switch may precede the first page of an inactive base.
+            previous
+                .suspended
+                .get_or_insert_with(|| c.take_import_context());
+            self.others.insert(old, previous);
+        } else {
+            c.take_import_context();
+        }
+        self.current = self.others.remove(&self.task).unwrap_or_default();
+    }
+
+    fn browsers(&mut self) -> impl Iterator<Item = (bool, &mut Browser)> {
+        std::iter::once((true, &mut self.current))
+            .chain(self.others.values_mut().map(|w| (false, w)))
+            .filter_map(|(current, wizard)| Some((current, wizard.browser.as_mut()?)))
+    }
+}
+
+impl wdeck_ui::Application for Importer {
     fn scroll(&mut self, surface: Surface, dy: f32) -> bool {
-        surface == Surface::Sheet && self.browser.as_mut().is_some_and(|b| b.scroll(dy))
+        surface == Surface::Sheet
+            && self.current.suspended.is_none()
+            && self.current.browser.as_mut().is_some_and(|b| b.scroll(dy))
     }
 
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
-            Action::Receive(Event::Activation { task, .. }) => {
-                if task != self.task {
-                    self.task = task;
-                    self.page = None;
-                    self.dismiss(c);
+            Action::Receive(Event::Activation { task, .. }) => self.switch(c, task),
+            Action::Receive(Event::ImportClosed { task }) => {
+                if self.task == task {
+                    self.task.clear();
+                    self.current.retire_browser(c);
+                    c.take_import_context();
+                    self.current = Wizard::default();
+                } else if let Some(mut wizard) = self.others.remove(&task) {
+                    wizard.retire_browser(c);
                 }
             }
+            Action::Receive(Event::ImportPickerClosed { task }) => {
+                if self.task == task && self.current.suspended.is_none() {
+                    if self.current.browser.is_some() {
+                        c.clear();
+                        self.current.dismiss(c);
+                    }
+                } else if let Some(wizard) = if self.task == task {
+                    Some(&mut self.current)
+                } else {
+                    self.others.get_mut(&task)
+                } {
+                    if wizard.browser.is_some() {
+                        wizard.retire_browser(c);
+                        *wizard = Wizard::default();
+                    }
+                }
+            }
+            Action::Receive(Event::Browse(page)) => {
+                if let Some((current, browser)) =
+                    self.browsers().find(|(_, b)| b.waiting_for(&page))
+                {
+                    if !browser.receive_inspection(c, &page, current && c.active) {
+                        browser.receive(page);
+                    }
+                }
+            }
+            Action::Receive(Event::LocationsChanged) => {
+                for (_, browser) in self.browsers() {
+                    browser.invalidate_locations();
+                }
+            }
+            Action::Receive(Event::Network(
+                event @ (NetworkEvent::Catalog(_)
+                | NetworkEvent::Result { .. }
+                | NetworkEvent::Saved { .. }
+                | NetworkEvent::Discovered { .. }
+                | NetworkEvent::DiscoveryReset),
+            )) => {
+                for (current, browser) in self.browsers() {
+                    browser.network_event(c, &event, current && c.active);
+                }
+            }
+            Action::Receive(Event::Page(page)) => {
+                match page {
+                    Some(fresh) => match self.current.suspended.take() {
+                        Some(saved) => c.restore_import_context(saved, *fresh),
+                        None => c.set_page(Some(*fresh)),
+                    },
+                    None => c.set_page(None),
+                }
+                if self.current.browser.is_some() {
+                    if let Some(panel) = c.remote.take() {
+                        self.current.page = Some(panel.into_page());
+                    }
+                }
+            }
+            _ if self.current.suspended.is_some() => {}
+            event => self.current.handle(c, event),
+        }
+    }
+
+    fn render(&mut self, c: &mut Context) {
+        self.current.render(c);
+    }
+}
+
+impl Wizard {
+    fn handle(&mut self, c: &mut Context, event: Action) {
+        match event {
             Action::Receive(Event::Network(NetworkEvent::Selected)) => self.dismiss(c),
             Action::Receive(Event::Network(event)) => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.network_event(c, &event, true)
-                }
-            }
-            Action::Receive(Event::LocationsChanged) => {
-                if let Some(browser) = self.browser.as_mut() {
-                    browser.invalidate_locations();
                 }
             }
             Action::Receive(Event::Pick { purpose, path }) => {
@@ -83,11 +193,6 @@ impl wdeck_ui::Application for Wizard {
                         .is_some_and(|current| current.task == header.task)
                 }) {
                     page.import = Some(header);
-                }
-            }
-            Action::Receive(Event::Page(_)) if self.browser.is_some() => {
-                if let Some(p) = c.remote.take() {
-                    self.page = Some(p.into_page());
                 }
             }
             Action::Custom(s) if s == "Exit" => c.send(Command::Exit),
@@ -124,7 +229,7 @@ impl wdeck_ui::Application for Wizard {
         }
     }
     fn render(&mut self, c: &mut Context) {
-        if let Some(b) = &mut self.browser {
+        if let Some(b) = self.browser.as_mut().filter(|_| self.suspended.is_none()) {
             b.render(c);
         } else {
             // A restored task may open directly into a confirmation dialog.

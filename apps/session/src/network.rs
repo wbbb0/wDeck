@@ -18,6 +18,7 @@ type Response = (Ticket, std::result::Result<Reply, NetworkError>);
 const QUERY_LIMIT: Duration = Duration::from_secs(8);
 
 struct Pending {
+    import: Option<String>,
     cancel: Arc<AtomicBool>,
     location: Option<RemotePath>,
     discovering: bool,
@@ -161,6 +162,22 @@ impl State {
             watch: None,
         })
     }
+    pub(super) fn forget_import(&mut self, task: &str) {
+        if self
+            .add
+            .is_some_and(|(_, draft, _)| wdeck_workflow::task_key(draft) == task)
+        {
+            self.add = None;
+        }
+        self.snapshots
+            .retain(|view| view.import.as_deref() != Some(task));
+        for request in self.pending.values_mut() {
+            if request.import.as_deref() == Some(task) {
+                request.revoke();
+            }
+        }
+    }
+
     pub(super) fn forget_ui(&mut self, role: Role) {
         if matches!(role, Role::Files | Role::Import) {
             self.add = None;
@@ -411,19 +428,19 @@ impl Core {
                         .can_import(&source.location),
                     NetworkError::Invalid
                 );
-                let view = self
-                    .network
-                    .snapshots
-                    .iter()
-                    .find(|s| s.ticket == (r, epoch, snapshot))
-                    .ok_or(NetworkError::Changed)?;
-                let summary = view.describe(&source)?;
                 let task = self.owner_task();
                 let picker = if r == Role::Import {
                     Some(task.as_deref().ok_or(NetworkError::Changed)?)
                 } else {
                     None
                 };
+                let view = self
+                    .network
+                    .snapshots
+                    .iter()
+                    .find(|s| s.ticket == (r, epoch, snapshot) && s.import.as_deref() == picker)
+                    .ok_or(NetworkError::Changed)?;
+                let summary = view.describe(&source)?;
                 let result =
                     self.workflow
                         .network_source(&self.db, picker, source, Some(summary))?;
@@ -641,6 +658,12 @@ impl Core {
             .queue(ticket, location, discovering, effect, move |stop| {
                 query_remote(client, query, password, stop)
             })?;
+        if ticket.0 == Role::Import {
+            let owner = self.owner_task();
+            if let Some(request) = self.network.pending.get_mut(&ticket) {
+                request.import = owner;
+            }
+        }
         if discovering {
             self.network.browsing.insert(ticket);
             self.network.watch.get_or_insert_with(|| {
@@ -687,6 +710,7 @@ impl State {
         self.pending.insert(
             ticket,
             Pending {
+                import: None,
                 cancel,
                 location,
                 discovering,
@@ -730,6 +754,7 @@ impl Core {
         if let (Some(path), Ok(Reply::Entries(entries))) = (p.location, &result) {
             let views = &mut self.network.snapshots;
             views.push_back(Snapshot {
+                import: p.import,
                 ticket,
                 path,
                 listing: entries.clone(),
@@ -807,6 +832,7 @@ fn query_remote(
 /// Selection must refer to a row that this particular browser was shown,
 /// or one of the four non-root ancestors offered for an executable.
 struct Snapshot {
+    import: Option<String>,
     ticket: Ticket,
     path: RemotePath,
     listing: DirectoryListing,
@@ -1177,6 +1203,7 @@ mod tests {
         assert_eq!(ticket, old_read);
         assert!(old_reply.is_ok());
         state.snapshots.push_back(Snapshot {
+            import: None,
             ticket: (Role::Files, 1, 0),
             path: first.root(),
             listing: DirectoryListing::default(),
@@ -1223,6 +1250,7 @@ mod tests {
         };
         state.pending.remove(&read);
         state.snapshots.push_back(Snapshot {
+            import: None,
             ticket,
             path: second.root(),
             listing,
@@ -1361,8 +1389,33 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn closing_an_import_revokes_only_its_listing_and_late_result() -> Result<()> {
+        let (mut state, _temporary) = fixture_state()?;
+        for (serial, key) in [(1, "import:a"), (2, "import:b")] {
+            let ticket = (Role::Import, 7, serial);
+            let mut snapshot = view(&["same.exe"]);
+            snapshot.ticket = ticket;
+            snapshot.import = Some(key.into());
+            state.snapshots.push_back(snapshot);
+            state.queue(ticket, None, false, Effect::Query, |_| {
+                Ok(Reply::Entries(DirectoryListing::default()))
+            })?;
+            state.pending.get_mut(&ticket).unwrap().import = Some(key.into());
+        }
+        state.forget_import("import:a");
+        assert_eq!(state.snapshots.len(), 1);
+        assert_eq!(state.snapshots[0].import.as_deref(), Some("import:b"));
+        for _ in 0..2 {
+            let (ticket, reply) = state.rx.recv_timeout(Duration::from_secs(2))?;
+            assert_eq!(state.pending[&ticket].discard(&reply), ticket.2 == 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn forgetting_a_login_discards_even_an_already_queued_success() {
         let mut request = Pending {
+            import: None,
             cancel: Arc::new(AtomicBool::new(false)),
             location: Some(view(&[]).path),
             discovering: false,
@@ -1379,6 +1432,7 @@ mod tests {
 
     fn view(names: &[&str]) -> Snapshot {
         Snapshot {
+            import: None,
             ticket: (Role::Files, 1, 1),
             path: RemotePath {
                 key: "fixture".into(),

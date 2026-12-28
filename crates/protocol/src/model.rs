@@ -369,8 +369,21 @@ pub struct WindowPreview {
     pub pid: u32,
     pub start_time: u64,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ImportClose {
+    DiscardDraft,
+    CancelJob,
+    CloseView,
+    HideCard,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TaskClose {
+    Import {
+        action: ImportClose,
+        version: u64,
+        epoch: u64,
+    },
     EndGame {
         run: String,
     },
@@ -387,6 +400,12 @@ pub enum TaskClose {
 impl TaskClose {
     pub fn label(&self) -> &str {
         match self {
+            Self::Import { action, .. } => match action {
+                ImportClose::DiscardDraft => "丢弃草稿",
+                ImportClose::CancelJob => "取消工作",
+                ImportClose::CloseView => "关闭界面",
+                ImportClose::HideCard => "隐藏工作卡",
+            },
             Self::EndGame { .. } => "停止游戏",
             Self::Window { .. } => "关闭窗口",
             Self::Steam => "退出 Steam",

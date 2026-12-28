@@ -6,6 +6,7 @@ mod capacity;
 mod device_map;
 mod frame;
 mod images;
+mod import_context;
 mod input;
 pub mod keyboard;
 mod launch;
@@ -19,6 +20,7 @@ mod transport;
 pub mod uri;
 mod window;
 pub use images::Size;
+pub use import_context::ImportContext;
 pub use panel::Panel;
 pub use slint;
 pub use wdeck_protocol as protocol;
@@ -1418,8 +1420,11 @@ impl Runtime {
                     c.art.suspend();
                 }
                 if switched {
-                    c.clear();
-                    c.set_page(None);
+                    // The outgoing wizard parks its own panels on Activation.
+                    if c.role != Role::Import {
+                        c.clear();
+                        c.set_page(None);
+                    }
                     c.task.clone_from(task);
                 }
                 if !retain_hold && (changed || !active || c.game_launch.is_none()) {
@@ -1517,7 +1522,8 @@ impl Runtime {
                 }
                 return;
             }
-            Action::Receive(Event::Page(ref mut page)) => {
+            // Import must attach the task's panels before resolving focus and edit continuity.
+            Action::Receive(Event::Page(ref mut page)) if c.role != Role::Import => {
                 c.set_page(page.take().map(|p| *p));
                 // The application can reconcile navigation such as the shell tab.
             }

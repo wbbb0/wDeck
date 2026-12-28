@@ -26,6 +26,125 @@ def footer(key, label, nav):
                                          show_hint=nav not in ("lb", "rb")))
 
 
+def exercise_task_switch(link):
+    # Both pickers share a window. Returning to one must restore its own
+    # listing and cursor, without issuing a new Pick or selecting in the other.
+    def activate(gen, name):
+        task = f"import:{name}"
+        smoke.send(link, {"Activation": dict(generation=gen, active=True, visible=True, task=task)})
+        page = smoke.quick_page(gen, 42, 40, 0, task + "/source", "")["Page"]
+        page.update(title="导入", style="List")
+        smoke.send(link, {"Page": page})
+        ping(link, gen)
+
+    for gen, name in [(2, "a"), (3, "b")]:
+        activate(gen, name)
+        path = "/" + name
+        smoke.send(link, {"Pick": dict(purpose="Entry", path=path)})
+        request = smoke.read(link)["command"]["Browse"]
+        assert request["path"] == path, request
+        entries = [dict(path=item, name=item, directory=False, size=None, detail="", icon="")
+                   for item in ("one.exe", "two.exe")]
+        smoke.browse_reply(link, request, entries, parent=path)
+        smoke.browse_applied(link)
+        if name == "a":
+            navigate(link, "down")
+
+    for gen in range(4, 15):
+        activate(gen, "ab"[gen % 2])
+    for gen, path in [(14, "/a/two.exe"), (15, "/b/one.exe")]:
+        if gen == 15:
+            activate(gen, "b")
+        navigate(link, "a")
+        smoke.send(link, {"Ping": 100 + gen})
+        controls.expect(link, {"Select": dict(purpose="Entry", path=path, directory=False)})
+        controls.expect(link, {"Pong": 100 + gen})
+    print("Independent importer pickers and selection after ten task switches passed")
+
+
+def exercise_task_drafts(link):
+    def activate(gen, name, *, secret=False, page=True):
+        task = f"import:{name}"
+        smoke.send(link, {"Activation": dict(generation=gen, active=True, visible=True, task=task)})
+        if page:
+            data = smoke.quick_page(gen, 0, 0, 0, task + "/text", "")["Page"]
+            text = {"Text": dict(secret=secret, limit=64)}
+            rows = [field("name", "名称", text, keep_edit=True)]
+            rows += [field(f"line-{i}", f"第 {i} 行") for i in range(40)]
+            data.update(title="导入", style="List", fields=rows)
+            smoke.send(link, {"Page": data})
+        ping(link, gen)
+
+    for gen, name in [(20, "a"), (21, "b")]:
+        activate(gen, name)
+        navigate(link, "a")
+        ping(link, 100 + gen)
+        smoke.xd("type", "Draft" + name)
+        ping(link, 200 + gen)
+
+    # A covered base may change twice before either page has arrived.
+    activate(22, "a", page=False)
+    navigate(link, "y")
+    ping(link, 222)
+    activate(23, "b")
+    smoke.key("Return")
+    expect_field(link, 23, "name", "Draftb")
+    for _ in range(30):
+        navigate(link, "down")
+    ping(link, 223)
+    activate(24, "a")
+    smoke.key("Return")
+    expect_field(link, 24, "name", "Drafta")
+    activate(25, "b")
+    smoke.send(link, {"ImportClosed": dict(task="import:a")})
+    navigate(link, "a")
+    expect_field(link, 25, "line-29", "")
+
+    # Attach an existing workflow after its view closed. Its old draft must
+    # be gone, and the still-open task must keep its own selection.
+    activate(26, "a", secret=True)
+    navigate(link, "a")
+    ping(link, 226)
+    smoke.xd("type", "fixture")
+    activate(27, "b")
+    navigate(link, "a")
+    expect_field(link, 27, "line-29", "")
+    activate(28, "a", secret=True)
+    navigate(link, "down")
+    navigate(link, "a")
+    expect_field(link, 28, "line-0", "")
+    print("Task-local text, fresh permits, long-list focus, close and secret retirement passed")
+
+
+def exercise_late_listing(link):
+    def pick(gen, name):
+        task = "import:" + name
+        smoke.send(link, {"Activation": dict(generation=gen, active=True, visible=True, task=task)})
+        page = smoke.quick_page(gen, 0, 0, 0, task + "/pick", "")["Page"]
+        page.update(style="List", title="导入")
+        smoke.send(link, {"Page": page})
+        smoke.send(link, {"Pick": dict(purpose="Entry", path="/" + name)})
+        return smoke.read(link)["command"]["Browse"]
+
+    a = pick(30, "a")
+    b = pick(31, "b")
+    smoke.browse_reply(link, b, [dict(path="B.exe", name="B.exe", directory=False,
+                                     size=None, detail="", icon="")], parent="/b")
+    smoke.browse_reply(link, a, [dict(path="A.exe", name="A.exe", directory=False,
+                                     size=None, detail="", icon="")], parent="/a")
+    smoke.browse_applied(link)
+    smoke.send(link, {"ImportPickerClosed": dict(task="import:a")})
+    navigate(link, "a")
+    controls.expect(link, {"Select": dict(purpose="Entry", path="/b/B.exe", directory=False)})
+    smoke.send(link, {"Activation": dict(generation=32, active=True, visible=True, task="import:a")})
+    data = smoke.quick_page(32, 0, 0, 0, "import:a/review", "")["Page"]
+    data.update(style="List", fields=[field("review", "核对")])
+    smoke.send(link, {"Page": data})
+    navigate(link, "a")
+    expect_field(link, 32, "review", "")
+    print("Reversed directory replies and task-specific picker revocation passed")
+
+
 def exercise(link, directory, output):
     pictures = smoke.fixtures(directory)
     header = dict(task="import-a", phase="下载中", step=2, details=True, speed=32 << 20,
@@ -348,6 +467,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
+        with smoke.client(args.app.resolve(), "import", Path(tmp)) as (sock, _):
+            sock.settimeout(5)
+            exercise_task_switch(sock)
+            exercise_task_drafts(sock)
+            exercise_late_listing(sock)
         with smoke.client(args.app.resolve(), "import", Path(tmp)) as (sock, _):
             sock.settimeout(5)
             exercise(sock, Path(tmp), args.out)

@@ -1091,6 +1091,7 @@ impl Core {
         self.update_notices()
     }
     pub(super) fn update_notices(&mut self) -> Result<()> {
+        self.restore_unlinked_imports();
         self.status();
         if !self.monitor.motion.closing(self.focus.epoch)
             && self
@@ -1672,6 +1673,7 @@ impl Core {
                 };
                 match self.notices.action(detail, key)? {
                     notices::Effect::List => {
+                        self.restore_unlinked_imports();
                         if detail.is_some() {
                             self.pop(r)?;
                         } else {
@@ -2049,6 +2051,26 @@ mod tests {
         );
         assert_ne!(new.field(key).unwrap().control_generation, generation);
     }
+    #[test]
+    fn returning_to_a_picker_never_reissues_the_previous_field_permit() {
+        let mut pages = Pages::default();
+        let role = Role::Import;
+        let mut old = Vec::new();
+        for task in ["import:a", "import:b"].into_iter().cycle().take(11) {
+            pages.forget_client(role);
+            let view = View::Import(task.into());
+            pages.stacks.insert(role, vec![view.clone()]);
+            let page = Page::new("editor", "资料")
+                .fields([Field::new("name", "游戏名").keep_edit().edit(64)]);
+            let fresh = pages.grant(role, view, page);
+            for revision in &old {
+                assert!(pages.authorize(role, *revision, "name", "old").is_none());
+            }
+            assert!(pages.authorize(role, fresh.revision, "name", "new").is_some());
+            old.push(fresh.revision);
+        }
+    }
+
     #[test]
     fn import_text_can_cross_a_progress_event_but_never_an_edit_or_a_new_draft() {
         let mut pages = Pages::default();

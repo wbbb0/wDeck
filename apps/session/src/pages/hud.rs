@@ -4,6 +4,7 @@ use rusqlite::Connection;
 
 const PREFERENCE: &str = "hud";
 const APPLY: &str = "hud.apply";
+const TRANSPARENCY_STEP: u8 = 5;
 const DOCKS: [(HudDock, &str); 4] = [
     (HudDock::TopLeft, "左上"),
     (HudDock::TopRight, "右上"),
@@ -21,6 +22,8 @@ pub(crate) fn load(db: &Connection) -> Result<HudConfig> {
         }
         Err(error) => return Err(error),
     };
+    let step = TRANSPARENCY_STEP;
+    config.transparency = (config.transparency.min(100) + step / 2) / step * step;
     for layout in HudLayout::ALL {
         let items = config.items_mut(layout);
         let mut seen = HashSet::new();
@@ -41,13 +44,25 @@ fn save(db: &Connection, confirmed: &mut HudConfig, next: HudConfig) -> Result<(
     Ok(())
 }
 
-pub(super) fn settings_page(config: &HudConfig) -> Page {
+pub(super) fn appearance_fields(config: &HudConfig) -> [Field; 3] {
     let dock = DOCKS.iter().position(|(d, _)| *d == config.dock).unwrap();
-    Page::new("hud", "性能浮层").fields([
-        Field::new("hud.enabled", "显示性能浮层").toggle(config.enabled),
+    [
+        Field::new("hud.layout", "类型")
+            .choice(HudLayout::ALL.map(HudLayout::label), config.layout.index()),
         Field::new("hud.dock", "停靠位置").choice(DOCKS.map(|(_, label)| label), dock),
-        Field::new("hud.editor", "布局与项目").value(config.layout.label()),
-    ])
+        Field::new("hud.transparency", "背景透明度")
+            .range(0, 100, TRANSPARENCY_STEP.into(), config.transparency.into())
+            .value(format!("{}%", config.transparency))
+            .default_value(HudConfig::default_transparency()),
+    ]
+}
+
+pub(super) fn settings_page(config: &HudConfig) -> Page {
+    let mut page = Page::new("hud", "性能浮层");
+    page.push(Field::new("hud.enabled", "显示性能浮层").toggle(config.enabled));
+    page.fields.extend(appearance_fields(config));
+    page.push(Field::new("hud.editor", "布局与项目"));
+    page
 }
 
 pub(super) fn editor_page(config: &HudConfig, layout: HudLayout) -> Page {
@@ -62,6 +77,7 @@ pub(super) fn editor_page(config: &HudConfig, layout: HudLayout) -> Page {
     page.hud_editor = Some(HudEditor {
         layout,
         items: items.to_vec(),
+        transparency: config.transparency,
     });
     for (item, enabled) in quick_layout::catalog(items, &HudItem::ALL) {
         let mut field = Field::new(item.key(), item.label()).action();
@@ -126,6 +142,7 @@ impl Core {
             layout: config.layout,
             items: config.items(config.layout).to_vec(),
             dock: config.dock,
+            transparency: config.transparency,
             sample: self.hud_sample(),
             keyboard: self.hud_keyboard(),
         })
@@ -138,7 +155,7 @@ impl Core {
         })
     }
 
-    pub(crate) fn set_hud_layout(&mut self, layout: HudLayout) -> Result<()> {
+    fn set_hud_layout(&mut self, layout: HudLayout) -> Result<()> {
         self.commit_hud(HudConfig {
             layout,
             ..self.control.hud.clone()
@@ -159,6 +176,7 @@ impl Core {
             || next.enabled
                 && (old.layout != next.layout
                     || old.dock != next.dock
+                    || old.transparency != next.transparency
                     || old.items(old.layout) != next.items(next.layout));
         if let Err(error) = save(&self.db, &mut self.control.hud, next) {
             eprintln!("wDeck could not save the performance display configuration: {error}");
@@ -180,19 +198,33 @@ impl Core {
         Ok(())
     }
 
+    // Both hosts authorize against their own revision of appearance_fields.
+    pub(super) fn hud_appearance(&mut self, key: &str, value: &str) -> Result<()> {
+        let mut next = self.control.hud.clone();
+        match key {
+            "hud.layout" => {
+                let Some(&layout) = HudLayout::ALL.get(value.parse::<usize>()?) else {
+                    return Ok(());
+                };
+                next.layout = layout;
+            }
+            "hud.dock" => {
+                let Some(&(dock, _)) = DOCKS.get(value.parse::<usize>()?) else {
+                    return Ok(());
+                };
+                next.dock = dock;
+            }
+            "hud.transparency" => next.transparency = value.parse()?,
+            _ => return Ok(()),
+        }
+        self.commit_hud(next)
+    }
+
     pub(super) fn hud_field(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
             "hud.enabled" => self.set_hud_enabled(value.parse()?),
-            "hud.dock" => {
-                if let Some(&(dock, _)) = DOCKS.get(value.parse::<usize>()?) {
-                    self.commit_hud(HudConfig {
-                        dock,
-                        ..self.control.hud.clone()
-                    })?;
-                }
-                Ok(())
-            }
             "hud.editor" => self.push(SETTINGS, View::HudEditor),
+            _ if self.pages.view(SETTINGS) == Some(View::Hud) => self.hud_appearance(key, value),
             _ => {
                 let Some(editor) = self.pages.hud_editor() else {
                     return Ok(());
@@ -258,7 +290,12 @@ mod tests {
         apply(&mut core, "hud", "")?;
         assert_eq!(core.pages.view(SETTINGS), Some(View::Hud));
         apply(&mut core, "hud.dock", "3")?;
+        apply(&mut core, "hud.transparency", "40")?;
+        apply(&mut core, "hud.layout", "1")?;
+        assert_eq!(core.hud_layout(), Compact);
+        apply(&mut core, "hud.layout", "0")?;
         apply(&mut core, "hud.editor", "")?;
+        assert_eq!(core.pages.hud_editor().unwrap().transparency, 40);
         // Replay actual Settings projections in the X11 client. Never export
         // the enclosing category, device fields, or anything from the library.
         if let Some(path) = std::env::var_os("WD_HUD_SETTINGS_FIXTURE") {
@@ -328,8 +365,38 @@ mod tests {
         assert_eq!(view.layout, Vertical);
         assert_eq!(view.items, confirmed.vertical);
         assert_eq!(view.dock, confirmed.dock);
+        assert_eq!(view.transparency, 40);
+        apply(&mut core, "hud.transparency", "100")?;
+        assert_eq!(core.hud_view().unwrap().transparency, 100);
         apply(&mut core, "hud.enabled", "false")?;
         assert!(core.hud_view().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn old_preferences_keep_their_layout_and_repair_only_transparency() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db::configure(&db)?;
+        let mut old = serde_json::json!({"layout":"vertical","enabled":true});
+        db::set(&db, PREFERENCE, &old)?;
+        let loaded = load(&db)?;
+        assert_eq!(loaded.transparency, 10);
+        assert_eq!(loaded.layout, Vertical);
+        assert!(loaded.enabled);
+        old["transparency"] = 38.into();
+        db::set(&db, PREFERENCE, &old)?;
+        assert_eq!(load(&db)?.transparency, 40);
+        old["transparency"] = 142.into();
+        db::set(&db, PREFERENCE, &old)?;
+        let repaired = load(&db)?;
+        assert_eq!(repaired.transparency, 100);
+        assert_eq!(repaired.layout, Vertical);
+        assert!(repaired.enabled);
+        let fields = settings_page(&repaired);
+        let field = fields.field("hud.transparency").unwrap();
+        assert_eq!(field.reset_value(), Some(("10", false)));
+        assert!(field.checked("0") && field.checked("5") && field.checked("100"));
+        assert!(!field.checked("6"));
         Ok(())
     }
 

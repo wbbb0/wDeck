@@ -5,7 +5,6 @@ use super::{
     system::{QuickControl, Setting},
     *,
 };
-use wdeck_protocol::HudLayout;
 
 impl QuickControl {
     pub(super) fn detail_view(self) -> Option<View> {
@@ -76,25 +75,8 @@ impl Core {
     }
 
     pub(super) fn hud_control_page(&self) -> Page {
-        let current = self.hud_layout();
-        Page::new("controls.hud", Setting::Hud.label()).fields(HudLayout::ALL.map(|layout| {
-            Field::choice_row(
-                format!("hud.layout.{}", layout.index()),
-                layout.label(),
-                layout == current,
-            )
-        }))
-    }
-
-    pub(super) fn hud_control_field(&mut self, key: &str) -> Result<()> {
-        if let Some(layout) = HudLayout::ALL
-            .into_iter()
-            .find(|layout| key == format!("hud.layout.{}", layout.index()))
-        {
-            self.set_hud_layout(layout)?;
-            self.update_quick()?;
-        }
-        Ok(())
+        Page::new("controls.hud", Setting::Hud.label())
+            .fields(hud::appearance_fields(&self.control.hud))
     }
 
     // Repaint the header from the shared state without restarting a scan,
@@ -121,6 +103,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wdeck_protocol::{HudDock, HudLayout};
 
     #[test]
     fn only_an_expanded_card_projects_a_header_and_its_menu_keeps_the_original_owner() {
@@ -222,20 +205,54 @@ mod tests {
         assert_eq!(detail.style, Style::ControlDetail);
         assert_eq!(detail.fields[0].key, "quick.hud");
         assert_eq!(detail.fields.len(), 4);
+        let settings = hud::settings_page(&core.control.hud);
+        for quick in &detail.fields[1..] {
+            let field = settings.field(&quick.key).unwrap();
+            assert_eq!(quick.control, field.control);
+            assert_eq!(quick.default_value, field.default_value);
+        }
         let revision = detail.revision;
         assert!(!core.hud_enabled());
         core.field(shell, first, "quick.hud", "true".into())?;
-        core.field(shell, revision, "hud.layout.2", String::new())?;
+        for (key, value) in [
+            ("hud.layout.2", ""),
+            ("hud.layout", "3"),
+            ("hud.dock", "4"),
+            ("hud.transparency", "101"),
+            ("hud.transparency", "71"),
+            ("hud.transparency", "-1"),
+            ("hud.editor", ""),
+        ] {
+            core.field(shell, revision, key, value.into())?;
+        }
+        assert_eq!(core.control.hud, HudConfig::default());
+        core.field(shell, revision, "hud.layout", "2".into())?;
         assert!(!core.hud_enabled());
         assert_eq!(core.hud_layout(), HudLayout::Vertical);
         let updated = &core.pages.permits[&shell].wire;
-        assert_eq!(updated.field("hud.layout.2").unwrap().value, "✓");
-        assert_eq!(updated.fields.iter().filter(|f| f.value == "✓").count(), 1);
-        let latest = updated.revision;
-        core.field(shell, revision, "hud.layout.1", String::new())?;
+        assert!(matches!(
+            updated.field("hud.layout").unwrap().control,
+            Control::Choice { index: 2, .. }
+        ));
+        core.field(shell, updated.revision, "hud.dock", "3".into())?;
+        let moved = &core.pages.permits[&shell].wire;
+        let generation = moved.field("hud.transparency").unwrap().control_generation;
+        core.adjust_range(
+            shell,
+            moved.revision,
+            generation,
+            "hud.transparency",
+            "70".into(),
+        )?;
+        assert_eq!(core.control.hud.dock, HudDock::BottomRight);
+        assert_eq!(core.control.hud.transparency, 70);
+        assert!(!core.hud_enabled());
+        assert_eq!(hud::load(&core.db)?, core.control.hud);
+        let latest = core.pages.permits[&shell].wire.revision;
+        core.field(shell, revision, "hud.layout", "1".into())?;
         assert_eq!(core.hud_layout(), HudLayout::Vertical);
         core.device_surface(None)?;
-        core.field(shell, latest, "hud.layout.1", String::new())?;
+        core.field(shell, latest, "hud.layout", "1".into())?;
         core.device_surface(Some(shell))?;
         assert_eq!(core.hud_layout(), HudLayout::Vertical);
         assert_ne!(core.pages.permits[&shell].wire.revision, latest);

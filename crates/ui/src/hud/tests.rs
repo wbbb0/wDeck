@@ -5,6 +5,7 @@ fn view(layout: HudLayout) -> HudView {
         layout,
         items: HudItem::ALL.to_vec(),
         dock: HudDock::TopLeft,
+        transparency: wdeck_protocol::HudConfig::default_transparency(),
         keyboard: None,
         sample: HudSample::default(),
     }
@@ -58,11 +59,15 @@ fn the_editor_and_overlay_share_geometry_but_never_supply_each_others_readings()
     for layout in HudLayout::ALL {
         let mut v = view(layout);
         v.items = vec![HudItem::Battery, HudItem::Fps, HudItem::Cpu];
+        v.transparency = 75;
         let demo = preview(&HudEditor {
             layout,
             items: v.items.clone(),
+            transparency: v.transparency,
         });
         let live = project(&v);
+        assert_eq!(demo.background_alpha, 0.25);
+        assert_eq!(live.background_alpha, demo.background_alpha);
         assert_eq!(
             (demo.width, demo.height, demo.columns),
             (live.width, live.height, live.columns)
@@ -75,6 +80,22 @@ fn the_editor_and_overlay_share_geometry_but_never_supply_each_others_readings()
         }
         assert_eq!(demo.curve.size().width > 0, layout == HudLayout::Vertical);
         assert_eq!(live.curve.size().width, 0);
+    }
+}
+
+#[test]
+fn changing_only_background_transparency_keeps_readings_and_layout() {
+    let original = view(HudLayout::Vertical);
+    let data = project(&original);
+    assert_eq!(data.background_alpha, 0.9);
+    for (transparency, alpha) in [(0, 1.), (50, 0.5), (100, 0.), (u8::MAX, 0.)] {
+        let mut changed = original.clone();
+        changed.transparency = transparency;
+        assert!(!same_display(&original, &changed));
+        assert!(same_readings(&original, &changed));
+        let result = project(&changed);
+        assert_eq!(result.background_alpha, alpha);
+        assert_eq!((result.width, result.height), (data.width, data.height));
     }
 }
 

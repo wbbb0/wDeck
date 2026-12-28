@@ -4052,7 +4052,7 @@ def exercise_control_center(app, out, tmp):
             ("quick.light", "浅色模式", "palette", False, ""),
             ("reduced", "减少动态效果", "quick", False, ""),
             ("quick.auto_keyboard", "自动弹出键盘", "edit", True, ""),
-            ("quick.hud", "性能显示", "gamepad", False, "hud"),
+            ("quick.hud", "性能浮层", "gamepad", False, "hud"),
         ]
         fields = [dict(label, key=key, label=title, icon=icon, details=details, span=1,
                        control={"Toggle": on}, value="已开启" if on else "已关闭")
@@ -4197,19 +4197,47 @@ def exercise_control_center(app, out, tmp):
         assert read(link)["command"] == {"Field": {"revision": 6, "key": "quiet", "value": "true"}}
 
         # Select the last card in either column. Both must survive a round trip
-        # through a disabled HUD's layout list.
+        # through a disabled HUD's dropdowns and transparency slider.
         for count in (7, 8):
             ordered = fields[:count - 1] + [fields[7]] + fields[-2:]
             last = dict(page, revision=count, fields=ordered)
             send(link, {"Page": dict(last, cursor="quick.hud", cursor_request=count)})
             nav("a")
             assert read(link)["command"] == {"Details": {"revision": count, "key": "quick.hud"}}
-            choices = [dict(label, key=f"hud.layout.{i}", label=text, control="Action",
-                            value="✓" if i == 0 else "") for i, text in enumerate(("横向", "紧凑", "纵向"))]
-            send(link, {"Page": dict(sample, id="controls.hud", revision=count + 10,
-                                      style="ControlDetail", fields=[fields[7], *choices])})
-            nav("up", "up", "up", "down", "down", "a")
-            assert read(link)["command"] == {"Field": {"revision": count + 10, "key": "hud.layout.1", "value": ""}}
+            setting = dict(label, icon="", value="")
+            layout = dict(setting, key="hud.layout", label="类型",
+                          control={"Choice": dict(items=["单行", "紧凑多行", "帧时曲线"], index=0)})
+            dock = dict(setting, key="hud.dock", label="停靠位置",
+                        control={"Choice": dict(items=["左上", "右上", "左下", "右下"], index=0)})
+            transparency = dict(setting, key="hud.transparency", label="背景透明度", value="10%", default_value="10",
+                                control={"Range": dict(min=0, max=100, step=5, value=10)})
+            detail = dict(sample, id="controls.hud", revision=count + 10,
+                          style="ControlDetail", fields=[fields[7], layout, dock, transparency])
+            send(link, {"Page": detail})
+            if count == 7:
+                nav("up", "up", "up", "down", "a", "down", "a")
+            else:
+                time.sleep(.26)
+                screenshot(out, "control-center-hud")
+                xd("mousemove", 1100, 200, "click", 1)
+                time.sleep(.24)
+                xd("mousemove", 1100, 355, "click", 1)
+            assert read(link)["command"] == {"Field": {"revision": count + 10, "key": "hud.layout", "value": "1"}}
+            if count == 7:
+                nav("down", "a", "down", "down", "a")
+            else:
+                key("Down", "Return", "Down", "Down", "Return")
+            assert read(link)["command"] == {"Field": {"revision": count + 10, "key": "hud.dock", "value": "2"}}
+            if count == 7:
+                nav("down", "a", "right")
+                assert read(link)["command"] == {"Field": {"revision": count + 10, "key": "hud.transparency", "value": "15"}}
+                nav("b")  # stop adjusting before collapsing the card
+            else:
+                xd("mousemove", 896, 382, "mousedown", 1, "mousemove", 1215, 382, "mouseup", 1)
+                change = read(link)["command"]["Field"]
+                assert change["revision"] == count + 10 and change["key"] == "hud.transparency"
+                assert int(change["value"]) in range(80, 101, 5), change
+            idle(30 + count)
             if count == 7:
                 nav("b")
             else:

@@ -682,6 +682,7 @@ mod tests {
         let mut page = list(true);
         page.hud_editor = Some(HudEditor {
             layout: HudLayout::Horizontal,
+            transparency: 0,
             items: vec![HudItem::Fps, HudItem::Gpu],
         });
         let mut p = panel(true);

@@ -1736,7 +1736,8 @@ impl Core {
                     return self.quick_action(r, card, &value);
                 }
                 if view == View::QuickHud {
-                    return self.hud_control_field(key);
+                    self.hud_appearance(key, &value)?;
+                    return self.update_quick();
                 }
             }
             if let Some(action) = sidebar_settings::SidebarAction::from_key(key) {

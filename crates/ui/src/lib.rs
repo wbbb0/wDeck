@@ -16,6 +16,7 @@ mod layout;
 mod notice;
 mod order;
 mod panel;
+mod picker;
 pub mod scroll;
 mod settings;
 mod transfer;
@@ -229,6 +230,7 @@ impl Action {
                             | NetworkEvent::DiscoveryReset
                     )
                     | Event::Browse(_)
+                    | Event::Patch(_)
                     | Event::Pick { .. }
                     | Event::OpenPath(_)
                     | Event::OpenFiles
@@ -303,6 +305,7 @@ pub struct Context {
     editor_manual: bool,
     words: keyboard::compose::Composition,
     pub remote: Option<Panel>,
+    picker: Option<Box<picker::Picker>>,
     // A shared management host can still have an older, valid projection
     // for another task. Retiring one grant must not suspend its neighbor.
     revoked_through: HashMap<String, u64>,
@@ -631,10 +634,14 @@ impl Context {
         self.end_edit();
     }
     pub fn busy(&self) -> bool {
-        self.local.is_some()
+        self.picker.is_some()
+            || self.local.is_some()
             || self.remote.is_some()
             || self.edit.is_some()
             || self.pending_secret.is_some()
+    }
+    pub fn picker_active(&self) -> bool {
+        self.picker.is_some()
     }
     pub fn edit(&mut self, key: &str, title: &str, initial: &str, limit: usize, secret: bool) {
         self.editor(title, initial, limit, secret, Edit::Custom(key.into()));
@@ -858,6 +865,9 @@ impl Context {
             return;
         }
         self.cancel_order();
+        if self.role == Role::App(ManagementKind::Game) {
+            self.set_picker(p.as_mut().and_then(|page| page.patch.take()));
+        }
         if self.role == Role::Import {
             self.transfer
                 .show(&self.w, p.as_ref().and_then(|page| page.import.as_ref()));
@@ -1097,7 +1107,9 @@ impl Runtime {
     }
 
     fn scroll(&mut self, surface: Surface, delta: f32) -> bool {
-        let moved = if surface == Surface::Categories {
+        let moved = if self.c.picker.is_some() && self.c.local.is_none() {
+            self.c.scroll_picker(surface, delta)
+        } else if surface == Surface::Categories {
             self.c.pan_categories(delta, true)
         } else if surface == Surface::Sheet && self.c.panel().is_some() {
             self.c.pan_sheet(delta, true)
@@ -1344,6 +1356,7 @@ impl Runtime {
                     | NetworkEvent::DiscoveryReset,
                 )
                 | Event::Browse(_)
+                | Event::Patch(_)
                 | Event::LocationsChanged,
             )
             | Action::Nav(_)
@@ -1365,6 +1378,7 @@ impl Runtime {
         let c = &mut self.c;
         if matches!(event, Action::WindowBlur | Action::Resize | Action::Dismiss) {
             c.cancel_order();
+            c.cancel_picker_press();
         }
         if matches!(event, Action::WindowBlur) && c.game_launch.is_some() {
             c.w.set_launch_context(c.w.get_launch_context().wrapping_add(1));
@@ -1622,6 +1636,12 @@ impl Runtime {
                     || switched
                     || sidebar_changed;
                 if changed {
+                    c.cancel_picker_press();
+                    if active {
+                        if let Some(panel) = &mut c.remote {
+                            panel.rearm_install();
+                        }
+                    }
                     c.w.invoke_cancel_popups();
                     c.cancel_order();
                     c.cancel_category_preview();
@@ -1755,6 +1775,9 @@ impl Runtime {
                 }
                 return;
             }
+            Action::Receive(Event::Patch(ref mut picker)) if c.role == Role::Files => {
+                c.set_picker(picker.take());
+            }
             // Import must attach the task's panels before resolving focus and edit continuity.
             Action::Receive(Event::Page(ref mut page)) if c.role != Role::Import => {
                 let token = c.editor_token;
@@ -1859,7 +1882,16 @@ impl Runtime {
             _ => {}
         }
         if let Some(ev) = c.filter(event, y_press) {
-            self.app.handle(c, ev);
+            if c.picker.is_some()
+                && !matches!(
+                    ev,
+                    Action::Receive(_) | Action::Render | Action::Resize | Action::WindowBlur
+                )
+            {
+                c.picker_input(ev);
+            } else {
+                self.app.handle(c, ev);
+            }
         }
         if c.active
             || c.renders_underlay()
@@ -2157,6 +2189,7 @@ impl Runtime {
             None
         };
         c.show_dialog(dialog_id);
+        c.render_picker();
         if c.role.is_layer() {
             c.notice_selection();
         }

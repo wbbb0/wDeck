@@ -12,6 +12,15 @@ use x11rb::{
 };
 
 pub fn run(role: Role, app: impl Application) -> Result<()> {
+    run_with(|expected| {
+        ensure!(role == expected, "wrong UI role");
+        Ok(Box::new(app))
+    })
+}
+
+/// Select the application once, after the versioned greeting and before any
+/// window is created. Neither the socket nor the role can be swapped by the factory.
+pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> Result<()> {
     // A given process uses one display. Never inherit the compositor backend
     // socket as the UI connection on a secondary screen.
     std::env::remove_var("WAYLAND_DISPLAY");
@@ -21,28 +30,18 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     }
     let (mut link, hello) = Link::open()?;
     let Event::Hello {
-        role: expected,
+        role,
         theme: appearance,
         status: indicators,
     } = hello
     else {
         anyhow::bail!("missing handshake")
     };
-    ensure!(role == expected, "wrong UI role");
+    let app = factory(role)?;
     let w = Deck::new()?;
     w.set_role(role.task().into());
     w.set_awake(role != Role::Bottom);
-    w.set_caption(
-        match role {
-            Role::Home => "主页",
-            Role::Files => "文件管理",
-            Role::Import => "导入游戏",
-            Role::Shell => "全局侧边栏",
-            Role::Switcher => "后台",
-            Role::Bottom => "副屏",
-        }
-        .into(),
-    );
+    w.set_caption(role.caption().into());
     theme(&w, &appearance);
     status(&w, &indicators);
     w.on_menu_key(|| dispatch(Action::Nav(Nav::Y)));
@@ -255,10 +254,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         fling: None,
     };
     RT.with(|r| {
-        *r.borrow_mut() = Some(Runtime {
-            app: Box::new(app),
-            c,
-        })
+        *r.borrow_mut() = Some(Runtime { app, c })
     });
     slint::run_event_loop_until_quit()?;
     RT.with(|r| r.borrow_mut().take());

@@ -338,6 +338,29 @@ fn contradictory_index_and_equivalent_install_aliases_block_selection() {
     assert!(lib.capture().is_err());
 }
 
+#[test]
+fn unchanged_appinfo_does_not_rescan_thousands_of_unrelated_records() {
+    use std::cell::Cell;
+    let lib = Library::new();
+    let cache = lib.root.join("appcache/appinfo.vdf");
+    let mut apps: Vec<_> = (100..4100).map(|id| (id, "Game", "Other")).collect();
+    apps.push((42, "Game", "Test"));
+    fs::write(&cache, binary_info(&apps)).unwrap();
+    let target = lib.capture().unwrap();
+    let checks = Cell::new(0usize);
+    target
+        .revalidate_cancellable(&lib.root, &|| {
+            checks.set(checks.get() + 1);
+            false
+        })
+        .unwrap();
+    // The parser checks cancellation before each record. Revalidation should
+    // only walk mounts, manifests and the few observed classification files.
+    assert!(checks.get() < apps.len());
+    fs::write(&cache, binary_info(&[(42, "Tool", "Test")])).unwrap();
+    assert!(target.revalidate(&lib.root).is_err());
+}
+
 // The monolithic reader checks cancellation with its own file still open.
 // Change the fixture at that boundary, without sleeps or a racing thread.
 fn reading_appinfo(lib: &Library) -> bool {

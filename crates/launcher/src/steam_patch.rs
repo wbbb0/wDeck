@@ -31,6 +31,7 @@ pub struct SteamPatchTarget {
     build: String,
     location: Location,
     manifest: Stamp,
+    app_info: Vec<(PathBuf, Option<Stamp>)>,
     directory: File,
 }
 
@@ -49,6 +50,16 @@ impl SteamPatchTarget {
         app: &str,
         selected: &Path,
         cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        Self::inspect(steam_root, app, selected, cancelled, None)
+    }
+
+    fn inspect(
+        steam_root: &Path,
+        app: &str,
+        selected: &Path,
+        cancelled: &dyn Fn() -> bool,
+        previous: Option<&Self>,
     ) -> Result<Self> {
         let id = app_id(app)?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -84,25 +95,10 @@ impl SteamPatchTarget {
         drop(mounts);
         let (build, manifest) =
             scan.check_manifests(&mut libraries, id, &location, &directory, &stopped)?;
-        // Probe the exact shard even if its parent is missing. Its appearance
-        // can supersede the monolithic record before verification finishes.
-        let info = appinfo::read_info_limited_with(
-            &BTreeSet::from([id]),
-            &stopped,
-            || true,
-            |path| match libraries[0].observe_file(path) {
-                Ok((file, _)) => Ok(Some(file)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error),
-            },
-        )
-        .map_err(|_| UNKNOWN)?;
-        if !info
-            .get(&id)
-            .is_some_and(|info| info.kind != appinfo::Kind::Other)
-        {
-            return Err(UNKNOWN);
-        }
+        let primary = &mut libraries[0];
+        let start = primary.watched.len();
+        primary.check_app_kind(id, previous, &stopped)?;
+        let app_info = primary.watched[start..].to_vec();
         check(&stopped)?;
         let current = Mounts::read(&stopped)?;
         for library in &libraries {
@@ -114,6 +110,7 @@ impl SteamPatchTarget {
             build,
             location,
             manifest,
+            app_info,
             directory,
         })
     }
@@ -144,8 +141,13 @@ impl SteamPatchTarget {
         steam_root: &Path,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<File> {
-        let now =
-            Self::capture_cancellable(steam_root, &self.app.to_string(), self.path(), cancelled)?;
+        let now = Self::inspect(
+            steam_root,
+            &self.app.to_string(),
+            self.path(),
+            cancelled,
+            Some(self),
+        )?;
         if self.location != now.location
             || self.manifest != now.manifest
             || self.build != now.build
@@ -220,6 +222,51 @@ impl Library {
         }
 
         Ok(paths)
+    }
+
+    // Reuse only the classification of this AppID. The library list, manifest
+    // states, mount map, and installation directories are still scanned afresh.
+    // Absence of a shard is evidence too. Repeat the final verification of
+    // every path even when no parsing was needed.
+    fn check_app_kind(
+        &mut self,
+        id: u32,
+        previous: Option<&SteamPatchTarget>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        if let Some(prior) = previous
+            .filter(|p| p.app == id && p.location.steam == self.root && !p.app_info.is_empty())
+        {
+            for (path, expected) in &prior.app_info {
+                match self.observe_file(path) {
+                    Ok((file, stamp)) if expected.as_ref() == Some(&stamp) => {
+                        check(stopped)?;
+                        drop(file);
+                    }
+                    Err(e) if expected.is_none() && e.kind() == io::ErrorKind::NotFound => {}
+                    _ => return Err(CHANGED),
+                }
+            }
+            return Ok(());
+        }
+        let info = appinfo::read_info_limited_with(
+            &BTreeSet::from([id]),
+            stopped,
+            || true,
+            |path| match self.observe_file(path) {
+                Ok((file, _)) => Ok(Some(file)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            },
+        )
+        .map_err(|_| UNKNOWN)?;
+        if !info
+            .get(&id)
+            .is_some_and(|info| info.kind != appinfo::Kind::Other)
+        {
+            return Err(UNKNOWN);
+        }
+        Ok(())
     }
 
     fn observe_dir(&mut self, path: &Path) -> Result<Option<File>> {

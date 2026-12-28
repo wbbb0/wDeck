@@ -127,6 +127,9 @@ impl wdeck_ui::Application for Importer {
                 event @ (NetworkEvent::Catalog(_)
                 | NetworkEvent::Result { .. }
                 | NetworkEvent::Saved { .. }
+                | NetworkEvent::AddFinished { .. }
+                | NetworkEvent::Error { .. }
+                | NetworkEvent::Selected { result: Err(_), .. }
                 | NetworkEvent::Discovered { .. }
                 | NetworkEvent::DiscoveryReset),
             )) => {
@@ -161,7 +164,13 @@ impl wdeck_ui::Application for Importer {
 impl Wizard {
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
-            Action::Receive(Event::Network(NetworkEvent::Selected)) => self.dismiss(c),
+            Action::Receive(Event::Network(NetworkEvent::Selected {
+                browser,
+                serial,
+                result: Ok(()),
+            })) if self.browser.as_ref().is_some_and(|b| b.network_selection(browser, serial)) => {
+                self.dismiss(c)
+            }
             Action::Receive(Event::Network(event)) => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.network_event(c, &event, true)

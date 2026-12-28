@@ -1,25 +1,30 @@
 //! The actor owns the catalog. Only explicit queries acquire a reader.
+mod calls;
 mod creation;
 mod discovery;
 use super::*;
+use calls::Step;
 use std::sync::Arc;
 use wdeck_remote::{ClearConnection, Client, DirectoryListing, Pool};
 const KEY: &str = "network_connections";
 const PROTOCOLS_KEY: &str = "network_additional_connections_v1";
 type Ticket = (Role, u64, u64);
 pub(super) enum Reply {
-    Entries(DirectoryListing),
+    Entries(DirectoryListing, wdeck_remote::LoginRevision),
     Probed,
     Hosts(Vec<DiscoveredHost>),
-    Created(Box<wdeck_remote::NewConnection>),
+    Prepared(Box<ConnectionInfo>, Sender<wdeck_remote::Result<()>>),
+    Published,
     Cleared(Box<ClearConnection>, wdeck_remote::Result<()>),
 }
 type Response = (Ticket, std::result::Result<Reply, NetworkError>);
 const QUERY_LIMIT: Duration = Duration::from_secs(8);
 
 struct Pending {
-    import: Option<String>,
+    browser: u64,
+    step: Option<Step>,
     cancel: Arc<AtomicBool>,
+    started: Instant,
     location: Option<RemotePath>,
     discovering: bool,
     effect: Effect,
@@ -29,6 +34,7 @@ enum Effect {
     Query,
     RememberLogin,
     Create(creation::Request),
+    Finishing,
     Clear { path: RemotePath, change: Change },
 }
 
@@ -51,7 +57,7 @@ impl Effect {
 enum Change {
     Forget,
     Remove,
-    Replace(Box<ConnectionInfo>, creation::Request),
+    Replace(Box<ConnectionInfo>),
 }
 impl Pending {
     // An ordinary cancel can race a completed login. Explicit revocation
@@ -73,7 +79,8 @@ pub(super) struct State {
     tx: Sender<Response>,
     pub rx: Receiver<Response>,
     mutation_serial: u64,
-    add: Option<(u64, uuid::Uuid, bool)>,
+    calls: calls::Calls,
+    pickers: HashMap<(u64, u64), Step>,
     last: Instant,
     summaries: Vec<NetworkSummary>,
     browsing: HashSet<Ticket>,
@@ -155,7 +162,8 @@ impl State {
             tx,
             rx,
             mutation_serial: u64::MAX,
-            add: None,
+            calls: calls::Calls::default(),
+            pickers: HashMap::new(),
             last: Instant::now(),
             summaries: vec![],
             browsing: HashSet::new(),
@@ -163,24 +171,58 @@ impl State {
         })
     }
     pub(super) fn forget_import(&mut self, task: &str) {
-        if self
-            .add
-            .is_some_and(|(_, draft, _)| wdeck_workflow::task_key(draft) == task)
-        {
-            self.add = None;
-        }
-        self.snapshots
-            .retain(|view| view.import.as_deref() != Some(task));
-        for request in self.pending.values_mut() {
-            if request.import.as_deref() == Some(task) {
-                request.revoke();
+        self.calls.forget_import(task);
+        self.pickers.retain(|_, step| step.task != task);
+        self.snapshots.retain(|view| view.step.as_ref().is_none_or(|s| s.task != task));
+        for pending in self.pending.values_mut() {
+            if pending.step.as_ref().is_some_and(|step| step.task == task) {
+                if matches!(pending.effect, Effect::Clear { .. }) {
+                    pending.revoked = true;
+                } else {
+                    pending.revoke();
+                }
             }
         }
     }
 
+    // Searching the same path on another tab must not invalidate this one.
+    fn refresh_browser(&mut self, role: Role, epoch: u64, browser: u64) {
+        let same = |ticket: Ticket, id: u64| (ticket.0, ticket.1, id) == (role, epoch, browser);
+        self.snapshots.retain(|view| !same(view.ticket, view.browser));
+        for (&ticket, pending) in &mut self.pending {
+            if same(ticket, pending.browser)
+                && matches!(pending.effect, Effect::Query | Effect::RememberLogin)
+            {
+                pending.revoke();
+            }
+        }
+    }
+
+    fn close_browser(&mut self, role: Role, epoch: u64, browser: u64) {
+        self.refresh_browser(role, epoch, browser);
+        if role == Role::Import {
+            self.pickers.remove(&(epoch, browser));
+            self.calls.forget_browser(epoch, browser);
+        }
+        for (&ticket, pending) in &mut self.pending {
+            if (ticket.0, ticket.1, pending.browser) == (role, epoch, browser) {
+                self.browsing.remove(&ticket);
+                if matches!(pending.effect, Effect::Clear { .. }) {
+                    pending.revoked = true;
+                } else {
+                    pending.revoke();
+                }
+            }
+        }
+        if self.browsing.is_empty() {
+            self.watch = None;
+        }
+    }
+
     pub(super) fn forget_ui(&mut self, role: Role) {
-        if matches!(role, Role::Files | Role::Import) {
-            self.add = None;
+        if role == Role::Import {
+            self.calls.disconnect();
+            self.pickers.clear();
         }
         self.browsing.retain(|ticket| ticket.0 != role);
         if self.browsing.is_empty() {
@@ -193,6 +235,7 @@ impl State {
             .filter(|(ticket, _)| ticket.0 == role)
         {
             if matches!(pending.effect, Effect::Clear { .. }) {
+                pending.revoked = true;
                 continue;
             }
             pending.revoke();
@@ -292,8 +335,10 @@ impl Core {
             return;
         }
         self.network.last = Instant::now();
+        self.flush_network_tabs();
         self.check_discovery_network();
         self.network.pool.expire();
+        self.network.snapshots.retain(Snapshot::current);
         if self.network.summary() != self.network.summaries {
             self.broadcast_network(false)
         }
@@ -318,35 +363,116 @@ impl Core {
                 .emit(Role::Files, Event::Network(NetworkEvent::DiscoveryReset));
         }
     }
-    pub(super) fn network_add_page(&mut self) {
-        if let Some((_, _, sent @ false)) = &mut self.network.add {
-            *sent = true;
-            self.network_catalog(Role::Files);
-            self.ui.emit(Role::Files, Event::Network(NetworkEvent::Add));
+    pub(super) fn bind_network_picker(&mut self, epoch: u64, browser: u64) {
+        let Some(task) = self.owner_task() else { return };
+        let Some(revision) = self.workflow.network_source_revision(&task) else { return };
+        if browser == 0 || self.network.pickers.contains_key(&(epoch, browser)) {
+            return;
         }
+        // A new browser for the same draft is a new picker incarnation.
+        self.network.forget_import(&task);
+        self.flush_network_tabs();
+        self.network.pickers.insert((epoch, browser), Step { task, revision });
     }
-    fn network_add_origin(&self) -> Option<String> {
-        let (epoch, draft, sent) = self.network.add?;
-        let task = wdeck_workflow::task_key(draft);
-        (sent
-            && self.ui.epoch(Role::Import) == Some(epoch)
-            && self.workflow.picking_network_source(&task)
-            && self
-                .last_scene
-                .get(&Role::Import)
-                .is_some_and(|(_, key)| key == &task))
-        .then_some(task)
-    }
-    pub(super) fn finish_add(&mut self, key: Option<String>) -> Result<()> {
-        let origin = self.network_add_origin();
-        self.network.add = None;
-        if let Some(task) = origin {
-            self.ui
-                .emit(Role::Import, Event::Network(NetworkEvent::AddFinished(key)));
-            self.go(&task)?;
+
+    fn network_step(
+        &self,
+        role: Role,
+        epoch: u64,
+        browser: u64,
+    ) -> wdeck_remote::Result<Option<Step>> {
+        if browser != 0 && role == Role::Files {
+            return Ok(None);
         }
-        Ok(())
+        let step = self.network.pickers.get(&(epoch, browser))
+            .filter(|step| role == Role::Import
+                && self.owner_task().as_ref() == Some(&step.task)
+                && self.workflow.network_source_revision(&step.task) == Some(step.revision))
+            .ok_or(NetworkError::Changed)?;
+        Ok(Some(step.clone()))
     }
+
+    // Cleanup and acknowledgements authenticate the client but require no
+    // foreground lease. They cannot authorize an operation or change focus.
+    pub(super) fn network_cleanup(
+        &mut self,
+        role: Role,
+        epoch: u64,
+        command: &NetworkCommand,
+    ) -> bool {
+        match *command {
+            NetworkCommand::Cancel(serial) => self.cancel_network_request(role, epoch, serial),
+            NetworkCommand::AckAdd { browser, request } if role == Role::Import => {
+                self.network.calls.ack(request, epoch, browser);
+            }
+            NetworkCommand::Close { browser } => {
+                self.network.close_browser(role, epoch, browser);
+                self.flush_network_tabs();
+            }
+            NetworkCommand::Release { browser, snapshot } => {
+                let ticket = (role, epoch, snapshot);
+                self.network
+                    .snapshots
+                    .retain(|view| view.ticket != ticket || view.browser != browser);
+                if let Some(pending) = self.network.pending.get_mut(&ticket) {
+                    if pending.browser == browser
+                        && matches!(pending.effect, Effect::Query | Effect::RememberLogin)
+                    {
+                        pending.revoke();
+                    }
+                }
+            }
+            NetworkCommand::EndDiscovery(serial) => {
+                self.network.browsing.remove(&(role, epoch, serial));
+                if self.network.browsing.is_empty() {
+                    self.network.watch = None;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn select_network(
+        &mut self,
+        ticket: Ticket,
+        browser: u64,
+        serial: u64,
+        source: RemoteSource,
+    ) -> Result<Vec<wdeck_workflow::Outcome>> {
+        let step = self.network_step(ticket.0, ticket.1, browser)?;
+        if ticket.0 == Role::Files {
+            ensure!(self.files_tasks.network_browser(ticket.1, browser), NetworkError::Changed);
+        }
+        ensure!(
+            self.network.available(&source.location)?.can_import(&source.location),
+            NetworkError::Invalid
+        );
+        let index = self
+            .network
+            .snapshots
+            .iter()
+            .position(|view| {
+                view.ticket == ticket
+                    && view.browser == browser
+                    && view.step == step
+                    && serial > view.last_selection
+                    && view.current()
+            })
+            .ok_or(NetworkError::Changed)?;
+        let summary = self.network.snapshots[index].describe(&source)?;
+        let picker = step.as_ref().map(|step| step.task.as_str());
+        let result = self.workflow.network_source(&self.db, picker, source, Some(summary))?;
+        // Files may submit a different row later. Replaying this intent must
+        // never create another import from the same listing.
+        self.network.snapshots[index].last_selection = serial;
+        if let Some(task) = picker {
+            self.network.forget_import(task);
+            self.flush_network_tabs();
+        }
+        Ok(result)
+    }
+
     pub(super) fn network_request(
         &mut self,
         r: Role,
@@ -354,66 +480,66 @@ impl Core {
         cmd: NetworkCommand,
     ) -> Result<()> {
         use NetworkCommand::*;
-        if r == Role::Import && !matches!(cmd, Cancel(_)) {
-            ensure!(
-                self.owner_task()
-                    .is_some_and(|key| self.workflow.picking_network_source(&key)),
-                NetworkError::Changed
-            );
-        }
         match cmd {
-            Add if r == Role::Import => {
-                let draft = self
-                    .owner_task()
-                    .and_then(|key| self.workflow.draft_id(&key))
-                    .ok_or(NetworkError::Changed)?;
-                self.network.add = Some((epoch, draft, false));
-                self.go("files")?;
+            Add { browser, serial } if r == Role::Import => {
+                self.request_add(epoch, browser, serial)?;
             }
-            CancelAdd if r == Role::Files => self.finish_add(None)?,
-            Save {
-                serial,
-                info,
-                from_import,
-                login,
-            } if r == Role::Files => {
-                let ticket = (r, epoch, serial);
-                if from_import && self.network_add_origin().is_none() {
-                    return self.saved_network(serial, Err(NetworkError::Changed), false);
+            CancelAdd { browser, request } if r == Role::Files => {
+                if self.network_provider(request, epoch, browser) {
+                    self.finish_network_add(request, Err(NetworkError::Cancelled), true)?;
                 }
-                let request = creation::Request {
+            }
+            Save { browser, serial, info, request, login } if r == Role::Files => {
+                let ticket = (r, epoch, serial);
+                let origin = creation::Request {
                     generation: self.focus.epoch,
-                    import: self.network.add.filter(|_| from_import),
+                    browser,
+                    request,
+                    epoch,
                 };
+                if !origin.current(self) || request.is_some() && !info.key.is_empty() {
+                    return self.saved_network(serial, Err(NetworkError::Changed), None);
+                }
                 if !self.admit_task() {
-                    self.saved_network(serial, Err(NetworkError::Busy), false)?;
-                } else if let Some(login) = login {
-                    if let Err(error) = self.create_network(ticket, info, login, request) {
-                        self.saved_network(serial, Err(error), false)?;
+                    return self.saved_network(serial, Err(NetworkError::Busy), None);
+                }
+                if let Some(login) = login {
+                    if let Err(error) = self.create_network(ticket, info, login, origin) {
+                        self.saved_network(serial, Err(error), None)?;
                     }
                 } else {
-                    match self.save_network(ticket, info, request) {
-                        Ok(Some(key)) => self.saved_network(serial, Ok(key), from_import)?,
+                    match self.save_network(ticket, info, browser) {
+                        Ok(Some(key)) => self.saved_network(serial, Ok(key), request)?,
                         Ok(None) => {}
                         Err(error) => {
-                            self.saved_network(serial, Err(creation::network_error(error)), false)?;
+                            self.saved_network(serial, Err(creation::network_error(error)), None)?;
                         }
                     }
                 }
             }
-            Forget(path) => {
+            Forget { browser, path } => {
+                let step = self.network_step(r, epoch, browser)?;
+                ensure!(
+                    r == Role::Import || self.files_tasks.network_browser(epoch, browser),
+                    NetworkError::Changed
+                );
                 ensure!(self.admit_task(), NetworkError::Busy);
                 let ticket = self.network.mutation_ticket(r, epoch);
                 self.start_clear(ticket, &path, Change::Forget)?;
+                self.network.bind(ticket, browser, step);
             }
-            Disconnect(ref path) | Remove(ref path) if r == Role::Files => {
+            Disconnect { browser, ref path } | Remove { browser, ref path }
+                if r == Role::Files =>
+            {
+                ensure!(self.files_tasks.network_browser(epoch, browser), NetworkError::Changed);
                 if self.workflow.transferring(&path.key) {
                     return Err(NetworkError::Busy.into());
                 }
-                if matches!(cmd, Remove(_)) {
+                if matches!(cmd, Remove { .. }) {
                     ensure!(self.admit_task(), NetworkError::Busy);
                     let ticket = self.network.mutation_ticket(r, epoch);
                     self.start_clear(ticket, path, Change::Remove)?;
+                    self.network.bind(ticket, browser, None);
                 } else {
                     self.network.available(path)?;
                     self.revoke_network_access(&path.key);
@@ -421,47 +547,43 @@ impl Core {
                     self.broadcast_network(false);
                 }
             }
-            Select { source, snapshot } => {
-                ensure!(
-                    self.network
-                        .available(&source.location)?
-                        .can_import(&source.location),
-                    NetworkError::Invalid
-                );
-                let task = self.owner_task();
-                let picker = if r == Role::Import {
-                    Some(task.as_deref().ok_or(NetworkError::Changed)?)
-                } else {
-                    None
-                };
-                let view = self
-                    .network
-                    .snapshots
-                    .iter()
-                    .find(|s| s.ticket == (r, epoch, snapshot) && s.import.as_deref() == picker)
-                    .ok_or(NetworkError::Changed)?;
-                let summary = view.describe(&source)?;
-                let result =
-                    self.workflow
-                        .network_source(&self.db, picker, source, Some(summary))?;
-                self.ui.emit(r, Event::Network(NetworkEvent::Selected));
-                self.import_result(result, true)?;
-            }
-            EndDiscovery(serial) => {
-                self.network.browsing.remove(&(r, epoch, serial));
-                if self.network.browsing.is_empty() {
-                    self.network.watch = None;
+            Select { browser, serial, source, snapshot } => {
+                let result = self.select_network((r, epoch, snapshot), browser, serial, source);
+                match result {
+                    Ok(outcomes) => {
+                        self.ui.emit(r, Event::Network(NetworkEvent::Selected {
+                            browser, serial, result: Ok(()),
+                        }));
+                        self.import_result(outcomes, true)?;
+                    }
+                    Err(error) => self.ui.emit(r, Event::Network(NetworkEvent::Selected {
+                        browser, serial, result: Err(creation::network_error(error)),
+                    })),
                 }
             }
-            Cancel(serial) => self.cancel_network_request(r, epoch, serial),
-            Query {
-                serial,
-                query,
-                password,
-            } => {
+            Query { browser, serial, query, password } => {
                 let ticket = (r, epoch, serial);
                 let discovering = matches!(query, NetworkQuery::Discover);
-                if let Err(err) = self.start_query(ticket, query, password) {
+                let result = self.network_step(r, epoch, browser).and_then(|step| {
+                    if r == Role::Files && !self.files_tasks.network_browser(epoch, browser) {
+                        let id = self.network.calls.provider(epoch, browser)
+                            .ok_or(NetworkError::Changed)?;
+                        if !self.network_provider(id, epoch, browser)
+                            || !matches!(
+                                query,
+                                NetworkQuery::Discover
+                                    | NetworkQuery::Probe { configuration: None, .. }
+                            )
+                        {
+                            return Err(NetworkError::Changed);
+                        }
+                    }
+                    self.network.refresh_browser(r, epoch, browser);
+                    self.start_query(ticket, query, password)?;
+                    self.network.bind(ticket, browser, step);
+                    Ok(())
+                });
+                if let Err(err) = result {
                     self.query_reply(ticket, discovering, Err(err));
                 }
             }
@@ -473,7 +595,7 @@ impl Core {
         &mut self,
         ticket: Ticket,
         info: ConnectionInfo,
-        request: creation::Request,
+        browser: u64,
     ) -> Result<Option<String>> {
         if !info.key.is_empty() {
             self.network.available(&info.root())?;
@@ -489,11 +611,8 @@ impl Core {
             if self.workflow.transferring(&saved.key) {
                 return Err(NetworkError::Busy.into());
             }
-            self.start_clear(
-                ticket,
-                &old.root(),
-                Change::Replace(Box::new(saved), request),
-            )?;
+            self.start_clear(ticket, &old.root(), Change::Replace(Box::new(saved)))?;
+            self.network.bind(ticket, browser, None);
             return Ok(None);
         }
         self.store_network(next)?;
@@ -541,6 +660,7 @@ impl Core {
         ticket: Ticket,
         path: RemotePath,
         change: Change,
+        recipient: Option<u64>,
         result: wdeck_remote::Result<Reply>,
     ) {
         let outcome = result.and_then(|reply| {
@@ -562,33 +682,24 @@ impl Core {
                     Change::Remove => {
                         items.remove(index);
                     }
-                    Change::Replace(info, _) => items[index].clone_from(info),
+                    Change::Replace(info) => items[index].clone_from(info),
                 }
                 self.store_network(items).map_err(creation::network_error)?;
             }
             clear.finish(matches!(change, Change::Remove));
             Ok(changed)
         });
-        if self.ui.epoch(ticket.0) == Some(ticket.1) {
+        if let Some(browser) = recipient.filter(|_| self.ui.epoch(ticket.0) == Some(ticket.1)) {
             match (change, outcome) {
-                (Change::Replace(_, request), result) => {
-                    // A new revision invalidates the old editor and its ticket.
-                    // Deliver the commit result before announcing that revision.
-                    if self
-                        .saved_network(
-                            ticket.2,
-                            result.map(|_| path.key),
-                            request.import.is_some() && request.current(self),
-                        )
-                        .is_err()
-                    {
-                        self.inform("无法返回导入器，请重新打开");
-                    }
+                (Change::Replace(_), result) => {
+                    // Announcing a new revision invalidates the old editor.
+                    // An existing connection is never an add delegation.
+                    let _ = self.saved_network(ticket.2, result.map(|_| path.key), None);
                 }
                 (_, Err(error)) => {
                     self.ui.emit(
                         ticket.0,
-                        Event::Network(NetworkEvent::Error(error.message().into())),
+                        Event::Network(NetworkEvent::Error { browser, error }),
                     );
                 }
                 _ => {}
@@ -658,12 +769,6 @@ impl Core {
             .queue(ticket, location, discovering, effect, move |stop| {
                 query_remote(client, query, password, stop)
             })?;
-        if ticket.0 == Role::Import {
-            let owner = self.owner_task();
-            if let Some(request) = self.network.pending.get_mut(&ticket) {
-                request.import = owner;
-            }
-        }
         if discovering {
             self.network.browsing.insert(ticket);
             self.network.watch.get_or_insert_with(|| {
@@ -675,6 +780,12 @@ impl Core {
 }
 
 impl State {
+    fn bind(&mut self, ticket: Ticket, browser: u64, step: Option<Step>) {
+        let pending = self.pending.get_mut(&ticket).expect("queued network request");
+        pending.browser = browser;
+        pending.step = step;
+    }
+
     fn check_queue(&self, ticket: Ticket) -> wdeck_remote::Result<()> {
         if self.pending.len() >= 12 || self.pending.contains_key(&ticket) {
             return Err(NetworkError::Busy);
@@ -710,8 +821,10 @@ impl State {
         self.pending.insert(
             ticket,
             Pending {
-                import: None,
+                browser: 0,
+                step: None,
                 cancel,
+                started,
                 location,
                 discovering,
                 effect,
@@ -729,21 +842,24 @@ impl Core {
             return;
         };
         if let Effect::Clear { path, change } = p.effect {
-            self.complete_clear(ticket, path, change, result);
+            self.complete_clear(ticket, path, change, (!p.revoked).then_some(p.browser), result);
             return;
+        }
+        if let Effect::Create(request) = p.effect {
+            return self.complete_creation(ticket, request, p, result);
+        }
+        if matches!(p.effect, Effect::Finishing) {
+            return self.creation_error(ticket, &p, result);
         }
         if self.ui.epoch(ticket.0) != Some(ticket.1) {
             return;
         }
-        if let Effect::Create(request) = p.effect {
-            return self.complete_creation(
-                ticket,
-                request,
-                p.cancel.load(Ordering::Acquire),
-                result,
-            );
-        }
         if p.discard(&result)
+            || p.step.as_ref().is_some_and(|step| {
+                self.workflow.network_source_revision(&step.task) != Some(step.revision)
+                    || self.network.pickers.get(&(ticket.1, p.browser)) != Some(step)
+            })
+            || matches!(&result, Ok(Reply::Entries(_, login)) if !login.current())
             || p.location
                 .as_ref()
                 .is_some_and(|path| self.network.find(path).is_err())
@@ -751,11 +867,16 @@ impl Core {
         {
             result = Err(NetworkError::Cancelled)
         }
-        if let (Some(path), Ok(Reply::Entries(entries))) = (p.location, &result) {
+        if let (Some(path), Ok(Reply::Entries(entries, login))) = (p.location, &result) {
             let views = &mut self.network.snapshots;
+            views.retain(Snapshot::current);
             views.push_back(Snapshot {
-                import: p.import,
                 ticket,
+                browser: p.browser,
+                step: p.step,
+                login: login.clone(),
+                listed: Instant::now(),
+                last_selection: 0,
                 path,
                 listing: entries.clone(),
             });
@@ -786,11 +907,11 @@ impl Core {
             NetworkEvent::Result {
                 serial,
                 omitted: match &result {
-                    Ok(Reply::Entries(list)) => list.omitted.len(),
+                    Ok(Reply::Entries(list, _)) => list.omitted.len(),
                     _ => 0,
                 },
                 result: result.and_then(|v| match v {
-                    Reply::Entries(entries) => Ok(entries.items),
+                    Reply::Entries(entries, _) => Ok(entries.items),
                     Reply::Probed => Ok(Vec::new()),
                     _ => Err(NetworkError::Invalid),
                 }),
@@ -813,7 +934,7 @@ fn query_remote(
         }
         NetworkQuery::Authenticate { path, remember } => {
             let client = client.ok_or(NetworkError::Changed)?;
-            client.authenticate_list(
+            client.authenticate_listing(
                 password.ok_or(NetworkError::Password)?,
                 remember,
                 &path.parts,
@@ -823,21 +944,31 @@ fn query_remote(
         NetworkQuery::List(path) => {
             client
                 .ok_or(NetworkError::Changed)?
-                .use_reader(password, stop, |reader| reader.list(&path.parts))
+                .use_reader(password, stop, |reader| {
+                    Ok((reader.list(&path.parts)?, reader.login_revision()))
+                })
         }
     };
-    result.map(Reply::Entries)
+    result.map(|(entries, login)| Reply::Entries(entries, login))
 }
 
 /// Selection must refer to a row that this particular browser was shown,
 /// or one of the four non-root ancestors offered for an executable.
 struct Snapshot {
-    import: Option<String>,
     ticket: Ticket,
+    browser: u64,
+    step: Option<Step>,
+    login: wdeck_remote::LoginRevision,
+    listed: Instant,
+    last_selection: u64,
     path: RemotePath,
     listing: DirectoryListing,
 }
 impl Snapshot {
+    fn current(&self) -> bool {
+        self.listed.elapsed() < wdeck_remote::BROWSE_IDLE && self.login.current()
+    }
+
     fn describe(&self, source: &RemoteSource) -> Result<String> {
         let path = &source.location;
         if path.key != self.path.key || path.revision != self.path.revision || path.parts.is_empty()
@@ -912,6 +1043,14 @@ impl Snapshot {
 mod tests {
     use super::*;
 
+    fn fixture_login() -> wdeck_remote::LoginRevision {
+        Pool::default().access(&ConnectionInfo::default()).login_revision()
+    }
+
+    fn empty_entries() -> Reply {
+        Reply::Entries(DirectoryListing::default(), fixture_login())
+    }
+
     fn fixture_state() -> Result<(State, tempfile::TempDir)> {
         let db = rusqlite::Connection::open_in_memory()?;
         db.execute_batch("CREATE TABLE preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
@@ -943,7 +1082,7 @@ mod tests {
         assert!(acknowledged(state.cancel_request(ticket)));
 
         state.queue(ticket, None, false, Effect::Query, |_| {
-            Ok(Reply::Entries(DirectoryListing::default()))
+            Ok(empty_entries())
         })?;
         let (reported, result) = state.rx.recv_timeout(Duration::from_secs(1))?;
         assert_eq!(reported, ticket);
@@ -959,7 +1098,7 @@ mod tests {
                 if !committed && stop() {
                     Err(NetworkError::Cancelled)
                 } else {
-                    Ok(Reply::Entries(DirectoryListing::default()))
+                    Ok(empty_entries())
                 }
             })?;
             // The role and serial alone do not identify an in-flight request.
@@ -997,7 +1136,7 @@ mod tests {
             let (release, wait) = bounded(1);
             state.queue(ticket, Some(path.clone()), false, effect, move |_| {
                 wait.recv_timeout(Duration::from_secs(3)).unwrap();
-                Ok(Reply::Entries(DirectoryListing::default()))
+                Ok(empty_entries())
             })?;
             assert_eq!(state.writing(), remember);
             assert!(state.cancel_request(ticket).is_none());
@@ -1012,12 +1151,42 @@ mod tests {
     }
 
     #[test]
+    fn requery_and_close_revoke_only_the_matching_browser_and_its_queued_result() -> Result<()> {
+        let (mut state, _temp) = fixture_state()?;
+        for (browser, task) in [(11, "import:a"), (12, "import:b")] {
+            let ticket = (Role::Import, 4, browser + 100);
+            let mut snapshot = view(&["same.exe"]);
+            snapshot.ticket = ticket;
+            snapshot.browser = browser;
+            snapshot.step = Some(Step { task: task.into(), revision: 1 });
+            state.queue(ticket, None, false, Effect::Query, |_| Ok(Reply::Probed))?;
+            let pending = state.pending.get_mut(&ticket).unwrap();
+            pending.browser = browser;
+            pending.step = snapshot.step.clone();
+            state.snapshots.push_back(snapshot);
+        }
+        state.refresh_browser(Role::Import, 4, 11);
+        assert_eq!(state.snapshots.len(), 1);
+        assert_eq!(state.snapshots[0].browser, 12);
+        for _ in 0..2 {
+            let (ticket, reply) = state.rx.recv_timeout(Duration::from_secs(2))?;
+            assert_eq!(state.pending[&ticket].discard(&reply), ticket.2 == 111);
+        }
+        state.forget_import("import:a");
+        assert_eq!(state.snapshots.len(), 1);
+        state.forget_import("import:b");
+        assert!(state.snapshots.is_empty());
+        assert!(state.pending[&(Role::Import, 4, 112)].revoked);
+        Ok(())
+    }
+
+    #[test]
     fn retiring_either_browser_invalidates_even_queued_success() -> Result<()> {
         let (mut state, _temp) = fixture_state()?;
         for role in [Role::Files, Role::Import] {
             let ticket = (role, 3, 17);
             state.queue(ticket, None, false, Effect::Query, |_| {
-                Ok(Reply::Entries(DirectoryListing::default()))
+                Ok(empty_entries())
             })?;
             let (_, reply) = state.rx.recv_timeout(Duration::from_secs(2))?;
             assert!(reply.is_ok());
@@ -1027,6 +1196,191 @@ mod tests {
                 "{role:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and a disposable session"]
+    fn storage_actor_prepared_creation_must_still_have_an_active_editor_at_commit() -> Result<()> {
+        ensure!(crate::enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (signals, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(
+            crate::pages::fixture_paths(temp.path())?,
+            false,
+            signals,
+            updates,
+        )?;
+        std::os::unix::fs::symlink("/bin/cat", temp.path().join(Role::Files.program()))?;
+        core.ui.start(temp.path(), Role::Files, &Theme::default(), &Status::default())?;
+        let epoch = core.ui.epoch(Role::Files).unwrap();
+        core.focus.current = Some(crate::focus::Scene {
+            base: crate::focus::Target::ui(Role::Files, 1, "files".into()),
+            layer: None,
+        });
+        core.focus.confirmed = true;
+        for serial in 1..=4 {
+            let ticket = (Role::Files, epoch, serial);
+            core.file_action(epoch, FileActionCommand::Browser(Some(71)))?;
+            let request = creation::Request {
+                epoch,
+                generation: core.focus.epoch,
+                browser: 71,
+                request: None,
+            };
+            let info = wdeck_remote::save(&mut Vec::new(), ConnectionInfo {
+                endpoint: Endpoint {
+                    host: "fixture.invalid".into(),
+                    port: 445,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })?;
+            let key = info.key.clone();
+            let tx = core.network.tx.clone();
+            let (chosen, decision) = bounded(1);
+            let (released, wait) = bounded(1);
+            core.network.queue(ticket, None, false, Effect::Create(request), move |_| {
+                let (vote, approved) = bounded(1);
+                tx.send((ticket, Ok(Reply::Prepared(Box::new(info), vote)))).unwrap();
+                let outcome = approved.recv_timeout(Duration::from_secs(2)).unwrap();
+                chosen.send(outcome).unwrap();
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                outcome.map(|_| Reply::Published)
+            })?;
+            core.network.bind(ticket, 71, None);
+            let prepared = core.network.rx.recv_timeout(Duration::from_secs(2))?;
+            match serial {
+                1 => core.cancel_network_request(Role::Files, epoch, serial),
+                2 => core.file_action(epoch, FileActionCommand::Browser(Some(72)))?,
+                3 => core.focus.epoch += 1,
+                _ => {}
+            }
+            core.network_result(prepared);
+            let committed = serial == 4;
+            assert_eq!(decision.recv_timeout(Duration::from_secs(2))?.is_ok(), committed);
+            assert_eq!(core.network.items.iter().any(|i| i.key == key), committed);
+            assert!(core.network.writing());
+            // A second cancel cannot undo acceptance or end cleanup early.
+            core.cancel_network_request(Role::Files, epoch, serial);
+            assert!(core.network.writing());
+            released.send(())?;
+            let final_reply = core.network.rx.recv_timeout(Duration::from_secs(2))?;
+            core.network_result(final_reply);
+            assert!(!core.network.writing());
+            assert_eq!(load_connections(&core.db, |_| false)?, core.network.items);
+        }
+        assert_eq!(core.network.items.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and a disposable session"]
+    fn storage_actor_remote_selection_is_bound_to_tab_step_and_exact_login() -> Result<()> {
+        ensure!(crate::enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (signals, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(
+            crate::pages::fixture_paths(temp.path())?,
+            false,
+            signals,
+            updates,
+        )?;
+        let info = wdeck_remote::save(&mut Vec::new(), ConnectionInfo {
+            endpoint: Endpoint {
+                host: "fixture.invalid".into(),
+                port: 445,
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+        core.store_network(vec![info.clone()])?;
+        let mut source = RemoteSource { location: info.root(), directory: false };
+        source.location.parts.extend(["games".into(), "setup.exe".into()]);
+        let snapshot = |core: &Core, ticket, browser, step| {
+            let mut snapshot = view(&["setup.exe"]);
+            snapshot.path = info.root();
+            snapshot.path.parts.push("games".into());
+            snapshot.ticket = ticket;
+            snapshot.browser = browser;
+            snapshot.step = step;
+            snapshot.login = core.network.pool.access(&info).login_revision();
+            snapshot
+        };
+        let files = (Role::Files, 7, 44);
+        core.file_action(7, FileActionCommand::Browser(Some(11)))?;
+        let mut expired = snapshot(&core, files, 11, None);
+        expired.listed -= wdeck_remote::BROWSE_IDLE;
+        core.network.snapshots.push_back(expired);
+        assert!(core.select_network(files, 11, 100, source.clone()).is_err());
+        core.network.snapshots.clear();
+        let revoked = snapshot(&core, files, 11, None);
+        core.network.pool.disconnect(&info.key);
+        core.network.snapshots.push_back(revoked);
+        assert!(core.select_network(files, 11, 100, source.clone()).is_err());
+        core.network.snapshots.clear();
+        let latest = snapshot(&core, files, 11, None);
+        core.network.snapshots.push_back(latest);
+        assert!(core.select_network(files, 12, 100, source.clone()).is_err());
+        let created = core.select_network(files, 11, 100, source.clone())?;
+        assert!(core.select_network(files, 11, 100, source.clone()).is_err());
+        let [wdeck_workflow::Outcome::Show(first)] = created.as_slice() else {
+            anyhow::bail!("missing new import");
+        };
+        let added = core.workflow.add(&core.db)?;
+        let [wdeck_workflow::Outcome::Show(second)] = added.as_slice() else {
+            anyhow::bail!("missing second draft");
+        };
+        for (task, browser) in [(first, 81), (second, 82)] {
+            core.focus.current = Some(crate::focus::Scene {
+                base: crate::focus::Target::ui(Role::Import, 2, task.clone()),
+                layer: None,
+            });
+            let revision = core.workflow.page(task).unwrap().revision;
+            core.workflow.field(
+                &core.db,
+                task,
+                revision,
+                "pick-source",
+                String::new(),
+                |_, _, _| Ok(()),
+            )?;
+            core.bind_network_picker(8, browser);
+            let step = core.network_step(Role::Import, 8, browser)?;
+            let view = snapshot(&core, (Role::Import, 8, browser), browser, step);
+            core.network.snapshots.push_back(view);
+        }
+        assert!(core.select_network((Role::Import, 8, 81), 81, 101, source.clone()).is_err());
+        assert!(core.select_network((Role::Import, 8, 81), 82, 101, source.clone()).is_err());
+        let result = core.select_network((Role::Import, 8, 82), 82, 101, source.clone())?;
+        assert!(matches!(
+            result.as_slice(),
+            [wdeck_workflow::Outcome::Show(key)] if key == second
+        ));
+        assert!(core.workflow.picking_network_source(first));
+        assert!(!core.workflow.picking_network_source(second));
+        core.focus.current.as_mut().unwrap().base.task.clone_from(first);
+        // Local selection into the original picker ends just that step.
+        // A late remote result from the same browser must not replace it.
+        let local = PickedPath {
+            path: temp.path().join("local.exe"),
+            directory: false,
+            entry_hint: None,
+        };
+        core.workflow.select(&core.db, first, Pick::Source, local.clone())?;
+        assert_eq!(core.workflow.local_draft_source(first), Some(local.path.as_path()));
+        assert!(core.select_network((Role::Import, 8, 81), 81, 101, source).is_err());
+        assert_eq!(core.workflow.local_draft_source(first), Some(local.path.as_path()));
+        assert!(core.workflow.local_draft_source(second).is_none());
+        // A separate command from Files has new-work semantics for local data too.
+        let created = core.workflow.add_from(&core.db, local.clone())?;
+        let [wdeck_workflow::Outcome::Show(third)] = created.as_slice() else {
+            anyhow::bail!("missing local import");
+        };
+        assert!(third != first && third != second);
+        assert_eq!(core.workflow.local_draft_source(third), Some(local.path.as_path()));
         Ok(())
     }
 
@@ -1104,7 +1458,17 @@ mod tests {
             signals,
             updates,
         )?;
-        let save = |serial, from_import| NetworkCommand::Save {
+        std::os::unix::fs::symlink("/bin/cat", temp.path().join(Role::Files.program()))?;
+        core.ui.start(temp.path(), Role::Files, &Theme::default(), &Status::default())?;
+        let epoch = core.ui.epoch(Role::Files).unwrap();
+        core.focus.current = Some(crate::focus::Scene {
+            base: crate::focus::Target::ui(Role::Files, 1, "files".into()),
+            layer: None,
+        });
+        core.focus.confirmed = true;
+        core.file_action(epoch, FileActionCommand::Browser(Some(77)))?;
+        let save = |serial, from_import: bool| NetworkCommand::Save {
+            browser: 77,
             serial,
             info: ConnectionInfo {
                 label: format!("Local {serial}"),
@@ -1116,39 +1480,48 @@ mod tests {
                 ..Default::default()
             },
             login: None,
-            from_import,
+            request: from_import.then_some(1),
         };
-        core.network_request(Role::Files, 1, save(1, true))?;
+        core.network_request(Role::Files, epoch, save(1, true))?;
         assert!(
             core.network.items.is_empty(),
             "expired picker created a connection"
         );
-        core.network.add = Some((99, uuid::Uuid::new_v4(), true));
-        core.network_request(Role::Files, 1, save(1, true))?;
+        core.network.calls.orphan(epoch, 77);
+        core.network_request(Role::Files, epoch, save(1, true))?;
         assert!(
             core.network.items.is_empty(),
             "lost requester created a connection"
         );
-        core.network_request(Role::Files, 1, save(2, false))?;
-        core.network_request(Role::Files, 1, save(3, false))?;
+        core.network.forget_ui(Role::Import);
+        core.network_request(Role::Files, epoch, save(2, false))?;
+        core.network_request(Role::Files, epoch, save(3, false))?;
         assert_eq!(core.network.items.len(), 2);
         let first = core.network.items[0].root();
         let second = core.network.items[1].root();
         for (serial, path) in [(4, first.clone()), (5, second.clone())] {
             core.network.snapshots.push_back(Snapshot {
-                import: Some("import:fixture".into()),
                 ticket: (Role::Import, 2, serial),
+                browser: serial,
+                step: None,
+                listed: Instant::now(),
+                last_selection: 0,
+                login: fixture_login(),
                 path,
                 listing: DirectoryListing::default(),
             });
         }
-        let ticket = (Role::Files, 1, 6);
+        let ticket = (Role::Files, epoch, 6);
         core.network
             .queue(ticket, Some(first.clone()), false, Effect::Query, |_| {
-                Ok(Reply::Entries(DirectoryListing::default()))
+                Ok(empty_entries())
             })?;
         let (_, result) = core.network.rx.recv_timeout(Duration::from_secs(2))?;
-        core.network_request(Role::Files, 1, NetworkCommand::Disconnect(first))?;
+        core.network_request(
+            Role::Files,
+            epoch,
+            NetworkCommand::Disconnect { browser: 77, path: first },
+        )?;
         assert!(core.network.pending[&ticket].discard(&result));
         assert_eq!(core.network.snapshots.len(), 1);
         assert_eq!(core.network.snapshots[0].path, second);
@@ -1158,12 +1531,13 @@ mod tests {
         edited.endpoint.host = "changed.invalid".into();
         core.network_request(
             Role::Files,
-            1,
+            epoch,
             NetworkCommand::Save {
                 serial: 7,
                 info: edited,
                 login: None,
-                from_import: false,
+                browser: 77,
+                request: None,
             },
         )?;
         core.network.forget_ui(Role::Files);
@@ -1197,15 +1571,19 @@ mod tests {
 
         let old_read = (Role::Files, 1, 1);
         state.queue(old_read, Some(first.root()), false, Effect::Query, |_| {
-            Ok(Reply::Entries(DirectoryListing::default()))
+            Ok(empty_entries())
         })?;
         assert!(!state.writing());
         let (ticket, old_reply) = state.rx.recv_timeout(Duration::from_secs(1))?;
         assert_eq!(ticket, old_read);
         assert!(old_reply.is_ok());
         state.snapshots.push_back(Snapshot {
-            import: None,
             ticket: (Role::Files, 1, 0),
+            browser: 1,
+            step: None,
+            listed: Instant::now(),
+            last_selection: 0,
+            login: fixture_login(),
             path: first.root(),
             listing: DirectoryListing::default(),
         });
@@ -1242,17 +1620,21 @@ mod tests {
         let read = (Role::Import, 2, 1);
         state.available(&second.root())?;
         state.queue(read, Some(second.root()), false, Effect::Query, |_| {
-            Ok(Reply::Entries(DirectoryListing::default()))
+            Ok(empty_entries())
         })?;
         let (ticket, reply) = state.rx.recv_timeout(Duration::from_secs(1))?;
         assert_eq!(ticket, read);
-        let Reply::Entries(listing) = reply? else {
+        let Reply::Entries(listing, login) = reply? else {
             anyhow::bail!("missing directory reply");
         };
         state.pending.remove(&read);
         state.snapshots.push_back(Snapshot {
-            import: None,
             ticket,
+            browser: 2,
+            step: None,
+            listed: Instant::now(),
+            last_selection: 0,
+            login,
             path: second.root(),
             listing,
         });
@@ -1396,16 +1778,16 @@ mod tests {
             let ticket = (Role::Import, 7, serial);
             let mut snapshot = view(&["same.exe"]);
             snapshot.ticket = ticket;
-            snapshot.import = Some(key.into());
+            snapshot.step = Some(Step { task: key.into(), revision: 1 });
             state.snapshots.push_back(snapshot);
             state.queue(ticket, None, false, Effect::Query, |_| {
                 Ok(Reply::Entries(DirectoryListing::default()))
             })?;
-            state.pending.get_mut(&ticket).unwrap().import = Some(key.into());
+            state.bind(ticket, serial, Some(Step { task: key.into(), revision: 1 }));
         }
         state.forget_import("import:a");
         assert_eq!(state.snapshots.len(), 1);
-        assert_eq!(state.snapshots[0].import.as_deref(), Some("import:b"));
+        assert_eq!(state.snapshots[0].step.as_ref().map(|step| step.task.as_str()), Some("import:b"));
         for _ in 0..2 {
             let (ticket, reply) = state.rx.recv_timeout(Duration::from_secs(2))?;
             assert_eq!(state.pending[&ticket].discard(&reply), ticket.2 == 1);
@@ -1416,14 +1798,16 @@ mod tests {
     #[test]
     fn forgetting_a_login_discards_even_an_already_queued_success() {
         let mut request = Pending {
-            import: None,
+            browser: 1,
+            step: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
             location: Some(view(&[]).path),
             discovering: false,
             effect: Effect::Query,
             revoked: false,
         };
-        let success = Ok(Reply::Entries(DirectoryListing::default()));
+        let success = Ok(empty_entries());
         request.cancel.store(true, Ordering::Release);
         assert!(!request.discard(&success));
         assert!(request.discard(&Err(NetworkError::Timeout)));
@@ -1433,8 +1817,12 @@ mod tests {
 
     fn view(names: &[&str]) -> Snapshot {
         Snapshot {
-            import: None,
             ticket: (Role::Files, 1, 1),
+            browser: 1,
+            step: None,
+            login: fixture_login(),
+            listed: Instant::now(),
+            last_selection: 0,
             path: RemotePath {
                 key: "fixture".into(),
                 revision: 2,

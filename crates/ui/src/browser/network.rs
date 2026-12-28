@@ -31,7 +31,10 @@ pub(super) struct Network {
     menu: Option<ConnectionInfo>,
     scope: Vec<RemoteSource>,
     error: String,
-    from_import: bool,
+    pub(super) browser: u64,
+    pub(super) selecting: Option<u64>,
+    requested: Option<u64>,
+    delegation: Option<u64>,
     checkpoints: Vec<(usize, String, String)>,
 }
 struct PlainConfirmation {
@@ -41,7 +44,7 @@ struct PlainConfirmation {
 }
 
 const PAGE: usize = 256;
-fn send(c: &mut Context, cmd: NetworkCommand) {
+pub(super) fn send(c: &mut Context, cmd: NetworkCommand) {
     c.send(Command::Network(Box::new(cmd)))
 }
 fn action(key: &str, label: &str) -> Field {
@@ -120,10 +123,7 @@ impl Network {
         if matches!(self.pending, Some((_, NetworkQuery::Probe { .. }))) {
             self.cancel(c);
         }
-        if let Some(serial) = self
-            .saving
-            .filter(|_| self.edit.as_ref().is_some_and(|edit| edit.plain_temporary))
-        {
+        if let Some(serial) = self.saving {
             send(c, NetworkCommand::Cancel(serial));
         }
         if self
@@ -136,14 +136,14 @@ impl Network {
     }
     pub fn close(&mut self, c: &mut Context) {
         self.reset(c);
-        if self.take_add() {
-            send(c, NetworkCommand::CancelAdd);
+        if let Some(request) = self.delegation.take() {
+            send(c, NetworkCommand::CancelAdd { browser: self.browser, request });
         }
     }
     pub fn take_add(&mut self) -> bool {
-        std::mem::take(&mut self.from_import)
+        self.delegation.take().is_some()
     }
-    fn save(&mut self, c: &mut Context, info: ConnectionInfo, from_import: bool) {
+    fn save(&mut self, c: &mut Context, info: ConnectionInfo) {
         if self.saving.is_none() {
             let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
             self.saving = Some(serial);
@@ -153,12 +153,22 @@ impl Network {
                     serial,
                     login: self.edit.as_ref().and_then(Editor::login),
                     info,
-                    from_import,
+                    browser: self.browser,
+                    request: self.delegation,
                 },
             );
         }
     }
     fn reset(&mut self, c: &mut Context) {
+        if self.snapshot != 0 {
+            send(c, NetworkCommand::Release { browser: self.browser, snapshot: self.snapshot });
+        }
+        if let Some((snapshot, NetworkQuery::List(_) | NetworkQuery::Authenticate { .. })) =
+            &self.pending
+        {
+            send(c, NetworkCommand::Release { browser: self.browser, snapshot: *snapshot });
+        }
+        self.selecting = None;
         if let Some(serial) = self.saving.take() {
             send(c, NetworkCommand::Cancel(serial));
         }
@@ -324,10 +334,12 @@ impl Network {
         self.cancel(c);
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         self.error.clear();
+        self.selecting = None;
         self.pending = Some((serial, query.clone()));
         send(
             c,
             NetworkCommand::Query {
+                browser: self.browser,
                 serial,
                 query,
                 password,
@@ -443,6 +455,18 @@ impl Network {
         self.current(path)
             .is_some_and(|item| item.info.can_import(path))
     }
+    fn submit_source(&mut self, c: &mut Context, source: RemoteSource) {
+        if self.selecting.is_none() && self.snapshot != 0 {
+            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+            self.selecting = Some(serial);
+            send(c, NetworkCommand::Select {
+                browser: self.browser,
+                serial,
+                snapshot: self.snapshot,
+                source,
+            });
+        }
+    }
     fn select(&mut self, c: &mut Context) {
         let Some(source) = self.chosen().filter(|s| self.can_import(&s.location)) else {
             return;
@@ -453,13 +477,7 @@ impl Network {
             .last()
             .is_some_and(|name| needs_scope(Path::new(name), source.directory))
         {
-            send(
-                c,
-                NetworkCommand::Select {
-                    snapshot: self.snapshot,
-                    source,
-                },
-            );
+            self.submit_source(c, source);
             return;
         }
         let mut page = import_scope("network-menu");
@@ -618,15 +636,23 @@ impl Network {
                     self.error.clear();
                 }
             }
-            NetworkEvent::Add if visible => {
-                self.from_import = true;
-                self.add(c);
+            NetworkEvent::Add { request, browser }
+                if !picker && *browser == self.browser && self.delegation.is_none() =>
+            {
+                self.delegation = Some(*request);
+                if visible && c.active {
+                    self.add(c);
+                } else {
+                    self.reset(c);
+                    self.active = true;
+                    self.add = Some(AddPage::default());
+                }
             }
             NetworkEvent::Saved { serial, result } if self.saving == Some(*serial) => {
                 self.saving = None;
                 match result {
                     Ok(id) => {
-                        self.from_import = false;
+                        self.delegation = None;
                         self.reset(c);
                         self.active = true;
                         self.rebuild(picker);
@@ -639,13 +665,42 @@ impl Network {
                     Err(error) => self.error = error.message().into(),
                 }
             }
-            NetworkEvent::AddFinished(Some(id)) if picker => {
-                self.open(c, "net", true, false);
-                self.panel.locate(&format!("net.{id}"));
+            NetworkEvent::AddFinished { request, browser, serial, result }
+                if picker && *browser == self.browser =>
+            {
+                if *request != 0 {
+                    send(c, NetworkCommand::AckAdd { browser: self.browser, request: *request });
+                }
+                if self.requested != Some(*serial) {
+                    return;
+                }
+                self.requested = None;
+                match result {
+                    Ok(id) => {
+                        self.open(c, "net", true, false);
+                        self.panel.locate(&format!("net.{id}"));
+                        return;
+                    }
+                    Err(NetworkError::Cancelled) => return,
+                    Err(error) => self.error = error.message().into(),
+                }
             }
-            NetworkEvent::Error(text) if visible => {
-                self.error = text.clone();
-                c.message(text)
+            NetworkEvent::Selected { browser, serial, result }
+                if *browser == self.browser && self.selecting == Some(*serial) =>
+            {
+                self.selecting = None;
+                if let Err(error) = result {
+                    self.error = error.message().into();
+                    if visible {
+                        c.message(error.message());
+                    }
+                }
+            }
+            NetworkEvent::Error { browser, error } if *browser == self.browser => {
+                self.error = error.message().into();
+                if visible {
+                    c.message(error.message());
+                }
             }
             NetworkEvent::Discovered { serial, result } => {
                 if !self.discovery_result(*serial, result) {
@@ -725,13 +780,7 @@ impl Network {
             .and_then(|n| n.parse::<usize>().ok())
         {
             if let Some(s) = self.scope.get(i) {
-                send(
-                    c,
-                    NetworkCommand::Select {
-                        snapshot: self.snapshot,
-                        source: s.clone(),
-                    },
-                )
+                self.submit_source(c, s.clone());
             }
             self.scope.clear();
             return;
@@ -793,9 +842,15 @@ impl Network {
                     "edit" | "duplicate" => self.edit(c, info, k == "duplicate"),
                     "toggle" => {
                         info.pinned = !info.pinned;
-                        self.save(c, info, false);
+                        self.save(c, info);
                     }
-                    "disconnect" => send(c, NetworkCommand::Disconnect(info.root())),
+                    "disconnect" => send(
+                        c,
+                        NetworkCommand::Disconnect {
+                            browser: self.browser,
+                            path: info.root(),
+                        },
+                    ),
                     "remove" => {
                         let page = Page::new("forget", "移除此连接？")
                             .style(Style::Confirm)
@@ -805,7 +860,13 @@ impl Network {
                             Field::new("forget", "移除").confirm(Emphasis::Danger),
                         ]));
                     }
-                    "forget" => send(c, NetworkCommand::Remove(info.root())),
+                    "forget" => send(
+                        c,
+                        NetworkCommand::Remove {
+                            browser: self.browser,
+                            path: info.root(),
+                        },
+                    ),
                     _ => {}
                 }
             }
@@ -819,7 +880,7 @@ impl Network {
                 Ok(info) if info.endpoint.requires_confirmation() => {
                     self.confirm_plain_ftp(c, nav, info);
                 }
-                Ok(info) if nav == Nav::Y => self.save(c, info, self.from_import),
+                Ok(info) if nav == Nav::Y => self.save(c, info),
                 Ok(info) => {
                     let configuration = (!info.key.is_empty()).then(|| info.root());
                     self.probe(c, info.endpoint, configuration);
@@ -1029,7 +1090,10 @@ impl Network {
             Nav::A if key.starts_with("issue-") => self.change(c, &key, "", picker),
             Nav::A if key == "new" => {
                 if picker {
-                    send(c, NetworkCommand::Add)
+                    let serial = *self
+                        .requested
+                        .get_or_insert_with(|| SERIAL.fetch_add(1, Ordering::Relaxed));
+                    send(c, NetworkCommand::Add { browser: self.browser, serial })
                 } else {
                     self.add(c);
                 }

@@ -255,6 +255,10 @@ impl FileTasks {
         self.wire = None;
     }
 
+    pub(super) fn network_browser(&self, epoch: u64, browser: u64) -> bool {
+        browser != 0 && self.browser == Some((epoch, browser))
+    }
+
     pub(super) fn browsing(&mut self, epoch: u64, request: &BrowseRequest) -> bool {
         if self.browser != Some((epoch, request.browser)) || request.file.is_some() {
             return false;

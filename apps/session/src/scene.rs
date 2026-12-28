@@ -1806,7 +1806,6 @@ impl Core {
             Some(Role::Files) => {
                 self.ui
                     .emit(Role::Files, Event::FileAction(FileActionEvent::Available));
-                self.network_add_page();
                 self.show_file_requests();
             }
             Some(Role::Shell) if expanding => {

@@ -22,6 +22,8 @@ use wdeck_protocol::{
     RemotePath,
 };
 pub type Result<T> = std::result::Result<T, NetworkError>;
+/// Cached readers and selection proofs have the same maximum idle window.
+pub const BROWSE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_LIST: usize = 32_768;
 const CHUNK: usize = 256 * 1024;
 pub fn check_name(name: &str) -> Result<()> {

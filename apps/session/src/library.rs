@@ -1703,6 +1703,9 @@ impl Core {
                     }
                 }
                 Outcome::OpenPicker(purpose, path) => {
+                    if let Some(task) = self.owner_task() {
+                        self.network.forget_import(&task);
+                    }
                     self.ui.emit(Role::Import, Event::Pick { purpose, path })
                 }
                 Outcome::Published(_) => self.reload()?,

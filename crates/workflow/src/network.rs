@@ -76,6 +76,12 @@ impl Workflow {
     pub fn picking_network_source(&self, key: &str) -> bool {
         self.is_draft(key) && self.pickers.get(key) == Some(&Pick::Source)
     }
+    /// A picker can outlive a foreground handoff, but not a changed draft.
+    pub fn network_source_revision(&self, key: &str) -> Option<u64> {
+        self.picking_network_source(key)
+            .then(|| self.tasks[key].revision)
+    }
+
     pub fn network_source(
         &mut self,
         db: &Connection,

@@ -399,6 +399,13 @@ impl Core {
         Ok(true)
     }
 
+    pub(super) fn network_tab_active(&self, request: u64, epoch: u64, browser: u64) -> bool {
+        self.file_requests.entries.iter().any(|entry| {
+            entry.step == Step::Network(request)
+                && self.file_requests.accepts(entry.id, epoch, browser)
+        })
+    }
+
     pub(super) fn retire_network_tab(&mut self, request: u64) {
         if let Some(id) = self.file_requests.entries.iter().find(|entry| entry.step == Step::Network(request)).map(|entry| entry.id) {
             self.retire_file_request(id);

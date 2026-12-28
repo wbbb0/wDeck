@@ -1190,9 +1190,13 @@ impl Runtime {
             }
             return;
         }
+        let mut y_press = None;
         if let Action::Footer(action, context) = event {
             if context != self.c.w.get_footer_context() {
                 return;
+            }
+            if action == "Y" {
+                y_press = Some(input::YPress::Footer);
             }
             event = Action::Custom(action);
         }
@@ -1749,15 +1753,14 @@ impl Runtime {
         );
         // Only a distinct physical shortcut may bypass the new-dialog guard.
         // Pointer callbacks and A on a focused button also resolve to Y later.
-        let fresh_y = match event {
-            Action::Nav(Nav::Y) => panel::fresh_y(&mut c.last_y, Instant::now()),
-            Action::Nav(Nav::A | Nav::B | Nav::X) => {
-                c.last_y = None;
-                false
+        match event {
+            Action::Nav(Nav::Y) if panel::fresh_y(&mut c.last_y, Instant::now()) => {
+                y_press = Some(input::YPress::FreshShortcut);
             }
-            _ => false,
-        };
-        if let Some(ev) = c.filter(event, fresh_y) {
+            Action::Nav(Nav::A | Nav::B | Nav::X) => c.last_y = None,
+            _ => {}
+        }
+        if let Some(ev) = c.filter(event, y_press) {
             self.app.handle(c, ev);
         }
         if c.active

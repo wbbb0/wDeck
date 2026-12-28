@@ -128,10 +128,12 @@ export component Sidebar inherits Rectangle {
         property <SheetData> grid:expanded ? root.previous-control : root.data;
         property <float> amount:expanded ? 1 : 0;
         animate amount {duration:panel.grid.style=="controlcenter" ? Palette.smooth : 0ms;easing:ease-out;}
-        // The dismiss target sits below the entire panel. During expansion
-        // the outgoing cards must not turn into an outside tap.
-        if panel.expanded && panel.amount<1 : TouchArea {
+        property <bool> collapsing:!panel.expanded && panel.amount>0 && root.previous-control.style=="controldetail";
+        // Keep moving cards and the dismiss target below them out of the
+        // pointer route. Controller navigation can still reverse the motion.
+        if panel.collapsing || (panel.expanded && panel.amount<1) : TouchArea {
             x:content.x;y:content.y;width:content.width;height:content.height;
+            scroll-event(e)=>{return accept;}
         }
         if panel.expanded && panel.amount<1 && panel.grid.style=="controlcenter" : Sheet {
             x:content.x;y:content.y;width:content.width;height:content.height;
@@ -145,11 +147,11 @@ export component Sidebar inherits Rectangle {
             visible:!root.modal || root.backed-dialog;
             external-focus:true;
             focus-active:panel.focus-active && !root.on-rail;
-            interactive:panel.interactive;input-context:root.input-context;
+            interactive:panel.interactive && !panel.collapsing;input-context:root.input-context;
             compact:true; data:root.data;pan(phase,dy)=>{root.pan(phase,dy);} click(id)=>{root.click(id);} menu(id)=>{root.menu(id);}
             details(id)=>{root.details(id);}
             amount(id,n)=>{root.amount(id,n);} outside=>{root.outside();} wheel(n)=>{root.wheel(n);}}
-        if !panel.expanded && panel.amount>0 && root.previous-control.style=="controldetail" : Sheet {
+        if panel.collapsing : Sheet {
             x:content.x;y:content.y;width:content.width;height:content.height;
             compact:true;interactive:false;focus-active:false;
             data:root.previous-control;control-grid:panel.grid;expansion:panel.amount;

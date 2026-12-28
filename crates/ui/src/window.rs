@@ -11,6 +11,13 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
+fn sample_grid(w: &Deck) {
+    // Clear the last interactive sample on the first covered or hidden frame.
+    if w.get_game_grid_active() || w.get_painted_library().valid {
+        w.set_painted_library(w.invoke_library_view());
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Contacts {
     list: std::cell::Cell<Option<u64>>,
@@ -260,9 +267,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
                 }
                 // Input can advance Slint's animation clock before the next
                 // draw. Retain the transforms that produced this frame.
-                if role == Role::Home {
-                    rt.c.w.set_painted_library(rt.c.w.invoke_library_view());
-                }
+                sample_grid(&rt.c.w);
                 if rt.c.fling.is_some() {
                     rt.c.schedule_scroll(Duration::ZERO);
                 }
@@ -294,13 +299,13 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     });
     // Winit's software renderer has no AfterRendering notifier. It draws
     // synchronously on RedrawRequested, before processing any further input.
-    let capture_on_redraw = role == Role::Home && notifier.is_err();
+    let capture_on_redraw = notifier.is_err();
     let notices_on_redraw = role.is_layer() && notifier.is_err();
     let weak = w.as_weak();
     w.window().on_winit_window_event(move |_, event| {
         if capture_on_redraw && matches!(event, WindowEvent::RedrawRequested) {
             if let Some(w) = weak.upgrade() {
-                w.set_painted_library(w.invoke_library_view());
+                sample_grid(&w);
             }
         }
         if notices_on_redraw && matches!(event, WindowEvent::RedrawRequested) {

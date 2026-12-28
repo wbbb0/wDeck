@@ -5,6 +5,7 @@ pub mod browser;
 mod capacity;
 mod device_map;
 mod frame;
+pub mod game_grid;
 mod hud;
 mod images;
 mod import_context;

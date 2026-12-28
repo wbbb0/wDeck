@@ -1,6 +1,7 @@
 import {Palette, Label, Cover, Glyph, EntryBounds} from "theme.slint";
 import {ScrollViewport, ScrollSurface} from "scroll.slint";
-import {FocusRing} from "focus.slint";
+import {GameGrid, GridViewport, Tile} from "game-grid.slint";
+export {Tile}
 import {Pill} from "chrome.slint";
 
 // One full-window canvas for artwork, including the area behind both bars.
@@ -34,67 +35,6 @@ export component LibraryBackdrop inherits Rectangle {
 
 }
 
-export component Tile inherits Rectangle {
-    in property <Cover> data;
-    in property <float> details-opacity:1;
-    private property <bool> has-status:root.data.running || root.data.starting || root.data.paused;
-    private property <bool> status-icon:root.data.paused || root.data.starting;
-    private property <bool> has-badge:root.data.favorite || root.has-status;
-    border-radius:11*Palette.u;
-    Rectangle {border-radius:parent.border-radius;clip:true;background:Palette.paper;
-        if root.data.pix.width > 0 : Image {x:0px;y:0px;width:parent.width;height:parent.height;source:root.data.pix;image-fit:cover;}
-        if root.data.pix.width == 0 : Rectangle {
-            background:@linear-gradient(138deg,Palette.raised 0%,Palette.paper 95%);
-            if root.data.icon.width > 0 : Image {
-                x:parent.width * 0.18; y:parent.height * 0.20;
-                width:parent.width * 0.64; height:parent.height * 0.40;
-                source:root.data.icon; image-fit:contain;
-            }
-            Label {x:12*Palette.u;width:parent.width - self.x*2;
-                y:root.data.icon.width > 0 ? parent.height * 0.62 : (root.has-badge ? 34 : 11)*Palette.u;
-                height:max(0px,parent.height - self.y - 35*Palette.u);
-                opacity:root.details-opacity;
-                wrap:word-wrap; font-size:16*Palette.u; font-weight:750; text:root.data.title;vertical-alignment:top;}
-            if root.data.platform == "" : Label {x:12*Palette.u;width:parent.width - self.x*2; y:parent.height - 34*Palette.u;height:24*Palette.u;
-                opacity:root.details-opacity;
-                font-size:12*Palette.u; color:Palette.subtle; text:root.data.detail;}
-        }
-        if root.data.platform != "" : Rectangle {
-            private property <bool> compact: root.width < 90*Palette.u;
-            x:(compact ? 4 : 6)*Palette.u; y:parent.height - self.height - self.x;
-            width:min(parent.width - 2*self.x, platform-name.preferred-width + (compact ? 8 : 16)*Palette.u);
-            height:(compact ? 18 : 22)*Palette.u; border-radius:8*Palette.u; background:#000b;
-            opacity:root.details-opacity;
-            platform-name := Label {
-                x:(parent.compact ? 4 : 8)*Palette.u; width:parent.width - 2*self.x; height:parent.height;
-                text:root.data.platform; color:#fff; font-size:(parent.compact ? 10.5 : 12)*Palette.u; font-weight:650;
-            }
-        }
-        if root.has-badge : Rectangle {
-            x:6*Palette.u; y:self.x; height:22*Palette.u; width:(root.data.favorite && root.has-status ? 49 : 24)*Palette.u;
-            background:#000b; border-radius:9*Palette.u;opacity:root.details-opacity;
-            if root.data.favorite || (root.data.running && !root.status-icon) : Label {
-                x:root.status-icon ? 4*Palette.u : 0px;
-                width:root.status-icon ? 24*Palette.u : parent.width;height:parent.height;
-                text:(root.data.favorite ? "★" : "") + (root.data.running && !root.status-icon ? " ▶" : ""); color:#fff;
-                font-size:13*Palette.u;horizontal-alignment:center;
-            }
-            if root.data.starting && !root.data.paused : Rectangle {
-                x:parent.width - 19*Palette.u;y:(parent.height - self.height)/2;width:14*Palette.u;height:4*Palette.u;
-                accessible-role:text;accessible-label:"正在启动";
-                for i in 3 : Rectangle {
-                    x:i*5*Palette.u;width:4*Palette.u;height:self.width;border-radius:self.width/2;background:white;
-                }
-            }
-            if root.data.paused : Rectangle {
-                x:parent.width - 16*Palette.u;y:(parent.height - self.height)/2;width:8*Palette.u;height:10*Palette.u;
-                accessible-role:text;accessible-label:"已暂停";
-                Rectangle {x:0px;width:3*Palette.u;height:parent.height;border-radius:1px;background:white;}
-                Rectangle {x:5*Palette.u;width:3*Palette.u;height:parent.height;border-radius:1px;background:white;}
-            }
-        }
-    }
-}
 // Both the library and the import preview use this presentation. Only
 // the library binds actions and gives the two buttons input authority.
 export component FeaturedHero inherits Rectangle {
@@ -168,9 +108,8 @@ export component FeaturedHero inherits Rectangle {
 // screen together, independently of which one owns keyboard focus.
 export struct LibraryView {
     valid: bool, favorites: bool, input-context: int,
-    width: float, height: float, pitch: float, line: float, tw: float, th: float,
+    grid: GridViewport,
     featured-x: float, featured-y: float, featured-first: int, featured-count: int,
-    grid-x: float, grid-y: float, grid-clip: float, grid-first: int, grid-count: int,
 }
 
 export component Library inherits Rectangle {
@@ -213,52 +152,38 @@ export component Library inherits Rectangle {
     callback gesture(string,float,float);
     callback wheel(float,float);
     clip:true;
-    property <length> side:36*Palette.u;
-    property <length> gap:16*Palette.u;
-    property <length> pitch:(self.width - side*2 + gap)/max(1,columns);
-    property <length> tw:pitch - gap;
-    property <length> th:min(tw*1.48,self.height*0.346);
-    property <length> line: th + gap;
+    property <length> side:all.side;
+    property <length> pitch:all.pitch;
+    property <length> tw:all.tw;
+    property <length> th:all.th;
     property <length> travel: self.height;
     property <length> y-offset: travel*displacement;
     animate y-offset {duration: root.dragging || !root.visible ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
-    pure function card-x(index: int, featured: bool, outline: bool) -> length {
-        return self.side + (featured ? index : mod(index,max(1,self.columns)))*self.pitch - (outline ? 4*Palette.u : 0px);
+    pure function strip-x(index:int, outline:bool) -> length {
+        return self.side + index*self.pitch - (outline ? 4*Palette.u : 0px);
     }
-    private property <float> grid-inset: 69;
-    // Combine logical insets before scaling so the outline and its viewport
-    // keep their original subpixel alignment on fractional display scales.
-    pure function card-y(index: int, featured: bool, outline: bool) -> length {
-        return (featured ? (outline ? featured-view.y : 0px) + 8*Palette.u
-            : ((outline ? self.grid-inset : 0) + 5)*Palette.u + floor(index/max(1,self.columns))*self.line)
-            - (outline ? 4*Palette.u : 0px);
+    pure function strip-y(outline:bool) -> length {
+        return (outline ? featured-view.y : 0px) + 8*Palette.u - (outline ? 4*Palette.u : 0px);
     }
     public pure function entry(index: int, featured: bool, settled: bool) -> EntryBounds {
+        if !featured {return all.entry(index,settled);}
         let offset-x = settled ? self.pitch*self.shift : featured-view.offset-x;
-        let offset-y = settled ? self.line*self.scroll : grid-view.offset-y;
         let displacement = settled ? self.travel*self.displacement : self.y-offset;
-        let grid-top = (self.have-featured ? self.travel - displacement : 0px) + grid-view.y;
-        let x = self.card-x(index,featured,false) - (featured ? offset-x : 0px);
-        let y = featured ? featured-view.y + self.card-y(index,true,false) - displacement
-            : grid-top + self.card-y(index,false,false) - offset-y;
-        return { x:x, y:y, width:self.tw, height:self.th,
-            visible:y>=max(0px,featured ? 0px : grid-top) && y+self.th<=self.height };
+        let y = featured-view.y + self.strip-y(false) - displacement;
+        return { x:self.strip-x(index,false) - offset-x, y:y, width:self.tw, height:self.th,
+            visible:y>=0px && y+self.th<=self.height };
     }
     public pure function viewport() -> LibraryView {
         // Reading an empty pane's lazy offsets would animate the first
         // catalog from the empty grid to the featured row.
         if !self.visible || !self.interactive || self.count==0 {return {valid:false};}
         let strip = self.entry(0,true,false);
-        let grid = self.entry(0,false,false);
         return {
             valid:true, favorites:self.favorites, input-context:self.input-context,
-            width:self.width/Palette.u, height:self.height/Palette.u,
-            pitch:self.pitch/Palette.u, line:self.line/Palette.u, tw:self.tw/Palette.u, th:self.th/Palette.u,
+            grid:all.viewport(),
             featured-x:strip.x/Palette.u, featured-y:strip.y/Palette.u,
             featured-first:self.featured.length>0 ? self.featured[0].index : 0,
             featured-count:self.have-featured ? self.featured.length : 0,
-            grid-x:grid.x/Palette.u, grid-y:grid.y/Palette.u, grid-clip:(all.y + grid-view.y)/Palette.u,
-            grid-first:self.grid-first, grid-count:self.grid.length,
         };
     }
     featured-pane:=Rectangle {
@@ -275,25 +200,42 @@ export component Library inherits Rectangle {
             x:0px;y:stage.height;width:root.width;height:root.th + 16*Palette.u;
             left:root.pitch*root.shift;direct:root.dragging || !root.visible;
             for item in root.featured : Tile {
-                x:root.card-x(item.index,true,false);
-                y:root.card-y(item.index,true,false);width:root.tw;height:root.th;data:item;
+                x:root.strip-x(item.index,false);
+                y:root.strip-y(false);width:root.tw;height:root.th;data:item;
                 visible:root.featured-launch-source=="" || item.id!=root.featured-launch-source;
             }
 
         }
     }
-    all:=Rectangle {
-        y:root.have-featured ? root.travel - root.y-offset : 0px; height:root.height; width:root.width;clip:true;
-        grid-view:=ScrollViewport {y:root.grid-inset*Palette.u;width:parent.width;height:parent.height - self.y;top:root.line*root.scroll;direct:root.dragging || !root.visible;
-            for item in root.grid : Tile {
-                x:root.card-x(item.index,false,false);
-                y:root.card-y(item.index,false,false);
-                width:root.tw; height:root.th;
-                data:item;
-                visible:root.grid-launch-source=="" || item.id!=root.grid-launch-source;
-            }
-
-        }
+    ScrollSurface {
+        surface:"library";y:root.have-featured ? featured-view.y - root.y-offset : 0px;
+        raw:true;origin-y:self.y;width:root.width;height:root.height - featured-view.y;
+        enabled:root.interactive && root.have-featured;input-context:root.input-context;
+        gesture(op,px,py)=>{root.gesture(op,px,py);}
+        wheel(dx,dy)=>{root.wheel(dx,dy);}
+    }
+    private property <length> hero-x: self.hero-focus=="play" ? stage.play-x
+        : self.hero-focus=="stop" ? stage.stop-x : stage.more-x;
+    private property <length> hero-width: self.hero-focus=="play" ? stage.play-width
+        : self.hero-focus=="stop" ? stage.stop-width : stage.more-width;
+    all:=GameGrid {
+        x:0px;y:0px;width:root.width;height:root.height;
+        pane-y:root.have-featured ? root.travel - root.y-offset : 0px;
+        settled-y:root.have-featured ? root.travel - root.travel*root.displacement : 0px;
+        shown:root.visible;items:root.grid;count:root.count;first:root.grid-first;
+        columns:root.columns;current:root.current;scroll:root.scroll;dragging:root.dragging;
+        interactive:root.interactive;input-context:root.input-context;launch-source:root.grid-launch-source;
+        gesture(op,px,py)=>{root.gesture(op,px,py);}
+        wheel(dx,dy)=>{root.wheel(dx,dy);}
+        focus-active:root.focus-active;
+        focus-direct:root.focus-direct || root.y-offset!=root.travel*root.displacement;
+        focus-target:root.top ? {
+            shift-x:-featured-view.offset-x,shift-y:-root.y-offset,pill:root.hero-focus!="",
+            x:root.hero-focus!="" ? root.hero-x + featured-view.offset-x - 4*Palette.u : root.strip-x(root.featured-index,true),
+            y:root.hero-focus!="" ? stage.play-y - 4*Palette.u : root.strip-y(true),
+            width:(root.hero-focus!="" ? root.hero-width : root.tw) + 8*Palette.u,
+            height:(root.hero-focus!="" ? stage.play-height : root.th) + 8*Palette.u,
+        } : self.card-focus;
         Label {x:root.side; y:0px;width:max(0px,row.x - root.side - 8*Palette.u); height:68*Palette.u; font-weight:750;font-size:19*Palette.u;
             text:(root.favorites ? "收藏" : "全部游戏") + "   " + root.count + (root.query=="" ? "" : "    “" + root.query + "”");}
         row:=HorizontalLayout {x:parent.width - root.side - self.width; y:12*Palette.u;spacing:9*Palette.u;
@@ -309,35 +251,5 @@ export component Library inherits Rectangle {
             Label {text:root.condition ? "没有符合条件的游戏" : root.favorites ? "还没有收藏" : "没有可显示的游戏"; font-weight:700; horizontal-alignment:center; font-size:21*Palette.u;}
             HorizontalLayout {alignment:center; Pill {primary:true;label:root.condition ? "清除搜索与筛选" : root.favorites ? "浏览游戏库" : "添加游戏";hit=>{root.action(root.condition ? "ClearConditions" : root.favorites ? "Library" : "Add");}} }
         }
-    }
-    // Animate the logical shape once; subtract the actual viewport transforms
-    // outside it so scrolling and dragging never add a second easing delay.
-    if root.focus-active && root.count>0 : Rectangle {
-        x:root.top ? -featured-view.offset-x : 0px;
-        y:root.top ? -root.y-offset : all.y - grid-view.offset-y;
-        width:root.width;height:root.height;
-        FocusRing {
-            property <length> hero-x: root.hero-focus=="play" ? stage.play-x
-                : root.hero-focus=="stop" ? stage.stop-x : stage.more-x;
-            property <length> hero-width: root.hero-focus=="play" ? stage.play-width
-                : root.hero-focus=="stop" ? stage.stop-width : stage.more-width;
-            property <bool> on-hero: root.top && root.hero-focus!="";
-            property <int> card-index: root.top ? root.featured-index : root.current;
-            direct:root.dragging || root.focus-direct || root.y-offset!=root.travel*root.displacement;
-            x:on-hero ? hero-x + featured-view.offset-x - 4*Palette.u : root.card-x(card-index,root.top,true);
-            y:on-hero ? stage.play-y - 4*Palette.u : root.card-y(card-index,root.top,true);
-            width:(on-hero ? hero-width : root.tw) + 8*Palette.u;
-            height:(on-hero ? stage.play-height : root.th) + 8*Palette.u;
-            radius:on-hero ? self.height/2 : 15*Palette.u;
-        }
-    }
-    for strip in [true,false] : ScrollSurface {
-        surface:"library";
-        y:strip ? (root.have-featured ? featured-view.y - root.y-offset : 0px) : all.y + 68*Palette.u;
-        raw:true;origin-y:self.y;width:root.width;
-        height:root.height - (strip ? featured-view.y : 68*Palette.u);
-        enabled:root.interactive && (strip ? root.have-featured : root.count > 0);input-context:root.input-context;
-        gesture(op,px,py)=>{root.gesture(op,px,py);}
-        wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
 }

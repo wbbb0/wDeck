@@ -1,0 +1,167 @@
+import {Palette, Label, Cover, EntryBounds} from "theme.slint";
+import {ScrollViewport, ScrollSurface} from "scroll.slint";
+import {FocusRing} from "focus.slint";
+
+export component Tile inherits Rectangle {
+    in property <Cover> data;
+    in property <float> details-opacity:1;
+    private property <bool> has-status:root.data.running || root.data.starting || root.data.paused;
+    private property <bool> status-icon:root.data.paused || root.data.starting;
+    private property <bool> has-badge:root.data.favorite || root.has-status;
+    border-radius:11*Palette.u;
+    Rectangle {border-radius:parent.border-radius;clip:true;background:Palette.paper;
+        if root.data.pix.width > 0 : Image {x:0px;y:0px;width:parent.width;height:parent.height;source:root.data.pix;image-fit:cover;}
+        if root.data.pix.width == 0 : Rectangle {
+            background:@linear-gradient(138deg,Palette.raised 0%,Palette.paper 95%);
+            if root.data.icon.width > 0 : Image {
+                x:parent.width * 0.18; y:parent.height * 0.20;
+                width:parent.width * 0.64; height:parent.height * 0.40;
+                source:root.data.icon; image-fit:contain;
+            }
+            Label {x:12*Palette.u;width:parent.width - self.x*2;
+                y:root.data.icon.width > 0 ? parent.height * 0.62 : (root.has-badge ? 34 : 11)*Palette.u;
+                height:max(0px,parent.height - self.y - 35*Palette.u);
+                opacity:root.details-opacity;
+                wrap:word-wrap; font-size:16*Palette.u; font-weight:750; text:root.data.title;vertical-alignment:top;}
+            if root.data.platform == "" : Label {x:12*Palette.u;width:parent.width - self.x*2; y:parent.height - 34*Palette.u;height:24*Palette.u;
+                opacity:root.details-opacity;
+                font-size:12*Palette.u; color:Palette.subtle; text:root.data.detail;}
+        }
+        if root.data.platform != "" : Rectangle {
+            private property <bool> compact: root.width < 90*Palette.u;
+            x:(compact ? 4 : 6)*Palette.u; y:parent.height - self.height - self.x;
+            width:min(parent.width - 2*self.x, platform-name.preferred-width + (compact ? 8 : 16)*Palette.u);
+            height:(compact ? 18 : 22)*Palette.u; border-radius:8*Palette.u; background:#000b;
+            opacity:root.details-opacity;
+            platform-name := Label {
+                x:(parent.compact ? 4 : 8)*Palette.u; width:parent.width - 2*self.x; height:parent.height;
+                text:root.data.platform; color:#fff; font-size:(parent.compact ? 10.5 : 12)*Palette.u; font-weight:650;
+            }
+        }
+        if root.has-badge : Rectangle {
+            x:6*Palette.u; y:self.x; height:22*Palette.u; width:(root.data.favorite && root.has-status ? 49 : 24)*Palette.u;
+            background:#000b; border-radius:9*Palette.u;opacity:root.details-opacity;
+            if root.data.favorite || (root.data.running && !root.status-icon) : Label {
+                x:root.status-icon ? 4*Palette.u : 0px;
+                width:root.status-icon ? 24*Palette.u : parent.width;height:parent.height;
+                text:(root.data.favorite ? "★" : "") + (root.data.running && !root.status-icon ? " ▶" : ""); color:#fff;
+                font-size:13*Palette.u;horizontal-alignment:center;
+            }
+            if root.data.starting && !root.data.paused : Rectangle {
+                x:parent.width - 19*Palette.u;y:(parent.height - self.height)/2;width:14*Palette.u;height:4*Palette.u;
+                accessible-role:text;accessible-label:"正在启动";
+                for i in 3 : Rectangle {
+                    x:i*5*Palette.u;width:4*Palette.u;height:self.width;border-radius:self.width/2;background:white;
+                }
+            }
+            if root.data.paused : Rectangle {
+                x:parent.width - 16*Palette.u;y:(parent.height - self.height)/2;width:8*Palette.u;height:10*Palette.u;
+                accessible-role:text;accessible-label:"已暂停";
+                Rectangle {x:0px;width:3*Palette.u;height:parent.height;border-radius:1px;background:white;}
+                Rectangle {x:5*Palette.u;width:3*Palette.u;height:parent.height;border-radius:1px;background:white;}
+            }
+        }
+    }
+}
+
+// In the same local, scaled units as ScrollSurface's raw gestures.
+export struct GridViewport {
+    width:float, height:float, pitch:float, line:float, tw:float, th:float,
+    x:float, y:float, clip-y:float, first:int, count:int,
+}
+
+// Keep one ring across a host's adjoining regions. Its logical bounds ease,
+// while the transforms from the painted viewports apply immediately.
+export struct GridFocus {
+    x:length, y:length, width:length, height:length, pill:bool,
+    shift-x:length, shift-y:length,
+}
+
+export component GameGrid inherits Rectangle {
+    in property <[Cover]> items;
+    in property <int> first;
+    in property <int> count;
+    in property <int> columns;
+    in property <int> current;
+    in property <float> scroll;
+    in property <bool> dragging;
+    in property <bool> interactive;
+    in property <int> input-context;
+    in property <bool> focus-active;
+    in property <bool> focus-direct;
+    in property <string> launch-source;
+    in property <length> pane-y;
+    in property <length> settled-y:self.pane-y;
+    in property <bool> shown:self.visible;
+    callback gesture(string,float,float);
+    callback wheel(float,float);
+    clip:true;
+    out property <length> side:36*Palette.u;
+    private property <length> gap:16*Palette.u;
+    out property <length> pitch:(self.width - self.side*2 + self.gap)/max(1,self.columns);
+    out property <length> tw:self.pitch - self.gap;
+    out property <length> th:min(self.tw*1.48,self.height*0.346);
+    private property <length> line:self.th + self.gap;
+    private property <float> grid-inset:69;
+    pure function card-x(index:int, outline:bool) -> length {
+        return self.side + mod(index,max(1,self.columns))*self.pitch - (outline ? 4*Palette.u : 0px);
+    }
+    // Combine logical insets before scaling for fractional display scales.
+    pure function card-y(index:int, outline:bool) -> length {
+        return ((outline ? self.grid-inset : 0) + 5)*Palette.u + floor(index/max(1,self.columns))*self.line
+            - (outline ? 4*Palette.u : 0px);
+    }
+    public pure function entry(index:int, settled:bool) -> EntryBounds {
+        let top = (settled ? self.settled-y : self.pane-y) + grid-view.y;
+        let offset = settled ? self.line*self.scroll : grid-view.offset-y;
+        let y = top + self.card-y(index,false) - offset;
+        return { x:self.card-x(index,false), y:y, width:self.tw, height:self.th,
+            visible:y>=max(0px,top) && y+self.th<=self.height };
+    }
+    public pure function viewport() -> GridViewport {
+        let grid = self.entry(0,false);
+        return {
+            width:self.width/Palette.u, height:self.height/Palette.u,
+            pitch:self.pitch/Palette.u, line:self.line/Palette.u, tw:self.tw/Palette.u, th:self.th/Palette.u,
+            x:grid.x/Palette.u, y:grid.y/Palette.u, clip-y:(self.pane-y + grid-view.y)/Palette.u,
+            first:self.first, count:self.items.length,
+        };
+    }
+    Rectangle {
+        x:0px;y:root.pane-y;height:root.height;width:root.width;clip:true;
+        grid-view:=ScrollViewport {
+            y:root.grid-inset*Palette.u;width:parent.width;height:parent.height - self.y;
+            top:root.line*root.scroll;direct:root.dragging || !root.shown;
+            for item in root.items : Tile {
+                x:root.card-x(item.index,false);y:root.card-y(item.index,false);
+                width:root.tw;height:root.th;data:item;
+                visible:root.launch-source=="" || item.id!=root.launch-source;
+            }
+        }
+        // The host supplies its toolbar and empty state in the moving pane.
+        @children
+    }
+    out property <GridFocus> card-focus:{
+        x:self.card-x(self.current,true),y:self.card-y(self.current,true),
+        width:self.tw + 8*Palette.u,height:self.th + 8*Palette.u,
+        shift-x:0px,shift-y:self.pane-y - grid-view.offset-y,pill:false,
+    };
+    in property <GridFocus> focus-target:self.card-focus;
+    if root.focus-active && root.count>0 : Rectangle {
+        x:root.focus-target.shift-x;y:root.focus-target.shift-y;
+        width:root.width;height:root.height;
+        FocusRing {
+            direct:root.dragging || root.focus-direct;
+            x:root.focus-target.x;y:root.focus-target.y;
+            width:root.focus-target.width;height:root.focus-target.height;
+            radius:root.focus-target.pill ? self.height/2 : 15*Palette.u;
+        }
+    }
+    ScrollSurface {
+        surface:"library";y:root.pane-y + 68*Palette.u;
+        raw:true;origin-y:self.y;width:root.width;height:root.height - 68*Palette.u;
+        enabled:root.interactive && root.count>0;input-context:root.input-context;
+        gesture(op,px,py)=>{root.gesture(op,px,py);}
+        wheel(dx,dy)=>{root.wheel(dx,dy);}
+    }
+}

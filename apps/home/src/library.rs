@@ -7,6 +7,7 @@ use std::{
 use wdeck_protocol::{
     name_key, search_key, Game, GameAction, GameState, Nav, PlatformId, Runner, SearchIndex,
 };
+use wdeck_ui::game_grid::{cell, GameGrid};
 use wdeck_ui::scroll::{Axis, Drag, Pan, Surface};
 use wdeck_ui::LibraryView;
 
@@ -59,16 +60,11 @@ pub struct Library {
     pub grid: Vec<usize>,
     pub featured_index: usize,
     featured_game_index: usize,
-    pub index: usize,
+    pub view: GameGrid,
     pub shift: f32,
-    pub column: usize,
     pub snap: f32,
-    pub scroll: f32,
     pub top: bool,
     hero: Option<HeroAction>,
-    pub columns: usize,
-    pub width: f32,
-    pub height: f32,
     pub favorite: bool,
     pub sort: usize,
     pub filter: usize,
@@ -241,7 +237,7 @@ impl Library {
         let i = if self.top {
             self.featured.get(self.featured_index)
         } else {
-            self.grid.get(self.index)
+            self.grid.get(self.view.index)
         }?;
         self.games.get(*i)
     }
@@ -281,7 +277,7 @@ impl Library {
         let Some(grid_position) = self.grid.iter().position(|&i| i == index) else {
             return false;
         };
-        let selected_grid = self.grid.get(self.index).copied();
+        let selected_grid = self.grid.get(self.view.index).copied();
         let selected_featured = self.featured.get(self.featured_index).copied();
         let remembered_game = self.featured.get(self.featured_game_index).copied();
         let grid_changed = self.sort == BY_ACCESS
@@ -305,7 +301,7 @@ impl Library {
             return false;
         }
         if grid_changed {
-            self.index = keep_index(&self.grid, self.index, selected_grid);
+            self.view.index = keep_index(&self.grid, self.view.index, selected_grid);
         }
         if featured_changed {
             self.featured_game_index =
@@ -450,10 +446,13 @@ impl Library {
                     .featured
                     .get(self.featured_index)
                     .map(|&i| self.games[i].id.clone()),
-                grid: self.grid.get(self.index).map(|&i| self.games[i].id.clone()),
+                grid: self
+                    .grid
+                    .get(self.view.index)
+                    .map(|&i| self.games[i].id.clone()),
                 featured_index: self.featured_index,
-                index: self.index,
-                scroll: self.scroll,
+                index: self.view.index,
+                scroll: self.view.scroll,
                 top: self.top,
             });
         }
@@ -465,19 +464,19 @@ impl Library {
         self.reconcile(None);
         if active {
             self.top = false;
-            self.index = 0;
-            self.scroll = 0.;
+            self.view.index = 0;
+            self.view.scroll = 0.;
         } else if let Some(saved) = self.unfiltered.take() {
             self.featured_index = self.anchor(
                 &self.featured,
                 saved.featured.as_deref(),
                 saved.featured_index,
             );
-            self.index = self.anchor(&self.grid, saved.grid.as_deref(), saved.index);
-            self.scroll = saved.scroll;
+            self.view.index = self.anchor(&self.grid, saved.grid.as_deref(), saved.index);
+            self.view.scroll = saved.scroll;
             self.top = saved.top && !self.featured.is_empty();
         }
-        self.column = self.index % self.cols();
+        self.view.column = self.view.index % self.view.cols();
         self.reveal();
     }
 
@@ -506,7 +505,10 @@ impl Library {
             .featured
             .get(self.featured_game_index)
             .map(|&i| old_games[i].id.as_str());
-        let old_grid = self.grid.get(self.index).map(|i| old_games[*i].id.as_str());
+        let old_grid = self
+            .grid
+            .get(self.view.index)
+            .map(|i| old_games[*i].id.as_str());
         let q = search_key(&self.query);
         let mut grid: Vec<_> = self
             .games
@@ -571,7 +573,7 @@ impl Library {
                 || (self.tracking(true) && changed(&self.featured, &featured))
                 || (self.tracking(false) && changed(&self.grid, &grid)));
 
-        self.index = self.anchor(&grid, old_grid, self.index);
+        self.view.index = self.anchor(&grid, old_grid, self.view.index);
         self.featured_game_index = self.anchor(&featured, old_game, self.featured_game_index);
         self.featured_index = if old_entry && grid.len() > FEATURED_LIMIT {
             featured.len()
@@ -595,7 +597,7 @@ impl Library {
                     != old_featured)
             || (!self.top
                 && old_grid.is_some()
-                && grid.get(self.index).map(|&i| games[i].id.as_str()) != old_grid);
+                && grid.get(self.view.index).map(|&i| games[i].id.as_str()) != old_grid);
         self.grid = grid;
         self.featured = featured;
         if !self.initial && !self.grid.is_empty() {
@@ -611,40 +613,17 @@ impl Library {
         interrupted
     }
     pub fn resize(&mut self, w: f32, h: f32) {
-        if (self.width - w).abs() < 0.1 && (self.height - h).abs() < 0.1 {
-            return;
+        if self.view.resize(w, h) {
+            self.direct = true;
+            self.cancel();
+            self.reveal();
         }
-        self.width = w;
-        self.height = h;
-        self.direct = true;
-        self.columns = ((w - 56.) / 124.).floor().clamp(4., 10.) as usize;
-        self.cancel();
-        self.reveal();
-    }
-    fn cols(&self) -> usize {
-        self.columns.max(1)
-    }
-    fn step(&self) -> f32 {
-        (self.width - 56.) / self.cols() as f32
-    }
-    fn tile_h(&self) -> f32 {
-        ((self.step() - 16.) * 1.48).min(self.height * 0.346)
-    }
-    fn row(&self) -> f32 {
-        (self.tile_h() + 16.).max(1.)
-    }
-    fn visible(&self) -> f32 {
-        ((self.height - 68.) / self.row()).max(1.)
-    }
-    fn rows(&self) -> Axis {
-        Axis::new(self.grid.len().div_ceil(self.cols()), self.visible())
     }
     fn strip(&self) -> Axis {
-        Axis::new(self.featured_len(), self.cols() as f32)
+        Axis::new(self.featured_len(), self.view.cols() as f32)
     }
     pub fn window(&self) -> std::ops::Range<usize> {
-        let rows = self.rows().window(self.scroll, 2);
-        rows.start * self.cols()..(rows.end * self.cols()).min(self.grid.len())
+        self.view.window(self.grid.len())
     }
     pub fn featured_window(&self) -> std::ops::Range<usize> {
         self.strip().window(self.shift, 5)
@@ -660,7 +639,7 @@ impl Library {
             self.hero = None;
         }
         self.snap = if self.top { 0. } else { 1. };
-        self.scroll = self.rows().reveal(self.scroll, self.index / self.cols());
+        self.view.reveal(self.grid.len());
         self.shift = self.strip().centered(self.featured_index);
     }
     pub fn cancel(&mut self) {
@@ -668,7 +647,7 @@ impl Library {
         if let Some(p) = self.pointer.take() {
             self.shift = p.shift;
             self.snap = p.offset;
-            self.scroll = p.scroll;
+            self.view.scroll = p.scroll;
         }
         self.dragged = false;
         self.lock = None;
@@ -695,7 +674,7 @@ impl Library {
         }
         self.cancel();
         self.direct = false;
-        let w = self.cols();
+        let w = self.view.cols();
         let n = self.grid.len();
         let was = self.top;
         if nav == Nav::Lt && !self.featured.is_empty() {
@@ -737,44 +716,19 @@ impl Library {
                         (self.featured_index + 1).min(self.featured_len().saturating_sub(1))
                 }
                 Nav::Down | Nav::Rt => {
-                    self.column = self
+                    self.view.column = self
                         .featured_index
                         .saturating_sub(self.shift.round() as usize)
                         .min(w - 1);
-                    self.index = self.column.min(n.saturating_sub(1));
-                    self.scroll = 0.;
+                    self.view.index = self.view.column.min(n.saturating_sub(1));
+                    self.view.scroll = 0.;
                     self.top = false;
                 }
                 _ => {}
             }
-        } else if n != 0 {
-            let col = self.index % w;
-            let row = self.index / w;
-            let last = (n - 1) / w;
-            match nav {
-                Nav::Left if col > 0 => {
-                    self.index -= 1;
-                    self.column = col - 1;
-                }
-                Nav::Right if col + 1 < w && self.index + 1 < n => {
-                    self.index += 1;
-                    self.column = col + 1;
-                }
-                Nav::Up if row == 0 && !self.featured.is_empty() => {
-                    self.top = true;
-                    self.scroll = 0.;
-                }
-                Nav::Up if row > 0 => {
-                    self.index = ((row - 1) * w + self.column.min(w - 1)).min(n - 1)
-                }
-                Nav::Down if row < last => {
-                    self.index = ((row + 1) * w + self.column.min(w - 1)).min(n - 1)
-                }
-                Nav::Rt => {
-                    self.index = ((row + 2).min(last) * w + self.column.min(w - 1)).min(n - 1)
-                }
-                _ => {}
-            }
+        } else if self.view.navigate(n, nav) && !self.featured.is_empty() {
+            self.top = true;
+            self.view.scroll = 0.;
         }
         if was != self.top {
             self.lock = Some((nav, now + Duration::from_millis(240)));
@@ -782,19 +736,14 @@ impl Library {
         self.reveal();
     }
     fn coord(&self, view: &LibraryView, x: f32, y: f32) -> Option<Hit> {
-        if !(0.0..view.width).contains(&x) || !(0.0..view.height).contains(&y) {
+        if !(0.0..view.grid.width).contains(&x) || !(0.0..view.grid.height).contains(&y) {
             return None;
         }
-        // Subtract the painted origin before testing gaps, including the
-        // clipped first/last card at a fractional viewport offset.
-        let cell = |distance: f32, pitch: f32, size: f32| {
-            (distance >= 0. && distance % pitch < size).then(|| (distance / pitch).floor() as usize)
-        };
-        let (featured, item, slot, index) = if y < view.grid_clip {
-            if !(0.0..view.th).contains(&(y - view.featured_y)) {
+        let (featured, item, slot, index) = if y < view.grid.clip_y {
+            if !(0.0..view.grid.th).contains(&(y - view.featured_y)) {
                 return None;
             }
-            let item = cell(x - view.featured_x, view.pitch, view.tw)?;
+            let item = cell(x - view.featured_x, view.grid.pitch, view.grid.tw)?;
             let slot = item.checked_sub(view.featured_first as usize)?;
             let window = self.featured_window();
             if slot >= view.featured_count as usize
@@ -805,22 +754,8 @@ impl Library {
             }
             (true, item, slot, self.featured.get(item))
         } else {
-            let col = cell(x - view.grid_x, view.pitch, view.tw)?;
-            let row = cell(y - view.grid_y, view.line, view.th)?;
-            if col >= self.cols() {
-                return None;
-            }
-            let item = row * self.cols() + col;
-            let count = view.grid_count as usize;
-            let window = self.window();
-            // grid_slots rotates a fixed-size window by its starting index.
-            if item.checked_sub(view.grid_first as usize)? >= count
-                || !window.contains(&item)
-                || item % count != item % window.len()
-            {
-                return None;
-            }
-            (false, item, item % count, Some(self.grid.get(item)?))
+            let (item, slot) = self.view.hit(self.grid.len(), &view.grid, x, y)?;
+            (false, item, slot, Some(self.grid.get(item)?))
         };
         let game = index.map(|&i| {
             let g = &self.games[i];
@@ -842,9 +777,7 @@ impl Library {
             self.featured_index = t.item;
             self.shift = self.strip().reveal(self.shift, t.item);
         } else {
-            self.index = t.item;
-            self.column = t.item % self.cols();
-            self.scroll = self.rows().reveal(self.scroll, t.item / self.cols());
+            self.view.focus(self.grid.len(), t.item);
         }
         self.remember_featured();
     }
@@ -857,40 +790,24 @@ impl Library {
         if self.top && dx.abs() > dy.abs() {
             self.nav(if dx > 0. { Nav::Left } else { Nav::Right });
         } else if dy.abs() > 0. {
-            if self.top || (self.scroll == 0. && dy > 0.) {
+            if self.top || (self.view.scroll == 0. && dy > 0.) {
                 self.nav(if dy < 0. { Nav::Down } else { Nav::Up });
             } else {
-                self.scroll = self
-                    .rows()
-                    .clamp(self.scroll - dy.signum() * (dy.abs() / self.row()).clamp(0.24, 1.45));
-                self.follow();
+                self.view.wheel(self.grid.len(), dy);
             }
         }
-    }
-    fn follow(&mut self) {
-        if self.grid.is_empty() {
-            return;
-        }
-        let row = self.rows().follow(self.scroll, self.index / self.cols());
-        self.index =
-            (row * self.cols() + self.column.min(self.cols() - 1)).min(self.grid.len() - 1);
     }
     pub fn scroll(&mut self, surface: Surface, pixels: f32) -> bool {
         match surface {
             Surface::LibraryFeatured if self.top => {
                 let old = self.shift;
                 let axis = self.strip();
-                self.shift = axis.clamp(old + pixels / self.step());
+                self.shift = axis.clamp(old + pixels / self.view.pitch());
                 self.featured_index = axis.follow(self.shift, self.featured_index);
                 self.remember_featured();
                 self.shift != old
             }
-            Surface::LibraryGrid if !self.top => {
-                let old = self.scroll;
-                self.scroll = self.rows().clamp(old + pixels / self.row());
-                self.follow();
-                self.scroll != old
-            }
+            Surface::LibraryGrid if !self.top => self.view.scroll_by(self.grid.len(), pixels),
             _ => false,
         }
     }
@@ -940,7 +857,7 @@ impl Library {
                     pan: Pan::new_at(x, y, now),
                     offset: self.snap,
                     shift: self.shift,
-                    scroll: self.scroll,
+                    scroll: self.view.scroll,
                     hit,
                 });
                 None
@@ -956,7 +873,7 @@ impl Library {
                     match drag {
                         Drag::Horizontal(dx) if self.top => {
                             let axis = self.strip();
-                            self.shift = axis.clamp(p.shift + dx / self.step());
+                            self.shift = axis.clamp(p.shift + dx / self.view.pitch());
                             if release {
                                 let speed = p.pan.velocity(now);
                                 if speed != 0. {
@@ -967,20 +884,22 @@ impl Library {
                         }
                         Drag::Horizontal(_) => {}
                         Drag::Vertical(dy) => {
-                            let distance = p.offset * self.height + p.scroll * self.row() + dy;
-                            self.snap = (distance / self.height)
+                            let distance =
+                                p.offset * self.view.height + p.scroll * self.view.line() + dy;
+                            self.snap = (distance / self.view.height)
                                 .clamp(if self.featured.is_empty() { 1. } else { 0. }, 1.);
-                            self.scroll = self.rows().clamp((distance - self.height) / self.row());
+                            self.view
+                                .drag_to(self.grid.len(), distance - self.view.height);
                             if release {
                                 let quick = p.pan.quick(now) && dy.abs() > 40. && p.scroll <= 0.1;
                                 self.top = !self.featured.is_empty()
-                                    && self.scroll < 0.01
+                                    && self.view.scroll < 0.01
                                     && if quick { dy < 0. } else { self.snap < 0.5 };
                                 self.snap = if self.top { 0. } else { 1. };
                                 if self.top {
-                                    self.scroll = 0.;
+                                    self.view.scroll = 0.;
                                 } else {
-                                    self.follow();
+                                    self.view.follow(self.grid.len());
                                     let speed = p.pan.velocity(now);
                                     if p.offset == 1. && speed != 0. {
                                         return Some(Gesture::Fling(Surface::LibraryGrid, speed));
@@ -1035,26 +954,31 @@ mod tests {
             let grid_clip = if self.featured.is_empty() {
                 69.
             } else {
-                (1. - self.snap) * self.height + 69.
+                (1. - self.snap) * self.view.height + 69.
             };
             LibraryView {
                 valid: true,
                 favorites: self.favorite,
-                width: self.width,
-                height: self.height,
-                pitch: self.step(),
-                line: self.row(),
-                tw: self.step() - 16.,
-                th: self.tile_h(),
-                featured_x: 36. - self.shift * self.step(),
-                featured_y: self.height - self.tile_h() - 28. - self.snap * self.height,
+                featured_x: 36. - self.shift * self.view.pitch(),
+                featured_y: self.view.height
+                    - self.view.tile_height()
+                    - 28.
+                    - self.snap * self.view.height,
                 featured_first: self.featured_window().start as i32,
                 featured_count: self.featured_window().len() as i32,
-                grid_x: 36.,
-                grid_y: grid_clip + 5. - self.scroll * self.row(),
-                grid_clip,
-                grid_first: self.window().start as i32,
-                grid_count: self.window().len() as i32,
+                grid: wdeck_ui::GridViewport {
+                    width: self.view.cols() as f32 * self.view.pitch() + 56.,
+                    height: self.view.height,
+                    pitch: self.view.pitch(),
+                    line: self.view.line(),
+                    tw: self.view.pitch() - 16.,
+                    th: self.view.tile_height(),
+                    x: 36.,
+                    y: grid_clip + 5. - self.view.scroll * self.view.line(),
+                    clip_y: grid_clip,
+                    first: self.window().start as i32,
+                    count: self.window().len() as i32,
+                },
                 ..Default::default()
             }
         }
@@ -1186,11 +1110,11 @@ mod tests {
                 assert!(l.select().is_none());
                 l.nav(Nav::Up);
                 assert_eq!(l.hero_action(), None);
-                l.index = 18;
-                l.scroll = 1.;
+                l.view.index = 18;
+                l.view.scroll = 1.;
                 l.open_grid();
-                assert_eq!(l.index, 18);
-                assert_eq!(l.scroll, 1.);
+                assert_eq!(l.view.index, 18);
+                assert_eq!(l.view.scroll, 1.);
                 l.nav(Nav::Lt);
                 assert_eq!(l.select().unwrap().id, id);
             }
@@ -1292,7 +1216,7 @@ mod tests {
         let mut l = lib(33);
         l.featured_index = 32;
         l.reveal();
-        let x = 36. + (32. - l.shift) * l.step() + 20.;
+        let x = 36. + (32. - l.shift) * l.view.pitch() + 20.;
         l.gesture("down", x, 310.);
         assert!(l.reconcile(Some(l.games[..32].to_vec())));
         assert!(!l.library_entry());
@@ -1307,11 +1231,11 @@ mod tests {
         l.featured_index = 32;
         l.reveal();
         assert!(l.library_entry());
-        let x = 36. + (32. - l.shift) * l.step() + 20.;
+        let x = 36. + (32. - l.shift) * l.view.pitch() + 20.;
         assert_eq!(l.gesture("down", x, 310.), None);
         assert_eq!(l.gesture("up", x, 310.), None);
         assert!(!l.top);
-        assert_eq!(l.index, 0);
+        assert_eq!(l.view.index, 0);
         assert_eq!(l.hero_action(), None);
     }
 
@@ -1325,7 +1249,7 @@ mod tests {
         }
         l.nav(Nav::Right);
         let id = l.select().unwrap().id.clone();
-        let scroll = l.scroll;
+        let scroll = l.view.scroll;
         assert!(scroll > 0.);
         l.conditions("  item 000  ".into(), 0);
         assert_eq!(l.grid.len(), 10);
@@ -1334,14 +1258,14 @@ mod tests {
         l.reconcile(Some(l.games.iter().rev().cloned().collect()));
         l.clear_conditions();
         assert_eq!(l.select().unwrap().id, id);
-        assert_eq!(l.scroll, scroll);
-        let old = l.index;
+        assert_eq!(l.view.scroll, scroll);
+        let old = l.view.index;
         l.conditions("absent".into(), 1);
         l.reconcile(Some(
             l.games.iter().filter(|g| g.id != id).cloned().collect(),
         ));
         l.clear_conditions();
-        assert_eq!(l.index, old);
+        assert_eq!(l.view.index, old);
         assert!(l.select().is_some());
     }
 
@@ -1559,7 +1483,7 @@ mod tests {
         assert!(l.scroll(Surface::LibraryFeatured, 700.));
         l.finish_scroll(Surface::LibraryFeatured);
         assert!(l.top && l.shift.fract() == 0.);
-        assert!((l.shift as usize..l.shift as usize + l.cols()).contains(&l.featured_index));
+        assert!((l.shift as usize..l.shift as usize + l.view.cols()).contains(&l.featured_index));
 
         l.gesture_at("down", 620., 310., at(100));
         l.gesture_at("move", 620., 210., at(130));
@@ -1573,11 +1497,11 @@ mod tests {
             Some(Gesture::Fling(Surface::LibraryGrid, speed)) if speed > 0.
         ));
         assert!(l.scroll(Surface::LibraryGrid, 100_000.));
-        assert_eq!(l.index / l.cols(), l.scroll.ceil() as usize);
+        assert_eq!(l.view.index / l.view.cols(), l.view.scroll.ceil() as usize);
         assert!(!l.scroll(Surface::LibraryGrid, 100.));
         assert!(l.scroll(Surface::LibraryGrid, -100_000.));
         assert!(!l.scroll(Surface::LibraryGrid, -100.));
-        assert!(!l.top && l.snap == 1. && l.scroll == 0.);
+        assert!(!l.top && l.snap == 1. && l.view.scroll == 0.);
     }
     #[test]
     fn selection_snap_and_anchor() {
@@ -1588,14 +1512,14 @@ mod tests {
         }
         assert_eq!(l.featured_index, 6);
         l.nav(Nav::Down);
-        assert_eq!(l.index, 3);
+        assert_eq!(l.view.index, 3);
         assert!(!l.top);
         l.cancel();
         l.nav(Nav::Down);
         l.nav(Nav::Down);
-        assert_eq!(l.index, 15);
+        assert_eq!(l.view.index, 15);
         l.nav(Nav::Up);
-        assert_eq!(l.index, 10);
+        assert_eq!(l.view.index, 10);
         l.nav(Nav::Lt);
         assert!(l.top);
         assert_eq!(l.featured_index, 6);
@@ -1607,9 +1531,9 @@ mod tests {
     fn fractional_strip_gap_moves_with_the_cards() {
         let mut l = lib(30);
         l.shift = 1.5;
-        let gap = 36. + 0.5 * l.step() - 8.;
+        let gap = 36. + 0.5 * l.view.pitch() - 8.;
         assert_eq!(l.gesture("context", gap, 310.), None);
-        let card = 36. + l.step() - 8.;
+        let card = 36. + l.view.pitch() - 8.;
         assert_eq!(
             l.gesture("context", card, 310.),
             Some(Gesture::Navigate(Nav::Y))
@@ -1621,7 +1545,7 @@ mod tests {
     fn moving_and_reversing_views_hit_the_painted_card_not_the_navigation_target() {
         let mut l = lib(80);
         let mut view = l.settled();
-        view.featured_x -= 0.25 * view.pitch;
+        view.featured_x -= 0.25 * view.grid.pitch;
         for _ in 0..5 {
             l.nav(Nav::Right);
         }
@@ -1633,7 +1557,7 @@ mod tests {
         assert_eq!(l.select().unwrap().id, "0");
         assert_eq!(l.shift, 0.);
 
-        view.featured_x -= view.pitch;
+        view.featured_x -= view.grid.pitch;
         assert_eq!(
             l.pointer_input(&view, "context", 56., 310., now),
             Some(Gesture::Navigate(Nav::Y))
@@ -1642,16 +1566,16 @@ mod tests {
 
         l.open_grid();
         let mut grid = l.settled();
-        grid.grid_y -= 0.25 * grid.line;
-        l.scroll = 2.;
-        assert!(l.coord(&grid, 56., grid.grid_clip - 1.).is_none());
-        assert!(l.coord(&grid, 56., grid.height).is_none());
+        grid.grid.y -= 0.25 * grid.grid.line;
+        l.view.scroll = 2.;
+        assert!(l.coord(&grid, 56., grid.grid.clip_y - 1.).is_none());
+        assert!(l.coord(&grid, 56., grid.grid.height).is_none());
         assert_eq!(
             l.pointer_input(&grid, "context", 56., 120., now),
             Some(Gesture::Navigate(Nav::Y))
         );
         assert_eq!(l.select().unwrap().id, "0");
-        assert_eq!(l.scroll, 0.);
+        assert_eq!(l.view.scroll, 0.);
     }
 
     #[test]
@@ -1661,9 +1585,9 @@ mod tests {
         let strip = l.settled();
         let now = Instant::now();
         let mut grid = strip.clone();
-        grid.grid_clip = 260.;
-        grid.grid_y = 265.;
-        grid.featured_y -= l.height - 191.;
+        grid.grid.clip_y = 260.;
+        grid.grid.y = 265.;
+        grid.featured_y -= l.view.height - 191.;
         for changed in [
             grid.clone(),
             LibraryView {
@@ -1679,7 +1603,7 @@ mod tests {
                 ..strip.clone()
             },
             LibraryView {
-                featured_x: strip.featured_x - strip.pitch,
+                featured_x: strip.featured_x - strip.grid.pitch,
                 ..strip.clone()
             },
         ] {
@@ -1817,7 +1741,7 @@ mod tests {
         for _ in 0..10 {
             l.nav(Nav::Right);
         }
-        assert_eq!(l.index, 6);
+        assert_eq!(l.view.index, 6);
         l.nav(Nav::Lt);
         assert!(l.top);
     }

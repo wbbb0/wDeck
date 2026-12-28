@@ -67,6 +67,13 @@ pub enum Wire {
     Unavailable,
 }
 
+/// UI shortcuts report a paint revision. A routed controller press can
+/// have waited in another queue while a newer paint was acknowledged.
+pub(crate) enum Clear {
+    Ui(u64),
+    Pad(Instant),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Effect {
     List,
@@ -968,7 +975,7 @@ mod tests {
         assert!(reopened.field(&header(&later)).unwrap().notice_new);
         assert!(!reopened.field(&header(&older)).unwrap().notice_new);
         assert!(!reopened.field(&header(&item)).unwrap().notice_new);
-        assert!(!n.clear_snapshot(3, 6));
+        assert!(!n.clear_snapshot(3, Clear::Ui(6)));
     }
 
     #[test]
@@ -1195,16 +1202,16 @@ mod tests {
         let native = n.handle(wire(1, "Native")).unwrap();
         expand(&mut n, &native);
         n.issued(4, 55);
-        assert!(!n.clear_snapshot(4, 55));
+        assert!(!n.clear_snapshot(4, Clear::Ui(55)));
         assert!(n.presented(4, 55, &header(&native)));
         let later = n.push_local("稍后到达", "保留");
         n.issued(4, 56);
-        assert!(!n.clear_snapshot(4, 56));
+        assert!(!n.clear_snapshot(4, Clear::Ui(56)));
         assert!(sent.is_empty());
-        assert!(!n.clear_snapshot(3, 55));
-        assert!(!n.clear_snapshot(4, 54));
-        assert!(n.clear_snapshot(4, 55));
-        assert!(!n.clear_snapshot(4, 55));
+        assert!(!n.clear_snapshot(3, Clear::Ui(55)));
+        assert!(!n.clear_snapshot(4, Clear::Ui(54)));
+        assert!(n.clear_snapshot(4, Clear::Ui(55)));
+        assert!(!n.clear_snapshot(4, Clear::Ui(55)));
         assert!(!n.links_to_task("import:fixture"));
         let command = sent.try_recv().unwrap();
         assert_eq!(command["command"], "close");
@@ -1224,6 +1231,34 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_pad_clear_cannot_reach_a_later_paint_or_replacement() {
+        let (mut n, sent) = managed();
+        let old = n.push_local("旧消息", "");
+        let first = n.handle(wire(1, "旧操作")).unwrap();
+        n.issued(4, 55);
+        let before = Instant::now() - Duration::from_secs(2);
+        assert!(n.presented_at(4, 55, "", before));
+        let press = before + Duration::from_millis(100);
+        let late = n.push_local("稍后到达", "");
+        let updated = n.handle(wire(2, "新操作")).unwrap();
+        assert_eq!(first.id, updated.id);
+        n.issued(4, 56);
+        assert!(n.presented_at(4, 56, "", press + Duration::from_millis(5)));
+        assert!(!n.presented(4, 55, ""));
+        assert!(!n.clear_snapshot(4, Clear::Ui(55)));
+        assert!(!n.clear_snapshot(5, Clear::Pad(press)));
+        assert!(!n.clear_snapshot(4, Clear::Pad(before - Duration::from_millis(1))));
+        assert!(n.clear_snapshot(4, Clear::Pad(press)));
+        assert!(!n.clear_snapshot(4, Clear::Pad(press)));
+        assert!(!n.contains(&old.id));
+        assert!(n.contains(&late.id));
+        assert!(n.active(&updated.id, updated.generation));
+        assert!(sent.is_empty());
+        n.revoke_feed();
+        assert!(!n.clear_snapshot(4, Clear::Pad(Instant::now())));
+    }
+
+    #[test]
     fn the_last_painted_snapshot_survives_a_burst_but_not_a_new_paint() {
         let mut n = isolated();
         let a = n.push_local("甲", "历史");
@@ -1232,7 +1267,7 @@ mod tests {
             n.push_local("稍后", "保留");
             n.issued(1, revision);
         }
-        assert!(n.clear_snapshot(1, 10));
+        assert!(n.clear_snapshot(1, Clear::Ui(10)));
         assert_eq!(n.history.len(), 64);
         assert!(!n.contains(&a.id));
         assert!(n.presented(1, 74, ""));
@@ -1331,13 +1366,13 @@ mod tests {
         assert!(!n.page(false).fields[0].notice_new);
         assert!(!n.promote(&first.id, first.generation));
         assert!(n.action(prior.revision, "notices.action.0").is_err());
-        assert!(n.clear_snapshot(1, 10));
+        assert!(n.clear_snapshot(1, Clear::Ui(10)));
         assert!(sent.is_empty());
         n.handle(result(invoke["request"].as_u64().unwrap(), false));
         assert!(n.page(false).error.is_empty());
         n.issued(1, 11);
         assert!(n.presented(1, 11, &header(&second)));
-        assert!(n.clear_snapshot(1, 11));
+        assert!(n.clear_snapshot(1, Clear::Ui(11)));
         let close = sent.try_recv().unwrap();
         assert_eq!(close["generation"], 2);
         let third = n.handle(wire(3, "Updated")).unwrap();
@@ -1383,7 +1418,7 @@ mod tests {
         let invoke = sent.try_recv().unwrap();
         n.issued(1, 7);
         assert!(n.presented(1, 7, ""));
-        assert!(n.clear_snapshot(1, 7));
+        assert!(n.clear_snapshot(1, Clear::Ui(7)));
         assert!(sent.is_empty());
         n.handle(result(invoke["request"].as_u64().unwrap(), true));
         let close = sent.try_recv().unwrap();
@@ -1396,7 +1431,7 @@ mod tests {
         assert!(!page.error.is_empty());
         assert!(page.accepts(page.revision, "notices.close", ""));
         assert!(page.accepts(page.revision, "notices.clear", ""));
-        assert!(!n.clear_snapshot(1, 7));
+        assert!(!n.clear_snapshot(1, Clear::Ui(7)));
         assert!(sent.is_empty());
     }
 
@@ -1434,7 +1469,7 @@ mod tests {
         }
         n.issued(1, 7);
         assert!(n.presented(1, 7, ""));
-        assert!(n.clear_snapshot(1, 7));
+        assert!(n.clear_snapshot(1, Clear::Ui(7)));
         assert_eq!(sent.len(), COMMAND_LIMIT);
         let mut ids = HashSet::new();
         for _ in 0..total {

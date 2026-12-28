@@ -79,7 +79,7 @@ impl Core {
         }
     }
 
-    pub(super) fn clear_notice_snapshot(&mut self, revision: u64, value: &str) -> Result<()> {
+    pub(crate) fn clear_notice_snapshot(&mut self, source: notices::Clear, value: &str) -> Result<()> {
         let role = Role::Shell;
         let Some(current) = self.pages.permits.get(&role) else {
             return Ok(());
@@ -89,7 +89,7 @@ impl Core {
             && current
                 .wire
                 .accepts(current.wire.revision, "notices.clear", value)
-            && self.notices.clear_snapshot(self.focus.epoch, revision)
+            && self.notices.clear_snapshot(self.focus.epoch, source)
         {
             self.update_notices()?;
         }
@@ -101,6 +101,7 @@ impl Core {
 mod tests {
     use super::*;
     use crate::focus::{Layer, Phase, Scene, Target};
+    use wdeck_input::{InputLayer, InputOwner, InputPhase, Navigation, RoutedAction};
 
     #[test]
     #[ignore = "requires isolated X11 and built Home"]
@@ -167,6 +168,42 @@ mod tests {
         assert!(core.notices.contains(&late.id));
         core.notice_shelf_closed();
         assert!(core.notices.page(false).fields[0].notice_new);
+
+        // A physical X can wait on the controller channel while both a
+        // notification and the nested host's next paint reach Session.
+        core.focus.epoch += 1;
+        let generation = core.focus.epoch;
+        core.render_page(shell)?;
+        core.refresh_pad_routes(None)?;
+        core.input(InputEvent::RoutesReady {
+            generation,
+            revision: core.monitor.pad_routes.revision(),
+        })?;
+        let drawn = core.pages.permits[&shell].wire.revision;
+        core.notice_presented(Role::Switcher, generation, drawn, String::new());
+        let pressed = Instant::now();
+        let latest = core.notices.push_local("丁", "按下后才显示");
+        core.update_notices()?;
+        let newer = core.pages.permits[&shell].wire.revision;
+        assert_ne!(drawn, newer);
+        core.notice_presented(Role::Switcher, generation, newer, String::new());
+        let edge = |phase, pressed_at| InputEvent::Routed {
+            generation,
+            owner: InputOwner { layer: InputLayer::Sidebar, instance: generation },
+            action: RoutedAction::Navigation(Navigation::Options),
+            phase,
+            pressed_at,
+        };
+        core.input(edge(InputPhase::Press, None))?;
+        core.input(edge(InputPhase::Release, None))?;
+        assert!(core.notices.contains(&late.id));
+        core.input(edge(InputPhase::Press, Some(pressed)))?;
+        assert!(!core.notices.contains(&late.id));
+        let remaining = core.pages.permits[&shell].wire.revision;
+        core.notice_presented(Role::Switcher, generation, remaining, String::new());
+        core.input(edge(InputPhase::Repeat, Some(Instant::now())))?;
+        core.input(edge(InputPhase::Release, None))?;
+        assert!(core.notices.contains(&latest.id));
         Ok(())
     }
 }

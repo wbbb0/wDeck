@@ -48,7 +48,12 @@ enum Destination {
 }
 
 impl Destination {
-    fn navigation_event(self, generation: u64, phase: InputPhase) -> InputEvent {
+    fn navigation_event(
+        self,
+        generation: u64,
+        phase: InputPhase,
+        pressed_at: Option<Instant>,
+    ) -> InputEvent {
         let pressed = matches!(phase, InputPhase::Press | InputPhase::Repeat);
         match self {
             Self::Navigation(action) => InputEvent::Navigate {
@@ -67,6 +72,7 @@ impl Destination {
                 owner,
                 action: RoutedAction::Navigation(action),
                 phase,
+                pressed_at,
             },
             _ => unreachable!("only navigation can repeat"),
         }
@@ -339,7 +345,8 @@ impl Engine {
             }
             Destination::Output(button) => self.out(OutputEvent::Button(button, pressed)),
             Destination::Navigation(_) | Destination::Keyboard(..) | Destination::Routed(..) => {
-                self.event(destination.navigation_event(self.generation, phase));
+                let pressed_at = if pressed { self.source_time } else { None };
+                self.event(destination.navigation_event(self.generation, phase, pressed_at));
             }
             Destination::System(action) if pressed => self.emit_system(action),
             Destination::System(_) => (),
@@ -692,7 +699,7 @@ impl Engine {
         {
             if now >= *due {
                 self.effects.push(Effect::Event(
-                    destination.navigation_event(self.generation, InputPhase::Repeat),
+                    destination.navigation_event(self.generation, InputPhase::Repeat, None),
                 ));
                 *due = now + NAV_REPEAT_INTERVAL;
             }

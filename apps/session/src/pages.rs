@@ -1715,7 +1715,7 @@ impl Core {
 
     pub(super) fn field(&mut self, r: Role, revision: u64, key: &str, value: String) -> Result<()> {
         if r == Role::Shell && key == "notices.clear" {
-            return self.clear_notice_snapshot(revision, &value);
+            return self.clear_notice_snapshot(notices::Clear::Ui(revision), &value);
         }
         let Some((view, inner)) = self.pages.authorize(r, revision, key, &value) else {
             return Ok(());

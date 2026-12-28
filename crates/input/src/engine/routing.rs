@@ -83,6 +83,7 @@ impl Engine {
             owner,
             action,
             phase,
+            pressed_at: None,
         });
     }
 
@@ -325,6 +326,7 @@ impl Engine {
                         owner,
                         action: RoutedAction::Contact(contact),
                         phase: InputPhase::Cancel,
+                        pressed_at: None,
                     }));
                 }
             }

@@ -1481,9 +1481,10 @@ impl Core {
                 owner,
                 action,
                 phase,
+                pressed_at,
             } => {
                 // Even an inactive frame must retire the old press on release or cancel.
-                self.route_navigation(generation, owner, action, phase, interactive)?;
+                self.route_navigation(generation, owner, action, phase, pressed_at, interactive)?;
             }
             InputEvent::RoutesReady {
                 generation,

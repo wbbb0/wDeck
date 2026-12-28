@@ -5,6 +5,7 @@ use wdeck_device::armada::Action;
 use wdeck_launcher::steam_update::Phase;
 
 const UPDATE_BUSY: &str = "请退出游戏和 Steam，并等待其他任务完成";
+const REBOOT_UNVERIFIED: &str = "待重启的系统版本尚未核实";
 
 fn channel(value: &str) -> &str {
     match value {
@@ -272,10 +273,8 @@ impl Core {
                         pending
                             .map_or_else(|| "重启后生效".to_owned(), |v| format!("重启后使用 {v}")),
                     )
-                    .unavailable_if(
-                        !u.writable || u.system_busy() || u.unverified_deployment(),
-                        "正在核对待重启的系统版本",
-                    ),
+                    .unavailable_if(!u.writable || u.system_busy(), "正在核对待重启的系统版本")
+                    .unavailable_if(u.unverified_deployment(), REBOOT_UNVERIFIED),
             );
         } else if let Some(candidate) = u.candidate().filter(|c| c.available) {
             page.push(
@@ -417,7 +416,12 @@ impl Core {
             page.push(progress("frontend.progress", &f.progress));
         } else if let Some(version) = self.frontend_pending() {
             page.push(row("frontend.selected", "下次启动 wDeck 生效", version));
-            page.push(Field::new("frontend.reboot", "重启设备").action().primary());
+            page.push(
+                Field::new("frontend.reboot", "重启设备")
+                    .action()
+                    .primary()
+                    .unavailable_if(self.updater.unverified_deployment(), REBOOT_UNVERIFIED),
+            );
         } else if let Some(offer) = f.offer(false) {
             let note = offer.bytes.map_or_else(
                 || "下次启动生效".into(),
@@ -578,13 +582,11 @@ impl Core {
 
     fn reboot_offer(&self, key: &str) -> Option<Reboot> {
         let u = &self.updater;
+        if u.unverified_deployment() {
+            return None;
+        }
         match key {
-            "armada.reboot"
-                if u.armada_supported()
-                    && u.writable
-                    && !u.system_busy()
-                    && !u.unverified_deployment() =>
-            {
+            "armada.reboot" if u.armada_supported() && u.writable && !u.system_busy() => {
                 let local = u
                     .system
                     .local
@@ -687,7 +689,7 @@ impl Core {
             }
             Screen::Reboot(_) => Page::new("confirm.restart", "重启设备")
                 .style(Style::Confirm)
-                .note("待生效的版本已变化。")
+                .note("待生效的版本已变化或尚未核实。")
                 .fields([Field::new("cancel", "返回").cancel()]),
         }
     }

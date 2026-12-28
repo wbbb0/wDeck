@@ -7,6 +7,22 @@ fn page(core: &Core) -> &Page {
     &core.pages.permits[&HOME].wire
 }
 
+fn pending_armada() -> wdeck_device::armada::Local {
+    wdeck_device::armada::Local {
+        current: "版本 A".into(),
+        digest: "boot-A".into(),
+        channel: "stable".into(),
+        previous: None,
+        previous_checksum: None,
+        pending: Some("版本 B".into()),
+        pending_digest: Some("boot-B".into()),
+        rollback: false,
+        channels: vec!["stable".into()],
+        repository: "fixture".into(),
+        helper: true,
+    }
+}
+
 #[test]
 #[ignore = "requires an isolated home, X11, Bubblewrap, and a built Home client"]
 fn banana_actor_prepares_in_background_and_switches_only_when_idle() -> Result<()> {
@@ -184,7 +200,7 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
 #[ignore = "requires isolated X11 and built Home"]
 fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<()> {
     ensure!(enabled("WD_ISOLATED") && crate::update_guard::armada_supported());
-    use wdeck_device::armada::{Job, Local};
+    use wdeck_device::armada::Job;
     let temp = tempfile::tempdir()?;
     let paths = fixture_paths(temp.path())?;
     let (tx, _signals) = crossbeam_channel::unbounded();
@@ -215,19 +231,7 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
 
     core.updater.job.as_mut().unwrap().state = "done".into();
     core.updater.writable = true;
-    core.updater.system.local = Some(Local {
-        current: "版本 A".into(),
-        digest: "boot-A".into(),
-        channel: "stable".into(),
-        previous: None,
-        previous_checksum: None,
-        pending: Some("版本 B".into()),
-        pending_digest: Some("boot-B".into()),
-        rollback: false,
-        channels: vec!["stable".into()],
-        repository: "fixture".into(),
-        helper: true,
-    });
+    core.updater.system.local = Some(pending_armada());
     core.render_page(HOME)?;
     assert!(page(&core).field("armada.progress").is_none());
     press(&mut core, "armada.reboot")?;
@@ -329,10 +333,34 @@ fn frontend_actor_bridge() -> Result<()> {
         page(&core).field("frontend.selected").unwrap().label,
         "下次启动 wDeck 生效"
     );
+    core.updater.writable = true;
+    core.updater.system.local = Some(pending_armada());
+    core.updater.expected_deployment_fixture(Some("boot-B"));
+    core.render_page(HOME)?;
+    assert!(!page(&core).field("armada.reboot").unwrap().disabled);
+    assert!(!page(&core).field("frontend.reboot").unwrap().disabled);
     press(&mut core, "frontend.reboot")?;
     assert_eq!(page(&core).id, "confirm.restart");
     assert_eq!(page(&core).fields.first().unwrap().key, "cancel");
+    let stale_reboot = page(&core).revision;
+    core.updater.expected_deployment_fixture(Some("boot-C"));
+    // Also reject an action already in flight, before the next page redraw.
+    core.field(HOME, stale_reboot, "yes", String::new())?;
+    assert!(core.control.leaving.is_none());
+    assert!(page(&core).field("yes").is_none());
     press(&mut core, "cancel")?;
+    for key in ["armada.reboot", "frontend.reboot"] {
+        let action = page(&core).field(key).unwrap();
+        assert!(action.disabled);
+        assert!(!action.unavailable.is_empty());
+    }
+    core.updater.system.local = None;
+    core.render_page(HOME)?;
+    assert!(page(&core).field("frontend.reboot").unwrap().disabled);
+    core.updater.writable = false;
+    core.updater.expected_deployment_fixture(None);
+    core.render_page(HOME)?;
+    assert!(!page(&core).field("frontend.reboot").unwrap().disabled);
     press(&mut core, "version.wdeck")?;
     assert!(page(&core).field("online").is_none());
     press(&mut core, "frontend.advanced")?;

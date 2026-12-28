@@ -4,6 +4,10 @@ impl Center {
     pub(crate) fn without_armada_fixture(db: &rusqlite::Connection) -> Self {
         Self::for_platform(db, false, false)
     }
+
+    pub(crate) fn expected_deployment_fixture(&mut self, digest: Option<&str>) {
+        self.prefs.deployment = digest.map(str::to_owned);
+    }
 }
 
 #[test]
@@ -34,10 +38,16 @@ fn stale_query_does_not_repopulate_the_cache_or_keep_the_action() {
     assert!(!source.begin(Request::Check));
     source.invalidate();
     assert!(!source.accept(&mut cache, report("old", Ok(Some(5)))));
-    assert_eq!(source.retry.take(), Some(Request::Local));
+    assert_eq!(source.retry.take(), Some(Request::Recheck));
     assert!(cache.is_none() && source.local.is_none());
+    assert!(source.begin(Request::Recheck));
+    source.invalidate();
+    assert!(!source.accept(&mut cache, report("first-retry", Ok(Some(5)))));
+    assert_eq!(source.retry.take(), Some(Request::Local));
     assert!(source.begin(Request::Local));
     assert!(!source.begin(Request::Check));
+    source.invalidate();
+    assert!(!source.begin(Request::Automatic));
     assert!(!source.accept(&mut cache, report("new", Ok(None))));
     assert_eq!(source.retry.take(), Some(Request::Check));
     assert!(source.begin(Request::Check));

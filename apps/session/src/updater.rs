@@ -127,6 +127,7 @@ impl Default for Preferences {
 pub(super) enum Request {
     Local,
     Check,
+    Recheck,
     Automatic,
 }
 pub(super) struct Source<L> {
@@ -160,7 +161,8 @@ impl<L> Source<L> {
     }
     fn begin(&mut self, req: Request) -> bool {
         if let Some(old) = self.pending {
-            if old == Request::Local && req != Request::Local {
+            if old == Request::Local && req != Request::Local && self.retry != Some(Request::Check)
+            {
                 self.retry = Some(req);
             }
             return false;
@@ -177,8 +179,12 @@ impl<L> Source<L> {
         self.key.clear();
         self.error.clear();
         self.last_attempt = 0;
-        if self.busy() {
-            self.retry = Some(Request::Local);
+        if let Some(pending) = self.pending {
+            self.retry = Some(match (pending, self.retry) {
+                (_, Some(Request::Check)) => Request::Check,
+                (Request::Check, _) => Request::Recheck,
+                _ => Request::Local,
+            });
         }
     }
     fn accept<T>(&mut self, cache: &mut Option<Cache<T>>, r: Report<L, T>) -> bool {
@@ -245,7 +251,7 @@ fn probe<L: PartialEq, T>(
     req: Request,
     check: impl Fn(&L, &NetworkRoute) -> Result<T, String>,
 ) -> Report<L, T> {
-    let mut retried = false;
+    let mut retried = req == Request::Recheck;
     loop {
         let current = match local() {
             Ok(value) => value,
@@ -415,8 +421,12 @@ impl Center {
     pub fn unverified_deployment(&self) -> bool {
         self.armada
             && self.prefs.deployment.as_ref().is_some_and(|target| {
-                self.system.local.as_ref().is_some_and(|local| {
-                    local.pending.is_some() && local.pending_digest.as_ref() != Some(target)
+                self.system.local.as_ref().is_none_or(|local| {
+                    if local.pending.is_some() || local.rollback {
+                        local.pending_digest.as_ref() != Some(target)
+                    } else {
+                        &local.digest != target
+                    }
                 })
             })
     }

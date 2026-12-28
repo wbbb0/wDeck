@@ -18,7 +18,8 @@ impl QuickControl {
 
 impl Pages {
     pub(super) fn expanded_control(&self) -> Option<QuickControl> {
-        let [View::Shelf(ShelfTab::Controls), view] = self.stacks.get(&Role::Shell)?.as_slice() else {
+        let [View::Shelf(ShelfTab::Controls), view] = self.stacks.get(&Role::Shell)?.as_slice()
+        else {
             return None;
         };
         match view {
@@ -39,7 +40,10 @@ fn project_card(page: &mut Page, header: Field, single_adapter: Option<&str>) {
     // expose a second power/mute command for the same target.
     page.fields.retain(|f| {
         f.key != header.key
-            && !matches!(f.key.as_str(), "device.wifi.power" | "device.audio.output.mute")
+            && !matches!(
+                f.key.as_str(),
+                "device.wifi.power" | "device.audio.output.mute"
+            )
             && single_adapter.is_none_or(|id| f.key.strip_prefix("device.bt.power.") != Some(id))
     });
     if page.id == "busy" && page.error.is_empty() {
@@ -53,7 +57,10 @@ impl Core {
     fn control_header(&self, card: QuickControl) -> Field {
         self.quick_card(card)
             .unavailable_if(self.pages.scope(Role::Shell).is_none(), "暂不可用")
-            .unavailable_if(self.pages.device.contains_key(&Role::Shell), "正在读取设备…")
+            .unavailable_if(
+                self.pages.device.contains_key(&Role::Shell),
+                "正在读取设备…",
+            )
     }
 
     pub(super) fn project_control(&self, page: &mut Page) {
@@ -78,7 +85,8 @@ impl Core {
     }
 
     pub(super) fn hud_control_field(&mut self, key: &str) -> Result<()> {
-        if let Some(layout) = HudLayout::ALL.into_iter()
+        if let Some(layout) = HudLayout::ALL
+            .into_iter()
             .find(|layout| key == format!("hud.layout.{}", layout.index()))
         {
             self.set_hud_layout(layout)?;
@@ -91,8 +99,12 @@ impl Core {
     // renewing the backend permit or replacing the device menu.
     pub(super) fn refresh_control_header(&mut self) {
         let role = Role::Shell;
-        let Some(card) = self.pages.expanded_control() else { return };
-        let Some(p) = self.pages.permits.get(&role) else { return };
+        let Some(card) = self.pages.expanded_control() else {
+            return;
+        };
+        let Some(p) = self.pages.permits.get(&role) else {
+            return;
+        };
         if p.wire.style != Style::ControlDetail
             || p.wire.fields.first() == Some(&self.control_header(card))
         {
@@ -115,9 +127,13 @@ mod tests {
         let section = wifi.detail_view().unwrap();
         pages.stacks.insert(Role::Shell, vec![section.clone()]);
         assert_eq!(pages.expanded_control(), None);
-        pages.stacks.insert(Role::Shell, vec![View::Shelf(ShelfTab::Controls), section]);
+        pages
+            .stacks
+            .insert(Role::Shell, vec![View::Shelf(ShelfTab::Controls), section]);
         assert_eq!(pages.expanded_control(), Some(wifi));
-        let header = Field::new("quick.wifi", "Wi-Fi").toggle(true).details("wifi");
+        let header = Field::new("quick.wifi", "Wi-Fi")
+            .toggle(true)
+            .details("wifi");
         let mut page = Page::new("device.network", "Wi-Fi").fields([
             Field::new("device.wifi.power", "Wi-Fi").toggle(true),
             Field::new("device.wifi.scan", "扫描").action(),
@@ -145,7 +161,11 @@ mod tests {
             Field::new("device.audio.input.mute", "输入静音").toggle(false),
             Field::new("device.audio.output.volume", "音量").range(0, 100, 5, 50),
         ]);
-        project_card(&mut audio, Field::new("quick.mute", "静音").toggle(true), None);
+        project_card(
+            &mut audio,
+            Field::new("quick.mute", "静音").toggle(true),
+            None,
+        );
         assert!(audio.field("device.audio.output.mute").is_none());
         assert!(audio.field("device.audio.input.mute").is_some());
         assert!(audio.field("device.audio.output.volume").is_some());
@@ -209,7 +229,10 @@ mod tests {
         assert_eq!(core.hud_layout(), HudLayout::Vertical);
         assert_ne!(core.pages.permits[&shell].wire.revision, latest);
         core.back(shell)?;
-        assert_eq!(core.pages.view(shell), Some(View::Shelf(ShelfTab::Controls)));
+        assert_eq!(
+            core.pages.view(shell),
+            Some(View::Shelf(ShelfTab::Controls))
+        );
         core.quick_details(shell, first, "quick.hud")?;
         assert_eq!(core.pages.expanded_control(), None);
         Ok(())
@@ -218,10 +241,16 @@ mod tests {
     #[test]
     fn card_capabilities_are_not_inferred_from_toggle_state() {
         for control in QuickControl::ALL {
-            assert_eq!(control.detail_view().is_some(), !control.definition().3.is_empty());
+            assert_eq!(
+                control.detail_view().is_some(),
+                !control.definition().3.is_empty()
+            );
         }
         assert_eq!(QuickControl::Hud.detail_view(), Some(View::QuickHud));
-        assert_eq!(QuickControl::Mute.detail_view(), Some(View::Device("audio".into())));
+        assert_eq!(
+            QuickControl::Mute.detail_view(),
+            Some(View::Device("audio".into()))
+        );
         assert_eq!(QuickControl::Keyboard.detail_view(), None);
     }
 }

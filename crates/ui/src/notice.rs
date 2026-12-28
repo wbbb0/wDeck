@@ -26,7 +26,8 @@ pub(super) fn focus_target<'a>(old: &Page, index: usize, next: &'a Page) -> Opti
         return None;
     }
     let action = old.fields.get(index).filter(|f| {
-        f.key.starts_with("notices.action.") || matches!(f.key.as_str(), "notices.task" | "notices.close")
+        f.key.starts_with("notices.action.")
+            || matches!(f.key.as_str(), "notices.task" | "notices.close")
     })?;
     if !next.notice_expanded.is_empty()
         && next
@@ -35,7 +36,8 @@ pub(super) fn focus_target<'a>(old: &Page, index: usize, next: &'a Page) -> Opti
     {
         return None;
     }
-    next.field(&old.notice_expanded).map(|field| field.key.as_str())
+    next.field(&old.notice_expanded)
+        .map(|field| field.key.as_str())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,9 +132,9 @@ impl Context {
     }
 
     pub(super) fn notice_feed(&self) -> Option<&Panel> {
-        self.remote.as_ref().filter(|p| {
-            self.active && self.sidebar() && self.local.is_none() && feed(&p.page)
-        })
+        self.remote
+            .as_ref()
+            .filter(|p| self.active && self.sidebar() && self.local.is_none() && feed(&p.page))
     }
 
     fn notice_view(&self) -> Option<View> {
@@ -165,7 +167,9 @@ impl Context {
     /// Called only for a draw of the live shelf. Finish after the render
     /// callback returns, and reject a pending receipt after any host change.
     pub(super) fn notice_painted(&mut self) {
-        let Some(view) = self.notice_view() else { return };
+        let Some(view) = self.notice_view() else {
+            return;
+        };
         if self.notices.painted == Some(view) || self.notices.pending == Some(view) {
             return;
         }
@@ -182,7 +186,9 @@ impl Context {
                 c.notices.pending = None;
                 // An arrival between draw and callback has not itself been
                 // displayed. Acknowledge only the revision actually drawn.
-                let Some(current) = c.notice_view() else { return };
+                let Some(current) = c.notice_view() else {
+                    return;
+                };
                 if current.generation != view.generation || current.revision < view.revision {
                     return;
                 }
@@ -199,7 +205,9 @@ impl Context {
     /// Once this precise projection is visible, report each selection
     /// immediately, including a tap which may itself change the projection.
     pub(super) fn notice_selection(&mut self) {
-        let Some(view) = self.notice_view() else { return };
+        let Some(view) = self.notice_view() else {
+            return;
+        };
         if self.notices.painted != Some(view) || self.notices.selected == self.notice_key() {
             return;
         }
@@ -209,8 +217,17 @@ impl Context {
 
     fn report_notice(&mut self, view: View, key: &str) {
         if let Some(cmd) = self.notices.acknowledge(view, key) {
-            if let Some(panel) = self.remote.as_mut().filter(|p| p.page.revision == view.revision) {
-                if let Some(field) = panel.page.fields.get_mut(panel.index).filter(|f| f.key == key) {
+            if let Some(panel) = self
+                .remote
+                .as_mut()
+                .filter(|p| p.page.revision == view.revision)
+            {
+                if let Some(field) = panel
+                    .page
+                    .fields
+                    .get_mut(panel.index)
+                    .filter(|f| f.key == key)
+                {
                     field.notice_new = false;
                 }
             }
@@ -222,8 +239,12 @@ impl Context {
         // Only this one footer action can refer to an earlier revision.
         // notice_view checks the live host, frame gate, page and modal state.
         // Session separately verifies the exact receipt and arrival cutoff.
-        let Some(current) = self.notice_view() else { return };
-        let Some(revision) = self.notices.take_clear(current) else { return };
+        let Some(current) = self.notice_view() else {
+            return;
+        };
+        let Some(revision) = self.notices.take_clear(current) else {
+            return;
+        };
         if self.page_revoked(revision) {
             return;
         }
@@ -338,12 +359,23 @@ mod tests {
     #[test]
     fn clear_uses_the_last_paint_once_not_the_newly_received_revision() {
         let mut state = State::default();
-        let drawn = View { generation: 4, revision: 55 };
-        let received = View { revision: 56, ..drawn };
+        let drawn = View {
+            generation: 4,
+            revision: 55,
+        };
+        let received = View {
+            revision: 56,
+            ..drawn
+        };
         assert!(state.take_clear(drawn).is_none());
         assert!(state.acknowledge(drawn, "").is_some());
         state.pending = Some(received);
-        assert!(state.take_clear(View { generation: 5, ..received }).is_none());
+        assert!(state
+            .take_clear(View {
+                generation: 5,
+                ..received
+            })
+            .is_none());
         assert_eq!(state.take_clear(received), Some(55));
         assert!(state.take_clear(received).is_none());
         assert!(state.acknowledge(received, "").is_some());
@@ -351,13 +383,21 @@ mod tests {
         assert_eq!(state.take_clear(received), Some(56));
         assert!(state.take_clear(received).is_none());
         state.page(None);
-        assert!(state.take_clear(View { revision: 57, ..received }).is_none());
+        assert!(state
+            .take_clear(View {
+                revision: 57,
+                ..received
+            })
+            .is_none());
     }
 
     #[test]
     fn report_once_per_visible_revision_selection_and_host_generation() {
         let mut state = State::default();
-        let view = View { generation: 3, revision: 8 };
+        let view = View {
+            generation: 3,
+            revision: 8,
+        };
         assert!(matches!(
             state.acknowledge(view, ""),
             Some(Command::NoticePresented { revision: 8, key }) if key.is_empty()
@@ -366,9 +406,15 @@ mod tests {
         let key = "notices.open.a";
         assert!(state.acknowledge(view, key).is_some());
         assert!(state.acknowledge(view, key).is_none());
-        let update = View { revision: 9, ..view };
+        let update = View {
+            revision: 9,
+            ..view
+        };
         assert!(state.acknowledge(update, key).is_some());
-        let handoff = View { generation: 4, ..update };
+        let handoff = View {
+            generation: 4,
+            ..update
+        };
         assert!(state.acknowledge(handoff, key).is_some());
     }
 }

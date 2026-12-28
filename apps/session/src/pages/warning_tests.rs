@@ -73,7 +73,10 @@ fn warnings_actor_shares_one_reader_and_never_steals_focus() -> Result<()> {
     core.field(shell, current, "notices.clear", String::new())?;
     assert!(!core.notices.contains(&item.id));
     assert!(core.monitor.warnings.visible());
-    assert!(core.pages.permits[&shell].wire.field(warnings::OPEN).is_some());
+    assert!(core.pages.permits[&shell]
+        .wire
+        .field(warnings::OPEN)
+        .is_some());
     core.open_shelf(Some(Reader::Warnings))?;
     let popup = &core.pages.permits[&shell].wire;
     assert!(popup.floating_reader());

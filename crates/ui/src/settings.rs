@@ -58,9 +58,10 @@ impl Context {
     pub(super) fn management_current(&self, revision: u64) -> bool {
         self.active
             && !self.remote_suspended()
-            && self.remote.as_ref().is_some_and(|p| {
-                p.page.revision == revision && self.bound_to_task(&p.page)
-            })
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|p| p.page.revision == revision && self.bound_to_task(&p.page))
     }
 
     pub fn park_settings(&mut self) -> SettingsSnapshot {
@@ -430,8 +431,12 @@ mod tests {
         assert!(visual.footer(Nav::B).is_some());
         assert_eq!(saved.sheet.as_ref().unwrap().page.revision, 41);
         assert!(saved.behind_dialog(&entry("a", 3)).is_none());
-        assert!(saved.behind_dialog(&entry("b", 2).style(Style::Confirm)).is_none());
-        assert!(view.behind_dialog(&entry("a", 3).style(Style::Dialog)).is_some());
+        assert!(saved
+            .behind_dialog(&entry("b", 2).style(Style::Confirm))
+            .is_none());
+        assert!(view
+            .behind_dialog(&entry("a", 3).style(Style::Dialog))
+            .is_some());
         let mut replay = dialog.clone();
         replay.management_navigation.as_mut().unwrap().movement = SettingsMove::Replay;
         assert!(saved.behind_dialog(&replay).is_none());

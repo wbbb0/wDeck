@@ -45,9 +45,17 @@ impl Gate {
         self.management_editor = None;
     }
 
-    fn take_management_editor(&mut self, edit: Option<&Edit>, token: u64, page: Option<u64>) -> bool {
-        let Some((revision, field, issued)) = self.management_editor.take() else { return false };
-        issued == token && page == Some(revision)
+    fn take_management_editor(
+        &mut self,
+        edit: Option<&Edit>,
+        token: u64,
+        page: Option<u64>,
+    ) -> bool {
+        let Some((revision, field, issued)) = self.management_editor.take() else {
+            return false;
+        };
+        issued == token
+            && page == Some(revision)
             && matches!(edit, Some(Edit::Field { remote: true, key, revision: r, conflicted: false })
                 if *r == revision && key == &field)
     }
@@ -68,7 +76,9 @@ impl Gate {
         }
         match &cmd {
             Command::Pong(_) | Command::PrivateSurface(_) => return Some(cmd),
-            Command::FileTab(tab) if !matches!(tab, FileTabCommand::Finish { .. }) => return Some(cmd),
+            Command::FileTab(tab) if !matches!(tab, FileTabCommand::Finish { .. }) => {
+                return Some(cmd)
+            }
             Command::CancelBrowse { browser, serial } => {
                 let before = self.setup.len();
                 self.setup.retain(|queued| {
@@ -77,12 +87,22 @@ impl Gate {
                 });
                 return (before == self.setup.len()).then_some(cmd);
             }
-            Command::ManagementEditor { task, revision, field, token, .. } => {
+            Command::ManagementEditor {
+                task,
+                revision,
+                field,
+                token,
+                ..
+            } => {
                 // Activation can publish an old token before the renewed page
                 // arrives. Recompute visibility only for the surviving edit.
-                if self.target.as_ref().is_some_and(|target| &target.task == task) {
-                    self.management_editor = (*revision != 0 && *token != 0)
-                        .then(|| (*revision, field.clone(), *token));
+                if self
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| &target.task == task)
+                {
+                    self.management_editor =
+                        (*revision != 0 && *token != 0).then(|| (*revision, field.clone(), *token));
                 }
                 return None;
             }
@@ -96,11 +116,16 @@ impl Gate {
                 // Only Files opening the delegated Add page can initiate this
                 // read or refuse the handoff. Never retain a login or write.
                 NetworkCommand::Query {
-                    browser, query: NetworkQuery::Discover, password: None, ..
+                    browser,
+                    query: NetworkQuery::Discover,
+                    password: None,
+                    ..
                 } if self.opening_add.is_some_and(|(id, _)| *browser == id) => {}
                 NetworkCommand::CancelAdd { browser, request }
                     if self.opening_add == Some((*browser, *request)) => {}
-                NetworkCommand::Close { .. } | NetworkCommand::EndDiscovery(_) | NetworkCommand::Release { .. } => return Some(cmd),
+                NetworkCommand::Close { .. }
+                | NetworkCommand::EndDiscovery(_)
+                | NetworkCommand::Release { .. } => return Some(cmd),
                 _ => return None,
             },
             Command::Browse(_)
@@ -232,8 +257,12 @@ impl Context {
                     self.link.send(command);
                 }
                 if self.frame.take_management_editor(
-                    self.edit.as_ref(), self.editor_token, self.remote.as_ref().map(|p| p.page.revision),
-                ) && self.role.is_management() && !self.remote_suspended() {
+                    self.edit.as_ref(),
+                    self.editor_token,
+                    self.remote.as_ref().map(|p| p.page.revision),
+                ) && self.role.is_management()
+                    && !self.remote_suspended()
+                {
                     self.publish_editor();
                 }
             }
@@ -421,7 +450,12 @@ mod settings_tests {
             ..Gate::default()
         };
         let register = |revision, token| Command::ManagementEditor {
-            task: "settings:1".into(), revision, field: "bottom.seconds".into(), token, visible: true, top: true,
+            task: "settings:1".into(),
+            revision,
+            field: "bottom.seconds".into(),
+            token,
+            visible: true,
+            top: true,
         };
         let edit = Edit::Field {
             revision: 23,
@@ -441,22 +475,38 @@ mod settings_tests {
         assert!(gate.outgoing(register(23, 50)).is_none());
         assert!(!gate.take_management_editor(Some(&edit), 51, Some(23)));
         assert!(gate.outgoing(register(23, 50)).is_none());
-        assert!(gate.outgoing(Command::ManagementEditor {
-            task: "settings:1".into(), revision: 0, field: String::new(), token: 50, visible: false, top: false,
-        }).is_none());
+        assert!(gate
+            .outgoing(Command::ManagementEditor {
+                task: "settings:1".into(),
+                revision: 0,
+                field: String::new(),
+                token: 50,
+                visible: false,
+                top: false,
+            })
+            .is_none());
         assert!(!gate.take_management_editor(Some(&edit), 50, Some(23)));
         assert!(gate.outgoing(register(23, 50)).is_none());
         gate.clear_setup();
         assert!(!gate.take_management_editor(Some(&edit), 50, Some(23)));
 
         // A recycled host can see the same edit key and token in two tasks.
-        assert!(gate.outgoing(Command::ManagementEditor {
-            task: "settings:2".into(), revision: 23, field: "bottom.seconds".into(),
-            token: 50, visible: true, top: false,
-        }).is_none());
+        assert!(gate
+            .outgoing(Command::ManagementEditor {
+                task: "settings:2".into(),
+                revision: 23,
+                field: "bottom.seconds".into(),
+                token: 50,
+                visible: true,
+                top: false,
+            })
+            .is_none());
         assert!(!gate.take_management_editor(Some(&edit), 50, Some(23)));
         let conflicted = Edit::Field {
-            revision: 23, key: "bottom.seconds".into(), remote: true, conflicted: true,
+            revision: 23,
+            key: "bottom.seconds".into(),
+            remote: true,
+            conflicted: true,
         };
         assert!(gate.outgoing(register(23, 50)).is_none());
         assert!(!gate.take_management_editor(Some(&conflicted), 50, Some(23)));
@@ -481,7 +531,8 @@ mod tests {
         let network = |cmd| Command::Network(Box::new(cmd));
         let discover = |serial, password| {
             network(NetworkCommand::Query {
-                browser: 17, serial,
+                browser: 17,
+                serial,
                 query: NetworkQuery::Discover,
                 password,
             })
@@ -496,7 +547,12 @@ mod tests {
         assert_eq!(gate.setup.len(), 1);
         assert!(gate.outgoing(network(NetworkCommand::Cancel(3))).is_none());
         assert!(gate.setup.is_empty());
-        assert!(gate.outgoing(network(NetworkCommand::CancelAdd { browser: 17, request: 3 })).is_none());
+        assert!(gate
+            .outgoing(network(NetworkCommand::CancelAdd {
+                browser: 17,
+                request: 3
+            }))
+            .is_none());
         assert!(matches!(gate.setup.as_slice(), [Command::Network(cmd)]
             if matches!(cmd.as_ref(), NetworkCommand::CancelAdd { browser: 17, request: 3 })));
     }

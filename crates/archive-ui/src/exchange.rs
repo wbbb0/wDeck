@@ -38,7 +38,11 @@ impl Form {
         matches!(
             self.state,
             Some(
-                Step::Export(..) | Step::Import(..) | Step::Restore(_) | Step::Unlink | Step::Abandon
+                Step::Export(..)
+                    | Step::Import(..)
+                    | Step::Restore(_)
+                    | Step::Unlink
+                    | Step::Abandon
             )
         )
     }
@@ -520,7 +524,11 @@ impl Archives {
     pub fn exchange_tick(&mut self) -> Vec<Outcome> {
         let mut expired = Vec::new();
         for (&id, &worker) in &self.exchange_workers {
-            let Some(view) = self.views.get_mut(&id).filter(|v| v.running == Some(worker)) else {
+            let Some(view) = self
+                .views
+                .get_mut(&id)
+                .filter(|v| v.running == Some(worker))
+            else {
                 continue;
             };
             let Some(Step::Working(_, since)) = view.exchange.state else {
@@ -539,7 +547,10 @@ impl Archives {
             }
             expired.push(id);
         }
-        expired.into_iter().flat_map(|id| self.updated_for(id)).collect()
+        expired
+            .into_iter()
+            .flat_map(|id| self.updated_for(id))
+            .collect()
     }
 }
 
@@ -899,8 +910,10 @@ pub(super) fn render(view: &View, mut page: Page) -> Page {
     }
     let back = Field::new(
         "exchange-back",
-        if matches!(step, Step::Export(..) | Step::Import(..) | Step::Restore(..))
-            || (matches!(step, Step::Working(..)) && view.read_cancel.is_some())
+        if matches!(
+            step,
+            Step::Export(..) | Step::Import(..) | Step::Restore(..)
+        ) || (matches!(step, Step::Working(..)) && view.read_cancel.is_some())
         {
             "取消"
         } else {

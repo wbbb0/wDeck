@@ -499,7 +499,10 @@ fn group_menu_returns_to_the_original_category_and_rejects_stale_actions() {
     // The menu leaves the text editor. Returning must renew only the
     // text grant, with all settings and the category unchanged.
     let mut expected = parent.fields;
-    let keys = expected.iter_mut().find(|f| f.key == "layout.binding.keys").unwrap();
+    let keys = expected
+        .iter_mut()
+        .find(|f| f.key == "layout.binding.keys")
+        .unwrap();
     assert!((1..=parent.revision).contains(&keys.edit_generation));
     assert_ne!(page.revision, parent.revision);
     keys.edit_generation = page.revision;
@@ -1329,7 +1332,8 @@ fn independent_layout_contexts_keep_drafts_but_never_reuse_a_page_or_device_gran
     let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
     let a = Uuid::new_v4().to_string();
     let b = Uuid::new_v4().to_string();
-    ui.event(&db, &InputEvent::DeviceAdded(fixture_pad())).unwrap();
+    ui.event(&db, &InputEvent::DeviceAdded(fixture_pad()))
+        .unwrap();
     let mut global = ui.resume(&db, None).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut global, "layout.temporary_edit", "");
     edit(&mut ui, &db, &mut global, "layout.button.South", "");
@@ -1417,7 +1421,8 @@ fn resumed_draft_does_not_overwrite_another_contexts_shared_preset() {
     let restored = ui.resume(&db, Some(&a)).unwrap().page.unwrap();
     assert_eq!(restored.id, "layout.editor");
     assert_eq!(
-        ui.edit(&db, restored.revision, "layout.save", "").unwrap_err(),
+        ui.edit(&db, restored.revision, "layout.save", "")
+            .unwrap_err(),
         LayoutError::Changed
     );
     associate(&db, Some(&a), Some(&id), false).unwrap();
@@ -1446,7 +1451,13 @@ fn suspended_game_override_rechecks_its_parent_but_tracks_independent_speed_chan
     edit(&mut ui, &db, &mut page, "layout.owner_edit", "");
     let mut global = ui.resume(&db, None).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut global, "layout.library", "");
-    edit(&mut ui, &db, &mut global, &format!("layout.preset.{id}"), "");
+    edit(
+        &mut ui,
+        &db,
+        &mut global,
+        &format!("layout.preset.{id}"),
+        "",
+    );
     edit(&mut ui, &db, &mut global, "layout.edit", "");
     edit(&mut ui, &db, &mut global, "layout.button.East", "");
     edit(&mut ui, &db, &mut global, "layout.binding.keys", "Space");

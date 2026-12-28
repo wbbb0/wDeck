@@ -315,9 +315,10 @@ fn compositor_peer(
     stream: &UnixStream,
 ) -> Result<(u32, u32, u64), String> {
     let (uid, pid) = socket_peer(stream)?;
-    let start_time = process_start(pid).ok_or("cannot identify the Gamescope socket owner process")?;
-    let current = fs::metadata(path)
-        .map_err(|error| format!("read Gamescope socket identity: {error}"))?;
+    let start_time =
+        process_start(pid).ok_or("cannot identify the Gamescope socket owner process")?;
+    let current =
+        fs::metadata(path).map_err(|error| format!("read Gamescope socket identity: {error}"))?;
     if current.dev() != info.dev() || current.ino() != info.ino() || uid != info.uid() {
         return Err("Gamescope socket changed during ownership check".into());
     }

@@ -54,7 +54,10 @@ pub(super) fn editor_page(config: &HudConfig, layout: HudLayout) -> Page {
     let items = config.items(layout);
     let mut page = Page::new(format!("hud.editor.{}", layout.index()), "性能显示").catalog_list(
         items.len(),
-        HudItem::ALL.into_iter().map(|item| item.key().to_owned()).collect(),
+        HudItem::ALL
+            .into_iter()
+            .map(|item| item.key().to_owned())
+            .collect(),
     );
     page.hud_editor = Some(HudEditor {
         layout,
@@ -71,10 +74,17 @@ pub(super) fn editor_page(config: &HudConfig, layout: HudLayout) -> Page {
     }
     let current = layout == config.layout;
     page.push(
-        Field::new(APPLY, if current { "当前布局" } else { "设为当前布局" })
-            .action()
-            .off(current)
-            .footer(Nav::Y, Emphasis::Normal),
+        Field::new(
+            APPLY,
+            if current {
+                "当前布局"
+            } else {
+                "设为当前布局"
+            },
+        )
+        .action()
+        .off(current)
+        .footer(Nav::Y, Emphasis::Normal),
     );
     page
 }
@@ -211,13 +221,17 @@ mod tests {
 
     #[test]
     #[ignore = "requires isolated X11 and built Home"]
-    fn sidebar_actor_hud_settings_and_quick_selection_share_only_confirmed_preferences() -> Result<()> {
+    fn sidebar_actor_hud_settings_and_quick_selection_share_only_confirmed_preferences(
+    ) -> Result<()> {
         ensure!(enabled("WD_ISOLATED"), "isolated checks only");
         let temp = tempfile::tempdir()?;
         let (tx, _signals) = crossbeam_channel::unbounded();
         let (updates, _clients) = crossbeam_channel::unbounded();
         let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
-        core.navigate_settings(View::System(SettingsCategory::Appearance), SettingsMove::Open)?;
+        core.navigate_settings(
+            View::System(SettingsCategory::Appearance),
+            SettingsMove::Open,
+        )?;
         let revision = |core: &Core| core.pages.permits[&SETTINGS].wire.revision;
         let apply = |core: &mut Core, key: &str, value: &str| {
             core.field(SETTINGS, revision(core), key, value.into())
@@ -250,7 +264,10 @@ mod tests {
             ] {
                 let prior = revision(&core);
                 apply(&mut core, key, value)?;
-                ensure!(revision(&core) > prior, "HUD fixture action rejected: {key}");
+                ensure!(
+                    revision(&core) > prior,
+                    "HUD fixture action rejected: {key}"
+                );
                 pages.push(projection(&core, SettingsMove::Replay));
             }
             assert_eq!(core.control.hud, before);
@@ -387,9 +404,13 @@ mod tests {
         assert!(!old.accepts(old.revision, "hud.tab.1", "end"));
         let next = pages.grant(SETTINGS, View::HudEditor, editor_page(&config, Compact));
         assert_ne!(old.revision, next.revision);
-        assert!(pages.authorize(SETTINGS, old.revision, Fps.key(), "end").is_none());
+        assert!(pages
+            .authorize(SETTINGS, old.revision, Fps.key(), "end")
+            .is_none());
         assert!(pages.authorize(SETTINGS, old.revision, APPLY, "").is_none());
-        assert!(pages.authorize(SETTINGS, next.revision, APPLY, "").is_some());
+        assert!(pages
+            .authorize(SETTINGS, next.revision, APPLY, "")
+            .is_some());
         assert_eq!(pages.hud_editor().unwrap().layout, Compact);
         assert_eq!(config.layout, Horizontal);
         assert!(!config.enabled);

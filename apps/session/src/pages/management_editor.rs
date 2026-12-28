@@ -13,12 +13,19 @@ pub(super) struct Grant {
 }
 
 impl Grant {
-    fn foreground(&self, focus: &crate::focus::Focus, client: Option<u64>, window: Option<u32>) -> bool {
+    fn foreground(
+        &self,
+        focus: &crate::focus::Focus,
+        client: Option<u64>,
+        window: Option<u32>,
+    ) -> bool {
         self.token != 0
             && client == Some(self.client)
             && focus.page_receiver(self.generation, self.role) == Some(self.role)
             && focus.base().is_some_and(|base| {
-                base.role == Some(self.role) && base.task == self.task && Some(base.window) == window
+                base.role == Some(self.role)
+                    && base.task == self.task
+                    && Some(base.window) == window
             })
     }
 }
@@ -31,13 +38,15 @@ impl Pages {
     fn release_management_editor(&mut self, grant: &Grant) -> bool {
         // Page replacement may have revoked the permit before the client
         // closes its editor. The close only surrenders an existing token.
-        self.management_editor.take_if(|g| {
-            g.role == grant.role
-                && g.task == grant.task
-                && g.client == grant.client
-                && g.generation == grant.generation
-                && g.token == grant.token
-        }).is_some()
+        self.management_editor
+            .take_if(|g| {
+                g.role == grant.role
+                    && g.task == grant.task
+                    && g.client == grant.client
+                    && g.generation == grant.generation
+                    && g.token == grant.token
+            })
+            .is_some()
     }
 
     // Steam list and archive editors use the same public text control.
@@ -48,11 +57,18 @@ impl Pages {
             return None;
         }
         let field = p.wire.field(&grant.key).filter(|f| !f.disabled)?;
-        let Control::Text { limit, secret: false } = field.control else { return None };
+        let Control::Text {
+            limit,
+            secret: false,
+        } = field.control
+        else {
+            return None;
+        };
         let allowed = match (grant.role, &p.view) {
             (Role::App(ManagementKind::Saves), View::Saves(id)) => {
                 p.wire.id.strip_prefix("saves:") == Some(id.as_str())
-                    && grant.key == "manual-path" && limit == 1024
+                    && grant.key == "manual-path"
+                    && limit == 1024
             }
             (Role::App(ManagementKind::SteamList), View::SteamList) => matches!(
                 (p.wire.id.as_str(), grant.key.as_str(), limit),
@@ -68,9 +84,13 @@ impl Pages {
 
 impl Core {
     fn editor_owner_live(&self, grant: &Grant) -> bool {
-        grant.foreground(&self.focus, self.ui.epoch(grant.role), self.ui.window(grant.role))
-            && self.management.role(&grant.task) == Some(grant.role)
-            && (grant.role == SETTINGS || self.pages.management_task(grant.role) == Some(grant.task.as_str()))
+        grant.foreground(
+            &self.focus,
+            self.ui.epoch(grant.role),
+            self.ui.window(grant.role),
+        ) && self.management.role(&grant.task) == Some(grant.role)
+            && (grant.role == SETTINGS
+                || self.pages.management_task(grant.role) == Some(grant.task.as_str()))
     }
 
     fn editor_field_live(&self, grant: &Grant) -> bool {
@@ -81,14 +101,23 @@ impl Core {
             Role::App(ManagementKind::Storage) => self.pages.storage_editor_allowed(revision, key),
             Role::App(ManagementKind::Layouts) => {
                 self.pages.layout_editor_allowed(revision, key)
-                    && self.pages.permits.get(&grant.role).is_some_and(|p| self.layout_target_live(&p.view))
+                    && self
+                        .pages
+                        .permits
+                        .get(&grant.role)
+                        .is_some_and(|p| self.layout_target_live(&p.view))
             }
-            Role::App(ManagementKind::Saves) => self.pages.public_editor_permit(grant).is_some_and(|p| {
-                self.pages.archive.is_some_and(|owner| {
-                    self.archive_visible(owner) && self.archives.current_revision(owner, p.original)
+            Role::App(ManagementKind::Saves) => {
+                self.pages.public_editor_permit(grant).is_some_and(|p| {
+                    self.pages.archive.is_some_and(|owner| {
+                        self.archive_visible(owner)
+                            && self.archives.current_revision(owner, p.original)
+                    })
                 })
-            }),
-            Role::App(ManagementKind::SteamList) => self.pages.public_editor_permit(grant).is_some(),
+            }
+            Role::App(ManagementKind::SteamList) => {
+                self.pages.public_editor_permit(grant).is_some()
+            }
             _ => false,
         }
     }
@@ -102,9 +131,17 @@ impl Core {
         token: u64,
         keyboard: Option<KeyboardEdge>,
     ) -> Result<()> {
-        let Some(client) = self.ui.epoch(role) else { return Ok(()) };
+        let Some(client) = self.ui.epoch(role) else {
+            return Ok(());
+        };
         let grant = Grant {
-            role, task, client, generation: self.focus.epoch, revision, key, token,
+            role,
+            task,
+            client,
+            generation: self.focus.epoch,
+            revision,
+            key,
+            token,
         };
         if !self.editor_owner_live(&grant) {
             return Ok(());
@@ -132,8 +169,10 @@ impl Core {
 
     pub(crate) fn management_editor_live(&self, role: Role, token: u64) -> bool {
         self.pages.management_editor.as_ref().is_some_and(|grant| {
-            grant.role == role && grant.token == token
-                && self.editor_owner_live(grant) && self.editor_field_live(grant)
+            grant.role == role
+                && grant.token == token
+                && self.editor_owner_live(grant)
+                && self.editor_field_live(grant)
         })
     }
 
@@ -173,7 +212,10 @@ mod tests {
         assert!(!grant.foreground(&focus, Some(7), Some(11)));
         focus.confirmed = true;
         assert!(grant.foreground(&focus, Some(7), Some(11)));
-        let zero = Grant { token: 0, ..registration() };
+        let zero = Grant {
+            token: 0,
+            ..registration()
+        };
         assert!(!zero.foreground(&focus, Some(7), Some(11)));
         assert!(!grant.foreground(&focus, Some(8), Some(11)));
         assert!(!grant.foreground(&focus, Some(7), Some(12)));
@@ -185,20 +227,44 @@ mod tests {
         focus.current.as_mut().unwrap().layer = None;
         focus.current.as_mut().unwrap().base.task = "list:2".into();
         assert!(!grant.foreground(&focus, Some(7), Some(11)));
-        focus.current.as_mut().unwrap().base.task.clone_from(&grant.task);
+        focus
+            .current
+            .as_mut()
+            .unwrap()
+            .base
+            .task
+            .clone_from(&grant.task);
         focus.epoch += 1;
         assert!(!grant.foreground(&focus, Some(7), Some(11)));
     }
 
     #[test]
     fn a_delayed_release_or_unrelated_client_exit_cannot_clear_another_editor() {
-        let mut pages = Pages { management_editor: Some(registration()), ..Pages::default() };
+        let mut pages = Pages {
+            management_editor: Some(registration()),
+            ..Pages::default()
+        };
         pages.forget_management_editor(SETTINGS);
-        assert!(!pages.release_management_editor(&Grant { token: 8, ..registration() }));
-        assert!(!pages.release_management_editor(&Grant { role: SETTINGS, ..registration() }));
-        assert!(!pages.release_management_editor(&Grant { task: "list:2".into(), ..registration() }));
-        assert!(!pages.release_management_editor(&Grant { generation: 18, ..registration() }));
-        assert!(!pages.release_management_editor(&Grant { client: 8, ..registration() }));
+        assert!(!pages.release_management_editor(&Grant {
+            token: 8,
+            ..registration()
+        }));
+        assert!(!pages.release_management_editor(&Grant {
+            role: SETTINGS,
+            ..registration()
+        }));
+        assert!(!pages.release_management_editor(&Grant {
+            task: "list:2".into(),
+            ..registration()
+        }));
+        assert!(!pages.release_management_editor(&Grant {
+            generation: 18,
+            ..registration()
+        }));
+        assert!(!pages.release_management_editor(&Grant {
+            client: 8,
+            ..registration()
+        }));
         assert!(pages.release_management_editor(&registration()));
         assert!(!pages.release_management_editor(&registration()));
         pages.management_editor = Some(registration());
@@ -215,10 +281,20 @@ mod tests {
             (LIST, View::SteamList, "steam-list-draft", "list-text", 60),
             (LIST, View::SteamList, "steam-list-draft", "list-text", 540),
             (LIST, View::SteamList, "steam-list-draft", "list-title", 120),
-            (saves, View::Saves("install".into()), "saves:install", "manual-path", 1024),
+            (
+                saves,
+                View::Saves("install".into()),
+                "saves:install",
+                "manual-path",
+                1024,
+            ),
         ] {
             pages.stacks.insert(role, vec![view.clone()]);
-            let mut grant = Grant { role, key: key.into(), ..registration() };
+            let mut grant = Grant {
+                role,
+                key: key.into(),
+                ..registration()
+            };
             let page = Page::new(id, "test").fields([Field::new(key, "text").edit(limit)]);
             grant.revision = pages.grant(role, view.clone(), page.clone()).revision;
             assert!(pages.public_editor_permit(&grant).is_some());

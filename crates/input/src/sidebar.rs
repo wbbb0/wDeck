@@ -104,7 +104,11 @@ impl SidebarTimeline {
     ) -> SidebarPress {
         let mut press = self.capture(generation, gesture, source, Some(earliest));
         if earliest > latest
-            || self.history.iter().flatten().any(|(at, _)| earliest < *at && *at <= latest)
+            || self
+                .history
+                .iter()
+                .flatten()
+                .any(|(at, _)| earliest < *at && *at <= latest)
             || matches!(&press.banner, SidebarBanner::Visible(n) if n.visible_until <= latest)
         {
             press.banner = SidebarBanner::Unknown;

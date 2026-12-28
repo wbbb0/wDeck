@@ -1898,9 +1898,7 @@ mod tests {
                 revision: 1,
             });
             state.snapshots.push_back(snapshot);
-            state.queue(ticket, None, false, Effect::Query, |_| {
-                Ok(empty_entries())
-            })?;
+            state.queue(ticket, None, false, Effect::Query, |_| Ok(empty_entries()))?;
             state.bind(
                 ticket,
                 serial,

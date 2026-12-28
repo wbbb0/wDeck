@@ -5,15 +5,14 @@ mod control_center;
 mod disk_tests;
 mod game;
 pub(super) mod hud;
-mod management_editor;
 mod layouts;
+mod management_editor;
 mod notice_feed;
 #[cfg(test)]
 mod observation_tests;
 pub(crate) mod proxy;
 mod quick_layout;
 mod settings_navigation;
-mod tool_navigation;
 mod sidebar_settings;
 #[cfg(test)]
 mod sidebar_tests;
@@ -23,6 +22,7 @@ mod steam_list_tests;
 #[cfg(test)]
 mod stop_tests;
 mod system;
+mod tool_navigation;
 mod update_center;
 #[cfg(test)]
 mod update_tests;
@@ -221,7 +221,10 @@ pub(super) enum View {
 
 impl View {
     fn update_view(&self) -> bool {
-        matches!(self, View::Updates(_) | View::Runtimes(_) | View::Diagnostics)
+        matches!(
+            self,
+            View::Updates(_) | View::Runtimes(_) | View::Diagnostics
+        )
     }
 
     fn accepts_data_host(&self, role: Role) -> bool {
@@ -531,7 +534,9 @@ impl Pages {
         if let Some(task) = self.management_task(role) {
             return self.tool_contains(role, task, view);
         }
-        self.stacks.get(&role).is_some_and(|stack| stack.contains(view))
+        self.stacks
+            .get(&role)
+            .is_some_and(|stack| stack.contains(view))
     }
 
     pub(super) fn view(&self, r: Role) -> Option<View> {
@@ -819,8 +824,11 @@ impl Core {
                     .get(&r)
                     .is_none_or(|audio| same_audio_targets(&old.audio, audio));
             page.revision = original;
-            if same && (view != View::Shelf(ShelfTab::Notices)
-                || self.notices.issued_here(self.focus.epoch, old.wire.revision))
+            if same
+                && (view != View::Shelf(ShelfTab::Notices)
+                    || self
+                        .notices
+                        .issued_here(self.focus.epoch, old.wire.revision))
             {
                 return;
             }
@@ -984,10 +992,14 @@ impl Core {
         if added {
             if let Some(tool) = self.pages.tool(role) {
                 previous = Some(tool.clone());
-                self.pages.change_tool(role, tool_navigation::Change::Enter(view.clone(), movement))?;
+                self.pages
+                    .change_tool(role, tool_navigation::Change::Enter(view.clone(), movement))?;
             } else {
                 let stack = self.pages.stacks.entry(role).or_default();
-                if matches!(view, View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_) | View::SteamList) {
+                if matches!(
+                    view,
+                    View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_) | View::SteamList
+                ) {
                     reuse = stack.iter().position(|entry| entry == &view);
                 }
                 ensure!(stack.len() < 12 || reuse.is_some(), "too many views");
@@ -1020,7 +1032,11 @@ impl Core {
                 self.transfers.revoke_route();
             }
             if let Some(index) = reuse {
-                self.pages.stacks.get_mut(&role).expect("pushed view").remove(index);
+                self.pages
+                    .stacks
+                    .get_mut(&role)
+                    .expect("pushed view")
+                    .remove(index);
             }
             if retire_legacy {
                 self.monitor.legacy.leave();
@@ -1047,7 +1063,10 @@ impl Core {
         }
         self.pages.retire_device(role);
         let (removed, empty) = if self.pages.management_task(role).is_some() {
-            (self.pages.change_tool(role, tool_navigation::Change::Pop)?, false)
+            (
+                self.pages.change_tool(role, tool_navigation::Change::Pop)?,
+                false,
+            )
         } else {
             let stack = self.pages.stacks.entry(role).or_default();
             // Leave the root painted while sliding out. A reversal can reuse it.
@@ -1084,7 +1103,9 @@ impl Core {
             Some(View::Updates(updater::Screen::Hub)) if role == UPDATES => {
                 self.return_from_management(role)
             }
-            Some(View::Shelf(ShelfTab::Notices)) if self.notices.collapse() => self.render_page(role),
+            Some(View::Shelf(ShelfTab::Notices)) if self.notices.collapse() => {
+                self.render_page(role)
+            }
             Some(View::Proxy) if self.pages.proxy.back() => self.render_page(role),
             Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. }) => {
                 ensure!(role == LAYOUTS, "layout host required");
@@ -1112,7 +1133,9 @@ impl Core {
                 let out = self.archives.back(owner);
                 self.save_result(out)
             }
-            Some(View::Repair(id)) if self.repair_install(role, id).is_some() => self.repair_back(id),
+            Some(View::Repair(id)) if self.repair_install(role, id).is_some() => {
+                self.repair_back(id)
+            }
             Some(View::Runtime(review)) => {
                 self.cancel_runtime_review(&review);
                 self.pop(role)
@@ -1161,17 +1184,19 @@ impl Core {
                 self.open_management(ManagementKind::Storage, None, Some(View::Storage))
             }
             Route::SteamList if r == Role::Home => {
-                let first = self.pages.view(STEAM_LIST).is_none().then_some(View::SteamList);
+                let first = self
+                    .pages
+                    .view(STEAM_LIST)
+                    .is_none()
+                    .then_some(View::SteamList);
                 self.open_management(ManagementKind::SteamList, None, first)
             }
             Route::SteamList => Ok(()),
-            Route::Disk if r == Role::Home && self.pages.view(r).is_none() => {
-                self.open_management(
-                    ManagementKind::Storage,
-                    None,
-                    Some(View::Disk(disk::Screen::Overview)),
-                )
-            }
+            Route::Disk if r == Role::Home && self.pages.view(r).is_none() => self.open_management(
+                ManagementKind::Storage,
+                None,
+                Some(View::Disk(disk::Screen::Overview)),
+            ),
             Route::Disk => Ok(()),
             Route::Hidden if r == Role::Home && self.pages.view(r).is_none() => {
                 self.push(r, View::Hidden)
@@ -1206,9 +1231,7 @@ impl Core {
     }
     pub(super) fn render_page(&mut self, r: Role) -> Result<()> {
         if r == GAME && self.focus.valid(self.focus.epoch, GAME) {
-            if let Some(View::Runtime(review)) =
-                self.pages.view_mut(r)
-            {
+            if let Some(View::Runtime(review)) = self.pages.view_mut(r) {
                 review.retire_stale_check(self.focus.epoch);
             }
         }
@@ -1237,7 +1260,9 @@ impl Core {
             View::Hud => hud::settings_page(&self.control.hud),
             View::HudEditor => hud::editor_page(
                 &self.control.hud,
-                self.pages.hud_editor().map_or(self.hud_layout(), |e| e.layout),
+                self.pages
+                    .hud_editor()
+                    .map_or(self.hud_layout(), |e| e.layout),
             ),
             View::QuickLayout => self
                 .control
@@ -1340,7 +1365,10 @@ impl Core {
                 }
                 ShelfTab::System => self.sidebar_system_page(),
                 ShelfTab::Notices => {
-                    let live = self.notices.expanded_task().is_some_and(|task| self.openable_task(task));
+                    let live = self
+                        .notices
+                        .expanded_task()
+                        .is_some_and(|task| self.openable_task(task));
                     let mut feed = self.notices.page(live);
                     self.monitor.warnings.append_to_feed(&mut feed);
                     feed
@@ -1396,10 +1424,16 @@ impl Core {
         {
             return Ok(());
         }
-        let Some(control) = system::QuickControl::for_key(key) else { return Ok(()) };
-        if role != Role::Shell || !permit.wire.field(key).is_some_and(|field| {
-            !field.disabled && !field.details.is_empty() && field.details == control.definition().3
-        }) {
+        let Some(control) = system::QuickControl::for_key(key) else {
+            return Ok(());
+        };
+        if role != Role::Shell
+            || !permit.wire.field(key).is_some_and(|field| {
+                !field.disabled
+                    && !field.details.is_empty()
+                    && field.details == control.definition().3
+            })
+        {
             return Ok(());
         }
         if let Some(view) = control.detail_view() {
@@ -1409,7 +1443,11 @@ impl Core {
     }
 
     pub(super) fn update_quick(&mut self) -> Result<()> {
-        if self.focus.displayed_page().is_some_and(|t| t.role == Some(Role::Shell)) {
+        if self
+            .focus
+            .displayed_page()
+            .is_some_and(|t| t.role == Some(Role::Shell))
+        {
             match self.pages.view(Role::Shell) {
                 Some(View::Shelf(ShelfTab::Controls | ShelfTab::System) | View::QuickHud) => {
                     self.render_page(Role::Shell)?;
@@ -1686,7 +1724,11 @@ impl Core {
             return Ok(());
         }
         if !self.game_view_live(r, &view) {
-            return if key == "back" { self.pop(r) } else { self.render_page(r) };
+            return if key == "back" {
+                self.pop(r)
+            } else {
+                self.render_page(r)
+            };
         }
         if matches!(view, View::Import(_) | View::Saves(_)) && !self.admit_task() {
             self.inform("系统正忙，请稍后重试");
@@ -1721,7 +1763,9 @@ impl Core {
             View::Runtime(review) => self.review_action(r, review, key),
             View::Runtimes(n) => self.runtime_list_action(r, *n, key),
             View::Diagnostics => match key {
-                "storage" => self.open_management(ManagementKind::Storage, None, Some(View::Storage)),
+                "storage" => {
+                    self.open_management(ManagementKind::Storage, None, Some(View::Storage))
+                }
                 "display" => self.open_management(
                     ManagementKind::Settings,
                     None,
@@ -1816,7 +1860,10 @@ impl Core {
                 self.import_result(out, true)
             }
             View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. } => {
-                if r != LAYOUTS || !self.focus.confirmed || !self.accepts_page_reply(r, self.focus.epoch) {
+                if r != LAYOUTS
+                    || !self.focus.confirmed
+                    || !self.accepts_page_reply(r, self.focus.epoch)
+                {
                     return Ok(());
                 }
                 if !self.layout_target_live(&view) {
@@ -1864,14 +1911,19 @@ impl Core {
                     self.inform("请退出此游戏并完成相关文件操作，再重新核对存档");
                     return self.render_page(r);
                 }
-                if matches!(key, "change-confirm" | "restore-confirm" | "recover" | "snapshot") {
+                if matches!(
+                    key,
+                    "change-confirm" | "restore-confirm" | "recover" | "snapshot"
+                ) {
                     let scope = self
                         .game(id)
                         .ok()
                         .map(|g| self.clear_scope(&g))
                         .transpose()?
                         .flatten();
-                    if !self.archives.clearance_matches(owner.install, scope.as_ref())
+                    if !self
+                        .archives
+                        .clearance_matches(owner.install, scope.as_ref())
                         || !self.archive_write_ready(id)
                     {
                         self.inform("游戏或文件操作状态已变化，请重新核对");
@@ -2028,9 +2080,10 @@ impl Core {
                 notices::Effect::Task(id) if self.openable_task(&id) => self.visit_task(&id),
                 notices::Effect::Task(_) | notices::Effect::List => self.update_notices(),
             },
-            View::Game(id) | View::Details(id) | View::Remove(id) | View::SteamInstall { id, .. } => {
-                self.game_field(r, id, key, value)
-            }
+            View::Game(id)
+            | View::Details(id)
+            | View::Remove(id)
+            | View::SteamInstall { id, .. } => self.game_field(r, id, key, value),
             View::Repair(id) => self.repair_field(*id, key),
             View::LibraryTransfer(id) => self.transfer_field(*id, key, value),
             View::SteamList => self.steam_list_field(key, &value),
@@ -2253,7 +2306,10 @@ mod tests {
         assert!(pages.take_reader(44).is_none());
         pages.stacks.insert(Role::Shell, vec![View::Warnings]);
         assert!(pages.reader_root());
-        pages.stacks.insert(Role::Shell, vec![View::Shelf(ShelfTab::Notices), View::Warnings]);
+        pages.stacks.insert(
+            Role::Shell,
+            vec![View::Shelf(ShelfTab::Notices), View::Warnings],
+        );
         assert!(!pages.reader_root());
     }
 

@@ -5,7 +5,12 @@ use updater::Screen;
 #[test]
 fn update_projections_never_authorize_a_different_host() {
     let mut pages = Pages::default();
-    for role in [Role::Home, SETTINGS, Role::App(ManagementKind::Game), UPDATES] {
+    for role in [
+        Role::Home,
+        SETTINGS,
+        Role::App(ManagementKind::Game),
+        UPDATES,
+    ] {
         for view in [
             View::Updates(Screen::Hub),
             View::Runtimes(0),
@@ -25,7 +30,9 @@ fn update_projections_never_authorize_a_different_host() {
     pages.stacks.insert(UPDATES, vec![View::Proxy]);
     let proxy = Page::new("proxy", "网络代理").fields([Field::new("apply", "应用")]);
     let wire = pages.grant(UPDATES, View::Proxy, proxy);
-    assert!(pages.authorize(UPDATES, wire.revision, "apply", "").is_none());
+    assert!(pages
+        .authorize(UPDATES, wire.revision, "apply", "")
+        .is_none());
 }
 
 #[test]
@@ -38,9 +45,18 @@ fn component_links_do_not_cross_platform_boundaries() {
     ] {
         assert_eq!(updater::Destination::component(id, false), Some(target));
     }
-    assert_eq!(updater::Destination::component(updater::SYSTEM, false), None);
-    assert_eq!(updater::Destination::component(updater::SYSTEM, true), Some(Armada));
-    assert_eq!(updater::Destination::component("updates.unknown", true), None);
+    assert_eq!(
+        updater::Destination::component(updater::SYSTEM, false),
+        None
+    );
+    assert_eq!(
+        updater::Destination::component(updater::SYSTEM, true),
+        Some(Armada)
+    );
+    assert_eq!(
+        updater::Destination::component("updates.unknown", true),
+        None
+    );
 }
 
 fn page(core: &Core) -> &Page {
@@ -232,13 +248,19 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
     assert_eq!(page(&core).note, "系统更新由当前发行版管理");
     assert!(page(&core).field("armada.reboot").is_none());
     core.update_field(UPDATES, &Screen::Armada, "armada.reboot", "")?;
-    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Armada)));
+    assert_eq!(
+        core.pages.view(UPDATES),
+        Some(View::Updates(Screen::Armada))
+    );
     core.pop(UPDATES)?;
     press(&mut core, "client")?;
     assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Steam)));
     core.pop(UPDATES)?;
     press(&mut core, "version.wdeck")?;
-    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Frontend)));
+    assert_eq!(
+        core.pages.view(UPDATES),
+        Some(View::Updates(Screen::Frontend))
+    );
     core.pop(UPDATES)?;
     press(&mut core, "advanced")?;
     assert!(page(&core).field("updates.games").is_some());
@@ -319,10 +341,18 @@ fn ally_update_center_shortcuts_keep_the_source_and_do_not_lend_its_grant() -> R
     let (updates, _clients) = crossbeam_channel::unbounded();
     let mut core = Core::create(fixture_paths(home.path())?, false, tx, updates)?;
     for (source, key, target) in [
-        (View::Diagnostics, "storage", Role::App(ManagementKind::Storage)),
+        (
+            View::Diagnostics,
+            "storage",
+            Role::App(ManagementKind::Storage),
+        ),
         (View::Diagnostics, "display", SETTINGS),
         (View::Updates(Screen::Preferences), "proxy", SETTINGS),
-        (View::Updates(Screen::BananaAdvanced), "banana.proxy", SETTINGS),
+        (
+            View::Updates(Screen::BananaAdvanced),
+            "banana.proxy",
+            SETTINGS,
+        ),
     ] {
         core.open(Role::Home, Route::Updates)?;
         present_updates(&mut core)?;
@@ -387,7 +417,10 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     core.open_updates(core.updater.work_target(&work.id).unwrap())?;
     let reopened = present_updates(&mut core)?;
     assert_ne!(reopened, live);
-    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Armada)));
+    assert_eq!(
+        core.pages.view(UPDATES),
+        Some(View::Updates(Screen::Armada))
+    );
     assert_eq!(page(&core).field("armada.progress").unwrap().value, "72%");
     assert!(!core.card_list().iter().any(|c| c.id == work.id));
     core.pop(UPDATES)?;

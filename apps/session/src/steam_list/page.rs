@@ -145,9 +145,9 @@ impl State {
         }
         let app = app.to_string();
         let id = db::steam_id(&app)?;
-        records.iter().find(|record| {
-            record.install.id == id && record.steam.as_deref() == Some(app.as_str())
-        })
+        records
+            .iter()
+            .find(|record| record.install.id == id && record.steam.as_deref() == Some(app.as_str()))
     }
 
     fn page(&self, records: &[db::Record]) -> Page {

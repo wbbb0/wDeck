@@ -37,7 +37,12 @@ pub(super) enum Change {
 
 impl Binding {
     fn new(role: Role) -> Self {
-        Self { role, steps: Vec::new(), movement: None, back: None }
+        Self {
+            role,
+            steps: Vec::new(),
+            movement: None,
+            back: None,
+        }
     }
 
     fn top(&self) -> Option<&View> {
@@ -49,19 +54,38 @@ impl Binding {
             return false;
         }
         self.back = None;
-        let parent = self.steps.iter().rev().skip(1)
+        let parent = self
+            .steps
+            .iter()
+            .rev()
+            .skip(1)
             .find(|step| !matches!(step.kind, Kind::UnseenHub | Kind::UnseenLink))
             .map(|step| step.id);
         target == parent
     }
 
-    fn enter(&mut self, view: View, mut movement: SettingsMove, id: u64, staging: bool) -> Result<()> {
+    fn enter(
+        &mut self,
+        view: View,
+        mut movement: SettingsMove,
+        id: u64,
+        staging: bool,
+    ) -> Result<()> {
         let link = self.role == UPDATES && movement == SettingsMove::Open;
-        let replacing = self.steps.last().is_some_and(|s| s.kind == Kind::UpdateLink);
+        let replacing = self
+            .steps
+            .last()
+            .is_some_and(|s| s.kind == Kind::UpdateLink);
         // A temporary link must not consume an older occurrence of the same
         // screen buried below the user's current work.
-        let reuse = self.steps.iter().position(|step| !link && step.view == view);
-        ensure!(self.steps.len() < 32 || reuse.is_some() || (link && replacing), "too many views");
+        let reuse = self
+            .steps
+            .iter()
+            .position(|step| !link && step.view == view);
+        ensure!(
+            self.steps.len() < 32 || reuse.is_some() || (link && replacing),
+            "too many views"
+        );
         if replacing {
             if link {
                 // Only the unmodified direct landing is replaceable. A user
@@ -77,7 +101,13 @@ impl Binding {
                 }
             } else if staging && matches!(view, View::Updates(updater::Screen::BananaPrepare(_))) {
                 self.steps.last_mut().unwrap().kind = Kind::UnseenLink;
-                movement = if self.steps.iter().rev().nth(1).is_some_and(|s| s.kind == Kind::UnseenHub) {
+                movement = if self
+                    .steps
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|s| s.kind == Kind::UnseenHub)
+                {
                     SettingsMove::Category
                 } else {
                     SettingsMove::Open
@@ -113,7 +143,11 @@ impl Binding {
         self.steps.push(Step {
             id,
             view,
-            kind: if link { Kind::UpdateLink } else { Kind::Ordinary },
+            kind: if link {
+                Kind::UpdateLink
+            } else {
+                Kind::Ordinary
+            },
         });
         self.movement = Some(movement);
         Ok(())
@@ -152,7 +186,11 @@ impl Pages {
     pub(crate) fn bind_tool(&mut self, role: Role, task: &str, generation: Option<u64>) {
         if let Some(old) = self.tool_mut(role) {
             old.back = None;
-            if let Some(Step { view: View::Runtime(review), .. }) = old.steps.last_mut() {
+            if let Some(Step {
+                view: View::Runtime(review),
+                ..
+            }) = old.steps.last_mut()
+            {
                 // A check issued under the previous focus epoch cannot be
                 // confirmed from a parked installation or a rolled-back frame.
                 review.covered();
@@ -170,7 +208,11 @@ impl Pages {
         }
         self.permits.remove(&role);
         self.tools.active.insert(role, task.to_owned());
-        let binding = self.tools.tasks.entry(task.to_owned()).or_insert_with(|| Binding::new(role));
+        let binding = self
+            .tools
+            .tasks
+            .entry(task.to_owned())
+            .or_insert_with(|| Binding::new(role));
         binding.back = None;
         binding.movement = None;
     }
@@ -191,7 +233,10 @@ impl Pages {
             self.tools.tasks.remove(&candidate.task);
         }
         self.tools.active.remove(&role);
-        if let Some(previous) = candidate.previous.filter(|id| self.tools.tasks.contains_key(id)) {
+        if let Some(previous) = candidate
+            .previous
+            .filter(|id| self.tools.tasks.contains_key(id))
+        {
             self.tools.active.insert(role, previous);
             if role == SAVES {
                 self.archive = candidate.archive;
@@ -209,11 +254,17 @@ impl Pages {
     }
 
     pub(super) fn change_tool(&mut self, role: Role, change: Change) -> Result<Option<View>> {
-        if role == UPDATES && self.view_ref(role).is_none()
-            && matches!(&change, Change::Enter(_, SettingsMove::Open)) {
+        if role == UPDATES
+            && self.view_ref(role).is_none()
+            && matches!(&change, Change::Enter(_, SettingsMove::Open))
+        {
             self.replace_tool_root(role, View::Updates(updater::Screen::Hub))?;
         }
-        let staging = self.tools.candidate.as_ref().is_some_and(|p| p.role == role);
+        let staging = self
+            .tools
+            .candidate
+            .as_ref()
+            .is_some_and(|p| p.role == role);
         let id = self.next();
         let tool = self.tool_mut(role).context("unbound management task")?;
         let removed = match change {
@@ -225,7 +276,11 @@ impl Pages {
                 let same = tool.steps.len() == 1 && tool.top() == Some(&view);
                 if !same {
                     tool.steps.clear();
-                    let kind = if role == UPDATES { Kind::UnseenHub } else { Kind::Ordinary };
+                    let kind = if role == UPDATES {
+                        Kind::UnseenHub
+                    } else {
+                        Kind::Ordinary
+                    };
                     tool.steps.push(Step { id, view, kind });
                 }
                 tool.movement = Some(SettingsMove::Replay);
@@ -234,13 +289,21 @@ impl Pages {
             Change::Pop => {
                 ensure!(tool.steps.len() > 1, "cannot pop management root");
                 let removed = tool.steps.pop().map(|step| step.view);
-                let implicit_hub = tool.steps.iter().rev().nth(1)
+                let implicit_hub = tool
+                    .steps
+                    .iter()
+                    .rev()
+                    .nth(1)
                     .is_some_and(|step| step.kind == Kind::UnseenHub);
                 let parent = tool.steps.last_mut().expect("management parent");
                 tool.movement = Some(match parent.kind {
                     Kind::UnseenLink => {
                         parent.kind = Kind::UpdateLink;
-                        if implicit_hub { SettingsMove::Category } else { SettingsMove::Open }
+                        if implicit_hub {
+                            SettingsMove::Category
+                        } else {
+                            SettingsMove::Open
+                        }
                     }
                     Kind::UnseenHub => {
                         parent.kind = Kind::Ordinary;
@@ -275,16 +338,23 @@ impl Pages {
     }
 
     pub(super) fn take_movement(&mut self, role: Role) -> SettingsMove {
-        self.tool_mut(role).and_then(|b| b.movement.take()).unwrap_or(SettingsMove::Replay)
+        self.tool_mut(role)
+            .and_then(|b| b.movement.take())
+            .unwrap_or(SettingsMove::Replay)
     }
 
     pub(crate) fn tool_contains(&self, role: Role, task: &str, view: &View) -> bool {
-        self.tools.tasks.get(task).is_some_and(|b|
-            b.role == role && b.steps.iter().any(|s| &s.view == view))
+        self.tools
+            .tasks
+            .get(task)
+            .is_some_and(|b| b.role == role && b.steps.iter().any(|s| &s.view == view))
     }
 
     pub(crate) fn tool_top(&self, role: Role, task: &str, view: &View) -> bool {
-        self.tools.tasks.get(task).is_some_and(|b| b.role == role && b.top() == Some(view))
+        self.tools
+            .tasks
+            .get(task)
+            .is_some_and(|b| b.role == role && b.top() == Some(view))
     }
 
     pub(super) fn view_ref(&self, role: Role) -> Option<&View> {
@@ -296,7 +366,11 @@ impl Pages {
 
     pub(super) fn view_mut(&mut self, role: Role) -> Option<&mut View> {
         if self.tools.active.contains_key(&role) {
-            return self.tool_mut(role)?.steps.last_mut().map(|step| &mut step.view);
+            return self
+                .tool_mut(role)?
+                .steps
+                .last_mut()
+                .map(|step| &mut step.view);
         }
         self.stacks.get_mut(&role)?.last_mut()
     }
@@ -305,13 +379,20 @@ impl Pages {
         let active = self.tools.active.get(&role);
         let tool = active.and_then(|id| self.tools.tasks.get_mut(id));
         let stack = self.stacks.get_mut(&role).filter(|_| active.is_none());
-        tool.into_iter().flat_map(|b| b.steps.iter_mut().map(|step| &mut step.view))
+        tool.into_iter()
+            .flat_map(|b| b.steps.iter_mut().map(|step| &mut step.view))
             .chain(stack.into_iter().flatten())
     }
 
     pub(super) fn covered_view(&mut self, role: Role) -> Option<&mut View> {
         if self.tools.active.contains_key(&role) {
-            return self.tool_mut(role)?.steps.iter_mut().rev().nth(1).map(|step| &mut step.view);
+            return self
+                .tool_mut(role)?
+                .steps
+                .iter_mut()
+                .rev()
+                .nth(1)
+                .map(|step| &mut step.view);
         }
         self.stacks.get_mut(&role)?.iter_mut().rev().nth(1)
     }
@@ -322,7 +403,8 @@ impl Pages {
 
     #[cfg(test)]
     pub(super) fn has_update_link(&self) -> bool {
-        self.tool(UPDATES).is_some_and(|b| b.steps.iter().any(|s| s.kind == Kind::UpdateLink))
+        self.tool(UPDATES)
+            .is_some_and(|b| b.steps.iter().any(|s| s.kind == Kind::UpdateLink))
     }
 
     fn retire_tool(&mut self, role: Role, task: &str) -> Vec<View> {
@@ -339,7 +421,10 @@ impl Pages {
             self.tools.active.remove(&role);
             self.permits.remove(&role);
         }
-        self.tools.tasks.remove(task).map(|b| b.steps.into_iter().map(|s| s.view).collect())
+        self.tools
+            .tasks
+            .remove(task)
+            .map(|b| b.steps.into_iter().map(|s| s.view).collect())
             .unwrap_or_default()
     }
 }
@@ -357,7 +442,9 @@ impl Core {
     }
 
     pub(super) fn request_tool_back(&mut self, role: Role) -> Result<()> {
-        let Some(permit) = self.pages.permits.get(&role) else { return Ok(()) };
+        let Some(permit) = self.pages.permits.get(&role) else {
+            return Ok(());
+        };
         let revision = permit.wire.revision;
         if let Some(binding) = self.pages.tool_mut(role) {
             binding.back = Some(revision);
@@ -366,11 +453,26 @@ impl Core {
         Ok(())
     }
 
-    pub(crate) fn tool_return(&mut self, role: Role, revision: u64, target: Option<u64>) -> Result<()> {
-        if !self.focus.confirmed || self.focus.active().is_none_or(|active| active.role != Some(role)
-            || self.pages.management_task(role) != Some(active.task.as_str()))
-            || self.pages.permits.get(&role).is_none_or(|p| p.wire.revision != revision)
-            || !self.pages.tool_mut(role).is_some_and(|b| b.accept_return(revision, target))
+    pub(crate) fn tool_return(
+        &mut self,
+        role: Role,
+        revision: u64,
+        target: Option<u64>,
+    ) -> Result<()> {
+        if !self.focus.confirmed
+            || self.focus.active().is_none_or(|active| {
+                active.role != Some(role)
+                    || self.pages.management_task(role) != Some(active.task.as_str())
+            })
+            || self
+                .pages
+                .permits
+                .get(&role)
+                .is_none_or(|p| p.wire.revision != revision)
+            || !self
+                .pages
+                .tool_mut(role)
+                .is_some_and(|b| b.accept_return(revision, target))
         {
             return Ok(());
         }
@@ -382,7 +484,12 @@ impl Core {
         for view in self.pages.retire_tool(role, task) {
             self.release_tool_view(view);
         }
-        self.ui.emit(role, Event::RetireManagement { task: task.to_owned() });
+        self.ui.emit(
+            role,
+            Event::RetireManagement {
+                task: task.to_owned(),
+            },
+        );
     }
 }
 
@@ -391,7 +498,9 @@ mod tests {
     use super::*;
 
     fn push(pages: &mut Pages, role: Role, view: View, movement: SettingsMove) -> u64 {
-        pages.change_tool(role, Change::Enter(view, movement)).unwrap();
+        pages
+            .change_tool(role, Change::Enter(view, movement))
+            .unwrap();
         pages.tool(role).unwrap().steps.last().unwrap().id
     }
 
@@ -439,7 +548,12 @@ mod tests {
         let saved = push(&mut pages, role, b.clone(), SettingsMove::Push);
         pages.bind_tool(role, "app:a", None);
         pages.bind_tool(role, "app:b", Some(9));
-        push(&mut pages, role, View::Activity("b".into()), SettingsMove::Push);
+        push(
+            &mut pages,
+            role,
+            View::Activity("b".into()),
+            SettingsMove::Push,
+        );
         assert_eq!(pages.retire_tool(role, "app:a"), vec![a]);
         pages.finish_tool_frame(9, false);
         assert!(pages.management_task(role).is_none());
@@ -466,7 +580,9 @@ mod tests {
         assert!(!pages.permits.contains_key(&role));
         assert_eq!(pages.tool(role).unwrap().steps[0].id, id);
         pages.bind_tool(role, "app:layout", Some(21));
-        pages.replace_tool_root(role, View::Layout(Some("other".into()))).unwrap();
+        pages
+            .replace_tool_root(role, View::Layout(Some("other".into())))
+            .unwrap();
         assert_ne!(pages.tool(role).unwrap().steps[0].id, id);
         pages.finish_tool_frame(21, false);
         assert_eq!(pages.view(role), Some(old));
@@ -501,8 +617,18 @@ mod tests {
         use updater::Screen::*;
         let mut pages = Pages::default();
         pages.bind_tool(UPDATES, "app:updates", None);
-        push(&mut pages, UPDATES, View::Updates(Steam), SettingsMove::Open);
-        push(&mut pages, UPDATES, View::Updates(Frontend), SettingsMove::Open);
+        push(
+            &mut pages,
+            UPDATES,
+            View::Updates(Steam),
+            SettingsMove::Open,
+        );
+        push(
+            &mut pages,
+            UPDATES,
+            View::Updates(Frontend),
+            SettingsMove::Open,
+        );
         assert_eq!(pages.take_movement(UPDATES), SettingsMove::Category);
         let tool = pages.tool_mut(UPDATES).unwrap();
         assert_eq!(tool.steps.len(), 2);
@@ -511,13 +637,28 @@ mod tests {
         pages.change_tool(UPDATES, Change::Pop).unwrap();
         assert_eq!(pages.view(UPDATES), Some(View::Updates(Hub)));
         let original = push(&mut pages, UPDATES, View::Runtimes(3), SettingsMove::Push);
-        push(&mut pages, UPDATES, View::Updates(Steam), SettingsMove::Open);
+        push(
+            &mut pages,
+            UPDATES,
+            View::Updates(Steam),
+            SettingsMove::Open,
+        );
         pages.bind_tool(UPDATES, "app:updates", Some(4));
-        push(&mut pages, UPDATES, View::Updates(Frontend), SettingsMove::Open);
+        push(
+            &mut pages,
+            UPDATES,
+            View::Updates(Frontend),
+            SettingsMove::Open,
+        );
         assert!(!pages.contains_view(UPDATES, &View::Updates(Steam)));
         pages.finish_tool_frame(4, false);
         assert_eq!(pages.view(UPDATES), Some(View::Updates(Steam)));
-        push(&mut pages, UPDATES, View::Updates(Frontend), SettingsMove::Open);
+        push(
+            &mut pages,
+            UPDATES,
+            View::Updates(Frontend),
+            SettingsMove::Open,
+        );
         let tool = pages.tool_mut(UPDATES).unwrap();
         assert_eq!(tool.steps.len(), 3);
         tool.back = Some(2);
@@ -530,10 +671,18 @@ mod tests {
         pages.bind_tool(STORAGE, "app:storage", None);
         let root = push(&mut pages, STORAGE, View::Storage, SettingsMove::Push);
         push(&mut pages, STORAGE, View::Legacy, SettingsMove::Push);
-        assert_eq!(push(&mut pages, STORAGE, View::Storage, SettingsMove::Push), root);
+        assert_eq!(
+            push(&mut pages, STORAGE, View::Storage, SettingsMove::Push),
+            root
+        );
         let disk = View::Disk(disk::Screen::Overview);
         let id = push(&mut pages, STORAGE, disk.clone(), SettingsMove::Push);
-        push(&mut pages, STORAGE, View::Disk(disk::Screen::Other), SettingsMove::Push);
+        push(
+            &mut pages,
+            STORAGE,
+            View::Disk(disk::Screen::Other),
+            SettingsMove::Push,
+        );
         let confirm = View::Disk(disk::Screen::Confirm(Box::new(disk::Intent::Retry)));
         push(&mut pages, STORAGE, confirm.clone(), SettingsMove::Push);
         let draft = View::LibraryTransfer(uuid::Uuid::new_v4());
@@ -541,7 +690,10 @@ mod tests {
         assert!(!pages.contains_view(STORAGE, &confirm));
         assert_eq!(push(&mut pages, STORAGE, disk, SettingsMove::Push), id);
         let tool = pages.tool(STORAGE).unwrap();
-        assert_eq!(tool.steps.iter().map(|entry| entry.id).collect::<Vec<_>>(), [root, retained, id]);
+        assert_eq!(
+            tool.steps.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            [root, retained, id]
+        );
         assert!(pages.tool_contains(STORAGE, "app:storage", &draft));
     }
 }

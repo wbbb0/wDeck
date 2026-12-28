@@ -127,13 +127,14 @@ impl Core {
     pub(super) fn enter_updates(&mut self, target: Destination) -> Result<()> {
         let current = self.pages.view(UPDATES);
         let target = match target {
-            Destination::Runner { install, position, .. }
-                if !self.games.iter().any(|game| {
-                    game.install.id == install
-                        && !game.hidden
-                        && game.install.position_version == position
-                        && self.runner_readiness(game).is_some()
-                }) =>
+            Destination::Runner {
+                install, position, ..
+            } if !self.games.iter().any(|game| {
+                game.install.id == install
+                    && !game.hidden
+                    && game.install.position_version == position
+                    && self.runner_readiness(game).is_some()
+            }) =>
             {
                 self.inform("游戏资料已变化，请重新选择");
                 Destination::Resume

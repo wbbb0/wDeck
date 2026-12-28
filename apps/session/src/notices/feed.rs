@@ -46,7 +46,12 @@ impl Feed {
 
     pub(super) fn forget(&mut self, arrival: u64) {
         self.cleared.remove(&arrival);
-        for slot in [&mut self.expanded, &mut self.selected, &mut self.promoted, &mut self.cursor] {
+        for slot in [
+            &mut self.expanded,
+            &mut self.selected,
+            &mut self.promoted,
+            &mut self.cursor,
+        ] {
             if *slot == Some(arrival) {
                 *slot = None;
             }
@@ -129,9 +134,10 @@ impl Notices {
     }
 
     pub(crate) fn promote(&mut self, id: &str, generation: u64) -> bool {
-        let Some(item) = self.get(id).filter(|n| {
-            n.toast.generation == generation && n.active(self.owned())
-        }) else {
+        let Some(item) = self
+            .get(id)
+            .filter(|n| n.toast.generation == generation && n.active(self.owned()))
+        else {
             return false;
         };
         let arrival = item.arrival;
@@ -164,8 +170,10 @@ impl Notices {
     }
 
     fn can_clear(&self) -> bool {
-        self.history.iter().any(|item| !matches!(&item.source, Source::System(n)
-            if n.clear_queued || n.pending.is_some_and(|request| request.remove)))
+        self.history.iter().any(|item| {
+            !matches!(&item.source, Source::System(n)
+            if n.clear_queued || n.pending.is_some_and(|request| request.remove))
+        })
     }
 
     pub(crate) fn page(&self, task_live: bool) -> Page {
@@ -178,9 +186,14 @@ impl Notices {
         let top = self.feed.top.unwrap_or(self.serial);
         let promoted = self.feed.promoted;
         let pinned = self.history.iter().filter(|n| Some(n.arrival) == promoted);
-        let existing = self.history.iter().rev()
+        let existing = self
+            .history
+            .iter()
+            .rev()
             .filter(|n| n.arrival <= top && Some(n.arrival) != promoted);
-        let later = self.history.iter()
+        let later = self
+            .history
+            .iter()
             .filter(|n| n.arrival > top && Some(n.arrival) != promoted);
         for item in pinned.chain(existing).chain(later) {
             let mut field = Field::new(format!("{HEADER}{}", item.toast.id), &item.toast.title)
@@ -212,7 +225,11 @@ impl Notices {
                 .off(!self.can_clear()),
         );
         if self.history.len() > 1 {
-            page.push(Field::new("notices.latest", "回到最新").action().footer(Nav::Y, Emphasis::Normal));
+            page.push(
+                Field::new("notices.latest", "回到最新")
+                    .action()
+                    .footer(Nav::Y, Emphasis::Normal),
+            );
         }
         page
     }
@@ -220,7 +237,11 @@ impl Notices {
     pub(crate) fn action(&mut self, original: u64, key: &str) -> Result<Effect> {
         ensure!(original == self.serial, "通知已更新");
         if key == "notices.latest" {
-            let latest = self.history.back().ok_or_else(|| anyhow!("暂无通知"))?.arrival;
+            let latest = self
+                .history
+                .back()
+                .ok_or_else(|| anyhow!("暂无通知"))?
+                .arrival;
             self.feed.promoted = None;
             self.feed.banner = 0;
             self.feed.top = Some(self.serial);
@@ -228,7 +249,10 @@ impl Notices {
             return Ok(Effect::List);
         }
         if let Some(id) = key.strip_prefix(HEADER) {
-            let arrival = self.get(id).ok_or_else(|| anyhow!("这条通知已不在历史中"))?.arrival;
+            let arrival = self
+                .get(id)
+                .ok_or_else(|| anyhow!("这条通知已不在历史中"))?
+                .arrival;
             if self.feed.expanded == Some(arrival) {
                 self.collapse();
             } else {
@@ -238,15 +262,23 @@ impl Notices {
             }
             return Ok(Effect::List);
         }
-        let index = self.history.iter().position(|n| self.feed.expanded == Some(n.arrival))
+        let index = self
+            .history
+            .iter()
+            .position(|n| self.feed.expanded == Some(n.arrival))
             .ok_or_else(|| anyhow!("这条通知已不在历史中"))?;
         if key == "notices.task" {
-            let task = self.expanded_task().ok_or_else(|| anyhow!("通知没有关联任务"))?;
+            let task = self
+                .expanded_task()
+                .ok_or_else(|| anyhow!("通知没有关联任务"))?;
             return Ok(Effect::Task(task.to_owned()));
         }
         let item = &self.history[index];
         if let Source::System(native) = &item.source {
-            ensure!(native.pending.is_none() && !native.clear_queued, "正在等待通知来源处理");
+            ensure!(
+                native.pending.is_none() && !native.clear_queued,
+                "正在等待通知来源处理"
+            );
         }
         if key == "notices.close" && !item.live_native(self.owned()) {
             self.remove(index);
@@ -254,9 +286,11 @@ impl Notices {
             let action = if key == "notices.close" {
                 None
             } else {
-                Some(key.strip_prefix("notices.action.")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .ok_or_else(|| anyhow!("通知操作不可用"))?)
+                Some(
+                    key.strip_prefix("notices.action.")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .ok_or_else(|| anyhow!("通知操作不可用"))?,
+                )
             };
             self.send_native(index, action)?;
         }
@@ -300,9 +334,11 @@ impl Notices {
     /// Pump bounded batches as acknowledgements arrive. Never block the
     /// session on the bridge or turn an in-flight action into a close result.
     pub(super) fn pump_clear(&mut self) {
-        let mut pending = self.history.iter().filter(|item| {
-            matches!(&item.source, Source::System(n) if n.pending.is_some())
-        }).count();
+        let mut pending = self
+            .history
+            .iter()
+            .filter(|item| matches!(&item.source, Source::System(n) if n.pending.is_some()))
+            .count();
         for index in (0..self.history.len()).rev() {
             if pending >= COMMAND_LIMIT {
                 break;
@@ -329,20 +365,32 @@ impl Notices {
         let Source::System(native) = &mut item.source else {
             bail!("通知操作不可用")
         };
-        let request = self.request.checked_add(1).ok_or_else(|| anyhow!("通知操作不可用"))?;
+        let request = self
+            .request
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("通知操作不可用"))?;
         let mut command = json!({
             "command": if action.is_some() { "invoke" } else { "close" },
             "instance": native.instance, "id": native.id,
             "generation": native.generation, "request": request,
         });
         if let Some(index) = action {
-            let selected = native.actions.get(index).ok_or_else(|| anyhow!("通知操作不可用"))?;
+            let selected = native
+                .actions
+                .get(index)
+                .ok_or_else(|| anyhow!("通知操作不可用"))?;
             command["key"] = json!(selected.key);
         }
-        self.bridge.as_ref().ok_or_else(|| anyhow!("系统通知服务不可用"))?.send(command)?;
+        self.bridge
+            .as_ref()
+            .ok_or_else(|| anyhow!("系统通知服务不可用"))?
+            .send(command)?;
         self.request = request;
         native.clear_queued = false;
-        native.pending = Some(Pending { request, remove: action.is_none() });
+        native.pending = Some(Pending {
+            request,
+            remove: action.is_none(),
+        });
         native.error = None;
         Ok(())
     }
@@ -370,9 +418,10 @@ impl Notice {
                 }
                 if self.live_native(owned) {
                     for (index, action) in native.actions.iter().enumerate() {
-                        let mut field = Field::new(format!("notices.action.{index}"), &action.label)
-                            .action()
-                            .off(pending);
+                        let mut field =
+                            Field::new(format!("notices.action.{index}"), &action.label)
+                                .action()
+                                .off(pending);
                         // Only the presentation version crosses IPC. The
                         // sender's action key remains in the bridge adapter.
                         field.edit_generation = native.action_generation;

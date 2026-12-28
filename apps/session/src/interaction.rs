@@ -246,16 +246,36 @@ impl Core {
             return Ok(());
         }
         match msg.command {
-            Command::ManagementEditor { task, revision, field, token, visible, top } if r.is_management() => {
-                self.management_editor(r, task, revision, field, token, KeyboardEdge::shown(visible, top))?;
+            Command::ManagementEditor {
+                task,
+                revision,
+                field,
+                token,
+                visible,
+                top,
+            } if r.is_management() => {
+                self.management_editor(
+                    r,
+                    task,
+                    revision,
+                    field,
+                    token,
+                    KeyboardEdge::shown(visible, top),
+                )?;
             }
-            Command::ManagementReturn { revision, target } if r.is_management() && r != pages::SETTINGS => {
+            Command::ManagementReturn { revision, target }
+                if r.is_management() && r != pages::SETTINGS =>
+            {
                 self.tool_return(r, revision, target)?;
             }
             Command::SettingsReturn { revision, target } if r == pages::SETTINGS => {
                 self.settings_return(revision, target)?;
             }
-            Command::Editor { token, visible, top } if !r.is_management() => {
+            Command::Editor {
+                token,
+                visible,
+                top,
+            } if !r.is_management() => {
                 if self.managed {
                     self.editor_target(r, token, visible)?;
                     if r == Role::Import && token == 0 {
@@ -528,7 +548,10 @@ impl Core {
                 let permit = match proof {
                     Some(PageProof::Local { source, actions }) => {
                         self.local_sources.listed(role, epoch, &page, source);
-                        actions.and_then(|proof| self.files_tasks.offered(epoch, page.browser, page.serial, *proof))
+                        actions.and_then(|proof| {
+                            self.files_tasks
+                                .offered(epoch, page.browser, page.serial, *proof)
+                        })
                     }
                     Some(PageProof::Picker(proof)) if role == Role::Files => {
                         self.file_requests.listed(epoch, &page, proof);

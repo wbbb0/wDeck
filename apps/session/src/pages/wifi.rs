@@ -80,7 +80,12 @@ impl Pages {
 impl Core {
     pub(super) fn start_wifi_scan(&mut self, role: Role, automatic: bool) {
         // The list may finish loading between confirmation and power-off.
-        if role == Role::Shell && self.pages.quick_toggles.contains_key(&system::QuickControl::Wifi) {
+        if role == Role::Shell
+            && self
+                .pages
+                .quick_toggles
+                .contains_key(&system::QuickControl::Wifi)
+        {
             return;
         }
         if self.pages.wifi_scans.contains_key(&role) {
@@ -235,7 +240,11 @@ mod tests {
         let role = Role::Shell;
         let enter_card = |pages: &mut Pages| {
             let scan = enter(pages, role);
-            pages.stacks.get_mut(&role).unwrap().insert(0, View::Shelf(ShelfTab::Controls));
+            pages
+                .stacks
+                .get_mut(&role)
+                .unwrap()
+                .insert(0, View::Shelf(ShelfTab::Controls));
             assert_eq!(pages.expanded_control(), Some(system::QuickControl::Wifi));
             scan
         };

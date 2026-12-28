@@ -104,7 +104,11 @@ const LOCALES: &[(&str, &str)] = &[
 
 impl Core {
     pub(crate) fn open_game_view(&mut self, install: uuid::Uuid, view: View) -> Result<()> {
-        if !self.games.iter().any(|game| game.install.id == install && !game.hidden) {
+        if !self
+            .games
+            .iter()
+            .any(|game| game.install.id == install && !game.hidden)
+        {
             self.inform("游戏已不可用，请重新选择");
             return Ok(());
         }
@@ -115,10 +119,13 @@ impl Core {
     // belongs to the window, independently of the strings in those controls.
     pub(super) fn game_view_live(&self, role: Role, view: &View) -> bool {
         let install = match view {
-            View::Game(id) | View::Details(id) | View::Remove(id) => {
-                uuid::Uuid::parse_str(id).ok()
-            }
-            View::SteamInstall { id, app, position, root } => {
+            View::Game(id) | View::Details(id) | View::Remove(id) => uuid::Uuid::parse_str(id).ok(),
+            View::SteamInstall {
+                id,
+                app,
+                position,
+                root,
+            } => {
                 let Ok(install) = uuid::Uuid::parse_str(id) else {
                     return false;
                 };
@@ -138,7 +145,10 @@ impl Core {
         };
         install.is_some_and(|install| {
             (role != GAME || self.management_install(role) == Some(install))
-                && self.games.iter().any(|game| game.install.id == install && !game.hidden)
+                && self
+                    .games
+                    .iter()
+                    .any(|game| game.install.id == install && !game.hidden)
         })
     }
 
@@ -566,8 +576,10 @@ impl Core {
                 };
                 return self.push(role, view);
             }
-            "steam.install" if matches!(self.pages.view(role),
-                Some(View::SteamInstall { id: ref owner, .. }) if owner == id) => {
+            "steam.install"
+                if matches!(self.pages.view(role),
+                Some(View::SteamInstall { id: ref owner, .. }) if owner == id) =>
+            {
                 self.install_steam(&g)?;
                 return self.pop(role);
             }
@@ -580,7 +592,8 @@ impl Core {
                 if self.pages.view(role) != Some(View::Remove(id.into())) {
                     return Ok(());
                 }
-                if self.tasks.present(id) || self.pending_launch.contains_key(id)
+                if self.tasks.present(id)
+                    || self.pending_launch.contains_key(id)
                     || self.dispatched.contains(id)
                 {
                     self.inform("请先退出游戏");

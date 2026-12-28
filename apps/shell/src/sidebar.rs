@@ -124,9 +124,11 @@ impl wdeck_ui::Application for Sidebar {
         // height when crossing grid cells or moving to its inner list.
         if c.w.get_floating_reader() {
             hints(&c.w, &[(Nav::B, "收起")]);
-        } else if let Some(panel) = c.remote.as_ref().filter(|p| {
-            matches!(p.page.style, Style::ControlCenter | Style::ControlDetail)
-        }) {
+        } else if let Some(panel) = c
+            .remote
+            .as_ref()
+            .filter(|p| matches!(p.page.style, Style::ControlCenter | Style::ControlDetail))
+        {
             let expanded = panel.page.style == Style::ControlDetail;
             let field = panel.field().filter(|f| !c.w.get_on_rail() && !f.disabled);
             let actions: &[(Nav, &str)] = match field {

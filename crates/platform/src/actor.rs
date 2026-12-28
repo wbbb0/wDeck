@@ -340,8 +340,12 @@ impl Actor {
                         if edge.response_type & 0x80 != 0 {
                             continue;
                         }
-                        if let Err(error) = self.sidebar_clock.start(&self.display.connection,
-                            self.display.root, self.generation, edge.time) {
+                        if let Err(error) = self.sidebar_clock.start(
+                            &self.display.connection,
+                            self.display.root,
+                            self.generation,
+                            edge.time,
+                        ) {
                             self.report(Event::Error(error));
                         }
                     }

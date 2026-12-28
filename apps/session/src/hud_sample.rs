@@ -157,7 +157,9 @@ impl Frames {
         if now.saturating_duration_since(end) > FRAME_AGE {
             return;
         }
-        let start = first.checked_sub(Duration::from_nanos(duration)).unwrap_or(first);
+        let start = first
+            .checked_sub(Duration::from_nanos(duration))
+            .unwrap_or(first);
         let start = start.max(end.checked_sub(SECOND).unwrap_or(start));
         let Some((count, total)) = self.span(start, end) else {
             return;
@@ -230,7 +232,8 @@ struct Measurements {
 
 impl Measurements {
     fn current(&self, now: Instant) -> bool {
-        self.verified.is_some_and(|at| now.saturating_duration_since(at) <= PROCESS_AGE)
+        self.verified
+            .is_some_and(|at| now.saturating_duration_since(at) <= PROCESS_AGE)
     }
 
     fn read(&mut self, source: &Source, previous: &mut Option<(Instant, perf::Reading)>) {
@@ -241,7 +244,9 @@ impl Measurements {
             }
             return;
         }
-        let Some((now, mut reading)) = perf::Reading::read(source.pid, source.start, source.counters) else {
+        let Some((now, mut reading)) =
+            perf::Reading::read(source.pid, source.start, source.counters)
+        else {
             *previous = None;
             return;
         };
@@ -279,14 +284,19 @@ impl Measurements {
             frames.project(now, &mut data, demand.curve);
             if demand.gpu_frame && data.frame_us.is_some() {
                 if let Some((start, end)) = self.process {
-                    data.gpu_frame_us = frames.gpu_average(start, end, self.counters.gpu_ns).map(display_us);
+                    data.gpu_frame_us = frames
+                        .gpu_average(start, end, self.counters.gpu_ns)
+                        .map(display_us);
                 }
             }
             // The graph requires both time and FPS as proof of coverage.
             if !demand.fps && !demand.curve {
                 data.fps_tenths = None;
             }
-            data.frame_us = data.frame_us.filter(|_| demand.time || demand.curve).map(display_us);
+            data.frame_us = data
+                .frame_us
+                .filter(|_| demand.time || demand.curve)
+                .map(display_us);
         }
         Report {
             device,
@@ -328,7 +338,11 @@ fn counters(
             previous = None;
             power = None;
         } else {
-            if demand.power() && power.as_ref().is_none_or(|&(at, _)| now.duration_since(at) >= SECOND * 2) {
+            if demand.power()
+                && power
+                    .as_ref()
+                    .is_none_or(|&(at, _)| now.duration_since(at) >= SECOND * 2)
+            {
                 power = Some((now, wdeck_device::power_state()));
             }
             measurements.power.clone_from(&power);
@@ -336,7 +350,11 @@ fn counters(
                 measurements.read(source, &mut previous);
             }
         }
-        let delay = if source.is_none() && power.is_some() { SECOND * 2 } else { SECOND };
+        let delay = if source.is_none() && power.is_some() {
+            SECOND * 2
+        } else {
+            SECOND
+        };
         if !publish(measurements)
             || stop.recv_deadline(now + delay) != Err(crossbeam_channel::RecvTimeoutError::Timeout)
         {
@@ -345,7 +363,13 @@ fn counters(
     }
 }
 
-fn observe(demand: Demand, source: Option<Source>, runtime: PathBuf, mailbox: Mailbox, stop: Receiver<()>) {
+fn observe(
+    demand: Demand,
+    source: Option<Source>,
+    runtime: PathBuf,
+    mailbox: Mailbox,
+    stop: Receiver<()>,
+) {
     let Some(source) = source.as_ref().filter(|s| s.frames) else {
         let frames = Frames::default();
         counters(demand, source.as_ref(), &runtime, &stop, |sample| {
@@ -362,7 +386,9 @@ fn observe(demand: Demand, source: Option<Source>, runtime: PathBuf, mailbox: Ma
         let probes = thread::Builder::new()
             .name("hud-counters".into())
             .spawn_scoped(scope, move || {
-                counters(demand, Some(source), &runtime, control, |sample| tx.send(sample).is_ok());
+                counters(demand, Some(source), &runtime, control, |sample| {
+                    tx.send(sample).is_ok()
+                });
             });
         if probes.is_ok() {
             feedback(demand, source.base.app_id, &mailbox, &stop, rx);
@@ -370,7 +396,13 @@ fn observe(demand: Demand, source: Option<Source>, runtime: PathBuf, mailbox: Ma
     });
 }
 
-fn feedback(demand: Demand, app: u32, mailbox: &Mailbox, stop: &Receiver<()>, rx: Receiver<Measurements>) {
+fn feedback(
+    demand: Demand,
+    app: u32,
+    mailbox: &Mailbox,
+    stop: &Receiver<()>,
+    rx: Receiver<Measurements>,
+) {
     let mut frames = Frames::default();
     let mut reader = None;
     let mut next_update = Instant::now();
@@ -448,14 +480,22 @@ impl Sampling {
     }
 
     fn update(&mut self, demand: Demand, desired: Option<Source>, runtime: &std::path::Path) {
-        if self.worker.as_ref().is_some_and(|w| w.demand != demand || w.source != desired || w.handle.is_finished()) {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.demand != demand || w.source != desired || w.handle.is_finished())
+        {
             self.retire();
         }
         if desired.is_none() && !demand.power() {
             return;
         }
         if self.worker.is_none() {
-            if self.retiring.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            if self
+                .retiring
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+            {
                 return;
             }
             self.retiring = None;
@@ -470,7 +510,13 @@ impl Sampling {
             else {
                 return;
             };
-            self.worker = Some(Worker { demand, source: desired, mailbox, stop, handle });
+            self.worker = Some(Worker {
+                demand,
+                source: desired,
+                mailbox,
+                stop,
+                handle,
+            });
         }
         if let Some(worker) = &self.worker {
             if let Ok(mut slot) = worker.mailbox.try_lock() {
@@ -484,7 +530,10 @@ impl Sampling {
 
 // During a layer-only handoff, the prior verified base remains on screen.
 // Never start observing an unconfirmed candidate, even in the Present phase.
-fn observation_base<'a>(focus: &'a Focus, prior: Option<&focus::Target>) -> Option<&'a focus::Target> {
+fn observation_base<'a>(
+    focus: &'a Focus,
+    prior: Option<&focus::Target>,
+) -> Option<&'a focus::Target> {
     let base = &focus.current.as_ref()?.base;
     if focus.confirmed || (prior == Some(base) && &focus.target.as_ref()?.base == base) {
         Some(base)
@@ -494,10 +543,12 @@ fn observation_base<'a>(focus: &'a Focus, prior: Option<&focus::Target>) -> Opti
 }
 
 fn frame_app_matches(base: &focus::Target, app: u32) -> bool {
-    app != 0 && app == base.app_id && match base.role {
-        Some(role) => role.is_builtin_app() && role.app_id() == app,
-        None => !Role::reserved_app_id(app),
-    }
+    app != 0
+        && app == base.app_id
+        && match base.role {
+            Some(role) => role.is_builtin_app() && role.app_id() == app,
+            None => !Role::reserved_app_id(app),
+        }
 }
 
 // The X11 layer lease can copy STEAM_GAME from a built-in app to Shell
@@ -512,7 +563,10 @@ fn distinct_builtin_feed(
         return false;
     };
     let mut distinct = false;
-    for window in windows.iter().filter(|w| w.mapped && w.window != base.window) {
+    for window in windows
+        .iter()
+        .filter(|w| w.mapped && w.window != base.window)
+    {
         if window.app_id == base.app_id {
             return false;
         }
@@ -527,7 +581,8 @@ impl Core {
     fn hud_sampling_allowed(&self) -> bool {
         self.hud_enabled()
             && (self.overlay_role().is_some()
-                || (!self.focus.confirmed && self.focus.displayed_scene().is_none()
+                || (!self.focus.confirmed
+                    && self.focus.displayed_scene().is_none()
                     && self.monitor.hud_sampling.worker.is_some()))
             && self.monitor.seat.accepts_input()
             && !self.control.idle.input_blocked()
@@ -540,13 +595,21 @@ impl Core {
         if !demand.application() {
             return None;
         }
-        let prior = self.monitor.hud_sampling.worker.as_ref()
+        let prior = self
+            .monitor
+            .hud_sampling
+            .worker
+            .as_ref()
             .and_then(|w| w.source.as_ref());
         let base = observation_base(&self.focus, prior.map(|s| &s.base))?;
         if !scene::owns_target(&self.ui, &self.tasks, base, &self.tasks.windows) {
             return None;
         }
-        let window = self.tasks.windows.iter().find(|w| w.window == base.window)?;
+        let window = self
+            .tasks
+            .windows
+            .iter()
+            .find(|w| w.window == base.window)?;
         if !window.pid_verified || window.pid == 0 || window.overlay {
             return None;
         }
@@ -567,7 +630,8 @@ impl Core {
                 } else {
                     !self.tasks.local_census_lost
                 };
-                census && base.task != "steam"
+                census
+                    && base.task != "steam"
                     && !self.tasks.nested.contains_key(&base.task)
                     && self.tasks.owner(window) == Some(base.task.as_str())
             }
@@ -600,7 +664,10 @@ impl Core {
         let sampler = &self.monitor.hud_sampling;
         let demand = Demand::from_config(&self.control.hud);
         if !self.hud_sampling_allowed()
-            || sampler.worker.as_ref().is_none_or(|w| w.demand != demand || w.source != self.hud_source(demand))
+            || sampler
+                .worker
+                .as_ref()
+                .is_none_or(|w| w.demand != demand || w.source != self.hud_source(demand))
         {
             return HudSample::default();
         }
@@ -615,9 +682,15 @@ impl Core {
         };
         let changed = worker.source.as_ref().is_some_and(|source| {
             observation_base(&self.focus, Some(&source.base)) != Some(&source.base)
-                || source.base.role.is_some_and(|role| self.ui.epoch(role) != source.client_epoch)
+                || source
+                    .base
+                    .role
+                    .is_some_and(|role| self.ui.epoch(role) != source.client_epoch)
         });
-        if changed || !self.hud_sampling_allowed() || worker.demand != Demand::from_config(&self.control.hud) {
+        if changed
+            || !self.hud_sampling_allowed()
+            || worker.demand != Demand::from_config(&self.control.hud)
+        {
             self.monitor.hud_sampling.retire();
         }
     }
@@ -629,7 +702,9 @@ impl Core {
         let sample = if self.hud_sampling_allowed() {
             let demand = Demand::from_config(&self.control.hud);
             let source = self.hud_source(demand);
-            self.monitor.hud_sampling.update(demand, source, &self.paths.runtime);
+            self.monitor
+                .hud_sampling
+                .update(demand, source, &self.paths.runtime);
             self.monitor.hud_sampling.report.fresh(Instant::now())
         } else {
             self.monitor.hud_sampling.retire();
@@ -648,7 +723,11 @@ mod tests {
     use super::*;
 
     fn selection(layout: HudLayout, items: &[HudItem]) -> Demand {
-        let mut config = HudConfig { enabled: true, layout, ..HudConfig::default() };
+        let mut config = HudConfig {
+            enabled: true,
+            layout,
+            ..HudConfig::default()
+        };
         *config.items_mut(layout) = items.to_vec();
         Demand::from_config(&config)
     }
@@ -661,7 +740,10 @@ mod tests {
             assert!(battery.power());
             assert!(!battery.application());
             assert!(!battery.curve);
-            assert_eq!(battery.readers(true, true), (false, perf::CounterSelection::default()));
+            assert_eq!(
+                battery.readers(true, true),
+                (false, perf::CounterSelection::default())
+            );
             let cpu = selection(layout, &[Cpu]);
             let (frames, counters) = cpu.readers(true, true);
             assert!(!frames && counters.cpu && !counters.gpu && !counters.queue);
@@ -671,13 +753,22 @@ mod tests {
             let (frames, counters) = selection(layout, &[Gpu]).readers(true, true);
             assert!(!frames && counters.gpu && !counters.cpu && !counters.queue);
             let fps = selection(layout, &[Fps]);
-            assert_eq!(fps.readers(false, true), (true, perf::CounterSelection::default()));
+            assert_eq!(
+                fps.readers(false, true),
+                (true, perf::CounterSelection::default())
+            );
             assert_eq!(fps.curve, layout == HudLayout::Vertical);
             let work = selection(layout, &[GpuFrame]);
             let (frames, counters) = work.readers(true, true);
             assert!(frames && counters.gpu && !counters.cpu);
-            assert_eq!(work.readers(false, true), (false, perf::CounterSelection::default()));
-            assert_eq!(work.readers(true, false), (false, perf::CounterSelection::default()));
+            assert_eq!(
+                work.readers(false, true),
+                (false, perf::CounterSelection::default())
+            );
+            assert_eq!(
+                work.readers(true, false),
+                (false, perf::CounterSelection::default())
+            );
         }
         let mut config = HudConfig {
             enabled: true,
@@ -706,17 +797,33 @@ mod tests {
             verified: Some(now),
             process: Some((at, now)),
             counters: perf::CounterDelta {
-                gpu_ns: Some(450_000_000), gpu_percent: Some(45),
-                cpu_percent: Some(17), queue_ms_per_sec: Some(5),
+                gpu_ns: Some(450_000_000),
+                gpu_percent: Some(45),
+                cpu_percent: Some(17),
+                queue_ms_per_sec: Some(5),
             },
-            power: Some((now, wdeck_device::PowerState {
-                battery_percent: Some(0), temperature_tenths_c: Some(385), ..Default::default()
-            })),
+            power: Some((
+                now,
+                wdeck_device::PowerState {
+                    battery_percent: Some(0),
+                    temperature_tenths_c: Some(385),
+                    ..Default::default()
+                },
+            )),
         };
         let fps = selection(HudLayout::Horizontal, &[Fps]);
         let first = sample.report(&frames, now, fps).data;
-        assert_eq!(first, HudSample { fps_tenths: Some(600), ..Default::default() });
-        let mut settings = HudConfig { enabled: true, ..Default::default() };
+        assert_eq!(
+            first,
+            HudSample {
+                fps_tenths: Some(600),
+                ..Default::default()
+            }
+        );
+        let mut settings = HudConfig {
+            enabled: true,
+            ..Default::default()
+        };
         let default = Demand::from_config(&settings);
         let before = sample.report(&frames, now, default).data;
         assert!(before.intervals_us.is_empty());
@@ -737,8 +844,13 @@ mod tests {
         sample.counters.gpu_ns = Some(455_000_000);
         assert_ne!(sample.report(&frames, now, compact).data, before);
         let battery = selection(HudLayout::Vertical, &[Battery]);
-        assert_eq!(sample.report(&frames, now, battery).data,
-            HudSample { battery_percent: Some(0), ..Default::default() });
+        assert_eq!(
+            sample.report(&frames, now, battery).data,
+            HudSample {
+                battery_percent: Some(0),
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -787,7 +899,10 @@ mod tests {
     fn only_a_confirmed_base_can_start_and_layers_do_not_replace_it() {
         let mut focus = Focus::default();
         let home = focus::Target::ui(Role::Home, 41, "home".into());
-        let scene = focus::Scene { base: home.clone(), layer: None };
+        let scene = focus::Scene {
+            base: home.clone(),
+            layer: None,
+        };
         focus.request(scene.clone());
         assert_eq!(observation_base(&focus, None), None);
         focus.current = Some(scene.clone());
@@ -799,7 +914,10 @@ mod tests {
             focus::Layer::new(Role::Shell, 43, false),
             focus::Layer::keyboard(43),
         ] {
-            focus.request(focus::Scene { layer: Some(layer), ..scene.clone() });
+            focus.request(focus::Scene {
+                layer: Some(layer),
+                ..scene.clone()
+            });
             assert_eq!(observation_base(&focus, Some(&home)), Some(&home));
             assert_eq!(observation_base(&focus, None), None);
         }
@@ -819,7 +937,10 @@ mod tests {
         assert!(!frame_app_matches(&home, 0));
         assert!(!frame_app_matches(&home, Role::Files.app_id()));
         let mut game = focus::Target {
-            task: "game".into(), role: None, window: 52, app_id: 150,
+            task: "game".into(),
+            role: None,
+            window: 52,
+            app_id: 150,
         };
         assert!(frame_app_matches(&game, 150));
         for app in [Role::Shell, Role::Switcher, Role::Bottom, Role::Home] {
@@ -849,21 +970,49 @@ mod tests {
             modal: false,
             supports_delete: false,
         };
-        assert!(!distinct_builtin_feed(&home, Some(host.window), std::slice::from_ref(&host)));
+        assert!(!distinct_builtin_feed(
+            &home,
+            Some(host.window),
+            std::slice::from_ref(&host)
+        ));
         host.app_id = Role::Shell.app_id();
-        assert!(!distinct_builtin_feed(&home, None, std::slice::from_ref(&host)));
-        assert!(distinct_builtin_feed(&home, Some(host.window), std::slice::from_ref(&host)));
-        let other = platform::WindowInfo { app_id: home.app_id, window: 45, ..host.clone() };
-        assert!(!distinct_builtin_feed(&home, Some(host.window), &[host, other]));
+        assert!(!distinct_builtin_feed(
+            &home,
+            None,
+            std::slice::from_ref(&host)
+        ));
+        assert!(distinct_builtin_feed(
+            &home,
+            Some(host.window),
+            std::slice::from_ref(&host)
+        ));
+        let other = platform::WindowInfo {
+            app_id: home.app_id,
+            window: 45,
+            ..host.clone()
+        };
+        assert!(!distinct_builtin_feed(
+            &home,
+            Some(host.window),
+            &[host, other]
+        ));
     }
 
     #[test]
     fn removing_an_active_reader_invalidates_the_mailbox_before_the_next_tick() {
         let demand = selection(HudLayout::Vertical, &[HudItem::FrameTime]);
         let (stop, receiver) = bounded(1);
-        let handle = thread::spawn(move || { let _ = receiver.recv_timeout(SECOND); });
+        let handle = thread::spawn(move || {
+            let _ = receiver.recv_timeout(SECOND);
+        });
         let mut sampling = Sampling {
-            worker: Some(Worker { demand, source: None, mailbox: Mailbox::default(), stop, handle }),
+            worker: Some(Worker {
+                demand,
+                source: None,
+                mailbox: Mailbox::default(),
+                stop,
+                handle,
+            }),
             displayed: Some(HudSample::default()),
             ..Default::default()
         };
@@ -890,7 +1039,13 @@ mod tests {
             *late.lock().unwrap() = Some(report);
         });
         let mut sampling = Sampling {
-            worker: Some(Worker { demand: Demand::default(), source: None, mailbox, stop, handle }),
+            worker: Some(Worker {
+                demand: Demand::default(),
+                source: None,
+                mailbox,
+                stop,
+                handle,
+            }),
             ..Default::default()
         };
         sampling.report.data.battery_percent = Some(80);
@@ -910,7 +1065,10 @@ mod tests {
         assert_eq!(frames.gpu_average(start, start + SECOND, Some(1000)), None);
         let first = start + Duration::from_millis(60);
         assert_eq!(frames.count(first, start + SECOND), Some(94));
-        assert_eq!(frames.count(first, start + Duration::from_millis(1050)), None);
+        assert_eq!(
+            frames.count(first, start + Duration::from_millis(1050)),
+            None
+        );
     }
 
     #[test]
@@ -922,13 +1080,23 @@ mod tests {
         tx.send(Measurements {
             verified: Some(at),
             process: Some((at - SECOND, at)),
-            counters: perf::CounterDelta { cpu_percent: Some(0), ..Default::default() },
+            counters: perf::CounterDelta {
+                cpu_percent: Some(0),
+                ..Default::default()
+            },
             ..Default::default()
-        }).unwrap();
+        })
+        .unwrap();
         // Disconnect during the five-second retry window. A null ID never
         // attempts to open the user's compositor.
         drop(tx);
-        feedback(selection(HudLayout::Compact, &[HudItem::Cpu]), 0, &mailbox, &control, rx);
+        feedback(
+            selection(HudLayout::Compact, &[HudItem::Cpu]),
+            0,
+            &mailbox,
+            &control,
+            rx,
+        );
         drop(stop);
         let sample = mailbox.lock().unwrap().take().unwrap().fresh(at);
         assert_eq!(sample.cpu_percent, Some(0));
@@ -941,9 +1109,13 @@ mod tests {
         let mut frames = Frames::default();
         let mut metrics = Measurements {
             verified: Some(at),
-            power: Some((at, wdeck_device::PowerState {
-                battery_percent: Some(52), ..Default::default()
-            })),
+            power: Some((
+                at,
+                wdeck_device::PowerState {
+                    battery_percent: Some(52),
+                    ..Default::default()
+                },
+            )),
             ..Default::default()
         };
         let now = at + Duration::from_secs(3);
@@ -957,7 +1129,10 @@ mod tests {
         assert_eq!(stale.battery_percent, Some(52));
         metrics.verified = Some(now);
         assert!(metrics.current(now));
-        assert_eq!(metrics.report(&frames, now, demand).fresh(now).fps_tenths, Some(625));
+        assert_eq!(
+            metrics.report(&frames, now, demand).fresh(now).fps_tenths,
+            Some(625)
+        );
     }
 
     #[test]
@@ -992,6 +1167,9 @@ mod tests {
         let device = last.fresh(at + Duration::from_secs(3));
         assert_eq!(device.cpu_percent, None);
         assert_eq!(device.battery_percent, Some(0));
-        assert_eq!(last.fresh(at + Duration::from_secs(6)), HudSample::default());
+        assert_eq!(
+            last.fresh(at + Duration::from_secs(6)),
+            HudSample::default()
+        );
     }
 }

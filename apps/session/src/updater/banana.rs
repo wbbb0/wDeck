@@ -435,7 +435,10 @@ impl Core {
                 .digest
                 .clone(),
         };
-        self.push(UPDATES, View::Updates(Screen::BananaPrepare(Box::new(plan))))
+        self.push(
+            UPDATES,
+            View::Updates(Screen::BananaPrepare(Box::new(plan))),
+        )
     }
 
     fn preparable(&self, p: &Prepare) -> Option<Installation> {

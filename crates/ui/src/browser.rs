@@ -778,7 +778,12 @@ fn scope_choices(file: PickedPath) -> Vec<PickedPath> {
 }
 
 impl SourceScope {
-    pub fn offer(&mut self, c: &mut Context, browser: &Browser, selection: PickedPath) -> Option<LocalSelection> {
+    pub fn offer(
+        &mut self,
+        c: &mut Context,
+        browser: &Browser,
+        selection: PickedPath,
+    ) -> Option<LocalSelection> {
         if browser.path.as_os_str().is_empty() {
             c.message("请先打开文件夹，再选择要导入的项目");
             return None;

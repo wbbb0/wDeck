@@ -19,11 +19,18 @@ impl Pages {
                 && self.view(LAYOUTS).as_ref() == Some(&permit.view)
                 && permit.wire.revision == revision
                 && permit.wire.field(key).is_some_and(|field| {
-                    let Control::Text { limit, secret: false } = field.control else {
+                    let Control::Text {
+                        limit,
+                        secret: false,
+                    } = field.control
+                    else {
                         return false;
                     };
                     !field.disabled
-                        && matches!((key, limit), ("layout.name", 64) | ("layout.binding.keys", 100))
+                        && matches!(
+                            (key, limit),
+                            ("layout.name", 64) | ("layout.binding.keys", 100)
+                        )
                 })
         })
     }
@@ -58,9 +65,10 @@ impl Core {
             View::Layout(Some(owner)) => {
                 Uuid::try_parse(owner).is_ok_and(|id| self.games.iter().any(|g| g.install.id == id))
             }
-            View::LaunchLayout { install, .. } => {
-                self.games.iter().any(|g| g.install.id == *install && !g.hidden)
-            }
+            View::LaunchLayout { install, .. } => self
+                .games
+                .iter()
+                .any(|g| g.install.id == *install && !g.hidden),
             _ => false,
         }
     }
@@ -97,7 +105,8 @@ impl Core {
         }
         let view = match view {
             View::LaunchLayout { install, intent }
-                if !self.planned_launch_step(install, intent, Step::Layout) => {
+                if !self.planned_launch_step(install, intent, Step::Layout) =>
+            {
                 View::Layout(Some(install.to_string()))
             }
             view => view,
@@ -106,7 +115,9 @@ impl Core {
         // open must leave no way to send edits to either installation.
         self.pages.replace_tool_root(LAYOUTS, view.clone())?;
         let effect = match &view {
-            View::LaunchLayout { install, .. } => self.layouts.open_launch(&self.db, &install.to_string()),
+            View::LaunchLayout { install, .. } => {
+                self.layouts.open_launch(&self.db, &install.to_string())
+            }
             View::Layout(owner) => self.layouts.resume(&self.db, owner.as_deref()),
             View::Sensitivity => self.layouts.open_sensitivity(&self.db),
             _ => anyhow::bail!("invalid layout page"),
@@ -127,7 +138,9 @@ impl Core {
     pub(super) fn repaint_layout(&mut self, view: View) -> Result<()> {
         let page = match &view {
             View::Layout(owner) => self.layouts.retained_page(owner.as_deref(), false),
-            View::LaunchLayout { install, .. } => self.layouts.retained_page(Some(&install.to_string()), true),
+            View::LaunchLayout { install, .. } => {
+                self.layouts.retained_page(Some(&install.to_string()), true)
+            }
             _ => None,
         };
         if let Some(page) = page {
@@ -178,7 +191,9 @@ impl Core {
             return Ok(false);
         }
         if !self.current_launch_step(install, intent, Step::Layout)
-            || !self.game(&id).is_ok_and(|game| self.launch_step_available(&game))
+            || !self
+                .game(&id)
+                .is_ok_and(|game| self.launch_step_available(&game))
             || !self.layouts.needs_choice(&self.db, &id)?
             || !self.admit_task()
         {
@@ -211,10 +226,7 @@ impl Core {
                 .current
                 .as_ref()
                 .is_some_and(|s| s.active_host() == Some(LAYOUTS))
-            && matches!(
-                self.pages.view_ref(LAYOUTS),
-                Some(View::Layout(_))
-            )
+            && matches!(self.pages.view_ref(LAYOUTS), Some(View::Layout(_)))
             && self.monitor.seat.accepts_input()
             && self.monitor.interactive(self.managed)
             && self.control.leaving.is_none()
@@ -322,13 +334,19 @@ mod tests {
         let intent = Uuid::new_v4();
         let id = install.to_string();
         let view = View::LaunchLayout { install, intent };
-        assert_eq!(layout_reply(&view, Some(&id)), Some((install, intent, true)));
+        assert_eq!(
+            layout_reply(&view, Some(&id)),
+            Some((install, intent, true))
+        );
         assert_eq!(layout_reply(&view, None), Some((install, intent, false)));
         assert_eq!(
             layout_reply(&view, Some(&Uuid::new_v4().to_string())),
             Some((install, intent, false))
         );
-        assert_eq!(layout_reply(&View::Layout(Some(id.clone())), Some(&id)), None);
+        assert_eq!(
+            layout_reply(&View::Layout(Some(id.clone())), Some(&id)),
+            None
+        );
 
         // Reopening the same owner for a new intent must invalidate even
         // identical controls issued for an earlier choice.
@@ -338,12 +356,26 @@ mod tests {
         let wire = pages.grant(
             LAYOUTS,
             view,
-            Page::new("layout.launch", "选择游戏按键布局").fields([
-                Field::new("layout.launch", "保存并启动").confirm(Emphasis::Primary),
-            ]),
+            Page::new("layout.launch", "选择游戏按键布局").fields([Field::new(
+                "layout.launch",
+                "保存并启动",
+            )
+            .confirm(Emphasis::Primary)]),
         );
-        assert!(pages.authorize(LAYOUTS, wire.revision, "layout.launch", "").is_some());
-        pages.replace_tool_root(LAYOUTS, View::LaunchLayout { install, intent: Uuid::new_v4() }).unwrap();
-        assert!(pages.authorize(LAYOUTS, wire.revision, "layout.launch", "").is_none());
+        assert!(pages
+            .authorize(LAYOUTS, wire.revision, "layout.launch", "")
+            .is_some());
+        pages
+            .replace_tool_root(
+                LAYOUTS,
+                View::LaunchLayout {
+                    install,
+                    intent: Uuid::new_v4(),
+                },
+            )
+            .unwrap();
+        assert!(pages
+            .authorize(LAYOUTS, wire.revision, "layout.launch", "")
+            .is_none());
     }
 }

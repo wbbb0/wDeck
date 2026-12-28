@@ -190,10 +190,7 @@ impl Core {
     }
 
     pub(crate) fn editor_target(&mut self, role: Role, token: u64, visible: bool) -> Result<()> {
-        if !matches!(
-            role,
-            Role::Home | Role::Import | Role::Files | Role::App(_)
-        ) {
+        if !matches!(role, Role::Home | Role::Import | Role::Files | Role::App(_)) {
             return Ok(());
         }
         let target = (token != 0).then_some(Destination { role, token });
@@ -471,7 +468,8 @@ impl Core {
     pub(crate) fn bottom_editor_grant(&self) -> Option<u64> {
         let routes = &self.control.keyboard.routing;
         let id = routes.bottom?.id;
-        routes.editor_target(id)
+        routes
+            .editor_target(id)
             .filter(|to| !to.role.is_management() || self.management_editor_live(to.role, to.token))
             .map(|_| id)
     }

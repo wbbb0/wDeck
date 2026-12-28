@@ -797,9 +797,13 @@ impl Core {
     }
 
     pub(crate) fn repair_picker_owner(&self, purpose: Pick) -> Option<(Uuid, Uuid)> {
-        self.repair.drafts.values().find(|draft| {
-            draft.client == self.ui.epoch(draft.owner) && draft.picker == Some(purpose)
-        }).map(|draft| (draft.id, draft.record.install.id))
+        self.repair
+            .drafts
+            .values()
+            .find(|draft| {
+                draft.client == self.ui.epoch(draft.owner) && draft.picker == Some(purpose)
+            })
+            .map(|draft| (draft.id, draft.record.install.id))
     }
 
     pub(super) fn repair_selection(

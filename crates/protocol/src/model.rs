@@ -743,7 +743,9 @@ impl Field {
     }
     /// One option of a single-selection list, inline or in a popup.
     pub fn choice_row(key: impl Into<String>, label: impl Into<String>, selected: bool) -> Self {
-        Self::new(key, label).value(if selected { "✓" } else { "" }).action()
+        Self::new(key, label)
+            .value(if selected { "✓" } else { "" })
+            .action()
     }
     pub fn action(mut self) -> Self {
         self.control = Control::Action;
@@ -1513,12 +1515,14 @@ impl Page {
             Some(ListDrop::Before(key)) => {
                 // The last HUD reading cannot be removed, but a second
                 // reading may still be inserted before that fixed anchor.
-                key != source.key && active(key) && self.field(key).is_some_and(|target| {
-                    target.movable_row()
+                key != source.key
+                    && active(key)
+                    && self.field(key).is_some_and(|target| {
+                        target.movable_row()
                         || self.hud_editor.as_ref().is_some_and(|editor| {
                             matches!(editor.items.as_slice(), [only] if only.key() == key)
                         })
-                })
+                    })
             }
             Some(ListDrop::End) => true,
             Some(ListDrop::Disable) => {
@@ -1594,8 +1598,13 @@ impl PickedPath {
         if depth == 0 {
             return Some(self.clone());
         }
-        if depth > Self::MAX_SCOPE || self.directory
-            || !self.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+        if depth > Self::MAX_SCOPE
+            || self.directory
+            || !self
+                .path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
             return None;
         }
         let root = self.path.ancestors().nth(usize::from(depth))?;
@@ -1703,7 +1712,12 @@ mod tests {
         let mut page = Page::new("edit", "").fields([Field::new("name", "").edit(64).keep_edit()]);
         let wire = serde_json::to_value(&page.fields[0]).unwrap();
         assert!(wire.get("edit_generation").is_none());
-        assert_eq!(serde_json::from_value::<Field>(wire).unwrap().edit_generation, 0);
+        assert_eq!(
+            serde_json::from_value::<Field>(wire)
+                .unwrap()
+                .edit_generation,
+            0
+        );
         page.fields[0].edit_generation = 42;
         let mut next: Page = serde_json::from_slice(&serde_json::to_vec(&page).unwrap()).unwrap();
         assert!(page.preserves_edit(&next, "name"));

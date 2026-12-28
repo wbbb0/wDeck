@@ -21,11 +21,14 @@ fn templates_use_protocol_capacity_order_and_independent_missing_values() {
             assert_eq!(row.label.as_str(), item.label());
             assert_eq!(row.value.as_str(), "-");
         }
-        assert_eq!(data.columns, match layout {
-            HudLayout::Horizontal => 4,
-            HudLayout::Compact => 2,
-            HudLayout::Vertical => 1,
-        });
+        assert_eq!(
+            data.columns,
+            match layout {
+                HudLayout::Horizontal => 4,
+                HudLayout::Compact => 2,
+                HudLayout::Vertical => 1,
+            }
+        );
     }
     let mut v = view(HudLayout::Vertical);
     v.sample = HudSample {
@@ -41,7 +44,10 @@ fn templates_use_protocol_capacity_order_and_independent_missing_values() {
     };
     let data = project(&v);
     assert_eq!(
-        data.rows.iter().map(|row| row.value.to_string()).collect::<Vec<_>>(),
+        data.rows
+            .iter()
+            .map(|row| row.value.to_string())
+            .collect::<Vec<_>>(),
         ["59.9 FPS", "16.7 ms", "0%", "0.0 ms", "-", "0 ms/s", "-0.4 °C", "0%"]
     );
     assert_eq!(data.scale_label.as_str(), "-");
@@ -52,9 +58,15 @@ fn the_editor_and_overlay_share_geometry_but_never_supply_each_others_readings()
     for layout in HudLayout::ALL {
         let mut v = view(layout);
         v.items = vec![HudItem::Battery, HudItem::Fps, HudItem::Cpu];
-        let demo = preview(&HudEditor { layout, items: v.items.clone() });
+        let demo = preview(&HudEditor {
+            layout,
+            items: v.items.clone(),
+        });
         let live = project(&v);
-        assert_eq!((demo.width, demo.height, demo.columns), (live.width, live.height, live.columns));
+        assert_eq!(
+            (demo.width, demo.height, demo.columns),
+            (live.width, live.height, live.columns)
+        );
         assert_eq!(demo.rows.row_count(), live.rows.row_count());
         for (example, missing) in demo.rows.iter().zip(live.rows.iter()) {
             assert_eq!(example.label, missing.label);
@@ -129,23 +141,72 @@ fn changing_only_the_underlying_keyboard_moves_the_panel_without_changing_the_sa
 
 #[test]
 fn requested_dock_returns_after_temporary_obstacles_disappear() {
-    let screen = HudRect { x: 0., y: 0., width: 960., height: 536. };
-    let sidebar = HudRect { x: 558., width: 402., ..screen };
-    let keyboard = HudRect { y: 260., height: 276., ..screen };
-    let banner = HudRect { x: 552., y: 18., width: 390., height: 86. };
-    let volume = HudRect { x: 18., y: 18., width: 220., height: 44. };
-    let dialog = HudRect { x: 247., y: 12., width: 466., height: 512. };
-    let footer = HudRect { y: 482., height: 54., ..screen };
-    let middle = HudRect { y: 120.5, height: 54., ..screen };
-    let partial = HudRect { y: 361.5, height: 54., ..screen };
+    let screen = HudRect {
+        x: 0.,
+        y: 0.,
+        width: 960.,
+        height: 536.,
+    };
+    let sidebar = HudRect {
+        x: 558.,
+        width: 402.,
+        ..screen
+    };
+    let keyboard = HudRect {
+        y: 260.,
+        height: 276.,
+        ..screen
+    };
+    let banner = HudRect {
+        x: 552.,
+        y: 18.,
+        width: 390.,
+        height: 86.,
+    };
+    let volume = HudRect {
+        x: 18.,
+        y: 18.,
+        width: 220.,
+        height: 44.,
+    };
+    let dialog = HudRect {
+        x: 247.,
+        y: 12.,
+        width: 466.,
+        height: 512.,
+    };
+    let footer = HudRect {
+        y: 482.,
+        height: 54.,
+        ..screen
+    };
+    let middle = HudRect {
+        y: 120.5,
+        height: 54.,
+        ..screen
+    };
+    let partial = HudRect {
+        y: 361.5,
+        height: 54.,
+        ..screen
+    };
     for layout in HudLayout::ALL {
         let mut v = view(layout);
-        for dock in [HudDock::TopLeft, HudDock::TopRight, HudDock::BottomLeft, HudDock::BottomRight] {
+        for dock in [
+            HudDock::TopLeft,
+            HudDock::TopRight,
+            HudDock::BottomLeft,
+            HudDock::BottomRight,
+        ] {
             v.dock = dock;
             let data = project(&v);
             let area = HudArea {
-                width: screen.width, height: screen.height, panel_width: data.width,
-                panel_height: data.height, right: data.right, bottom: data.bottom,
+                width: screen.width,
+                height: screen.height,
+                panel_width: data.width,
+                panel_height: data.height,
+                right: data.right,
+                bottom: data.bottom,
                 ..Default::default()
             };
             let original = place(area.clone());
@@ -158,7 +219,12 @@ fn requested_dock_returns_after_temporary_obstacles_disappear() {
                 vec![footer.clone(), middle.clone(), partial.clone()],
                 vec![sidebar.clone(), keyboard.clone(), volume.clone()],
                 vec![sidebar.clone(), dialog.clone(), footer.clone()],
-                vec![footer.clone(), volume.clone(), banner.clone(), dialog.clone()],
+                vec![
+                    footer.clone(),
+                    volume.clone(),
+                    banner.clone(),
+                    dialog.clone(),
+                ],
             ] {
                 let result = place(HudArea {
                     blocked: model(bounds.clone()),

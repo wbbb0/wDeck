@@ -32,7 +32,11 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
     let mut core = Core::create(paths, false, signals, updates)?;
     assert!(core.push(Role::Home, View::SteamList).is_err());
     core.open(Role::Home, Route::SteamList)?;
-    let task = core.management_cards().next().context("Steam list card")?.id;
+    let task = core
+        .management_cards()
+        .next()
+        .context("Steam list card")?
+        .id;
     assert_eq!(core.management.role(&task), Some(STEAM_LIST));
     assert_eq!(core.pages.view(Role::Home), None);
     assert_eq!(present_actor(&mut core, STEAM_LIST)?, task);
@@ -49,15 +53,28 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
     click(&mut core, "list-new", "")?;
     click(&mut core, "list-text", "本机合成清单")?;
     let draft = core.pages.permits[&STEAM_LIST].wire.clone();
-    assert!(core.pages.authorize(Role::Home, draft.revision, "list-text", "wrong").is_none());
+    assert!(core
+        .pages
+        .authorize(Role::Home, draft.revision, "list-text", "wrong")
+        .is_none());
     core.exchange_focus_to(Some(Role::Shell))?;
     assert!(!core.pages.permits.contains_key(&STEAM_LIST));
     core.open(Role::Home, Route::SteamList)?;
     assert_eq!(present_actor(&mut core, STEAM_LIST)?, task);
     assert_eq!(core.management_cards().count(), 1);
-    assert_ne!(core.pages.permits[&STEAM_LIST].wire.revision, draft.revision);
+    assert_ne!(
+        core.pages.permits[&STEAM_LIST].wire.revision,
+        draft.revision
+    );
     core.field(STEAM_LIST, draft.revision, "list-text", "expired".into())?;
-    assert_eq!(core.pages.permits[&STEAM_LIST].wire.field("list-text").unwrap().value, "本机合成清单");
+    assert_eq!(
+        core.pages.permits[&STEAM_LIST]
+            .wire
+            .field("list-text")
+            .unwrap()
+            .value,
+        "本机合成清单"
+    );
     click(&mut core, "list-draft-review", "")?;
     core.field(STEAM_LIST, draft.revision, "list-text", "expired".into())?;
     click(&mut core, "list-draft-save", "")?;
@@ -128,7 +145,10 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
         .contains("第 2 页"));
     core.exchange_focus_to(Some(Role::Shell))?;
     core.exchange_focus_to(Some(STEAM_LIST))?;
-    assert!(core.pages.permits[&STEAM_LIST].wire.note.contains("第 2 页"));
+    assert!(core.pages.permits[&STEAM_LIST]
+        .wire
+        .note
+        .contains("第 2 页"));
     click(&mut core, "list-merge", "")?;
     assert!(core.steam_list.writing() && !core.frontend_available());
     finish(&mut core)?;
@@ -143,8 +163,14 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
     click(&mut core, "list-query", "77")?;
     core.exchange_focus_to(Some(Role::Home))?;
     core.exchange_focus_to(Some(STEAM_LIST))?;
-    assert!(core.pages.permits[&STEAM_LIST].wire.field("list-app/77").is_some());
-    assert!(core.pages.permits[&STEAM_LIST].wire.field("list-app/42").is_none());
+    assert!(core.pages.permits[&STEAM_LIST]
+        .wire
+        .field("list-app/77")
+        .is_some());
+    assert!(core.pages.permits[&STEAM_LIST]
+        .wire
+        .field("list-app/42")
+        .is_none());
     click(&mut core, "list-app/77", "")?;
     click(&mut core, "list-edit", "")?;
     let edit = &core.pages.permits[&STEAM_LIST].wire;
@@ -158,12 +184,20 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
     assert!(!core.file_requests.pending_for(STEAM_LIST));
     assert!(!core.steam_list_picker_matches(closing));
     core.open(Role::Home, Route::SteamList)?;
-    let next = core.management_cards().next().context("reopened Steam list")?.id;
+    let next = core
+        .management_cards()
+        .next()
+        .context("reopened Steam list")?
+        .id;
     assert_ne!(task, next);
     assert_eq!(present_actor(&mut core, STEAM_LIST)?, next);
     finish(&mut core)?;
     assert_eq!(core.pages.permits[&STEAM_LIST].wire.id, "steam-lists");
-    assert!(core.pages.permits[&STEAM_LIST].wire.fields.iter().any(|f| f.key.starts_with("list-open/")));
+    assert!(core.pages.permits[&STEAM_LIST]
+        .wire
+        .fields
+        .iter()
+        .any(|f| f.key.starts_with("list-open/")));
     core.lost_management(STEAM_LIST)?;
     assert!(core.management.role(&next).is_none());
     assert!(core.pages.view(STEAM_LIST).is_none());

@@ -1029,8 +1029,15 @@ impl Core {
         if self.wait_for_thaw()? {
             return Ok(());
         }
-        if self.focus.current.as_ref().zip(self.focus.target.as_ref()).is_some_and(|(old, next)|
-            old.base.role == Some(pages::STORAGE) && old.base.task != next.base.task) {
+        if self
+            .focus
+            .current
+            .as_ref()
+            .zip(self.focus.target.as_ref())
+            .is_some_and(|(old, next)| {
+                old.base.role == Some(pages::STORAGE) && old.base.task != next.base.task
+            })
+        {
             self.cover_storage()?;
         }
         for cmd in self.focus.commands() {
@@ -1110,7 +1117,11 @@ impl Core {
                 generation: compositor_generation,
                 window,
             } => {
-                if self.focus.ack_banner(compositor_generation, window).is_some() {
+                if self
+                    .focus
+                    .ack_banner(compositor_generation, window)
+                    .is_some()
+                {
                     self.keyboard_ack(compositor_generation)?;
                     self.render_volume_indicator();
                     self.sync_overlays()?;
@@ -1264,7 +1275,9 @@ impl Core {
                 // X11 can report the new focus just before the output thread
                 // acknowledges it. Carry one global gesture over this gap.
                 self.monitor.pending_shortcut = Some((
-                    self.focus.epoch, overlay::Pending::Shortcut(action), Instant::now(),
+                    self.focus.epoch,
+                    overlay::Pending::Shortcut(action),
+                    Instant::now(),
                 ));
             }
             X::Error(message) if self.monitor.errors.insert("x11") => {
@@ -1743,15 +1756,22 @@ impl Core {
         let retained = s.switcher().is_some()
             && self.focus.current.as_ref().and_then(Scene::switcher) == s.switcher();
         let same_sidebar = owner.role == Some(Role::Shell)
-            && self.focus.current.as_ref().is_some_and(|old|
-                old.owner().role == Some(Role::Shell) && old.base == s.base);
+            && self
+                .focus
+                .current
+                .as_ref()
+                .is_some_and(|old| old.owner().role == Some(Role::Shell) && old.base == s.base);
         let promotion = self.take_promotion(generation);
-        if promotion.as_ref().is_some_and(|n|
-            owner.role != Some(Role::Shell) || !self.promotion_valid(n)) {
+        if promotion
+            .as_ref()
+            .is_some_and(|n| owner.role != Some(Role::Shell) || !self.promotion_valid(n))
+        {
             return self.abort_frame();
         }
         // The warning reader is independent from banner promotion.
-        let popup = self.pages.take_reader(generation)
+        let popup = self
+            .pages
+            .take_reader(generation)
             .filter(|_| owner.role == Some(Role::Shell) && !self.control.power_menu);
         // Both hosts receive the status before the first active sidebar frame.
         if owner.role == Some(Role::Shell) || self.status.play_minutes.is_some() {
@@ -1816,11 +1836,19 @@ impl Core {
             }
             Some(Role::Shell) => {
                 if let Some(n) = promotion {
-                    self.open_shelf(Some(pages::Reader::Banner { id: n.id.clone(), generation: n.generation }))?;
+                    self.open_shelf(Some(pages::Reader::Banner {
+                        id: n.id.clone(),
+                        generation: n.generation,
+                    }))?;
                 } else if popup.is_some() {
                     self.open_shelf(popup)?;
                 } else {
-                    self.emit_page(Role::Shell, Event::Tabs { tab: self.pages.shelf });
+                    self.emit_page(
+                        Role::Shell,
+                        Event::Tabs {
+                            tab: self.pages.shelf,
+                        },
+                    );
                     if same_sidebar && self.pages.view(Role::Shell).is_some() {
                         self.render_page(Role::Shell)?;
                         // An unchanged document can be coalesced even though

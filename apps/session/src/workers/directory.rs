@@ -196,7 +196,8 @@ impl DirectoryWorkers {
                 if let Err(error) = target.try_send(work) {
                     match error.into_inner() {
                         Read::List(job) => {
-                            let page = Listing::failure(&job.request, "已有多个目录正在读取，请重试");
+                            let page =
+                                Listing::failure(&job.request, "已有多个目录正在读取，请重试");
                             finish(&router_state, &router_updates, &job, page, None, None);
                         }
                         Read::Verify(id, _) => verified(&router_state, &router_updates, id, None),
@@ -227,8 +228,12 @@ impl DirectoryWorkers {
                     }
                     true
                 });
-                let deadline = state.pending.values().map(|pending| pending.deadline)
-                    .chain(state.checking.values().copied()).min();
+                let deadline = state
+                    .pending
+                    .values()
+                    .map(|pending| pending.deadline)
+                    .chain(state.checking.values().copied())
+                    .min();
                 (expired, checks, deadline, state.collect_retired())
             };
             // A snapshot can contain thousands of strings. Drop it outside
@@ -585,18 +590,36 @@ mod tests {
         };
         assert!(workers.visit(Role::Import, 3, request, root.into(), BrowseUse::Import));
         let reply = receive.recv_timeout(TIMEOUT).unwrap();
-        let Update::Listed { proof: Some(PageProof::Local { source, actions: None }), .. } = reply
-        else { panic!("missing read-only import proof"); };
+        let Update::Listed {
+            proof:
+                Some(PageProof::Local {
+                    source,
+                    actions: None,
+                }),
+            ..
+        } = reply
+        else {
+            panic!("missing read-only import proof");
+        };
         let check = source.choice(wdeck_protocol::FileChoice::Row(0)).unwrap();
         assert!(workers.verify(5, check));
         let reply = receive.recv_timeout(TIMEOUT).unwrap();
-        let Update::VerifiedLocal(5, Some(selected)) = reply
-        else { panic!("missing verified row"); };
+        let Update::VerifiedLocal(5, Some(selected)) = reply else {
+            panic!("missing verified row");
+        };
         assert_eq!(selected.path, file);
-        workers.state.lock().unwrap().checking.insert(6, Instant::now());
+        workers
+            .state
+            .lock()
+            .unwrap()
+            .checking
+            .insert(6, Instant::now());
         verified(&workers.state, &updates, 6, Some(selected));
         verified(&workers.state, &updates, 6, None);
-        assert!(matches!(receive.recv_timeout(TIMEOUT).unwrap(), Update::VerifiedLocal(6, None)));
+        assert!(matches!(
+            receive.recv_timeout(TIMEOUT).unwrap(),
+            Update::VerifiedLocal(6, None)
+        ));
         assert!(receive.is_empty());
     }
 

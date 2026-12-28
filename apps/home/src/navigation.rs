@@ -53,7 +53,10 @@ impl<S> History<S> {
     }
 
     pub(super) fn shown(&self) -> Option<Route> {
-        self.candidate.as_ref().map(|candidate| candidate.route).or(self.current)
+        self.candidate
+            .as_ref()
+            .map(|candidate| candidate.route)
+            .or(self.current)
     }
 
     /// A staged destination must never become the backdrop for a second
@@ -69,7 +72,12 @@ impl<S> History<S> {
     /// Borrow a parked target for rendering without moving the back stack.
     /// The frame gate forbids user navigation until this candidate settles.
     pub(super) fn stage(
-        &mut self, route: Route, movement: Move, dirty: bool, source: S, revision: u64,
+        &mut self,
+        route: Route,
+        movement: Move,
+        dirty: bool,
+        source: S,
+        revision: u64,
     ) -> Option<S>
     where
         S: Default,
@@ -83,12 +91,30 @@ impl<S> History<S> {
             (dirty, source, revision)
         };
         let reused = self.trail.iter().rposition(|(r, _)| *r == route);
-        self.candidate = Some(Candidate { route, movement, dirty, source, revision, reused });
+        self.candidate = Some(Candidate {
+            route,
+            movement,
+            dirty,
+            source,
+            revision,
+            reused,
+        });
         reused.map(|index| std::mem::take(&mut self.trail[index].1))
     }
 
-    pub(super) fn finish(&mut self, commit: bool, park: impl FnOnce() -> S) -> Option<(S, bool, u64)> {
-        let Candidate { route, movement, dirty, source, revision, reused } = self.candidate.take()?;
+    pub(super) fn finish(
+        &mut self,
+        commit: bool,
+        park: impl FnOnce() -> S,
+    ) -> Option<(S, bool, u64)> {
+        let Candidate {
+            route,
+            movement,
+            dirty,
+            source,
+            revision,
+            reused,
+        } = self.candidate.take()?;
         if commit {
             self.apply(route, movement, dirty, || source);
             return None;
@@ -286,7 +312,12 @@ mod tests {
             Some(2)
         );
         stack.apply(WIFI, Move::Open, false, || 3);
-        stack.apply(Route::Settings(SettingsRoute::Theme), Move::Open, true, || 4);
+        stack.apply(
+            Route::Settings(SettingsRoute::Theme),
+            Move::Open,
+            true,
+            || 4,
+        );
         stack.apply(
             Route::Settings(SettingsRoute::Category(Cat::Appearance)),
             Move::Back,
@@ -313,8 +344,16 @@ mod tests {
         assert!(stack.finish(true, || unreachable!()).is_none());
         assert_eq!(stack.current, Some(DISPLAY));
         assert_eq!(stack.finish(false, || unreachable!()), None);
-        stack.apply(Route::Settings(SettingsRoute::Category(Cat::Display)), Move::Back, false, || unreachable!());
-        assert_eq!(stack.apply(WIFI, Move::Back, false, || unreachable!()), Some(21));
+        stack.apply(
+            Route::Settings(SettingsRoute::Category(Cat::Display)),
+            Move::Back,
+            false,
+            || unreachable!(),
+        );
+        assert_eq!(
+            stack.apply(WIFI, Move::Back, false, || unreachable!()),
+            Some(21)
+        );
     }
 
     #[test]

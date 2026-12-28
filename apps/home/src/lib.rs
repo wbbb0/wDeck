@@ -73,8 +73,11 @@ impl<S: Default> Instance<S> {
             Some((Route::Entry(p.entry), p.movement))
         };
         let dirty = self.parked.as_ref().map_or(dirty, |(_, dirty)| *dirty);
-        let reposition = staging && kind == ManagementKind::Settings && !self.history.staging()
-            && page.cursor_request != 0 && !dirty;
+        let reposition = staging
+            && kind == ManagementKind::Settings
+            && !self.history.staging()
+            && page.cursor_request != 0
+            && !dirty;
         let shown = self.history.shown();
         if let Some((route, movement)) = plan.filter(|(r, movement)| {
             Some(*r) != shown || (reposition && *movement == SettingsMove::Open)
@@ -92,10 +95,13 @@ impl<S: Default> Instance<S> {
             let parked = self.parked.take();
             if staging {
                 let source = parked.map_or_else(save, |(s, _)| s);
-                return Projection::Restore(self.history.stage(route, movement, dirty, source, previous));
+                return Projection::Restore(
+                    self.history.stage(route, movement, dirty, source, previous),
+                );
             }
             if movement == SettingsMove::Category {
-                self.history.apply(route, movement, dirty, || unreachable!());
+                self.history
+                    .apply(route, movement, dirty, || unreachable!());
                 // Keep Settings' category rail when only its contents changed.
                 return parked.map_or(Projection::Refresh, |(s, _)| Projection::Restore(Some(s)));
             }
@@ -116,7 +122,9 @@ impl<S: Default> Instance<S> {
         }
         let Some((source, dirty, previous)) = self.history.finish(committed, || {
             self.parked.take().map_or_else(save, |(s, _)| s)
-        }) else { return false };
+        }) else {
+            return false;
+        };
         self.revision = previous;
         self.parked = self.history.current.map(|_| (source, dirty));
         true
@@ -186,7 +194,9 @@ impl Management {
 
 impl Application for Management {
     fn finish_frame(&mut self, c: &mut Context, committed: bool) {
-        let Some(state) = self.live.get_mut(&c.task) else { return };
+        let Some(state) = self.live.get_mut(&c.task) else {
+            return;
+        };
         if state.finish(committed, || c.park_settings()) {
             // Rollback only parks the old sheet. A fresh server projection
             // must authorize it again, even if the same task regains focus.
@@ -197,7 +207,11 @@ impl Application for Management {
     }
 
     fn switching_task(&mut self, c: &mut Context, next: &str) {
-        if self.live.get(&c.task).is_some_and(|state| state.history.staging()) {
+        if self
+            .live
+            .get(&c.task)
+            .is_some_and(|state| state.history.staging())
+        {
             // A deactivation can detach the host before CancelFrame arrives.
             self.finish_frame(c, false);
         }
@@ -220,7 +234,14 @@ impl Application for Management {
             return;
         };
         let task = c.task.clone();
-        match instance.project(self.kind, &task, &page, c.staging_management(), c.settings_dirty(), || c.park_settings()) {
+        match instance.project(
+            self.kind,
+            &task,
+            &page,
+            c.staging_management(),
+            c.settings_dirty(),
+            || c.park_settings(),
+        ) {
             Projection::Reject => {}
             Projection::Full => {
                 c.clear_management();
@@ -231,9 +252,8 @@ impl Application for Management {
             }
             Projection::Refresh => c.set_page(Some(page)),
             Projection::Restore(state) => {
-                let state = state.or_else(|| {
-                    instance.history.committed_source()?.behind_dialog(&page)
-                });
+                let state =
+                    state.or_else(|| instance.history.committed_source()?.behind_dialog(&page));
                 c.restore_settings(state, Some(page));
             }
         }

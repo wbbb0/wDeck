@@ -459,7 +459,12 @@ impl Core {
         }
     }
 
-    pub(super) fn quick_action(&mut self, role: Role, control: QuickControl, value: &str) -> Result<()> {
+    pub(super) fn quick_action(
+        &mut self,
+        role: Role,
+        control: QuickControl,
+        value: &str,
+    ) -> Result<()> {
         if control == QuickControl::Hud {
             if let Ok(enabled) = value.parse::<bool>() {
                 self.set_hud_enabled(enabled)?;
@@ -542,7 +547,9 @@ impl Core {
             on,
             scope: scope.clone(),
         }) {
-            self.pages.quick_toggles.insert(control, (ticket, actual, scope));
+            self.pages
+                .quick_toggles
+                .insert(control, (ticket, actual, scope));
             self.update_quick()?;
         } else {
             self.inform("设备正忙，请稍后重试");
@@ -555,11 +562,13 @@ impl Core {
         ticket: u64,
         result: std::result::Result<QuickReadback, wdeck_device::DeviceError>,
     ) -> Result<()> {
-        let Some((control, live)) = self
-            .pages
-            .quick_toggles
-            .iter()
-            .find_map(|(control, (id, _, scope))| (*id == ticket).then(|| (*control, scope.live())))
+        let Some((control, live)) =
+            self.pages
+                .quick_toggles
+                .iter()
+                .find_map(|(control, (id, _, scope))| {
+                    (*id == ticket).then(|| (*control, scope.live()))
+                })
         else {
             return Ok(());
         };
@@ -574,10 +583,17 @@ impl Core {
                 self.status();
                 // A completed write can update shared status, but must not
                 // replace a menu or restart a newly opened card's discovery.
-                if live && self.pages.expanded_control() == Some(control)
-                    && self.pages.permits.get(&Role::Shell)
+                if live
+                    && self.pages.expanded_control() == Some(control)
+                    && self
+                        .pages
+                        .permits
+                        .get(&Role::Shell)
                         .is_some_and(|permit| permit.wire.style == Style::ControlDetail)
-                    && self.focus.displayed_page().is_some_and(|t| t.role == Some(Role::Shell))
+                    && self
+                        .focus
+                        .displayed_page()
+                        .is_some_and(|t| t.role == Some(Role::Shell))
                 {
                     return self.render_page(Role::Shell);
                 }

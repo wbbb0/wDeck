@@ -3,7 +3,9 @@
 use super::*;
 use focus::{Phase, Scene};
 use std::sync::Arc;
-use wdeck_input::{Notice, SidebarBanner, SidebarPress, SidebarSource, SidebarTarget, SidebarTimeline};
+use wdeck_input::{
+    Notice, SidebarBanner, SidebarPress, SidebarSource, SidebarTarget, SidebarTimeline,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Host {
@@ -27,14 +29,23 @@ struct EditorBounds {
 }
 
 impl EditorBounds {
-    fn matches(&self, scene: &Scene, generation: u64, client: Option<u64>, window: Option<u32>) -> bool {
-        self.generation == generation && self.base == scene.base
-            && Some(self.client) == client && Some(self.base.window) == window
+    fn matches(
+        &self,
+        scene: &Scene,
+        generation: u64,
+        client: Option<u64>,
+        window: Option<u32>,
+    ) -> bool {
+        self.generation == generation
+            && self.base == scene.base
+            && Some(self.client) == client
+            && Some(self.base.window) == window
     }
 
     fn cover(&mut self, old: &focus::Target, next: &Scene, generation: u64) -> bool {
         if self.generation.checked_add(1) != Some(generation)
-            || old != &self.base || next.base != self.base
+            || old != &self.base
+            || next.base != self.base
             || !next.active_host().is_some_and(Role::is_layer)
         {
             return false;
@@ -83,8 +94,16 @@ impl Overlays {
         let mut history = SidebarTimeline::default();
         history.record(now, SidebarBanner::None);
         Self {
-            banner: None, history, recorded: SidebarBanner::None, toast_host: None,
-            hud_host: None, hud: None, editor: None, rejected: None, last_gesture: [0; 2], promotion: None,
+            banner: None,
+            history,
+            recorded: SidebarBanner::None,
+            toast_host: None,
+            hud_host: None,
+            hud: None,
+            editor: None,
+            rejected: None,
+            last_gesture: [0; 2],
+            promotion: None,
         }
     }
 
@@ -123,15 +142,22 @@ impl Overlays {
 impl Core {
     fn overlay_host(&self) -> Option<Host> {
         let scene = self.focus.displayed_scene().or_else(|| {
-            self.focus.current.as_ref().filter(|_| self.focus_guard.menu_active(self.focus.epoch))
+            self.focus
+                .current
+                .as_ref()
+                .filter(|_| self.focus_guard.menu_active(self.focus.epoch))
         })?;
         let role = overlay_role(scene)?;
         let layer = scene.layer.as_ref()?;
         if self.ui.window(role) != Some(layer.window)
-            || self.focus.confirmed && layer.passive() && !self.focus.passive_shell_visible() {
+            || self.focus.confirmed && layer.passive() && !self.focus.passive_shell_visible()
+        {
             return None;
         }
-        Some(Host { role, epoch: self.ui.epoch(role)? })
+        Some(Host {
+            role,
+            epoch: self.ui.epoch(role)?,
+        })
     }
 
     pub(super) fn overlay_role(&self) -> Option<Role> {
@@ -156,15 +182,23 @@ impl Core {
     }
 
     pub(super) fn toast(&mut self, t: Toast) {
-        if self.control.leaving.is_some() || self.theme.quiet
-            || self.focus.displayed_page().is_some_and(|p| p.role == Some(Role::Shell))
+        if self.control.leaving.is_some()
+            || self.theme.quiet
+            || self
+                .focus
+                .displayed_page()
+                .is_some_and(|p| p.role == Some(Role::Shell))
             || !self.notices.active(&t.id, t.generation)
         {
             return;
         }
         // Keep the original deadline even if the same banner is republished.
-        if let Some(old) = self.overlays.banner.as_mut().filter(|b|
-            b.notice.id == t.id && b.notice.generation == t.generation) {
+        if let Some(old) = self
+            .overlays
+            .banner
+            .as_mut()
+            .filter(|b| b.notice.id == t.id && b.notice.generation == t.generation)
+        {
             if old.toast == t {
                 return;
             }
@@ -194,16 +228,31 @@ impl Core {
 
     // Called only after the authenticated Editor / ManagementEditor checks.
     // A change of edge must move an otherwise static HUD without a sample tick.
-    pub(super) fn editor_bounds(&mut self, role: Role, token: u64, edge: Option<KeyboardEdge>) -> Result<()> {
+    pub(super) fn editor_bounds(
+        &mut self,
+        role: Role,
+        token: u64,
+        edge: Option<KeyboardEdge>,
+    ) -> Result<()> {
         if !self.hud_enabled() || !role.is_builtin_app() {
             return Ok(());
         }
-        let Some(base) = self.focus.displayed_base().filter(|base|
-            base.role == Some(role) && self.ui.window(role) == Some(base.window))
-        else { return Ok(()) };
-        let Some(client) = self.ui.epoch(role) else { return Ok(()) };
+        let Some(base) = self
+            .focus
+            .displayed_base()
+            .filter(|base| base.role == Some(role) && self.ui.window(role) == Some(base.window))
+        else {
+            return Ok(());
+        };
+        let Some(client) = self.ui.epoch(role) else {
+            return Ok(());
+        };
         let next = edge.filter(|_| token != 0).map(|edge| EditorBounds {
-            base: base.clone(), client, generation: self.focus.epoch, token, edge,
+            base: base.clone(),
+            client,
+            generation: self.focus.epoch,
+            token,
+            edge,
         });
         if self.overlays.editor != next {
             self.overlays.editor = next;
@@ -213,7 +262,11 @@ impl Core {
     }
 
     pub(super) fn release_editor_bounds(&mut self, role: Role, token: u64) -> Result<()> {
-        if self.overlays.editor.as_ref().is_some_and(|e| e.token == token && e.base.role == Some(role))
+        if self
+            .overlays
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.token == token && e.base.role == Some(role))
             && self.hud_keyboard().is_some()
         {
             self.editor_bounds(role, token, None)?;
@@ -224,8 +277,14 @@ impl Core {
     pub(super) fn hud_keyboard(&self) -> Option<KeyboardEdge> {
         let editor = self.overlays.editor.as_ref()?;
         let role = editor.base.role?;
-        editor.matches(self.focus.displayed_scene()?, self.focus.epoch,
-            self.ui.epoch(role), self.ui.window(role)).then_some(editor.edge)
+        editor
+            .matches(
+                self.focus.displayed_scene()?,
+                self.focus.epoch,
+                self.ui.epoch(role),
+                self.ui.window(role),
+            )
+            .then_some(editor.edge)
     }
 
     fn holding_overlay_source(&self) -> bool {
@@ -234,7 +293,9 @@ impl Core {
 
     pub(super) fn sync_hud_host(&mut self) -> Result<()> {
         if let (Some(editor), Some(current), Some(scene)) = (
-            &mut self.overlays.editor, self.focus.current.as_ref(), self.focus.displayed_scene(),
+            &mut self.overlays.editor,
+            self.focus.current.as_ref(),
+            self.focus.displayed_scene(),
         ) {
             editor.cover(&current.base, scene, self.focus.epoch);
         }
@@ -259,7 +320,8 @@ impl Core {
 
     fn sync_overlay_content(&mut self, toast_changed: bool, hud_changed: bool) -> Result<()> {
         if self.overlays.live().is_some_and(|n| {
-            self.theme.quiet || n.visible_until <= Instant::now()
+            self.theme.quiet
+                || n.visible_until <= Instant::now()
                 || !self.notices.active(&n.id, n.generation)
         }) {
             self.overlays.banner = None;
@@ -268,8 +330,10 @@ impl Core {
         // its surface. Do not route an asynchronous sample to an unbound host.
         let switching = self.holding_overlay_source();
         let host = self.overlay_host();
-        let sidebar = self.focus.displayed_scene().is_some_and(|s|
-            s.sidebar_host().is_some() || s.sidebar_over_switcher());
+        let sidebar = self
+            .focus
+            .displayed_scene()
+            .is_some_and(|s| s.sidebar_host().is_some() || s.sidebar_over_switcher());
         if sidebar && self.focus.confirmed {
             self.overlays.banner = None;
         }
@@ -277,13 +341,16 @@ impl Core {
             self.overlays.toast_host
         } else {
             host
-        }.filter(|_| self.overlays.banner.is_some()
-            && (!sidebar || self.overlays.toast_host.is_some()));
+        }
+        .filter(|_| {
+            self.overlays.banner.is_some() && (!sidebar || self.overlays.toast_host.is_some())
+        });
         let next_hud = if switching {
             self.overlays.hud_host
         } else {
             host
-        }.filter(|_| self.overlays.hud.is_some());
+        }
+        .filter(|_| self.overlays.hud.is_some());
         let prior_toast = self.overlays.toast_host;
         let prior_hud = self.overlays.hud_host;
         if let Some(old) = prior_toast.filter(|old| Some(*old) != next_toast) {
@@ -298,13 +365,24 @@ impl Core {
             self.emit_host(new, Event::Hud(self.overlays.hud.clone().map(Box::new)));
         }
         if let Some(new) = next_toast.filter(|_| toast_changed || prior_toast != next_toast) {
-            self.emit_host(new, Event::Toast(self.overlays.banner.as_ref().map(|b| b.toast.clone())));
+            self.emit_host(
+                new,
+                Event::Toast(self.overlays.banner.as_ref().map(|b| b.toast.clone())),
+            );
         }
         self.record_banner()?;
         if self.focus.confirmed && self.focus.phase == Phase::Idle {
-            if self.overlays.wants_shell(self.focus.epoch) && host.is_none() && self.focus.overlay.is_none()
-                && self.waiting.is_none() && self.control.leaving.is_none() {
-                if self.ui.start(&self.paths.bin, Role::Shell, &self.theme, &self.status).is_ok() {
+            if self.overlays.wants_shell(self.focus.epoch)
+                && host.is_none()
+                && self.focus.overlay.is_none()
+                && self.waiting.is_none()
+                && self.control.leaving.is_none()
+            {
+                if self
+                    .ui
+                    .start(&self.paths.bin, Role::Shell, &self.theme, &self.status)
+                    .is_ok()
+                {
                     self.ready_window()?;
                 } else {
                     self.overlays.rejected = Some(self.focus.epoch);
@@ -330,7 +408,12 @@ impl Core {
     }
 
     pub(super) fn overlay_disconnected(&mut self, role: Role, epoch: u64) -> Result<()> {
-        if self.overlays.editor.as_ref().is_some_and(|e| e.base.role == Some(role) && e.client == epoch) {
+        if self
+            .overlays
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.base.role == Some(role) && e.client == epoch)
+        {
             self.overlays.editor = None;
             self.sync_hud_host()?;
         }
@@ -346,7 +429,8 @@ impl Core {
     }
 
     pub(super) fn hide_unused_passive_shell(&mut self) -> Result<()> {
-        if self.control.keyboard.holds_surface() || self.overlays.needed()
+        if self.control.keyboard.holds_surface()
+            || self.overlays.needed()
             || self.volume_needs_passive_shell()
         {
             return Ok(());
@@ -368,15 +452,22 @@ impl Core {
             event_ms: edge.event_ms,
         };
         let press = self.overlays.history.capture_window(
-            self.focus.epoch, edge.gesture, source, edge.earliest, edge.latest,
+            self.focus.epoch,
+            edge.gesture,
+            source,
+            edge.earliest,
+            edge.latest,
         );
         self.sidebar_gesture(press, false)
     }
 
     pub(super) fn sidebar_gesture(&mut self, press: SidebarPress, fn_held: bool) -> Result<()> {
-        if !self.overlays.claim(&press) || press.generation != self.focus.epoch
-            || !self.monitor.seat.accepts_input() || self.control.leaving.is_some()
-            || self.control.idle.input_blocked() {
+        if !self.overlays.claim(&press)
+            || press.generation != self.focus.epoch
+            || !self.monitor.seat.accepts_input()
+            || self.control.leaving.is_some()
+            || self.control.idle.input_blocked()
+        {
             return Ok(());
         }
         if matches!(press.source, SidebarSource::QuickAccess { .. }) {
@@ -388,20 +479,36 @@ impl Core {
         if !matches!(press.source, SidebarSource::XShortcut { .. }) {
             // A poll can race a RecordSidebarBanner command. Never replace
             // missing/stale evidence with the banner at dequeue time.
-            let check = self.overlays.history.capture_window(press.generation, press.gesture,
-                press.source, at, at + wdeck_input::DEVICE_PRESS_WINDOW);
+            let check = self.overlays.history.capture_window(
+                press.generation,
+                press.gesture,
+                press.source,
+                at,
+                at + wdeck_input::DEVICE_PRESS_WINDOW,
+            );
             if check.banner != press.banner {
                 return Ok(());
             }
         }
-        if press.resolve(self.overlays.live(), Instant::now()).is_none() {
+        if press
+            .resolve(self.overlays.live(), Instant::now())
+            .is_none()
+        {
             return Ok(());
         }
         if self.focus.confirmed || self.focus_guard.menu_active(self.focus.epoch) {
             return self.execute_sidebar(press);
         }
-        if self.focus.target.is_some() && matches!(self.focus.phase,
-            Phase::Compositor | Phase::Preparing | Phase::Present | Phase::Frame | Phase::Output | Phase::Verify)
+        if self.focus.target.is_some()
+            && matches!(
+                self.focus.phase,
+                Phase::Compositor
+                    | Phase::Preparing
+                    | Phase::Present
+                    | Phase::Frame
+                    | Phase::Output
+                    | Phase::Verify
+            )
             && !matches!(press.source, SidebarSource::Mapping { .. })
         {
             self.monitor.pending_shortcut = Some((press.generation, Pending::Sidebar(press), at));
@@ -410,20 +517,43 @@ impl Core {
     }
 
     pub(super) fn execute_sidebar(&mut self, press: SidebarPress) -> Result<()> {
-        if press.generation != self.focus.epoch || !self.monitor.seat.accepts_input()
-            || !self.monitor.interactive(self.managed) || self.control.idle.input_blocked()
-            || self.control.leaving.is_some() {
+        if press.generation != self.focus.epoch
+            || !self.monitor.seat.accepts_input()
+            || !self.monitor.interactive(self.managed)
+            || self.control.idle.input_blocked()
+            || self.control.leaving.is_some()
+        {
             return Ok(());
         }
         let authorized = match press.source {
-            SidebarSource::Mapping { request: Some(request), .. } =>
-                self.accepts_mapped_system(press.generation, request, wdeck_input::SystemAction::Sidebar),
-            SidebarSource::Mapping { request: None, .. } => self.managed
-                && self.monitor.route.epoch() != Some(press.generation)
-                && self.focus.game_target(press.generation).is_some_and(|target|
-                    crate::scene::owns_target(&self.ui, &self.tasks, target, &self.tasks.windows)),
-            SidebarSource::XShortcut { source_generation, .. } =>
-                press.pressed_at.is_some_and(|at| self.focus.accepts_shortcut(source_generation, at)),
+            SidebarSource::Mapping {
+                request: Some(request),
+                ..
+            } => self.accepts_mapped_system(
+                press.generation,
+                request,
+                wdeck_input::SystemAction::Sidebar,
+            ),
+            SidebarSource::Mapping { request: None, .. } => {
+                self.managed
+                    && self.monitor.route.epoch() != Some(press.generation)
+                    && self
+                        .focus
+                        .game_target(press.generation)
+                        .is_some_and(|target| {
+                            crate::scene::owns_target(
+                                &self.ui,
+                                &self.tasks,
+                                target,
+                                &self.tasks.windows,
+                            )
+                        })
+            }
+            SidebarSource::XShortcut {
+                source_generation, ..
+            } => press
+                .pressed_at
+                .is_some_and(|at| self.focus.accepts_shortcut(source_generation, at)),
             SidebarSource::QuickAccess { .. } => true,
         };
         if !authorized {
@@ -431,9 +561,14 @@ impl Core {
         }
         match press.resolve(self.overlays.live(), Instant::now()) {
             Some(SidebarTarget::Sidebar) => self.toggle(Role::Shell),
-            Some(SidebarTarget::Notice(n)) if self.notices.active(&n.id, n.generation)
-                && self.overlays.rejected != Some(self.focus.epoch)
-                && self.focus.active().is_none_or(|t| t.role != Some(Role::Shell)) => {
+            Some(SidebarTarget::Notice(n))
+                if self.notices.active(&n.id, n.generation)
+                    && self.overlays.rejected != Some(self.focus.epoch)
+                    && self
+                        .focus
+                        .active()
+                        .is_none_or(|t| t.role != Some(Role::Shell)) =>
+            {
                 // The same live banner may be between hosts during activation.
                 // Its press proof remains valid until its original deadline.
                 self.promote_banner(Arc::new(n.clone()))
@@ -449,13 +584,18 @@ impl Core {
     }
 
     pub(super) fn promotion_valid(&self, n: &Notice) -> bool {
-        !self.control.power_menu && self.overlays.live() == Some(n)
-            && n.visible_until > Instant::now() && self.notices.active(&n.id, n.generation)
+        !self.control.power_menu
+            && self.overlays.live() == Some(n)
+            && n.visible_until > Instant::now()
+            && self.notices.active(&n.id, n.generation)
     }
 
     pub(super) fn take_promotion(&mut self, generation: u64) -> Option<Arc<Notice>> {
-        self.overlays.promotion.take()
-            .filter(|(epoch, _)| *epoch == generation).map(|(_, notice)| notice)
+        self.overlays
+            .promotion
+            .take()
+            .filter(|(epoch, _)| *epoch == generation)
+            .map(|(_, notice)| notice)
     }
 }
 
@@ -465,7 +605,10 @@ mod tests {
     use crate::focus::{Layer, Scene, Target};
 
     fn scene(layer: Option<Layer>) -> Scene {
-        Scene { base: Target::ui(Role::Home, 1, "home".into()), layer }
+        Scene {
+            base: Target::ui(Role::Home, 1, "home".into()),
+            layer,
+        }
     }
 
     #[test]
@@ -477,17 +620,30 @@ mod tests {
         assert_eq!(overlay_role(&nested), Some(Role::Switcher));
         assert_eq!(overlay_role(&keyboard), Some(Role::Shell));
         assert_eq!(overlay_role(&scene(None)), None);
-        assert_eq!(overlay_role(&scene(Some(Layer::new(Role::Shell, 2, true)))), Some(Role::Shell));
+        assert_eq!(
+            overlay_role(&scene(Some(Layer::new(Role::Shell, 2, true)))),
+            Some(Role::Shell)
+        );
     }
 
     #[test]
     fn editor_occupancy_follows_only_the_same_covered_base_and_expires_on_reuse() {
         let base = Target::ui(Role::App(ManagementKind::Game), 17, "game:one".into());
         let editor = EditorBounds {
-            base: base.clone(), client: 9, generation: 40, token: 7, edge: KeyboardEdge::Top,
+            base: base.clone(),
+            client: 9,
+            generation: 40,
+            token: 7,
+            edge: KeyboardEdge::Top,
         };
-        let shell = Scene { base: base.clone(), layer: Some(Layer::new(Role::Shell, 4, true)) };
-        let covered = Scene { base: base.clone(), layer: Some(Layer::new(Role::Switcher, 8, false)) };
+        let shell = Scene {
+            base: base.clone(),
+            layer: Some(Layer::new(Role::Shell, 4, true)),
+        };
+        let covered = Scene {
+            base: base.clone(),
+            layer: Some(Layer::new(Role::Switcher, 8, false)),
+        };
         assert!(editor.matches(&shell, 40, Some(9), Some(17)));
         assert!(!editor.matches(&shell, 41, Some(9), Some(17)));
         assert!(!editor.matches(&shell, 40, Some(10), Some(17)));
@@ -506,7 +662,10 @@ mod tests {
             Target::ui(Role::Home, 17, base.task.clone()),
             Target::ui(Role::App(ManagementKind::Game), 18, base.task.clone()),
         ] {
-            let other = Scene { base: different.clone(), layer: covered.layer.clone() };
+            let other = Scene {
+                base: different.clone(),
+                layer: covered.layer.clone(),
+            };
             assert!(!editor.matches(&other, 40, Some(9), Some(17)));
             assert!(!editor.clone().cover(&base, &other, 41));
             assert!(!editor.clone().cover(&different, &covered, 41));
@@ -516,7 +675,11 @@ mod tests {
     #[test]
     fn a_handoff_never_extends_the_banner_or_retargets_a_press() {
         let now = Instant::now();
-        let n = |generation| Toast { id: "task".into(), generation, ..Toast::default() };
+        let n = |generation| Toast {
+            id: "task".into(),
+            generation,
+            ..Toast::default()
+        };
         let banner = Banner::new(n(7), now);
         let until = banner.notice.visible_until;
         let mut overlay = Overlays::new(now);
@@ -524,16 +687,28 @@ mod tests {
         let source = SidebarSource::QuickAccess { device: 1 };
         let press = overlay.history.capture(4, 1, source, Some(now));
         let visible = overlay.evidence(true);
-        overlay.history.record(now + Duration::from_millis(1), visible.clone());
-        let bound = overlay.history.capture(4, 2, source, Some(now + Duration::from_millis(2)));
-        assert_eq!(press.resolve(overlay.live(), now), Some(SidebarTarget::Sidebar));
-        assert!(matches!(bound.resolve(overlay.live(), now + Duration::from_secs(1)), Some(SidebarTarget::Notice(_))));
+        overlay
+            .history
+            .record(now + Duration::from_millis(1), visible.clone());
+        let bound = overlay
+            .history
+            .capture(4, 2, source, Some(now + Duration::from_millis(2)));
+        assert_eq!(
+            press.resolve(overlay.live(), now),
+            Some(SidebarTarget::Sidebar)
+        );
+        assert!(matches!(
+            bound.resolve(overlay.live(), now + Duration::from_secs(1)),
+            Some(SidebarTarget::Notice(_))
+        ));
         assert_eq!(overlay.evidence(false), SidebarBanner::Unknown);
         assert_eq!(overlay.evidence(true), visible);
         assert_eq!(overlay.live().unwrap().visible_until, until);
         assert!(bound.resolve(overlay.live(), until).is_none());
         overlay.banner = Some(Banner::new(n(8), now));
-        assert!(bound.resolve(overlay.live(), now + Duration::from_secs(1)).is_none());
+        assert!(bound
+            .resolve(overlay.live(), now + Duration::from_secs(1))
+            .is_none());
     }
 
     #[test]
@@ -569,11 +744,16 @@ mod tests {
         wait(&mut core, |c| c.focus.valid(c.focus.epoch, Role::Home))?;
         let home = core.focus.epoch;
         core.local_banner("first", "one");
-        wait(&mut core, |c| c.focus.passive_shell_visible() && c.overlays.toast_host.is_some())?;
+        wait(&mut core, |c| {
+            c.focus.passive_shell_visible() && c.overlays.toast_host.is_some()
+        })?;
         let shell = core.overlays.toast_host.unwrap();
         assert_eq!(shell.role, Role::Shell);
         assert_eq!(core.focus.epoch, home);
-        core.show_volume_indicator(VolumeIndicator { percent: 40, muted: false })?;
+        core.show_volume_indicator(VolumeIndicator {
+            percent: 40,
+            muted: false,
+        })?;
         core.hide_toast()?;
         assert!(core.focus.passive_shell_visible());
 
@@ -582,7 +762,9 @@ mod tests {
         core.set_hud_enabled(true)?;
         core.ui.emit(Role::Home, Event::HomeTab(HomeTab::Library));
         core.ui.emit(Role::Home, Event::Navigate(Nav::Search));
-        wait(&mut core, |c| c.hud_keyboard() == Some(KeyboardEdge::Bottom))?;
+        wait(&mut core, |c| {
+            c.hud_keyboard() == Some(KeyboardEdge::Bottom)
+        })?;
         assert!(!core.has_internal_editor());
         assert_eq!(core.overlays.hud_host, Some(shell));
         let editor = core.overlays.editor.as_ref().unwrap().token;
@@ -592,7 +774,10 @@ mod tests {
         }
         wait(&mut core, |c| c.hud_keyboard() == Some(KeyboardEdge::Top))?;
         assert_eq!(core.overlays.editor.as_ref().unwrap().token, editor);
-        assert_eq!(core.overlays.hud.as_ref().unwrap().keyboard, Some(KeyboardEdge::Top));
+        assert_eq!(
+            core.overlays.hud.as_ref().unwrap().keyboard,
+            Some(KeyboardEdge::Top)
+        );
         core.ui.emit(Role::Home, Event::Navigate(Nav::B));
         wait(&mut core, |c| c.hud_keyboard().is_none())?;
         assert_eq!(core.overlays.hud.as_ref().unwrap().keyboard, None);
@@ -601,12 +786,19 @@ mod tests {
         core.ui.emit(Role::Home, Event::Navigate(Nav::B));
         core.set_hud_enabled(false)?;
         core.local_banner("first", "one");
-        let first = core.overlays.history.capture(home, 1,
-            SidebarSource::QuickAccess { device: 3 }, Some(Instant::now()));
+        let first = core.overlays.history.capture(
+            home,
+            1,
+            SidebarSource::QuickAccess { device: 3 },
+            Some(Instant::now()),
+        );
         assert!(matches!(first.banner, SidebarBanner::Visible(_)));
         core.local_banner("second", "two");
         let second = core.overlays.live().unwrap().clone();
-        core.input(InputEvent::SidebarGesture { press: first, fn_held: false })?;
+        core.input(InputEvent::SidebarGesture {
+            press: first,
+            fn_held: false,
+        })?;
         assert!(core.focus.valid(home, Role::Home));
         assert_eq!(core.overlays.live(), Some(&second));
 
@@ -621,9 +813,16 @@ mod tests {
 
         // Cancel the candidate before its frame proof. The previous host
         // gets the same banner back, with no second five-second timer.
-        let press = core.overlays.history.capture(core.focus.epoch, 2,
-            SidebarSource::QuickAccess { device: 3 }, Some(Instant::now()));
-        core.input(InputEvent::SidebarGesture { press, fn_held: false })?;
+        let press = core.overlays.history.capture(
+            core.focus.epoch,
+            2,
+            SidebarSource::QuickAccess { device: 3 },
+            Some(Instant::now()),
+        );
+        core.input(InputEvent::SidebarGesture {
+            press,
+            fn_held: false,
+        })?;
         wait(&mut core, |c| c.focus.phase == Phase::Frame)?;
         assert!(core.overlays.toast_host.is_none());
         core.abort_frame()?;
@@ -655,8 +854,14 @@ mod tests {
         let now = Instant::now();
         let mut overlay = Overlays::new(now);
         let quick = SidebarSource::QuickAccess { device: 2 };
-        let mapped = SidebarSource::Mapping { device: 3, request: Some(6) };
-        let x = SidebarSource::XShortcut { source_generation: 5, event_ms: 0 };
+        let mapped = SidebarSource::Mapping {
+            device: 3,
+            request: Some(6),
+        };
+        let x = SidebarSource::XShortcut {
+            source_generation: 5,
+            event_ms: 0,
+        };
         for (id, source) in [(1, quick), (2, mapped), (1, x)] {
             let press = overlay.history.capture(3, id, source, None);
             assert!(overlay.claim(&press));

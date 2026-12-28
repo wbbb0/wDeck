@@ -655,7 +655,12 @@ impl State {
             Screen::Pick(_, Some(name))
             | Screen::PendingImport(Some(name))
             | Screen::Review(_, Some(name), ..) => {
-                self.draft(Edit::ImportNew, name.clone(), String::new(), Source::Unknown);
+                self.draft(
+                    Edit::ImportNew,
+                    name.clone(),
+                    String::new(),
+                    Source::Unknown,
+                );
             }
             _ => self.show_contents(),
         }
@@ -732,7 +737,11 @@ impl Core {
         let pick = Pick::LocalFile(Uuid::new_v4().as_u128() as u64);
         self.steam_list.screen = Screen::Pick(pick, name);
         self.render_page(ROLE)?;
-        self.request_file_pick(ROLE, crate::file_requests::Step::Steam(pick), PathBuf::new())
+        self.request_file_pick(
+            ROLE,
+            crate::file_requests::Step::Steam(pick),
+            PathBuf::new(),
+        )
     }
 
     pub(super) fn steam_list_back(&mut self) -> Result<()> {
@@ -782,8 +791,7 @@ impl Core {
             return Ok(());
         };
         let Some(presence) = list.presence.clone().filter(|proof| {
-            proof.state(receipt.app) == SteamPresenceKind::Absent
-                && proof.game_entry(receipt.app)
+            proof.state(receipt.app) == SteamPresenceKind::Absent && proof.game_entry(receipt.app)
         }) else {
             list.message = "本机安装状态已变化，请返回重新检查";
             return Ok(());
@@ -865,13 +873,15 @@ impl Core {
     }
 
     pub(super) fn waiting_steam_library(&self) -> bool {
-        self.steam_list.library_viewer.is_some_and(|(start, epoch)| {
-            self.pending_launch.get("steam") == Some(&start)
-                && self
-                    .steam_list
-                    .client
-                    .is_some_and(|client| self.steam_list_handoff(client, epoch))
-        })
+        self.steam_list
+            .library_viewer
+            .is_some_and(|(start, epoch)| {
+                self.pending_launch.get("steam") == Some(&start)
+                    && self
+                        .steam_list
+                        .client
+                        .is_some_and(|client| self.steam_list_handoff(client, epoch))
+            })
     }
 
     pub(super) fn steam_list_client(&mut self, client: Option<ProcessIdentity>) -> Result<()> {

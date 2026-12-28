@@ -1055,8 +1055,13 @@ fn reserves_safety_keys_and_only_consumes_one_home_terminal_action() {
         take(&mut engine),
         (
             vec![InputEvent::SidebarGesture {
-                press: SidebarPress { generation: 1, gesture: 1, pressed_at: None,
-                    source: SidebarSource::QuickAccess { device: 1 }, banner: SidebarBanner::Unknown },
+                press: SidebarPress {
+                    generation: 1,
+                    gesture: 1,
+                    pressed_at: None,
+                    source: SidebarSource::QuickAccess { device: 1 },
+                    banner: SidebarBanner::Unknown
+                },
                 fn_held: false
             }],
             vec![]
@@ -1173,10 +1178,13 @@ fn notification_replacement_keeps_home_but_device_loss_cancels_it() {
     );
     button(&mut engine, 1, Button::Home, true, base);
     notice.generation = 2;
-    engine.configure(InputCommand::RecordSidebarBanner {
-        changed_at: at(base, 10),
-        banner: SidebarBanner::Visible(std::sync::Arc::new(notice)),
-    }, at(base, 10));
+    engine.configure(
+        InputCommand::RecordSidebarBanner {
+            changed_at: at(base, 10),
+            banner: SidebarBanner::Visible(std::sync::Arc::new(notice)),
+        },
+        at(base, 10),
+    );
     button(&mut engine, 1, Button::Home, false, at(base, 25));
     engine.tick(at(base, 255));
     assert_eq!(home(&mut engine), [HomeAction::ShowHome]);

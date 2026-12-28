@@ -115,27 +115,43 @@ impl LaunchIntent {
     pub(crate) fn accepts(&self, id: Uuid, step: Step, target: &Target, epoch: u64) -> bool {
         self.id == id
             && self.step == Some(step)
-            && self.active.as_ref().is_some_and(|(active, generation)| {
-                active == target && *generation == epoch
-            })
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|(active, generation)| active == target && *generation == epoch)
     }
 }
 
 impl Core {
     pub(crate) fn cancel_launch_intent(&mut self) {
-        if let Some(launch) = self.monitor.launch_intent.take().filter(|launch| launch.step == Some(Step::Layout)) {
+        if let Some(launch) = self
+            .monitor
+            .launch_intent
+            .take()
+            .filter(|launch| launch.step == Some(Step::Layout))
+        {
             self.retire_launch_layout(launch.game.install.id, launch.id);
         }
     }
 
     pub(crate) fn cancel_launch_task(&mut self, task: &str) {
-        if self.monitor.launch_intent.as_ref().is_some_and(|launch| launch.depends_on_task(task)) {
+        if self
+            .monitor
+            .launch_intent
+            .as_ref()
+            .is_some_and(|launch| launch.depends_on_task(task))
+        {
             self.cancel_launch_intent();
         }
     }
 
     pub(crate) fn cancel_launch_host(&mut self, role: Role) {
-        if self.monitor.launch_intent.as_ref().is_some_and(|launch| launch.depends_on_role(role)) {
+        if self
+            .monitor
+            .launch_intent
+            .as_ref()
+            .is_some_and(|launch| launch.depends_on_role(role))
+        {
             self.cancel_launch_intent();
         }
     }
@@ -147,9 +163,10 @@ impl Core {
     }
 
     pub(crate) fn launch_window_registered(&self, id: Uuid) -> bool {
-        self.monitor.launch_intent.as_ref().is_some_and(|launch| {
-            launch.id == id && launch.destination.is_some()
-        })
+        self.monitor
+            .launch_intent
+            .as_ref()
+            .is_some_and(|launch| launch.id == id && launch.destination.is_some())
     }
 
     pub(crate) fn launch_step_foreground(&self, install: Uuid, id: Uuid, step: Step) -> bool {
@@ -158,16 +175,18 @@ impl Core {
                 && self.focus.confirmed
                 && self.focus.phase == focus::Phase::Idle
                 && self.accepts_page_reply(step.role(), self.focus.epoch)
-                && self.focus.active().is_some_and(|active| {
-                    launch.accepts(id, step, &active, self.focus.epoch)
-                })
+                && self
+                    .focus
+                    .active()
+                    .is_some_and(|active| launch.accepts(id, step, &active, self.focus.epoch))
         })
     }
 
     pub(crate) fn current_launch_step(&self, install: Uuid, id: Uuid, step: Step) -> bool {
         self.launch_step_foreground(install, id, step)
             && self.monitor.launch_intent.as_ref().is_some_and(|launch| {
-                (step == Step::Runtime || launch.steam_root.as_ref() == self.launch_root(&launch.game))
+                (step == Step::Runtime
+                    || launch.steam_root.as_ref() == self.launch_root(&launch.game))
                     && self.games.iter().any(|game| launch.applies(game))
             })
     }
@@ -198,15 +217,23 @@ impl Core {
     // Only go() can register the next task. The cold-window callback resumes
     // the already registered request without registering another navigation.
     pub(crate) fn launch_window_requested(&mut self, role: Role, task: &str) {
-        if self.monitor.launch_intent.as_mut().is_some_and(|launch| !launch.register(role, task)) {
+        if self
+            .monitor
+            .launch_intent
+            .as_mut()
+            .is_some_and(|launch| !launch.register(role, task))
+        {
             self.cancel_launch_intent();
         }
     }
 
     pub(crate) fn launch_focus_to(&mut self, role: Option<Role>, task: &str) {
-        if self.monitor.launch_intent.as_ref().is_some_and(|launch| {
-            !role.is_some_and(|role| launch.awaiting(role, task))
-        }) {
+        if self
+            .monitor
+            .launch_intent
+            .as_ref()
+            .is_some_and(|launch| !role.is_some_and(|role| launch.awaiting(role, task)))
+        {
             self.cancel_launch_intent();
         }
     }
@@ -214,7 +241,10 @@ impl Core {
     // Called after the selected instance and its page have been installed,
     // with input enabled for this generation. Replaying a page never calls it.
     pub(crate) fn launch_window_focused(&mut self) -> Result<()> {
-        if self.monitor.launch_intent.is_none() || !self.focus.confirmed || self.focus.phase != focus::Phase::Idle {
+        if self.monitor.launch_intent.is_none()
+            || !self.focus.confirmed
+            || self.focus.phase != focus::Phase::Idle
+        {
             return Ok(());
         }
         let Some(target) = self.focus.active() else {
@@ -238,9 +268,16 @@ impl Core {
                 || !matches!(self.pages.view(pages::GAME),
                     Some(View::Runtime(review)) if review.launches(install, id)));
         let wrong_layout = step == Some(Step::Layout)
-            && self.pages.view(pages::LAYOUTS) != Some(View::LaunchLayout { install, intent: id });
-        if wrong_review || wrong_layout
-            || !target.role.is_some_and(|role| self.accepts_page_reply(role, self.focus.epoch))
+            && self.pages.view(pages::LAYOUTS)
+                != Some(View::LaunchLayout {
+                    install,
+                    intent: id,
+                });
+        if wrong_review
+            || wrong_layout
+            || !target
+                .role
+                .is_some_and(|role| self.accepts_page_reply(role, self.focus.epoch))
         {
             self.cancel_launch_intent();
             return Ok(());
@@ -267,7 +304,11 @@ impl Core {
         } else if game.steam.is_some() {
             self.monitor.catalog.steam_root.as_ref()
         } else if game.install.runner == Runner::Proton {
-            self.control.runtime.steam.as_ref().and_then(|state| state.ready())
+            self.control
+                .runtime
+                .steam
+                .as_ref()
+                .and_then(|state| state.ready())
         } else {
             None
         }
@@ -287,9 +328,11 @@ impl Core {
             Step::Home => self.go("home"),
         };
         // A rejected entry must not be claimable by a future task activation.
-        if result.is_err() || self.monitor.launch_intent.as_ref().is_some_and(|pending| {
-            pending.id == id && pending.step == Some(step) && pending.destination.is_none()
-        }) {
+        if result.is_err()
+            || self.monitor.launch_intent.as_ref().is_some_and(|pending| {
+                pending.id == id && pending.step == Some(step) && pending.destination.is_none()
+            })
+        {
             self.cancel_launch_step(install, id, step);
         }
         result

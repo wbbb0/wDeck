@@ -67,7 +67,11 @@ impl Instances {
     }
 
     fn abandon_other_entry(&mut self, keep: &str) -> Option<Entry> {
-        if self.returning.as_ref().is_some_and(|(_, target)| target != keep) {
+        if self
+            .returning
+            .as_ref()
+            .is_some_and(|(_, target)| target != keep)
+        {
             self.returning = None;
         }
         self.entry.take_if(|entry| entry.task != keep)
@@ -82,7 +86,9 @@ impl Instances {
     }
 
     fn destination(&self, task: &str) -> Option<View> {
-        self.entry.as_ref().filter(|entry| entry.task == task)
+        self.entry
+            .as_ref()
+            .filter(|entry| entry.task == task)
             .and_then(|entry| entry.view.clone())
     }
 
@@ -103,7 +109,11 @@ impl Instances {
     }
 
     pub(super) fn forget_source(&mut self, task: &str) {
-        if self.returning.as_ref().is_some_and(|(from, target)| from == task || target == task) {
+        if self
+            .returning
+            .as_ref()
+            .is_some_and(|(from, target)| from == task || target == task)
+        {
             self.returning = None;
         }
         if self.hidden_origin.as_deref() == Some(task) {
@@ -174,7 +184,11 @@ impl Instances {
 impl Core {
     pub(crate) fn management_install(&self, role: Role) -> Option<Uuid> {
         let task = self.pages.management_task(role)?;
-        self.management.live.get(task).filter(|item| item.role == role)?.install
+        self.management
+            .live
+            .get(task)
+            .filter(|item| item.role == role)?
+            .install
     }
 
     fn managed_install_exists(&self, role: Role, id: Uuid) -> Result<bool> {
@@ -202,13 +216,25 @@ impl Core {
     }
 
     pub(crate) fn abandon_management_entry(&mut self, keep: &str) -> Result<()> {
-        let Some(entry) = self.management.abandon_other_entry(keep) else { return Ok(()) };
+        let Some(entry) = self.management.abandon_other_entry(keep) else {
+            return Ok(());
+        };
         let task = entry.task.clone();
-        if self.focus.target.as_ref().is_some_and(|scene| scene.base.task == task) {
+        if self
+            .focus
+            .target
+            .as_ref()
+            .is_some_and(|scene| scene.base.task == task)
+        {
             self.cancel_frame();
         }
         self.discard_entry(entry);
-        if self.management.live.get(&task).is_some_and(|instance| !instance.committed) {
+        if self
+            .management
+            .live
+            .get(&task)
+            .is_some_and(|instance| !instance.committed)
+        {
             self.close_management(&task)?;
         }
         Ok(())
@@ -275,7 +301,9 @@ impl Core {
         self.abandon_management_entry(task)?;
         if self.management.role(task).is_some() {
             self.management.entry = Some(Entry {
-                task: task.to_owned(), view: None, origin: Some(task.to_owned()),
+                task: task.to_owned(),
+                view: None,
+                origin: Some(task.to_owned()),
             });
         }
         self.go_management(task)
@@ -324,7 +352,10 @@ impl Core {
     }
 
     pub(super) fn present_management(&mut self, role: Role, task: &str) -> Result<()> {
-        ensure!(self.management_target_live(role, task)?, "retired application or installation");
+        ensure!(
+            self.management_target_live(role, task)?,
+            "retired application or installation"
+        );
         if role != pages::SETTINGS {
             let generation = self.monitor.frame.as_ref().map(|_| self.focus.epoch);
             self.pages.bind_tool(role, task, generation);
@@ -353,7 +384,9 @@ impl Core {
         else {
             return Ok(());
         };
-        let target = self.management.live[&active.task].origin.as_deref()
+        let target = self.management.live[&active.task]
+            .origin
+            .as_deref()
             .filter(|task| self.switchable_task(task))
             .unwrap_or("home")
             .to_owned();
@@ -550,7 +583,9 @@ mod tests {
         let child = live.resolve(ManagementKind::Updates, None)?;
         live.set_origin(&parent, Some("files".into()));
         live.entry = Some(Entry {
-            task: child.clone(), view: Some(View::Diagnostics), origin: Some(parent.clone()),
+            task: child.clone(),
+            view: Some(View::Diagnostics),
+            origin: Some(parent.clone()),
         });
         assert_eq!(live.destination(&child), Some(View::Diagnostics));
         assert!(live.abandon_other_entry(&child).is_none());
@@ -565,7 +600,9 @@ mod tests {
         assert_eq!(live.live[&child].origin.as_ref(), Some(&parent));
         live.returning = Some((child.clone(), parent.clone()));
         live.entry = Some(Entry {
-            task: parent.clone(), view: None, origin: Some(parent.clone()),
+            task: parent.clone(),
+            view: None,
+            origin: Some(parent.clone()),
         });
         live.commit(&parent, Some(&child));
         live.finish_return(&parent);

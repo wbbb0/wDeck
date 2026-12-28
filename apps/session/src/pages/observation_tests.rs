@@ -114,7 +114,11 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     let game = super::disk_tests::publish(&mut core)?;
     let id = game.id();
     let activate = |core: &mut Core| {
-        let scene = core.focus.current.clone().context("committed application")?;
+        let scene = core
+            .focus
+            .current
+            .clone()
+            .context("committed application")?;
         core.activated(scene)
     };
     present_actor(&mut core, Role::Home)?;
@@ -138,9 +142,16 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     assert_eq!(core.pages.permits[&role].wire.id, "layout.main");
     core.go("home")?;
     present_actor(&mut core, Role::Home)?;
-    assert!(core.open_launch_layout(game.install.id, uuid::Uuid::new_v4()).is_err());
+    assert!(core
+        .open_launch_layout(game.install.id, uuid::Uuid::new_v4())
+        .is_err());
     core.game_action(&id, GameAction::Play)?;
-    let intent = core.monitor.launch_intent.as_ref().context("planned Play")?.id;
+    let intent = core
+        .monitor
+        .launch_intent
+        .as_ref()
+        .context("planned Play")?
+        .id;
     let cold_epoch = core.focus.epoch;
     core.open_launch_layout(game.install.id, intent)?;
     assert_eq!(core.focus.epoch, cold_epoch);
@@ -178,11 +189,17 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     core.finish_launch_layout(game.install.id, intent, true)?;
     core.field(role, chooser.revision, "layout.launch", String::new())?;
     assert!(core.layouts.needs_choice(&core.db, &id)?);
-    assert_eq!(core.monitor.launch_intent.as_ref().map(|call| call.id), Some(next));
+    assert_eq!(
+        core.monitor.launch_intent.as_ref().map(|call| call.id),
+        Some(next)
+    );
     core.back(role)?;
     assert!(core.monitor.launch_intent.is_none());
     assert!(core.layouts.needs_choice(&core.db, &id)?);
-    assert!(core.waiting.as_ref().is_some_and(|(target, ..)| *target == Role::Home));
+    assert!(core
+        .waiting
+        .as_ref()
+        .is_some_and(|(target, ..)| *target == Role::Home));
     present_actor(&mut core, Role::Home)?;
     core.game_action(&id, GameAction::Play)?;
     assert_eq!(present_actor(&mut core, role)?, task);
@@ -192,9 +209,17 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     core.field(role, confirmed, "layout.launch", String::new())?;
     assert!(!core.layouts.needs_choice(&core.db, &id)?);
     assert!(!core.pending_launch.contains_key(&id));
-    let resume = core.monitor.launch_intent.as_ref().context("planned Home")?.id;
+    let resume = core
+        .monitor
+        .launch_intent
+        .as_ref()
+        .context("planned Home")?
+        .id;
     core.finish_launch_layout(game.install.id, resume, true)?;
-    assert_eq!(core.monitor.launch_intent.as_ref().map(|call| call.id), Some(resume));
+    assert_eq!(
+        core.monitor.launch_intent.as_ref().map(|call| call.id),
+        Some(resume)
+    );
     // A new user request for Home cannot impersonate the pending handoff.
     core.go("home")?;
     present_actor(&mut core, Role::Home)?;
@@ -256,8 +281,10 @@ fn sidebar_actor_launch_dispatches_once_after_the_planned_home_commit() -> Resul
     let generation = core.focus.compositor;
     let committed = core.focus.commit(generation).context("Home commit")?;
     core.activated(committed)?;
-    assert!(matches!(requests.try_recv(), Ok(crate::run::Start::Game(game, ..))
-        if game.install.id == record.install.id));
+    assert!(
+        matches!(requests.try_recv(), Ok(crate::run::Start::Game(game, ..))
+        if game.install.id == record.install.id)
+    );
     assert!(core.monitor.launch_intent.is_none());
     assert!(core.pending_launch.contains_key(&id));
     core.launch_window_focused()?;

@@ -361,7 +361,8 @@ impl Core {
         {
             self.inform(status.clone());
         }
-        if (previous_status != status || manual) && self.pages.view(STORAGE) == Some(View::Storage) {
+        if (previous_status != status || manual) && self.pages.view(STORAGE) == Some(View::Storage)
+        {
             self.render_page(STORAGE)?;
         }
         if change || changed || manual {

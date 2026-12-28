@@ -36,7 +36,10 @@ impl Layouts {
                         format!("从 {name} 继承。未修改的项目会随来源布局更新。")
                     };
                     model.add(
-                        Field::new("layout.name", "新布局名称").edit(64).keep_edit().primary(),
+                        Field::new("layout.name", "新布局名称")
+                            .edit(64)
+                            .keep_edit()
+                            .primary(),
                         Action::Copy(id.clone()),
                     );
                 } else {

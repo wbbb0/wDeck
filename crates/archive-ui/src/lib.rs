@@ -724,7 +724,10 @@ impl Archives {
         {
             return Ok(Vec::new());
         }
-        if matches!(key, "back" | "exchange-back" | "restore-cancel" | "change-cancel") {
+        if matches!(
+            key,
+            "back" | "exchange-back" | "restore-cancel" | "change-cancel"
+        ) {
             return Ok(self.back(owner));
         }
         // A committed write can outlive a closed view. Its replacement

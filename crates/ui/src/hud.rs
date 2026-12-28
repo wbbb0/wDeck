@@ -158,8 +158,8 @@ pub(crate) fn preview(editor: &HudEditor) -> HudData {
             fps_tenths: Some(600),
             frame_us: Some(16_667),
             intervals_us: vec![
-                16_600, 16_420, 17_020, 16_650, 16_590, 16_710, 16_660, 18_650,
-                14_700, 16_810, 16_610, 16_720, 16_650, 16_770, 16_610, 16_680,
+                16_600, 16_420, 17_020, 16_650, 16_590, 16_710, 16_660, 18_650, 14_700, 16_810,
+                16_610, 16_720, 16_650, 16_770, 16_610, 16_680,
             ],
             gpu_percent: Some(53),
             gpu_frame_us: Some(8_800),
@@ -235,10 +235,7 @@ impl State {
 }
 
 fn intersects(a: &HudRect, b: &HudRect) -> bool {
-    a.x < b.x + b.width
-        && b.x < a.x + a.width
-        && a.y < b.y + b.height
-        && b.y < a.y + a.height
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 
 // Split the available rectangle only at actual obstructions. At each leaf
@@ -275,13 +272,34 @@ pub(super) fn place(area: HudArea) -> HudRect {
             .min(1.);
         let width = area.panel_width * scale;
         let height = area.panel_height * scale;
-        let x = if area.right { r.x + r.width - width } else { r.x };
-        let y = if area.bottom { r.y + r.height - height } else { r.y };
-        let dx = if area.right { area.width - width - x } else { x };
-        let dy = if area.bottom { area.height - height - y } else { y };
+        let x = if area.right {
+            r.x + r.width - width
+        } else {
+            r.x
+        };
+        let y = if area.bottom {
+            r.y + r.height - height
+        } else {
+            r.y
+        };
+        let dx = if area.right {
+            area.width - width - x
+        } else {
+            x
+        };
+        let dy = if area.bottom {
+            area.height - height - y
+        } else {
+            y
+        };
         let distance = dx * dx + dy * dy;
         if scale > best_scale || (scale == best_scale && distance < nearest) {
-            best = HudRect { x, y, width, height };
+            best = HudRect {
+                x,
+                y,
+                width,
+                height,
+            };
             best_scale = scale;
             nearest = distance;
         }
@@ -304,10 +322,24 @@ fn free_regions(space: HudRect, blocked: &[HudRect], visit: &mut impl FnMut(HudR
     let right = cut.x + cut.width;
     let bottom = cut.y + cut.height;
     for r in [
-        HudRect { width: cut.x - space.x, ..space },
-        HudRect { x: right, width: space.x + space.width - right, ..space },
-        HudRect { height: cut.y - space.y, ..space },
-        HudRect { y: bottom, height: space.y + space.height - bottom, ..space },
+        HudRect {
+            width: cut.x - space.x,
+            ..space
+        },
+        HudRect {
+            x: right,
+            width: space.x + space.width - right,
+            ..space
+        },
+        HudRect {
+            height: cut.y - space.y,
+            ..space
+        },
+        HudRect {
+            y: bottom,
+            height: space.y + space.height - bottom,
+            ..space
+        },
     ] {
         free_regions(r, rest, visit);
     }

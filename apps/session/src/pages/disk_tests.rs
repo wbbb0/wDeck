@@ -126,9 +126,13 @@ fn hidden_rows_stay_inert_until_the_home_frame_commits() {
         Page::new("hidden", "已隐藏的游戏").fields([Field::new("unhide:id", "恢复").action()]),
     );
     pages.hidden_candidate = Some(42);
-    assert!(pages.authorize(HOME, wire.revision, "unhide:id", "").is_none());
+    assert!(pages
+        .authorize(HOME, wire.revision, "unhide:id", "")
+        .is_none());
     pages.hidden_candidate = None;
-    assert!(pages.authorize(HOME, wire.revision, "unhide:id", "").is_some());
+    assert!(pages
+        .authorize(HOME, wire.revision, "unhide:id", "")
+        .is_some());
 }
 
 #[test]
@@ -136,14 +140,27 @@ fn save_field_grants_are_exclusive_to_the_bound_form_and_revision() {
     let mut pages = Pages::default();
     let path = "manual-path";
     let mut old = Vec::new();
-    for (role, id) in [(HOME, "a"), (Role::Shell, "a"), (SAVES, "a"), (SAVES, "b"), (SAVES, "a")] {
+    for (role, id) in [
+        (HOME, "a"),
+        (Role::Shell, "a"),
+        (SAVES, "a"),
+        (SAVES, "b"),
+        (SAVES, "a"),
+    ] {
         let view = View::Saves(id.into());
         pages.stacks.insert(role, vec![view.clone()]);
         let form = Page::new(format!("saves:{id}"), "存档")
             .fields([Field::new(path, "路径").edit(1024).keep_edit()]);
         let fresh = pages.grant(role, view.clone(), form);
-        assert_eq!(pages.authorize(role, fresh.revision, path, "save").is_some(), role == SAVES);
-        assert!(pages.authorize(role, fresh.revision, path, &"a".repeat(1025)).is_none());
+        assert_eq!(
+            pages
+                .authorize(role, fresh.revision, path, "save")
+                .is_some(),
+            role == SAVES
+        );
+        assert!(pages
+            .authorize(role, fresh.revision, path, &"a".repeat(1025))
+            .is_none());
         for revision in &old {
             assert!(pages.authorize(role, *revision, path, "old").is_none());
         }
@@ -154,7 +171,9 @@ fn save_field_grants_are_exclusive_to_the_bound_form_and_revision() {
         ] {
             let page = Page::new("disabled", "存档").fields([field]);
             let grant = pages.grant(role, view.clone(), page);
-            assert!(pages.authorize(role, grant.revision, path, "save").is_none());
+            assert!(pages
+                .authorize(role, grant.revision, path, "save")
+                .is_none());
         }
     }
 }
@@ -174,7 +193,11 @@ fn save_page(core: &Core) -> &Page {
 
 fn save_press(core: &mut Core, key: &str) -> Result<()> {
     let page = save_page(core);
-    assert!(page.accepts(page.revision, key, ""), "missing {key} on {}", page.id);
+    assert!(
+        page.accepts(page.revision, key, ""),
+        "missing {key} on {}",
+        page.id
+    );
     core.field(SAVES, page.revision, key, String::new())
 }
 
@@ -278,7 +301,10 @@ fn storage_actor_save_file_requests_are_bound_to_the_requesting_instance() -> Re
     let second = publish_named(&mut core, "Second")?;
     let mut offers = Vec::new();
     let mut owners = Vec::new();
-    for (game, browser, key) in [(&first, 8, "exchange-export"), (&second, 9, "exchange-import")] {
+    for (game, browser, key) in [
+        (&first, 8, "exchange-export"),
+        (&second, 9, "exchange-import"),
+    ] {
         owners.push(enter_saves(&mut core, game)?);
         finish_archive(&mut core)?;
         save_press(&mut core, "exchange-open")?;
@@ -295,7 +321,13 @@ fn storage_actor_save_file_requests_are_bound_to_the_requesting_instance() -> Re
         let owner = core.archives.view_ref(game.install.id).unwrap();
         assert_eq!(core.archives.picker_owner(*pick), Some(owner));
         offers.push((*request, *pick, owner));
-        core.file_tab_lifecycle(70, FileTabCommand::Opened { request: *request, browser })?;
+        core.file_tab_lifecycle(
+            70,
+            FileTabCommand::Opened {
+                request: *request,
+                browser,
+            },
+        )?;
     }
     let (a, first_pick, first_owner) = offers[0];
     let (b, second_pick, second_owner) = offers[1];
@@ -316,7 +348,12 @@ fn storage_actor_save_file_requests_are_bound_to_the_requesting_instance() -> Re
     core.finish_file_request(70, 0, a, 8, 0, None)?;
     assert!(core.archives.picker_owner(first_pick).is_none());
     assert_eq!(save_page(&core).revision, revision);
-    assert!(core.archives.page(first.install.id).unwrap().field("exchange-export").is_some());
+    assert!(core
+        .archives
+        .page(first.install.id)
+        .unwrap()
+        .field("exchange-export")
+        .is_some());
     assert_eq!(core.waiting.as_ref().map(|w| &w.1), Some(&owners[0]));
     assert_eq!(core.pages.management_task(SAVES), Some(owners[1].as_str()));
     present_actor(&mut core, SAVES)?;
@@ -334,7 +371,11 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     }
     fn press(core: &mut Core, key: &str) -> Result<()> {
         let page = page(core);
-        assert!(page.accepts(page.revision, key, ""), "missing {key} on {}", page.id);
+        assert!(
+            page.accepts(page.revision, key, ""),
+            "missing {key} on {}",
+            page.id
+        );
         core.field(GAME, page.revision, key, String::new())
     }
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
@@ -391,7 +432,9 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     core.game_action(&second.id(), GameAction::Details)?;
     let second_task = present_actor(&mut core, GAME)?;
     assert_ne!(first_task, second_task);
-    assert!(core.start_repair(GAME, first.clone(), repair::Kind::Entry).is_err());
+    assert!(core
+        .start_repair(GAME, first.clone(), repair::Kind::Entry)
+        .is_err());
     press(&mut core, "repair-entry")?;
     let b = core.pages.view(GAME);
     assert_ne!(a, b);
@@ -404,7 +447,10 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     core.field(GAME, old_revision, "choose", String::new())?;
     assert_eq!(core.pages.view(GAME), b);
     assert_eq!(core.file_requests.last_pick(), Some(ticket));
-    assert_eq!(core.repair_picker_owner(ticket), Some((a_id, first.install.id)));
+    assert_eq!(
+        core.repair_picker_owner(ticket),
+        Some((a_id, first.install.id))
+    );
     core.repair_selection(
         a_id,
         ticket,
@@ -558,8 +604,12 @@ fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Res
     assert_eq!(core.pause_default() == db::PauseMode::Auto, enable);
 
     let mut root = storage_page(&core).clone();
-    core.pages.tool_wire(STORAGE, &mut root, SettingsMove::Replay);
-    let parent = root.management_navigation.context("storage projection")?.entry;
+    core.pages
+        .tool_wire(STORAGE, &mut root, SettingsMove::Replay);
+    let parent = root
+        .management_navigation
+        .context("storage projection")?
+        .entry;
     storage_press(&mut core, "legacy")?;
     assert_eq!(core.pages.view(STORAGE), Some(View::Legacy));
     let legacy = storage_page(&core).revision;
@@ -683,7 +733,10 @@ fn storage_actor_file_delegates_settle_independently_and_forget_a_lost_owner() -
     core.finish_file_request(70, 0, b, 9, 0, None)?;
     core.finish_file_request(70, 0, a, 8, 0, None)?;
     assert!(!core.transfers.picker_matches(first, a_pick));
-    assert_eq!(core.pages.view(STORAGE), Some(View::LibraryTransfer(second)));
+    assert_eq!(
+        core.pages.view(STORAGE),
+        Some(View::LibraryTransfer(second))
+    );
 
     core.open(HOME, Route::Storage)?;
     present_actor(&mut core, STORAGE)?;
@@ -888,7 +941,11 @@ fn storage_actor_uninstall_and_reassociate() -> Result<()> {
     storage_press(&mut core, "yes")?;
     assert!(core.disk.blocks(id) && core.disk.blocks(new.install.id));
     finish(&mut core)?;
-    assert!(core.game(&new.id()).is_err(), "{}", storage_page(&core).error);
+    assert!(
+        core.game(&new.id()).is_err(),
+        "{}",
+        storage_page(&core).error
+    );
     let restored = core.game(&game.id())?;
     assert_eq!(restored.install.origin, new.install.origin);
     assert_eq!(restored.install.position_version, 1);
@@ -998,8 +1055,16 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     let revision = core.pages.permits[&game_role].wire.revision;
     core.field(game_role, revision, "library-transfer", String::new())?;
     present_actor(&mut core, STORAGE)?;
-    assert_eq!(core.pages.view(game_role), Some(View::Details(original.id())));
-    assert!(storage_page(&core).field("transfer-review").unwrap().disabled);
+    assert_eq!(
+        core.pages.view(game_role),
+        Some(View::Details(original.id()))
+    );
+    assert!(
+        storage_page(&core)
+            .field("transfer-review")
+            .unwrap()
+            .disabled
+    );
     storage_press(&mut core, "transfer-choose")?;
     let Some(Pick::LocalDirectory(serial)) = core.file_requests.last_pick() else {
         anyhow::bail!("missing local directory picker");

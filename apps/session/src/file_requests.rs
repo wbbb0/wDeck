@@ -312,10 +312,18 @@ impl PickPage {
         let parent = page.parent.clone()?;
         let remote = wdeck_browse::uses_remote_lane(&parent);
         let (binding, inodes) = snapshot.page_rows(page)?;
-        let rows = page.entries.iter().zip(inodes).map(|(item, &inode)| {
-            (item.path.clone(), inode, item.directory)
-        }).collect();
-        Some(Self { parent, remote, binding, rows })
+        let rows = page
+            .entries
+            .iter()
+            .zip(inodes)
+            .map(|(item, &inode)| (item.path.clone(), inode, item.directory))
+            .collect();
+        Some(Self {
+            parent,
+            remote,
+            binding,
+            rows,
+        })
     }
 
     pub(super) fn choice(&self, choice: FileChoice) -> Option<Check> {
@@ -323,7 +331,12 @@ impl PickPage {
             FileChoice::Current => None,
             FileChoice::Row(index) => Some(self.rows.get(index)?.clone()),
         };
-        Some(Check { parent: self.parent.clone(), remote: self.remote, binding: self.binding, child })
+        Some(Check {
+            parent: self.parent.clone(),
+            remote: self.remote,
+            binding: self.binding,
+            child,
+        })
     }
 }
 
@@ -336,7 +349,9 @@ pub(crate) struct Check {
 
 impl Check {
     pub(super) fn directory(&self) -> bool {
-        self.child.as_ref().is_none_or(|(_, _, directory)| *directory)
+        self.child
+            .as_ref()
+            .is_none_or(|(_, _, directory)| *directory)
     }
 
     pub(crate) fn verify(self) -> Option<PickedPath> {
@@ -409,19 +424,29 @@ impl Core {
         if self.ui.epoch(owner.role) != owner.epoch {
             return false;
         }
-        if owner.role.is_management() && (self.management.role(&owner.task) != Some(owner.role)
-            || step.view().is_none_or(|v| !self.pages.tool_contains(owner.role, &owner.task, &v))) {
+        if owner.role.is_management()
+            && (self.management.role(&owner.task) != Some(owner.role)
+                || step
+                    .view()
+                    .is_none_or(|v| !self.pages.tool_contains(owner.role, &owner.task, &v)))
+        {
             return false;
         }
         match *step {
             Step::Root => {
                 owner.role == pages::STORAGE && self.pages.contains_view(owner.role, &View::Storage)
             }
-            Step::Repair { draft, purpose } => self.repair_picker_owner(purpose)
-                .is_some_and(|(id, install)| id == draft && self.management.install(&owner.task) == Some(install)),
+            Step::Repair { draft, purpose } => {
+                self.repair_picker_owner(purpose)
+                    .is_some_and(|(id, install)| {
+                        id == draft && self.management.install(&owner.task) == Some(install)
+                    })
+            }
             Step::Transfer { install, purpose } => {
                 owner.role == pages::STORAGE
-                    && self.pages.contains_view(owner.role, &View::LibraryTransfer(install))
+                    && self
+                        .pages
+                        .contains_view(owner.role, &View::LibraryTransfer(install))
                     && self.transfers.picker_matches(install, purpose)
             }
             Step::Archive { view, purpose } => {
@@ -547,7 +572,8 @@ impl Core {
             .iter()
             .filter(|entry| {
                 entry.owner.role == role
-                    && (!role.is_management() || self.pages.management_task(role) == Some(entry.owner.task.as_str()))
+                    && (!role.is_management()
+                        || self.pages.management_task(role) == Some(entry.owner.task.as_str()))
                     && entry.step.view().as_ref() == Some(view)
             })
             .map(|entry| entry.id)
@@ -558,9 +584,13 @@ impl Core {
     }
 
     pub(super) fn withdraw_file_task(&mut self, task: &str) {
-        let ids: Vec<_> = self.file_requests.entries.iter()
+        let ids: Vec<_> = self
+            .file_requests
+            .entries
+            .iter()
             .filter(|entry| entry.owner.task == task)
-            .map(|entry| entry.id).collect();
+            .map(|entry| entry.id)
+            .collect();
         for id in ids {
             self.retire_file_request(id);
         }

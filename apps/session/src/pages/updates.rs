@@ -110,7 +110,10 @@ fn version(value: &RuntimeFingerprint) -> String {
 
 /// A later task can cover a review on the same stack. Retire only its
 /// original ticket. A covered page must require a fresh confirmation.
-fn finish_check<'a>(stack: impl IntoIterator<Item = &'a mut View>, ticket: u64) -> Option<(Box<Review>, u64)> {
+fn finish_check<'a>(
+    stack: impl IntoIterator<Item = &'a mut View>,
+    ticket: u64,
+) -> Option<(Box<Review>, u64)> {
     let mut views = stack.into_iter().peekable();
     while let Some(view) = views.next() {
         if let View::Runtime(review) = view {
@@ -303,9 +306,7 @@ impl Core {
             "next" => (actual + 1).min(total.saturating_sub(1) / PER_PAGE),
             _ => return Ok(()),
         };
-        if let Some(View::Runtimes(page)) =
-            self.pages.view_mut(role)
-        {
+        if let Some(View::Runtimes(page)) = self.pages.view_mut(role) {
             *page = next;
         }
         self.render_page(role)
@@ -314,7 +315,11 @@ impl Core {
         self.open_runtime_review(role, game, None)
     }
 
-    pub(crate) fn review_before_play(&mut self, install: uuid::Uuid, intent: uuid::Uuid) -> Result<()> {
+    pub(crate) fn review_before_play(
+        &mut self,
+        install: uuid::Uuid,
+        intent: uuid::Uuid,
+    ) -> Result<()> {
         let game = self.game(&install.to_string())?;
         self.open_runtime_review(Role::Home, &game, Some(intent))
     }
@@ -355,7 +360,10 @@ impl Core {
             self.workers.queue(Work::Scan);
         }
         let view = View::Runtime(Box::new(review));
-        if role == GAME && self.management_install(role) == Some(game.install.id) && intent.is_none() {
+        if role == GAME
+            && self.management_install(role) == Some(game.install.id)
+            && intent.is_none()
+        {
             return self.push(role, view);
         }
         self.open_game_view(game.install.id, view)
@@ -476,7 +484,8 @@ impl Core {
             // An explicit new selection may change a pin after a switch.
             // It cannot inherit a cancelled Play.
             if let (Some(install), Some(intent)) = (review.install(), review.intent) {
-                if !self.current_launch_step(install, intent, crate::library::intent::Step::Runtime) {
+                if !self.current_launch_step(install, intent, crate::library::intent::Step::Runtime)
+                {
                     confirm.intent = None;
                 }
             }
@@ -507,14 +516,15 @@ impl Core {
             self.inform("检查队列繁忙，请稍后再试");
             return Ok(());
         }
-        if let Some(View::Runtime(current)) =
-            self.pages.view_mut(role)
-        {
+        if let Some(View::Runtime(current)) = self.pages.view_mut(role) {
             current.checking = Some((ticket, self.focus.epoch));
         }
         self.render_page(role)
     }
-    fn take_review_launch(&mut self, review: &Review) -> Option<crate::library::intent::LaunchIntent> {
+    fn take_review_launch(
+        &mut self,
+        review: &Review,
+    ) -> Option<crate::library::intent::LaunchIntent> {
         self.take_launch_step(
             review.install()?,
             review.intent?,
@@ -528,14 +538,15 @@ impl Core {
         ticket: u64,
         read: Option<RuntimeFingerprint>,
     ) -> Result<()> {
-        let Some((review, epoch)) = finish_check(self.pages.views_mut(role), ticket)
-        else {
+        let Some((review, epoch)) = finish_check(self.pages.views_mut(role), ticket) else {
             return Ok(());
         };
         let current = role == GAME
             && self.focus.confirmed
             && self.accepts_page_reply(role, epoch)
-            && self.management_install(role).is_some_and(|install| Some(install) == review.install());
+            && self
+                .management_install(role)
+                .is_some_and(|install| Some(install) == review.install());
         let launch = if current {
             self.take_review_launch(&review)
         } else {
@@ -554,7 +565,12 @@ impl Core {
             && self.review_permitted(&review)
             && self.admit_task();
         if !approved {
-            if self.pages.stacks.get(&role).is_some_and(|stack| stack.len() > 1) {
+            if self
+                .pages
+                .stacks
+                .get(&role)
+                .is_some_and(|stack| stack.len() > 1)
+            {
                 self.pop(role)?;
             } else {
                 self.render_page(role)?;
@@ -573,7 +589,8 @@ impl Core {
         let stack = self.pages.stacks.entry(role).or_default();
         stack.pop();
         if matches!(stack.last(), Some(View::Runtime(chooser))
-            if chooser.selected.is_none() && chooser.id == review.id) {
+            if chooser.selected.is_none() && chooser.id == review.id)
+        {
             stack.pop();
         }
         let root = stack.is_empty();
@@ -596,7 +613,9 @@ impl Core {
             self.pages.view(UPDATES),
             Some(
                 View::Runtimes(_)
-                    | View::Updates(updater::Screen::Advanced | updater::Screen::Banana(Some(_), _))
+                    | View::Updates(
+                        updater::Screen::Advanced | updater::Screen::Banana(Some(_), _)
+                    )
             )
         ) {
             self.render_page(UPDATES)?;
@@ -727,7 +746,10 @@ mod tests {
             core.pages.view(game_host),
             Some(View::Runtime(review)) if review.id == record.id()
         ));
-        assert!(core.pages.permits[&game_host].wire.id.starts_with("runtime."));
+        assert!(core.pages.permits[&game_host]
+            .wire
+            .id
+            .starts_with("runtime."));
         assert_eq!(core.pages.view(UPDATES), Some(View::Runtimes(0)));
         assert!(core.pending_launch.is_empty());
         Ok(())
@@ -1020,11 +1042,22 @@ mod tests {
             }
         };
         core.game_action(&id, GameAction::Play)?;
-        let first_intent = core.monitor.launch_intent.as_ref().context("planned Play")?.id;
+        let first_intent = core
+            .monitor
+            .launch_intent
+            .as_ref()
+            .context("planned Play")?
+            .id;
         core.game_action(&id, GameAction::Play)?;
-        assert_eq!(core.monitor.launch_intent.as_ref().map(|launch| launch.id), Some(first_intent));
+        assert_eq!(
+            core.monitor.launch_intent.as_ref().map(|launch| launch.id),
+            Some(first_intent)
+        );
         core.finish_launch_layout(record.install.id, first_intent, true)?;
-        assert_eq!(core.monitor.launch_intent.as_ref().map(|launch| launch.id), Some(first_intent));
+        assert_eq!(
+            core.monitor.launch_intent.as_ref().map(|launch| launch.id),
+            Some(first_intent)
+        );
         let (role, task, _, _) = core.waiting.take().context("pending Game window")?;
         assert_eq!(role, GAME);
         assert!(!core.pages.permits.contains_key(&Role::Home));
@@ -1091,7 +1124,12 @@ mod tests {
             layer: None,
         });
         core.game_action(&id, GameAction::Play)?;
-        let intent = core.monitor.launch_intent.as_ref().context("second Play")?.id;
+        let intent = core
+            .monitor
+            .launch_intent
+            .as_ref()
+            .context("second Play")?
+            .id;
         let (role, destination, ..) = core.waiting.take().context("Game review")?;
         assert_eq!((role, &destination), (GAME, &task));
         let review = crate::focus::Scene {
@@ -1108,7 +1146,10 @@ mod tests {
         finish(&mut core)?;
         let (role, layout, ..) = core.waiting.clone().context("layout after adoption")?;
         assert_eq!(role, LAYOUTS);
-        assert_eq!(core.monitor.launch_intent.as_ref().map(|call| call.id), Some(intent));
+        assert_eq!(
+            core.monitor.launch_intent.as_ref().map(|call| call.id),
+            Some(intent)
+        );
         assert_eq!(core.game(&id)?.options.runtime, Some(pin));
         core.close_internal(&layout)?;
         assert!(core.monitor.launch_intent.is_none());

@@ -346,7 +346,10 @@ impl Focus {
         self.input_started.is_some_and(|start| at >= start)
     }
     pub fn accepts_shortcut(&self, source: u64, at: Instant) -> bool {
-        self.accepts_press(at) && self.first_compositor.is_some_and(|first| (first..=self.compositor).contains(&source))
+        self.accepts_press(at)
+            && self
+                .first_compositor
+                .is_some_and(|first| (first..=self.compositor).contains(&source))
     }
 
     pub fn request(&mut self, target: Scene) -> u64 {
@@ -628,7 +631,10 @@ mod tests {
     #[test]
     fn shortcut_generation_includes_passive_updates_but_excludes_old_focus_plans() {
         let mut f = Focus::default();
-        let target = Scene { base: Target::ui(Role::Home, 1, "home".into()), layer: None };
+        let target = Scene {
+            base: Target::ui(Role::Home, 1, "home".into()),
+            layer: None,
+        };
         f.request(target.clone());
         f.commands();
         let original = f.compositor;

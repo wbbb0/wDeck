@@ -10,7 +10,12 @@ impl Core {
             return Ok(());
         }
         self.pages.shelf = ShelfTab::Notices;
-        self.emit_page(Role::Shell, Event::Tabs { tab: ShelfTab::Notices });
+        self.emit_page(
+            Role::Shell,
+            Event::Tabs {
+                tab: ShelfTab::Notices,
+            },
+        );
         self.open_shelf(None)
     }
 
@@ -30,7 +35,10 @@ impl Core {
     pub(crate) fn notice_presented(&mut self, host: Role, epoch: u64, revision: u64, key: String) {
         if self.focus.epoch != epoch
             || self.focus.page_host(Role::Shell) != host
-            || !self.focus.displayed_page().is_some_and(|t| t.role == Some(Role::Shell))
+            || !self
+                .focus
+                .displayed_page()
+                .is_some_and(|t| t.role == Some(Role::Shell))
             || self.monitor.motion.closing(epoch)
             || self.pages.view(Role::Shell) != Some(View::Shelf(ShelfTab::Notices))
             || !self.notices.issued_here(epoch, revision)
@@ -39,9 +47,12 @@ impl Core {
         }
         if self.focus.page_receiver(epoch, host) == Some(Role::Shell) {
             self.apply_notice_paint(epoch, revision, &key);
-        } else if self.pages.notice_paint.as_ref().is_none_or(|(old, rev, _)| {
-            *old != epoch || *rev <= revision
-        }) {
+        } else if self
+            .pages
+            .notice_paint
+            .as_ref()
+            .is_none_or(|(old, rev, _)| *old != epoch || *rev <= revision)
+        {
             self.pages.notice_paint = Some((epoch, revision, key));
         }
     }
@@ -75,7 +86,9 @@ impl Core {
         };
         if current.view == View::Shelf(ShelfTab::Notices)
             && self.pages.view(role).as_ref() == Some(&current.view)
-            && current.wire.accepts(current.wire.revision, "notices.clear", value)
+            && current
+                .wire
+                .accepts(current.wire.revision, "notices.clear", value)
             && self.notices.clear_snapshot(self.focus.epoch, revision)
         {
             self.update_notices()?;

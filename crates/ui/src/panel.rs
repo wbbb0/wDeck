@@ -789,8 +789,12 @@ impl Panel {
             w.get_dialog_data()
         } else {
             let previous = w.get_data();
-            if compact && matches!((previous.style.as_str(), p.style),
-                ("controlcenter", Style::ControlDetail) | ("controldetail", Style::ControlCenter))
+            if compact
+                && matches!(
+                    (previous.style.as_str(), p.style),
+                    ("controlcenter", Style::ControlDetail)
+                        | ("controldetail", Style::ControlCenter)
+                )
             {
                 // Swap the two existing models. An outgoing sheet stays
                 // paintable during the transition, never interactive.
@@ -798,8 +802,10 @@ impl Panel {
                 w.set_previous_control(previous);
                 other
             } else {
-                if compact && !matches!(p.style, Style::ControlCenter | Style::ControlDetail)
-                    && !w.get_previous_control().style.is_empty() {
+                if compact
+                    && !matches!(p.style, Style::ControlCenter | Style::ControlDetail)
+                    && !w.get_previous_control().style.is_empty()
+                {
                     w.set_previous_control(Default::default());
                 }
                 previous
@@ -859,7 +865,11 @@ impl Panel {
             ease: ease && !(expanded && w.get_notice_landing()),
             title: p.title.as_str().into(),
             note: p.note.as_str().into(),
-            body: if expanded { w.get_measure_body() } else { p.body.as_str().into() },
+            body: if expanded {
+                w.get_measure_body()
+            } else {
+                p.body.as_str().into()
+            },
             marked: p.notice_expanded.as_str().into(),
             notice_body_top: self.flow.notice_body_top(),
             notice_body_height: metrics.notice_body_height,
@@ -1245,7 +1255,10 @@ mod tests {
         // Simulate a malformed wire field without violating the action
         // builder's precondition. Footer placement cannot grant persistence.
         let mut malformed = secret.clone();
-        malformed.footer = Field::new("action", "").action().footer(Nav::Y, Emphasis::Primary).footer;
+        malformed.footer = Field::new("action", "")
+            .action()
+            .footer(Nav::Y, Emphasis::Primary)
+            .footer;
         page.fields.push(malformed);
         assert!(!Panel::new(page).can_park());
         let mut page = plain;

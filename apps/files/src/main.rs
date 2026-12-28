@@ -288,7 +288,10 @@ impl Files {
     }
 
     fn send_to_import(&mut self, c: &mut Context, selection: PickedPath) {
-        if let Some(selection) = self.source_scope.offer(c, &self.tabs[self.index], selection) {
+        if let Some(selection) = self
+            .source_scope
+            .offer(c, &self.tabs[self.index], selection)
+        {
             c.send(Command::Select(selection));
         }
     }

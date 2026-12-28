@@ -168,7 +168,10 @@ fn install_dispatch(retire: bool) -> Result<()> {
     core.tasks.steam_census_current = true;
     core.open(Role::Home, wdeck_protocol::Route::SteamList)?;
     crate::pages::present_actor(&mut core, ROLE)?;
-    let report = core.steam_list.reports.recv_timeout(Duration::from_secs(8))?;
+    let report = core
+        .steam_list
+        .reports
+        .recv_timeout(Duration::from_secs(8))?;
     core.steam_list_report(report)?;
     core.steam_list.client(Some(owner));
     core.steam_list.selected = Some(handle.clone());
@@ -187,7 +190,10 @@ fn install_dispatch(retire: bool) -> Result<()> {
     assert!(request.live());
     if retire {
         core.forget_page_client(Role::Home)?;
-        assert!(request.live(), "Home retirement affected an independent list");
+        assert!(
+            request.live(),
+            "Home retirement affected an independent list"
+        );
         core.forget_page_client(ROLE)?;
         assert!(core.steam_list.content.is_none());
         assert!(core.steam_list.selected.is_none());
@@ -455,7 +461,10 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
     core.open(wdeck_protocol::Role::Home, wdeck_protocol::Route::SteamList)?;
     let task = core.management_cards().next().context("list instance")?.id;
     assert_eq!(crate::pages::present_actor(&mut core, ROLE)?, task);
-    let report = core.steam_list.reports.recv_timeout(Duration::from_secs(8))?;
+    let report = core
+        .steam_list
+        .reports
+        .recv_timeout(Duration::from_secs(8))?;
     core.steam_list_report(report)?;
     core.steam_list.selected = Some(handle);
     core.steam_list.content = Some(Arc::new(content));
@@ -473,7 +482,10 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
     core.steam_list_field("list-client", "")?;
     assert!(matches!(requests.try_recv()?, run::Start::SteamLibrary(_)));
     assert!(matches!(core.steam_list.screen, Screen::Detail(77)));
-    let owner = ProcessIdentity { pid: 42, start_ticks: 1 };
+    let owner = ProcessIdentity {
+        pid: 42,
+        start_ticks: 1,
+    };
     core.tasks.steam_ready = true;
     core.tasks.steam_census_current = true;
     core.steam_list.client = Some(owner);
@@ -491,10 +503,13 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
 
     // A stale installed row must not turn a known non-game into a Game entry.
     let proof = Arc::get_mut(core.steam_list.presence.as_mut().unwrap()).unwrap();
-    proof.scan.products.insert(77, wdeck_launcher::SteamProduct {
-        name: None,
-        game: false,
-    });
+    proof.scan.products.insert(
+        77,
+        wdeck_launcher::SteamProduct {
+            name: None,
+            game: false,
+        },
+    );
     let non_game = core.steam_list_page();
     assert!(non_game.field("list-client").is_some());
     assert!(non_game.field("list-game-details").is_none());
@@ -523,11 +538,18 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
     assert_eq!(crate::pages::present_actor(&mut core, ROLE)?, task);
     assert!(core.pages.view(Role::Home).is_none());
     assert!(matches!(core.steam_list.screen, Screen::Detail(77)));
-    core.games.iter_mut().find(|r| r.install.id == id).unwrap().hidden = false;
+    core.games
+        .iter_mut()
+        .find(|r| r.install.id == id)
+        .unwrap()
+        .hidden = false;
     core.steam_list_field("list-game-details", "")?;
     let role = Role::App(ManagementKind::Game);
-    let game = core.management_cards().find(|c| core.management.role(&c.id) == Some(role))
-        .context("game instance")?.id;
+    let game = core
+        .management_cards()
+        .find(|c| core.management.role(&c.id) == Some(role))
+        .context("game instance")?
+        .id;
     assert_eq!(crate::pages::present_actor(&mut core, role)?, game);
     assert_eq!(core.pages.view(role), Some(View::Details(id.to_string())));
     assert!(core.pages.view(Role::Home).is_none());
@@ -547,11 +569,18 @@ fn a_claimed_write_outlives_its_host_without_restoring_the_old_selection() {
     let (send, jobs) = crossbeam_channel::bounded(1);
     state.send = send;
     let content = Arc::new(Content::empty());
-    state.write(None, "Saved".into(), WriteBody::Content(content.clone()), Update::Edit);
+    state.write(
+        None,
+        "Saved".into(),
+        WriteBody::Content(content.clone()),
+        Update::Edit,
+    );
     let (serial, Job::Write { permit, .. }) = jobs.try_recv().unwrap() else {
         panic!("missing write");
     };
-    let saved = Store::new(temp.path()).create("Saved", &content, &permit).unwrap();
+    let saved = Store::new(temp.path())
+        .create("Saved", &content, &permit)
+        .unwrap();
     state.close();
     assert!(state.blocks_power());
     state.open();
@@ -560,7 +589,12 @@ fn a_claimed_write_outlives_its_host_without_restoring_the_old_selection() {
         Report {
             serial,
             kind: BusyKind::Write,
-            result: Ok(Output::Written(None, Some(saved), content, Index::default())),
+            result: Ok(Output::Written(
+                None,
+                Some(saved),
+                content,
+                Index::default()
+            )),
         },
         true,
         true,

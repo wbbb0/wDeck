@@ -127,10 +127,7 @@ impl RouteEvidence {
             revents: 0,
         };
         // SAFETY: the descriptor and the single pollfd live through poll.
-        ensure!(
-            unsafe { libc::poll(&mut event, 1, 0) } == 0,
-            "挂载已变化"
-        );
+        ensure!(unsafe { libc::poll(&mut event, 1, 0) } == 0, "挂载已变化");
         self.paths.check()?;
         Ok(self.cross)
     }

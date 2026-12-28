@@ -52,7 +52,12 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
     let new_connection = matches!(view, View::Device(section)
         if (section == "bluetooth" && key == "device.bt.pair")
             || (section == "wifi" && key == "device.wifi.connect"));
-    if !matches!(field.control, Control::Text { .. }) && !layout && !game && !new_connection && !proxy {
+    if !matches!(field.control, Control::Text { .. })
+        && !layout
+        && !game
+        && !new_connection
+        && !proxy
+    {
         return None;
     }
     if proxy {
@@ -203,7 +208,9 @@ impl Core {
                 self.open_management(ManagementKind::Settings, None, Some(target))
             }
             Destination::Game(id) => {
-                let Ok(install) = uuid::Uuid::parse_str(&id) else { return Ok(()) };
+                let Ok(install) = uuid::Uuid::parse_str(&id) else {
+                    return Ok(());
+                };
                 self.open_game_view(install, View::Game(id))
             }
         }
@@ -293,14 +300,26 @@ mod tests {
     #[test]
     fn new_connections_only_send_a_named_target_but_saved_connections_stay_local() {
         for (section, row, create, connect) in [
-            ("wifi", "device.wifi.network.ap", "device.wifi.connect", "device.wifi.saved.profile"),
-            ("bluetooth", "device.bt.device.pad", "device.bt.pair", "device.bt.connect"),
+            (
+                "wifi",
+                "device.wifi.network.ap",
+                "device.wifi.connect",
+                "device.wifi.saved.profile",
+            ),
+            (
+                "bluetooth",
+                "device.bt.device.pad",
+                "device.bt.pair",
+                "device.bt.connect",
+            ),
         ] {
             let view = View::Device(section.into());
-            let mut menu = Page::new(format!("{row}.actions"), "").style(Style::Menu).fields([
-                Field::new(create, "new").action().value("old"),
-                Field::new(connect, "known").action(),
-            ]);
+            let mut menu = Page::new(format!("{row}.actions"), "")
+                .style(Style::Menu)
+                .fields([
+                    Field::new(create, "new").action().value("old"),
+                    Field::new(connect, "known").action(),
+                ]);
             project(&view, &mut menu);
             assert!(menu.field(create).is_none());
             assert!(menu.fields[0].value.is_empty());
@@ -390,13 +409,28 @@ mod tests {
     #[test]
     fn sidebar_routes_explicit_destinations_without_home_fallback() {
         let target = View::Game("g".into());
-        assert_eq!(destination(&target, SidebarAction::Open, None),
-            Some(Destination::Game("g".into())));
-        assert_eq!(destination(&target, SidebarAction::Layout, None),
-            Some(Destination::Layout(Some("g".into()))));
-        assert_eq!(destination(&View::Shelf(ShelfTab::System), SidebarAction::Open, None), None);
-        assert_eq!(destination(&View::System(SettingsCategory::Display), SidebarAction::Open, None),
-            Some(Destination::Settings(View::System(SettingsCategory::Display))));
+        assert_eq!(
+            destination(&target, SidebarAction::Open, None),
+            Some(Destination::Game("g".into()))
+        );
+        assert_eq!(
+            destination(&target, SidebarAction::Layout, None),
+            Some(Destination::Layout(Some("g".into())))
+        );
+        assert_eq!(
+            destination(&View::Shelf(ShelfTab::System), SidebarAction::Open, None),
+            None
+        );
+        assert_eq!(
+            destination(
+                &View::System(SettingsCategory::Display),
+                SidebarAction::Open,
+                None
+            ),
+            Some(Destination::Settings(View::System(
+                SettingsCategory::Display
+            )))
+        );
     }
 
     #[test]

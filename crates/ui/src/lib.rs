@@ -354,8 +354,10 @@ impl Context {
     }
 
     fn renders_underlay(&self) -> bool {
-        matches!(self.role, Role::Home | Role::Files | Role::Import | Role::App(_))
-            && self.w.get_scene_visible()
+        matches!(
+            self.role,
+            Role::Home | Role::Files | Role::Import | Role::App(_)
+        ) && self.w.get_scene_visible()
     }
     // Hidden layers have no visible children reading these lazy bindings.
     // Resolve both endpoints, including a reset while hidden, so the next
@@ -711,7 +713,8 @@ impl Context {
         self.publish_editor();
     }
     fn publish_editor(&mut self) {
-        if self.active && self.role.is_builtin_app()
+        if self.active
+            && self.role.is_builtin_app()
             && (self.status.keyboard_routing || self.status.hud_enabled)
         {
             let visible = self.edit.is_some() && self.w.get_editor_keys();
@@ -830,7 +833,9 @@ impl Context {
     fn bound_to_task(&self, page: &Page) -> bool {
         match self.role {
             Role::App(ManagementKind::Settings) => page.management_navigation.is_none(),
-            Role::App(_) => page.management_navigation.as_ref()
+            Role::App(_) => page
+                .management_navigation
+                .as_ref()
                 .is_some_and(|n| n.task == self.task && n.entry != 0),
             _ => page.management_navigation.is_none(),
         }
@@ -839,9 +844,10 @@ impl Context {
     fn accepts_page(&self, next: &Page) -> bool {
         !self.page_revoked(next.revision)
             && self.bound_to_task(next)
-            && !self.remote.as_ref().is_some_and(|old| {
-                old.page.same_sheet(next) && next.revision < old.page.revision
-            })
+            && !self
+                .remote
+                .as_ref()
+                .is_some_and(|old| old.page.same_sheet(next) && next.revision < old.page.revision)
     }
 
     pub fn set_page(&mut self, mut p: Option<Page>) {
@@ -883,8 +889,10 @@ impl Context {
         }
         if self.role == Role::App(ManagementKind::Settings) && !p.as_ref().is_some_and(Page::dialog)
         {
-            self.hud
-                .editor(&self.w, p.as_ref().and_then(|page| page.hud_editor.as_ref()));
+            self.hud.editor(
+                &self.w,
+                p.as_ref().and_then(|page| page.hud_editor.as_ref()),
+            );
         }
         if let Some(old) = self.remote.as_ref() {
             // Management entries have their own live snapshots. A page-name
@@ -1181,8 +1189,10 @@ impl Runtime {
         }
         if let Action::Receive(event) = &event {
             if self.c.frame_event(event, self.app.as_mut()) {
-                if matches!(event, Event::CommitFrame(_)) && !self.c.frame.pending()
-                    && self.c.notice_feed().is_some() {
+                if matches!(event, Event::CommitFrame(_))
+                    && !self.c.frame.pending()
+                    && self.c.notice_feed().is_some()
+                {
                     self.c.w.window().request_redraw();
                 }
                 return;
@@ -1913,7 +1923,8 @@ impl Runtime {
                 !p.page.shelf_root()
                     || p.page.style == Style::ControlCenter
                     || reset.is_some()
-                    || ((!c.w.get_on_rail() || p.page.style == Style::Feed) && p.has_footer_actions())
+                    || ((!c.w.get_on_rail() || p.page.style == Style::Feed)
+                        && p.has_footer_actions())
             }));
         }
         let mut dialog = remote_modal || local_dialog;

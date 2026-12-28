@@ -168,11 +168,12 @@ impl Limiter {
             // share the same timeout. Recheck the absolute deadline even for
             // fragmented or unrelated events.
             if self.stream.buffer().is_empty() {
-                let timeout = Duration::from_millis(
-                    remaining.as_nanos().div_ceil(1_000_000).max(1) as u64,
-                );
+                let timeout =
+                    Duration::from_millis(remaining.as_nanos().div_ceil(1_000_000).max(1) as u64);
                 if self.read_timeout != Some(timeout) {
-                    self.stream().set_read_timeout(Some(timeout)).map_err(io_error)?;
+                    self.stream()
+                        .set_read_timeout(Some(timeout))
+                        .map_err(io_error)?;
                     self.read_timeout = Some(timeout);
                 }
             }
@@ -277,7 +278,9 @@ mod tests {
     fn stalled_feedback_obeys_the_request_deadline() {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         let mut reader = Limiter::new(socket);
-        assert!(reader.interval(27, Instant::now() + Duration::from_millis(20)).is_err());
+        assert!(reader
+            .interval(27, Instant::now() + Duration::from_millis(20))
+            .is_err());
         assert_eq!(recv(&mut peer), (CONTROL, 6, words(&[27])));
     }
 

@@ -337,9 +337,12 @@ impl Core {
         });
         self.maker_aliases = wdeck_workflow::makers::aliases(&self.db)?;
         self.games = games;
-        if self.monitor.launch_intent.as_ref().is_some_and(|intent| {
-            !self.games.iter().any(|record| intent.applies(record))
-        }) {
+        if self
+            .monitor
+            .launch_intent
+            .as_ref()
+            .is_some_and(|intent| !self.games.iter().any(|record| intent.applies(record)))
+        {
             self.cancel_launch_intent();
         }
         if self.pages.view(Role::Home) == Some(View::Hidden) {
@@ -947,13 +950,19 @@ impl Core {
             }
             GameAction::Play => {
                 let Some(source) = self.focus.active().filter(|target| {
-                    target.role.is_some_and(|role| self.accepts_page_reply(role, self.focus.epoch))
+                    target
+                        .role
+                        .is_some_and(|role| self.accepts_page_reply(role, self.focus.epoch))
                 }) else {
                     return Ok(());
                 };
-                if self.monitor.launch_intent.as_ref().is_some_and(|launch| {
-                    launch.repeated(&r, &source)
-                }) && !self.tasks.present(id) {
+                if self
+                    .monitor
+                    .launch_intent
+                    .as_ref()
+                    .is_some_and(|launch| launch.repeated(&r, &source))
+                    && !self.tasks.present(id)
+                {
                     return Ok(());
                 }
                 self.cancel_launch_intent();
@@ -984,7 +993,8 @@ impl Core {
                 if self.pending_launch.contains_key(id) || self.dispatched.contains(id) {
                     return Ok(());
                 }
-                if self.preparing_game(r.install.id) || self.archives.busy_for_repair(r.install.id) {
+                if self.preparing_game(r.install.id) || self.archives.busy_for_repair(r.install.id)
+                {
                     self.inform("请先完成游戏准备或存档操作");
                     return Ok(());
                 }

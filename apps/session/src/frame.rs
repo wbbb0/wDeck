@@ -310,7 +310,9 @@ impl Core {
                 || ((host == Role::Import || host.is_management())
                     && !self.switchable_task(&plan.target.task))
                 || (host.is_management()
-                    && !self.management_target_live(host, &plan.target.task).unwrap_or(false))
+                    && !self
+                        .management_target_live(host, &plan.target.task)
+                        .unwrap_or(false))
                 || (host == pages::SETTINGS
                     && !self.pages.settings_projection_ready(plan.target.generation))
             {
@@ -380,7 +382,12 @@ impl Core {
     pub(super) fn cancel_frame_on_seat_loss(&mut self) {
         // Before presentation the previously committed client may still be
         // editing. Once projected, cancel_frame retires the new target instead.
-        if self.monitor.frame.as_ref().is_none_or(|p| p.stage == Stage::Preparing) {
+        if self
+            .monitor
+            .frame
+            .as_ref()
+            .is_none_or(|p| p.stage == Stage::Preparing)
+        {
             if let Some(scene) = self.focus.current.as_ref() {
                 if let Some(host) = scene.active_host().filter(|role| role.is_management()) {
                     self.suspend_management(host, &scene.base.task, self.focus.epoch);
@@ -393,9 +400,16 @@ impl Core {
     fn suspend_management(&self, role: Role, task: &str, generation: u64) {
         // Inactive Activation also ends a credential editor without discarding
         // ordinary drafts. Seat loss may have no subsequent scene to do this.
-        self.ui.emit(role, Event::Activation {
-            task: task.to_owned(), generation, active: false, visible: false, sidebar: false,
-        });
+        self.ui.emit(
+            role,
+            Event::Activation {
+                task: task.to_owned(),
+                generation,
+                active: false,
+                visible: false,
+                sidebar: false,
+            },
+        );
     }
 
     pub(super) fn cancel_frame(&mut self) {
@@ -411,7 +425,8 @@ impl Core {
             let projected = self.focus.phase == Phase::Present || plan.stage != Stage::Preparing;
             self.focus.phase = Phase::Idle;
             if self.ui.epoch(plan.host) == Some(plan.epoch) {
-                self.ui.emit(plan.host, Event::CancelFrame(plan.target.clone()));
+                self.ui
+                    .emit(plan.host, Event::CancelFrame(plan.target.clone()));
                 if projected && plan.host.is_management() {
                     self.suspend_management(plan.host, &plan.target.task, plan.target.generation);
                 }

@@ -198,7 +198,13 @@ mod tests {
             }
         }
         for item in HudItem::ALL {
-            assert_eq!(HudItem::ALL.iter().filter(|i| i.key() == item.key()).count(), 1);
+            assert_eq!(
+                HudItem::ALL
+                    .iter()
+                    .filter(|i| i.key() == item.key())
+                    .count(),
+                1
+            );
         }
     }
 
@@ -209,10 +215,17 @@ mod tests {
         let Command::Editor { visible, top, .. } = serde_json::from_str(old).unwrap() else {
             panic!("expected editor");
         };
-        assert_eq!(KeyboardEdge::shown(visible, top), Some(KeyboardEdge::Bottom));
+        assert_eq!(
+            KeyboardEdge::shown(visible, top),
+            Some(KeyboardEdge::Bottom)
+        );
         assert_eq!(KeyboardEdge::shown(true, true), Some(KeyboardEdge::Top));
         assert_eq!(KeyboardEdge::shown(false, true), None);
-        let close = Command::Editor { token: 0, visible: false, top: false };
+        let close = Command::Editor {
+            token: 0,
+            visible: false,
+            top: false,
+        };
         assert_eq!(
             serde_json::to_value(close).unwrap(),
             serde_json::json!({"Editor":{"token":0,"visible":false}})

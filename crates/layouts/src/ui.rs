@@ -455,8 +455,7 @@ impl Layouts {
     }
 
     fn suspend(&mut self) -> LayoutEffect {
-        if !self.launching && !matches!(self.view, View::Closed | View::SystemSpeed | View::Main)
-        {
+        if !self.launching && !matches!(self.view, View::Closed | View::SystemSpeed | View::Main) {
             // A device must be selected again. Never resume an old confirmation
             // about a shared preset that another context could have changed.
             let view = match std::mem::replace(&mut self.view, View::Closed) {

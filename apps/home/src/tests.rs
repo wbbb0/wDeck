@@ -45,17 +45,38 @@ fn interrupted_switch_keeps_each_instances_draft_until_its_own_projection() {
             ));
         }
         assert!(matches!(
-            state.project(kind, B, &sheet(B, 8, 1, Move::Replay), false, false, || unreachable!()),
+            state.project(
+                kind,
+                B,
+                &sheet(B, 8, 1, Move::Replay),
+                false,
+                false,
+                || unreachable!()
+            ),
             Projection::Restore(Some("second"))
         ));
         assert!(matches!(
-            state.project(kind, B, &sheet(B, 8, 1, Move::Open), false, false, || unreachable!()),
+            state.project(
+                kind,
+                B,
+                &sheet(B, 8, 1, Move::Open),
+                false,
+                false,
+                || unreachable!()
+            ),
             Projection::Refresh
         ));
         live.remove(B);
         let state = live.get_mut(A).unwrap();
         assert!(matches!(
-            state.project(kind, A, &sheet(A, 7, 1, Move::Replay), false, false, || unreachable!()),
+            state.project(
+                kind,
+                A,
+                &sheet(A, 7, 1, Move::Replay),
+                false,
+                false,
+                || unreachable!()
+            ),
             Projection::Restore(Some("first"))
         ));
         assert!(!live.contains_key(B));
@@ -73,10 +94,24 @@ fn only_the_service_projection_applies_a_return_to_a_parked_page() {
         ManagementKind::SteamList,
     ] {
         let mut state = Instance::<&str>::default();
-        state.project(kind, A, &sheet(A, 1, 14, Move::Open), false, false, || unreachable!());
+        state.project(
+            kind,
+            A,
+            &sheet(A, 1, 14, Move::Open),
+            false,
+            false,
+            || unreachable!(),
+        );
         state.park(true, || "draft");
         assert!(matches!(
-            state.project(kind, A, &sheet(A, 2, 15, Move::Push), false, false, || unreachable!()),
+            state.project(
+                kind,
+                A,
+                &sheet(A, 2, 15, Move::Push),
+                false,
+                false,
+                || unreachable!()
+            ),
             Projection::Restore(None)
         ));
         assert!(state.back(kind, 1).is_none());
@@ -90,7 +125,14 @@ fn only_the_service_projection_applies_a_return_to_a_parked_page() {
             ));
         }
         assert!(matches!(
-            state.project(kind, A, &sheet(A, 3, 14, Move::Back), false, false, || unreachable!()),
+            state.project(
+                kind,
+                A,
+                &sheet(A, 3, 14, Move::Back),
+                false,
+                false,
+                || unreachable!()
+            ),
             Projection::Restore(Some("draft"))
         ));
         assert!(matches!(
@@ -136,18 +178,41 @@ fn a_declined_push_never_discards_the_current_draft_or_reactivates_its_permit() 
 fn cancelled_frame_restores_each_draft_and_does_not_commit_the_temporary_entry() {
     let mut state = Instance::<&str>::default();
     let kind = ManagementKind::Game;
-    state.project(kind, A, &sheet(A, 1, 10, Move::Open), false, false, || unreachable!());
-    state.project(kind, A, &sheet(A, 2, 11, Move::Push), false, true, || "first");
+    state.project(
+        kind,
+        A,
+        &sheet(A, 1, 10, Move::Open),
+        false,
+        false,
+        || unreachable!(),
+    );
+    state.project(kind, A, &sheet(A, 2, 11, Move::Push), false, true, || {
+        "first"
+    });
     state.park(true, || "second");
     assert!(matches!(
-        state.project(kind, A, &sheet(A, 3, 10, Move::Open), true, false, || unreachable!()),
+        state.project(
+            kind,
+            A,
+            &sheet(A, 3, 10, Move::Open),
+            true,
+            false,
+            || unreachable!()
+        ),
         Projection::Restore(Some("first"))
     ));
     assert_eq!(state.history.current, Some(Route::Entry(11)));
     assert!(state.back(kind, 3).is_none());
     // A replacement projection of the same target retains the original movement.
     assert!(matches!(
-        state.project(kind, A, &sheet(A, 4, 10, Move::Replay), true, false, || unreachable!()),
+        state.project(
+            kind,
+            A,
+            &sheet(A, 4, 10, Move::Replay),
+            true,
+            false,
+            || unreachable!()
+        ),
         Projection::Refresh
     ));
     assert!(state.finish(false, || "first"));
@@ -155,17 +220,32 @@ fn cancelled_frame_restores_each_draft_and_does_not_commit_the_temporary_entry()
     assert_eq!(state.revision, 2);
     assert!(state.back(kind, 2).is_none());
     assert!(matches!(
-        state.project(kind, A, &sheet(A, 5, 11, Move::Replay), true, false, || unreachable!()),
+        state.project(
+            kind,
+            A,
+            &sheet(A, 5, 11, Move::Replay),
+            true,
+            false,
+            || unreachable!()
+        ),
         Projection::Restore(Some("second"))
     ));
     assert!(!state.finish(true, || unreachable!()));
     assert!(matches!(
-        state.project(kind, A, &sheet(A, 6, 10, Move::Open), true, true, || "second"),
+        state.project(kind, A, &sheet(A, 6, 10, Move::Open), true, true, || {
+            "second"
+        }),
         Projection::Restore(Some("first"))
     ));
     assert!(!state.finish(true, || unreachable!()));
     assert_eq!(state.history.current, Some(Route::Entry(10)));
-    assert!(matches!(state.back(kind, 6), Some(Command::ManagementReturn { target: Some(11), .. })));
+    assert!(matches!(
+        state.back(kind, 6),
+        Some(Command::ManagementReturn {
+            target: Some(11),
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -221,7 +301,8 @@ fn dialogs_borrow_only_committed_history_and_back_still_requires_a_fresh_revisio
         let mut state = Instance::<&str>::default();
         let open = sheet(A, 1, 10, Move::Open);
         state.project(kind, A, &open, false, false, || unreachable!());
-        let dialog = |rev, entry| sheet(A, rev, entry, Move::Push).style(wdeck_protocol::Style::Confirm);
+        let dialog =
+            |rev, entry| sheet(A, rev, entry, Move::Push).style(wdeck_protocol::Style::Confirm);
         for (rev, saved) in [(2, "committed"), (3, "uncommitted")] {
             assert!(matches!(
                 state.project(kind, A, &dialog(rev, rev + 10), true, false, || saved),
@@ -234,7 +315,14 @@ fn dialogs_borrow_only_committed_history_and_back_still_requires_a_fresh_revisio
         assert!(state.history.committed_source().is_none());
         assert!(state.back(kind, 1).is_none());
         assert!(matches!(
-            state.project(kind, A, &sheet(A, 4, 10, Move::Replay), false, false, || unreachable!()),
+            state.project(
+                kind,
+                A,
+                &sheet(A, 4, 10, Move::Replay),
+                false,
+                false,
+                || unreachable!()
+            ),
             Projection::Restore(Some("committed"))
         ));
         state.project(kind, A, &dialog(5, 20), false, false, || "renewed");
@@ -242,10 +330,20 @@ fn dialogs_borrow_only_committed_history_and_back_still_requires_a_fresh_revisio
         assert!(state.back(kind, 4).is_none());
         assert!(matches!(
             state.back(kind, 5),
-            Some(Command::ManagementReturn { revision: 5, target: Some(10) })
+            Some(Command::ManagementReturn {
+                revision: 5,
+                target: Some(10)
+            })
         ));
         assert!(matches!(
-            state.project(kind, A, &sheet(A, 6, 10, Move::Back), false, true, || unreachable!()),
+            state.project(
+                kind,
+                A,
+                &sheet(A, 6, 10, Move::Back),
+                false,
+                true,
+                || unreachable!()
+            ),
             Projection::Restore(Some("renewed"))
         ));
         assert!(state.back(kind, 5).is_none());

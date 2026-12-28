@@ -704,7 +704,10 @@ mod tests {
         assert_eq!(touch(&mut p, "cancel", 0., 0.), Handled);
         assert_eq!(nav(&mut p, Nav::Rb), change());
         p.replace(page);
-        assert_eq!(nav(&mut p, Nav::Lb), Send("hud.tab.2".into(), String::new()));
+        assert_eq!(
+            nav(&mut p, Nav::Lb),
+            Send("hud.tab.2".into(), String::new())
+        );
         let mut quick = panel(true);
         assert_eq!(input(&mut quick, tab()), Handled);
         assert_eq!(nav(&mut quick, Nav::Rb), Handled);

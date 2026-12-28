@@ -195,7 +195,8 @@ impl EventClock {
     fn sample() -> Option<Self> {
         let now = Instant::now();
         let stamp = Duration::from_nanos(super::seat::monotonic_ns()?);
-        (now.elapsed() + Duration::from_micros(1) <= DEVICE_PRESS_WINDOW).then_some(Self { now, stamp })
+        (now.elapsed() + Duration::from_micros(1) <= DEVICE_PRESS_WINDOW)
+            .then_some(Self { now, stamp })
     }
 }
 
@@ -208,10 +209,24 @@ fn timed(event: PhysicalEvent, timestamp: SystemTime, clock: Option<EventClock>)
         return event;
     };
     let (device, sample) = match event {
-        PhysicalEvent::Button { device, button, pressed } =>
-            (device, DeviceSample::Button { button, pressed }),
-        PhysicalEvent::Axis { device, axis, raw, normalized } =>
-            (device, DeviceSample::Axis { axis, raw, normalized }),
+        PhysicalEvent::Button {
+            device,
+            button,
+            pressed,
+        } => (device, DeviceSample::Button { button, pressed }),
+        PhysicalEvent::Axis {
+            device,
+            axis,
+            raw,
+            normalized,
+        } => (
+            device,
+            DeviceSample::Axis {
+                axis,
+                raw,
+                normalized,
+            },
+        ),
         other => return other,
     };
     PhysicalEvent::Timed { device, at, sample }
@@ -852,7 +867,9 @@ impl Devices {
                     );
                 } else {
                     let stamp = event.timestamp();
-                    device.decode(event.destructure(), |event| out.push(Ok(timed(event, stamp, clock))));
+                    device.decode(event.destructure(), |event| {
+                        out.push(Ok(timed(event, stamp, clock)))
+                    });
                 }
             }
             true
@@ -1164,13 +1181,25 @@ mod filter_tests {
     fn device_press_uses_the_input_stamp_even_when_the_frame_was_read_later() {
         let now = Instant::now();
         let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(3);
-        let clock = EventClock { now, stamp: Duration::from_millis(3020) };
-        let edge = || PhysicalEvent::Button { device: 7, button: Button::QuickAccess, pressed: true };
+        let clock = EventClock {
+            now,
+            stamp: Duration::from_millis(3020),
+        };
+        let edge = || PhysicalEvent::Button {
+            device: 7,
+            button: Button::QuickAccess,
+            pressed: true,
+        };
         assert!(matches!(timed(edge(), stamp, Some(clock)),
             PhysicalEvent::Timed { at, device: 7, .. } if at + Duration::from_millis(20) == now));
-        assert!(matches!(timed(edge(), stamp, None), PhysicalEvent::Button { .. }));
-        assert!(matches!(timed(edge(), stamp + Duration::from_secs(1), Some(clock)),
-            PhysicalEvent::Button { .. }));
+        assert!(matches!(
+            timed(edge(), stamp, None),
+            PhysicalEvent::Button { .. }
+        ));
+        assert!(matches!(
+            timed(edge(), stamp + Duration::from_secs(1), Some(clock)),
+            PhysicalEvent::Button { .. }
+        ));
     }
 
     #[test]

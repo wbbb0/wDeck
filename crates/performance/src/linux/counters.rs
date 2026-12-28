@@ -71,9 +71,17 @@ impl Reading {
         };
         // Runtime still advances when schedstats is disabled. Queue wait
         // may then stay frozen at zero, which is not a measurement.
-        let wait_available = selection.queue && text(Path::new("/proc/sys/kernel/sched_schedstats"))
-            .is_some_and(|s| s.trim() == "1");
-        Self::matches(pid, start).then_some((at, Self { threads, wait_available, engines }))
+        let wait_available = selection.queue
+            && text(Path::new("/proc/sys/kernel/sched_schedstats"))
+                .is_some_and(|s| s.trim() == "1");
+        Self::matches(pid, start).then_some((
+            at,
+            Self {
+                threads,
+                wait_available,
+                engines,
+            },
+        ))
     }
 
     /// Keep this reading as the next baseline. Driver counters may briefly
@@ -84,10 +92,13 @@ impl Reading {
             return out;
         }
         if let (Some(before), Some(after)) = (&previous.threads, &self.threads) {
-            let busiest = after.iter().filter_map(|(thread, &(run, wait))| {
-                let &(old, old_wait) = before.get(thread)?;
-                Some((run.checked_sub(old)?, wait.checked_sub(old_wait)))
-            }).max_by_key(|&(run, _)| run);
+            let busiest = after
+                .iter()
+                .filter_map(|(thread, &(run, wait))| {
+                    let &(old, old_wait) = before.get(thread)?;
+                    Some((run.checked_sub(old)?, wait.checked_sub(old_wait)))
+                })
+                .max_by_key(|&(run, _)| run);
             if let Some((run, wait)) = busiest {
                 out.cpu_percent = percent(run, elapsed_ns);
                 if out.cpu_percent.is_some() && self.wait_available && previous.wait_available {
@@ -139,7 +150,11 @@ fn gpu_delta(before: &Engines, after: &mut Engines) -> Option<(u64, u64)> {
 fn text(path: &Path) -> Option<String> {
     const LIMIT: u64 = 16 * 1024;
     let mut data = String::new();
-    fs::File::open(path).ok()?.take(LIMIT + 1).read_to_string(&mut data).ok()?;
+    fs::File::open(path)
+        .ok()?
+        .take(LIMIT + 1)
+        .read_to_string(&mut data)
+        .ok()?;
     (data.len() as u64 <= LIMIT).then_some(data)
 }
 
@@ -238,7 +253,11 @@ mod tests {
         let mut before = record(11, 0, 0, 0);
         let mut after = record(11, 700_000_000, 30_000_000, 0);
         before.threads.as_mut().unwrap().insert((9, 33), (0, 0));
-        after.threads.as_mut().unwrap().insert((9, 33), (600_000_000, 90_000_000));
+        after
+            .threads
+            .as_mut()
+            .unwrap()
+            .insert((9, 33), (600_000_000, 90_000_000));
         let sample = after.delta(&before, 1_000_000_000);
         assert_eq!(sample.cpu_percent, Some(70));
         assert_eq!(sample.queue_ms_per_sec, Some(30));
@@ -292,8 +311,15 @@ mod tests {
         assert_eq!(sample.gpu_ns, Some(600_000_000));
         let mut engines = BTreeMap::new();
         assert!(insert_engine(&mut engines, 1, "drm-engine-gpu: 10 ns").is_none());
-        assert!(insert_engine(&mut engines, 1, "drm-client-id: 8\ndrm-engine-gpu: 10 ms").is_none());
-        assert!(insert_engine(&mut engines, 1, "drm-client-id: 8\ndrm-engine-capacity-gpu: 0\ndrm-engine-gpu: 1 ns").is_none());
+        assert!(
+            insert_engine(&mut engines, 1, "drm-client-id: 8\ndrm-engine-gpu: 10 ms").is_none()
+        );
+        assert!(insert_engine(
+            &mut engines,
+            1,
+            "drm-client-id: 8\ndrm-engine-capacity-gpu: 0\ndrm-engine-gpu: 1 ns"
+        )
+        .is_none());
     }
 
     #[test]
@@ -303,11 +329,17 @@ mod tests {
         let (_, reading) = Reading::read(pid, ticks, CounterSelection::default()).unwrap();
         assert!(reading.threads.is_none() && reading.engines.is_none());
         assert!(!reading.wait_available);
-        let cpu = CounterSelection { cpu: true, ..Default::default() };
+        let cpu = CounterSelection {
+            cpu: true,
+            ..Default::default()
+        };
         let (_, reading) = Reading::read(pid, ticks, cpu).unwrap();
         assert!(reading.engines.is_none());
         assert!(!reading.wait_available);
-        let gpu = CounterSelection { gpu: true, ..Default::default() };
+        let gpu = CounterSelection {
+            gpu: true,
+            ..Default::default()
+        };
         let (_, reading) = Reading::read(pid, ticks, gpu).unwrap();
         assert!(reading.threads.is_none());
         assert!(!reading.wait_available);

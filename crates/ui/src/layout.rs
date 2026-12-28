@@ -271,7 +271,8 @@ impl Flow {
                 cells: Vec::new(),
             });
             top = y + height + metrics.gap;
-            if p.style == Style::Feed && !p.notice_expanded.is_empty() && f.key == p.notice_expanded {
+            if p.style == Style::Feed && !p.notice_expanded.is_empty() && f.key == p.notice_expanded
+            {
                 self.text = Some(InlineText {
                     header: i,
                     top: y + height,
@@ -414,7 +415,8 @@ impl Flow {
     }
 
     pub fn hidden_header(&self, index: usize) -> bool {
-        self.text.is_some_and(|text| index == text.header && self.scroll >= text.top)
+        self.text
+            .is_some_and(|text| index == text.header && self.scroll >= text.top)
     }
 
     pub fn reading(&self) -> bool {

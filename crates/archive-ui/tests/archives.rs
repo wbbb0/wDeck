@@ -485,7 +485,11 @@ fn clear_confirmation_is_safe_and_clear_preserves_unselected_files() -> Result<(
     std::os::unix::fs::symlink(&unselected, &linked)?;
     edit(&mut archives, &fixture, "clear-saves", "")?;
     finish(&mut archives, &fixture)?;
-    assert!(archives.page(fixture.install).unwrap().error.contains("不能安全处理"));
+    assert!(archives
+        .page(fixture.install)
+        .unwrap()
+        .error
+        .contains("不能安全处理"));
     assert!(selected.is_file());
     fs::remove_file(linked)?;
 
@@ -574,7 +578,11 @@ fn detached_view_retires_old_backups_and_invalidates_pending_summary() -> Result
         "",
     )?;
     finish(&mut archives, &fixture)?;
-    assert!(archives.page(fixture.install).unwrap().error.contains("最近一次正常退出"));
+    assert!(archives
+        .page(fixture.install)
+        .unwrap()
+        .error
+        .contains("最近一次正常退出"));
     edit(&mut archives, &fixture, "clean-backups", "")?;
     finish(&mut archives, &fixture)?;
     let confirm = archives.page(fixture.install).unwrap();
@@ -907,10 +915,22 @@ fn later_history_can_restore_an_older_snapshot_and_revokes_previous_page_actions
     assert!(!second.accepts(second.revision, "snapshots-next", ""));
     let owner = archives.view_ref(fixture.install).unwrap();
     assert!(archives
-        .edit(&fixture.db, owner, first.revision, &older_key, String::new())?
+        .edit(
+            &fixture.db,
+            owner,
+            first.revision,
+            &older_key,
+            String::new()
+        )?
         .is_empty());
     assert!(archives
-        .edit(&fixture.db, owner, second.revision, &current_key, String::new())?
+        .edit(
+            &fixture.db,
+            owner,
+            second.revision,
+            &current_key,
+            String::new()
+        )?
         .is_empty());
 
     edit(&mut archives, &fixture, "snapshots-previous", "")?;
@@ -1172,7 +1192,11 @@ fn exchange_requests_finish_in_reverse_order_and_keep_their_own_drafts() -> Resu
     let select = |fixture: &Fixture| -> Result<PickedPath> {
         let path = fixture._temp.path().join("transfer");
         fs::create_dir(&path)?;
-        Ok(PickedPath { path, directory: true, entry_hint: None })
+        Ok(PickedPath {
+            path,
+            directory: true,
+            entry_hint: None,
+        })
     };
     archives.exchange_picked(second_pick, Some(select(&b)?));
     let receipt_b = archives.events().recv_timeout(Duration::from_secs(5))?;
@@ -1198,7 +1222,9 @@ fn exchange_requests_finish_in_reverse_order_and_keep_their_own_drafts() -> Resu
     archives.close_view(b.install);
     assert!(archives.busy_for(b.install));
     let published = finish(&mut archives, &b)?;
-    assert!(published.iter().all(|out| !matches!(out, Outcome::Page(..))));
+    assert!(published
+        .iter()
+        .all(|out| !matches!(out, Outcome::Page(..))));
     assert_eq!(fs::read_dir(b._temp.path().join("transfer"))?.count(), 1);
     assert!(!archives.busy_for_repair(b.install));
     assert_eq!(archives.view_ref(a.install), Some(first));
@@ -1220,7 +1246,15 @@ fn returning_from_the_root_preserves_the_draft_but_closing_revokes_its_owner() -
     assert!(!replay.accepts(replay.revision, "manual-path", &"a".repeat(1025)));
     edit(&mut archives, &fixture, "manual-path", "save")?;
     assert!(matches!(archives.back(owner).as_slice(), [Outcome::Close(old)] if *old == owner));
-    assert_eq!(archives.page(id).unwrap().field("manual-path").unwrap().value, "save");
+    assert_eq!(
+        archives
+            .page(id)
+            .unwrap()
+            .field("manual-path")
+            .unwrap()
+            .value,
+        "save"
+    );
     archives.close_view(id);
     archives.view(&fixture.db, id, fixture.roots.clone())?;
     finish(&mut archives, &fixture)?;
@@ -1228,7 +1262,13 @@ fn returning_from_the_root_preserves_the_draft_but_closing_revokes_its_owner() -
     assert!(page.field("manual-path").unwrap().value.is_empty());
     assert!(archives.back(owner).is_empty());
     assert!(archives
-        .edit(&fixture.db, owner, page.revision, "automatic", "false".into())?
+        .edit(
+            &fixture.db,
+            owner,
+            page.revision,
+            "automatic",
+            "false".into()
+        )?
         .is_empty());
     assert!(policy(&fixture.db, id)?.automatic);
     Ok(())
@@ -1322,7 +1362,13 @@ fn stale_page_worker_never_replaces_another_install_page() -> Result<()> {
     assert!(archives.busy_for_repair(other));
     let owner = archives.view_ref(other).unwrap();
     assert!(archives
-        .edit(&fixture.db, owner, first.revision, "automatic", "false".into())?
+        .edit(
+            &fixture.db,
+            owner,
+            first.revision,
+            "automatic",
+            "false".into()
+        )?
         .is_empty());
     finish(&mut archives, &fixture)?;
     finish(&mut archives, &fixture)?;
@@ -1343,7 +1389,10 @@ fn snapshot_remains_busy_after_closing_the_view_while_inspection_is_idle() -> Re
     edit(&mut archives, &fixture, "snapshot", "")?;
     assert!(archives.busy());
     let owner = archives.view_ref(fixture.install).unwrap();
-    assert!(matches!(archives.back(owner).as_slice(), [Outcome::Close(_)]));
+    assert!(matches!(
+        archives.back(owner).as_slice(),
+        [Outcome::Close(_)]
+    ));
     archives.close_view(fixture.install);
     assert!(archives.busy());
     assert!(archives.busy_for(fixture.install));
@@ -1376,8 +1425,12 @@ fn reusing_an_install_cannot_submit_another_snapshot_before_the_first_receipt() 
     assert!(archives.busy_for(id));
     assert!(edit(&mut archives, &fixture, "snapshot", "")?.is_empty());
     let outcomes = archives.handle(&fixture.db, pending)?;
-    assert!(outcomes.iter().all(|out| !matches!(out, Outcome::Page(..) | Outcome::Close(_))));
-    assert!(outcomes.iter().any(|out| matches!(out, Outcome::SummaryChanged(i) if *i == id)));
+    assert!(outcomes
+        .iter()
+        .all(|out| !matches!(out, Outcome::Page(..) | Outcome::Close(_))));
+    assert!(outcomes
+        .iter()
+        .any(|out| matches!(out, Outcome::SummaryChanged(i) if *i == id)));
     assert!(archives.current_revision(replacement, page.revision));
     assert!(!archives.busy_for(id));
     edit(&mut archives, &fixture, "snapshot", "")?;

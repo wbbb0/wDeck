@@ -12,22 +12,30 @@ fn feed(page: &Page) -> bool {
     page.style == Style::Feed && page.id == "rail.notices"
 }
 
-/// Action keys like notices.action.0 are meaningful only inside their
-/// original header. Explicit positioning still wins over fallback selection.
-pub(super) fn focus_target<'a>(old: &'a Page, index: usize, next: &'a Page) -> Option<&'a str> {
-    if !feed(next) || old.notice_expanded == next.notice_expanded {
+/// An indexed action belongs to one expanded header and one version of
+/// its ordered operations. Losing it must never focus the next action or
+/// the remove button. Explicit cursor requests are handled first by Panel.
+pub(super) fn focus_target<'a>(old: &Page, index: usize, next: &'a Page) -> Option<&'a str> {
+    if !feed(next) {
         return None;
     }
-    if !next.notice_expanded.is_empty() {
+    if !next.notice_expanded.is_empty() && old.notice_expanded != next.notice_expanded {
         return Some(&next.notice_expanded);
     }
-    if !old.notice_expanded.is_empty()
-        && old.fields.get(index).is_some_and(|f| !header(&f.key))
-        && next.field(&old.notice_expanded).is_some()
-    {
-        return Some(&old.notice_expanded);
+    if old.notice_expanded.is_empty() {
+        return None;
     }
-    None
+    let action = old.fields.get(index).filter(|f| {
+        f.key.starts_with("notices.action.") || matches!(f.key.as_str(), "notices.task" | "notices.close")
+    })?;
+    if !next.notice_expanded.is_empty()
+        && next
+            .field(&action.key)
+            .is_some_and(|fresh| fresh.edit_generation == action.edit_generation)
+    {
+        return None;
+    }
+    next.field(&old.notice_expanded).map(|field| field.key.as_str())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,6 +79,18 @@ impl State {
             self.moving = None;
         }
         self.moving.is_some()
+    }
+
+    fn take_clear(&mut self, current: View) -> Option<u64> {
+        let drawn = self.painted?;
+        if drawn.generation != current.generation
+            || drawn.revision > current.revision
+            || self.cleared == Some(drawn)
+        {
+            return None;
+        }
+        self.cleared = Some(drawn);
+        Some(drawn.revision)
     }
 
     fn acknowledge(&mut self, view: View, key: &str) -> Option<Command> {
@@ -198,12 +218,20 @@ impl Context {
         }
     }
 
-    pub(super) fn clear_notice_once(&mut self, revision: u64) -> bool {
-        let view = View {
-            generation: self.link.generation,
+    pub(super) fn clear_presented_notices(&mut self) {
+        // Only this one footer action can refer to an earlier revision.
+        // notice_view checks the live host, frame gate, page and modal state.
+        // Session separately verifies the exact receipt and arrival cutoff.
+        let Some(current) = self.notice_view() else { return };
+        let Some(revision) = self.notices.take_clear(current) else { return };
+        if self.page_revoked(revision) {
+            return;
+        }
+        self.link.send(Command::Field {
             revision,
-        };
-        self.notices.cleared.replace(view) != Some(view)
+            key: "notices.clear".into(),
+            value: String::new(),
+        });
     }
 }
 
@@ -269,6 +297,61 @@ mod tests {
         next.cursor_request = 2;
         panel.replace(next);
         assert_eq!(panel.field().unwrap().key, "notices.open.latest");
+    }
+
+    #[test]
+    fn replaced_or_removed_actions_return_to_their_header_instead_of_activating_a_neighbor() {
+        let mut original = page("a");
+        original.fields[1].label = "打开".into();
+        original.fields[1].edit_generation = 1;
+        original.push(Field::new("notices.close", "移除").action());
+        original.push(Field::new("notices.open.b", "其他通知").action());
+        let mut panel = Panel::new(original.clone());
+        let action = "notices.action.0";
+        assert!(panel.locate(action));
+        let mut progress = original.clone();
+        progress.revision = 2;
+        progress.body = "50%".into();
+        progress.push(Field::new("notices.open.c", "新到通知").action());
+        panel.replace(progress.clone());
+        assert_eq!(panel.field().unwrap().key, action);
+
+        // The native key changed under the same caption and slot.
+        let mut changed = progress.clone();
+        changed.revision = 3;
+        changed.fields[1].edit_generation = 3;
+        panel.replace(changed.clone());
+        assert_eq!(panel.field().unwrap().key, "notices.open.a");
+        assert!(panel.locate(action));
+        changed.fields.remove(1);
+        changed.revision = 4;
+        panel.replace(changed);
+        assert_eq!(panel.field().unwrap().key, "notices.open.a");
+
+        // Changes to an expanded item cannot steal focus from another header.
+        assert!(panel.locate("notices.open.b"));
+        progress.revision = 5;
+        panel.replace(progress);
+        assert_eq!(panel.field().unwrap().key, "notices.open.b");
+    }
+
+    #[test]
+    fn clear_uses_the_last_paint_once_not_the_newly_received_revision() {
+        let mut state = State::default();
+        let drawn = View { generation: 4, revision: 55 };
+        let received = View { revision: 56, ..drawn };
+        assert!(state.take_clear(drawn).is_none());
+        assert!(state.acknowledge(drawn, "").is_some());
+        state.pending = Some(received);
+        assert!(state.take_clear(View { generation: 5, ..received }).is_none());
+        assert_eq!(state.take_clear(received), Some(55));
+        assert!(state.take_clear(received).is_none());
+        assert!(state.acknowledge(received, "").is_some());
+        assert!(state.take_clear(drawn).is_none());
+        assert_eq!(state.take_clear(received), Some(56));
+        assert!(state.take_clear(received).is_none());
+        state.page(None);
+        assert!(state.take_clear(View { revision: 57, ..received }).is_none());
     }
 
     #[test]

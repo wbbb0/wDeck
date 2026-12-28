@@ -452,10 +452,8 @@ impl Context {
         let (revision, key) =
             self.panel()?
                 .footer_command(nav, std::time::Instant::now(), fresh_y)?;
-        if key == "notices.clear"
-            && self.notice_feed().is_some()
-            && !self.clear_notice_once(revision)
-        {
+        if key == "notices.clear" && self.local.is_none() {
+            self.clear_presented_notices();
             return None;
         }
         let remote = self.local.take().is_none();

@@ -8,6 +8,7 @@ const SNAPSHOTS: usize = 16;
 struct Snapshot {
     revision: u64,
     cutoff: u64,
+    painted: bool,
     clearable: bool,
 }
 
@@ -80,6 +81,7 @@ impl Notices {
         grants.push_back(Snapshot {
             revision,
             cutoff: self.serial,
+            painted: false,
             clearable,
         });
     }
@@ -113,6 +115,7 @@ impl Notices {
             }
             Some(item.arrival)
         };
+        self.feed.grants[index].painted = true;
         self.feed.grants.drain(..index);
         self.feed.presented = Some(cutoff);
         self.feed.top.get_or_insert(cutoff);
@@ -260,20 +263,19 @@ impl Notices {
         Ok(Effect::List)
     }
 
-    /// X is scoped to the issued list at press time. Later native
+    /// X is scoped to the last acknowledged paint at press time. Later native
     /// replacements need their own close, even when their public ID matches.
     pub(crate) fn clear_snapshot(&mut self, epoch: u64, revision: u64) -> bool {
         let Some(index) = self.snapshot(epoch, revision) else {
             return false;
         };
-        let snapshot = &self.feed.grants[index];
-        if !snapshot.clearable {
+        let snapshot = &mut self.feed.grants[index];
+        if !snapshot.painted || !snapshot.clearable {
             return false;
         }
+        // presented() already retired every older grant.
+        snapshot.clearable = false;
         let cutoff = snapshot.cutoff;
-        for grant in self.feed.grants.iter_mut().take(index + 1) {
-            grant.clearable = false;
-        }
         let owned = self.owned();
         for index in (0..self.history.len()).rev() {
             let item = &mut self.history[index];
@@ -368,8 +370,13 @@ impl Notice {
                 }
                 if self.live_native(owned) {
                     for (index, action) in native.actions.iter().enumerate() {
-                        page.push(Field::new(format!("notices.action.{index}"), &action.label)
-                            .action().off(pending));
+                        let mut field = Field::new(format!("notices.action.{index}"), &action.label)
+                            .action()
+                            .off(pending);
+                        // Only the presentation version crosses IPC. The
+                        // sender's action key remains in the bridge adapter.
+                        field.edit_generation = native.action_generation;
+                        page.push(field);
                     }
                 }
             }

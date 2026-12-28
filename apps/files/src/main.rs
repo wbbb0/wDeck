@@ -273,11 +273,8 @@ impl Files {
     }
 
     fn send_to_import(&mut self, c: &mut Context, selection: PickedPath) {
-        if let Some(selection) = self.source_scope.offer(c, selection) {
-            c.send(Command::Select {
-                purpose: Pick::Source,
-                selection,
-            });
+        if let Some(selection) = self.source_scope.offer(c, &self.tabs[self.index], selection) {
+            c.send(Command::Select(selection));
         }
     }
     fn open(&mut self, c: &mut Context, path: PathBuf, force: bool) {
@@ -434,10 +431,7 @@ impl wdeck_ui::Application for Files {
             Action::Tab(i) if i < self.tabs.len() => self.index = i,
             Action::Change(id, _) if id.starts_with("scope-") => {
                 if let Some(selection) = self.source_scope.accept(&id) {
-                    c.send(Command::Select {
-                        purpose: Pick::Source,
-                        selection,
-                    });
+                    c.send(Command::Select(selection));
                 }
             }
             Action::Change(id, _) if id == "files-home" => c.send(Command::Open(Route::Library)),

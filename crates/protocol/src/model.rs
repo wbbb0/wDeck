@@ -1511,6 +1511,28 @@ pub struct PickedPath {
     pub directory: bool,
 }
 
+impl PickedPath {
+    pub const MAX_SCOPE: u8 = 4;
+
+    /// Derive the same bounded EXE scope for display and for a checked row.
+    pub fn import_scope(&self, depth: u8) -> Option<Self> {
+        if depth == 0 {
+            return Some(self.clone());
+        }
+        if depth > Self::MAX_SCOPE || self.directory
+            || !self.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+            return None;
+        }
+        let root = self.path.ancestors().nth(usize::from(depth))?;
+        root.file_name()?;
+        Some(Self {
+            path: root.into(),
+            directory: true,
+            entry_hint: Some(self.path.strip_prefix(root).ok()?.to_owned()),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BrowseRequest {
     pub serial: u64,

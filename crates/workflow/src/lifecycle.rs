@@ -131,6 +131,19 @@ impl Workflow {
         self.pickers.contains_key(key)
     }
 
+    /// Bind local results to a still-live source or artwork step.
+    pub fn local_picker(&self, key: &str) -> Option<(Pick, u64)> {
+        let task = self.tasks.get(key)?;
+        let purpose = *self.pickers.get(key)?;
+        match purpose {
+            Pick::Source if task.is_draft() => Some((purpose, task.revision)),
+            Pick::Cover | Pick::Logo | Pick::Hero | Pick::Icon if task.in_gallery() => {
+                Some((purpose, task.revision))
+            }
+            _ => None,
+        }
+    }
+
     pub fn dismiss_all_pickers(&mut self) {
         self.pickers.clear();
     }

@@ -26,6 +26,17 @@ pub enum FileChoice {
     Row(usize),
 }
 
+/// A local selection names only a row or the current directory. An EXE
+/// may be widened to one of the ancestor directories offered by the UI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalSelection {
+    pub browser: u64,
+    pub serial: u64,
+    pub purpose: Pick,
+    pub choice: FileChoice,
+    pub scope: u8,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FileTabCommand {
     Opened { request: u64, browser: u64 },
@@ -202,11 +213,7 @@ pub enum Command {
         serial: u64,
     },
     DismissPicker,
-    Select {
-        purpose: Pick,
-        #[serde(flatten)]
-        selection: PickedPath,
-    },
+    Select(LocalSelection),
     FileTab(FileTabCommand),
     Shelf {
         tab: ShelfTab,

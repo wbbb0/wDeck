@@ -21,6 +21,7 @@ mod interaction;
 mod legacy;
 mod library;
 mod library_transfer;
+mod local_sources;
 mod management;
 mod motion;
 mod network;
@@ -461,6 +462,7 @@ struct Core {
     activity: activity::History,
     steam_roots: Vec<PathBuf>,
     file_requests: file_requests::Requests,
+    local_sources: local_sources::Sources,
     notice: Option<wdeck_input::Notice>,
     deferred_toast: Option<Toast>,
     volume_indicator: audio::Indicator,
@@ -642,6 +644,7 @@ impl Core {
             pending_backups: HashSet::new(),
             activity: Default::default(),
             file_requests: Default::default(),
+            local_sources: Default::default(),
             repair: repair::State::default(),
             notice: None,
             deferred_toast: None,

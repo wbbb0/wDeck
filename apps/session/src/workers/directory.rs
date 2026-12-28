@@ -1,4 +1,5 @@
 use super::Update;
+use crate::file_requests::{Check, PickPage};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::{
     collections::{HashMap, VecDeque},
@@ -12,7 +13,7 @@ use wdeck_protocol::{BrowseRequest, Listing, Role};
 
 const LIVE_REQUESTS: usize = 32;
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
-const CACHE_ENTRIES: usize = 24;
+pub(crate) const CACHE_ENTRIES: usize = 24;
 const TIMEOUT: Duration = Duration::from_secs(6);
 
 type Reader = dyn Fn(&Job, &Path, Option<&str>, &dyn Fn() -> bool) -> Result<Snapshot, &'static str>
@@ -31,12 +32,21 @@ pub(crate) struct FileActionPage {
 pub(crate) enum BrowseUse {
     Read,
     Actions,
+    Import,
     Picker,
 }
 
 pub(crate) enum PageProof {
-    Actions(FileActionPage),
-    Picker(crate::file_requests::PickPage),
+    Local {
+        source: PickPage,
+        actions: Option<Box<FileActionPage>>,
+    },
+    Picker(PickPage),
+}
+
+enum Read {
+    List(Job),
+    Verify(u64, Check),
 }
 
 struct Job {
@@ -60,6 +70,7 @@ struct Cached {
 
 #[derive(Default)]
 struct State {
+    checking: HashMap<u64, Instant>,
     pending: HashMap<Key, Pending>,
     cache: VecDeque<Cached>,
     cache_bytes: usize,
@@ -129,7 +140,7 @@ impl State {
 }
 
 pub(super) struct DirectoryWorkers {
-    incoming: Sender<Job>,
+    incoming: Sender<Read>,
     state: Arc<Mutex<State>>,
     timeout: Duration,
     deadline_changed: Sender<()>,
@@ -149,7 +160,7 @@ impl DirectoryWorkers {
 
     fn start(home: PathBuf, updates: Sender<Update>, timeout: Duration, read: Arc<Reader>) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
-        let (incoming, route) = bounded::<Job>(LIVE_REQUESTS);
+        let (incoming, route) = bounded::<Read>(LIVE_REQUESTS);
         let (local, local_jobs) = bounded(12);
         let (remote, remote_jobs) = bounded(6);
         let user = std::env::var("USER").ok();
@@ -171,19 +182,25 @@ impl DirectoryWorkers {
         let router_state = state.clone();
         let router_updates = updates.clone();
         thread::spawn(move || {
-            while let Ok(job) = route.recv() {
-                if !router_state.lock().unwrap().current(&job) {
-                    continue;
-                }
-                let target = if wdeck_browse::uses_remote_lane(&job.request.path) {
-                    &remote
-                } else {
-                    &local
+            while let Ok(work) = route.recv() {
+                let mounted = match &work {
+                    Read::List(job) => {
+                        if !router_state.lock().unwrap().current(job) {
+                            continue;
+                        }
+                        wdeck_browse::uses_remote_lane(&job.request.path)
+                    }
+                    Read::Verify(_, check) => check.remote,
                 };
-                if let Err(error) = target.try_send(job) {
-                    let job = error.into_inner();
-                    let page = Listing::failure(&job.request, "已有多个目录正在读取，请重试");
-                    finish(&router_state, &router_updates, &job, page, None, None);
+                let target = if mounted { &remote } else { &local };
+                if let Err(error) = target.try_send(work) {
+                    match error.into_inner() {
+                        Read::List(job) => {
+                            let page = Listing::failure(&job.request, "已有多个目录正在读取，请重试");
+                            finish(&router_state, &router_updates, &job, page, None, None);
+                        }
+                        Read::Verify(id, _) => verified(&router_state, &router_updates, id, None),
+                    }
                 }
             }
         });
@@ -191,7 +208,7 @@ impl DirectoryWorkers {
         let (deadline_changed, changes) = bounded::<()>(1);
         let timer_state = state.clone();
         thread::spawn(move || loop {
-            let (expired, deadline, retired) = {
+            let (expired, checks, deadline, retired) = {
                 let mut state = timer_state.lock().unwrap();
                 let now = Instant::now();
                 let mut expired = Vec::new();
@@ -202,12 +219,24 @@ impl DirectoryWorkers {
                     expired.push((*key, pending.serial));
                     false
                 });
-                let deadline = state.pending.values().map(|pending| pending.deadline).min();
-                (expired, deadline, state.collect_retired())
+                let mut checks = Vec::new();
+                state.checking.retain(|id, until| {
+                    if *until <= now {
+                        checks.push(*id);
+                        return false;
+                    }
+                    true
+                });
+                let deadline = state.pending.values().map(|pending| pending.deadline)
+                    .chain(state.checking.values().copied()).min();
+                (expired, checks, deadline, state.collect_retired())
             };
             // A snapshot can contain thousands of strings. Drop it outside
             // the mutex, on this worker instead of the session actor.
             drop(retired);
+            for ticket in checks {
+                let _ = updates.send(Update::VerifiedLocal(ticket, None));
+            }
             for (Key(role, epoch, browser), serial) in expired {
                 let page = Listing {
                     serial,
@@ -265,12 +294,12 @@ impl DirectoryWorkers {
         }
         if self
             .incoming
-            .try_send(Job {
+            .try_send(Read::List(Job {
                 key,
                 request,
                 root,
                 usage,
-            })
+            }))
             .is_ok()
         {
             let _ = self.deadline_changed.try_send(());
@@ -278,6 +307,20 @@ impl DirectoryWorkers {
         }
         self.cancel(role, epoch, key.2, serial);
         false
+    }
+
+    pub(super) fn verify(&self, ticket: u64, check: Check) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.checking.len() >= LIVE_REQUESTS || state.checking.contains_key(&ticket) {
+            return false;
+        }
+        state.checking.insert(ticket, Instant::now() + self.timeout);
+        if self.incoming.try_send(Read::Verify(ticket, check)).is_err() {
+            state.checking.remove(&ticket);
+            return false;
+        }
+        let _ = self.deadline_changed.try_send(());
+        true
     }
 
     pub(super) fn cancel(&self, role: Role, epoch: u64, browser: u64, serial: u64) {
@@ -301,7 +344,7 @@ impl DirectoryWorkers {
 }
 
 fn spawn_reader(
-    jobs: Receiver<Job>,
+    jobs: Receiver<Read>,
     state: &Arc<Mutex<State>>,
     updates: &Sender<Update>,
     home: PathBuf,
@@ -310,7 +353,17 @@ fn spawn_reader(
 ) {
     let (state, updates) = (state.clone(), updates.clone());
     thread::spawn(move || {
-        while let Ok(job) = jobs.recv() {
+        while let Ok(work) = jobs.recv() {
+            let job = match work {
+                Read::List(job) => job,
+                Read::Verify(ticket, check) => {
+                    let pending = state.lock().unwrap().checking.contains_key(&ticket);
+                    if pending {
+                        verified(&state, &updates, ticket, check.verify());
+                    }
+                    continue;
+                }
+            };
             let current = || state.lock().unwrap().current(&job);
             if !current() {
                 continue;
@@ -363,16 +416,27 @@ fn authorize_page(
     job: &Job,
     home: &Path,
 ) -> Option<PageProof> {
-    if job.usage == BrowseUse::Picker {
-        return crate::file_requests::PickPage::from_snapshot(page, snapshot).map(PageProof::Picker);
-    }
-    if job.usage != BrowseUse::Actions
-        || page.path.as_os_str().is_empty()
-        || !page.error.is_empty()
-        || wdeck_browse::uses_remote_lane(&page.path)
-    {
+    if job.usage == BrowseUse::Read || !page.error.is_empty() {
         return None;
     }
+    if job.usage == BrowseUse::Picker {
+        return PickPage::from_snapshot(page, snapshot).map(PageProof::Picker);
+    }
+    let source = PickPage::import_page(page, snapshot)?;
+    // Importing a readable row does not grant file-management permissions.
+    let actions = if job.usage == BrowseUse::Actions && !source.remote {
+        authorize_actions(page, snapshot, home).map(Box::new)
+    } else {
+        None
+    };
+    Some(PageProof::Local { source, actions })
+}
+
+fn authorize_actions(
+    page: &mut Listing,
+    snapshot: &Snapshot,
+    home: &Path,
+) -> Option<FileActionPage> {
     let path = page.parent.as_deref().unwrap_or(&page.path);
     let (binding, inodes) = snapshot.page_rows(page)?;
     let folder = wdeck_storage::file_actions::Folder::capture(path, home).ok()?;
@@ -395,7 +459,20 @@ fn authorize_page(
             item.size = row.size();
         }
     }
-    Some(PageProof::Actions(FileActionPage { folder, rows }))
+    Some(FileActionPage { folder, rows })
+}
+
+fn verified(
+    state: &Mutex<State>,
+    updates: &Sender<Update>,
+    ticket: u64,
+    selection: Option<wdeck_protocol::PickedPath>,
+) {
+    let deadline = state.lock().unwrap().checking.remove(&ticket);
+    if let Some(until) = deadline {
+        let result = selection.filter(|_| Instant::now() < until);
+        let _ = updates.send(Update::VerifiedLocal(ticket, result));
+    }
 }
 
 fn finish(
@@ -489,6 +566,37 @@ mod tests {
         assert_eq!(state.cache_bytes, bytes * 2);
         assert!(state.cache.iter().map(|c| c.key).eq([newer.key, files.key]));
         assert!(state.pending.is_empty());
+        assert!(receive.is_empty());
+    }
+
+    #[test]
+    fn import_verifies_only_the_offered_page_and_settles_expired_checks_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join("example.zip");
+        std::fs::write(&file, b"fixture").unwrap();
+        let (updates, receive) = bounded(8);
+        let workers = DirectoryWorkers::new(root.into(), updates.clone());
+        let request = BrowseRequest {
+            serial: 1,
+            browser: 2,
+            path: root.into(),
+            ..Default::default()
+        };
+        assert!(workers.visit(Role::Import, 3, request, root.into(), BrowseUse::Import));
+        let reply = receive.recv_timeout(TIMEOUT).unwrap();
+        let Update::Listed { proof: Some(PageProof::Local { source, actions: None }), .. } = reply
+        else { panic!("missing read-only import proof"); };
+        let check = source.choice(wdeck_protocol::FileChoice::Row(0)).unwrap();
+        assert!(workers.verify(5, check));
+        let reply = receive.recv_timeout(TIMEOUT).unwrap();
+        let Update::VerifiedLocal(5, Some(selected)) = reply
+        else { panic!("missing verified row"); };
+        assert_eq!(selected.path, file);
+        workers.state.lock().unwrap().checking.insert(6, Instant::now());
+        verified(&workers.state, &updates, 6, Some(selected));
+        verified(&workers.state, &updates, 6, None);
+        assert!(matches!(receive.recv_timeout(TIMEOUT).unwrap(), Update::VerifiedLocal(6, None)));
         assert!(receive.is_empty());
     }
 

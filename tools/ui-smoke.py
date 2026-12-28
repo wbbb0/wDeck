@@ -471,6 +471,11 @@ def browse_reply(link, request, entries=(), **fields):
     send(link, {"Browse":page})
 
 
+def local_selection(request, purpose, row, scope=0):
+    return {"Select": dict(purpose=purpose, browser=request["browser"], serial=request["serial"],
+                           choice={"Row": row}, scope=scope)}
+
+
 def browse_applied(link):
     # The X11 key queue can beat a page update from the IPC reader.
     # Require the client's receipt before acting on a synthetic listing.
@@ -553,8 +558,7 @@ def exercise_files(app, out, tmp, brand):
         assert read(link)["command"] == {"Pong":4}, "cancelled scope selection sent an import"
         key("Return", "Return", "Return")
         selected=read(link)["command"]
-        assert selected == {"Select":dict(purpose="Source", path="/first/4", directory=True,
-                                        entry_hint="Test.EXE")}, selected
+        assert selected == local_selection(request, "Source", 0, scope=1), selected
         key("Return", "Down", "Return")
         request=read(link)["command"]["Browse"]
         assert request["file"]=="Test.EXE" and request["path"]=="/first/4", request
@@ -1078,8 +1082,9 @@ def exercise_import(app, out, tmp, brand):
         assert result=={"Pong":2}, ("cancelled picker changed the draft",result)
         key("Return", "Down", "Down", "Down", "Return")
         selected=read(link)["command"]
-        assert selected=={"Select":dict(purpose="Source", path="/fixture/one/two", directory=True,
-                                       entry_hint="three/four/five/Test.EXE")}, selected
+        assert selected == local_selection(request, "Source", 0, scope=4), selected
+        send(link, {"ImportPickerClosed": dict(task="import")})
+        browse_applied(link)
         updated = screenshot(out, "import-after-picker")
         bounds = header_coordinates(start, (13, 13, 195, 52))
         assert start.crop(bounds).tobytes() != updated.crop(bounds).tobytes(), "picker lost progress"
@@ -1089,7 +1094,9 @@ def exercise_import(app, out, tmp, brand):
         browse_applied(link)
         key("Return")
         selected=read(link)["command"]
-        assert selected=={"Select":dict(purpose="Entry", path=parent+"/Test.EXE", directory=False)}, selected
+        assert selected == local_selection(request, "Entry", 0), selected
+        send(link, {"ImportPickerClosed": dict(task="import")})
+        browse_applied(link)
         # A new draft must not resurrect draft A's picker or
         # scope dialog after it was closed through the switcher.
         for gen, task in [(2, "import:old"), (4, "import:new")]:
@@ -1099,10 +1106,10 @@ def exercise_import(app, out, tmp, brand):
             send(link, {"Activation":dict(generation=gen, active=True,visible=True,task=task)})
             send(link, {"Page":dict(page, id=task + "/source",revision=gen)})
             if gen==2:
-                send(link, {"Pick":dict(purpose="Source",path="")})
+                send(link, {"Pick":dict(purpose="Source",path=parent)})
                 request=read(link)["command"]["Browse"]
-                assert request["path"]==""
-                browse_reply(link, request,[dict(entry,path=parent+"/Test.EXE")])
+                assert request["path"] == parent
+                browse_reply(link, request, [entry], parent=parent)
                 send(link, {"Navigate":"a"})
                 send(link, {"Ping":gen})
                 assert read(link)["command"] == {"Pong":gen}

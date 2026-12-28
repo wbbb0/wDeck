@@ -294,19 +294,8 @@ impl Core {
     }
 
     pub(super) fn exchange_focus_to(&mut self, role: Option<Role>) -> Result<()> {
-        let picker = self
-            .pending_files
-            .as_ref()
-            .and_then(|(pick, _)| pick.filter(|pick| pick.is_local()));
-        if self.steam_list_focus(role, picker) {
+        if self.steam_list_focus(role) {
             self.render_page(Role::Home)?;
-        }
-        if picker.is_some_and(|pick| {
-            self.archives.picker_owner(pick).is_none()
-                && !self.transfers.match_picker(pick)
-                && !self.steam_list_picker_matches(pick)
-        }) {
-            self.pending_files = None;
         }
         Ok(())
     }
@@ -331,32 +320,10 @@ impl Core {
             .archives
             .exchange_picked(purpose, selection.filter(|_| ready));
         self.save_result(outputs)?;
-        if self.archive_visible(owner) {
-            self.go("home")?;
-        }
         if !ready {
             self.inform("游戏或文件操作状态已变化，请重新选择");
         }
         Ok(())
-    }
-
-    pub(super) fn cancel_storage_pickers(&mut self) -> Result<()> {
-        if self
-            .pending_files
-            .as_ref()
-            .and_then(|(pick, _)| *pick)
-            .is_some_and(|pick| {
-                pick.is_repair()
-                    || self.transfers.match_picker(pick)
-                    || self.archives.picker_owner(pick).is_some()
-            })
-        {
-            self.pending_files = None;
-        }
-        self.repair.cancel_pickers();
-        self.transfers.cancel_pickers();
-        let outcomes = self.archives.cancel_pickers();
-        self.save_result(outcomes)
     }
 
     fn exchange_protected(&self, g: &Record) -> Vec<PathBuf> {

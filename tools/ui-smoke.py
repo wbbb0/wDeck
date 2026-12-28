@@ -123,6 +123,8 @@ def client(app, role, tmp, *, standby=False, before_show=None):
             xd("windowmap", "--sync", win)
         xd("windowfocus","--sync",win)
         send(link,{"Activation":{"generation":1,"active":True,"visible":True,"task":role}})
+        if role == "files":
+            send(link, "OpenFiles")
         if role == "switcher" and not standby:
             switcher_motion(link, 1)
         yield link, win
@@ -408,6 +410,27 @@ def browse_applied(link):
     assert event == {"Pong":90}, event
 
 
+def file_request(link, ticket, purpose, path):
+    send(link, {"FileRequest": dict(request=ticket, purpose={"Pick": purpose}, path=path)})
+    opened = read(link)["command"]["FileTab"]["Opened"]
+    listing = read(link)["command"]["Browse"]
+    assert opened == dict(request=ticket, browser=listing["browser"]), opened
+    assert listing["path"] == path, listing
+    assert read(link)["command"] == {"FileTab": {"Current": dict(browser=listing["browser"])}}
+    return listing
+
+
+def finish_file_request(link, ticket, listing, selection=None, pending=False):
+    command = read(link)["command"]
+    assert command == {"FileTab": {"Finish": dict(request=ticket, browser=listing["browser"],
+                                                  serial=listing["serial"], selection=selection)}}, command
+    send(link, {"RetireFileRequest": ticket})
+    if pending:
+        assert read(link)["command"] == {"CancelBrowse": dict(browser=listing["browser"],
+                                                               serial=listing["serial"])}
+    assert read(link)["command"] == {"FileTab": {"Closed": dict(request=ticket, empty=False)}}
+
+
 def exercise_files(app, out, tmp, brand):
     with client(app, "files", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 文件管理"
@@ -491,13 +514,43 @@ def exercise_files(app, out, tmp, brand):
             request = read(link)["command"]["Browse"]
             assert request["path"] == f"/new/{generation}", request
             browse_reply(link, request)
-        send(link, {"Pick": dict(purpose="Root", path="/tmp")})
-        cancel = read(link)["command"]["Browse"]
-        send(link, {"Navigate":"close"})
-        assert read(link)["command"] == {"CancelBrowse":dict(browser=cancel["browser"],serial=cancel["serial"])}
-        assert read(link)["command"] == {"FinishFileTab":dict(
-            last=False,result={"Pick":dict(purpose="Root",selection=None)})}
+        cancel = file_request(link, 1, "Root", "/tmp")
+        send(link, {"Navigate": "close"})
+        finish_file_request(link, 1, cancel, pending=True)
         print("File tabs, location refresh, pending picker cancellation, and EXE scope passed")
+    with client(app, "files", tmp) as (link, _):
+        ordinary = []
+        for index in range(9):
+            if index:
+                send(link, {"Navigate": "new"})
+            listing = read(link)["command"]["Browse"]
+            ordinary.append(listing["browser"])
+            browse_reply(link, listing)
+        assert len(set(ordinary)) == 9
+        browse_applied(link)
+        first = file_request(link, 1, "Root", "/tmp")
+        second = file_request(link, 2, {"LocalDirectory": 53}, "/tmp")
+        assert first["browser"] != second["browser"]
+        send(link, {"FileRequest": dict(request=3, purpose={"Pick": "Root"}, path="/tmp")})
+        assert read(link)["command"] == {"FileTab": {"Busy": dict(request=3)}}
+        send(link, {"RetireFileRequest": 3})
+        assert read(link)["command"] == {"FileTab": {"Closed": dict(request=3, empty=False)}}
+        for generation, active in ((2, False), (3, True)):
+            send(link, {"Activation": dict(generation=generation, active=active, visible=active, task="files")})
+        browse_applied(link)
+        send(link, {"Navigate": "close"})
+        finish_file_request(link, 2, second, pending=True)
+        assert read(link)["command"] == {"FileTab": {"Current": dict(browser=first["browser"])}}
+        send(link, {"Navigate": "lb"})
+        assert read(link)["command"] == {"FileTab": {"Current": dict(browser=ordinary[-1])}}
+        send(link, {"Navigate": "rb"})
+        assert read(link)["command"] == {"FileTab": {"Current": dict(browser=first["browser"])}}
+        send(link, {"Navigate": "close"})
+        finish_file_request(link, 1, first, pending=True)
+        for _ in range(9):
+            send(link, {"Navigate": "close"})
+        assert read(link)["command"] == "Exit"
+        print("Nine ordinary tabs and two temporary tabs survived reverse completion and reactivation")
     with client(app, "files", tmp) as (link, win):
         link.settimeout(3)
         request=read(link)["command"]["Browse"]

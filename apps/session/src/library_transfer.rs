@@ -367,10 +367,8 @@ impl Transfers {
                 .is_some_and(|review| review.creates_category)
     }
 
-    pub(super) fn match_picker(&self, purpose: Pick) -> bool {
-        self.drafts
-            .values()
-            .any(|draft| draft.picker == Some(purpose))
+    pub(super) fn picker_matches(&self, install: Uuid, purpose: Pick) -> bool {
+        self.drafts.get(&install).is_some_and(|draft| draft.picker == Some(purpose))
     }
 
     pub(super) fn revoke_route(&mut self) {
@@ -379,18 +377,12 @@ impl Transfers {
         }
     }
 
-    pub(super) fn cancel_pickers(&mut self) {
-        for draft in self.drafts.values_mut() {
-            draft.picker = None;
-        }
-    }
-
-    fn retire_draft(&mut self, id: Uuid) -> Option<Pick> {
+    fn retire_draft(&mut self, id: Uuid) {
         self.decisions.remove(&id);
         if let Some(review) = self.reviewing.as_ref().filter(|r| r.install == id) {
             review.cancel.cancel();
         }
-        self.drafts.remove(&id).and_then(|draft| draft.picker)
+        self.drafts.remove(&id);
     }
 
     fn load_leftovers(&mut self, db: &rusqlite::Connection, id: Uuid) -> Result<()> {
@@ -1017,14 +1009,13 @@ impl Core {
                     return Ok(());
                 }
                 self.transfers.serial = self.transfers.serial.wrapping_add(1).max(1);
-                let purpose = Pick::LocalDirectory(FIRST_PICK | self.transfers.serial);
                 let draft = self.transfers.drafts.get_mut(&id).unwrap();
+                let purpose = draft.picker.unwrap_or(Pick::LocalDirectory(FIRST_PICK | self.transfers.serial));
                 draft.picker = Some(purpose);
                 draft.review = None;
                 draft.category_approval = None;
-                self.pending_files =
-                    Some((Some(purpose), draft.target.clone().unwrap_or_default()));
-                return self.go("files");
+                let path = draft.target.clone().unwrap_or_default();
+                return self.request_file_pick(Role::Home, file_requests::Step::Transfer { install: id, purpose }, path);
             }
             "transfer-change" => {
                 if let Some(draft) = self.transfers.drafts.get_mut(&id) {
@@ -1082,15 +1073,7 @@ impl Core {
 
     pub(super) fn release_transfer(&mut self, id: Uuid) {
         self.transfers.visible_leftovers.remove(&id);
-        if let Some(picker) = self.transfers.retire_draft(id) {
-            if self
-                .pending_files
-                .as_ref()
-                .is_some_and(|(pick, _)| *pick == Some(picker))
-            {
-                self.pending_files = None;
-            }
-        }
+        self.transfers.retire_draft(id);
     }
 
     pub(super) fn transfer_back(&mut self) -> Result<()> {
@@ -1105,14 +1088,12 @@ impl Core {
 
     pub(super) fn transfer_selected(
         &mut self,
+        id: Uuid,
         purpose: Pick,
         picked: Option<PickedPath>,
     ) -> Result<bool> {
-        let Some((&id, draft)) = self
-            .transfers
-            .drafts
-            .iter_mut()
-            .find(|(_, draft)| draft.picker == Some(purpose))
+        let Some(draft) = self.transfers.drafts.get_mut(&id)
+            .filter(|draft| draft.picker == Some(purpose))
         else {
             return Ok(false);
         };
@@ -1122,10 +1103,7 @@ impl Core {
             draft.error = "";
             draft.category_approval = None;
         }
-        if self.pages.view(Role::Home) == Some(View::LibraryTransfer(id)) {
-            self.render_page(Role::Home)?;
-            self.go("home")?;
-        }
+        self.refresh_transfer(id)?;
         Ok(true)
     }
 

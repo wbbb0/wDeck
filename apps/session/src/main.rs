@@ -8,6 +8,7 @@ mod catalog;
 mod clients;
 mod db;
 mod disk;
+mod file_requests;
 mod file_tasks;
 mod focus;
 mod gamepads;
@@ -440,7 +441,7 @@ struct Core {
     pending_backups: HashSet<String>,
     activity: activity::History,
     steam_roots: Vec<PathBuf>,
-    pending_files: Option<(Option<Pick>, PathBuf)>,
+    file_requests: file_requests::Requests,
     notice: Option<wdeck_input::Notice>,
     deferred_toast: Option<Toast>,
     volume_indicator: audio::Indicator,
@@ -619,7 +620,7 @@ impl Core {
             steam_roots,
             pending_backups: HashSet::new(),
             activity: Default::default(),
-            pending_files: None,
+            file_requests: Default::default(),
             repair: repair::State::default(),
             notice: None,
             deferred_toast: None,
@@ -717,6 +718,7 @@ impl Core {
         self.idle_tick()?;
         self.refresh_game_input()?;
         self.release_unused_importer();
+        self.file_request_tick()?;
         for (role, epoch) in self.ui.slow() {
             self.lost(role, epoch)?;
         }

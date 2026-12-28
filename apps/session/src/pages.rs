@@ -368,7 +368,6 @@ pub(super) struct Pages {
     sidebar_settings: Option<(u64, sidebar_settings::Destination)>,
     retained_home_device: bool,
     device_cursor: Option<(u64, String)>,
-    pub(super) root_picker: bool,
     pub(super) archive: Option<wdeck_archive_ui::ViewRef>,
 }
 
@@ -425,6 +424,10 @@ impl Pages {
             Some(View::Shelf(ShelfTab::System))
         )
     }
+    pub(super) fn contains_view(&self, role: Role, view: &View) -> bool {
+        self.stacks.get(&role).is_some_and(|stack| stack.contains(view))
+    }
+
     pub(super) fn view(&self, r: Role) -> Option<View> {
         self.stacks.get(&r)?.last().cloned()
     }
@@ -706,19 +709,11 @@ impl Core {
     }
     fn release_tool_view(&mut self, view: View) {
         match view {
+            View::SteamList => self.steam_list_leave(),
             View::Repair(id) => self.release_repair(id),
             View::LibraryTransfer(id) => self.release_transfer(id),
             View::Saves(id) => {
                 if let Ok(install) = uuid::Uuid::parse_str(&id) {
-                    if self
-                        .pending_files
-                        .as_ref()
-                        .and_then(|(pick, _)| *pick)
-                        .and_then(|pick| self.archives.picker_owner(pick))
-                        .is_some_and(|owner| owner.install == install)
-                    {
-                        self.pending_files = None;
-                    }
                     self.archives.close_view(install);
                     if self
                         .pages
@@ -734,6 +729,7 @@ impl Core {
     }
 
     pub(super) fn forget_page_client(&mut self, role: Role) {
+        self.withdraw_file_client(role);
         if role == Role::Home {
             self.transfers.revoke_route();
             for view in self.pages.stacks.remove(&role).unwrap_or_default() {
@@ -745,9 +741,6 @@ impl Core {
 
     fn clear(&mut self, r: Role) {
         if r == Role::Home {
-            if self.pages.view(r) == Some(View::SteamList) {
-                self.steam_list_leave();
-            }
             self.disk.leave();
             self.pages.retained_home_device = false;
         }
@@ -762,7 +755,7 @@ impl Core {
         let added = stack.last() != Some(&view);
         let reuse = matches!(
             view,
-            View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_)
+            View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_) | View::SteamList
         )
         .then(|| stack.iter().position(|entry| entry == &view))
         .flatten();
@@ -829,13 +822,11 @@ impl Core {
         if removed == Some(View::Disk(disk::Screen::Overview)) {
             self.disk.leave();
         }
-        if removed == Some(View::SteamList) {
-            self.steam_list_leave();
-        }
         if removed == Some(View::Proxy) && self.pages.proxy.idle() {
             self.pages.proxy = proxy::State::default();
         }
         if let Some(view) = removed {
+            self.withdraw_file_view(role, &view);
             if role == Role::Home {
                 self.transfers.revoke_route();
             }
@@ -871,7 +862,6 @@ impl Core {
             None => match role {
                 Role::Shell | Role::Switcher => self.return_from_layer(),
                 Role::Files | Role::Import => {
-                    self.pages.root_picker = false;
                     self.go("home")
                 }
                 _ => Ok(()),
@@ -896,10 +886,7 @@ impl Core {
                 self.import_result(out, true)
             }
             Route::Layouts => self.push(r, View::Layout(None)),
-            Route::Files(path) => {
-                self.pending_files = path.map(|p| (None, p));
-                self.open_task("files")
-            }
+            Route::Files(path) => self.open_files(path),
             Route::Updates => self.push(r, View::Updates(updater::Screen::Hub)),
             Route::System => self.push(r, View::System(SettingsCategory::Network)),
             Route::Storage => self.push(r, View::Storage),
@@ -1856,9 +1843,10 @@ impl Core {
             self.ui.emit(role, Event::LocationsChanged);
         }
         self.library();
-        self.pages.root_picker = false;
-        self.render_page(Role::Home)?;
-        self.go("home")
+        if self.pages.view(Role::Home) == Some(View::Storage) {
+            self.render_page(Role::Home)?;
+        }
+        Ok(())
     }
 }
 #[cfg(test)]

@@ -269,11 +269,11 @@ impl Core {
             }),
         );
         // Preserve open editors and their outstanding requests across a handoff.
-        let retained = self.pages.stacks.get(&Role::Home).is_some_and(|stack| {
+        let retained = self.file_requests.pending_for(Role::Home) || self.pages.stacks.get(&Role::Home).is_some_and(|stack| {
             stack.iter().any(|view| {
                 matches!(
                     view,
-                    View::Repair(_) | View::Saves(_) | View::LibraryTransfer(_)
+                    View::Repair(_) | View::Saves(_) | View::LibraryTransfer(_) | View::SteamList
                 )
             })
         });
@@ -304,10 +304,6 @@ impl Core {
         self.clear(role);
         if self.pages.layout == Some(role) {
             self.leave_layouts()?;
-        }
-        self.pages.root_picker = false;
-        if matches!(self.pending_files, Some((Some(Pick::Root), _))) {
-            self.pending_files = None;
         }
         Ok(())
     }

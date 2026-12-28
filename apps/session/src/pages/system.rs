@@ -667,10 +667,8 @@ impl Core {
                 self.apply_theme(theme)?;
             }
             (View::Storage, "root") => {
-                self.pages.root_picker = true;
-                self.pending_files =
-                    Some((Some(Pick::Root), db::library_root(&self.db, &self.paths)?));
-                return self.go("files");
+                let path = db::library_root(&self.db, &self.paths)?;
+                return self.request_file_pick(r, crate::file_requests::Step::Root, path);
             }
             (View::Storage, "game-pause") => {
                 self.set_pause_default(if value.parse()? {

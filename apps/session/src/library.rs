@@ -532,10 +532,9 @@ impl Core {
     pub(super) fn retire_files(&mut self) -> Result<()> {
         // Revoke this provider's outstanding choices at logical close. The
         // delayed window teardown must not cancel any later request.
-        self.cancel_storage_pickers()?;
+        self.close_file_provider()?;
         self.monitor.motion.forget_anchor("files");
         self.focus.forget("files");
-        self.pending_files = None;
         self.network.forget_ui(Role::Files);
         self.remove_after.insert(Role::Files);
         Ok(())
@@ -1730,8 +1729,7 @@ impl Core {
                     if self.archive_visible(owner)
                         && self.archives.picker_owner(purpose) == Some(owner)
                     {
-                        self.pending_files = Some((Some(purpose), PathBuf::new()));
-                        self.go("files")?;
+                        self.request_file_pick(Role::Home, file_requests::Step::Archive { view: owner, purpose }, PathBuf::new())?;
                     }
                 }
             }

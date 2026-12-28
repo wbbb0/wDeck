@@ -179,10 +179,16 @@ impl Browser {
         let bookmark = self.bookmark().or_else(|| self.restoring.clone());
         c.send(self.request(0, 0, bookmark));
     }
-    fn request(&mut self, snapshot: u64, start: usize, bookmark: Option<Bookmark>) -> Command {
+    /// Reserve the same ID used for listing reads before binding a delegated tab.
+    pub fn ensure_id(&mut self) -> u64 {
         if self.id == 0 {
             self.id = SERIAL.fetch_add(1, Ordering::Relaxed);
         }
+        self.id
+    }
+
+    fn request(&mut self, snapshot: u64, start: usize, bookmark: Option<Bookmark>) -> Command {
+        self.ensure_id();
         self.serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         self.inspection = None;
         self.loading = true;

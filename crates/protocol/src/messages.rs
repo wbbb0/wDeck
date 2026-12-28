@@ -8,14 +8,31 @@ pub struct Request {
     pub seq: u64,
     pub command: Command,
 }
-/// Return to the caller and retire the last picker in the same focus epoch.
-#[derive(Clone, Serialize, Deserialize)]
-pub enum FileTabResult {
-    Pick {
-        purpose: Pick,
-        selection: Option<PickedPath>,
-    },
-    CancelConnection,
+/// Ordinary tabs and delegated work have independent capacity.
+pub const FILE_TABS: usize = 9;
+pub const FILE_REQUESTS: usize = 2;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FilePurpose {
+    Pick(Pick),
+    Network(u64),
+}
+
+/// A picker can only identify an object on its last delivered local page.
+/// The path, object identity and operation are resolved by Session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FileChoice {
+    Current,
+    Row(usize),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FileTabCommand {
+    Opened { request: u64, browser: u64 },
+    Busy { request: u64 },
+    Current { browser: Option<u64> },
+    Finish { request: u64, browser: u64, serial: u64, selection: Option<FileChoice> },
+    Closed { request: u64, empty: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -146,10 +163,7 @@ pub enum Command {
         #[serde(flatten)]
         selection: PickedPath,
     },
-    FinishFileTab {
-        last: bool,
-        result: FileTabResult,
-    },
+    FileTab(FileTabCommand),
     Shelf {
         tab: ShelfTab,
     },
@@ -392,6 +406,9 @@ pub enum Event {
         tab: ShelfTab,
     },
     OpenPath(PathBuf),
+    OpenFiles,
+    FileRequest { request: u64, purpose: FilePurpose, path: PathBuf },
+    RetireFileRequest(u64),
     LocationsChanged,
     Toast(Option<Toast>),
     VolumeIndicator(Option<VolumeIndicator>),

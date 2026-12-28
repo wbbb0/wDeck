@@ -925,8 +925,15 @@ impl Core {
         self.trace("output-stopped");
         self.capture_departure_preview();
         if let Some((role, _, _, _)) = self.waiting.clone() {
-            self.ui
-                .start(&self.paths.bin, role, &self.theme, &self.status)?;
+            if let Err(error) = self.ui.start(&self.paths.bin, role, &self.theme, &self.status) {
+                if role != Role::Files {
+                    return Err(error);
+                }
+                self.waiting = None;
+                self.close_file_provider()?;
+                self.inform("文件管理启动失败，请重新选择");
+                return self.go("home");
+            }
             if role == Role::Home {
                 self.library();
             }
@@ -1589,6 +1596,9 @@ impl Core {
     }
     pub(super) fn retire_client(&mut self, role: Role) {
         debug_assert!(matches!(role, Role::Import | Role::Files));
+        if role == Role::Import {
+            self.withdraw_file_client(role);
+        }
         if let Some(epoch) = self.ui.epoch(role) {
             self.workers.retire_browser(role, epoch);
         }
@@ -1744,16 +1754,7 @@ impl Core {
                 self.ui
                     .emit(Role::Files, Event::FileAction(FileActionEvent::Available));
                 self.network_add_page();
-                if let Some((pick, path)) = self.pending_files.take() {
-                    self.ui.emit(
-                        Role::Files,
-                        if let Some(purpose) = pick {
-                            Event::Pick { purpose, path }
-                        } else {
-                            Event::OpenPath(path)
-                        },
-                    );
-                }
+                self.show_file_requests();
             }
             Some(Role::Shell) if expanding => {
                 self.ui.emit(Role::Shell, Event::Toast(None));
@@ -1836,11 +1837,14 @@ impl Core {
         if matches!(role, Role::Import | Role::Files) {
             self.workers.retire_browser(role, epoch);
         }
+        if role == Role::Import {
+            self.withdraw_file_client(role);
+        }
         if role == Role::Home {
             self.forget_page_client(role);
             self.exchange_focus_to(None)?;
         } else if role == Role::Files {
-            self.cancel_storage_pickers()?;
+            self.close_file_provider()?;
         }
         let intended = self.intended_scene().cloned();
         let owns_input = intended.as_ref().and_then(Scene::active_host) == Some(role);

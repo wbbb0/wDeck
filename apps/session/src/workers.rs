@@ -54,6 +54,7 @@ impl SystemAction {
 }
 
 pub enum Work {
+    VerifyFile(u64, Box<crate::file_requests::Check>),
     Memory(crate::resources::Sample),
     Startup(Option<bool>),
     QuickToggle {
@@ -143,6 +144,7 @@ pub(super) enum QuickReadback {
 }
 
 pub enum Update {
+    VerifiedFile(u64, Option<PickedPath>),
     AudioReset(String),
     Memory(u64, Vec<TaskMemory>),
     Startup(crate::startup::Readback),
@@ -150,7 +152,7 @@ pub enum Update {
         role: Role,
         page: Listing,
         epoch: u64,
-        file_action: Option<directory::FileActionPage>,
+        proof: Option<directory::PageProof>,
     },
     Catalog(
         Option<SteamCatalog>,
@@ -417,6 +419,7 @@ impl Workers {
             for job in jobs {
                 let ev = match job {
                     Work::Memory(sample) => Update::Memory(sample.generation, sample.read()),
+                    Work::VerifyFile(request, check) => Update::VerifiedFile(request, check.verify()),
                     Work::Scan | Work::ManualScan => {
                         let user = matches!(job, Work::ManualScan);
                         let mut steam = wdeck_launcher::steam_root_discovery();
@@ -498,6 +501,7 @@ impl Workers {
             Work::SleepMain { .. } | Work::WakeMain => &self.main,
             Work::SleepBottom | Work::WakeBottom { .. } => &self.bottom,
             Work::Memory(_)
+            | Work::VerifyFile(..)
             | Work::Scan
             | Work::ManualScan
             | Work::RuntimeCheck(..)
@@ -515,10 +519,10 @@ impl Workers {
         epoch: u64,
         request: BrowseRequest,
         root: PathBuf,
-        file_action: bool,
+        usage: directory::BrowseUse,
     ) -> bool {
         self.directories
-            .visit(role, epoch, request, root, file_action)
+            .visit(role, epoch, request, root, usage)
     }
 
     pub fn cancel_browse(&self, role: Role, epoch: u64, browser: u64, serial: u64) {

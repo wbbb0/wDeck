@@ -216,6 +216,9 @@ impl Action {
                     | Event::Browse(_)
                     | Event::Pick { .. }
                     | Event::OpenPath(_)
+                    | Event::OpenFiles
+                    | Event::FileRequest { .. }
+                    | Event::RetireFileRequest(_)
                     | Event::LocationsChanged
             ),
             Self::Render => false,
@@ -1039,6 +1042,9 @@ impl Runtime {
                 Event::Tabs { .. }
                 | Event::HomeTab(_)
                 | Event::OpenPath(_)
+                | Event::OpenFiles
+                | Event::FileRequest { .. }
+                | Event::RetireFileRequest(_)
                 | Event::Pick { .. }
                 | Event::Network(
                     NetworkEvent::Result { .. }

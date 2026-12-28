@@ -1,4 +1,4 @@
-import {Palette,Glyph,Label,Line,SheetData,Hint,ShelfItem,MotionPhase,LaunchBounds} from "theme.slint";
+import {Curves, Palette,Glyph,Label,Line,SheetData,Hint,ShelfItem,MotionPhase,LaunchBounds} from "theme.slint";
 import {FocusRing} from "focus.slint";
 import {Footer} from "chrome.slint";
 import {Sheet} from "sheet.slint";
@@ -129,7 +129,7 @@ export component Sidebar inherits Rectangle {
         property <bool> expanded:root.data.style=="controldetail";
         property <SheetData> grid:expanded ? root.previous-control : root.data;
         property <float> amount:expanded ? 1 : 0;
-        animate amount {duration:panel.grid.style=="controlcenter" ? Palette.smooth : 0ms;easing:ease-out;}
+        animate amount {duration:panel.grid.style=="controlcenter" ? Palette.smooth : 0ms;easing:Curves.surface;}
         property <bool> collapsing:!panel.expanded && panel.amount>0 && root.previous-control.style=="controldetail";
         // Moving cards stay out of the pointer route. Controller navigation
         // can still reverse the motion.
@@ -167,7 +167,8 @@ export component Sidebar inherits Rectangle {
             width:root.on-rail ? power-button.width + 2*self.margin : content.focus-width;
             height:root.on-rail ? power-button.height + 2*self.margin : content.focus-height;
             radius:root.on-rail ? 14*Palette.u : content.focus-radius;
-            direct:!root.on-rail && !root.data.ease;
+            // The expanding sheet already supplies animated bounds.
+            direct:!root.on-rail && (!root.data.ease || (panel.expanded && panel.amount<1));
         }
         if !root.modal && root.actions-height>0px : Footer {
             x:rail.width;width:parent.width - self.x;height:root.actions-height;y:parent.height - self.height;
@@ -291,12 +292,13 @@ export component Switcher inherits Rectangle {
         Label {visible:root.data.total==0;opacity:root.cards-opacity;
             y:root.shift;width:root.width;height:parent.height;horizontal-alignment:center;
             font-size:19*Palette.u;text:"暂无运行中的应用";}
+        // Keep entry motion outside the ring's own navigation animation.
         track:=ScrollViewport {
-            width:parent.width;height:parent.height;top:root.data.scroll*root.line;direct:true;
+            width:parent.width;height:parent.height;top:root.data.scroll*root.line - root.shift;direct:true;
             for task[i] in root.data.lines : Rectangle {
                 property <bool> show-status:task.kind=="task-paused" || task.kind=="task-ending";
                 x:32*Palette.u + mod(i + root.data.offset,3)*root.pitch;
-                y:TaskGrid.card-top + floor((i + root.data.offset)/3)*root.line + root.shift;
+                y:TaskGrid.card-top + floor((i + root.data.offset)/3)*root.line;
                 width:root.card-width; height:root.art-height + 34*Palette.u;
                 opacity:root.cards-opacity;
                 accessible-role:button;accessible-label:self.show-status ? task.title + " · " + task.note : task.title;
@@ -333,7 +335,7 @@ export component Switcher inherits Rectangle {
             }
             if root.focus-active && root.data.total>0 : FocusRing {
                 x:28*Palette.u + mod(root.data.focus,3)*root.pitch;
-                y:2*Palette.u + floor(root.data.focus/3)*root.line + root.shift;
+                y:2*Palette.u + floor(root.data.focus/3)*root.line;
                 width:root.card-width + 8*Palette.u;height:root.art-height + 42*Palette.u;
                 radius:18*Palette.u;direct:surface.dragged || !root.data.ease;
                 opacity:root.home-entry ? root.cards-opacity : root.motion-mode==MotionPhase.enter ? root.entry : 1;
@@ -343,7 +345,7 @@ export component Switcher inherits Rectangle {
             enabled:root.interactive;input-context:root.input-context;
             surface:"switcher";
             property <length> hit-x:self.mouse-x - 32*Palette.u;
-            property <length> hit-y:self.mouse-y + track.offset-y - TaskGrid.card-top - root.shift;
+            property <length> hit-y:self.mouse-y + track.offset-y - TaskGrid.card-top;
             property <int> card-column:floor(self.hit-x/root.pitch);
             property <int> card-row:floor(self.hit-y/root.line);
             property <int> index:self.card-row*3 + self.card-column - root.data.offset;

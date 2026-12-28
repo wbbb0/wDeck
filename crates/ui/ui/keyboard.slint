@@ -1,4 +1,4 @@
-import {Palette,Label} from "theme.slint";
+import {Curves, Palette,Label} from "theme.slint";
 
 // A local keyboard and the HUD on another host follow the same geometry.
 // Only the two endpoints cross IPC. This component neither draws nor receives input.
@@ -11,12 +11,12 @@ export component KeyboardMotion inherits Rectangle {
     out property <float> progress: shown ? 1 : 0;
     animate progress {
         duration: Palette.reduced ? 0ms : root.shown ? 175ms : 125ms;
-        easing: cubic-bezier(0.2,0.78,0.23,1);
+        easing: Curves.surface;
     }
     out property <float> dock: top ? 1 : 0;
     animate dock {
         duration: Palette.reduced || root.progress<=0 ? 0ms : 195ms;
-        easing: cubic-bezier(0.22,0.75,0.22,1);
+        easing: Curves.surface;
     }
     out property <length> position: (screen-height - panel-height)*(1 - dock)
         + panel-height*(1 - progress)*(1 - 2*dock);

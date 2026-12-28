@@ -1,4 +1,4 @@
-import { Palette, Label } from "theme.slint";
+import { Curves, Palette, Label } from "theme.slint";
 import { CaseColors } from "device-cases.slint";
 
 export struct MapKey {
@@ -112,7 +112,7 @@ export component PhysicalKey inherits Rectangle {
         border-width: root.key.locked || root.size < 16 * Palette.u ? CaseColors.thin : CaseColors.stroke;
         border-color: root.line;
         background: root.cap;
-        animate border-color { duration: Palette.reduced ? 0ms : 80ms; }
+        animate border-color { duration: Palette.reduced ? 0ms : 80ms; easing: Curves.fade; }
     }
     if root.key.shape == "power" : Rectangle {
         width: root.size * 0.5;
@@ -137,7 +137,7 @@ export component PhysicalKey inherits Rectangle {
         font-weight: 650;
         horizontal-alignment: center;
         color: root.key.selected ? Palette.on-accent : root.key.locked ? Palette.low : Palette.ink;
-        animate color { duration: Palette.reduced ? 0ms : 80ms; }
+        animate color { duration: Palette.reduced ? 0ms : 80ms; easing: Curves.fade; }
     }
     input := MapTap {
         context: root.context;

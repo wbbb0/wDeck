@@ -1,6 +1,6 @@
 import { EditorTabs } from "editor-tabs.slint";
 import { SourceRail, SearchHeading, MetadataValue, ArtworkCard, PreviewGame, PreviewValue } from "metadata.slint";
-import {Palette,Label,Glyph,Line,SheetData,HintTone,Hint,ButtonPrompt} from "theme.slint";
+import {Curves, Palette,Label,Glyph,Line,SheetData,HintTone,Hint,ButtonPrompt} from "theme.slint";
 
 import {FocusRing} from "focus.slint";
 import {ScrollViewport, ScrollSurface} from "scroll.slint";
@@ -60,7 +60,7 @@ component Toggle inherits Rectangle {
     Rectangle { x:root.checked ? root.width - self.width - 3*Palette.u : 3*Palette.u; y:3*Palette.u;
         width:parent.height - 6*Palette.u;height:self.width;border-radius:self.width/2;
         background:root.checked ? Palette.on-accent : Palette.paper;
-        animate x {duration:Palette.fast;easing:ease-out;}
+        animate x {duration:Palette.fast;easing:Curves.navigation;}
     }
 }
 
@@ -253,7 +253,6 @@ component ControlCard inherits Rectangle {
     property <color> ink:data.on ? Palette.on-accent : Palette.ink;
     property <length> arrow:data.details ? 35*Palette.u : 0px;
     background:data.on ? Palette.accent : area.has-hover ? Palette.pick : Palette.raised;
-    border-radius:12*Palette.u;
     opacity:area.pressed ? 0.8 : 1;
     accessible-role:button;
     accessible-label:data.title + " " + data.value + " " + data.note;
@@ -364,7 +363,12 @@ export component Sheet inherits Rectangle {
     out property <length> focus-y:canvas.y + (header-focus ? pad - outset : viewport.y + ring-top - data.scroll*Palette.u);
     out property <length> focus-width:(data.binding ? target.width*Palette.u : cell - gap) + 2*outset;
     out property <length> focus-height:(header-focus ? data.fixed - data.pad : target.height>0 ? target.height : data.row-height)*Palette.u + 2*outset;
-    out property <length> focus-radius:(data.binding ? 12 : feed ? 15 : compact ? 13 : tile ? 20 : 16)*Palette.u;
+    private property <length> control-card-radius:12*Palette.u;
+    pure function is-control-card(kind:string) -> bool {
+        return self.control-center && kind!="range";
+    }
+    out property <length> focus-radius:header-focus || is-control-card(target.kind)
+        ? control-card-radius + outset : (data.binding ? 12 : feed ? 15 : compact ? 13 : tile ? 20 : 16)*Palette.u;
     in property <bool> compact;
     in property <bool> dropdown;
     in property <string> scroll-surface:"sheet";
@@ -433,6 +437,7 @@ export component Sheet inherits Rectangle {
             click(key)=>{root.click(key);}wheel(dy)=>{root.wheel(dy);}
         }
         if root.expanded : ControlCard {
+            border-radius:root.control-card-radius;
             x:root.pad;y:root.pad;width:parent.width - 2*self.x;height:root.data.fixed*Palette.u - self.y;
             data:root.data.control-header;expansion:root.expansion;
             interactive:root.interactive;input-context:root.input-context;
@@ -528,7 +533,8 @@ export component Sheet inherits Rectangle {
                                 pan(phase,dy)=>{root.pan(phase,dy);} wheel(amount)=>{root.wheel(amount);}
                                 click(key)=>{root.click(key);}
                             }
-                            if root.control-center && entry.kind!="range" : ControlCard {
+                            if root.is-control-card(entry.kind) : ControlCard {
+                                border-radius:root.control-card-radius;
                                 width:parent.width;height:parent.height;data:entry;
                                 interactive:root.interactive;input-context:root.input-context;
                                 pan(phase,dy)=>{root.pan(phase,dy);} wheel(amount)=>{root.wheel(amount);}
@@ -569,7 +575,7 @@ export component Sheet inherits Rectangle {
                                 click(key)=>{root.click(key);}
                                 pan(phase,dy)=>{root.pan(phase,dy);}wheel(dy)=>{root.wheel(dy);}
                             }
-                            if !search && !metadata && !picture && !preview && !root.data.binding && !notice && (!root.control-center || entry.kind=="range") : ItemRow {
+                            if !search && !metadata && !picture && !preview && !root.data.binding && !notice && !root.is-control-card(entry.kind) : ItemRow {
                                 width:parent.width;height:parent.height;
                                 interactive:root.interactive;input-context:root.input-context;
                                 data:entry; selected:root.focus-active && i + root.data.offset==root.data.focus;

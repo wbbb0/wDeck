@@ -1,4 +1,4 @@
-import {Palette, Label, Glyph, SheetData, Line} from "theme.slint";
+import {Curves, Palette, Label, Glyph, SheetData, Line} from "theme.slint";
 import {ScrollSurface} from "scroll.slint";
 
 component ListRow inherits Rectangle {
@@ -101,7 +101,7 @@ export component OrderedList inherits Rectangle {
             visible:entry.id!="";
             opacity:self.ghost ? 0 : 1;
             x:entry.left*Palette.u; y:entry.top*Palette.u;width:root.column-width;height:root.pitch - 6*Palette.u;
-            animate x,y {duration:self.ghost || !entry.animate-row ? 0ms : Palette.fast; easing:cubic-bezier(0.2,0.77,0.14,1);}
+            animate x,y {duration:self.ghost || !entry.animate-row ? 0ms : Palette.fast; easing:Curves.navigation;}
         }
         if root.data.order.ghost>=0 : ListRow {
             item:root.data.lines[root.data.order.ghost];holding:true;handle:root.handle;

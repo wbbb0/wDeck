@@ -5,7 +5,11 @@ use slint::platform::{
     Platform, PointerEventButton, WindowAdapter, WindowEvent,
 };
 use slint::{ComponentHandle, Image, LogicalPosition, Rgb8Pixel, SharedPixelBuffer};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 use wdeck_ui::game_grid::GameGrid;
 
 slint::slint! {
@@ -27,20 +31,75 @@ slint::slint! {
         public pure function card-left() -> float {return grid.entry(1,false).x/Palette.u;}
         public pure function card-top() -> float {return grid.entry(1,false).y/Palette.u;}
     }
+
+    export component RingHost inherits Window {
+        width:160px;height:200px;background:black;
+        in property <bool> pill;
+        in property <bool> reduced;
+        init => { Palette.u=1px; }
+        changed reduced => { Palette.reduced = self.reduced; }
+        GameGrid {
+            count:1;columns:1;focus-active:true;
+            focus-target:{
+                x:4px,y:4px,width:root.pill ? 144px : 120px,
+                height:root.pill ? 52px : 180px,pill:root.pill,
+                shift-x:0px,shift-y:0px,
+            };
+        }
+    }
 }
 
-struct Headless(Rc<MinimalSoftwareWindow>);
+struct Headless(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>);
 
 impl Platform for Headless {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         Ok(self.0.clone())
     }
+
+    fn duration_since_start(&self) -> Duration {
+        self.1.get()
+    }
+}
+
+#[test]
+fn featured_ring_finishes_rounding_with_its_resize() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    let clock = Rc::new(Cell::default());
+    slint::platform::set_platform(Box::new(Headless(window.clone(), clock.clone()))).unwrap();
+    let host = RingHost::new().unwrap();
+    host.window().set_size(slint::PhysicalSize::new(160, 200));
+    host.show().unwrap();
+    let mut frame = vec![Rgb8Pixel::default(); 160 * 200];
+    let mut paint = |ms| {
+        clock.set(Duration::from_millis(ms));
+        slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut frame, 160);
+        });
+        frame.clone()
+    };
+    let card = paint(0);
+    host.set_pill(true);
+    paint(0);
+    let middle = paint(48);
+    paint(96);
+    let pill = paint(145);
+    assert!(card != middle && middle != pill && card != pill);
+    // The straight edges have stopped. No corner pixels should move afterwards.
+    assert!(pill == paint(320), "the corner radius trailed the height");
+    host.set_pill(false);
+    paint(320);
+    paint(368);
+    assert!(card == paint(465));
+    host.set_reduced(true);
+    host.set_pill(true);
+    assert!(pill == paint(465));
 }
 
 #[test]
 fn scrolled_card_and_gesture_share_the_content_origin() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-    slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
+    slint::platform::set_platform(Box::new(Headless(window.clone(), Rc::default()))).unwrap();
     let host = OffsetHost::new().unwrap();
     host.window().set_size(slint::PhysicalSize::new(1100, 600));
     let marker = Rgb8Pixel::new(247, 37, 17);

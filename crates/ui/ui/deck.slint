@@ -11,7 +11,7 @@ import {AppGrid} from "appgrid.slint";
 import {OrderedList} from "ordered-list.slint";
 import {EditorTabs} from "editor-tabs.slint";
 import {Sheet,Document} from "sheet.slint";
-import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
+import {Curves, Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar, KeyboardMotion} from "keyboard.slint";
 export {WordBar}
 import {Sidebar,Switcher,TaskArt,HomeTaskArt,ReaderCard} from "layers.slint";
@@ -80,7 +80,7 @@ export component Deck inherits Window {
     animate launch-progress {
         duration: Palette.reduced || root.launch-resetting ? 0ms : !root.launch-open ? 180ms
             : root.launch-origin.visible ? 280ms : 180ms;
-        easing:cubic-bezier(0.28,0.66,0.25,1);
+        easing:Curves.surface;
     }
     out property <bool> launch-visible:role=="home" && active && launch-present && (launch-open || launch-progress>0);
     private property <float> home-chrome:launch-visible ? 1-launch-progress : 1;
@@ -90,18 +90,18 @@ export component Deck inherits Window {
         duration: Palette.reduced ? 0ms : !root.motion-entered
             ? (root.closing && root.motion-mode==MotionPhase.enter ? 150ms : 0ms)
             : root.anchor-card.id=="" ? 200ms : 250ms;
-        easing:ease-out;
+        easing:Curves.surface;
     }
     out property <float> layer-progress: active && !closing ? 1 : 0;
     animate layer-progress {
         duration: !root.active || Palette.reduced || root.role!="switcher" ? 0ms
             : root.closing ? 190ms : 215ms;
-        easing: cubic-bezier(0.2,0.78,0.23,1);
+        easing: Curves.surface;
     }
     out property <float> sidebar-progress:sidebar-view && active && !closing ? 1 : 0;
     animate sidebar-progress {
         duration:!root.active || !root.sidebar-view || Palette.reduced ? 0ms : root.closing ? 150ms : 195ms;
-        easing:cubic-bezier(0.2,0.78,0.23,1);
+        easing:Curves.surface;
     }
     private property <bool> resume-from-home:role=="switcher" && motion-mode==MotionPhase.expand-from-home;
     out property <bool> returning-task:(motion-mode==MotionPhase.shrink-home || resume-from-home) && motion-reversing && closing;
@@ -113,7 +113,7 @@ export component Deck inherits Window {
             : root.motion-reversing ? 150ms
             : root.motion-mode==MotionPhase.reveal-home ? 180ms : root.motion-mode==MotionPhase.shrink-home ? 240ms
             : root.motion-mode==MotionPhase.expand-from-home ? 240ms : root.motion-mode==MotionPhase.slide ? 200ms : 250ms;
-        easing:cubic-bezier(0.2,0.78,0.23,1);
+        easing:Curves.surface;
     }
     out property <bool> exit-painted:closing && (motion-mode==MotionPhase.hold-task ? true : returning-task ? slide-progress<=0
         : motion-mode==MotionPhase.enter ? enter-progress<=0 : launch-handoff ? !launch-present || launch-progress>=1
@@ -154,7 +154,7 @@ export component Deck inherits Window {
     animate dialog-progress {
         duration: !root.active || Palette.reduced || root.restart-dialog ? 0ms : root.modal
             ? (root.dialog-data.style == "menu" ? 150ms : 120ms) : 95ms;
-        easing:cubic-bezier(0.2,0.78,0.23,1);
+        easing:Curves.surface;
     }
     private property <bool> live-dialog: modal && active && !motion-busy && !editing;
     in property <bool> backed-dialog;

@@ -31,6 +31,14 @@ export global Palette {
     out property <length> notice-height:86*self.u;
 }
 
+// Navigation responds immediately. Larger surfaces build speed briefly,
+// while cross-fades start and end at rest. All three stop at the target.
+export global Curves {
+    out property <easing> navigation: cubic-bezier(0.22, 0.65, 0.25, 1);
+    out property <easing> surface: cubic-bezier(0.2, 0.1, 0.1, 1);
+    out property <easing> fade: cubic-bezier(0.32, 0, 0.24, 1);
+}
+
 export enum MotionPhase { idle, enter, hold-task, reveal-home, shrink-home, expand-from-home, expand-task, slide, launch-waiting }
 export enum HomeEntry { applications, featured, library, favorites }
 export struct EntryBounds { x: length, y: length, width: length, height: length, visible: bool, }

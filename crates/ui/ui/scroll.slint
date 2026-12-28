@@ -1,4 +1,4 @@
-import {Palette} from "theme.slint";
+import {Curves, Palette} from "theme.slint";
 
 export global ScrollInput {
     in property <string> stopped-surface;
@@ -16,7 +16,7 @@ export component ScrollViewport inherits Rectangle {
     clip:true;
     track:=Rectangle {
         x:-root.left;y:-root.top;width:root.width;height:root.height;
-        animate x,y {duration:root.direct ? 0ms : root.duration;easing:cubic-bezier(0.2,0.77,0.14,1);}
+        animate x,y {duration:root.direct ? 0ms : root.duration;easing:Curves.navigation;}
         @children
     }
 }

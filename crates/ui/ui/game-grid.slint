@@ -154,7 +154,7 @@ export component GameGrid inherits Rectangle {
             direct:root.dragging || root.focus-direct;
             x:root.focus-target.x;y:root.focus-target.y;
             width:root.focus-target.width;height:root.focus-target.height;
-            radius:root.focus-target.pill ? self.height/2 : 15*Palette.u;
+            radius:root.focus-target.pill ? root.focus-target.height/2 : 15*Palette.u;
         }
     }
     ScrollSurface {

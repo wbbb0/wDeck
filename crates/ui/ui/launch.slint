@@ -1,6 +1,6 @@
 import { AppIcon } from "appgrid.slint";
 import { Tile } from "library.slint";
-import { ButtonPrompt, Cover, Label, LaunchBounds, Palette } from "theme.slint";
+import { ButtonPrompt, Cover, Label, LaunchBounds, Curves, Palette } from "theme.slint";
 
 export struct LaunchVisual {
     title: string,
@@ -33,7 +33,7 @@ export component LaunchScreen inherits Rectangle {
     private property <float> remaining: 1 - layout-progress;
     private property <float> title-opacity: clamp((progress - 0.28) / 0.55, 0, 1);
     private property <float> hero-mix: art.hero.width > 0 ? 1 : 0;
-    animate hero-mix { duration: Palette.reduced ? 0ms : 120ms; easing: ease-out; }
+    animate hero-mix { duration: Palette.reduced ? 0ms : 120ms; easing: Curves.fade; }
     private property <float> portrait: art.tile.pix.width > 0 ? 1 - hero-mix : 0;
     private property <float> cover-reveal: 1 - hero-mix * (origin.visible ? clamp((progress - 0.12) / 0.55, 0, 1) : 1);
     art-stage := Rectangle {

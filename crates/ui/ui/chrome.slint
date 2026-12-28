@@ -1,4 +1,4 @@
-import { Palette, Glyph, Label, Hint, HintTone, ButtonPrompt } from "theme.slint";
+import { Curves, Palette, Glyph, Label, Hint, HintTone, ButtonPrompt } from "theme.slint";
 import { MemoryBar, MemoryMeter } from "memory.slint";
 import { StatusIcons, StatusIndicators } from "sidebar-status.slint";
 
@@ -69,7 +69,7 @@ export component Header inherits Rectangle {
     in property <float> art-progress;
     in property <bool> dragging;
     private property <float> progress:art-progress;
-    animate progress {duration:root.dragging ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
+    animate progress {duration:root.dragging ? 0ms : Palette.smooth;easing:Curves.navigation;}
     background:over-art ? Palette.paper.with-alpha(progress) : Palette.paper;
     Rectangle { y: parent.height - 1px; height: 1px; background: root.over-art ? Palette.line.with-alpha(root.progress) : Palette.line; }
     if show-brand : Path { x:27*Palette.u; y:parent.height/2 - 8*Palette.u; width:26*Palette.u; height:16*Palette.u;
@@ -176,7 +176,7 @@ export component Footer inherits Rectangle {
     in property <float> art-progress;
     in property <bool> dragging;
     private property <float> progress:art-progress;
-    animate progress {duration:root.dragging ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
+    animate progress {duration:root.dragging ? 0ms : Palette.smooth;easing:Curves.navigation;}
     background:over-art ? Palette.paper.with-alpha(progress) : Palette.paper;
     Rectangle {y:0px;height:1px;background:root.over-art ? Palette.line.with-alpha(root.progress) : Palette.line;}
     private property <length> start: (compact ? 4 : 19)*Palette.u;

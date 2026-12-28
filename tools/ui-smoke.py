@@ -3975,6 +3975,20 @@ def exercise_binding_picker(app, out, tmp, role):
 
 
 def exercise_control_center(app, out, tmp):
+    def card_corners(frame, right):
+        # The 12-unit card and its 4-unit outset must share a corner centre.
+        # Six units along each axis lands on the 16-unit ring, in the gap
+        # for the smaller radius used by compact slider rows.
+        unit = min(frame.width / 960, frame.height / 536)
+        def pixel(x, y):
+            return frame.getpixel((int(x * unit), int(y * unit)))
+        edge = pixel(665, 51)
+        assert edge[1] > 200, edge
+        for x in (631 + 6, right - 6):
+            for y in (50 + 6, 118 - 6):
+                corner = pixel(x, y)
+                assert max(abs(a-b) for a, b in zip(edge, corner)) < 30, (x, y, edge, corner)
+
     with client(app, "shell", tmp) as (link, win):
         sample = quick_page(1, 45, 50, 0, "rail.controls", "")["Page"]
         label = sample["fields"][2]
@@ -4025,6 +4039,7 @@ def exercise_control_center(app, out, tmp):
         idle(1)
         time.sleep(.22)
         grid = screenshot(out, "control-center")
+        card_corners(grid, 791)
         # A disabled card has no operation. No stray back prompt or touch target.
         assert grid.crop((845, 663, 1025, 705)).getcolors(1), "unexpected grid footer hint"
         xd("mousemove", 865, 685, "click", 1)
@@ -4045,6 +4060,8 @@ def exercise_control_center(app, out, tmp):
         time.sleep(.06)
         xd("mousemove", 865, 685, "click", 1)
         assert read(link)["command"] == bt_toggle
+        time.sleep(.12)
+        card_corners(screenshot(out, "control-center-header"), 952)
         nav(*(["down"] * len(rows)), "a")
         assert read(link)["command"] == {"Field": {"revision": 3, "key": rows[-1]["key"], "value": ""}}
         time.sleep(.27)

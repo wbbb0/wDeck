@@ -55,10 +55,12 @@ pub enum HudItem {
     Queue,
     Temperature,
     Battery,
+    CpuTemperature,
+    GpuTemperature,
 }
 
 impl HudItem {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Fps,
         Self::FrameTime,
         Self::Gpu,
@@ -67,6 +69,8 @@ impl HudItem {
         Self::Queue,
         Self::Temperature,
         Self::Battery,
+        Self::CpuTemperature,
+        Self::GpuTemperature,
     ];
 
     pub fn key(self) -> &'static str {
@@ -79,6 +83,8 @@ impl HudItem {
             Self::Queue => "hud.queue",
             Self::Temperature => "hud.temperature",
             Self::Battery => "hud.battery",
+            Self::CpuTemperature => "hud.cpu_temperature",
+            Self::GpuTemperature => "hud.gpu_temperature",
         }
     }
 
@@ -92,6 +98,8 @@ impl HudItem {
             Self::Queue => "线程排队",
             Self::Temperature => "电池温度",
             Self::Battery => "电量",
+            Self::CpuTemperature => "CPU 温度",
+            Self::GpuTemperature => "GPU 温度",
         }
     }
 }
@@ -245,13 +253,25 @@ mod tests {
 
     #[test]
     fn hud_projection_and_clear_round_trip_without_an_editing_permit() {
+        let old: HudSample = serde_json::from_str(r#"{"temperature_tenths_c":351}"#).unwrap();
+        assert_eq!(old.temperature_tenths_c, Some(351));
+        assert_eq!(old.cpu_temperature_tenths_c, None);
+        assert_eq!(old.gpu_temperature_tenths_c, None);
         let view = HudView {
             layout: HudLayout::Vertical,
-            items: vec![HudItem::Gpu, HudItem::Cpu],
+            items: vec![
+                HudItem::GpuTemperature,
+                HudItem::CpuTemperature,
+                HudItem::Temperature,
+            ],
             dock: HudDock::BottomLeft,
             transparency: 35,
             keyboard: Some(KeyboardEdge::Top),
-            sample: HudSample::default(),
+            sample: HudSample {
+                cpu_temperature_tenths_c: Some(600),
+                gpu_temperature_tenths_c: Some(560),
+                ..old
+            },
         };
         for expected in [Some(Box::new(view)), None] {
             let mut bytes = Vec::new();

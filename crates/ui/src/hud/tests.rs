@@ -41,6 +41,8 @@ fn templates_use_protocol_capacity_order_and_independent_missing_values() {
         queue_ms_per_sec: Some(0),
         temperature_tenths_c: Some(-4),
         battery_percent: Some(0),
+        cpu_temperature_tenths_c: Some(516),
+        gpu_temperature_tenths_c: None,
         intervals_us: vec![],
     };
     let data = project(&v);
@@ -49,7 +51,7 @@ fn templates_use_protocol_capacity_order_and_independent_missing_values() {
             .iter()
             .map(|row| row.value.to_string())
             .collect::<Vec<_>>(),
-        ["59.9 FPS", "16.7 ms", "0%", "0.0 ms", "-", "0 ms/s", "-0.4 °C", "0%"]
+        ["59.9 FPS", "16.7 ms", "0%", "0.0 ms", "-", "0 ms/s", "-0.4 °C", "0%", "51.6 °C", "-"]
     );
     assert_eq!(data.scale_label.as_str(), "-");
 }
@@ -58,7 +60,11 @@ fn templates_use_protocol_capacity_order_and_independent_missing_values() {
 fn the_editor_and_overlay_share_geometry_but_never_supply_each_others_readings() {
     for layout in HudLayout::ALL {
         let mut v = view(layout);
-        v.items = vec![HudItem::Battery, HudItem::Fps, HudItem::Cpu];
+        v.items = vec![
+            HudItem::Temperature,
+            HudItem::CpuTemperature,
+            HudItem::GpuTemperature,
+        ];
         v.transparency = 75;
         let demo = preview(&HudEditor {
             layout,
@@ -129,6 +135,7 @@ fn hidden_metrics_do_not_refresh_the_panel() {
     v.items = vec![HudItem::Fps];
     let mut next = v.clone();
     next.sample.battery_percent = Some(0);
+    next.sample.gpu_temperature_tenths_c = Some(571);
     next.sample.intervals_us = vec![8_300, 9_100];
     assert!(same_display(&v, &next));
     next.sample.fps_tenths = Some(0);

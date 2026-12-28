@@ -111,6 +111,18 @@ def exercise(link, window, x, size, pages, output):
     expect("hud.tab.2")
     vertical = preview("vertical", save=True)
     assert vertical != added, "compact projection leaked into the curve tab"
+    # Enable all four hidden rows from the bottom. Exercise both new chip
+    # temperatures alongside the old battery reading, then undo each move.
+    extra = ["gpu_temperature", "cpu_temperature", "battery", "temperature"]
+    for key in extra:
+        nav("right", "rt", "a")
+        expect(f"hud.{key}")
+    assert current["hud_editor"]["items"][-4:] == extra
+    assert preview("vertical") != vertical
+    for key in reversed(extra):
+        nav("left", "rt", "a")
+        expect(f"hud.{key}")
+    assert preview("vertical") == vertical
     send(link, {"Page": pages[1]})  # Delayed reply for a different template.
     ui["browse_applied"](link)
     nav("lb")

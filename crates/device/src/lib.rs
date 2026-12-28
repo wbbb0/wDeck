@@ -4,6 +4,7 @@ mod pairing;
 mod system;
 mod wireless;
 pub use system::recovery::recover_interrupted_audio;
+pub use system::thermal::{chip_temperatures, ChipTemperatures};
 pub const RESET_AUDIO: &str = "device.audio.reset.apply";
 
 pub use command::PairingScope;

@@ -26,6 +26,8 @@ struct Demand {
     gpu_frame: bool,
     temperature: bool,
     battery: bool,
+    cpu_temperature: bool,
+    gpu_temperature: bool,
 }
 
 impl Demand {
@@ -45,6 +47,8 @@ impl Demand {
                 HudItem::Queue => want.queue = true,
                 HudItem::Temperature => want.temperature = true,
                 HudItem::Battery => want.battery = true,
+                HudItem::CpuTemperature => want.cpu_temperature = true,
+                HudItem::GpuTemperature => want.gpu_temperature = true,
             }
         }
         want.curve = layout == HudLayout::Vertical && want.frame_metrics();
@@ -61,6 +65,10 @@ impl Demand {
 
     fn power(self) -> bool {
         self.temperature || self.battery
+    }
+
+    fn device(self) -> bool {
+        self.power() || self.cpu_temperature || self.gpu_temperature
     }
 
     fn readers(self, process: bool, feedback: bool) -> (bool, perf::CounterSelection) {
@@ -218,6 +226,8 @@ impl Report {
         if expired(self.device, DEVICE_AGE) {
             result.temperature_tenths_c = None;
             result.battery_percent = None;
+            result.cpu_temperature_tenths_c = None;
+            result.gpu_temperature_tenths_c = None;
         }
         result
     }
@@ -233,9 +243,16 @@ struct Source {
     frames: bool,
 }
 
+#[derive(Clone)]
+struct DeviceReading {
+    at: Instant,
+    power: wdeck_device::PowerState,
+    chips: wdeck_device::ChipTemperatures,
+}
+
 #[derive(Default)]
 struct Measurements {
-    power: Option<(Instant, wdeck_device::PowerState)>,
+    device: Option<DeviceReading>,
     verified: Option<Instant>,
     process: Option<(Instant, Instant)>,
     counters: perf::CounterDelta,
@@ -273,14 +290,20 @@ impl Measurements {
 
     fn report(&self, frames: &Frames, now: Instant, demand: Demand) -> Report {
         let mut data = HudSample::default();
-        let device = self.power.as_ref().map(|(at, power)| {
+        let device = self.device.as_ref().map(|reading| {
             if demand.temperature {
-                data.temperature_tenths_c = power.temperature_tenths_c;
+                data.temperature_tenths_c = reading.power.temperature_tenths_c;
             }
             if demand.battery {
-                data.battery_percent = power.battery_percent;
+                data.battery_percent = reading.power.battery_percent;
             }
-            *at
+            if demand.cpu_temperature {
+                data.cpu_temperature_tenths_c = reading.chips.cpu_tenths_c;
+            }
+            if demand.gpu_temperature {
+                data.gpu_temperature_tenths_c = reading.chips.gpu_tenths_c;
+            }
+            reading.at
         });
         if self.current(now) {
             if demand.cpu {
@@ -339,7 +362,7 @@ fn counters(
     mut publish: impl FnMut(Measurements) -> bool,
 ) {
     let mut previous = None;
-    let mut power: Option<(Instant, wdeck_device::PowerState)> = None;
+    let mut device: Option<DeviceReading> = None;
     while matches!(stop.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)) {
         let now = Instant::now();
         let mut measurements = Measurements::default();
@@ -347,21 +370,32 @@ fn counters(
         // restoration check while dark, with no frame or counter baseline.
         if idle::developer_dark(runtime) {
             previous = None;
-            power = None;
+            device = None;
         } else {
-            if demand.power()
-                && power
+            if demand.device()
+                && device
                     .as_ref()
-                    .is_none_or(|&(at, _)| now.duration_since(at) >= SECOND * 2)
+                    .is_none_or(|reading| now.duration_since(reading.at) >= SECOND * 2)
             {
-                power = Some((now, wdeck_device::power_state()));
+                device = Some(DeviceReading {
+                    at: now,
+                    power: if demand.power() {
+                        wdeck_device::power_state()
+                    } else {
+                        Default::default()
+                    },
+                    chips: wdeck_device::chip_temperatures(
+                        demand.cpu_temperature,
+                        demand.gpu_temperature,
+                    ),
+                });
             }
-            measurements.power.clone_from(&power);
+            measurements.device.clone_from(&device);
             if let Some(source) = source {
                 measurements.read(source, &mut previous);
             }
         }
-        let delay = if source.is_none() && power.is_some() {
+        let delay = if source.is_none() && device.is_some() {
             SECOND * 2
         } else {
             SECOND
@@ -530,12 +564,12 @@ impl Sampling {
         {
             self.retire();
         }
-        if desired.is_none() && !demand.power() {
+        if desired.is_none() && !demand.device() {
             return;
         }
         if self.worker.is_none() {
             // An in-flight handoff may keep consuming the same mailbox, but
-            // cannot start a new reader (including a power-only fallback).
+            // cannot start a new reader (including a device-only fallback).
             if !confirmed
                 || self
                     .retiring
@@ -796,6 +830,18 @@ mod tests {
     fn only_active_visible_items_can_request_readers() {
         use HudItem::*;
         for layout in HudLayout::ALL {
+            for item in [CpuTemperature, GpuTemperature, Temperature] {
+                let thermal = selection(layout, &[item]);
+                assert!(thermal.device());
+                assert!(!thermal.application());
+                assert_eq!(thermal.power(), item == Temperature);
+                assert_eq!(thermal.cpu_temperature, item == CpuTemperature);
+                assert_eq!(thermal.gpu_temperature, item == GpuTemperature);
+                assert_eq!(
+                    thermal.readers(true, true),
+                    (false, perf::CounterSelection::default())
+                );
+            }
             let battery = selection(layout, &[Battery]);
             assert!(battery.power());
             assert!(!battery.application());
@@ -862,14 +908,18 @@ mod tests {
                 cpu_percent: Some(17),
                 queue_ms_per_sec: Some(5),
             },
-            power: Some((
-                now,
-                wdeck_device::PowerState {
+            device: Some(DeviceReading {
+                at: now,
+                power: wdeck_device::PowerState {
                     battery_percent: Some(0),
                     temperature_tenths_c: Some(385),
                     ..Default::default()
                 },
-            )),
+                chips: wdeck_device::ChipTemperatures {
+                    cpu_tenths_c: Some(602),
+                    gpu_tenths_c: Some(589),
+                },
+            }),
         };
         let fps = selection(HudLayout::Horizontal, &[Fps]);
         let first = sample.report(&frames, now, fps).data;
@@ -911,6 +961,26 @@ mod tests {
                 ..Default::default()
             }
         );
+        for (item, expected) in [
+            (Temperature, (Some(385), None, None)),
+            (CpuTemperature, (None, Some(602), None)),
+            (GpuTemperature, (None, None, Some(589))),
+        ] {
+            let report = sample.report(&frames, now, selection(HudLayout::Compact, &[item]));
+            assert_eq!(
+                report.fresh(now + DEVICE_AGE),
+                HudSample {
+                    temperature_tenths_c: expected.0,
+                    cpu_temperature_tenths_c: expected.1,
+                    gpu_temperature_tenths_c: expected.2,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(
+                report.fresh(now + DEVICE_AGE + SECOND),
+                HudSample::default()
+            );
+        }
     }
 
     #[test]
@@ -1487,13 +1557,14 @@ mod tests {
         let mut frames = Frames::default();
         let mut metrics = Measurements {
             verified: Some(at),
-            power: Some((
+            device: Some(DeviceReading {
                 at,
-                wdeck_device::PowerState {
+                power: wdeck_device::PowerState {
                     battery_percent: Some(52),
                     ..Default::default()
                 },
-            )),
+                chips: Default::default(),
+            }),
             ..Default::default()
         };
         let now = at + Duration::from_secs(3);

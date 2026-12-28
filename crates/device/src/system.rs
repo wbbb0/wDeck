@@ -290,6 +290,7 @@ fn pactl_json<T: serde::de::DeserializeOwned>(args: &[&str]) -> Result<T> {
 }
 
 pub(crate) mod recovery;
+pub(crate) mod thermal;
 
 fn audio_server() -> Result<AudioServer> {
     let server: AudioServer = pactl_json(&["--format=json", "info"])?;

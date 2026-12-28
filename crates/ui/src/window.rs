@@ -79,6 +79,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     };
     let app = factory(role)?;
     let w = Deck::new()?;
+    w.on_hud_position(hud::place);
     w.set_role(role.task().into());
     w.set_awake(role != Role::Bottom);
     w.set_caption(role.caption().into());
@@ -308,6 +309,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     let c = Context {
         input_epoch: 0,
         frame: Default::default(),
+        hud: Default::default(),
         contacts,
         w,
         role,

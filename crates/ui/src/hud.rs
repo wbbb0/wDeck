@@ -1,0 +1,304 @@
+//! One passive presentation for the editor and the current overlay owner.
+//! Session supplies already validated readings. Nothing here samples a target,
+//! opens a window, injects input, or advances a frame or focus generation.
+use crate::{model, sync_rows, Deck, HudArea, HudData, HudReading, HudRect};
+use slint::{Image, Model, Rgba8Pixel, SharedPixelBuffer};
+use wdeck_protocol::{HudDock, HudEditor, HudItem, HudLayout, HudSample, HudView};
+
+#[cfg(test)]
+mod tests;
+
+fn reading(item: HudItem, sample: &HudSample) -> Option<i64> {
+    match item {
+        HudItem::Fps => sample.fps_tenths.map(i64::from),
+        HudItem::FrameTime => sample.frame_us.map(i64::from),
+        HudItem::Gpu => sample.gpu_percent.map(i64::from),
+        HudItem::GpuFrame => sample.gpu_frame_us.map(i64::from),
+        HudItem::Cpu => sample.cpu_percent.map(i64::from),
+        HudItem::Queue => sample.queue_ms_per_sec.map(i64::from),
+        HudItem::Temperature => sample.temperature_tenths_c.map(i64::from),
+        HudItem::Battery => sample.battery_percent.map(i64::from),
+    }
+}
+
+fn row(item: HudItem, sample: &HudSample) -> HudReading {
+    let v = reading(item, sample);
+    let value = v.map_or_else(
+        || "-".into(),
+        |v| match item {
+            HudItem::Fps => format!("{:.1} FPS", v as f64 / 10.),
+            HudItem::FrameTime | HudItem::GpuFrame => format!("{:.1} ms", v as f64 / 1000.),
+            HudItem::Gpu | HudItem::Cpu | HudItem::Battery => format!("{v}%"),
+            HudItem::Queue => format!("{v} ms/s"),
+            HudItem::Temperature => format!("{:.1} °C", v as f64 / 10.),
+        },
+    );
+    HudReading {
+        label: item.label().into(),
+        value: value.into(),
+        available: v.is_some(),
+    }
+}
+
+fn history(view: &HudView) -> &[u32] {
+    let sample = &view.sample;
+    if view.layout != HudLayout::Vertical
+        || sample.frame_us.is_none()
+        || sample.fps_tenths.is_none()
+        || sample.intervals_us.len() < 2
+    {
+        return &[];
+    }
+    let times = &sample.intervals_us;
+    &times[times.len().saturating_sub(HudSample::MAX_INTERVALS)..]
+}
+
+// One small alpha mask instead of a scene node for every historical sample.
+// Keep time running left to right. Palette changes only retint the mask.
+fn curve(times: &[u32]) -> (Image, slint::SharedString) {
+    if times.len() < 2 {
+        return (Image::default(), "-".into());
+    }
+    let max = f64::from(*times.iter().max().unwrap());
+    let mut ceiling = 1_000_000. / 30.;
+    while ceiling < max {
+        ceiling *= 2.;
+    }
+    const WIDTH: usize = 360;
+    const HEIGHT: usize = 96;
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(WIDTH as u32, HEIGHT as u32);
+    let pixels = buffer.make_mut_slice();
+    let y = |us: u32| 2. + (1. - f64::from(us) / ceiling) * (HEIGHT - 5) as f64;
+    let mut last = y(times[0]);
+    for x in 0..WIDTH {
+        let t = x as f64 * (times.len() - 1) as f64 / (WIDTH - 1) as f64;
+        let i = (t as usize).min(times.len() - 2);
+        let next = y(times[i]) + (y(times[i + 1]) - y(times[i])) * (t - i as f64);
+        let low = last.min(next) - 1.5;
+        let high = last.max(next) + 1.5;
+        for line in low.floor() as usize..high.ceil() as usize {
+            let coverage = high.min(line as f64 + 1.) - low.max(line as f64);
+            pixels[line * WIDTH + x] = Rgba8Pixel::new(255, 255, 255, (255. * coverage) as u8);
+        }
+        last = next;
+    }
+    (
+        Image::from_rgba8(buffer),
+        format!("{:.1} ms", ceiling / 1000.).into(),
+    )
+}
+
+fn items(view: &HudView) -> &[HudItem] {
+    &view.items[..view.items.len().min(view.layout.capacity())]
+}
+
+fn same_readings(a: &HudView, b: &HudView) -> bool {
+    items(a)
+        .iter()
+        .all(|&item| reading(item, &a.sample) == reading(item, &b.sample))
+}
+
+fn same_display(a: &HudView, b: &HudView) -> bool {
+    a.layout == b.layout
+        && a.dock == b.dock
+        && items(a) == items(b)
+        && history(a) == history(b)
+        && same_readings(a, b)
+}
+
+fn dock_edges(dock: HudDock) -> (bool, bool) {
+    (
+        matches!(dock, HudDock::TopRight | HudDock::BottomRight),
+        matches!(dock, HudDock::BottomLeft | HudDock::BottomRight),
+    )
+}
+
+pub(crate) fn project(view: &HudView) -> HudData {
+    let items = items(view);
+    if items.is_empty() {
+        return HudData::default();
+    }
+    let vertical = view.layout == HudLayout::Vertical;
+    let columns = match view.layout {
+        HudLayout::Horizontal => items.len(),
+        HudLayout::Compact => 2.min(items.len()),
+        HudLayout::Vertical => 1,
+    };
+    let (curve, scale_label) = curve(history(view));
+    let (right, bottom) = dock_edges(view.dock);
+    HudData {
+        rows: model(items.iter().map(|&item| row(item, &view.sample)).collect()),
+        columns: columns as i32,
+        width: if vertical {
+            214.
+        } else {
+            10. + 135. * columns as f32
+        },
+        height: 10. + 22. * items.len().div_ceil(columns) as f32 + if vertical { 74. } else { 0. },
+        right,
+        bottom,
+        vertical,
+        curve,
+        scale_label,
+    }
+}
+
+// Only the editor calls this. Never synthesize a replacement for a missing
+// live reading. The editor labels its surrounding region as an example.
+pub(crate) fn preview(editor: &HudEditor) -> HudData {
+    project(&HudView {
+        layout: editor.layout,
+        items: editor.items.clone(),
+        dock: HudDock::TopLeft,
+        sample: HudSample {
+            fps_tenths: Some(600),
+            frame_us: Some(16_667),
+            intervals_us: vec![
+                16_600, 16_420, 17_020, 16_650, 16_590, 16_710, 16_660, 18_650,
+                14_700, 16_810, 16_610, 16_720, 16_650, 16_770, 16_610, 16_680,
+            ],
+            gpu_percent: Some(53),
+            gpu_frame_us: Some(8_800),
+            cpu_percent: Some(64),
+            queue_ms_per_sec: Some(4),
+            temperature_tenths_c: Some(352),
+            battery_percent: Some(81),
+        },
+    })
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    last: Option<Box<HudView>>,
+    editor: Option<Box<HudEditor>>,
+}
+
+impl State {
+    pub(super) fn editor(&mut self, w: &Deck, editor: Option<&HudEditor>) {
+        if self.editor.as_deref() != editor {
+            w.set_hud_preview(editor.map(preview).unwrap_or_default());
+            self.editor = editor.cloned().map(Box::new);
+        }
+    }
+
+    pub(super) fn receive(&mut self, w: &Deck, next: Option<Box<HudView>>) {
+        let mut next = next.filter(|view| !view.items.is_empty());
+        if let Some(view) = &mut next {
+            view.items.truncate(view.layout.capacity());
+            let intervals = &mut view.sample.intervals_us;
+            if view.layout != HudLayout::Vertical {
+                *intervals = Vec::new();
+            } else if intervals.len() > HudSample::MAX_INTERVALS {
+                *intervals = intervals.split_off(intervals.len() - HudSample::MAX_INTERVALS);
+            }
+        }
+        match (self.last.as_deref(), next.as_deref()) {
+            (None, None) => return,
+            (Some(old), Some(view)) if same_display(old, view) => return,
+            (Some(old), Some(view)) if old.layout == view.layout && items(old) == items(view) => {
+                let mut data = w.get_hud();
+                let graph_changed = history(old) != history(view);
+                let mut replace = old.dock != view.dock || graph_changed;
+                if !same_readings(old, view) {
+                    let rows = items(view)
+                        .iter()
+                        .map(|&item| row(item, &view.sample))
+                        .collect();
+                    sync_rows(data.rows.clone(), rows, |model| {
+                        data.rows = model;
+                        replace = true;
+                    });
+                }
+                if replace {
+                    (data.right, data.bottom) = dock_edges(view.dock);
+                    if graph_changed {
+                        (data.curve, data.scale_label) = curve(history(view));
+                    }
+                    w.set_hud(data);
+                }
+            }
+            (_, Some(view)) => w.set_hud(project(view)),
+            (_, None) => w.set_hud(HudData::default()),
+        }
+        self.last = next;
+    }
+}
+
+fn intersects(a: &HudRect, b: &HudRect) -> bool {
+    a.x < b.x + b.width
+        && b.x < a.x + a.width
+        && a.y < b.y + b.height
+        && b.y < a.y + a.height
+}
+
+// Split the available rectangle only at actual obstructions. At each leaf
+// prefer full size, then the nearest position to the user's persistent dock.
+// All coordinates are logical Palette units. No position is written back.
+pub(super) fn place(area: HudArea) -> HudRect {
+    const GAP: f32 = 8.;
+    let screen = HudRect {
+        x: GAP,
+        y: GAP,
+        width: area.width - 2. * GAP,
+        height: area.height - 2. * GAP,
+    };
+    if area.panel_width <= 0. || area.panel_height <= 0. {
+        return HudRect::default();
+    }
+    let blocked = area
+        .blocked
+        .iter()
+        .filter(|b| b.width > 0. && b.height > 0.)
+        .map(|b| HudRect {
+            x: b.x - GAP,
+            y: b.y - GAP,
+            width: b.width + 2. * GAP,
+            height: b.height + 2. * GAP,
+        })
+        .collect::<Vec<_>>();
+    let mut best = HudRect::default();
+    let mut best_scale = 0.;
+    let mut nearest = f32::INFINITY;
+    free_regions(screen, &blocked, &mut |r| {
+        let scale = (r.width / area.panel_width)
+            .min(r.height / area.panel_height)
+            .min(1.);
+        let width = area.panel_width * scale;
+        let height = area.panel_height * scale;
+        let x = if area.right { r.x + r.width - width } else { r.x };
+        let y = if area.bottom { r.y + r.height - height } else { r.y };
+        let dx = if area.right { area.width - width - x } else { x };
+        let dy = if area.bottom { area.height - height - y } else { y };
+        let distance = dx * dx + dy * dy;
+        if scale > best_scale || (scale == best_scale && distance < nearest) {
+            best = HudRect { x, y, width, height };
+            best_scale = scale;
+            nearest = distance;
+        }
+    });
+    best
+}
+
+// Only Deck's fixed set of UI bounds can enter this calculation. No sample
+// value, item count or untrusted rectangle controls the recursion depth.
+fn free_regions(space: HudRect, blocked: &[HudRect], visit: &mut impl FnMut(HudRect)) {
+    if space.width <= 0. || space.height <= 0. {
+        return;
+    }
+    let Some(index) = blocked.iter().position(|b| intersects(&space, b)) else {
+        visit(space);
+        return;
+    };
+    let cut = &blocked[index];
+    let rest = &blocked[index + 1..];
+    let right = cut.x + cut.width;
+    let bottom = cut.y + cut.height;
+    for r in [
+        HudRect { width: cut.x - space.x, ..space },
+        HudRect { x: right, width: space.x + space.width - right, ..space },
+        HudRect { height: cut.y - space.y, ..space },
+        HudRect { y: bottom, height: space.y + space.height - bottom, ..space },
+    ] {
+        free_regions(r, rest, visit);
+    }
+}

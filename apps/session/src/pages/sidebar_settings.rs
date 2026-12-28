@@ -278,7 +278,7 @@ impl Core {
             })
         });
         if !retained {
-            self.discard_home_settings()?;
+            self.clear(Role::Home)?;
         }
         let cursor = match &destination {
             Destination::Device(_, row) => row.clone(),
@@ -290,26 +290,13 @@ impl Core {
         }
         if self.push(Role::Home, target).is_err() {
             if !retained {
-                self.clear(Role::Home);
+                self.clear(Role::Home)?;
             }
             self.inform("无法打开设置，请稍后重试");
         } else if let (Some(key), Some(&ticket)) = (cursor, self.pages.device.get(&Role::Home)) {
             self.pages.device_cursor = Some((ticket, key));
         }
         Ok(true)
-    }
-
-    fn discard_home_settings(&mut self) -> Result<()> {
-        let role = Role::Home;
-        self.clear(role);
-        if self.pages.layout == Some(role) {
-            self.leave_layouts()?;
-        }
-        self.pages.root_picker = false;
-        if matches!(self.pending_files, Some((Some(Pick::Root), _))) {
-            self.pending_files = None;
-        }
-        Ok(())
     }
 }
 

@@ -119,6 +119,16 @@ fn late_ack_cannot_reopen_steam_and_client_changes_do_not_cancel_local_writes() 
 #[test]
 #[ignore = "requires isolated Xvfb and disposable session storage"]
 fn steam_list_actor_cover_revokes_dispatch_but_still_settles_the_right_task() -> Result<()> {
+    install_dispatch(false)
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and disposable session storage"]
+fn steam_list_actor_retiring_the_client_revokes_unclaimed_install() -> Result<()> {
+    install_dispatch(true)
+}
+
+fn install_dispatch(retire: bool) -> Result<()> {
     ensure!(crate::enabled("WD_ISOLATED"));
     let temp = tempfile::tempdir()?;
     let (signals, _signals) = crossbeam_channel::unbounded();
@@ -176,6 +186,15 @@ fn steam_list_actor_cover_revokes_dispatch_but_still_settles_the_right_task() ->
         anyhow::bail!("expected install request");
     };
     assert!(request.live());
+    if retire {
+        core.forget_page_client(Role::Home)?;
+        core.exchange_focus_to(None)?;
+        assert!(!request.live(), "retired client still authorizes dispatch");
+        assert!(core.steam_list.blocks_power());
+        core.steam_list_submitted(request.receipt, Some("cancelled"))?;
+        assert!(!core.steam_list.blocks_power());
+        return Ok(());
+    }
     core.push(Role::Home, View::Power)?;
     assert!(
         !request.live(),

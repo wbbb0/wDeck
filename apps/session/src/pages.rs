@@ -706,6 +706,7 @@ impl Core {
     }
     fn release_tool_view(&mut self, view: View) {
         match view {
+            View::SteamList => self.steam_list_leave(),
             View::Repair(id) => self.release_repair(id),
             View::LibraryTransfer(id) => self.release_transfer(id),
             View::Saves(id) => {
@@ -733,7 +734,7 @@ impl Core {
         }
     }
 
-    pub(super) fn forget_page_client(&mut self, role: Role) {
+    pub(super) fn forget_page_client(&mut self, role: Role) -> Result<()> {
         if role == Role::Home {
             self.transfers.revoke_route();
             for view in self.pages.stacks.remove(&role).unwrap_or_default() {
@@ -741,21 +742,27 @@ impl Core {
             }
         }
         self.pages.forget_client(role);
-    }
-
-    fn clear(&mut self, r: Role) {
-        if r == Role::Home {
-            if self.pages.view(r) == Some(View::SteamList) {
-                self.steam_list_leave();
-            }
+        if role == Role::Home {
             self.disk.leave();
             self.pages.retained_home_device = false;
+            self.pages.root_picker = false;
+            if matches!(self.pending_files, Some((Some(Pick::Root), _))) {
+                self.pending_files = None;
+            }
+            if self.pages.proxy.idle() {
+                self.pages.proxy = proxy::State::default();
+            }
         }
-        self.forget_page_client(r);
-        if r == Role::Home && self.pages.proxy.idle() {
-            self.pages.proxy = proxy::State::default();
+        if self.pages.layout == Some(role) {
+            self.close_layout_editor()?;
         }
+        Ok(())
+    }
+
+    fn clear(&mut self, r: Role) -> Result<()> {
+        self.forget_page_client(r)?;
         self.emit_page(r, Event::Page(None));
+        Ok(())
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
         let stack = self.pages.stacks.entry(role).or_default();
@@ -830,9 +837,6 @@ impl Core {
         if removed == Some(View::Disk(disk::Screen::Overview)) {
             self.disk.leave();
         }
-        if removed == Some(View::SteamList) {
-            self.steam_list_leave();
-        }
         if removed == Some(View::Proxy) && self.pages.proxy.idle() {
             self.pages.proxy = proxy::State::default();
         }
@@ -843,7 +847,7 @@ impl Core {
             self.release_tool_view(view);
         }
         if empty {
-            self.clear(role);
+            self.clear(role)?;
         } else {
             self.render_page(role)?;
         }
@@ -919,10 +923,7 @@ impl Core {
     }
     pub(super) fn open_shelf(&mut self, reader: Option<Reader>) -> Result<()> {
         let role = Role::Shell;
-        if self.pages.layout == Some(role) {
-            self.leave_layouts()?;
-        }
-        self.clear(role);
+        self.clear(role)?;
         if let Some(reader) = reader {
             return self.push(role, reader.view());
         }
@@ -936,8 +937,7 @@ impl Core {
     }
     pub(super) fn render_page(&mut self, r: Role) -> Result<()> {
         let Some(view) = self.pages.view(r) else {
-            self.clear(r);
-            return Ok(());
+            return self.clear(r);
         };
         let p = match &view {
             View::System(category) => self.system_page(*category)?,
@@ -1827,12 +1827,16 @@ impl Core {
         }
         Ok(())
     }
+    fn close_layout_editor(&mut self) -> Result<()> {
+        self.pages.layout = None;
+        for command in self.layouts.close().commands {
+            self.send_input(command)?;
+        }
+        Ok(())
+    }
     pub(super) fn leave_layouts(&mut self) -> Result<()> {
-        if let Some(role) = self.pages.layout.take() {
-            let state = self.layouts.close();
-            for command in state.commands {
-                self.send_input(command)?;
-            }
+        if let Some(role) = self.pages.layout {
+            self.close_layout_editor()?;
             if role == Role::Home {
                 self.pop(role)?;
             }

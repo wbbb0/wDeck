@@ -1837,7 +1837,7 @@ impl Core {
             self.workers.retire_browser(role, epoch);
         }
         if role == Role::Home {
-            self.forget_page_client(role);
+            self.forget_page_client(role)?;
             self.exchange_focus_to(None)?;
         } else if role == Role::Files {
             self.cancel_storage_pickers()?;

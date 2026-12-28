@@ -195,7 +195,9 @@ impl State {
         None
     }
     pub(super) fn writing(&self) -> bool {
-        self.pending.values().any(|request| request.effect.writing())
+        self.pending
+            .values()
+            .any(|request| request.effect.writing())
     }
     fn find(&self, path: &RemotePath) -> wdeck_remote::Result<&ConnectionInfo> {
         wdeck_remote::check_parts(&path.parts)?;

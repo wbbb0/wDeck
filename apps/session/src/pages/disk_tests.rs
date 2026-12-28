@@ -179,7 +179,7 @@ fn storage_actor_archive_replies_follow_the_install_and_generation() -> Result<(
     core.back(HOME)?;
     assert_eq!(core.pages.view(HOME), Some(a));
     assert!(page(&core).field("change-confirm").is_some());
-    core.forget_page_client(HOME);
+    core.forget_page_client(HOME)?;
     assert!(!core.archives.busy_for_repair(first.install.id));
     assert!(first.install.root.join("save/slot").is_file());
     Ok(())
@@ -265,8 +265,17 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     core.repair_selection(ticket, None)?;
     assert!(core.pending_files.is_none());
     assert_eq!(core.pages.view(HOME), a);
-    core.forget_page_client(HOME);
+    core.forget_page_client(HOME)?;
     assert!(core.pages.view(HOME).is_none());
+    core.pages.root_picker = true;
+    core.pending_files = Some((Some(Pick::Root), temp.path().to_owned()));
+    core.pages.layout = Some(HOME);
+    core.forget_page_client(HOME)?;
+    assert!(!core.pages.root_picker && core.pending_files.is_none());
+    assert!(core.pages.layout.is_none());
+    core.push(HOME, View::Power)?;
+    core.leave_layouts()?;
+    assert_eq!(core.pages.view(HOME), Some(View::Power));
     Ok(())
 }
 

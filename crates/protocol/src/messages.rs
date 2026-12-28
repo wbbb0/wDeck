@@ -231,6 +231,12 @@ pub enum Command {
         revision: u64,
         target: Option<SettingsRoute>,
     },
+    /// The target is an entry in this instance's presentation history.
+    /// None requests the root back action. Neither grants a service operation.
+    ManagementReturn {
+        revision: u64,
+        target: Option<u64>,
+    },
     SettingsEditor {
         revision: u64,
         field: String,
@@ -371,6 +377,13 @@ pub enum Event {
     CancelFrame(FrameTarget),
     SettingsBack {
         revision: u64,
+    },
+    ManagementBack {
+        revision: u64,
+    },
+    /// Drop only the named instance, including its parked presentation.
+    RetireManagement {
+        task: String,
     },
     ImportProgress(crate::ImportHeader),
     /// Retire only this task's window state, even when another task owns the host.

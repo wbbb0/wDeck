@@ -315,7 +315,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
         active: false,
         link,
         remote: None,
-        revoked_through: None,
+        revoked_through: Default::default(),
         transfer: Default::default(),
         underlay: None,
         categories: None,

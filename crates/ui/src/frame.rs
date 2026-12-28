@@ -185,6 +185,11 @@ impl Context {
                 self.w
                     .global::<ScrollInput>()
                     .set_stopped_surface(Default::default());
+                if self.frame.pending() {
+                    // A new preparation supersedes an uncommitted navigation.
+                    self.active = false;
+                    app.finish_frame(self, false);
+                }
                 self.frame.discard(app);
                 self.frame.draw = false;
                 self.frame.target = Some(target.clone());
@@ -217,6 +222,7 @@ impl Context {
                 self.frame.target = None;
                 self.frame.ready = None;
                 self.frame.opening_add = None;
+                app.finish_frame(self, true);
                 if self.timed {
                     window::timing(self.role, "input-ready");
                 }
@@ -234,6 +240,7 @@ impl Context {
                 self.frame.ready = None;
                 self.frame.discard(app);
                 self.active = false;
+                app.finish_frame(self, false);
             }
             Event::PresentFrame(_) | Event::CommitFrame(_) | Event::CancelFrame(_) => {}
             Event::Activation {

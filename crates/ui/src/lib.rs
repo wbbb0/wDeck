@@ -167,6 +167,8 @@ pub trait Application: 'static {
     fn discard_setup(&mut self, _command: &Command) {}
     fn render(&mut self, c: &mut Context);
     fn finish_frame(&mut self, _c: &mut Context, _committed: bool) {}
+    /// Called before the outgoing task and its form state are detached.
+    fn switching_task(&mut self, _c: &mut Context, _next: &str) {}
     fn receive_page(&mut self, c: &mut Context, page: Option<Page>) {
         c.set_page(page);
     }
@@ -296,9 +298,9 @@ pub struct Context {
     editor_manual: bool,
     words: keyboard::compose::Composition,
     pub remote: Option<Panel>,
-    // Session revisions are monotone within this client connection. A replay
-    // of a retired permit must not make the displayed page writable again.
-    revoked_through: Option<u64>,
+    // A shared management host can still have an older, valid projection
+    // for another task. Retiring one grant must not suspend its neighbor.
+    revoked_through: HashMap<String, u64>,
     transfer: transfer::State,
     underlay: Option<Panel>,
     categories: Option<settings::Categories>,
@@ -347,7 +349,8 @@ impl Context {
     }
 
     fn renders_underlay(&self) -> bool {
-        matches!(self.role, Role::Home | Role::Files | Role::Import) && self.w.get_scene_visible()
+        matches!(self.role, Role::Home | Role::Files | Role::Import | Role::App(_))
+            && self.w.get_scene_visible()
     }
     // Hidden layers have no visible children reading these lazy bindings.
     // Resolve both endpoints, including a reset while hidden, so the next
@@ -404,10 +407,30 @@ impl Context {
         }
     }
 
+    fn revocation_key(&self) -> &str {
+        if self.role.is_management() {
+            &self.task
+        } else {
+            self.role.task()
+        }
+    }
+
+    fn revoke_page(&mut self, revision: u64) {
+        let owner = self.revocation_key().to_owned();
+        let watermark = self.revoked_through.entry(owner).or_default();
+        *watermark = (*watermark).max(revision);
+    }
+
+    fn page_revoked(&self, revision: u64) -> bool {
+        self.revoked_through
+            .get(self.revocation_key())
+            .is_some_and(|r| revision <= *r)
+    }
+
     fn remote_suspended(&self) -> bool {
         self.remote
             .as_ref()
-            .is_some_and(|p| self.revoked_through.is_some_and(|r| p.page.revision <= r))
+            .is_some_and(|p| self.page_revoked(p.page.revision))
     }
 
     pub fn send(&mut self, cmd: Command) {
@@ -420,7 +443,7 @@ impl Context {
         | Command::Details { revision, .. } = &cmd
         {
             if !self.active
-                || self.revoked_through.is_some_and(|r| *revision <= r)
+                || self.page_revoked(*revision)
                 || self
                     .remote
                     .as_ref()
@@ -684,22 +707,22 @@ impl Context {
     }
     fn publish_editor(&mut self) {
         if self.active && self.status.keyboard_routing {
-            if self.role == Role::App(ManagementKind::Settings) {
+            if self.role.is_management() {
                 let (revision, field) = match &self.edit {
                     Some(Edit::Field {
                         revision,
                         key,
                         remote: true,
-                        ..
-                    }) => (*revision, key.clone()),
-                    None => (0, String::new()),
+                        conflicted: false,
+                    }) if self.management_current(*revision) => (*revision, key.clone()),
+                    None | Some(Edit::Field { remote: true, .. }) => (0, String::new()),
                     _ => return,
                 };
                 self.send(Command::SettingsEditor {
                     revision,
                     field,
                     token: self.editor_token,
-                    visible: self.edit.is_some() && self.w.get_editor_keys(),
+                    visible: revision != 0 && self.w.get_editor_keys(),
                 });
                 return;
             }
@@ -792,13 +815,25 @@ impl Context {
         }
     }
 
+    fn bound_to_task(&self, page: &Page) -> bool {
+        match self.role {
+            Role::App(ManagementKind::Settings) => page.management_navigation.is_none(),
+            Role::App(_) => page.management_navigation.as_ref()
+                .is_some_and(|n| n.task == self.task && n.entry != 0),
+            _ => page.management_navigation.is_none(),
+        }
+    }
+
+    fn accepts_page(&self, next: &Page) -> bool {
+        !self.page_revoked(next.revision)
+            && self.bound_to_task(next)
+            && !self.remote.as_ref().is_some_and(|old| {
+                old.page.same_sheet(next) && next.revision < old.page.revision
+            })
+    }
+
     pub fn set_page(&mut self, mut p: Option<Page>) {
-        if p.as_ref().is_some_and(|next| {
-            self.revoked_through.is_some_and(|r| next.revision <= r)
-                || self.remote.as_ref().is_some_and(|old| {
-                    old.page.same_sheet(next) && next.revision < old.page.revision
-                })
-        }) {
+        if p.as_ref().is_some_and(|next| !self.accepts_page(next)) {
             return;
         }
         self.cancel_order();
@@ -832,7 +867,9 @@ impl Context {
         }
         self.settings_received(p.as_ref());
         if let Some(old) = self.remote.as_ref() {
-            if !same {
+            // Management entries have their own live snapshots. A page-name
+            // bookmark would leak the cursor into a different entry.
+            if !same && old.page.management_navigation.is_none() {
                 if let Some(bookmark) = Bookmark::capture(old) {
                     if self.memory.len() >= 128 {
                         self.memory.clear();
@@ -867,7 +904,8 @@ impl Context {
             }
         }
         if let Some(p) = p {
-            let bookmark = if p.cursor.is_empty()
+            let bookmark = if p.management_navigation.is_none()
+                && p.cursor.is_empty()
                 && self
                     .remote
                     .as_ref()
@@ -1111,12 +1149,24 @@ impl Runtime {
 
     fn handle(&mut self, event: Action) {
         if let Action::Receive(event) = &event {
-            let pending = self.c.frame.pending();
             if self.c.frame_event(event, self.app.as_mut()) {
-                if pending && !self.c.frame.pending() {
-                    self.app.finish_frame(&mut self.c, matches!(event, Event::CommitFrame(_)));
-                }
                 return;
+            }
+            // A late update for another task must not cancel a press or
+            // fling, or re-advertise the active editor.
+            if self.c.role.is_management() {
+                match event {
+                    Event::Page(Some(page)) if !self.c.accepts_page(page) => return,
+                    Event::EditorContact { .. }
+                    | Event::EditorKey { .. }
+                    | Event::KeyboardPad { .. }
+                    | Event::ToggleKeyboard
+                        if self.c.remote_suspended() =>
+                    {
+                        return;
+                    }
+                    _ => {}
+                }
             }
         } else if self.c.frame.pending()
             && !matches!(event, Action::Render | Action::Resize | Action::WindowBlur)
@@ -1197,7 +1247,9 @@ impl Runtime {
         }
         // Navigation and focus events can retarget an unchanged footer label,
         // including a shortcut resolved by the app after leaving this function.
-        if event.can_change_footer_target() {
+        if event.can_change_footer_target()
+            || matches!(&event, Action::Receive(Event::RetireManagement { task }) if task == &self.c.task)
+        {
             self.invalidate_footer_press();
         }
         let scrolling = self.c.contact.is_some() || self.c.fling.is_some();
@@ -1535,6 +1587,12 @@ impl Runtime {
                         p.reset_range();
                     }
                 }
+                if switched {
+                    // Never publish a release for the outgoing editor under
+                    // the successor's pending frame or input generation.
+                    c.active = false;
+                    self.app.switching_task(c, task);
+                }
                 c.link.generation = generation;
                 c.active = active;
                 c.w.set_scene_visible(visible);
@@ -1543,7 +1601,7 @@ impl Runtime {
                 }
                 if switched {
                     // The outgoing wizard parks its own panels on Activation.
-                    if c.role != Role::Import {
+                    if c.role != Role::Import && !c.role.is_management() {
                         c.clear();
                         c.set_page(None);
                     }
@@ -1590,7 +1648,7 @@ impl Runtime {
                         && !visible
                         && matches!(
                             c.role,
-                            Role::Home | Role::Switcher | Role::Import | Role::Files
+                            Role::Home | Role::Switcher | Role::Import | Role::Files | Role::App(_)
                         )
                     {
                         let generation = c.link.generation;
@@ -1630,7 +1688,7 @@ impl Runtime {
                     .is_some_and(|panel| panel.page.revision == revision)
                 {
                     c.cancel_order();
-                    c.revoked_through = Some(revision);
+                    c.revoke_page(revision);
                     c.input_epoch = c.input_epoch.saturating_add(1);
                     c.invalidate_dialog_press();
                     c.cancel_scroll(Surface::Sheet);
@@ -1647,7 +1705,12 @@ impl Runtime {
             // Import must attach the task's panels before resolving focus and edit continuity.
             Action::Receive(Event::Page(ref mut page)) if c.role != Role::Import => {
                 let token = c.editor_token;
-                let renew = c.role == Role::App(ManagementKind::Settings) && c.edit.is_some();
+                let renew = c.role.is_management() && c.edit.is_some();
+                if c.role.is_management() && page.is_none() {
+                    if let Some(old) = &c.remote {
+                        c.revoke_page(old.page.revision);
+                    }
+                }
                 self.app.receive_page(c, page.take().map(|p| *p));
                 // A refreshed device grant may have suspended this editor.
                 if renew && token == c.editor_token && c.edit.is_some() {

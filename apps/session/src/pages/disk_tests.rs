@@ -60,21 +60,6 @@ fn publish_named(core: &mut Core, name: &str) -> Result<db::Record> {
 const HOME: Role = Role::Home;
 const WAIT: Duration = Duration::from_secs(20);
 
-fn page(core: &Core) -> &Page {
-    &core.pages.permits[&HOME].wire
-}
-
-fn press(core: &mut Core, key: &str) -> Result<()> {
-    let p = page(core);
-    assert!(
-        p.accepts(p.revision, key, ""),
-        "missing {key} on {}: {}",
-        p.id,
-        p.error
-    );
-    core.field(HOME, p.revision, key, String::new())
-}
-
 fn scan(core: &mut Core) -> Result<()> {
     loop {
         let report = core.disk.scan.recv_timeout(WAIT)?;

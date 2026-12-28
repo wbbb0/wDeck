@@ -439,7 +439,6 @@ pub(super) struct Pages {
     proxy: proxy::State,
     pub(super) shelf: ShelfTab,
     pub(super) pending_reader: Option<(u64, Reader)>,
-    sidebar_settings: Option<(u64, sidebar_settings::Destination)>,
     retained_home_device: bool,
     retained_settings_device: bool,
     pending_settings: Option<settings_navigation::Pending>,

@@ -36,21 +36,6 @@ pub(super) enum Destination {
     Layout(Option<String>),
 }
 
-impl Destination {
-    fn legacy_views(self) -> Option<(Option<View>, View)> {
-        Some(match self {
-            Self::Settings(_) | Self::Game(_) | Self::Layout(_) => return None,
-        })
-    }
-
-    fn game(&self) -> Option<&str> {
-        match self {
-            Self::Game(id) | Self::Layout(Some(id)) => Some(id),
-            _ => None,
-        }
-    }
-}
-
 fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
     let key = field.key.as_str();
     let layout = matches!(
@@ -182,19 +167,6 @@ fn destination(view: &View, action: SidebarAction, owner: Option<String>) -> Opt
     })
 }
 
-impl Pages {
-    pub(crate) fn cancel_sidebar_settings(&mut self) {
-        self.sidebar_settings = None;
-    }
-
-    fn take_sidebar_settings(&mut self, epoch: u64) -> Option<Destination> {
-        self.sidebar_settings
-            .take()
-            .filter(|(generation, _)| *generation == epoch)
-            .map(|(_, destination)| destination)
-    }
-}
-
 impl Core {
     pub(super) fn open_sidebar_settings(
         &mut self,
@@ -218,76 +190,19 @@ impl Core {
         let Some(destination) = destination(view, action, owner) else {
             return Ok(());
         };
-        if let Destination::Layout(owner) = destination {
-            return self.open_layout(owner);
-        }
-        if let Destination::Settings(mut target) = destination {
-            if let View::SettingsTarget { device, cursor } = &mut target {
-                *cursor = device_cursor(device.section(), &self.pages.permits[&role].wire);
+        match destination {
+            Destination::Layout(owner) => self.open_layout(owner),
+            Destination::Settings(mut target) => {
+                if let View::SettingsTarget { device, cursor } = &mut target {
+                    *cursor = device_cursor(device.section(), &self.pages.permits[&role].wire);
+                }
+                self.open_management(ManagementKind::Settings, None, Some(target))
             }
-            return self.open_management(ManagementKind::Settings, None, Some(target));
-        }
-        if let Destination::Game(id) = destination {
-            let Ok(install) = uuid::Uuid::parse_str(&id) else {
-                return Ok(());
-            };
-            return self.open_game_view(install, View::Game(id));
-        }
-        if self.window_for(Role::Home).is_none() {
-            self.inform("设置窗口尚未就绪，请稍后重试");
-            return Ok(());
-        }
-
-        self.pages.permits.remove(&role);
-        self.pages.retire_device(role);
-        self.go("home")?;
-        // Requesting focus cancels earlier handoffs and advances the epoch.
-        self.pages.sidebar_settings = Some((self.focus.epoch, destination));
-        Ok(())
-    }
-
-    pub(crate) fn enter_sidebar_settings(&mut self) -> Result<bool> {
-        let epoch = self.focus.epoch;
-        if !self.focus.valid(epoch, Role::Home) {
-            return Ok(false);
-        }
-        let Some(destination) = self.pages.take_sidebar_settings(epoch) else {
-            return Ok(false);
-        };
-        if destination.game().is_some_and(|id| self.game(id).is_err()) {
-            self.inform("游戏已不可用，请重新选择");
-            return Ok(false);
-        }
-
-        self.ui.emit(
-            Role::Home,
-            Event::HomeTab(if destination.game().is_some() {
-                HomeTab::Library
-            } else {
-                HomeTab::System
-            }),
-        );
-        // Preserve open editors and their outstanding requests across a handoff.
-        let retained = self.file_requests.pending_for(Role::Home)
-            || self.pages.stacks.get(&Role::Home).is_some_and(|stack| {
-                stack.iter().any(|view| matches!(view, View::Repair(_)))
-            });
-        if !retained {
-            self.clear(Role::Home)?;
-        }
-        let Some((parent, target)) = destination.legacy_views() else {
-            return Ok(false);
-        };
-        if let Some(parent) = parent.filter(|_| !retained) {
-            self.pages.stacks.insert(Role::Home, vec![parent]);
-        }
-        if self.push(Role::Home, target).is_err() {
-            if !retained {
-                self.clear(Role::Home)?;
+            Destination::Game(id) => {
+                let Ok(install) = uuid::Uuid::parse_str(&id) else { return Ok(()) };
+                self.open_game_view(install, View::Game(id))
             }
-            self.inform("无法打开设置，请稍后重试");
         }
-        Ok(true)
     }
 }
 
@@ -448,26 +363,15 @@ mod tests {
     }
 
     #[test]
-    fn settings_handoff_is_one_shot_and_accepts_only_its_focus_generation() {
-        let mut pages = Pages::default();
-        assert!(Destination::Layout(None).legacy_views().is_none());
-        assert!(Destination::Layout(Some("game".into()))
-            .legacy_views()
-            .is_none());
-        assert!(Destination::Game("game".into()).legacy_views().is_none());
-        let display = || Destination::Saves("game".into());
-        pages.sidebar_settings = Some((10, display()));
-        assert_eq!(pages.take_sidebar_settings(11), None);
-        assert_eq!(pages.take_sidebar_settings(10), None);
-        pages.sidebar_settings = Some((12, display()));
-        pages.cancel_sidebar_settings();
-        assert_eq!(pages.take_sidebar_settings(12), None);
-        pages.sidebar_settings = Some((13, display()));
-        assert_eq!(
-            pages.take_sidebar_settings(13).unwrap().legacy_views(),
-            Some((None, View::Saves("game".into())))
-        );
-        assert_eq!(pages.take_sidebar_settings(13), None);
+    fn sidebar_routes_explicit_destinations_without_home_fallback() {
+        let target = View::Game("g".into());
+        assert_eq!(destination(&target, SidebarAction::Open, None),
+            Some(Destination::Game("g".into())));
+        assert_eq!(destination(&target, SidebarAction::Layout, None),
+            Some(Destination::Layout(Some("g".into()))));
+        assert_eq!(destination(&View::Shelf(ShelfTab::System), SidebarAction::Open, None), None);
+        assert_eq!(destination(&View::System(SettingsCategory::Display), SidebarAction::Open, None),
+            Some(Destination::Settings(View::System(SettingsCategory::Display))));
     }
 
     #[test]

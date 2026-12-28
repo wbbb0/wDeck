@@ -50,6 +50,10 @@ impl Instances {
         Ok(task)
     }
 
+    pub(super) fn install(&self, task: &str) -> Option<Uuid> {
+        self.live.get(task)?.install
+    }
+
     pub(super) fn role(&self, task: &str) -> Option<Role> {
         self.live.get(task).map(|item| item.role)
     }

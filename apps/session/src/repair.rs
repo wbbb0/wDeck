@@ -460,12 +460,6 @@ impl State {
             })
     }
 
-    pub(super) fn picker_matches(&self, id: Uuid, purpose: Pick) -> bool {
-        self.drafts
-            .get(&id)
-            .is_some_and(|draft| draft.picker == Some(purpose))
-    }
-
     fn cancel(&self, id: Uuid) {
         if let Some(worker) = self.worker.as_ref().filter(|worker| worker.draft == id) {
             worker.cancel.cancel();

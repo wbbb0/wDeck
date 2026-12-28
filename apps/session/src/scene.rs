@@ -532,7 +532,6 @@ impl Core {
         if !self.monitor.seat.checks_focus_timeout() {
             return Ok(());
         }
-        self.pages.cancel_sidebar_settings();
         self.reset_keyboard(true);
         // A failed compositor reply can precede the Windows event. Revalidate
         // the host and base together on a fresh scan, even for a UI base.
@@ -757,7 +756,6 @@ impl Core {
         self.exchange_focus_to(owner)?;
         self.files_tasks.retire_focus();
         self.plan_departure_preview(role == Role::Switcher || !role.is_layer());
-        self.pages.cancel_sidebar_settings();
         self.keyboard_waiting_for(role);
         self.monitor.motion.cancel();
         self.focus_guard.cancel();
@@ -875,7 +873,6 @@ impl Core {
         self.stop_layout_observation()?;
         self.cancel_frame();
         self.remember_game_input();
-        self.pages.cancel_sidebar_settings();
         self.keyboard_handoff(&mut scene);
         let owner = scene.owner();
         self.launch_focus_to(owner.role, &owner.task);
@@ -1780,9 +1777,6 @@ impl Core {
             }
             self.send_input(Input::SetNotice(None))?;
         }
-        // A deep link retires Home's local dialogs and editor before Activation
-        // can republish their input lease. A normal dismissal leaves them alone.
-        let entering_settings = owner.role == Some(Role::Home) && self.enter_sidebar_settings()?;
         // Both hosts receive the status before the first active sidebar frame.
         if owner.role == Some(Role::Shell) || self.status.play_minutes.is_some() {
             self.status();
@@ -1837,10 +1831,8 @@ impl Core {
         }
         match owner.role {
             Some(Role::Home) => {
-                if !entering_settings {
-                    self.restore_home_device_view()?;
-                    self.replay(Role::Home);
-                }
+                self.restore_home_device_view()?;
+                self.replay(Role::Home);
             }
             Some(role @ Role::App(_)) => self.present_management(role, &owner.task)?,
             Some(Role::Import) => {

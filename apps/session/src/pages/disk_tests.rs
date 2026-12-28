@@ -98,23 +98,36 @@ fn finish(core: &mut Core) -> Result<()> {
 }
 
 fn actor_paths(temp: &tempfile::TempDir) -> Result<Paths> {
-    let home = temp.path().to_owned();
-    let data = home.join("data");
-    let paths = Paths {
-        prefixes: data.join("prefixes"),
-        saves: data.join("saves"),
-        art: data.join("art"),
-        bin: std::env::var("WD_STORAGE_BIN")?.into(),
-        runtime: home.join("runtime"),
-        platform: home.join("platform"),
-        home,
-        data,
-    };
-    for path in [&paths.prefixes, &paths.saves, &paths.art, &paths.runtime] {
-        fs::create_dir_all(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    fixture_paths(temp.path())
+}
+
+#[test]
+fn storage_saves_steam_and_updates_cannot_borrow_each_others_grants() {
+    let mut pages = Pages::default();
+    let roles = [HOME, SETTINGS, SAVES, STEAM_LIST, STORAGE, UPDATES];
+    let id = uuid::Uuid::new_v4();
+    for (owner, view) in [
+        (SAVES, View::Saves(id.to_string())),
+        (STORAGE, View::Storage),
+        (STORAGE, View::Legacy),
+        (STORAGE, View::Disk(disk::Screen::Overview)),
+        (STORAGE, View::LibraryTransfer(id)),
+        (STEAM_LIST, View::SteamList),
+        (UPDATES, View::Updates(updater::Screen::Hub)),
+    ] {
+        for role in roles {
+            pages.stacks.insert(role, vec![view.clone()]);
+            let wire = pages.grant(
+                role,
+                view.clone(),
+                Page::new("fixture", "操作").fields([Field::new("apply", "确定")]),
+            );
+            assert_eq!(
+                pages.authorize(role, wire.revision, "apply", "").is_some(),
+                role == owner
+            );
+        }
     }
-    Ok(paths)
 }
 
 #[test]
@@ -147,11 +160,9 @@ fn save_field_grants_are_exclusive_to_the_bound_form_and_revision() {
 
 fn enter_saves(core: &mut Core, game: &db::Record) -> Result<String> {
     core.game_action(&game.id(), GameAction::Saves)?;
-    let (role, task, ..) = core.waiting.take().context("missing Saves handoff")?;
-    assert_eq!(role, SAVES);
-    core.present_management(role, &task)?;
-    assert_eq!(core.management_install(role), Some(game.install.id));
-    assert_eq!(core.pages.view(role), Some(View::Saves(game.id())));
+    let task = present_actor(core, SAVES)?;
+    assert_eq!(core.management_install(SAVES), Some(game.install.id));
+    assert_eq!(core.pages.view(SAVES), Some(View::Saves(game.id())));
     assert!(core.pages.view(HOME).is_none());
     Ok(task)
 }
@@ -406,20 +417,6 @@ fn storage_press(core: &mut Core, key: &str) -> Result<()> {
         p.error
     );
     core.field(STORAGE, p.revision, key, String::new())
-}
-
-// This actor fixture does not pump the compositor. Complete the navigation
-// selected by go() and exercise the real task lookup and page installation.
-fn present_actor(core: &mut Core, role: Role) -> Result<()> {
-    let (requested, task, _, _) = core.waiting.take().context("missing management entry")?;
-    assert_eq!(requested, role);
-    core.focus.current = Some(focus::Scene {
-        base: focus::Target::ui(role, 97, task.clone()),
-        layer: None,
-    });
-    core.focus.phase = focus::Phase::Idle;
-    core.focus.confirmed = true;
-    core.present_management(role, &task)
 }
 
 #[test]

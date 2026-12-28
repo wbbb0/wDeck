@@ -414,9 +414,15 @@ impl Core {
             return false;
         }
         match *step {
-            Step::Root => self.pages.contains_view(owner.role, &View::Storage),
+            Step::Root => {
+                owner.role == pages::STORAGE && self.pages.contains_view(owner.role, &View::Storage)
+            }
             Step::Repair { draft, purpose } => self.repair.picker_matches(draft, purpose),
-            Step::Transfer { install, purpose } => self.transfers.picker_matches(install, purpose),
+            Step::Transfer { install, purpose } => {
+                owner.role == pages::STORAGE
+                    && self.pages.contains_view(owner.role, &View::LibraryTransfer(install))
+                    && self.transfers.picker_matches(install, purpose)
+            }
             Step::Archive { view, purpose } => {
                 owner.role == pages::SAVES && self.archives.picker_owner(purpose) == Some(view)
             }

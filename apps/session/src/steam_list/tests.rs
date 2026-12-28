@@ -164,14 +164,10 @@ fn install_dispatch(retire: bool) -> Result<()> {
         pid: 42,
         start_ticks: 1,
     };
-    core.focus.current = Some(crate::focus::Scene {
-        base: crate::focus::Target::ui(ROLE, 1, "app:steam-list".into()),
-        layer: None,
-    });
-    core.focus.confirmed = true;
     core.tasks.steam_ready = true;
     core.tasks.steam_census_current = true;
-    core.push(ROLE, View::SteamList)?;
+    core.open(Role::Home, wdeck_protocol::Route::SteamList)?;
+    crate::pages::present_actor(&mut core, ROLE)?;
     let report = core.steam_list.reports.recv_timeout(Duration::from_secs(8))?;
     core.steam_list_report(report)?;
     core.steam_list.client(Some(owner));
@@ -458,14 +454,9 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
     let handle = store.create("Games", &content, &Permit::default())?;
     core.open(wdeck_protocol::Role::Home, wdeck_protocol::Route::SteamList)?;
     let task = core.management_cards().next().context("list instance")?.id;
-    core.present_management(ROLE, &task)?;
+    assert_eq!(crate::pages::present_actor(&mut core, ROLE)?, task);
     let report = core.steam_list.reports.recv_timeout(Duration::from_secs(8))?;
     core.steam_list_report(report)?;
-    core.focus.current = Some(crate::focus::Scene {
-        base: crate::focus::Target::ui(ROLE, 1, task.clone()),
-        layer: None,
-    });
-    core.focus.confirmed = true;
     core.steam_list.selected = Some(handle);
     core.steam_list.content = Some(Arc::new(content));
     core.steam_list.presence = Some(presence::check(
@@ -528,26 +519,21 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
     assert_eq!(core.management_cards().count(), 1);
     assert!(matches!(core.steam_list.screen, Screen::Detail(77)));
     core.back(Role::Home)?;
-    core.exchange_focus_to(Some(ROLE))?;
-    core.focus.confirmed = true;
+    core.go(&task)?;
+    assert_eq!(crate::pages::present_actor(&mut core, ROLE)?, task);
     core.games.iter_mut().find(|r| r.install.id == id).unwrap().hidden = false;
     core.steam_list_field("list-game-details", "")?;
     let role = Role::App(ManagementKind::Game);
     let game = core.management_cards().find(|c| core.management.role(&c.id) == Some(role))
         .context("game instance")?.id;
-    core.present_management(role, &game)?;
+    assert_eq!(crate::pages::present_actor(&mut core, role)?, game);
     assert_eq!(core.pages.view(role), Some(View::Details(id.to_string())));
     assert!(core.pages.view(Role::Home).is_none());
     assert!(matches!(core.steam_list.screen, Screen::Detail(77)));
     assert_eq!(core.management.role(&task), Some(ROLE));
-    core.focus.current = Some(crate::focus::Scene {
-        base: crate::focus::Target::ui(role, 2, game),
-        layer: None,
-    });
-    core.focus.confirmed = true;
     core.return_from_management(role)?;
     assert!(matches!(&core.waiting, Some((ROLE, destination, ..)) if destination == &task));
-    core.present_management(ROLE, &task)?;
+    assert_eq!(crate::pages::present_actor(&mut core, ROLE)?, task);
     assert!(matches!(core.steam_list.screen, Screen::Detail(77)));
     Ok(())
 }

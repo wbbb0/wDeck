@@ -61,7 +61,11 @@ def exercise(home, out, tmp):
         assert read(link)["command"] == {"Open": "Storage"}
 
     task = "app:40b115d8-b605-4fea-b902-2c716b93d100"
-    with client(home, {"app": "storage"}, tmp, task=task) as (link, window):
+    def projection(model, entry=1, movement="replay"):
+        return smoke["management_page"](model, task, entry, movement)
+
+    initial = projection(page, movement="open")
+    with client(home, {"app": "storage"}, tmp, task=task, page=initial) as (link, window):
         def expect(name, value="", revision=41):
             command = read(link)["command"]
             assert command == {"Field": dict(revision=revision, key=name, value=value)}, command
@@ -78,7 +82,6 @@ def exercise(home, out, tmp):
         def click(frame, x, y):
             xd("mousemove", "--window", window, *point(frame, x, y), "click", 1)
 
-        send(link, {"Page": page})
         base = screenshot(out, "disk-volume")
         click(base, 700, 161)
         picker = screenshot(out, "disk-dropdown")
@@ -116,7 +119,8 @@ def exercise(home, out, tmp):
         expect("other", revision=43)
         send(link, {"Activation": dict(generation=2, active=False, visible=False, task=task)})
         flushed(96)
-        send(link, {"Activation": dict(generation=3, active=True, visible=True, task=task)})
+        send(link, {"Activation": dict(generation=3, active=True, visible=True, task=task)},
+             page=projection(dict(page, revision=43)))
         nav("a")
         expect("other", revision=43)
         nav("x")
@@ -134,12 +138,12 @@ def exercise(home, out, tmp):
         full_frame = screenshot(out, "disk-full")
         click(full_frame, 120, 250)
         expect("free", revision=44)
-        send(link, {"Page": dict(page, id="disk.info", revision=45, title="可用空间",
-                                 note="文件系统报告的可用容量", capacity=None,
-                                 fields=[page["fields"][-1]])})
+        info = dict(page, id="disk.info", revision=45, title="可用空间",
+                    note="文件系统报告的可用容量", capacity=None, fields=[page["fields"][-1]])
+        send(link, {"Page": projection(info, 2, "push")})
         nav("b")
         expect("back", revision=45)
-        send(link, {"Page": dict(full, revision=46)})
+        send(link, {"Page": projection(dict(full, revision=46), movement="back")})
         flushed(95)
         key("space")
         expect("scope", revision=46)

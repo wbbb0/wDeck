@@ -20,23 +20,25 @@ impl State {
     }
 }
 
-/// Produced by the library worker. Keep the displayable directories tied
-/// to this scan, separate from the conservative, persisted protection set.
+/// The catalogue worker supplies registered roots, never probes common.
+/// A drive recorded as offline may return between game scans. Availability
+/// changes still invalidate the shortcuts, but every fresh listing checks
+/// the actual paths in the appropriate directory lane.
 #[derive(Default)]
 pub(crate) struct CatalogScan {
     catalog: Option<SteamCatalog>,
-    locations: wdeck_browse::SteamLocations,
+    libraries: Vec<wdeck_launcher::SteamLibrary>,
 }
 
 impl CatalogScan {
     pub(crate) fn read(catalog: Option<SteamCatalog>) -> Self {
-        let available = catalog
-            .iter()
-            .flat_map(|scan| &scan.libraries)
-            .filter(|library| library.available)
-            .map(|library| library.root.as_path());
-        let locations = wdeck_browse::SteamLocations::discover(available);
-        Self { catalog, locations }
+        let mut libraries = catalog
+            .as_ref()
+            .map(|c| c.libraries.clone())
+            .unwrap_or_default();
+        libraries.sort_unstable_by(|a, b| a.root.cmp(&b.root).then(b.available.cmp(&a.available)));
+        libraries.dedup_by(|a, b| a.root == b.root);
+        Self { catalog, libraries }
     }
 }
 
@@ -300,8 +302,8 @@ impl Core {
         discovered: &wdeck_launcher::SteamRootDiscovery,
         manual: bool,
     ) -> Result<()> {
-        let CatalogScan { catalog, locations } = scan;
-        if self.workers.set_steam_locations(locations) {
+        let CatalogScan { catalog, libraries } = scan;
+        if self.workers.set_steam_locations(libraries) {
             for role in [Role::Files, Role::Import] {
                 self.ui.emit(role, Event::LocationsChanged);
             }
@@ -422,40 +424,21 @@ mod tests {
     }
 
     #[test]
-    fn game_locations_use_only_this_scans_available_and_readable_libraries() {
-        let home = tempfile::tempdir().unwrap();
-        let present = home.path().join("present");
-        let offline = home.path().join("offline");
-        let missing = home.path().join("missing");
-        for root in [&present, &offline] {
-            std::fs::create_dir_all(root.join("steamapps/common")).unwrap();
-        }
-        std::fs::create_dir_all(missing.join("steamapps")).unwrap();
+    fn location_candidates_are_stable_and_include_offline_libraries_only_from_the_current_scan() {
         let mut catalog = sample(&[], false);
-        catalog.libraries = vec![
-            SteamLibrary {
-                root: offline,
-                available: false,
-            },
-            SteamLibrary {
-                root: missing,
-                available: true,
-            },
-            SteamLibrary {
-                root: present.clone(),
-                available: true,
-            },
-        ];
-        let scan = CatalogScan::read(Some(catalog));
-        assert_eq!(
-            scan.locations,
-            wdeck_browse::SteamLocations::discover([present.as_path()])
-        );
-        assert_ne!(scan.locations, wdeck_browse::SteamLocations::default());
-        assert_eq!(
-            CatalogScan::read(None).locations,
-            wdeck_browse::SteamLocations::default()
-        );
+        let offline = catalog.libraries[0].clone();
+        let online = SteamLibrary {
+            root: "/primary".into(),
+            available: true,
+        };
+        catalog.libraries.extend([online.clone(), offline.clone()]);
+        let initial = CatalogScan::read(Some(catalog.clone())).libraries;
+        assert_eq!(initial, [offline, online]);
+        catalog.libraries.reverse();
+        assert_eq!(CatalogScan::read(Some(catalog.clone())).libraries, initial);
+        catalog.libraries[0].available = true;
+        assert_ne!(CatalogScan::read(Some(catalog.clone())).libraries, initial);
+        assert!(CatalogScan::read(None).libraries.is_empty());
     }
 
     #[test]

@@ -99,12 +99,19 @@ fn read_mounts() -> String {
 }
 
 fn remote_path(path: &Path, table: &str) -> bool {
+    remote_mount(path, mount_points(table))
+}
+
+fn remote_mount<'a, P: AsRef<Path>>(
+    path: &Path,
+    mounts: impl Iterator<Item = (P, &'a str)>,
+) -> bool {
     if path.starts_with("/run/user") && path.components().any(|part| part.as_os_str() == "gvfs") {
         return true;
     }
-    mount_points(table)
+    mounts
         .filter(|(point, _)| path.starts_with(point))
-        .max_by_key(|(point, _)| point.components().count())
+        .max_by_key(|(point, _)| point.as_ref().components().count())
         .is_some_and(|(_, kind)| {
             matches!(
                 kind,
@@ -142,16 +149,44 @@ fn location(name: &str, path: PathBuf, detail: &str) -> Item {
     }
 }
 
-/// Browseable Steam shortcuts from one catalogue pass. Keep identity as
-/// well as the displayed path so remounting a different volume refreshes
-/// an otherwise identical list. This grants no authority over its contents.
+/// Verified shortcuts for one locations listing. No directory contents or
+/// file permissions are carried over to the next request.
 #[derive(Default, Debug, Eq, PartialEq)]
 pub struct SteamLocations(Vec<(PathBuf, Identity)>);
 
 impl SteamLocations {
-    /// Run alongside Steam discovery, never in the session event loop or
-    /// while projecting a locations page. Steam checks steamapps, not common.
+    /// Classify the actual common path, including a separate mount below
+    /// steamapps. Consult the mount table once and never open a candidate
+    /// while deciding which directory lane is safe.
+    pub fn uses_remote_lane<'a>(libraries: impl IntoIterator<Item = &'a Path>) -> bool {
+        let mut paths = libraries.into_iter().peekable();
+        if paths.peek().is_none() {
+            return false;
+        }
+        Self::remote_in(paths, &read_mounts())
+    }
+
+    fn remote_in<'a>(mut paths: impl Iterator<Item = &'a Path>, table: &str) -> bool {
+        // Parse and unescape each mount once for the whole set of libraries.
+        let points: Vec<_> = mount_points(table).collect();
+        paths.any(|root| {
+            remote_mount(
+                &root.join("steamapps/common"),
+                points.iter().map(|(path, kind)| (path, *kind)),
+            )
+        })
+    }
+
     pub fn discover<'a>(libraries: impl IntoIterator<Item = &'a Path>) -> Self {
+        Self::discover_while(libraries, &|| true)
+    }
+
+    /// A catalogue's available flag describes steamapps at scan time. A
+    /// fresh read must check common even after the Steam client exits.
+    pub fn discover_while<'a>(
+        libraries: impl IntoIterator<Item = &'a Path>,
+        current: &dyn Fn() -> bool,
+    ) -> Self {
         let mut paths: Vec<_> = libraries
             .into_iter()
             .map(|root| root.join("steamapps/common"))
@@ -161,9 +196,15 @@ impl SteamLocations {
         paths.dedup();
         let mut verified = Vec::new();
         for path in paths {
+            if !current() {
+                break;
+            }
             let Ok(directory) = Dir::open(&path) else {
                 continue;
             };
+            if !current() {
+                break;
+            }
             let Ok(identity) = directory.identity() else {
                 continue;
             };
@@ -678,6 +719,38 @@ mod tests {
         assert!(entries
             .iter()
             .any(|e| e.name == "wDeck 游戏目录" && e.path == common));
+    }
+
+    #[test]
+    fn steam_probe_lane_follows_the_longest_mount_at_common() {
+        let table = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                     2 1 8:2 / /local/steamapps/common rw - nfs server:/games rw\n\
+                     3 1 8:3 / /remote rw - cifs //server/share rw\n\
+                     4 3 8:4 / /remote/steamapps/common rw - ext4 /dev/sda2 rw";
+        let local = Path::new("/local");
+        let remote = Path::new("/remote");
+        assert!(SteamLocations::remote_in(
+            [remote, local].into_iter(),
+            table
+        ));
+        assert!(!SteamLocations::remote_in([remote].into_iter(), table));
+    }
+
+    #[test]
+    fn a_cancelled_probe_stops_before_the_next_library() {
+        let home = tempfile::tempdir().unwrap();
+        let a = home.path().join("a");
+        let b = home.path().join("b");
+        for root in [&a, &b] {
+            fs::create_dir_all(root.join("steamapps/common")).unwrap();
+        }
+        let calls = std::cell::Cell::new(0);
+        let cancelled = SteamLocations::discover_while([a.as_path(), b.as_path()], &|| {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        });
+        assert_eq!(cancelled, SteamLocations::default());
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]

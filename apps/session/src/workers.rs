@@ -518,7 +518,10 @@ impl Workers {
         tx.try_send(w).is_ok()
     }
 
-    pub(super) fn set_steam_locations(&mut self, locations: wdeck_browse::SteamLocations) -> bool {
+    pub(super) fn set_steam_locations(
+        &mut self,
+        locations: Vec<wdeck_launcher::SteamLibrary>,
+    ) -> bool {
         self.directories.set_steam_locations(locations)
     }
 

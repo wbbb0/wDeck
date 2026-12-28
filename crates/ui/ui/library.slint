@@ -29,9 +29,9 @@ export component LibraryBackdrop inherits Rectangle {
         Image {width:parent.width;height:parent.height;source:root.grid-previous;image-fit:cover;opacity:root.grid-blend ? 0 : 1;
             animate opacity {duration:Palette.smooth;easing:ease-out;}}
     }
-    Rectangle {background:Palette.light ? @linear-gradient(90deg,#fffd 0%,#fffa 29%,#fff2 60%,#fff0 86%) : @linear-gradient(90deg,#000c 0%,#0008 29%,#0002 60%,#0000 86%);}
-    Rectangle {background:Palette.light ? @linear-gradient(0deg,#fffd 0%,#fff7 26%,#fff0 46%,#fff0 65%,#fff8 88%,#fffe 100%) : @linear-gradient(0deg,#000d 0%,#0007 26%,#0000 46%,#0000 65%,#0008 88%,#000e 100%);}
-    Rectangle {background:Palette.bg;opacity:root.progress*(Palette.light ? 0.89 : 0.74);}
+    Rectangle {background:Palette.light ? @linear-gradient(90deg,#fffc 0%,#fff7 29%,#fff1 60%,#fff0 86%) : @linear-gradient(90deg,#000c 0%,#0008 29%,#0002 60%,#0000 86%);}
+    Rectangle {background:Palette.light ? @linear-gradient(0deg,#fffd 0%,#fff5 26%,#fff0 46%,#fff0 65%,#fff6 88%,#fffe 100%) : @linear-gradient(0deg,#000d 0%,#0007 26%,#0000 46%,#0000 65%,#0008 88%,#000e 100%);}
+    Rectangle {background:Palette.bg;opacity:root.progress*(Palette.light ? 0.70 : 0.74);}
 
 }
 

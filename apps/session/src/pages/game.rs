@@ -587,7 +587,7 @@ impl Core {
                 self.inform("安装状态已变化，请重新检查");
                 return self.render_page(role);
             }
-            "back" => return self.pop(role),
+            "back" => return self.pop_back(role),
             "remove" => {
                 if self.pages.view(role) != Some(View::Remove(id.into())) {
                     return Ok(());

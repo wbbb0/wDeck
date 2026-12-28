@@ -735,7 +735,7 @@ impl Core {
             return Ok(());
         };
         if self.pages.view(role) == Some(View::Repair(id)) {
-            self.pop(role)?;
+            self.pop_back(role)?;
         }
         Ok(())
     }

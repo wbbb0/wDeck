@@ -182,6 +182,26 @@ impl Core {
         }
     }
 
+    // A root Back has already committed Home. Detach just this projection,
+    // leaving the workflow and any other open views intact. A draft or job
+    // still needs its card unless a live notification can reopen it.
+    pub(super) fn detach_import_view(&mut self, task: &str) -> Result<()> {
+        let hide = matches!(
+            self.import_close_action(task),
+            Some(TaskClose::Import {
+                action: ImportClose::HideCard,
+                ..
+            })
+        );
+        let Some(view) = self.imports.tasks.get_mut(task).filter(|view| view.open) else {
+            return Ok(());
+        };
+        view.hidden = hide;
+        self.focus.forget(task);
+        self.management.forget_source(task);
+        self.close_import(task, ImportClose::CloseView)
+    }
+
     // Switcher confirmations have just been matched against the current
     // complete TaskClose (including connection epoch and version) by close().
     pub(super) fn close_import(&mut self, task: &str, action: ImportClose) -> Result<()> {

@@ -216,7 +216,11 @@ impl Core {
         } else {
             self.enter_layout(origin)?;
         }
-        self.return_from_management(LAYOUTS)
+        if launch.is_some() {
+            self.return_from_management(LAYOUTS)
+        } else {
+            self.back_from_app(LAYOUTS)
+        }
     }
 
     pub(crate) fn layout_observation_allowed(&self) -> bool {

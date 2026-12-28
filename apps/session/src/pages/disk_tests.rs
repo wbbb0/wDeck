@@ -582,6 +582,71 @@ fn storage_editor_requires_the_current_plain_transfer_name_permit() {
 
 #[test]
 #[ignore = "needs isolated Xvfb, network namespace and built Home"]
+fn storage_actor_root_back_waits_for_home_and_retires_only_its_instance() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(actor_paths(&temp)?, false, tx, updates)?;
+    present_actor(&mut core, HOME)?;
+    core.open(HOME, Route::System)?;
+    let settings = present_actor(&mut core, SETTINGS)?;
+    let back = |core: &mut Core| -> Result<()> {
+        let revision = core.pages.permits[&SETTINGS].wire.revision;
+        core.back(SETTINGS)?;
+        core.settings_return(revision, None)
+    };
+    core.push(SETTINGS, View::Theme)?;
+    back(&mut core)?;
+    assert!(core.waiting.is_none(), "a nested route is not an app exit");
+    let revision = core.pages.permits[&SETTINGS].wire.revision;
+    core.back(SETTINGS)?;
+    core.settings_return(revision, SettingsRoute::Theme.parent())?;
+    assert_eq!(
+        core.pages.view(SETTINGS),
+        Some(View::System(SettingsCategory::Appearance))
+    );
+    core.return_from_management(SETTINGS)?;
+    present_actor(&mut core, HOME)?;
+    assert!(core.known_task(&settings), "business return isn't Back");
+    core.go(&settings)?;
+    present_actor(&mut core, SETTINGS)?;
+    back(&mut core)?;
+    assert!(core.known_task(&settings));
+    // Failed Home presentation, then an ordinary Home shortcut. Neither
+    // consumes the instance nor leaves a pending close for a later handoff.
+    core.abandon_management_entry("")?;
+    core.go(&settings)?;
+    present_actor(&mut core, SETTINGS)?;
+    core.go("home")?;
+    present_actor(&mut core, HOME)?;
+    assert!(core.known_task(&settings));
+    core.go(&settings)?;
+    present_actor(&mut core, SETTINGS)?;
+    back(&mut core)?;
+    assert!(core.known_task(&settings));
+    present_actor(&mut core, HOME)?;
+    assert!(!core.known_task(&settings));
+    assert!(core.pages.view(SETTINGS).is_none());
+    assert!(!core.focus.history.contains(&settings));
+    assert!(!core.management_cards().any(|card| card.id == settings));
+
+    let first = publish_named(&mut core, "First")?;
+    let second = publish_named(&mut core, "Second")?;
+    let a = enter_saves(&mut core, &first)?;
+    core.go("home")?;
+    present_actor(&mut core, HOME)?;
+    let b = enter_saves(&mut core, &second)?;
+    core.back(SAVES)?;
+    present_actor(&mut core, HOME)?;
+    assert!(core.known_task(&a));
+    assert!(!core.known_task(&b));
+    assert_eq!(enter_saves(&mut core, &first)?, a);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs isolated Xvfb, network namespace and built Home"]
 fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
     let temp = tempfile::tempdir()?;

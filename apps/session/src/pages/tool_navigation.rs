@@ -476,7 +476,7 @@ impl Core {
         {
             return Ok(());
         }
-        self.pop(role)
+        self.pop_back(role)
     }
 
     pub(crate) fn release_tool_task(&mut self, role: Role, task: &str) {

@@ -844,7 +844,7 @@ impl Core {
                 return self.open(r, Route::Hidden)
             }
             (_, "power") => return self.push(r, View::Power),
-            (_, "cancel") => return self.pop(r),
+            (_, "cancel") => return self.pop_back(r),
             (View::System(SettingsCategory::Input), "double") => {
                 let on = value.parse()?;
                 db::set(&self.db, "double_home", &on)?;

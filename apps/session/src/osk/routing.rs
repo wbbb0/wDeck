@@ -182,20 +182,23 @@ impl Core {
         Ok(())
     }
     fn live_editor_target(&self, generation: u64, to: Destination) -> bool {
-        self.focus.valid(generation, to.role)
-            && (to.role != pages::SETTINGS || self.pages.settings_editor_live(to.token))
+        if to.role.is_management() {
+            generation == self.focus.epoch && self.management_editor_live(to.role, to.token)
+        } else {
+            self.focus.valid(generation, to.role)
+        }
     }
 
     pub(crate) fn editor_target(&mut self, role: Role, token: u64, visible: bool) -> Result<()> {
         if !matches!(
             role,
-            Role::Home | Role::Import | Role::Files | pages::SETTINGS
+            Role::Home | Role::Import | Role::Files | Role::App(_)
         ) {
             return Ok(());
         }
         let target = (token != 0).then_some(Destination { role, token });
         let previously = self.control.keyboard.routing.editor;
-        if target.is_none() && previously.is_none() {
+        if target.is_none() && previously.is_none_or(|previous| previous.role != role) {
             return Ok(());
         }
         // A sidebar command may return to an editor which then republishes
@@ -459,6 +462,7 @@ impl Core {
             let _ = self.set_keyboard_capture(None);
         }
         self.control.keyboard.routing.editor = None;
+        self.retire_management_editor();
         self.control.keyboard.routing.recent_touch = None;
         let _ = self.end_auto_bottom();
         self.ui.resources.keyboard(None);
@@ -467,7 +471,9 @@ impl Core {
     pub(crate) fn bottom_editor_grant(&self) -> Option<u64> {
         let routes = &self.control.keyboard.routing;
         let id = routes.bottom?.id;
-        routes.editor_target(id).map(|_| id)
+        routes.editor_target(id)
+            .filter(|to| !to.role.is_management() || self.management_editor_live(to.role, to.token))
+            .map(|_| id)
     }
 
     pub(crate) fn bottom_editor_contact(&self, generation: u64, id: u64, sequence: u64) {

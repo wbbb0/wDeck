@@ -197,6 +197,10 @@ impl Application for Management {
     }
 
     fn switching_task(&mut self, c: &mut Context, next: &str) {
+        if self.live.get(&c.task).is_some_and(|state| state.history.staging()) {
+            // A deactivation can detach the host before CancelFrame arrives.
+            self.finish_frame(c, false);
+        }
         self.park(c);
         c.clear_management();
         // A host name on initial, unbound Activation is not an instance.

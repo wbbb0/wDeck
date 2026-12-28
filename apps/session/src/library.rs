@@ -1739,7 +1739,14 @@ impl Core {
                     if self.archive_visible(owner)
                         && self.archives.picker_owner(purpose) == Some(owner)
                     {
-                        self.request_file_pick(Role::Home, file_requests::Step::Archive { view: owner, purpose }, PathBuf::new())?;
+                        self.request_file_pick(
+                            Role::Home,
+                            file_requests::Step::Archive {
+                                view: owner,
+                                purpose,
+                            },
+                            PathBuf::new(),
+                        )?;
                     }
                 }
             }

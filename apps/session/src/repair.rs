@@ -454,7 +454,9 @@ impl State {
     }
 
     pub(super) fn picker_matches(&self, id: Uuid, purpose: Pick) -> bool {
-        self.drafts.get(&id).is_some_and(|draft| draft.picker == Some(purpose))
+        self.drafts
+            .get(&id)
+            .is_some_and(|draft| draft.picker == Some(purpose))
     }
 
     fn cancel(&self, id: Uuid) {
@@ -757,7 +759,11 @@ impl Core {
                 draft.stage = Stage::Choose;
                 draft.picker = Some(purpose);
                 self.render_page(Role::Home)?;
-                self.request_file_pick(Role::Home, file_requests::Step::Repair { draft: id, purpose }, path)
+                self.request_file_pick(
+                    Role::Home,
+                    file_requests::Step::Repair { draft: id, purpose },
+                    path,
+                )
             }
             "check" => {
                 let Stage::Selected(change) = &draft.stage else {
@@ -783,7 +789,9 @@ impl Core {
         purpose: Pick,
         selection: Option<PickedPath>,
     ) -> Result<()> {
-        let Some(draft) = self.repair_draft(id).filter(|draft| draft.picker == Some(purpose))
+        let Some(draft) = self
+            .repair_draft(id)
+            .filter(|draft| draft.picker == Some(purpose))
         else {
             return Ok(());
         };

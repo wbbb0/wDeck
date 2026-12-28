@@ -811,8 +811,10 @@ mod tests {
     use super::*;
     #[test]
     fn remote_selection_receipt_dismisses_only_the_submitting_browser_once() {
-        let mut browser = Browser::default();
-        browser.id = 19;
+        let mut browser = Browser {
+            id: 19,
+            ..Default::default()
+        };
         browser.net.selecting = Some(31);
         assert!(!browser.network_selection(18, 31));
         assert!(!browser.network_selection(19, 30));

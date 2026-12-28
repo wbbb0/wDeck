@@ -146,17 +146,29 @@ impl Files {
         let current = self.current();
         let tab = self.tabs.remove(index);
         let removed = tab.browser_ref().0;
-        let origin = self.links.iter().position(|link| link.browser == removed)
+        let origin = self
+            .links
+            .iter()
+            .position(|link| link.browser == removed)
             .and_then(|at| self.links.remove(at).origin);
-        let restore = if current == Some(removed) { origin } else { current };
-        self.index = restore.and_then(|id| self.find_tab(id))
+        let restore = if current == Some(removed) {
+            origin
+        } else {
+            current
+        };
+        self.index = restore
+            .and_then(|id| self.find_tab(id))
             .unwrap_or_else(|| index.min(self.tabs.len().saturating_sub(1)));
         tab
     }
 
     fn retire(&mut self, c: &mut Context, request: u64) {
-        if let Some(index) = self.links.iter().find(|link| link.request == request)
-            .and_then(|link| self.find_tab(link.browser)) {
+        if let Some(index) = self
+            .links
+            .iter()
+            .find(|link| link.request == request)
+            .and_then(|link| self.find_tab(link.browser))
+        {
             if index == self.index {
                 c.clear();
             }
@@ -165,7 +177,10 @@ impl Files {
             tab.take_network_add();
             tab.cancel(c);
         }
-        c.send(Command::FileTab(FileTabCommand::Closed { request, empty: self.tabs.is_empty() }));
+        c.send(Command::FileTab(FileTabCommand::Closed {
+            request,
+            empty: self.tabs.is_empty(),
+        }));
     }
 
     fn active_browser(&mut self, c: &mut Context) {
@@ -308,7 +323,11 @@ impl Files {
         if self.current().is_some_and(|id| self.link(id).is_none()) {
             return;
         }
-        if let Some(index) = self.tabs.iter().position(|tab| self.link(tab.browser_ref().0).is_none()) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| self.link(tab.browser_ref().0).is_none())
+        {
             self.index = index;
         } else {
             self.open(c, PathBuf::new(), true);
@@ -324,11 +343,15 @@ impl Files {
                 return;
             }
             let selection = selection.map(|path| {
-                tab.selected_row().filter(|_| tab.selected().is_some_and(|item| item.path == path.path))
+                tab.selected_row()
+                    .filter(|_| tab.selected().is_some_and(|item| item.path == path.path))
                     .map_or(FileChoice::Current, FileChoice::Row)
             });
             c.send(Command::FileTab(FileTabCommand::Finish {
-                request: link.request, browser, serial, selection,
+                request: link.request,
+                browser,
+                serial,
+                selection,
             }));
             // Keep the tab until Session acknowledges settlement. A rejected
             // late command cannot leave an invisible, still-live request.
@@ -340,7 +363,6 @@ impl Files {
             c.send(Command::Exit);
         }
     }
-
 }
 impl wdeck_ui::Application for Files {
     fn scroll(&mut self, surface: Surface, dy: f32) -> bool {
@@ -358,9 +380,16 @@ impl wdeck_ui::Application for Files {
             Action::Receive(Event::Network(event)) => {
                 let active = c.active;
                 if let NetworkEvent::Add { request, browser } = &event {
-                    if self.link(*browser).is_some_and(|entry| entry.purpose == FilePurpose::Network(*request)) {
+                    if self
+                        .link(*browser)
+                        .is_some_and(|entry| entry.purpose == FilePurpose::Network(*request))
+                    {
                         if let Some(index) = self.find_tab(*browser) {
-                            self.tabs[index].network_event(c, &event, active && index == self.index);
+                            self.tabs[index].network_event(
+                                c,
+                                &event,
+                                active && index == self.index,
+                            );
                         }
                     }
                 } else {
@@ -376,7 +405,11 @@ impl wdeck_ui::Application for Files {
             }
             Action::Receive(Event::OpenPath(path)) => self.open(c, path, false),
             Action::Receive(Event::OpenFiles) => self.open_ordinary(c),
-            Action::Receive(Event::FileRequest { request, purpose, path }) => {
+            Action::Receive(Event::FileRequest {
+                request,
+                purpose,
+                path,
+            }) => {
                 let Some((browser, fresh)) = self.attach(request, purpose, path) else {
                     c.send(Command::FileTab(FileTabCommand::Busy { request }));
                     return;
@@ -384,7 +417,10 @@ impl wdeck_ui::Application for Files {
                 if self.source_scope.dismiss() {
                     c.clear();
                 }
-                c.send(Command::FileTab(FileTabCommand::Opened { request, browser }));
+                c.send(Command::FileTab(FileTabCommand::Opened {
+                    request,
+                    browser,
+                }));
                 if fresh && matches!(purpose, FilePurpose::Pick(_)) {
                     self.tabs[self.index].refresh(c);
                 }
@@ -491,7 +527,9 @@ impl wdeck_ui::Application for Files {
                 self.tabs[index].leave_connection_editor(c, true);
             }
             if !self.links.is_empty() {
-                c.send(Command::FileTab(FileTabCommand::Current { browser: self.current() }));
+                c.send(Command::FileTab(FileTabCommand::Current {
+                    browser: self.current(),
+                }));
             }
             self.active_browser(c);
         }
@@ -547,7 +585,10 @@ mod tests {
     }
 
     fn attach(files: &mut Files, id: u64, pick: Pick) -> u64 {
-        files.attach(id, FilePurpose::Pick(pick), "/same".into()).unwrap().0
+        files
+            .attach(id, FilePurpose::Pick(pick), "/same".into())
+            .unwrap()
+            .0
     }
 
     #[test]
@@ -559,17 +600,30 @@ mod tests {
         let b = attach(&mut files, 2, Pick::LocalDirectory(22));
         assert_ne!(a, b);
         assert_eq!(files.tabs.len(), 11);
-        assert!(files.attach(3, FilePurpose::Pick(Pick::LocalFile(23)), "/same".into()).is_none());
+        assert!(files
+            .attach(3, FilePurpose::Pick(Pick::LocalFile(23)), "/same".into())
+            .is_none());
         assert_eq!(attach(&mut files, 1, Pick::Root), a);
         assert_eq!(files.tabs.len(), 11);
-        assert!(files.attach(1, FilePurpose::Pick(Pick::LocalFile(23)), "/same".into()).is_none());
+        assert!(files
+            .attach(1, FilePurpose::Pick(Pick::LocalFile(23)), "/same".into())
+            .is_none());
         assert_eq!(attach(&mut files, 2, Pick::LocalDirectory(22)), b);
         files.remove_tab(files.index);
         assert_eq!(files.current(), Some(a));
         files.remove_tab(files.index);
         assert_eq!(files.current(), ordinary.last().copied());
-        assert_eq!(files.tabs.iter().map(|b| b.browser_ref().0).collect::<Vec<_>>(), ordinary);
-        assert!(files.attach(1, FilePurpose::Pick(Pick::Root), "/same".into()).is_none());
+        assert_eq!(
+            files
+                .tabs
+                .iter()
+                .map(|b| b.browser_ref().0)
+                .collect::<Vec<_>>(),
+            ordinary
+        );
+        assert!(files
+            .attach(1, FilePurpose::Pick(Pick::Root), "/same".into())
+            .is_none());
     }
 
     #[test]

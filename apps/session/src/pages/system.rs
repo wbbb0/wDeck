@@ -925,13 +925,28 @@ mod tests {
             },
             ..Default::default()
         };
+        std::os::unix::fs::symlink("/bin/cat", temp.path().join(Role::Files.program()))?;
+        core.ui.start(
+            temp.path(),
+            Role::Files,
+            &Theme::default(),
+            &Status::default(),
+        )?;
+        let epoch = core.ui.epoch(Role::Files).unwrap();
+        core.focus.current = Some(crate::focus::Scene {
+            base: crate::focus::Target::ui(Role::Files, 1, "files".into()),
+            layer: None,
+        });
+        core.focus.confirmed = true;
+        core.file_action(epoch, FileActionCommand::Browser(Some(77)))?;
         core.network_request(
             Role::Files,
-            1,
+            epoch,
             NetworkCommand::Save {
                 serial: 1,
                 info,
-                from_import: false,
+                browser: 77,
+                request: None,
                 login: None,
             },
         )?;
@@ -940,8 +955,11 @@ mod tests {
         let clear = |core: &mut Core| {
             core.network_request(
                 Role::Files,
-                1,
-                NetworkCommand::Forget(connections[0].root()),
+                epoch,
+                NetworkCommand::Forget {
+                    browser: 77,
+                    path: connections[0].root(),
+                },
             )
         };
         let seat = core.monitor.seat.power_seat().unwrap();

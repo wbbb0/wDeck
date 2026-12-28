@@ -228,7 +228,11 @@ impl Slot {
         }
         if !busy && !self.remember_session.load(Ordering::Relaxed) {
             let mut login = self.login.lock().unwrap();
-            if login.password.as_ref().is_some_and(|password| !password.keep_for_session) {
+            if login
+                .password
+                .as_ref()
+                .is_some_and(|password| !password.keep_for_session)
+            {
                 login.password = None;
                 self.generation.fetch_add(1, Ordering::AcqRel);
             }

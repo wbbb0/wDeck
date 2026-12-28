@@ -137,7 +137,13 @@ impl Network {
     pub fn close(&mut self, c: &mut Context) {
         self.reset(c);
         if let Some(request) = self.delegation.take() {
-            send(c, NetworkCommand::CancelAdd { browser: self.browser, request });
+            send(
+                c,
+                NetworkCommand::CancelAdd {
+                    browser: self.browser,
+                    request,
+                },
+            );
         }
     }
     pub fn take_add(&mut self) -> bool {
@@ -161,12 +167,24 @@ impl Network {
     }
     fn reset(&mut self, c: &mut Context) {
         if self.snapshot != 0 {
-            send(c, NetworkCommand::Release { browser: self.browser, snapshot: self.snapshot });
+            send(
+                c,
+                NetworkCommand::Release {
+                    browser: self.browser,
+                    snapshot: self.snapshot,
+                },
+            );
         }
         if let Some((snapshot, NetworkQuery::List(_) | NetworkQuery::Authenticate { .. })) =
             &self.pending
         {
-            send(c, NetworkCommand::Release { browser: self.browser, snapshot: *snapshot });
+            send(
+                c,
+                NetworkCommand::Release {
+                    browser: self.browser,
+                    snapshot: *snapshot,
+                },
+            );
         }
         self.selecting = None;
         if let Some(serial) = self.saving.take() {
@@ -459,12 +477,15 @@ impl Network {
         if self.selecting.is_none() && self.snapshot != 0 {
             let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
             self.selecting = Some(serial);
-            send(c, NetworkCommand::Select {
-                browser: self.browser,
-                serial,
-                snapshot: self.snapshot,
-                source,
-            });
+            send(
+                c,
+                NetworkCommand::Select {
+                    browser: self.browser,
+                    serial,
+                    snapshot: self.snapshot,
+                    source,
+                },
+            );
         }
     }
     fn select(&mut self, c: &mut Context) {
@@ -665,11 +686,20 @@ impl Network {
                     Err(error) => self.error = error.message().into(),
                 }
             }
-            NetworkEvent::AddFinished { request, browser, serial, result }
-                if picker && *browser == self.browser =>
-            {
+            NetworkEvent::AddFinished {
+                request,
+                browser,
+                serial,
+                result,
+            } if picker && *browser == self.browser => {
                 if *request != 0 {
-                    send(c, NetworkCommand::AckAdd { browser: self.browser, request: *request });
+                    send(
+                        c,
+                        NetworkCommand::AckAdd {
+                            browser: self.browser,
+                            request: *request,
+                        },
+                    );
                 }
                 if self.requested != Some(*serial) {
                     return;
@@ -685,9 +715,11 @@ impl Network {
                     Err(error) => self.error = error.message().into(),
                 }
             }
-            NetworkEvent::Selected { browser, serial, result }
-                if *browser == self.browser && self.selecting == Some(*serial) =>
-            {
+            NetworkEvent::Selected {
+                browser,
+                serial,
+                result,
+            } if *browser == self.browser && self.selecting == Some(*serial) => {
                 self.selecting = None;
                 if let Err(error) = result {
                     self.error = error.message().into();
@@ -1093,7 +1125,13 @@ impl Network {
                     let serial = *self
                         .requested
                         .get_or_insert_with(|| SERIAL.fetch_add(1, Ordering::Relaxed));
-                    send(c, NetworkCommand::Add { browser: self.browser, serial })
+                    send(
+                        c,
+                        NetworkCommand::Add {
+                            browser: self.browser,
+                            serial,
+                        },
+                    )
                 } else {
                     self.add(c);
                 }

@@ -441,7 +441,9 @@ impl Pages {
         )
     }
     pub(super) fn contains_view(&self, role: Role, view: &View) -> bool {
-        self.stacks.get(&role).is_some_and(|stack| stack.contains(view))
+        self.stacks
+            .get(&role)
+            .is_some_and(|stack| stack.contains(view))
     }
 
     pub(super) fn view(&self, r: Role) -> Option<View> {
@@ -917,9 +919,7 @@ impl Core {
             Some(_) => self.pop(role),
             None => match role {
                 Role::Shell | Role::Switcher => self.return_from_layer(),
-                Role::Files | Role::Import => {
-                    self.go("home")
-                }
+                Role::Files | Role::Import => self.go("home"),
                 _ => Ok(()),
             },
         }

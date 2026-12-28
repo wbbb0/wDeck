@@ -54,8 +54,7 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
     finish(&mut core)?;
     assert_eq!(core.pages.permits[&Role::Home].wire.title, "本机合成清单");
     click(&mut core, "list-pick", "")?;
-    let purpose = core.file_requests.last_pick()
-        .context("picker request")?;
+    let purpose = core.file_requests.last_pick().context("picker request")?;
     assert!(core.steam_list_picker_matches(purpose));
     core.steam_list_focus(Some(Role::Shell));
     assert!(core.steam_list_picker_matches(purpose));
@@ -63,7 +62,9 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
     assert!(!core.steam_list_picker_matches(purpose));
     core.render_page(Role::Home)?;
     click(&mut core, "list-pick", "")?;
-    let purpose = core.file_requests.last_pick()
+    let purpose = core
+        .file_requests
+        .last_pick()
         .context("new picker request")?;
     let source = home.join("fixture.txt");
     std::fs::write(

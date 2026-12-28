@@ -736,7 +736,11 @@ impl Core {
         let pick = Pick::LocalFile(Uuid::new_v4().as_u128() as u64);
         self.steam_list.screen = Screen::Pick(pick, name);
         self.render_page(Role::Home)?;
-        self.request_file_pick(Role::Home, crate::file_requests::Step::Steam(pick), PathBuf::new())
+        self.request_file_pick(
+            Role::Home,
+            crate::file_requests::Step::Steam(pick),
+            PathBuf::new(),
+        )
     }
 
     pub(super) fn steam_list_back(&mut self) -> Result<()> {

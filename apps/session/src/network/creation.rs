@@ -14,8 +14,14 @@ impl Request {
     fn bound(self, core: &Core) -> bool {
         match self.request {
             Some(request) => core.network_provider(request, self.epoch, self.browser),
-            None => core.files_tasks.network_browser(self.epoch, self.browser)
-                && core.network.calls.provider(self.epoch, self.browser).is_none(),
+            None => {
+                core.files_tasks.network_browser(self.epoch, self.browser)
+                    && core
+                        .network
+                        .calls
+                        .provider(self.epoch, self.browser)
+                        .is_none()
+            }
         }
     }
 
@@ -46,18 +52,19 @@ impl Core {
         }
         let pool = self.network.pool.clone();
         let tx = self.network.tx.clone();
-        self.network.queue(ticket, None, false, Effect::Create(request), move |stop| {
-            let prepared = pool.prepare_new(info, login.password, stop)?;
-            pool.publish_with(prepared, stop, |info| {
-                let (vote, decision) = bounded(1);
-                tx.send((ticket, Ok(Reply::Prepared(Box::new(info.clone()), vote))))
-                    .map_err(|_| NetworkError::Cancelled)?;
-                // A decision may already be committed. Do not time it out or
-                // reinterpret a late cancel while waiting for the actor.
-                decision.recv().unwrap_or(Err(NetworkError::Cancelled))
+        self.network
+            .queue(ticket, None, false, Effect::Create(request), move |stop| {
+                let prepared = pool.prepare_new(info, login.password, stop)?;
+                pool.publish_with(prepared, stop, |info| {
+                    let (vote, decision) = bounded(1);
+                    tx.send((ticket, Ok(Reply::Prepared(Box::new(info.clone()), vote))))
+                        .map_err(|_| NetworkError::Cancelled)?;
+                    // A decision may already be committed. Do not time it out or
+                    // reinterpret a late cancel while waiting for the actor.
+                    decision.recv().unwrap_or(Err(NetworkError::Cancelled))
+                })?;
+                Ok(Reply::Published)
             })?;
-            Ok(Reply::Published)
-        })?;
         self.network.bind(ticket, request.browser, None);
         Ok(())
     }
@@ -70,7 +77,8 @@ impl Core {
         result: wdeck_remote::Result<Reply>,
     ) {
         if let Ok(Reply::Prepared(info, vote)) = result {
-            let decision = if pending.revoked || pending.cancel.load(Ordering::Acquire)
+            let decision = if pending.revoked
+                || pending.cancel.load(Ordering::Acquire)
                 || !request.current(self)
             {
                 Err(NetworkError::Cancelled)
@@ -88,7 +96,10 @@ impl Core {
                 // A new key must be in the picker's catalog before it can locate
                 // the returned row. Replacement follows a different order.
                 self.broadcast_network(true);
-                if self.saved_network(ticket.2, Ok(info.key), request.request).is_err() {
+                if self
+                    .saved_network(ticket.2, Ok(info.key), request.request)
+                    .is_err()
+                {
                     self.inform("无法返回导入器，请重新打开");
                 }
             }

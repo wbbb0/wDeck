@@ -583,7 +583,11 @@ mod tests {
 
     #[test]
     fn unpublished_connections_clean_up_on_refusal_but_keep_committed_records() -> Result<()> {
-        for outcome in [Err(NetworkError::Cancelled), Err(NetworkError::Unavailable), Ok(())] {
+        for outcome in [
+            Err(NetworkError::Cancelled),
+            Err(NetworkError::Unavailable),
+            Ok(()),
+        ] {
             let temp = Temp::new();
             let info = info();
             let key = Key::new(&info).unwrap();

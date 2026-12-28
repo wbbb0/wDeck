@@ -419,7 +419,9 @@ impl Workers {
             for job in jobs {
                 let ev = match job {
                     Work::Memory(sample) => Update::Memory(sample.generation, sample.read()),
-                    Work::VerifyFile(request, check) => Update::VerifiedFile(request, check.verify()),
+                    Work::VerifyFile(request, check) => {
+                        Update::VerifiedFile(request, check.verify())
+                    }
                     Work::Scan | Work::ManualScan => {
                         let user = matches!(job, Work::ManualScan);
                         let mut steam = wdeck_launcher::steam_root_discovery();
@@ -521,8 +523,7 @@ impl Workers {
         root: PathBuf,
         usage: directory::BrowseUse,
     ) -> bool {
-        self.directories
-            .visit(role, epoch, request, root, usage)
+        self.directories.visit(role, epoch, request, root, usage)
     }
 
     pub fn cancel_browse(&self, role: Role, epoch: u64, browser: u64, serial: u64) {

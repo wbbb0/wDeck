@@ -368,7 +368,9 @@ impl Transfers {
     }
 
     pub(super) fn picker_matches(&self, install: Uuid, purpose: Pick) -> bool {
-        self.drafts.get(&install).is_some_and(|draft| draft.picker == Some(purpose))
+        self.drafts
+            .get(&install)
+            .is_some_and(|draft| draft.picker == Some(purpose))
     }
 
     pub(super) fn revoke_route(&mut self) {
@@ -1010,12 +1012,21 @@ impl Core {
                 }
                 self.transfers.serial = self.transfers.serial.wrapping_add(1).max(1);
                 let draft = self.transfers.drafts.get_mut(&id).unwrap();
-                let purpose = draft.picker.unwrap_or(Pick::LocalDirectory(FIRST_PICK | self.transfers.serial));
+                let purpose = draft
+                    .picker
+                    .unwrap_or(Pick::LocalDirectory(FIRST_PICK | self.transfers.serial));
                 draft.picker = Some(purpose);
                 draft.review = None;
                 draft.category_approval = None;
                 let path = draft.target.clone().unwrap_or_default();
-                return self.request_file_pick(Role::Home, file_requests::Step::Transfer { install: id, purpose }, path);
+                return self.request_file_pick(
+                    Role::Home,
+                    file_requests::Step::Transfer {
+                        install: id,
+                        purpose,
+                    },
+                    path,
+                );
             }
             "transfer-change" => {
                 if let Some(draft) = self.transfers.drafts.get_mut(&id) {
@@ -1092,7 +1103,10 @@ impl Core {
         purpose: Pick,
         picked: Option<PickedPath>,
     ) -> Result<bool> {
-        let Some(draft) = self.transfers.drafts.get_mut(&id)
+        let Some(draft) = self
+            .transfers
+            .drafts
+            .get_mut(&id)
             .filter(|draft| draft.picker == Some(purpose))
         else {
             return Ok(false);

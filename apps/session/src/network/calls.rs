@@ -33,13 +33,19 @@ pub(super) struct Calls {
 
 impl Calls {
     fn reserve(&mut self, owner: Owner, serial: u64) -> wdeck_remote::Result<u64> {
-        if let Some((id, call)) = self.entries.iter().find(|(_, call)| {
-            call.owner.epoch == owner.epoch && call.serial == serial
-        }) {
-            return (call.owner == owner).then_some(*id).ok_or(NetworkError::Changed);
+        if let Some((id, call)) = self
+            .entries
+            .iter()
+            .find(|(_, call)| call.owner.epoch == owner.epoch && call.serial == serial)
+        {
+            return (call.owner == owner)
+                .then_some(*id)
+                .ok_or(NetworkError::Changed);
         }
         if serial == 0
-            || self.watermark.is_some_and(|(epoch, last)| epoch == owner.epoch && serial <= last)
+            || self
+                .watermark
+                .is_some_and(|(epoch, last)| epoch == owner.epoch && serial <= last)
         {
             return Err(NetworkError::Changed);
         }
@@ -51,19 +57,25 @@ impl Calls {
             return Err(NetworkError::Busy);
         }
         self.next = self.next.checked_add(1).ok_or(NetworkError::Limit)?;
-        self.entries.insert(self.next, Call {
-            owner,
-            serial,
-            provider: None,
-            result: None,
-        });
+        self.entries.insert(
+            self.next,
+            Call {
+                owner,
+                serial,
+                provider: None,
+                result: None,
+            },
+        );
         Ok(self.next)
     }
 
     fn bind(&mut self, id: u64, epoch: u64, browser: u64) -> bool {
-        if browser == 0 || self.entries.iter().any(|(&other, call)| {
-            other != id && call.provider == Some((epoch, browser))
-        }) {
+        if browser == 0
+            || self
+                .entries
+                .iter()
+                .any(|(&other, call)| other != id && call.provider == Some((epoch, browser)))
+        {
             return false;
         }
         let Some(call) = self.entries.get_mut(&id) else {
@@ -73,19 +85,23 @@ impl Calls {
     }
 
     pub(super) fn accepts(&self, id: u64, epoch: u64, browser: u64) -> bool {
-        self.entries.get(&id).is_some_and(|call| {
-            call.result.is_none() && call.provider == Some((epoch, browser))
-        })
+        self.entries
+            .get(&id)
+            .is_some_and(|call| call.result.is_none() && call.provider == Some((epoch, browser)))
     }
 
     pub(super) fn provider(&self, epoch: u64, browser: u64) -> Option<u64> {
-        self.entries.iter().find_map(|(&id, call)| {
-            (call.provider == Some((epoch, browser))).then_some(id)
-        })
+        self.entries
+            .iter()
+            .find_map(|(&id, call)| (call.provider == Some((epoch, browser))).then_some(id))
     }
 
     fn settle(&mut self, id: u64, result: wdeck_remote::Result<String>) -> bool {
-        let Some(call) = self.entries.get_mut(&id).filter(|call| call.result.is_none()) else {
+        let Some(call) = self
+            .entries
+            .get_mut(&id)
+            .filter(|call| call.result.is_none())
+        else {
             return false;
         };
         call.result = Some(result);
@@ -137,7 +153,10 @@ impl Calls {
         let owner = Owner {
             epoch: 99,
             browser: 1,
-            step: Step { task: "import:closed".into(), revision: 1 },
+            step: Step {
+                task: "import:closed".into(),
+                revision: 1,
+            },
         };
         let id = self.reserve(owner, 1).unwrap();
         assert!(self.bind(id, epoch, browser));
@@ -155,7 +174,7 @@ impl Core {
         (self.ui.epoch(Role::Import) == Some(owner.epoch)
             && self.workflow.network_source_revision(&owner.step.task) == Some(owner.step.revision)
             && self.network.pickers.get(&(owner.epoch, owner.browser)) == Some(&owner.step))
-            .then_some(owner)
+        .then_some(owner)
     }
 
     pub(super) fn network_provider(&self, request: u64, epoch: u64, browser: u64) -> bool {
@@ -166,19 +185,33 @@ impl Core {
 
     pub(super) fn request_add(&mut self, epoch: u64, browser: u64, serial: u64) -> Result<()> {
         self.flush_network_tabs();
-        let reserved = self.network_step(Role::Import, epoch, browser)
+        let reserved = self
+            .network_step(Role::Import, epoch, browser)
             .and_then(|step| step.ok_or(NetworkError::Changed))
             .and_then(|step| {
                 let task = step.task.clone();
-                let owner = Owner { epoch, browser, step };
-                self.network.calls.reserve(owner, serial).map(|id| (id, task))
+                let owner = Owner {
+                    epoch,
+                    browser,
+                    step,
+                };
+                self.network
+                    .calls
+                    .reserve(owner, serial)
+                    .map(|id| (id, task))
             });
         let (id, task) = match reserved {
             Ok(reservation) => reservation,
             Err(error) => {
-                self.ui.emit(Role::Import, Event::Network(NetworkEvent::AddFinished {
-                    request: 0, browser, serial, result: Err(error),
-                }));
+                self.ui.emit(
+                    Role::Import,
+                    Event::Network(NetworkEvent::AddFinished {
+                        request: 0,
+                        browser,
+                        serial,
+                        result: Err(error),
+                    }),
+                );
                 return Ok(());
             }
         };
@@ -195,7 +228,9 @@ impl Core {
 
     // Called only after the Files coordinator accepted the tab acknowledgement.
     pub(crate) fn network_tab_ready(&mut self, request: u64, browser: u64) {
-        let Some(epoch) = self.ui.epoch(Role::Files) else { return };
+        let Some(epoch) = self.ui.epoch(Role::Files) else {
+            return;
+        };
         if self.network_owner(request).is_none() {
             self.network.calls.entries.remove(&request);
             self.retire_network_tab(request);
@@ -203,7 +238,10 @@ impl Core {
         }
         if self.network.calls.bind(request, epoch, browser) {
             self.network_catalog(Role::Files);
-            self.ui.emit(Role::Files, Event::Network(NetworkEvent::Add { request, browser }));
+            self.ui.emit(
+                Role::Files,
+                Event::Network(NetworkEvent::Add { request, browser }),
+            );
         }
     }
 
@@ -294,7 +332,9 @@ mod tests {
         assert!(matches!(
             calls.receipt(first),
             Some(NetworkEvent::AddFinished {
-                browser: 1, result: Err(NetworkError::Cancelled), ..
+                browser: 1,
+                result: Err(NetworkError::Cancelled),
+                ..
             })
         ));
         assert!(!calls.ack(first, 6, 1));

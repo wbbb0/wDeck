@@ -168,7 +168,11 @@ impl Wizard {
                 browser,
                 serial,
                 result: Ok(()),
-            })) if self.browser.as_ref().is_some_and(|b| b.network_selection(browser, serial)) => {
+            })) if self
+                .browser
+                .as_ref()
+                .is_some_and(|b| b.network_selection(browser, serial)) =>
+            {
                 self.dismiss(c)
             }
             Action::Receive(Event::Network(event)) => {

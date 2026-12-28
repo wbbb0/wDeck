@@ -364,7 +364,8 @@ fn authorize_page(
     home: &Path,
 ) -> Option<PageProof> {
     if job.usage == BrowseUse::Picker {
-        return crate::file_requests::PickPage::from_snapshot(page, snapshot).map(PageProof::Picker);
+        return crate::file_requests::PickPage::from_snapshot(page, snapshot)
+            .map(PageProof::Picker);
     }
     if job.usage != BrowseUse::Actions
         || page.path.as_os_str().is_empty()

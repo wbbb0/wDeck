@@ -28,11 +28,26 @@ pub enum FileChoice {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FileTabCommand {
-    Opened { request: u64, browser: u64 },
-    Busy { request: u64 },
-    Current { browser: Option<u64> },
-    Finish { request: u64, browser: u64, serial: u64, selection: Option<FileChoice> },
-    Closed { request: u64, empty: bool },
+    Opened {
+        request: u64,
+        browser: u64,
+    },
+    Busy {
+        request: u64,
+    },
+    Current {
+        browser: Option<u64>,
+    },
+    Finish {
+        request: u64,
+        browser: u64,
+        serial: u64,
+        selection: Option<FileChoice>,
+    },
+    Closed {
+        request: u64,
+        empty: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -479,7 +494,11 @@ pub enum Event {
     },
     OpenPath(PathBuf),
     OpenFiles,
-    FileRequest { request: u64, purpose: FilePurpose, path: PathBuf },
+    FileRequest {
+        request: u64,
+        purpose: FilePurpose,
+        path: PathBuf,
+    },
     RetireFileRequest(u64),
     LocationsChanged,
     Toast(Option<Toast>),

@@ -144,7 +144,9 @@ fn storage_actor_archive_replies_follow_the_install_and_generation() -> Result<(
     press(&mut core, "manual-add")?;
     press(&mut core, "exchange-open")?;
     press(&mut core, "exchange-export")?;
-    let ticket = core.file_requests.last_pick()
+    let ticket = core
+        .file_requests
+        .last_pick()
         .context("missing archive ticket")?;
     let first_owner = core.pages.archive.unwrap();
     core.push(HOME, b.clone())?;
@@ -197,15 +199,22 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     core.start_repair(HOME, first.clone(), repair::Kind::Entry)?;
     let a = core.pages.view(HOME);
     press(&mut core, "choose")?;
-    let ticket = core.file_requests.last_pick()
+    let ticket = core
+        .file_requests
+        .last_pick()
         .context("missing repair ticket")?;
     core.start_repair(HOME, second.clone(), repair::Kind::Entry)?;
     let b = core.pages.view(HOME);
     assert_ne!(a, b);
-    let Some(View::Repair(a_id)) = a else { anyhow::bail!("missing first repair draft"); };
-    let Some(View::Repair(b_id)) = b else { anyhow::bail!("missing second repair draft"); };
+    let Some(View::Repair(a_id)) = a else {
+        anyhow::bail!("missing first repair draft");
+    };
+    let Some(View::Repair(b_id)) = b else {
+        anyhow::bail!("missing second repair draft");
+    };
     core.repair_selection(
-        a_id, ticket,
+        a_id,
+        ticket,
         Some(PickedPath {
             entry_hint: None,
             path: replacement,
@@ -216,10 +225,13 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     assert!(!core.repairing(second.install.id));
     assert!(!core.archive_available(&first.id())?);
     press(&mut core, "choose")?;
-    let other = core.file_requests.last_pick()
+    let other = core
+        .file_requests
+        .last_pick()
         .context("missing other repair ticket")?;
     core.repair_selection(
-        b_id, other,
+        b_id,
+        other,
         Some(PickedPath {
             entry_hint: None,
             path: second.install.root.join("other"),
@@ -249,7 +261,9 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     assert_eq!(db::get(&core.db, &first.id())?, Some(first));
     assert!(page(&core).field("apply").is_none());
     press(&mut core, "choose")?;
-    let ticket = core.file_requests.last_pick()
+    let ticket = core
+        .file_requests
+        .last_pick()
         .context("missing second ticket")?;
     core.close_file_provider()?;
     core.repair_selection(a_id, ticket, None)?;
@@ -281,10 +295,22 @@ fn storage_actor_file_delegates_settle_independently_and_forget_a_lost_owner() -
         core.begin_transfer(id)?;
         press(&mut core, "transfer-choose")?;
         let events = core.file_requests.offer(70);
-        let [Event::FileRequest { request, purpose: FilePurpose::Pick(pick), .. }] = events.as_slice()
-        else { anyhow::bail!("expected one new ticket"); };
+        let [Event::FileRequest {
+            request,
+            purpose: FilePurpose::Pick(pick),
+            ..
+        }] = events.as_slice()
+        else {
+            anyhow::bail!("expected one new ticket");
+        };
         offers.push((*request, *pick));
-        core.file_tab_lifecycle(70, FileTabCommand::Opened { request: *request, browser })?;
+        core.file_tab_lifecycle(
+            70,
+            FileTabCommand::Opened {
+                request: *request,
+                browser,
+            },
+        )?;
     }
     let (a, a_pick) = offers[0];
     let (b, b_pick) = offers[1];
@@ -305,9 +331,21 @@ fn storage_actor_file_delegates_settle_independently_and_forget_a_lost_owner() -
     press(&mut core, "root")?;
     let root = core.workflow.root().to_owned();
     let offered = core.file_requests.offer(70);
-    let [Event::FileRequest { request, purpose: FilePurpose::Pick(Pick::Root), .. }] = offered.as_slice()
-    else { anyhow::bail!("missing library root request"); };
-    core.file_tab_lifecycle(70, FileTabCommand::Opened { request: *request, browser: 11 })?;
+    let [Event::FileRequest {
+        request,
+        purpose: FilePurpose::Pick(Pick::Root),
+        ..
+    }] = offered.as_slice()
+    else {
+        anyhow::bail!("missing library root request");
+    };
+    core.file_tab_lifecycle(
+        70,
+        FileTabCommand::Opened {
+            request: *request,
+            browser: 11,
+        },
+    )?;
     core.forget_page_client(HOME)?;
     assert!(core.file_requests.last_pick().is_none());
     core.finish_file_request(70, 0, *request, 11, 8, Some(FileChoice::Current))?;
@@ -328,7 +366,9 @@ fn storage_actor_files_retirement_revokes_the_ticket_before_window_teardown() ->
     let revision = page(&core).revision;
     core.field(HOME, revision, "transfer-name", "Edited".into())?;
     press(&mut core, "transfer-choose")?;
-    let old = core.file_requests.last_pick()
+    let old = core
+        .file_requests
+        .last_pick()
         .context("missing first picker")?;
     assert!(core.transfers.picker_matches(game.install.id, old));
 
@@ -342,7 +382,9 @@ fn storage_actor_files_retirement_revokes_the_ticket_before_window_teardown() ->
 
     // An old window finishing its transition must not sweep a new request.
     press(&mut core, "transfer-choose")?;
-    let next = core.file_requests.last_pick()
+    let next = core
+        .file_requests
+        .last_pick()
         .context("missing second picker")?;
     assert_ne!(old, next);
     core.retire_client(Role::Files);

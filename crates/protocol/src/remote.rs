@@ -229,20 +229,43 @@ pub enum NetworkCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         login: Option<ConnectionLogin>,
     },
-    Disconnect { browser: u64, path: RemotePath },
-    Forget { browser: u64, path: RemotePath },
-    Remove { browser: u64, path: RemotePath },
+    Disconnect {
+        browser: u64,
+        path: RemotePath,
+    },
+    Forget {
+        browser: u64,
+        path: RemotePath,
+    },
+    Remove {
+        browser: u64,
+        path: RemotePath,
+    },
     Select {
         browser: u64,
         serial: u64,
         snapshot: u64,
         source: RemoteSource,
     },
-    Add { browser: u64, serial: u64 },
-    CancelAdd { browser: u64, request: u64 },
-    AckAdd { browser: u64, request: u64 },
-    Close { browser: u64 },
-    Release { browser: u64, snapshot: u64 },
+    Add {
+        browser: u64,
+        serial: u64,
+    },
+    CancelAdd {
+        browser: u64,
+        request: u64,
+    },
+    AckAdd {
+        browser: u64,
+        request: u64,
+    },
+    Close {
+        browser: u64,
+    },
+    Release {
+        browser: u64,
+        snapshot: u64,
+    },
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NetworkSummary {

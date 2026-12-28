@@ -12,9 +12,18 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Step {
     Root,
-    Repair { draft: Uuid, purpose: Pick },
-    Transfer { install: Uuid, purpose: Pick },
-    Archive { view: wdeck_archive_ui::ViewRef, purpose: Pick },
+    Repair {
+        draft: Uuid,
+        purpose: Pick,
+    },
+    Transfer {
+        install: Uuid,
+        purpose: Pick,
+    },
+    Archive {
+        view: wdeck_archive_ui::ViewRef,
+        purpose: Pick,
+    },
     Steam(Pick),
     Network(u64),
 }
@@ -44,7 +53,9 @@ impl Step {
 
     fn accepts(&self, directory: bool) -> bool {
         match self.purpose() {
-            FilePurpose::Pick(Pick::Root | Pick::RepairDirectory(_) | Pick::LocalDirectory(_)) => directory,
+            FilePurpose::Pick(Pick::Root | Pick::RepairDirectory(_) | Pick::LocalDirectory(_)) => {
+                directory
+            }
             FilePurpose::Pick(Pick::LocalFile(_) | Pick::RepairEntry(_)) => !directory,
             _ => false,
         }
@@ -62,7 +73,11 @@ struct Owner {
 enum Phase {
     Opening(Instant),
     Active,
-    Checking { generation: u64, until: Instant, uninterrupted: bool },
+    Checking {
+        generation: u64,
+        until: Instant,
+        uninterrupted: bool,
+    },
     Retiring,
 }
 
@@ -96,11 +111,17 @@ struct Receipt {
 
 impl Requests {
     pub(super) fn pending_for(&self, role: Role) -> bool {
-        self.entries.iter().any(|entry| entry.owner.role == role && !matches!(entry.phase, Phase::Retiring))
+        self.entries
+            .iter()
+            .any(|entry| entry.owner.role == role && !matches!(entry.phase, Phase::Retiring))
     }
 
     fn reserve(&mut self, owner: Owner, step: Step, initial: PathBuf) -> Option<u64> {
-        if let Some(entry) = self.entries.iter_mut().find(|item| item.owner == owner && item.step == step) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|item| item.owner == owner && item.step == step)
+        {
             if entry.initial != initial || matches!(entry.phase, Phase::Retiring) {
                 return None;
             }
@@ -129,8 +150,10 @@ impl Requests {
     pub(super) fn offer(&mut self, epoch: u64) -> Vec<Event> {
         let mut offered = Vec::new();
         for entry in &mut self.entries {
-            if !entry.display || matches!(entry.phase, Phase::Retiring)
-                || entry.provider.is_some_and(|provider| provider != epoch) {
+            if !entry.display
+                || matches!(entry.phase, Phase::Retiring)
+                || entry.provider.is_some_and(|provider| provider != epoch)
+            {
                 continue;
             }
             entry.provider = Some(epoch);
@@ -145,13 +168,16 @@ impl Requests {
     }
 
     fn bind(&mut self, id: u64, provider: u64, browser: u64) -> bool {
-        if browser == 0 || self.entries.iter().any(|item| {
-            item.id != id && item.provider == Some(provider) && item.browser == Some(browser)
-        }) {
+        if browser == 0
+            || self.entries.iter().any(|item| {
+                item.id != id && item.provider == Some(provider) && item.browser == Some(browser)
+            })
+        {
             return false;
         }
         let Some(entry) = self.entries.iter_mut().find(|entry| {
-            entry.id == id && entry.provider == Some(provider)
+            entry.id == id
+                && entry.provider == Some(provider)
                 && entry.browser.is_none_or(|prior| prior == browser)
                 && !matches!(entry.phase, Phase::Retiring)
         }) else {
@@ -177,15 +203,20 @@ impl Requests {
     }
 
     fn accepts(&self, id: u64, provider: u64, browser: u64) -> bool {
-        self.current == Some((provider, browser)) && self.entries.iter().any(|entry| {
-            entry.id == id && entry.provider == Some(provider) && entry.browser == Some(browser)
-                && matches!(entry.phase, Phase::Active | Phase::Checking { .. })
-        })
+        self.current == Some((provider, browser))
+            && self.entries.iter().any(|entry| {
+                entry.id == id
+                    && entry.provider == Some(provider)
+                    && entry.browser == Some(browser)
+                    && matches!(entry.phase, Phase::Active | Phase::Checking { .. })
+            })
     }
 
     fn settle(&mut self, id: u64) -> Option<Receipt> {
-        let index = self.entries.iter().position(|entry| entry.id == id
-            && !matches!(entry.phase, Phase::Retiring))?;
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == id && !matches!(entry.phase, Phase::Retiring))?;
         let entry = &mut self.entries[index];
         entry.phase = Phase::Retiring;
         entry.page = None;
@@ -202,8 +233,11 @@ impl Requests {
     }
 
     fn ack(&mut self, id: u64, provider: u64) -> bool {
-        let Some(index) = self.entries.iter().position(|entry| entry.id == id
-            && entry.provider == Some(provider) && matches!(entry.phase, Phase::Retiring)) else {
+        let Some(index) = self.entries.iter().position(|entry| {
+            entry.id == id
+                && entry.provider == Some(provider)
+                && matches!(entry.phase, Phase::Retiring)
+        }) else {
             return false;
         };
         let retired = self.entries.remove(index);
@@ -214,8 +248,11 @@ impl Requests {
     }
 
     pub(super) fn browsing(&mut self, epoch: u64, request: &BrowseRequest) -> bool {
-        let Some(entry) = self.entries.iter_mut().find(|entry| entry.provider == Some(epoch)
-            && entry.browser == Some(request.browser) && matches!(entry.step.purpose(), FilePurpose::Pick(_))) else {
+        let Some(entry) = self.entries.iter_mut().find(|entry| {
+            entry.provider == Some(epoch)
+                && entry.browser == Some(request.browser)
+                && matches!(entry.step.purpose(), FilePurpose::Pick(_))
+        }) else {
             return false;
         };
         if let Phase::Checking { uninterrupted, .. } = &mut entry.phase {
@@ -230,9 +267,12 @@ impl Requests {
     }
 
     pub(super) fn listed(&mut self, epoch: u64, page: &Listing, proof: PickPage) {
-        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.provider == Some(epoch)
-            && entry.browser == Some(page.browser) && entry.serial == Some(page.serial)
-            && matches!(entry.phase, Phase::Active)) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| {
+            entry.provider == Some(epoch)
+                && entry.browser == Some(page.browser)
+                && entry.serial == Some(page.serial)
+                && matches!(entry.phase, Phase::Active)
+        }) {
             entry.page = Some(proof);
         }
     }
@@ -240,7 +280,9 @@ impl Requests {
     #[cfg(test)]
     pub(super) fn last_pick(&self) -> Option<Pick> {
         self.entries.iter().rev().find_map(|entry| {
-            if matches!(entry.phase, Phase::Retiring) { return None; }
+            if matches!(entry.phase, Phase::Retiring) {
+                return None;
+            }
             match entry.step.purpose() {
                 FilePurpose::Pick(pick) => Some(pick),
                 FilePurpose::Network(_) => None,
@@ -264,10 +306,17 @@ impl PickPage {
             return None;
         }
         let (binding, inodes) = snapshot.page_rows(page)?;
-        let rows = page.entries.iter().zip(inodes).map(|(item, &inode)| {
-            (item.path.clone(), inode, item.directory)
-        }).collect();
-        Some(Self { parent, binding, rows })
+        let rows = page
+            .entries
+            .iter()
+            .zip(inodes)
+            .map(|(item, &inode)| (item.path.clone(), inode, item.directory))
+            .collect();
+        Some(Self {
+            parent,
+            binding,
+            rows,
+        })
     }
 
     fn choice(&self, choice: FileChoice) -> Option<Check> {
@@ -275,7 +324,11 @@ impl PickPage {
             FileChoice::Current => None,
             FileChoice::Row(index) => Some(self.rows.get(index)?.clone()),
         };
-        Some(Check { parent: self.parent.clone(), binding: self.binding, child })
+        Some(Check {
+            parent: self.parent.clone(),
+            binding: self.binding,
+            child,
+        })
     }
 }
 
@@ -287,7 +340,9 @@ pub(crate) struct Check {
 
 impl Check {
     fn directory(&self) -> bool {
-        self.child.as_ref().is_none_or(|(_, _, directory)| *directory)
+        self.child
+            .as_ref()
+            .is_none_or(|(_, _, directory)| *directory)
     }
 
     pub(crate) fn verify(self) -> Option<PickedPath> {
@@ -309,7 +364,10 @@ impl Check {
             } else {
                 parent.read(name).ok()?.metadata().ok()?
             };
-            if metadata.ino() != inode || metadata.is_dir() != directory || (!directory && !metadata.is_file()) {
+            if metadata.ino() != inode
+                || metadata.is_dir() != directory
+                || (!directory && !metadata.is_file())
+            {
                 return None;
             }
             self.parent.join(relative)
@@ -320,7 +378,11 @@ impl Check {
         if ListedDirectory::from_dir(&current).ok()? != self.binding {
             return None;
         }
-        Some(PickedPath { path, directory, entry_hint: None })
+        Some(PickedPath {
+            path,
+            directory,
+            entry_hint: None,
+        })
     }
 }
 
@@ -335,9 +397,16 @@ impl Core {
     }
 
     fn source(&self, role: Role) -> Owner {
-        let task = self.focus.base().filter(|base| base.role == Some(role))
+        let task = self
+            .focus
+            .base()
+            .filter(|base| base.role == Some(role))
             .map_or_else(|| role.task().to_owned(), |base| base.task.clone());
-        Owner { role, epoch: self.ui.epoch(role), task }
+        Owner {
+            role,
+            epoch: self.ui.epoch(role),
+            task,
+        }
     }
 
     fn step_live(&self, owner: &Owner, step: &Step) -> bool {
@@ -349,22 +418,30 @@ impl Core {
             Step::Repair { draft, purpose } => self.repair.picker_matches(draft, purpose),
             Step::Transfer { install, purpose } => self.transfers.picker_matches(install, purpose),
             Step::Archive { view, purpose } => self.archives.picker_owner(purpose) == Some(view),
-            Step::Steam(purpose) => self.pages.contains_view(owner.role, &View::SteamList)
-                && self.steam_list_picker_matches(purpose),
+            Step::Steam(purpose) => {
+                self.pages.contains_view(owner.role, &View::SteamList)
+                    && self.steam_list_picker_matches(purpose)
+            }
             Step::Network(_) => true,
         }
     }
 
     /// Domain steps own their own version/ticket. Reopening exactly that
     /// step reuses the original request, even after an unrelated page refresh.
-    pub(super) fn request_file_pick(&mut self, role: Role, step: Step, path: PathBuf) -> Result<()> {
+    pub(super) fn request_file_pick(
+        &mut self,
+        role: Role,
+        step: Step,
+        path: PathBuf,
+    ) -> Result<()> {
         self.file_request_tick()?;
         let owner = self.source(role);
         if !self.step_live(&owner, &step) {
             return Ok(());
         }
-        let existing = self.file_requests.entries.iter().any(|entry|
-            entry.owner == owner && entry.step == step && !matches!(entry.phase, Phase::Retiring));
+        let existing = self.file_requests.entries.iter().any(|entry| {
+            entry.owner == owner && entry.step == step && !matches!(entry.phase, Phase::Retiring)
+        });
         let Some(request) = self.file_requests.reserve(owner, step.clone(), path) else {
             if existing {
                 self.inform("原选择仍在进行，位置已变化，请先完成原选择");
@@ -382,13 +459,21 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn request_network_tab(&mut self, owner_role: Role, owner_task: String, request: u64) -> Result<bool> {
+    pub(super) fn request_network_tab(
+        &mut self,
+        owner_role: Role,
+        owner_task: String,
+        request: u64,
+    ) -> Result<bool> {
         self.file_request_tick()?;
         let owner = self.source(owner_role);
         if owner.task != owner_task {
             return Ok(false);
         }
-        let Some(id) = self.file_requests.reserve(owner, Step::Network(request), PathBuf::new()) else {
+        let Some(id) = self
+            .file_requests
+            .reserve(owner, Step::Network(request), PathBuf::new())
+        else {
             return Ok(false);
         };
         self.file_requests.ordinary = None;
@@ -407,18 +492,27 @@ impl Core {
     }
 
     pub(super) fn retire_network_tab(&mut self, request: u64) {
-        if let Some(id) = self.file_requests.entries.iter().find(|entry| entry.step == Step::Network(request)).map(|entry| entry.id) {
+        if let Some(id) = self
+            .file_requests
+            .entries
+            .iter()
+            .find(|entry| entry.step == Step::Network(request))
+            .map(|entry| entry.id)
+        {
             self.retire_file_request(id);
         }
     }
 
     pub(super) fn show_file_requests(&mut self) {
-        let Some(epoch) = self.ui.epoch(Role::Files) else { return; };
+        let Some(epoch) = self.ui.epoch(Role::Files) else {
+            return;
+        };
         for event in self.file_requests.offer(epoch) {
             self.ui.emit(Role::Files, event);
         }
         if let Some(path) = self.file_requests.ordinary.take() {
-            self.ui.emit(Role::Files, path.map_or(Event::OpenFiles, Event::OpenPath));
+            self.ui
+                .emit(Role::Files, path.map_or(Event::OpenFiles, Event::OpenPath));
         } else if self.file_requests.entries.is_empty() {
             self.ui.emit(Role::Files, Event::OpenFiles);
         }
@@ -437,17 +531,26 @@ impl Core {
     }
 
     pub(super) fn withdraw_file_view(&mut self, role: Role, view: &View) {
-        let ids: Vec<_> = self.file_requests.entries.iter()
+        let ids: Vec<_> = self
+            .file_requests
+            .entries
+            .iter()
             .filter(|entry| entry.owner.role == role && entry.step.view().as_ref() == Some(view))
-            .map(|entry| entry.id).collect();
+            .map(|entry| entry.id)
+            .collect();
         for id in ids {
             self.retire_file_request(id);
         }
     }
 
     pub(super) fn withdraw_file_client(&mut self, role: Role) {
-        let ids: Vec<_> = self.file_requests.entries.iter()
-            .filter(|entry| entry.owner.role == role).map(|entry| entry.id).collect();
+        let ids: Vec<_> = self
+            .file_requests
+            .entries
+            .iter()
+            .filter(|entry| entry.owner.role == role)
+            .map(|entry| entry.id)
+            .collect();
         for id in ids {
             self.retire_file_request(id);
         }
@@ -458,8 +561,10 @@ impl Core {
         self.file_requests.current = None;
         let pending = std::mem::take(&mut self.file_requests.entries);
         for entry in pending {
-            if !matches!(entry.phase, Phase::Retiring) && self.step_live(&entry.owner, &entry.step)
-                && self.return_selection(&entry.step, None).is_err() {
+            if !matches!(entry.phase, Phase::Retiring)
+                && self.step_live(&entry.owner, &entry.step)
+                && self.return_selection(&entry.step, None).is_err()
+            {
                 self.inform("文件管理已关闭，请重新选择");
             }
         }
@@ -478,7 +583,8 @@ impl Core {
             }
             if !self.step_live(&entry.owner, &entry.step) {
                 expired.push((entry.id, false));
-            } else if matches!(entry.phase, Phase::Opening(until) | Phase::Checking { until, .. } if now >= until) {
+            } else if matches!(entry.phase, Phase::Opening(until) | Phase::Checking { until, .. } if now >= until)
+            {
                 expired.push((entry.id, true));
             }
         }
@@ -498,8 +604,12 @@ impl Core {
     pub(super) fn file_tab_lifecycle(&mut self, epoch: u64, command: FileTabCommand) -> Result<()> {
         match command {
             FileTabCommand::Opened { request, browser } => {
-                let Some(entry) = self.file_requests.entries.iter().find(|entry|
-                    entry.id == request && entry.provider == Some(epoch)) else {
+                let Some(entry) = self
+                    .file_requests
+                    .entries
+                    .iter()
+                    .find(|entry| entry.id == request && entry.provider == Some(epoch))
+                else {
                     self.ui.emit(Role::Files, Event::RetireFileRequest(request));
                     return Ok(());
                 };
@@ -525,20 +635,43 @@ impl Core {
                 self.file_requests.activate(epoch, browser);
             }
             FileTabCommand::Busy { request } => {
-                if self.file_requests.entries.iter().any(|entry| entry.id == request
-                    && entry.provider == Some(epoch) && matches!(entry.phase, Phase::Opening(_))) {
+                if self.file_requests.entries.iter().any(|entry| {
+                    entry.id == request
+                        && entry.provider == Some(epoch)
+                        && matches!(entry.phase, Phase::Opening(_))
+                }) {
                     self.complete_file_request(request, None, false)?;
                     self.inform("文件管理暂时无法接收选择，请稍后重试");
                 }
             }
             FileTabCommand::Closed { request, empty } => {
-                if self.file_requests.ack(request, epoch) && empty && self.file_requests.entries.is_empty()
-                    && self.file_requests.ordinary.is_none() {
-                    let active = self.focus.base().is_some_and(|base| base.role == Some(Role::Files));
-                    let leaving = self.focus.target.as_ref().is_some_and(|scene| scene.base.role != Some(Role::Files))
-                        || self.waiting.as_ref().is_some_and(|(role, ..)| *role != Role::Files);
-                    let entering = self.focus.target.as_ref().is_some_and(|scene| scene.base.role == Some(Role::Files))
-                        || self.waiting.as_ref().is_some_and(|(role, ..)| *role == Role::Files);
+                if self.file_requests.ack(request, epoch)
+                    && empty
+                    && self.file_requests.entries.is_empty()
+                    && self.file_requests.ordinary.is_none()
+                {
+                    let active = self
+                        .focus
+                        .base()
+                        .is_some_and(|base| base.role == Some(Role::Files));
+                    let leaving = self
+                        .focus
+                        .target
+                        .as_ref()
+                        .is_some_and(|scene| scene.base.role != Some(Role::Files))
+                        || self
+                            .waiting
+                            .as_ref()
+                            .is_some_and(|(role, ..)| *role != Role::Files);
+                    let entering = self
+                        .focus
+                        .target
+                        .as_ref()
+                        .is_some_and(|scene| scene.base.role == Some(Role::Files))
+                        || self
+                            .waiting
+                            .as_ref()
+                            .is_some_and(|(role, ..)| *role == Role::Files);
                     self.retire_files()?;
                     if !leaving && self.control.leaving.is_none() {
                         if active {
@@ -557,22 +690,39 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn finish_file_request(&mut self, epoch: u64, generation: u64, request: u64,
-        browser: u64, serial: u64, selection: Option<FileChoice>) -> Result<()> {
+    pub(super) fn finish_file_request(
+        &mut self,
+        epoch: u64,
+        generation: u64,
+        request: u64,
+        browser: u64,
+        serial: u64,
+        selection: Option<FileChoice>,
+    ) -> Result<()> {
         if !self.file_requests.accepts(request, epoch, browser) {
             return Ok(());
         }
         let Some(choice) = selection else {
             return self.complete_file_request(request, None, true);
         };
-        let Some(entry) = self.file_requests.entries.iter_mut().find(|entry| entry.id == request
-            && matches!(entry.phase, Phase::Active) && entry.serial == Some(serial)) else {
+        let Some(entry) = self.file_requests.entries.iter_mut().find(|entry| {
+            entry.id == request
+                && matches!(entry.phase, Phase::Active)
+                && entry.serial == Some(serial)
+        }) else {
             return Ok(());
         };
         let choice = entry.page.as_ref().and_then(|page| page.choice(choice));
         if let Some(check) = choice.filter(|check| entry.step.accepts(check.directory())) {
-            entry.phase = Phase::Checking { generation, until: Instant::now() + CHECK_TIMEOUT, uninterrupted: true };
-            if self.workers.queue(Work::VerifyFile(request, Box::new(check))) {
+            entry.phase = Phase::Checking {
+                generation,
+                until: Instant::now() + CHECK_TIMEOUT,
+                uninterrupted: true,
+            };
+            if self
+                .workers
+                .queue(Work::VerifyFile(request, Box::new(check)))
+            {
                 return Ok(());
             }
         }
@@ -581,39 +731,67 @@ impl Core {
     }
 
     pub(super) fn verified_file(&mut self, id: u64, selection: Option<PickedPath>) -> Result<()> {
-        let Some(entry) = self.file_requests.entries.iter().find(|entry| entry.id == id) else {
+        let Some(entry) = self
+            .file_requests
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+        else {
             return Ok(());
         };
-        let Phase::Checking { generation, until, uninterrupted } = entry.phase else { return Ok(()); };
-        let active = uninterrupted && self.focus.page_receiver(generation, Role::Files) == Some(Role::Files)
-            && self.monitor.seat.accepts_input() && !self.control.idle.input_blocked()
+        let Phase::Checking {
+            generation,
+            until,
+            uninterrupted,
+        } = entry.phase
+        else {
+            return Ok(());
+        };
+        let active = uninterrupted
+            && self.focus.page_receiver(generation, Role::Files) == Some(Role::Files)
+            && self.monitor.seat.accepts_input()
+            && !self.control.idle.input_blocked()
             && self.control.leaving.is_none()
             && self.ui.epoch(Role::Files) == entry.provider
             && entry.provider.zip(entry.browser) == self.file_requests.current;
-        let result = selection.filter(|_| (active || entry.step != Step::Root) && Instant::now() < until);
+        let result =
+            selection.filter(|_| (active || entry.step != Step::Root) && Instant::now() < until);
         if active && result.is_none() {
             self.inform("目录、挂载或文件已变化，请重新选择");
         }
         self.complete_file_request(id, result, active)
     }
 
-    fn complete_file_request(&mut self, id: u64, selection: Option<PickedPath>, return_to_owner: bool) -> Result<()> {
-        let Some(receipt) = self.retire_file_request(id) else { return Ok(()); };
+    fn complete_file_request(
+        &mut self,
+        id: u64,
+        selection: Option<PickedPath>,
+        return_to_owner: bool,
+    ) -> Result<()> {
+        let Some(receipt) = self.retire_file_request(id) else {
+            return Ok(());
+        };
         if !self.step_live(&receipt.owner, &receipt.step) {
             return Ok(());
         }
         let owner = receipt.owner;
         let target = receipt.step.view();
         let mut selection = selection;
-        if receipt.step == Step::Root && selection.is_some() && (!self.admit_task() || self.workflow.root() != receipt.initial) {
+        if receipt.step == Step::Root
+            && selection.is_some()
+            && (!self.admit_task() || self.workflow.root() != receipt.initial)
+        {
             selection = None;
             self.inform("游戏库位置或任务状态已变化，请重新选择");
         }
         if self.return_selection(&receipt.step, selection).is_err() {
             self.inform("文件选择未能应用，请重新核对");
         }
-        if return_to_owner && target.is_some() && self.pages.view(owner.role) == target
-            && self.ui.epoch(owner.role) == owner.epoch {
+        if return_to_owner
+            && target.is_some()
+            && self.pages.view(owner.role) == target
+            && self.ui.epoch(owner.role) == owner.epoch
+        {
             self.go(&owner.task)?;
         }
         Ok(())
@@ -627,7 +805,9 @@ impl Core {
                 }
             }
             Step::Repair { draft, purpose } => self.repair_selection(draft, purpose, selection)?,
-            Step::Transfer { install, purpose } => { self.transfer_selected(install, purpose, selection)?; }
+            Step::Transfer { install, purpose } => {
+                self.transfer_selected(install, purpose, selection)?;
+            }
             Step::Archive { purpose, .. } => self.archive_selection(purpose, selection)?,
             Step::Steam(purpose) => self.steam_list_picked(purpose, selection)?,
             Step::Network(request) => self.network_tab_unavailable(request)?,
@@ -641,8 +821,19 @@ mod tests {
     use super::*;
 
     fn request(book: &mut Requests, owner: u64, purpose: Pick) -> u64 {
-        book.reserve(Owner { role: Role::Home, epoch: Some(owner), task: "home".into() },
-            Step::Transfer { install: uuid::Uuid::from_u128(owner as u128), purpose }, PathBuf::new()).unwrap()
+        book.reserve(
+            Owner {
+                role: Role::Home,
+                epoch: Some(owner),
+                task: "home".into(),
+            },
+            Step::Transfer {
+                install: uuid::Uuid::from_u128(owner as u128),
+                purpose,
+            },
+            PathBuf::new(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -659,7 +850,8 @@ mod tests {
                 serial: 2,
                 ..Default::default()
             };
-            let snapshot = wdeck_browse::scan(&request, root.path(), root.path(), None, || true).unwrap();
+            let snapshot =
+                wdeck_browse::scan(&request, root.path(), root.path(), None, || true).unwrap();
             PickPage::from_snapshot(&snapshot.page(&request), &snapshot).unwrap()
         };
         let page = listing();
@@ -667,7 +859,14 @@ mod tests {
         let selected = page.choice(FileChoice::Row(0)).unwrap();
         assert!(!Step::Root.accepts(selected.directory()));
         assert_eq!(selected.verify().unwrap().path, file);
-        assert_eq!(page.choice(FileChoice::Current).unwrap().verify().unwrap().path, parent);
+        assert_eq!(
+            page.choice(FileChoice::Current)
+                .unwrap()
+                .verify()
+                .unwrap()
+                .path,
+            parent
+        );
         fs::rename(&file, root.path().join("old")).unwrap();
         fs::write(&file, b"replacement").unwrap();
         assert!(page.choice(FileChoice::Row(0)).unwrap().verify().is_none());
@@ -684,7 +883,17 @@ mod tests {
         let b = request(&mut book, 2, Pick::LocalDirectory(9));
         assert_ne!(a, b);
         assert_eq!(request(&mut book, 1, Pick::LocalDirectory(8)), a);
-        assert!(book.reserve(Owner {role: Role::Home, epoch: Some(3), task: "home".into()}, Step::Root, PathBuf::new()).is_none());
+        assert!(book
+            .reserve(
+                Owner {
+                    role: Role::Home,
+                    epoch: Some(3),
+                    task: "home".into()
+                },
+                Step::Root,
+                PathBuf::new()
+            )
+            .is_none());
         let offered = book.offer(42);
         assert_eq!(offered.len(), 2);
         assert!(!book.bind(a, 41, 1));
@@ -696,11 +905,19 @@ mod tests {
         assert!(!book.accepts(a, 41, 1));
         assert!(book.accepts(b, 42, 2));
         book.entries[1].phase = Phase::Checking {
-            generation: 7, until: Instant::now() + CHECK_TIMEOUT, uninterrupted: true,
+            generation: 7,
+            until: Instant::now() + CHECK_TIMEOUT,
+            uninterrupted: true,
         };
         book.activate(42, Some(1));
         book.activate(42, Some(2));
-        assert!(matches!(book.entries[1].phase, Phase::Checking { uninterrupted: false, .. }));
+        assert!(matches!(
+            book.entries[1].phase,
+            Phase::Checking {
+                uninterrupted: false,
+                ..
+            }
+        ));
         let second = book.settle(b).unwrap();
         assert_eq!(second.owner.epoch, Some(2));
         assert!(!book.accepts(b, 42, 2));

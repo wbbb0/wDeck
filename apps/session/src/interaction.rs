@@ -17,7 +17,10 @@ fn seat_allows_inactive(command: &Command) -> bool {
             | Command::LaunchAnchor { rect: None, .. }
             | Command::CancelBrowse { .. }
             | Command::FileAction(FileActionCommand::Cancel | FileActionCommand::ClearMark)
-            | Command::FileTab(FileTabCommand::Finish { selection: None, .. })
+            | Command::FileTab(FileTabCommand::Finish {
+                selection: None,
+                ..
+            })
             | Command::Bottom {
                 event: Touch::Contacts(0)
                     | Touch::Key { down: false, .. }
@@ -342,9 +345,12 @@ impl Core {
                 };
                 if let Err(error) = self.network_request(r, epoch, *request) {
                     if let Some(browser) = browser {
-                        let error = error.downcast_ref::<NetworkError>()
-                            .copied().unwrap_or(NetworkError::Unavailable);
-                        self.ui.emit(r, Event::Network(NetworkEvent::Error { browser, error }));
+                        let error = error
+                            .downcast_ref::<NetworkError>()
+                            .copied()
+                            .unwrap_or(NetworkError::Unavailable);
+                        self.ui
+                            .emit(r, Event::Network(NetworkEvent::Error { browser, error }));
                     }
                 }
             }
@@ -382,10 +388,14 @@ impl Core {
             {
                 self.workers.cancel_browse(r, epoch, browser, serial);
             }
-            Command::FileTab(FileTabCommand::Finish { request, browser, serial, selection })
-                if r == Role::Files => {
-                    self.finish_file_request(epoch, generation, request, browser, serial, selection)?;
-                }
+            Command::FileTab(FileTabCommand::Finish {
+                request,
+                browser,
+                serial,
+                selection,
+            }) if r == Role::Files => {
+                self.finish_file_request(epoch, generation, request, browser, serial, selection)?;
+            }
             Command::DismissPicker if r == Role::Import => {
                 if let Some(key) = self.owner_task() {
                     self.workflow.dismiss_picker(&key);
@@ -505,7 +515,10 @@ impl Core {
             } if self.ui.epoch(role) == Some(epoch) => {
                 use workers::directory::PageProof;
                 let permit = match proof {
-                    Some(PageProof::Actions(proof)) => self.files_tasks.offered(epoch, page.browser, page.serial, proof),
+                    Some(PageProof::Actions(proof)) => {
+                        self.files_tasks
+                            .offered(epoch, page.browser, page.serial, proof)
+                    }
                     Some(PageProof::Picker(proof)) if role == Role::Files => {
                         self.file_requests.listed(epoch, &page, proof);
                         None

@@ -678,22 +678,23 @@ impl Context {
     }
     fn publish_editor(&mut self) {
         if self.active && self.status.keyboard_routing {
-            if self.role == Role::App(ManagementKind::Settings) {
+            if self.role.is_management() {
                 let (revision, field) = match &self.edit {
                     Some(Edit::Field {
                         revision,
                         key,
                         remote: true,
-                        ..
-                    }) => (*revision, key.clone()),
-                    None => (0, String::new()),
+                        conflicted: false,
+                    }) if !self.remote_suspended() => (*revision, key.clone()),
+                    Some(Edit::Field { .. }) | None => (0, String::new()),
                     _ => return,
                 };
-                self.send(Command::SettingsEditor {
+                self.send(Command::ManagementEditor {
+                    task: self.task.clone(),
                     revision,
                     field,
                     token: self.editor_token,
-                    visible: self.edit.is_some() && self.w.get_editor_keys(),
+                    visible: revision != 0 && self.w.get_editor_keys(),
                 });
                 return;
             }
@@ -1638,9 +1639,9 @@ impl Runtime {
             // Import must attach the task's panels before resolving focus and edit continuity.
             Action::Receive(Event::Page(ref mut page)) if c.role != Role::Import => {
                 let token = c.editor_token;
-                let renew = c.role == Role::App(ManagementKind::Settings) && c.edit.is_some();
+                let renew = c.role.is_management() && c.edit.is_some();
                 self.app.receive_page(c, page.take().map(|p| *p));
-                // A refreshed device grant may have suspended this editor.
+                // The page may have renewed or revoked the editor's field permit.
                 if renew && token == c.editor_token && c.edit.is_some() {
                     c.publish_editor();
                 }

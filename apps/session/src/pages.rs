@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod disk_tests;
 mod game;
+mod management_editor;
 #[cfg(test)]
 mod observation_tests;
 pub(crate) mod proxy;
@@ -380,8 +381,7 @@ pub(super) struct Pages {
     pending_settings: Option<settings_navigation::Pending>,
     settings_candidate: Option<settings_navigation::Candidate>,
     settings_back: Option<u64>,
-    // Client identity and focus generation are checked before dispatch.
-    settings_editor: Option<(u64, u64, String)>,
+    management_editor: Option<management_editor::Grant>,
     pub(super) root_picker: bool,
     pub(super) archive: Option<wdeck_archive_ui::ViewRef>,
 }
@@ -492,9 +492,9 @@ impl Pages {
         self.retire_device(role);
         self.permits.remove(&role);
         self.stacks.remove(&role);
+        self.forget_management_editor(role);
         if role == SETTINGS {
             self.settings_back = None;
-            self.settings_editor = None;
             self.pending_settings = None;
             self.settings_candidate = None;
             self.retained_settings_device = false;
@@ -1418,7 +1418,7 @@ impl Core {
                 }
                 if role == SETTINGS {
                     self.pages.settings_back = None;
-                    self.pages.settings_editor = None;
+                    self.pages.forget_management_editor(role);
                 }
             }
         }

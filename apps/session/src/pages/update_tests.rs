@@ -473,7 +473,7 @@ fn frontend_actor_bridge() -> Result<()> {
     let mut core = Core::create(paths.clone(), false, tx, updates)?;
     // Leave the actual session and UI in the sandbox. The isolated installer
     // targets a second temporary data directory with an independent database.
-    paths.home = std::env::var("WD_FRONTEND_UPDATES")?.into();
+    paths.home = std::env::var("WD_FRONTEND_HOME")?.into();
     paths.data = std::path::PathBuf::from(std::env::var("WD_FRONTEND_DATA")?).join("wdeck");
     let root = paths.home.join(".local/share/wdeck");
     let selected = root.join("current");

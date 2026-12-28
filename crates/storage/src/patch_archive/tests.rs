@@ -255,7 +255,9 @@ fn sandbox_zip_complete_verification_selection_preview_and_cleanup() -> Result<(
     drop(selection);
     clean();
     a.verify(&cancel)?;
+    a.recheck(&cancel)?;
     fs::write(&path, b"changed")?;
+    assert!(a.recheck(&cancel).is_err());
     assert!(a.verify(&cancel).is_err());
     assert!(a.extract(p, &[data], None, &cancel).is_err());
     clean();
@@ -409,6 +411,7 @@ fn sandbox_split_rar_verifies_every_volume_from_later_selection() -> Result<()> 
     assert_eq!(fs::read(dir.join(path))?, fs::read(fixture.join(path))?);
     assert!(!dir.join("fixture.bin").exists());
     fs::remove_file(temp.path().join("bundle.part2.rar"))?;
+    assert!(a.recheck(&cancel).is_err());
     assert!(a.verify(&cancel).is_err());
     assert_eq!(
         issue(&scan(Some(&secret)).err().unwrap()),

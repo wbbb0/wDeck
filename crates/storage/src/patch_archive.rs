@@ -315,13 +315,18 @@ impl Archive {
             .map(|item| self.source.directory.join(&item.path))
     }
 
+    /// Cheap per-file check after a complete verification. Reopen the same
+    /// volume group and compare stamps without re-reading the payload.
+    pub fn recheck(&self, cancel: &Cancellation) -> Result<()> {
+        self.source.recheck(&self.tree, cancel).map(|_| ())
+    }
+
     pub fn verify(&self, cancel: &Cancellation) -> Result<()> {
-        self.source.recheck(&self.tree, cancel)?;
+        self.recheck(cancel)?;
         if self.source.read(None, cancel)? != self.tree {
             return Err(changed());
         }
-        self.source.recheck(&self.tree, cancel)?;
-        Ok(())
+        self.recheck(cancel)
     }
 
     pub fn extract(

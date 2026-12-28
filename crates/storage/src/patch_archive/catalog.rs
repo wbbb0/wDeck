@@ -37,31 +37,17 @@ impl Plan {
         ids: &[MemberId],
         cancel: &Cancellation,
     ) -> Result<Self> {
-        let children = index.children(parent)?;
-        if ids.is_empty() || ids.len() > children.len() {
-            return Err(problem(Issue::Conflict, "invalid patch selection size"));
-        }
+        cancel.check()?;
+        let selected = index.selected(parent, ids)?;
         let parent = parent
             .map(|id| index.member(id).map(|m| m.path.clone()))
             .transpose()?
             .unwrap_or_default();
         let mut names = HashSet::with_capacity(ids.len());
-        for &id in ids {
+        for id in selected {
             cancel.check()?;
-            let path = &index.member(id)?.path;
-            if path.parent() != Some(&parent)
-                || !names.insert(
-                    path.file_name()
-                        .and_then(OsStr::to_str)
-                        .ok_or_else(invalid)?
-                        .to_owned(),
-                )
-            {
-                return Err(problem(
-                    Issue::Conflict,
-                    "expected distinct direct children",
-                ));
-            }
+            let name = index.member(id)?.path.file_name().and_then(OsStr::to_str);
+            names.insert(name.ok_or_else(invalid)?.to_owned());
         }
         Ok(Self { parent, names })
     }

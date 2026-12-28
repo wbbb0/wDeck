@@ -224,6 +224,7 @@ pub enum Command {
         value: String,
     },
     Browse(BrowseRequest),
+    Patch(crate::PatchCommand),
     FileAction(FileActionCommand),
     CancelBrowse {
         browser: u64,
@@ -299,6 +300,7 @@ pub enum Touch {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum GameAction {
+    Patch,
     Runner(crate::RunnerReadiness),
     Prepare,
     Relocate,
@@ -514,6 +516,8 @@ pub enum Event {
     Adjusted(u64),
     Navigate(Nav),
     Browse(Listing),
+    /// Files hosts only the game grid. Game uses its authorized Page.
+    Patch(Option<Box<crate::PatchPicker>>),
     FileAction(FileActionEvent),
     Pick {
         purpose: Pick,
@@ -547,6 +551,7 @@ impl Event {
         match self {
             Self::Activation { .. } => 0,
             Self::Page(_)
+            | Self::Patch(_)
             | Self::HomeTab(_)
             | Self::Pick { .. }
             | Self::OpenPath(_)

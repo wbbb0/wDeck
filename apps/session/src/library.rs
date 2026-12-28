@@ -151,6 +151,11 @@ impl SteamLaunch {
             return None;
         }
         let dialog = tasks.sole_dialog("steam")?;
+        // A background notice opens the task's default window. Wait until
+        // that action would reach this dialog before consuming the notice.
+        if !waiting && tasks.owned_window("steam")?.window != dialog.window {
+            return None;
+        }
         (tasks.steam_prompt(dialog)
             && self
                 .existing_windows
@@ -2143,6 +2148,15 @@ mod launch_tests {
         };
         tasks.windows.push(prompt.clone());
         assert_eq!(launch.pending_dialog(&tasks, true, true), None);
+        // The task action still ranks this old override-redirect modal first.
+        tasks.windows[1].override_redirect = true;
+        assert_eq!(tasks.target("steam", |_| false).unwrap().window, 20);
+        assert_eq!(launch.pending_dialog(&tasks, false, true), None);
+        assert!(!launch.prompt_seen);
+        assert_eq!(
+            launch.pending_dialog(&tasks, true, true),
+            Some(prompt.window)
+        );
         tasks.windows.remove(1);
         assert_eq!(launch.pending_dialog(&tasks, true, false), None);
         assert_eq!(launch.pending_dialog(&tasks, false, false), None);

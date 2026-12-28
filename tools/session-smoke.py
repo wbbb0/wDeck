@@ -24,7 +24,23 @@ hosts = {
     "全局侧边栏": Host("shell", 902614, "wdeck-shell"),
     "后台": Host("switcher", 902615, "wdeck-switcher"),
     "系统设置": Host("settings", 902617, "wdeck-home"),
+    "按键布局": Host("layouts", 902620, "wdeck-home"),
+    "存储管理": Host("storage", 902621, "wdeck-home"),
+    "更新中心": Host("updates", 902622, "wdeck-home"),
 }
+
+# Home::system uses Style::Tiles in two columns, with one item on the last row.
+system_tiles = ("layouts", "updates", "files", "settings", "storage")
+
+
+def system_tile(source, target):
+    row, column = divmod(system_tiles.index(source), 2)
+    dest, side = divmod(system_tiles.index(target), 2)
+    if column > side:
+        key("Left")
+    key(*(["Down" if dest > row else "Up"] * abs(dest - row)))
+    if column < side:
+        key("Right")
 
 
 def clients(name):
@@ -66,7 +82,9 @@ def active():
 def ready(name, after):
     # Focus can precede the first drawable update. Require the UI's commit
     # receipt for this handoff before injecting the next ordinary command.
-    lines = (out/"smoke.log").read_bytes()[max(session_start, after):]
+    with (out/"smoke.log").open("rb") as handle:
+        handle.seek(max(session_start, after))
+        lines = handle.read()
     latest = lines.rpartition(b"timing session request ")[2]
     return f"timing {hosts[name].key} input-ready ".encode() in latest
 
@@ -96,7 +114,8 @@ def switch(name, shortcut):
 def enter_settings():
     origin = wait("主页")
     assert not clients("系统设置"), "Settings started before an explicit request"
-    key("Escape", "Down")  # Close Updates, move to the System tile.
+    key("Escape")
+    system_tile("updates", "settings")
     settings = switch("系统设置", "Return")
     assert settings.pid != origin.pid and settings.window != origin.window
     assert clients("主页") == [origin]
@@ -476,7 +495,8 @@ def execute():
     control_layout()
     key("Escape","Escape","Escape")
     recover_settings(origin, settings)
-    key("Left","Return");wait("文件管理")
+    system_tile("settings", "files")
+    key("Return");wait("文件管理")
     snap("07-files");key("Return","ctrl+t");snap("08-tabs")
     key("alt+Tab");wait("后台");snap("09-switcher")
     key("Escape");wait("文件管理")
@@ -522,8 +542,12 @@ with tempfile.TemporaryDirectory(prefix="wd-home-") as d, (out/"smoke.log").open
     env=dict(os.environ,HOME=d,XDG_DATA_HOME=d+"/.local/share",XDG_CACHE_HOME=d+"/.cache",XDG_CONFIG_HOME=d+"/.config",
         SLINT_BACKEND=os.getenv("SLINT_BACKEND","winit-software"),WDECK_TIMING="1")
     env.pop("WDECK_MANAGED",None)
+    p = None
     try:
-        if "--import-lifetime" in sys.argv:
+        if sys.argv[3:4] == ["--lifecycle"]:
+            from bench_lifecycle import benchmark
+            benchmark(sys.modules[__name__], sys.argv[4:])
+        elif "--import-lifetime" in sys.argv:
             importer_lifetime()
         elif "--updates-only" in sys.argv:
             update_center()
@@ -534,7 +558,7 @@ with tempfile.TemporaryDirectory(prefix="wd-home-") as d, (out/"smoke.log").open
         else:
             execute()
     finally:
-        if p.poll() is None:stop()
+        if p is not None and p.poll() is None:stop()
         log.flush()
         print("\n".join(s for s in (out/"smoke.log").read_text().splitlines() if not s.startswith("timing "))[-1200:])
 x.close()

@@ -12,7 +12,7 @@ pub use model::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{Read, Write};
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const REQUEST_LIMIT: usize = 128 * 1024;
 pub const EVENT_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -43,6 +43,14 @@ pub fn receive<R: Read, T: DeserializeOwned>(mut input: R, limit: usize) -> Resu
 mod tests {
     use super::*;
     #[test]
+    fn pre_frame_handshake_is_rejected_in_both_directions() {
+        let old = &[1, 0, 1, 0, 0, 0, b'1'][..];
+        for limit in [EVENT_LIMIT, REQUEST_LIMIT] {
+            assert_eq!(receive::<_, u64>(old, limit).unwrap_err().to_string(), "incompatible protocol");
+        }
+    }
+
+    #[test]
     fn framing_and_limits() {
         let mut buf = vec![];
         for n in [true, false] {
@@ -52,10 +60,10 @@ mod tests {
         assert!(receive::<_, bool>(&mut stream, REQUEST_LIMIT).unwrap());
         assert!(!receive::<_, bool>(&mut stream, REQUEST_LIMIT).unwrap());
         for invalid in [
-            &[1, 0, 255, 255, 255, 255][..],
-            &[2, 0, 1, 0, 0, 0, b'1'],
-            &[1, 0, 0, 0, 0, 0],
-            &[1, 0, 1, 0, 0, 0],
+            &[2, 0, 255, 255, 255, 255][..],
+            &[3, 0, 1, 0, 0, 0, b'1'],
+            &[2, 0, 0, 0, 0, 0],
+            &[2, 0, 1, 0, 0, 0],
         ] {
             assert!(receive::<_, u64>(invalid, REQUEST_LIMIT).is_err());
         }

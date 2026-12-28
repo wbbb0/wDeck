@@ -4,6 +4,7 @@ mod binding;
 pub mod browser;
 mod capacity;
 mod device_map;
+mod frame;
 mod images;
 mod input;
 pub mod keyboard;
@@ -295,6 +296,7 @@ pub struct Context {
     map_focus: device_map::MapFocus,
     pub local: Option<Panel>,
     link: Link,
+    frame: frame::Gate,
     art: Cache,
     edit: Option<Edit>,
     editor_limit: usize,
@@ -393,6 +395,7 @@ impl Context {
     }
 
     pub fn send(&mut self, cmd: Command) {
+        let Some(cmd) = self.frame.outgoing(cmd) else { return };
         // Cover pointer, footer, keyboard and pad submissions during a reread.
         if self.remote_suspended && matches!(cmd, Command::Field { .. }) {
             return;
@@ -1012,6 +1015,13 @@ impl Runtime {
     }
 
     fn handle(&mut self, event: Action) {
+        if let Action::Receive(event) = &event {
+            if self.c.frame_event(event) {
+                return;
+            }
+        } else if self.c.frame.pending() && !matches!(event, Action::Render | Action::Resize | Action::WindowBlur) {
+            return;
+        }
         let event = if self.c.role == Role::Import {
             let Some(event) = self.transfer_event(event) else {
                 return;

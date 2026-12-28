@@ -70,7 +70,7 @@ if command -v bwrap >/dev/null; then
         cargo test --locked -p wdeck-session banana_actor -- --ignored
 fi
 "${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" cargo test --locked -p wdeck-session storage_actor -- --ignored
-"${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" cargo test --locked -p wdeck-session -- --ignored warnings_actor sidebar_actor stop_actor
+"${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" cargo test --locked -p wdeck-session -- --ignored frame_actor warnings_actor sidebar_actor stop_actor
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/session"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/import-lifetime" --import-lifetime
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/motion" --motion-only

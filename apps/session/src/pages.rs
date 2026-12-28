@@ -26,7 +26,7 @@ use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
 
 #[cfg(test)]
-fn fixture_paths(home: &std::path::Path) -> Result<Paths> {
+pub(super) fn fixture_paths(home: &std::path::Path) -> Result<Paths> {
     use std::os::unix::fs::PermissionsExt;
     let data = home.join("data");
     let paths = Paths {

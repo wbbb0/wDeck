@@ -74,8 +74,29 @@ pub enum Privacy {
     Cleared(PreviewShield),
 }
 
+/// A private channel identifies the client incarnation. The focus generation
+/// distinguishes repeated visits to the same task, including A -> B -> A.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameTarget {
+    pub generation: u64,
+    pub window: u32,
+    pub task: String,
+    pub sidebar: bool,
+}
+
+/// Number of page replacements since Activation. Count the wire stream, even
+/// if a picker or progress panel temporarily holds the document off-screen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frame {
+    pub target: FrameTarget,
+    pub content: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Command {
+    FramePrepared(FrameTarget),
+    FrameReady(Frame),
+    FrameFailed { target: FrameTarget, content: Option<u64> },
     Network(Box<crate::NetworkCommand>),
     Editor {
         token: u64,
@@ -295,6 +316,10 @@ pub struct TaskMemory {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
+    PrepareFrame(FrameTarget),
+    PresentFrame(Frame),
+    CommitFrame(Frame),
+    CancelFrame(FrameTarget),
     ImportProgress(crate::ImportHeader),
     Network(crate::NetworkEvent),
     ToggleKeyboard,
@@ -417,6 +442,17 @@ pub enum Event {
     },
     Exit,
 }
+impl Event {
+    /// Track navigation content, not status, progress or image updates.
+    pub fn frame_content(&self, previous: u64) -> u64 {
+        match self {
+            Self::Activation { .. } => 0,
+            Self::Page(_) | Self::HomeTab(_) | Self::Pick { .. } | Self::OpenPath(_) | Self::Library { .. } => previous + 1,
+            _ => previous,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import weakref
+from collections import deque
 from PIL import ImageGrab, Image, ImageDraw
 
 def read_exact(link, size):
@@ -22,18 +24,55 @@ def read_exact(link, size):
         data.extend(chunk)
     return data
 
+PROTOCOL = 2
+windows = weakref.WeakKeyDictionary()
+pending = weakref.WeakKeyDictionary()
+
+
+def packet(link):
+    header = read_exact(link, 6)
+    version, size = struct.unpack("<HI", header)
+    assert version == PROTOCOL and 0 < size <= 131072
+    return json.loads(read_exact(link, size))
+
+
 def read(link, anchors=False):
     while True:
-        header = read_exact(link, 6)
-        version, size = struct.unpack("<HI", header)
-        assert version==1 and 0<size<131072
-        request = json.loads(read_exact(link, size))
+        queued = pending.get(link)
+        request = queued.popleft() if queued else packet(link)
         if anchors or "LaunchAnchor" not in request["command"]:
             return request
 
-def send(link, obj):
+def write(link, obj):
     data = json.dumps(obj).encode()
-    link.sendall(struct.pack("<HI",1,len(data))+data)
+    link.sendall(struct.pack("<HI", PROTOCOL, len(data)) + data)
+
+
+def frame_reply(link, key, expected):
+    while True:
+        request = packet(link)
+        command = request["command"]
+        if isinstance(command, dict) and any(k.startswith("Frame") for k in command):
+            assert command == {key: expected}, (key, command)
+            if key == "FrameReady":
+                assert request["generation"] == expected["target"]["generation"]
+            return
+        pending.setdefault(link, deque()).append(request)
+
+
+def send(link, obj):
+    active = obj.get("Activation") if isinstance(obj, dict) else None
+    if not active or not active["active"] or link not in windows:
+        return write(link, obj)
+    target = dict(window=windows[link], task=active["task"], sidebar=active.get("sidebar", False),
+                  generation=active["generation"])
+    write(link, {"PrepareFrame": target})
+    frame_reply(link, "FramePrepared", target)
+    write(link, obj)
+    frame = dict(target=target, content=0)
+    write(link, {"PresentFrame": frame})
+    frame_reply(link, "FrameReady", frame)
+    write(link, {"CommitFrame": frame})
 
 def xd(*args):
     return subprocess.check_output(["xdotool",*map(str,args)], text=True)
@@ -122,6 +161,7 @@ def client(app, role, tmp, *, standby=False, before_show=None):
             # The real compositor maps these layers after registration.
             xd("windowmap", "--sync", win)
         xd("windowfocus","--sync",win)
+        windows[link] = win
         send(link,{"Activation":{"generation":1,"active":True,"visible":True,"task":role}})
         if role == "switcher" and not standby:
             switcher_motion(link, 1)
@@ -135,6 +175,35 @@ def client(app, role, tmp, *, standby=False, before_show=None):
             p.terminate()
             p.wait()
         if p.returncode: print("client status",p.returncode,file=sys.stderr)
+
+
+def exercise_frame_gate(app, tmp):
+    with client(app, "home", tmp) as (link, window):
+        def blocked(serial):
+            write(link, {"Navigate": "x"})
+            write(link, {"Ping": serial})
+            assert read(link)["command"] == {"Pong": serial}, "Home acted before commit"
+
+        for generation in (2, 3):
+            target = dict(generation=generation, window=window, task="home", sidebar=False)
+            write(link, {"PrepareFrame": target})
+            frame_reply(link, "FramePrepared", target)
+            write(link, {"Activation": dict(generation=generation, active=True,
+                                             visible=True, task="home")})
+            write(link, {"HomeTab": "system"})
+            blocked(generation)
+            frame = dict(target=target, content=1)
+            write(link, {"PresentFrame": frame})
+            frame_reply(link, "FrameReady", frame)
+            if generation == 2:
+                write(link, {"CancelFrame": target})
+                cancelled = frame
+                continue
+            write(link, {"CommitFrame": cancelled})
+            blocked(4)
+            write(link, {"CommitFrame": frame})
+            write(link, {"Navigate": "x"})
+            assert read(link)["command"] == {"Open": "Power"}
 
 
 def exercise_home_composition(app, tmp):
@@ -3224,6 +3293,8 @@ if __name__=="__main__":
             exercise_warning_status(home, args.out, Path(path))
         if args.map_only:
             raise SystemExit(0)
+        if not (args.settings_only or args.shell_only):
+            exercise_frame_gate(home, Path(path))
         if args.motion_only:
             exercise_home_motion(home, Path(path))
             exercise_game_launch(home, args.out, Path(path))

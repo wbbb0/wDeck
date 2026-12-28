@@ -551,30 +551,33 @@ fn frame_app_matches(base: &focus::Target, app: u32) -> bool {
         }
 }
 
-// The X11 layer lease can copy STEAM_GAME from a built-in app to Shell
-// or Switcher. The v6 reply carries no XID. In that case the application's
-// reserved ID cannot distinguish a new application frame from HUD repaint.
-fn distinct_builtin_feed(
+// Gamescope's application-interval reply is keyed by AppID. The current
+// Shell/Switcher surface can borrow STEAM_GAME from the base without being
+// a second application. Only the registered layer may share that ID.
+fn builtin_frame_feed(
     base: &focus::Target,
-    host: Option<u32>,
+    host: Option<Role>,
     windows: &[platform::WindowInfo],
+    verified: impl Fn(Role, &platform::WindowInfo) -> bool,
 ) -> bool {
-    let Some(host) = host else {
+    let Some(role) = host.filter(|role| role.is_layer()) else {
         return false;
     };
-    let mut distinct = false;
+    let mut found = false;
     for window in windows
         .iter()
         .filter(|w| w.mapped && w.window != base.window)
     {
-        if window.app_id == base.app_id {
+        if window.overlay && verified(role, window) {
+            if found || (window.app_id != base.app_id && window.app_id != role.app_id()) {
+                return false;
+            }
+            found = true;
+        } else if window.app_id == base.app_id {
             return false;
         }
-        if window.window == host {
-            distinct = window.overlay && window.pid_verified && window.app_id != 0;
-        }
     }
-    distinct
+    found
 }
 
 impl Core {
@@ -640,10 +643,12 @@ impl Core {
             && self.managed
             && frame_app_matches(base, window.app_id)
             && (base.role.is_none()
-                || distinct_builtin_feed(
+                || builtin_frame_feed(
                     base,
-                    self.overlay_role().and_then(|role| self.ui.window(role)),
+                    self.overlay_role(),
                     &self.tasks.windows,
+                    // Check the live client binding (XID, verified PID and start ticks).
+                    |role, w| self.ui.verified(role, w),
                 ));
         let (frames, counters) = demand.readers(count_process, feedback);
         if !frames && !counters.any() {
@@ -952,50 +957,119 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_builtin_ids_are_not_proof_of_application_frames() {
+    fn only_the_current_verified_layer_can_borrow_the_builtin_app_id() {
         let home = focus::Target::ui(Role::Home, 41, "home".into());
-        let mut host = platform::WindowInfo {
-            window: 42,
-            pid: 3,
-            start_time: Some(2),
-            pid_verified: true,
-            mapped: true,
-            overlay: true,
+        let base = platform::WindowInfo {
+            window: home.window,
             app_id: home.app_id,
-            kind: platform::WindowKind::Normal,
-            class: String::new(),
-            title: String::new(),
-            transient_for: None,
-            override_redirect: false,
-            modal: false,
-            supports_delete: false,
+            ..crate::tasks::tests::window()
         };
-        assert!(!distinct_builtin_feed(
-            &home,
-            Some(host.window),
-            std::slice::from_ref(&host)
-        ));
-        host.app_id = Role::Shell.app_id();
-        assert!(!distinct_builtin_feed(
-            &home,
-            None,
-            std::slice::from_ref(&host)
-        ));
-        assert!(distinct_builtin_feed(
-            &home,
-            Some(host.window),
-            std::slice::from_ref(&host)
-        ));
-        let other = platform::WindowInfo {
-            app_id: home.app_id,
-            window: 45,
+        for role in [Role::Shell, Role::Switcher] {
+            let host = platform::WindowInfo {
+                window: 42,
+                pid: 3,
+                start_time: Some(2),
+                overlay: true,
+                ..base.clone()
+            };
+            // Model the registry entry independently from the window snapshot.
+            let verified = |r: Role, w: &platform::WindowInfo| {
+                r == role
+                    && w.pid_verified
+                    && w.window == host.window
+                    && w.pid == host.pid
+                    && w.start_time == host.start_time
+            };
+            let allowed = |current, candidate: &platform::WindowInfo| {
+                builtin_frame_feed(&home, current, &[base.clone(), candidate.clone()], verified)
+            };
+            assert!(allowed(Some(role), &host));
+            let mut candidate = host.clone();
+            candidate.app_id = role.app_id();
+            assert!(allowed(Some(role), &candidate));
+            assert!(!allowed(None, &candidate));
+            assert!(!allowed(None, &host));
+            let other = if role == Role::Shell {
+                Role::Switcher
+            } else {
+                Role::Shell
+            };
+            assert!(!allowed(Some(other), &host));
+            for invalid in [
+                platform::WindowInfo { overlay: false, ..host.clone() },
+                platform::WindowInfo { mapped: false, ..host.clone() },
+                platform::WindowInfo { window: 77, ..host.clone() },
+                platform::WindowInfo { pid_verified: false, ..host.clone() },
+                platform::WindowInfo { pid: 4, ..host.clone() },
+                platform::WindowInfo { start_time: None, ..host.clone() },
+                platform::WindowInfo { start_time: Some(3), ..host.clone() },
+                platform::WindowInfo { app_id: 0, ..host.clone() },
+                platform::WindowInfo { app_id: other.app_id(), ..host.clone() },
+            ] {
+                assert!(!allowed(Some(role), &invalid), "{invalid:?}");
+            }
+            let windows = std::slice::from_ref(&host);
+            assert!(!builtin_frame_feed(&home, Some(role), windows, |_, _| false));
+            assert!(!builtin_frame_feed(
+                &home, Some(Role::Home), windows, |_, _| true
+            ));
+        }
+    }
+
+    #[test]
+    fn an_extra_mapped_candidate_invalidates_the_feed_in_either_order() {
+        let base = focus::Target::ui(Role::Files, 30, "files".into());
+        let host = platform::WindowInfo {
+            app_id: base.app_id,
+            overlay: true,
+            ..crate::tasks::tests::window()
+        };
+        let allowed = |windows: &[platform::WindowInfo]| {
+            builtin_frame_feed(&base, Some(Role::Shell), windows, |_, w| {
+                w.window == host.window
+            })
+        };
+        assert!(!allowed(&[]));
+        assert!(!allowed(&[host.clone(), host.clone()]));
+        let mut other = platform::WindowInfo {
+            window: 91,
             ..host.clone()
         };
-        assert!(!distinct_builtin_feed(
-            &home,
-            Some(host.window),
-            &[host, other]
-        ));
+        for overlay in [false, true] {
+            other.overlay = overlay;
+            assert!(!allowed(&[other.clone(), host.clone()]));
+            assert!(!allowed(&[host.clone(), other.clone()]));
+        }
+        other.mapped = false;
+        assert!(allowed(&[host.clone(), other.clone()]));
+        other.mapped = true;
+        other.app_id = Role::Home.app_id();
+        assert!(allowed(&[host.clone(), other]));
+    }
+
+    #[test]
+    fn a_verified_layer_cannot_supply_samples_on_its_own() {
+        let demand = selection(HudLayout::Vertical, &[HudItem::Fps, HudItem::FrameTime]);
+        let mut frames = Frames::default();
+        let start = Instant::now();
+        let sample = Measurements {
+            verified: Some(start),
+            ..Default::default()
+        };
+        // Repeated host projections over a stationary base receive no feedback.
+        for i in 0..35 {
+            let now = start + Duration::from_millis(i * 25);
+            assert_eq!(sample.report(&frames, now, demand).data, HudSample::default());
+        }
+        for i in 1..=120 {
+            let now = start + SECOND + Duration::from_nanos(i * 8_333_333);
+            assert!(frames.push(now, 8_333_333));
+        }
+        let now = start + SECOND * 2;
+        let live = sample.report(&frames, now, demand);
+        assert_eq!(live.data.fps_tenths, Some(1200));
+        assert_eq!(live.data.intervals_us.len(), 120.min(HudSample::MAX_INTERVALS));
+        assert_eq!(live.fresh(now + SECOND), HudSample::default());
     }
 
     #[test]

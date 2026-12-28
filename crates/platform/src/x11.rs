@@ -177,6 +177,41 @@ impl Display {
             });
     }
 
+    pub fn client_activation(&self, event: &ClientMessageEvent) -> bool {
+        self.gamescope
+            && self.focus_control == crate::FocusControl::SessionOwner
+            && event.type_ == self.atoms._NET_ACTIVE_WINDOW
+            && event.format == 32
+            && event.data.as_data32()[0] == 1
+            && event.window > 1
+    }
+
+    pub fn activation(
+        &self,
+        actual: FocusSignature,
+        generation: u64,
+        window: Window,
+    ) -> Option<crate::Activation> {
+        let base = actual.base.filter(|&id| id > 1 && id != window)?;
+        let app_id = actual.app_id.filter(|&id| id != 0)?;
+        // The keyboard may briefly sit on the root while the popup retires.
+        // Its absence never satisfies matches_focus or grants input.
+        if let Some(keyboard) = actual.keyboard {
+            if keyboard != base
+                && keyboard != window
+                && !popup::verified(&self.connection, &self.atoms, base, keyboard)
+            {
+                return None;
+            }
+        }
+        Some(crate::Activation {
+            generation,
+            base,
+            app_id,
+            window,
+        })
+    }
+
     pub fn property_interest(
         &mut self,
         window: Window,

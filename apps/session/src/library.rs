@@ -144,23 +144,24 @@ impl SteamLaunch {
         }
     }
 
-    fn needs_prompt(&self, tasks: &Tasks, waiting: bool, dispatched: bool) -> bool {
+    fn pending_dialog(&self, tasks: &Tasks, waiting: bool, dispatched: bool) -> Option<u32> {
         // Suppress repeat notifications only. Reopening a pending game should
         // still take the user to the verified dialog that blocks its launch.
-        (waiting || (dispatched && !self.prompt_seen)) && self.has_new_dialog(tasks)
-    }
-
-    fn has_new_dialog(&self, tasks: &Tasks) -> bool {
-        let mut dialogs = tasks.windows.iter().filter(|w| {
-            w.dialog()
-                && tasks.steam_prompt(w)
-                && self.existing_windows.get(&tasks::WindowIdentity::from(*w)) != Some(&true)
-        });
-        let Some(dialog) = dialogs.next() else {
-            return false;
-        };
-        dialogs.next().is_none()
-            && tasks.owned_window("steam").map(|w| w.window) == Some(dialog.window)
+        if !dispatched || (!waiting && self.prompt_seen) {
+            return None;
+        }
+        let dialog = tasks.sole_dialog("steam")?;
+        // A background notice opens the task's default window. Wait until
+        // that action would reach this dialog before consuming the notice.
+        if !waiting && tasks.owned_window("steam")?.window != dialog.window {
+            return None;
+        }
+        (tasks.steam_prompt(dialog)
+            && self
+                .existing_windows
+                .get(&tasks::WindowIdentity::from(dialog))
+                != Some(&true))
+        .then_some(dialog.window)
     }
 }
 
@@ -1264,41 +1265,55 @@ impl Core {
         }
     }
 
-    pub(super) fn launch_steam_prompt(&mut self, window: &platform::WindowInfo) -> bool {
+    pub(super) fn launch_steam_prompt(&mut self, xid: u32) -> Option<focus::Target> {
+        let id = self.waiting_game()?.to_owned();
+        let window = self.tasks.windows.iter().find(|w| w.window == xid)?;
         if !self.tasks.steam_prompt(window)
+            || self.focus.phase != focus::Phase::Idle
+            || !self.focus.confirmed
+            || self
+                .focus
+                .current
+                .as_ref()?
+                .layer
+                .as_ref()
+                .is_some_and(|l| !l.passthrough())
             || self.monitor.motion.closing(self.focus.epoch)
-            || self.control.idle.input_blocked()
-            || self.control.leaving.is_some()
+            || !self.launch_handoff_allowed()
+            || !self.monitor.seat.accepts_input()
+            || self.switching.blocks_commands()
+            || self.ending_task(&id)
+            || self.ending_task("steam")
+            || !self.game_launch_active(&id, Instant::now())
+            || self.tasks.owned_window(&id).is_some()
         {
-            return false;
+            return None;
         }
-        let Some(id) = self.waiting_game().map(str::to_owned) else {
-            return false;
-        };
-        if !self.game_launch_active(&id, Instant::now()) {
-            return false;
-        }
-        let Some(steam) = self
+        let steam = self
             .monitor
             .game_launches
             .get_mut(&id)
-            .and_then(|launch| launch.steam.as_mut())
-        else {
-            return false;
-        };
-        // Steam can render a decision inside an ordinary client window.
-        // For a pre-existing window, require a dispatched URI and give a
-        // verified game window precedence over incidental focus changes.
-        if !window.dialog()
-            && steam
-                .existing_windows
-                .contains_key(&tasks::WindowIdentity::from(window))
-            && (!self.dispatched.contains(&id) || self.tasks.owned_window(&id).is_some())
+            .and_then(|launch| launch.steam.as_mut())?;
+        // Only actual keyboard focus can take the legacy path for a new
+        // ordinary client window. A decision dialog must be unambiguous.
+        if window.dialog() && self.tasks.sole_dialog("steam")?.window != xid {
+            return None;
+        }
+        if !self.dispatched.contains(&id)
+            && (window.dialog()
+                || steam
+                    .existing_windows
+                    .contains_key(&tasks::WindowIdentity::from(window)))
         {
-            return false;
+            return None;
         }
         steam.prompt_seen = true;
-        true
+        Some(focus::Target {
+            task: "steam".into(),
+            role: None,
+            window: xid,
+            app_id: window.app_id,
+        })
     }
 
     pub(super) fn launch_handoff_allowed(&self) -> bool {
@@ -1317,6 +1332,7 @@ impl Core {
                 continue;
             }
             let target = self.tasks.target(&id, |w| self.ui.owns(w));
+            let game_visible = target.is_some();
             let launch = self.monitor.game_launches.get_mut(&id).expect("launch");
             let decision = launch.gate.observe(target.clone(), now);
             let status = launch.status(self.tasks.steam_ready);
@@ -1342,14 +1358,22 @@ impl Core {
                         ..Default::default()
                     });
                 }
-            } else if let Some(steam) = launch.steam.as_mut().filter(|steam| {
-                steam.needs_prompt(&self.tasks, waiting, self.dispatched.contains(&id))
+            } else if let Some(prompt) = launch.steam.as_ref().and_then(|steam| {
+                steam.pending_dialog(
+                    &self.tasks,
+                    waiting,
+                    !game_visible && self.dispatched.contains(&id),
+                )
             }) {
-                steam.prompt_seen = true;
                 if waiting {
-                    self.go("steam")?;
-                    return Ok(true);
+                    if let Some(base) = self.launch_steam_prompt(prompt) {
+                        self.request_focus(focus::Scene { base, layer: None })?;
+                        return Ok(true);
+                    }
+                    self.show_launch_card(&id, Some(status));
+                    continue;
                 }
+                launch.steam.as_mut().expect("Steam prompt").prompt_seen = true;
                 if self.owner_task().as_deref() != Some("steam") {
                     let (name, _) = self.task_identity(&id);
                     self.banner(Toast {
@@ -2116,21 +2140,36 @@ mod launch_tests {
         };
         tasks.windows = vec![window.clone(), old];
         let mut launch = SteamLaunch::new(&tasks);
-        assert!(!launch.has_new_dialog(&tasks));
+        assert_eq!(launch.pending_dialog(&tasks, true, true), None);
         let prompt = platform::WindowInfo {
             window: 11,
             modal: true,
             ..window.clone()
         };
         tasks.windows.push(prompt.clone());
-        assert!(!launch.has_new_dialog(&tasks));
+        assert_eq!(launch.pending_dialog(&tasks, true, true), None);
+        // The task action still ranks this old override-redirect modal first.
+        tasks.windows[1].override_redirect = true;
+        assert_eq!(tasks.target("steam", |_| false).unwrap().window, 20);
+        assert_eq!(launch.pending_dialog(&tasks, false, true), None);
+        assert!(!launch.prompt_seen);
+        assert_eq!(
+            launch.pending_dialog(&tasks, true, true),
+            Some(prompt.window)
+        );
         tasks.windows.remove(1);
-        assert!(launch.has_new_dialog(&tasks));
-        assert!(!launch.needs_prompt(&tasks, false, false));
-        assert!(launch.needs_prompt(&tasks, false, true));
+        assert_eq!(launch.pending_dialog(&tasks, true, false), None);
+        assert_eq!(launch.pending_dialog(&tasks, false, false), None);
+        assert_eq!(
+            launch.pending_dialog(&tasks, false, true),
+            Some(prompt.window)
+        );
         launch.prompt_seen = true;
-        assert!(!launch.needs_prompt(&tasks, false, true));
-        assert!(launch.needs_prompt(&tasks, true, true));
+        assert_eq!(launch.pending_dialog(&tasks, false, true), None);
+        assert_eq!(
+            launch.pending_dialog(&tasks, true, true),
+            Some(prompt.window)
+        );
         assert_eq!(
             tasks.target("steam", |_| false).unwrap().window,
             prompt.window
@@ -2140,11 +2179,138 @@ mod launch_tests {
             window: 12,
             ..prompt
         });
-        assert!(!launch.has_new_dialog(&tasks));
+        assert_eq!(launch.pending_dialog(&tasks, true, true), None);
         tasks.windows[1].pid_verified = false;
-        assert!(launch.has_new_dialog(&tasks));
+        assert_eq!(launch.pending_dialog(&tasks, true, true), Some(12));
         tasks.windows[2].app_id = 0;
-        assert!(!launch.has_new_dialog(&tasks));
+        assert_eq!(launch.pending_dialog(&tasks, true, true), None);
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn frame_actor_only_hands_a_waiting_dispatched_game_to_its_verified_steam_dialog() -> Result<()>
+    {
+        ensure!(enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (signals, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(pages::fixture_paths(temp.path())?, false, signals, updates)?;
+        pages::present_actor(&mut core, Role::Home)?;
+        let home = core.focus.base().unwrap().clone();
+        let identity = core.ui.fixture_window(Role::Home, home.window);
+        let home_window = platform::WindowInfo {
+            window: home.window,
+            app_id: home.app_id,
+            pid: identity.pid,
+            start_time: Some(identity.start_ticks),
+            ..tasks::tests::window()
+        };
+        let steam = platform::WindowInfo {
+            app_id: 769,
+            ..tasks::tests::window()
+        };
+        let dialog = platform::WindowInfo {
+            window: steam.window + 1,
+            kind: platform::WindowKind::Dialog,
+            ..steam.clone()
+        };
+        core.tasks.bind("steam", Some(steam.app_id));
+        core.tasks.steam_ready = true;
+        core.tasks.groups.insert(
+            "steam".into(),
+            vec![wdeck_launcher::ProcessIdentity {
+                pid: steam.pid,
+                start_ticks: steam.start_time.unwrap(),
+            }],
+        );
+        core.tasks.windows = vec![home_window, steam.clone(), dialog.clone()];
+        let game = tasks::tests::steam_record();
+        let id = game.id();
+        core.games.push(game);
+        core.pending_launch.insert(id.clone(), Instant::now());
+        core.monitor.game_launches.insert(
+            id.clone(),
+            GameLaunch {
+                steam: Some(SteamLaunch::new(&core.tasks)),
+                ..Default::default()
+            },
+        );
+        assert!(core.show_launch_card(&id, Some("等待")));
+        // The dialog pre-dates the launch. Inventory alone must not activate it.
+        core.managed = true;
+        core.focus.compositor = 8;
+        let request = platform::Activation {
+            generation: core.focus.compositor,
+            base: home.window,
+            app_id: home.app_id,
+            window: dialog.window,
+        };
+        let activate = |core: &mut Core, request| {
+            core.display(platform::Event::ActivationRequested {
+                request,
+                windows: core.tasks.windows.clone(),
+            })
+        };
+        activate(&mut core, request)?;
+        assert!(core.focus.confirmed, "URI has not been dispatched");
+        core.dispatched.insert(id.clone());
+        core.display(platform::Event::Windows(core.tasks.windows.clone()))?;
+        assert!(core.focus.confirmed);
+        activate(
+            &mut core,
+            platform::Activation {
+                window: steam.window,
+                ..request
+            },
+        )?;
+        assert!(core.focus.confirmed, "ordinary Steam window");
+        activate(
+            &mut core,
+            platform::Activation {
+                generation: 7,
+                ..request
+            },
+        )?;
+        assert!(core.focus.confirmed, "stale request");
+        core.tasks.windows.push(platform::WindowInfo {
+            window: dialog.window + 1,
+            ..dialog.clone()
+        });
+        activate(&mut core, request)?;
+        assert!(core.focus.confirmed, "ambiguous dialogs");
+        core.tasks.windows.pop();
+        core.tasks.groups.insert(
+            id.clone(),
+            vec![wdeck_launcher::ProcessIdentity {
+                pid: steam.pid + 1,
+                start_ticks: steam.start_time.unwrap(),
+            }],
+        );
+        core.tasks.windows.push(platform::WindowInfo {
+            window: dialog.window + 1,
+            pid: steam.pid + 1,
+            app_id: 42,
+            ..steam.clone()
+        });
+        activate(&mut core, request)?;
+        assert!(
+            core.focus.confirmed,
+            "game already visible, even before stabilization"
+        );
+        core.tasks.windows.pop();
+        core.clear_launch_card(&id);
+        activate(&mut core, request)?;
+        assert!(core.focus.confirmed, "left the waiting screen");
+        assert!(core.show_launch_card(&id, Some("等待")));
+        activate(&mut core, request)?;
+        assert_eq!(
+            core.focus.target.as_ref().unwrap().base.window,
+            dialog.window
+        );
+        assert_eq!(core.focus.phase, focus::Phase::Release);
+        assert!(core.pending_launch.contains_key(&id) && core.dispatched.contains(&id));
+        assert!(core.monitor.game_launches.contains_key(&id));
+        Ok(())
     }
 
     #[test]

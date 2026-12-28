@@ -201,6 +201,15 @@ pub enum Command {
     Shutdown,
 }
 
+/// A client hint scoped to the pinned Gamescope base, never an input grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Activation {
+    pub generation: u64,
+    pub base: u32,
+    pub app_id: u32,
+    pub window: u32,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
     Focused {
@@ -217,6 +226,12 @@ pub enum Event {
     },
     ExternalFocus {
         window: Option<u32>,
+    },
+    /// Deliver the request and its fresh inventory together, before falling
+    /// back to the previous base when a native menu closes.
+    ActivationRequested {
+        request: Activation,
+        windows: Vec<WindowInfo>,
     },
     Windows(Vec<WindowInfo>),
     Shortcut(Shortcut),

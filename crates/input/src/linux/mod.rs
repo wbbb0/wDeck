@@ -315,17 +315,28 @@ impl Backend for LinuxBackend {
             return Vec::new();
         }
         let preceding_fault = self.output_fault.take();
-        let mut batch = self.devices.poll(now);
+        // Fn and other temporary captures suspend forwarding, not ownership.
+        // While suspended, native_control updates only the physical release
+        // barrier. The worker cannot rearm the pad until the batch is complete.
+        let native_xbox = self
+            .private
+            .as_ref()
+            .filter(|route| route.mapped.is_none())
+            .map(|route| route.source.xbox);
+        let mut batch = self.devices.poll(now, native_xbox);
         if let Some(activity) = &self.activity {
             batch.extend(activity.events.try_iter().map(Ok));
         }
         if let Some(route) = &mut self.private {
-            let recheck = now >= route.check_at;
+            let resynced = batch.iter().any(|event| {
+                matches!(event, Ok(PhysicalEvent::Resynchronized { device, .. }) if *device == route.source.xbox)
+            });
+            let recheck = resynced || now >= route.check_at;
             self.output_fault = self
                 .devices
                 .verify_native_source(&route.source, recheck)
                 .and_then(|()| {
-                    if batch.iter().any(|event| matches!(event, Ok(PhysicalEvent::Resynchronized { device, .. }) if *device == route.source.xbox)) {
+                    if resynced && route.mapped.is_some() {
                         route.physical = self.devices.native_controls(&route.source)?;
                     }
                     if recheck {
@@ -334,7 +345,7 @@ impl Backend for LinuxBackend {
                             return Err("private Xbox device disappeared".into());
                         }
                     }
-                    self.output.check_native_focus(now, false)
+                    self.output.check_native_focus(now, resynced)
                 })
                 .err();
         }

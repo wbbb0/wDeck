@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -32,10 +32,15 @@ const MAX_MAGNITUDE: u16 = 49151;
 const UI_DEV_DESTROY: libc::Ioctl = 0x5502;
 const NODE_WAIT: Duration = Duration::from_millis(650);
 const RETIRE_WAIT: Duration = Duration::from_millis(750);
+// A pending InputPlumber upload can consume one full second before replying.
+// Only a stopped motor inside that operation gets this extra cleanup budget.
+const UPLOAD_WAIT: Duration = Duration::from_secs(1);
 const XBOX_AXES: [u16; 8] = [0, 1, 2, 3, 4, 5, 16, 17];
 const KEY: u16 = 1;
 const ABS: u16 = 3;
 static PAD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+mod motor;
 
 #[derive(Debug)]
 struct PadSlot;
@@ -65,7 +70,7 @@ pub struct Gamepad {
     identity: (u64, u64, u64),
     writer: OwnedFd,
     feedback: Arc<Feedback>,
-    slot: Arc<PadSlot>,
+    _slot: Arc<PadSlot>,
 }
 
 impl Gamepad {
@@ -99,6 +104,16 @@ impl Gamepad {
         let (node, identity) = find_event_node(&mut device)?;
         let writer = device.as_fd().try_clone_to_owned()?;
         let feedback = Arc::new(Feedback::new()?);
+        let motor = feedback.clone();
+        let motor_slot = slot.clone();
+        thread::Builder::new()
+            .name("wdeck-motor".into())
+            .spawn(move || {
+                let _slot = motor_slot;
+                motor::run(&motor);
+                motor.alive.store(false, Ordering::Release);
+                motor.notify_input();
+            })?;
         let worker = feedback.clone();
         let worker_slot = slot.clone();
         thread::Builder::new()
@@ -106,18 +121,18 @@ impl Gamepad {
             .spawn(move || {
                 let _slot = worker_slot;
                 service_feedback(&mut device, &worker);
+                worker.shutdown();
                 // The input writer may still be held by the session after a
                 // failed neutralization. Disconnect it before retiring this worker.
                 destroy(device.as_raw_fd());
-                worker.alive.store(false, Ordering::Release);
-                worker.notify_input();
-            })?;
+            })
+            .inspect_err(|_| feedback.shutdown())?;
         Ok(Arc::new(Self {
             node,
             identity,
             writer,
             feedback,
-            slot,
+            _slot: slot,
         }))
     }
 
@@ -137,7 +152,7 @@ impl Gamepad {
             identity: (0, 0, 0),
             writer: File::open("/dev/null").unwrap().into(),
             feedback: Arc::new(Feedback::new().unwrap()),
-            slot: Arc::new(PadSlot::reserve().unwrap()),
+            _slot: Arc::new(PadSlot::reserve().unwrap()),
         })
     }
 
@@ -180,48 +195,32 @@ impl Gamepad {
     pub(super) fn stop_feedback(self: &Arc<Self>, wake: Arc<Wake>) -> Option<Retiring> {
         let mut request = self.feedback.request.lock().unwrap();
         request.input_wake = Some(wake);
-        if request.source.take().is_some() {
-            request.serial += 1;
-            self.feedback.wake.notify();
+        if request.source.is_some() {
+            self.feedback.route(&mut request, None);
         }
         let serial = request.serial;
         (serial != self.feedback.settled.load(Ordering::Acquire)).then(|| Retiring {
             pad: self.clone(),
             serial,
-            deadline: Instant::now() + RETIRE_WAIT,
+            deadline: Instant::now()
+                + RETIRE_WAIT
+                + if request.uploading {
+                    UPLOAD_WAIT
+                } else {
+                    Duration::ZERO
+                },
         })
     }
 
     pub(super) fn invalidate(&self) {
-        if !self.stop_worker() {
-            return;
-        }
-        // A physical FF ioctl may be waiting on InputPlumber. Retire the
-        // broken output independently so the game sees a disconnect.
-        let Ok(writer) = self.writer.try_clone() else {
-            return;
-        };
-        let slot = self.slot.clone();
-        let _ = thread::Builder::new()
-            .name("wdeck-pad-close".into())
-            .spawn(move || {
-                let _slot = slot;
-                destroy(writer.as_raw_fd());
-            });
-    }
-
-    fn stop_worker(&self) -> bool {
-        if self.feedback.done.swap(true, Ordering::AcqRel) {
-            return false;
-        }
-        self.feedback.wake.notify();
-        true
+        // Virtual disconnect no longer waits for a physical FF ioctl.
+        self.feedback.shutdown();
     }
 }
 
 impl Drop for Gamepad {
     fn drop(&mut self) {
-        self.stop_worker();
+        self.invalidate();
     }
 }
 
@@ -469,6 +468,7 @@ impl MappedReport {
 #[derive(Debug)]
 struct Feedback {
     wake: Wake,
+    motor: Condvar,
     done: AtomicBool,
     alive: AtomicBool,
     settled: AtomicU64,
@@ -482,6 +482,9 @@ struct FeedbackRequest {
     serial: u64,
     source: Option<Arc<OwnedFd>>,
     input_wake: Option<Arc<Wake>>,
+    revision: u64,
+    play: Option<motor::Play>,
+    uploading: bool,
 }
 
 #[derive(Debug)]
@@ -523,6 +526,7 @@ impl Feedback {
     fn new() -> io::Result<Self> {
         Ok(Self {
             wake: Wake::new()?,
+            motor: Condvar::new(),
             done: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             settled: AtomicU64::new(0),
@@ -534,9 +538,23 @@ impl Feedback {
 
     fn change(&self, source: Option<Arc<OwnedFd>>, wake: Arc<Wake>) {
         let mut request = self.request.lock().unwrap();
+        request.input_wake = Some(wake);
+        self.route(&mut request, source);
+    }
+
+    fn route(&self, request: &mut FeedbackRequest, source: Option<Arc<OwnedFd>>) {
         request.serial += 1;
         request.source = source;
-        request.input_wake = Some(wake);
+        request.play = None;
+        request.revision += 1;
+        self.motor.notify_one();
+        self.wake.notify();
+    }
+
+    fn shutdown(&self) {
+        let _guard = self.request.lock().unwrap();
+        self.done.store(true, Ordering::Release);
+        self.motor.notify_one();
         self.wake.notify();
     }
 
@@ -555,15 +573,22 @@ impl Feedback {
         }
     }
 
-    fn current(&self, serial: u64) -> bool {
-        !self.done.load(Ordering::Acquire) && self.request.lock().unwrap().serial == serial
+    fn publish(&self, serial: u64, id: usize, data: Option<FFEffectData>) {
+        let mut request = self.request.lock().unwrap();
+        if request.serial != serial || request.source.is_none() {
+            return;
+        }
+        if data.is_none() && request.play.is_none_or(|play| play.id != id) {
+            return;
+        }
+        request.play = data.map(|data| motor::Play::new(id, data));
+        request.revision += 1;
+        self.motor.notify_one();
     }
 }
 
 fn service_feedback(device: &mut VirtualDevice, feedback: &Feedback) {
     let mut effects = [None; MAX_EFFECTS];
-    let mut playing: Option<(usize, FFEffect)> = None;
-    let mut source = None;
     let mut serial = 0;
     let mut batch = Vec::new();
     let mut fds = [readable(feedback.wake.fd()), readable(device.as_raw_fd())];
@@ -572,21 +597,7 @@ fn service_feedback(device: &mut VirtualDevice, feedback: &Feedback) {
         if fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             break;
         }
-        let (next, target) = {
-            let request = feedback.request.lock().unwrap();
-            (request.serial, request.source.clone())
-        };
-        if serial != next {
-            source = None;
-            if let Some((_, effect)) = &mut playing {
-                feedback.finish_stop(next, effect.stop());
-            }
-            // Erasing an effect can itself emit a stop. Finish that work before
-            // another private Xbox route may use this physical controller.
-            playing = None;
-            feedback.settled.store(next, Ordering::Release);
-            feedback.notify_input();
-        }
+        let next = feedback.request.lock().unwrap().serial;
         // On a route transition answer queued uploads/erases but drop stale play
         // requests. Arm the new source only after the queue reaches EAGAIN.
         let mut drained = false;
@@ -628,56 +639,26 @@ fn service_feedback(device: &mut VirtualDevice, feedback: &Feedback) {
                         if let Some(slot) = effects.get_mut(id) {
                             *slot = None;
                             drop(erase);
-                            if playing
-                                .as_ref()
-                                .is_some_and(|(playing_id, _)| *playing_id == id)
-                            {
-                                if let Some((_, mut effect)) = playing.take() {
-                                    let _ = effect.stop();
-                                }
-                            }
+                            feedback.publish(serial, id, None);
                         } else {
                             erase.set_retval(-libc::EINVAL);
                         }
                     }
-                    EventSummary::ForceFeedback(_, code, value) if feedback.current(serial) => {
+                    EventSummary::ForceFeedback(_, code, value) if next == serial => {
                         let id = usize::from(code.0);
                         let Some(data) = effects.get(id).copied().flatten() else {
                             continue;
                         };
-                        let Some(source) = source.as_mut() else {
-                            continue;
-                        };
-                        if value != 0 || playing.as_ref().is_some_and(|(live, _)| *live == id) {
-                            if let Some((_, mut effect)) = playing.take() {
-                                let _ = effect.stop();
-                            }
-                        }
-                        if value > 0 {
-                            if let Ok(mut effect) = RawDevice::upload_ff_effect(source, data) {
-                                if feedback.current(serial) && effect.play(1).is_ok() {
-                                    playing = Some((id, effect));
-                                }
-                            }
-                        }
+                        feedback.publish(serial, id, (value > 0).then_some(data));
                     }
                     _ => (),
                 }
             }
         }
-        if serial != next && drained && feedback.current(next) {
-            source = target
-                .and_then(|fd| fd.as_fd().try_clone_to_owned().ok())
-                .and_then(|fd| RawDevice::try_from(File::from(fd)).ok());
+        if serial != next && drained {
             serial = next;
         }
     }
-    let stopped = playing
-        .take()
-        .map_or(Ok(()), |(_, mut effect)| effect.stop());
-    let serial = feedback.request.lock().unwrap().serial;
-    feedback.finish_stop(serial, stopped);
-    feedback.settled.store(serial, Ordering::Release);
 }
 
 fn rumble(data: FFEffectData) -> Option<FFEffectData> {
@@ -784,11 +765,16 @@ mod tests {
         fd: Arc<OwnedFd>,
         stop: Arc<Wake>,
         events: Receiver<Motor>,
+        erases: Arc<AtomicUsize>,
         worker: Option<thread::JoinHandle<()>>,
     }
 
     impl FakeMotor {
         fn start() -> Self {
+            Self::with_gate(None)
+        }
+
+        fn with_gate(mut gate: Option<Receiver<i32>>) -> Self {
             let mut capabilities = AttributeSet::new();
             capabilities.insert(FFEffectCode::FF_RUMBLE);
             let mut device = VirtualDevice::builder()
@@ -812,6 +798,8 @@ mod tests {
             let stop = Arc::new(Wake::new().unwrap());
             let stopped = stop.clone();
             let (tx, events) = mpsc::channel();
+            let erases = Arc::new(AtomicUsize::new(0));
+            let erased = erases.clone();
             let worker = thread::spawn(move || {
                 let mut fds = [readable(stopped.fd()), readable(device.as_raw_fd())];
                 let mut batch = Vec::new();
@@ -822,10 +810,17 @@ mod tests {
                     for event in batch.drain(..) {
                         match event.destructure() {
                             EventSummary::UInput(request, UInputCode::UI_FF_UPLOAD, _) => {
-                                let upload = device.process_ff_upload(request).unwrap();
+                                let mut upload = device.process_ff_upload(request).unwrap();
                                 let _ = tx.send(Motor::Upload(upload.effect()));
+                                if let Some(gate) = gate.take() {
+                                    upload.set_retval(
+                                        gate.recv_timeout(Duration::from_secs(2))
+                                            .unwrap_or(-libc::ETIMEDOUT),
+                                    );
+                                }
                             }
                             EventSummary::UInput(request, UInputCode::UI_FF_ERASE, _) => {
+                                erased.fetch_add(1, Ordering::Release);
                                 drop(device.process_ff_erase(request).unwrap());
                             }
                             EventSummary::ForceFeedback(_, _, value) => {
@@ -840,7 +835,24 @@ mod tests {
                 fd,
                 stop,
                 events,
+                erases,
                 worker: Some(worker),
+            }
+        }
+
+        fn next(&self) -> Motor {
+            self.events.recv_timeout(Duration::from_secs(1)).unwrap()
+        }
+
+        fn start_effect(&self, effect: &mut FFEffect) {
+            // Authorization drops stale play events until the queue drains.
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                effect.play(1).unwrap();
+                match self.events.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Motor::Upload(_)) => break,
+                    other => assert!(Instant::now() < until, "{other:?}"),
+                }
             }
         }
     }
@@ -861,6 +873,151 @@ mod tests {
         feedback.finish_stop(2, Err(io::Error::from_raw_os_error(libc::EIO)));
         assert_eq!(feedback.source_removed.load(Ordering::Acquire), 1);
         assert_eq!(feedback.cleanup_failed.load(Ordering::Acquire), 2);
+    }
+
+    fn effect_data(length: u16, magnitude: u16) -> FFEffectData {
+        FFEffectData {
+            direction: 0,
+            trigger: FFTrigger::default(),
+            replay: FFReplay { length, delay: 0 },
+            kind: FFEffectKind::Rumble {
+                strong_magnitude: magnitude,
+                weak_magnitude: 25,
+            },
+        }
+    }
+
+    #[test]
+    fn latest_rumble_is_bounded_and_fenced_by_owner_and_route() {
+        let feedback = Feedback::new().unwrap();
+        let wake = Arc::new(Wake::new().unwrap());
+        feedback.change(
+            Some(Arc::new(File::open("/dev/null").unwrap().into())),
+            wake.clone(),
+        );
+        let serial = feedback.request.lock().unwrap().serial;
+        for i in 0..200 {
+            feedback.publish(serial, i % MAX_EFFECTS, Some(effect_data(20, 25)));
+        }
+        let latest = 199 % MAX_EFFECTS;
+        feedback.publish(serial, latest - 1, None);
+        assert_eq!(feedback.request.lock().unwrap().play.unwrap().id, latest);
+        feedback.publish(serial, latest, None);
+        assert!(feedback.request.lock().unwrap().play.is_none());
+        feedback.publish(serial, latest, Some(effect_data(40, 45)));
+        feedback.change(None, wake.clone());
+        feedback.change(
+            Some(Arc::new(File::open("/dev/null").unwrap().into())),
+            wake,
+        );
+        feedback.publish(serial, latest, Some(effect_data(30, 35)));
+        assert!(feedback.request.lock().unwrap().play.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Linux uinput environment and WDECK_TEST_UINPUT=1"]
+    fn kernel_slow_motor_does_not_block_game_upload_erase_or_cross_routes() {
+        if std::env::var("WDECK_TEST_UINPUT").as_deref() != Ok("1") {
+            return;
+        }
+        let pad = Gamepad::create().unwrap();
+        let mut game = RawDevice::open(pad.node()).unwrap();
+        let wake = Arc::new(Wake::new().unwrap());
+        let (release, gate) = mpsc::channel();
+        let motor = FakeMotor::with_gate(Some(gate));
+        pad.play_on(Some(motor.fd.clone()), wake.clone());
+        let mut effect = game.upload_ff_effect(effect_data(500, 100)).unwrap();
+        motor.start_effect(&mut effect);
+        // A blocked physical upload must not hold the private uinput server.
+        let start = Instant::now();
+        let mut another = game.upload_ff_effect(effect_data(300, 200)).unwrap();
+        another.play(1).unwrap();
+        drop(effect);
+        drop(another);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        let retiring = pad.stop_feedback(wake.clone()).unwrap();
+        assert!(!retiring
+            .settled(Instant::now() + RETIRE_WAIT, false)
+            .unwrap());
+        release.send(0).unwrap();
+        let mut fds = [readable(wake.fd())];
+        while !retiring.settled(Instant::now(), false).unwrap() {
+            wait(&mut fds, Some(Duration::from_millis(50))).unwrap();
+            wake.clear();
+        }
+        assert_eq!(motor.erases.load(Ordering::Acquire), 1);
+        for event in motor.events.try_iter() {
+            assert!(matches!(event, Motor::Play(0)), "{event:?}");
+        }
+        assert!(pad.is_live());
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Linux uinput environment and WDECK_TEST_UINPUT=1"]
+    fn kernel_failed_upload_drops_requests_until_a_fresh_play_after_backoff() {
+        if std::env::var("WDECK_TEST_UINPUT").as_deref() != Ok("1") {
+            return;
+        }
+        let pad = Gamepad::create().unwrap();
+        let mut game = RawDevice::open(pad.node()).unwrap();
+        let (release, gate) = mpsc::channel();
+        let motor = FakeMotor::with_gate(Some(gate));
+        pad.play_on(Some(motor.fd.clone()), Arc::new(Wake::new().unwrap()));
+        let mut effect = game.upload_ff_effect(effect_data(500, 100)).unwrap();
+        motor.start_effect(&mut effect);
+        release.send(-libc::ETIMEDOUT).unwrap();
+        let until = Instant::now() + UPLOAD_WAIT;
+        while pad.feedback.request.lock().unwrap().uploading {
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        }
+        for _ in 0..32 {
+            effect.play(1).unwrap();
+        }
+        assert!(motor
+            .events
+            .recv_timeout(UPLOAD_WAIT + Duration::from_millis(100))
+            .is_err());
+        effect.play(1).unwrap();
+        assert!(matches!(motor.next(), Motor::Upload(_)));
+        assert!(matches!(motor.next(), Motor::Play(1)));
+        effect.stop().unwrap();
+        assert!(matches!(motor.next(), Motor::Play(0)));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Linux uinput environment and WDECK_TEST_UINPUT=1"]
+    fn kernel_reuses_motor_slot_and_stops_on_request_deadline() {
+        if std::env::var("WDECK_TEST_UINPUT").as_deref() != Ok("1") {
+            return;
+        }
+        let pad = Gamepad::create().unwrap();
+        let mut game = RawDevice::open(pad.node()).unwrap();
+        let motor = FakeMotor::start();
+        let wake = Arc::new(Wake::new().unwrap());
+        pad.play_on(Some(motor.fd.clone()), wake);
+        let mut effect = game.upload_ff_effect(effect_data(500, 100)).unwrap();
+        motor.start_effect(&mut effect);
+        assert!(matches!(motor.next(), Motor::Play(1)));
+        effect.stop().unwrap();
+        assert!(matches!(motor.next(), Motor::Play(0)));
+        effect.update(effect_data(60, 100)).unwrap();
+        effect.play(1).unwrap();
+        assert!(matches!(motor.next(), Motor::Play(1)));
+        assert!(matches!(
+            motor.events.recv_timeout(Duration::from_millis(350)),
+            Ok(Motor::Play(0))
+        ));
+        effect.play(1).unwrap();
+        assert!(matches!(motor.next(), Motor::Play(1)));
+        effect.update(effect_data(500, 200)).unwrap();
+        effect.play(1).unwrap();
+        assert!(matches!(motor.next(), Motor::Play(0)));
+        assert!(matches!(motor.next(), Motor::Upload(data) if data == effect_data(500, 200)));
+        assert!(matches!(motor.next(), Motor::Play(1)));
+        drop(effect);
+        assert!(matches!(motor.next(), Motor::Play(0)));
+        assert_eq!(motor.erases.load(Ordering::Acquire), 0);
     }
 
     #[test]

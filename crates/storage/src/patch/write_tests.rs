@@ -395,6 +395,206 @@ fn bind_at_last_admission_cannot_redirect_a_write() -> Result<()> {
 }
 
 #[test]
+fn equivalent_name_in_rename_window_keeps_counts_and_evidence() -> Result<()> {
+    for action in [Action::Add, Action::Replace, Action::CreateDirectory] {
+        let (_temp, src, game) = fixture()?;
+        if action == Action::CreateDirectory {
+            fs::create_dir(src.join("a"))?;
+        } else {
+            fs::write(src.join("a"), b"new")?;
+        }
+        if action == Action::Replace {
+            fs::write(game.join("a"), b"old")?;
+        }
+        let p = prepare(&src, &game)?;
+        let stage = p.stage().path.clone();
+        let alias = game.join("A");
+        publish::race::inject(false, move || fs::write(alias, b"racer").unwrap());
+        let report = publish(p);
+        assert!(
+            report.result.is_err() && report.review,
+            "{action:?}: {report:?}"
+        );
+        assert_eq!(
+            report.done,
+            Counts {
+                directories: usize::from(action == Action::CreateDirectory),
+                added: usize::from(action == Action::Add),
+                replaced: usize::from(action == Action::Replace),
+            }
+        );
+        assert_eq!(fs::read(game.join("A"))?, b"racer");
+        assert!(stage.is_dir());
+        if action == Action::CreateDirectory {
+            assert!(game.join("a").is_dir());
+        } else {
+            assert_eq!(fs::read(game.join("a"))?, b"new");
+        }
+        if action == Action::Replace {
+            assert_eq!(fs::read(stage.join("0"))?, b"old");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cancelled_partial_publication_still_checks_equivalent_names() -> Result<()> {
+    let (_temp, src, game) = fixture()?;
+    fs::write(src.join("a"), b"new")?;
+    fs::write(src.join("b"), b"later")?;
+    let p = prepare(&src, &game)?;
+    let alias = game.join("A");
+    let cancel = Cancellation::default();
+    let token = cancel.clone();
+    publish::race::inject(false, move || {
+        fs::write(alias, b"racer").unwrap();
+        token.cancel();
+    });
+    let report = p.publish(&cancel, |_, _| Ok(()));
+    assert!(report.result.is_err() && report.review, "{report:?}");
+    assert_eq!(report.done.added, 1);
+    assert!(!game.join("b").exists());
+    Ok(())
+}
+
+#[test]
+fn preview_rejects_unsafe_staging_and_target_modes() -> Result<()> {
+    let (temp, src, game) = fixture()?;
+    fs::create_dir(src.join("data"))?;
+    fs::create_dir(game.join("data"))?;
+    fs::write(src.join("data/file"), b"new")?;
+    fs::write(game.join("data/file"), b"old")?;
+    let cancel = Cancellation::default();
+    let (f, ids) = select(&src, &cancel)?;
+    let target = Target {
+        game: &game,
+        origin: &RootIdentity::capture(&game)?,
+        subdirectory: None,
+    };
+    let preview = || f.preview(None, &ids, target, &cancel);
+    for (path, mode) in [
+        (temp.path().to_owned(), 0o775),
+        (game.clone(), 0o777),
+        (game.join("data"), 0o775),
+        (game.join("data"), 0o555),
+        (game.join("data/file"), 0o664),
+        (game.join("data/file"), 0o4755),
+        (game.join("data/file"), 0o200),
+    ] {
+        let original = fs::metadata(&path)?.permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        let result = preview();
+        fs::set_permissions(&path, original)?;
+        assert!(result.is_err(), "unexpected preview for {path:?} {mode:o}");
+    }
+    // Traversal alone doesn't need write permission. The file's parent does.
+    fs::set_permissions(&game, fs::Permissions::from_mode(0o555))?;
+    let plan = preview()?;
+    let p = f.prepare(None, &ids, target, &plan, &cancel, || Ok(()))?;
+    publish(p).result?;
+    fs::set_permissions(&game, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(fs::read(game.join("data/file"))?, b"new");
+    Ok(())
+}
+
+#[test]
+fn coarse_source_binds_selected_contents_across_preview_and_copy() -> Result<()> {
+    let (_temp, src, game) = fixture()?;
+    let path = src.join("a");
+    fs::write(&path, b"old")?;
+    fs::write(src.join("skip"), b"unselected")?;
+    let cancel = Cancellation::default();
+    let (mut folder, ids) = select(&src, &cancel)?;
+    folder.live_stamps = false;
+    let ids = &ids[..1];
+    let target = Target {
+        game: &game,
+        origin: &RootIdentity::capture(&game)?,
+        subdirectory: None,
+    };
+    let approved = folder.preview(None, ids, target, &cancel)?;
+    assert!(approved.selected_digest.is_some());
+    let time = fs::metadata(&path)?.modified()?;
+    fs::write(&path, b"new")?;
+    fs::File::open(&path)?.set_modified(time)?;
+    // Model a filesystem that cannot distinguish the two ctimes. Keep
+    // identity, size, mode, mtime and the original selection unchanged.
+    let observed = Stamp::of(&fs::metadata(&path)?);
+    let member = &mut Arc::get_mut(&mut folder.index).unwrap().members[ids[0].slot];
+    assert!(observed.same_after_rename(member.stamp.unwrap()));
+    member.stamp = Some(observed);
+    let fresh = folder.preview(None, ids, target, &cancel)?;
+    assert_eq!(fresh.changes, approved.changes);
+    assert_ne!(fresh.selected_digest, approved.selected_digest);
+    let error = folder
+        .prepare(None, ids, target, &approved, &cancel, || Ok(()))
+        .err()
+        .unwrap();
+    assert_eq!(issue(&error), Issue::SourceChanged);
+    // A change after rebuilding the preview must also fail the copy check.
+    let mut stage = stage::Stage::new(&approved)?;
+    assert_eq!(
+        issue(&stage.fill(&folder, &approved, &cancel).unwrap_err()),
+        Issue::SourceChanged
+    );
+    stage.clean()?;
+    let token = cancel.clone();
+    let worker = cancel.clone().with_progress(Some(Arc::new(move |p| {
+        if p.phase == WorkPhase::VerifySource {
+            assert_eq!(p.bytes, 3);
+            token.cancel();
+        }
+    })));
+    assert_eq!(
+        issue(&folder.preview(None, ids, target, &worker).unwrap_err()),
+        Issue::Cancelled
+    );
+    assert!(game.read_dir()?.next().is_none());
+    let cancel = Cancellation::default();
+    let p = folder.prepare(None, ids, target, &fresh, &cancel, || Ok(()))?;
+    publish(p).result?;
+    assert_eq!(fs::read(game.join("a"))?, b"new");
+    assert!(!game.join("skip").exists());
+    Ok(())
+}
+
+#[test]
+fn final_name_budget_includes_new_entries_once_per_modified_parent() -> Result<()> {
+    let (_temp, src, game) = fixture()?;
+    let cancel = Cancellation::default();
+    for i in 0..8 {
+        fs::write(src.join(format!("new{i}")), b"new")?;
+        fs::write(game.join(format!("prior{i}")), b"prior")?;
+    }
+    let folder = Folder::scan(
+        &src,
+        &RootIdentity::capture(&src)?,
+        Limits {
+            entries: 8,
+            ..Default::default()
+        },
+        &cancel,
+    )?;
+    let ids: Vec<_> = folder
+        .index()
+        .children(None)?
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    let target = Target {
+        game: &game,
+        origin: &RootIdentity::capture(&game)?,
+        subdirectory: None,
+    };
+    let plan = folder.preview(None, &ids, target, &cancel)?;
+    let report = publish(folder.prepare(None, &ids, target, &plan, &cancel, || Ok(()))?);
+    report.result?;
+    assert_eq!(report.done.added, 8);
+    assert_eq!(game.read_dir()?.count(), 16);
+    Ok(())
+}
+
+#[test]
 fn racing_creation_cannot_be_overwritten() -> Result<()> {
     let (_temp, src, game) = fixture()?;
     fs::write(src.join("a"), b"new")?;

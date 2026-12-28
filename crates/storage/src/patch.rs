@@ -204,6 +204,7 @@ pub struct Folder {
     mount: u64,
     stamp: Stamp,
     index: std::sync::Arc<Index>,
+    live_stamps: bool,
 }
 
 impl Folder {
@@ -235,6 +236,7 @@ impl Folder {
             mount,
             stamp,
             index: std::sync::Arc::new(index),
+            live_stamps: dir.supports_live_stamps(),
         };
         folder.finish_check(changes.as_ref(), cancel)?;
         Ok(folder)
@@ -341,7 +343,10 @@ impl Folder {
             &[target.game.to_owned()],
             cancel,
         )?;
-        let plan = self.index.plan(parent, &selected, &target, &game, cancel)?;
+        let mut plan = self.index.plan(parent, &selected, &target, &game, cancel)?;
+        if !self.live_stamps {
+            plan.selected_digest = Some(stage::selected_digest(self, &plan, cancel)?);
+        }
         let mut reopened = target.origin.open_verified(target.game)?;
         if reopened.mount_id()? != plan.mount || Stamp::of(&reopened.metadata()?) != plan.game_stamp
         {
@@ -399,6 +404,7 @@ pub struct Preview {
     game_stamp: Stamp,
     mount: u64,
     ancestors: Vec<Stamp>,
+    selected_digest: Option<[u8; 32]>,
 }
 
 /// Relative location for an in-app error detail. Keep private paths out of logs.
@@ -413,8 +419,7 @@ impl std::fmt::Display for ConflictAt {
 struct Planner<'a> {
     index: &'a Index,
     cancel: &'a Cancellation,
-    entries_left: usize,
-    names_left: usize,
+    names: NameBudget,
     paths_left: usize,
     block: u64,
     plan: Preview,
@@ -444,8 +449,10 @@ impl Index {
         let mut planner = Planner {
             index: self,
             cancel,
-            entries_left: self.limits.entries,
-            names_left: PATH_BYTES,
+            names: NameBudget {
+                entries_left: self.limits.entries,
+                names_left: PATH_BYTES,
+            },
             paths_left: PATH_BYTES,
             block: game.filesystem_stats()?.f_frsize.max(1),
             plan: Preview {
@@ -459,14 +466,16 @@ impl Index {
                 game_stamp: Stamp::of(&metadata),
                 mount: game.mount_id()?,
                 ancestors: Vec::new(),
+                selected_digest: None,
             },
         };
+        stage::staging_parent(&planner.plan)?;
         let mut destination = game.clone_handle()?;
         let mut base = PathBuf::new();
         if let Some((relative, identity)) = target.subdirectory {
             target_key(relative)?;
             for name in relative.iter() {
-                let current = planner.names(&destination, &base)?;
+                let current = planner.names.read(&destination, &base, cancel)?;
                 base.push(name);
                 require_exact(&current, &base)
                     .and_then(|exists| if exists { Ok(()) } else { Err(changed()) })
@@ -474,10 +483,9 @@ impl Index {
                 destination = destination
                     .child(name)
                     .with_context(|| ConflictAt(base.clone()))?;
-                planner
-                    .plan
-                    .ancestors
-                    .push(Stamp::of(&destination.metadata()?));
+                let info = destination.metadata()?;
+                stage::directory_mode(&info, false).with_context(|| ConflictAt(base.clone()))?;
+                planner.plan.ancestors.push(Stamp::of(&info));
             }
             if &RootIdentity::from_dir(&destination)? != identity {
                 return Err(changed());
@@ -502,13 +510,18 @@ fn require_exact(names: &Names, path: &Path) -> Result<bool> {
     }
 }
 
-impl Planner<'_> {
+struct NameBudget {
+    entries_left: usize,
+    names_left: usize,
+}
+
+impl NameBudget {
     // Inspect only directories on routes to selected members. A direct lookup
     // alone misses equivalent siblings on case-sensitive filesystems.
-    fn names(&mut self, dir: &Dir, base: &Path) -> Result<Names> {
+    fn read(&mut self, dir: &Dir, base: &Path, cancel: &Cancellation) -> Result<Names> {
         let mut names = Names::new();
         for entry in dir.read_dir()? {
-            self.cancel.check()?;
+            cancel.check()?;
             self.entries_left = self.entries_left.checked_sub(1).ok_or_else(limit)?;
             let name = entry?.file_name();
             self.names_left = self.names_left.checked_sub(name.len()).ok_or_else(limit)?;
@@ -523,7 +536,9 @@ impl Planner<'_> {
         }
         Ok(names)
     }
+}
 
+impl Planner<'_> {
     fn visit(
         &mut self,
         parent: Option<MemberId>,
@@ -532,16 +547,16 @@ impl Planner<'_> {
         base: &Path,
     ) -> Result<()> {
         let children = self.index.children(parent)?;
+        let before = dir.map(Dir::metadata).transpose()?;
+        if let Some(info) = &before {
+            stage::directory_mode(info, false).with_context(|| ConflictAt(base.to_owned()))?;
+        }
         if children.is_empty() {
             return Ok(());
         }
-        let before = dir
-            .map(|d| d.metadata())
-            .transpose()?
-            .as_ref()
-            .map(Stamp::of);
+        let mut writes = false;
         let names = dir
-            .map(|d| self.names(d, base))
+            .map(|d| self.names.read(d, base, self.cancel))
             .transpose()?
             .unwrap_or_default();
         for member in children {
@@ -558,12 +573,16 @@ impl Planner<'_> {
             let nested = self
                 .inspect(member, dir, &names, &path)
                 .with_context(|| ConflictAt(path.clone()))?;
+            writes |= nested.is_none();
             if member.bytes.is_none() {
                 self.visit(Some(member.id), None, nested.as_ref(), &path)?;
             }
         }
-        if let Some(dir) = dir {
-            if before != Some(Stamp::of(&dir.metadata()?)) {
+        if let (Some(dir), Some(info)) = (dir, before) {
+            if writes {
+                stage::directory_mode(&info, true).with_context(|| ConflictAt(base.to_owned()))?;
+            }
+            if Stamp::of(&info) != Stamp::of(&dir.metadata()?) {
                 return Err(changed());
             }
         }
@@ -594,6 +613,8 @@ impl Planner<'_> {
                     nested = Some(child);
                 } else if member.bytes.is_none() || !info.is_file() || info.nlink() != 1 {
                     return Err(collision());
+                } else {
+                    stage::replacement_mode(&info)?;
                 }
                 previous = Some(Stamp::of(&info));
             } else {

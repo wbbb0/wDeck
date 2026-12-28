@@ -1610,6 +1610,7 @@ impl Core {
             self.withdraw_file_client(role);
         }
         if matches!(role, Role::Import | Role::Files) {
+            self.local_sources.retire(role);
             if let Some(epoch) = self.ui.epoch(role) {
                 self.workers.retire_browser(role, epoch);
             }
@@ -1858,6 +1859,7 @@ impl Core {
             return Ok(());
         }
         if matches!(role, Role::Import | Role::Files) {
+            self.local_sources.retire(role);
             self.workers.retire_browser(role, epoch);
         }
         if role == Role::Import {

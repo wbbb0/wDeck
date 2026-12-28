@@ -1705,6 +1705,9 @@ impl Core {
                 Outcome::OpenPicker(purpose, path) => {
                     if let Some(task) = self.owner_task() {
                         self.network.forget_import(&task);
+                        if let Some(step) = self.workflow.local_picker(&task) {
+                            self.local_sources.expect(&task, step);
+                        }
                     }
                     self.ui.emit(Role::Import, Event::Pick { purpose, path })
                 }

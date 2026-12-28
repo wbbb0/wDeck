@@ -730,7 +730,7 @@ pub fn is_root(path: &Path) -> bool {
 
 #[derive(Default)]
 pub struct SourceScope {
-    choices: Vec<PickedPath>,
+    pending: Option<(LocalSelection, usize)>,
 }
 
 fn needs_scope(path: &Path, directory: bool) -> bool {
@@ -747,30 +747,43 @@ fn import_scope(key: &str) -> Page {
 }
 
 fn scope_choices(file: PickedPath) -> Vec<PickedPath> {
-    let mut choices: Vec<_> = file
-        .path
-        .ancestors()
-        .skip(1)
-        .take(4)
-        .take_while(|path| path.file_name().is_some())
-        .map(|path| PickedPath {
-            entry_hint: file.path.strip_prefix(path).ok().map(Path::to_owned),
-            path: path.into(),
-            directory: true,
-        })
-        .collect();
+    let mut choices = (1..=PickedPath::MAX_SCOPE)
+        .filter_map(|depth| file.import_scope(depth))
+        .collect::<Vec<_>>();
     choices.push(file);
     choices
 }
 
 impl SourceScope {
-    pub fn offer(&mut self, c: &mut Context, selection: PickedPath) -> Option<PickedPath> {
-        if !needs_scope(&selection.path, selection.directory) {
-            return Some(selection);
+    pub fn offer(&mut self, c: &mut Context, browser: &Browser, selection: PickedPath) -> Option<LocalSelection> {
+        if browser.path.as_os_str().is_empty() {
+            c.message("请先打开文件夹，再选择要导入的项目");
+            return None;
         }
-        self.choices = scope_choices(selection);
+        let choice = if selection.directory && browser.actual.as_ref() == Some(&selection.path) {
+            FileChoice::Current
+        } else {
+            let index = browser.selected_row()?;
+            let item = browser.entries.get(index)?;
+            if item.path != selection.path || item.directory != selection.directory {
+                return None;
+            }
+            FileChoice::Row(index)
+        };
+        let local = LocalSelection {
+            browser: browser.id,
+            serial: browser.serial,
+            purpose: browser.picker.unwrap_or(Pick::Source),
+            choice,
+            scope: 0,
+        };
+        if local.purpose != Pick::Source || !needs_scope(&selection.path, selection.directory) {
+            return Some(local);
+        }
+        let choices = scope_choices(selection);
+        self.pending = Some((local, choices.len()));
         let mut page = import_scope("source-scope");
-        for (index, choice) in self.choices.iter().enumerate() {
+        for (index, choice) in choices.iter().enumerate() {
             let name = choice
                 .path
                 .file_name()
@@ -792,17 +805,20 @@ impl SourceScope {
         None
     }
 
-    pub fn accept(&mut self, key: &str) -> Option<PickedPath> {
-        if key == "scope-cancel" {
-            self.dismiss();
+    pub fn accept(&mut self, key: &str) -> Option<LocalSelection> {
+        let (mut local, count) = self.pending.take()?;
+        let index = key.strip_prefix("scope-")?.parse::<usize>().ok()?;
+        if index >= count {
             return None;
         }
-        let index = key.strip_prefix("scope-")?.parse::<usize>().ok()?;
-        std::mem::take(&mut self.choices).into_iter().nth(index)
+        if index + 1 != count {
+            local.scope = u8::try_from(index + 1).ok()?;
+        }
+        Some(local)
     }
 
     pub fn dismiss(&mut self) -> bool {
-        !std::mem::take(&mut self.choices).is_empty()
+        self.pending.take().is_some()
     }
 }
 

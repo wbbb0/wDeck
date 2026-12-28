@@ -366,7 +366,10 @@ impl Core {
                 let usage = if r == Role::Files && self.file_requests.browsing(epoch, &request) {
                     BrowseUse::Picker
                 } else if r == Role::Files && self.files_tasks.browsing(epoch, &request) {
+                    self.local_sources.files(epoch, &request);
                     BrowseUse::Actions
+                } else if r == Role::Import && self.browse_local_picker(epoch, &request) {
+                    BrowseUse::Import
                 } else {
                     BrowseUse::Read
                 };
@@ -403,19 +406,8 @@ impl Core {
                     self.sync_import_views();
                 }
             }
-            Command::Select { purpose, selection } if r == Role::Import => {
-                if let Some(key) = self.owner_task() {
-                    let result = self.workflow.select(&self.db, &key, purpose, selection)?;
-                    self.network.forget_import(&key);
-                    self.import_result(result, true)?;
-                }
-            }
-            Command::Select {
-                purpose: Pick::Source,
-                selection,
-            } if r == Role::Files => {
-                let result = self.workflow.add_from(&self.db, selection)?;
-                self.import_result(result, true)?;
+            Command::Select(selection) if matches!(r, Role::Files | Role::Import) => {
+                self.select_local(r, epoch, generation, selection);
             }
             _ => {}
         }
@@ -507,6 +499,7 @@ impl Core {
         match event {
             Update::Memory(generation, tasks) => self.memory_ready(generation, tasks),
             Update::VerifiedFile(request, result) => self.verified_file(request, result)?,
+            Update::VerifiedLocal(ticket, result) => self.verified_local(ticket, result)?,
             Update::Listed {
                 role,
                 page,
@@ -515,9 +508,9 @@ impl Core {
             } if self.ui.epoch(role) == Some(epoch) => {
                 use workers::directory::PageProof;
                 let permit = match proof {
-                    Some(PageProof::Actions(proof)) => {
-                        self.files_tasks
-                            .offered(epoch, page.browser, page.serial, proof)
+                    Some(PageProof::Local { source, actions }) => {
+                        self.local_sources.listed(role, epoch, &page, source);
+                        actions.and_then(|proof| self.files_tasks.offered(epoch, page.browser, page.serial, *proof))
                     }
                     Some(PageProof::Picker(proof)) if role == Role::Files => {
                         self.file_requests.listed(epoch, &page, proof);

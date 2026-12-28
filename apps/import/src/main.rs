@@ -31,11 +31,6 @@ impl Wizard {
         }
         c.set_page(self.page.take());
     }
-
-    fn select(&mut self, c: &mut Context, purpose: Pick, selection: PickedPath) {
-        self.dismiss(c);
-        c.send(Command::Select { purpose, selection });
-    }
 }
 #[derive(Default)]
 struct Importer {
@@ -193,7 +188,7 @@ impl Wizard {
             }
             Action::Change(key, _) if key.starts_with("scope-") => {
                 if let Some(selection) = self.source_scope.accept(&key) {
-                    self.select(c, Pick::Source, selection);
+                    c.send(Command::Select(selection));
                 }
             }
             Action::Dismiss => {
@@ -220,14 +215,10 @@ impl Wizard {
                 match op {
                     Operation::Menu => b.menu(c, false),
                     Operation::Select(selection) => {
-                        let purpose = b.picker.unwrap_or_default();
-                        let selection = if purpose == Pick::Source {
-                            self.source_scope.offer(c, selection)
-                        } else {
-                            Some(selection)
-                        };
-                        if let Some(selection) = selection {
-                            self.select(c, purpose, selection);
+                        // Only Session can close a successfully consumed picker. If
+                        // verification fails the same browser remains available.
+                        if let Some(selection) = self.source_scope.offer(c, b, selection) {
+                            c.send(Command::Select(selection));
                         }
                     }
                     Operation::Back => {

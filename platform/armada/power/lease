@@ -16,8 +16,8 @@ import subprocess
 import sys
 
 
-HELPER = "/usr/local/libexec/wdeck-power-session"
-DATA = Path("/usr/local/libexec/wdeck-armada-power")
+HELPER = "/var/usrlocal/libexec/wdeck-power-session"
+DATA = Path("/var/usrlocal/libexec/wdeck-armada-power")
 STATE = Path("/run/wdeck-armada-power")
 SYSTEMCTL = "/usr/bin/systemctl"
 ARMADA_POWER = "/usr/bin/armada-power"
@@ -56,7 +56,6 @@ def trusted(info, kind):
 
 
 def trusted_directory(path):
-    # On Armada /usr/local can resolve into /var. Check the physical ancestry.
     real = path.resolve(strict=True)
     for directory in (*real.parents, real):
         require(trusted(directory.lstat(), stat.S_ISDIR), "untrusted parent directory")
@@ -335,8 +334,12 @@ def acquire(owner):
 def release(owner):
     with request_lock():
         saved = record()
-        if saved is None or saved["owner"] != owner:
+        if saved is None:
+            require(not (STATE / "profiles.conf").exists(), "unregistered power overlay")
             return
+        # A failed recovery can leave the previous owner in the record when
+        # the new supervisor tries to acquire. Only that owner may stop its unit.
+        require(saved["owner"] == owner, "another Armada power lease or recovery is pending")
         if service_busy():
             run(SYSTEMCTL, "stop", UNIT, timeout=38)
             require(record() is None, "Armada power recovery is pending")

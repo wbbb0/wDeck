@@ -250,7 +250,7 @@ supervise_main() {
     local child_pid='' child_start='' oled_alias='' oled_owner='' created_oled_alias=0 controller_prepared=0
     local controller_pid='' controller_start=''
     local run_state core perf_recover wayland_socket oled_helper
-    local power_helper=/usr/local/libexec/wdeck-power-session power_owner_start=''
+    local power_helper=/var/usrlocal/libexec/wdeck-power-session power_owner_start=''
     [[ -n ${WDECK_SESSION_ID:-} && -n ${WDECK_RELEASE_DIR:-} && -n ${DISPLAY:-} &&
        -n ${GAMESCOPE_WAYLAND_DISPLAY:-} && -n ${XDG_RUNTIME_DIR:-} ]] || { say 'managed session environment is incomplete'; return 1; }
     resolved_release=$(realpath -e -- "$WDECK_RELEASE_DIR") || return 1

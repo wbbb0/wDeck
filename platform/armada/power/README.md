@@ -8,11 +8,12 @@
 
 ```sh
 sha256sum platform/armada/power/lease platform/armada/power/profiles.py platform/armada/handheld.py
-sudo install -d -o root -g root -m 0755 /usr/local/libexec/wdeck-armada-power
+sudo install -d -o root -g root -m 0755 \
+    /var/usrlocal/libexec /var/usrlocal/libexec/wdeck-armada-power
 sudo install -o root -g root -m 0644 platform/armada/power/profiles.py platform/armada/handheld.py \
-    /usr/local/libexec/wdeck-armada-power/
+    /var/usrlocal/libexec/wdeck-armada-power/
 sudo install -o root -g root -m 0755 platform/armada/power/lease \
-    /usr/local/libexec/wdeck-power-session
+    /var/usrlocal/libexec/wdeck-power-session
 ```
 
 助手只用设备已有的非交互 sudo 权限。安装不新增授权规则、启动服务或替换 Armada 文件。用户安装包不会激活助手。服务使用 Python pidfd 和 systemd；只在正式会话申请租约后启动。启用需要 root 管理且已存在的 `/etc/armada/power-profiles.conf`、Armada 电源服务与 PID 1 共用的挂载命名空间、可用的同步 Reload，以及目前支持的 SELinux 禁用部署。
@@ -20,11 +21,11 @@ sudo install -o root -g root -m 0755 platform/armada/power/lease \
 ## 作用与恢复
 
 - 助手保留原个人配置的其它设置，生成仅 root 可读的临时文件。读取期间绑定到原厂覆盖路径，Reload 返回即卸载绑定。它回读当前档位、CPU 上限和 GPU 自动上限。原文件内容及厂商配置无需改动。
-- 同一时刻只有一个租约。正常退出先清理 wDeck 的每游戏性能状态，再从未覆盖的厂商与管理员文件同步 Reload。恢复失败会阻止由 wDeck 发起的桌面切换、关机或重启。服务通过 pidfd 等待监督进程退出，systemd 的 `ExecStopPost` 在监督进程或服务异常时负责恢复。恢复只卸载经确认属于此租约的绑定挂载。
+- 同一时刻只有一个租约。正常退出先清理 wDeck 的每游戏性能状态，再从未覆盖的厂商与管理员文件同步 Reload。恢复失败会阻止由 wDeck 发起的桌面切换、关机或重启，上一会话留下的恢复记录也适用。服务通过 pidfd 等待监督进程退出，systemd 的 `ExecStopPost` 在监督进程或服务异常时负责恢复。恢复只卸载经确认属于此租约的绑定挂载。
 - 避免在申请或恢复时同时重载 Armada 电源服务、编辑电源配置或更新系统。这些管理员操作不使用 wDeck 的互斥锁。已有挂载、环境变化或校验失败会拒绝或撤回会话配置。普通退出会使用当时存在的原配置，因此外部有意修改的配置仍然生效。
 - 若日志提示恢复待处理，先查看 `journalctl -u wdeck-armada-power-session.service` 与 `findmnt --mountpoint /etc/armada/power-profiles.conf`，排查冲突或恢复原厂服务后再重新进入正式会话。运行时记录保存在 `/run/wdeck-armada-power` 供下一次启动恢复。不要直接删除记录或盲目卸载未知挂载。
 
-移除或更新助手前，先退出 wDeck 并核对临时服务已停止、绑定已移除且恢复记录已清空。此后可删除 `/usr/local/libexec/wdeck-power-session` 和 `/usr/local/libexec/wdeck-armada-power` 中上面安装的两个 Python 文件。
+移除或更新助手前，先退出 wDeck 并核对临时服务已停止、绑定已移除且恢复记录已清空。此后可删除 `/var/usrlocal/libexec/wdeck-power-session` 和 `/var/usrlocal/libexec/wdeck-armada-power` 中上面安装的两个 Python 文件。
 
 ## 验证
 

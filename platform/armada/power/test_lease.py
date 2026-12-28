@@ -1,5 +1,6 @@
 """Armada power lease regressions without system settings or device access."""
 from configparser import ConfigParser
+from contextlib import nullcontext
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import os
@@ -85,10 +86,37 @@ class LeaseTest(unittest.TestCase):
 
     def test_stale_release_never_stops_or_restores_current_lease(self):
         self.seed_lease()
-        with patch.object(lease, "service_busy") as busy:
-            lease.release([1000, 123, 455])
+        with patch.object(lease, "service_busy", return_value=True) as busy:
+            with self.assertRaisesRegex(lease.Refused, "another Armada power lease"):
+                lease.release([1000, 123, 455])
         busy.assert_not_called()
         self.assertEqual(lease.record()["owner"], OWNER)
+
+    def test_failed_recovery_during_acquire_still_blocks_new_supervisor_release(self):
+        self.seed_lease()
+        new_owner = [1000, 124, 457]
+        with patch.multiple(
+            lease, owner_event=Mock(return_value=nullcontext()),
+            service_busy=Mock(return_value=False), unmount_overlay=Mock(),
+            daemon_pid=Mock(side_effect=lease.Refused("Armada power service is unavailable")),
+            run=Mock(),
+        ):
+            with self.assertRaisesRegex(lease.Refused, "service is unavailable"):
+                lease.acquire(new_owner)
+            self.assertEqual(lease.record()["owner"], OWNER)
+            with self.assertRaisesRegex(lease.Refused, "another Armada power lease"):
+                lease.release(new_owner)
+            lease.service_busy.assert_called_once_with()
+            lease.unmount_overlay.assert_called_once_with()
+            lease.run.assert_not_called()
+        self.assertTrue((self.state / "profiles.conf").exists())
+
+    def test_release_rejects_unregistered_overlay(self):
+        lease.release(OWNER)
+        lease.write_overlay(SETTINGS)
+        with self.assertRaisesRegex(lease.Refused, "unregistered power overlay"):
+            lease.release(OWNER)
+        self.assertTrue((self.state / "profiles.conf").exists())
 
     def test_unmount_precedes_reload_and_state_is_retained_if_restore_fails(self):
         self.seed_lease()

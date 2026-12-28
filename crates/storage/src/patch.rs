@@ -1,4 +1,4 @@
-//! Read-only patch inventory and target preview. Run on an I/O worker.
+//! Patch inventory, preview and per-file publication. Run on an I/O worker.
 //! No value here authorizes publication or replaces the launcher's checks.
 use crate::{
     check_disjoint,
@@ -17,8 +17,15 @@ use std::{
 };
 use uuid::Uuid;
 
+mod publish;
+mod stage;
+pub use publish::{Counts, Prepared, PublishReport};
+pub use stage::StageIdentity;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod write_tests;
 
 // Separate budgets for source paths, names examined on disk and planned paths.
 // Limits.entries bounds the associated metadata, even for zero-byte files.
@@ -167,7 +174,11 @@ impl Index {
         Ok(&self.members[start..end])
     }
 
-    fn selected(&self, parent: Option<MemberId>, ids: &[MemberId]) -> Result<HashSet<MemberId>> {
+    pub(crate) fn selected(
+        &self,
+        parent: Option<MemberId>,
+        ids: &[MemberId],
+    ) -> Result<HashSet<MemberId>> {
         let children = self.children(parent)?;
         if ids.is_empty() || ids.len() > children.len() {
             return Err(problem(Issue::Conflict, "invalid patch selection size"));
@@ -186,12 +197,13 @@ impl Index {
     }
 }
 
+#[derive(Clone)]
 pub struct Folder {
     path: PathBuf,
     origin: RootIdentity,
     mount: u64,
     stamp: Stamp,
-    index: Index,
+    index: std::sync::Arc<Index>,
 }
 
 impl Folder {
@@ -222,9 +234,9 @@ impl Folder {
             origin: origin.clone(),
             mount,
             stamp,
-            index,
+            index: std::sync::Arc::new(index),
         };
-        folder.finish_check(changes, cancel)?;
+        folder.finish_check(changes.as_ref(), cancel)?;
         Ok(folder)
     }
 
@@ -263,17 +275,14 @@ impl Folder {
         Ok(changes)
     }
 
-    fn finish_check(&self, changes: Option<PatchWatch>, cancel: &Cancellation) -> Result<()> {
+    fn finish_check(&self, changes: Option<&PatchWatch>, cancel: &Cancellation) -> Result<()> {
         cancel.check()?;
         let root = self.open_current()?;
         let current = crate::fs::mount_snapshot()?.1;
         // A bind over a child is invisible to the directory watch. If the
         // namespace changed, resolve the original members without crossing
         // mounts, just as for an incomplete watch. Unrelated mounts are OK.
-        if changes
-            .as_ref()
-            .is_none_or(|watch| watch.mount_epoch != current)
-        {
+        if changes.is_none_or(|watch| watch.mount_epoch != current) {
             for member in &self.index.members {
                 cancel.check()?;
                 let info = root.metadata_path(&member.path).map_err(|e| {
@@ -299,7 +308,7 @@ impl Folder {
     }
 
     pub fn verify(&self, cancel: &Cancellation) -> Result<()> {
-        self.finish_check(self.begin_check(cancel)?, cancel)
+        self.finish_check(self.begin_check(cancel)?.as_ref(), cancel)
     }
 
     /// Rebuild after every selection or destination change. Compare complete
@@ -311,6 +320,17 @@ impl Folder {
         target: Target<'_>,
         cancel: &Cancellation,
     ) -> Result<Preview> {
+        self.watched_preview(parent, ids, target, cancel)
+            .map(|(plan, _)| plan)
+    }
+
+    fn watched_preview(
+        &self,
+        parent: Option<MemberId>,
+        ids: &[MemberId],
+        target: Target<'_>,
+        cancel: &Cancellation,
+    ) -> Result<(Preview, Option<PatchWatch>)> {
         cancel.check()?;
         let selected = self.index.selected(parent, ids)?;
         absolute_path(target.game)?;
@@ -335,8 +355,8 @@ impl Folder {
                 }
             }
         }
-        self.finish_check(changes, cancel)?;
-        Ok(plan)
+        self.finish_check(changes.as_ref(), cancel)?;
+        Ok((plan, changes))
     }
 }
 

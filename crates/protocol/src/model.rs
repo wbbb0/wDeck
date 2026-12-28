@@ -1705,6 +1705,10 @@ pub struct Listing {
     #[serde(default)]
     pub focus: Option<usize>,
     pub entries: Vec<Item>,
+    /// Local page indices eligible for the patch menu. A presentation hint
+    /// only, checked again against the session's current listing on activation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patch_rows: Vec<usize>,
     pub error: String,
     pub truncated: bool,
 }

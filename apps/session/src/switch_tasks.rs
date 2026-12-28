@@ -1,5 +1,6 @@
 //! A confirmed switch owns a fixed list of process/window instances. Runtime
 //! observations can settle that list, but cannot extend its authority.
+pub(crate) mod power;
 #[cfg(test)]
 mod tests;
 
@@ -113,6 +114,7 @@ pub(super) struct Plan {
 }
 
 pub(super) struct Probe {
+    pub system_exit: bool,
     pub local: BTreeMap<String, Uuid>,
     pub steam: Option<SteamClientLease>,
     pub steam_games: Vec<(u32, Vec<ProcessIdentity>)>,
@@ -121,6 +123,7 @@ pub(super) struct Probe {
 impl From<&Plan> for Probe {
     fn from(plan: &Plan) -> Self {
         let mut probe = Self {
+            system_exit: false,
             local: BTreeMap::new(),
             steam: None,
             steam_games: vec![],

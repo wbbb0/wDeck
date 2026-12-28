@@ -702,6 +702,10 @@ impl Core {
         }
     }
 
+    pub(super) fn reboot_current(&self, reboot: &Reboot) -> bool {
+        self.reboot_offer(Self::reboot_key(reboot)).as_ref() == Some(reboot)
+    }
+
     fn reboot_key(reboot: &Reboot) -> &'static str {
         match reboot {
             Reboot::Armada(_) => "armada.reboot",
@@ -792,7 +796,7 @@ impl Core {
                 "重启 Steam",
                 false,
             ),
-            Screen::Reboot(reboot) if self.reboot_offer(Self::reboot_key(reboot)).as_ref() == Some(reboot) => {
+            Screen::Reboot(reboot) if self.reboot_current(reboot) => {
                 self.confirm_page("restart")
             }
             Screen::Reboot(_) => Page::new("confirm.restart", "重启设备")
@@ -963,7 +967,7 @@ impl Core {
                 }
             }
             (Screen::Reboot(reboot), "yes") => {
-                if self.reboot_offer(Self::reboot_key(reboot)).as_ref() == Some(reboot) {
+                if self.reboot_current(reboot) {
                     return self.execute(r, "restart");
                 }
             }

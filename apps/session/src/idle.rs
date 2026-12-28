@@ -873,7 +873,8 @@ impl Core {
             .with(20, self.control.startup.writing())
             .with(
                 21,
-                self.switching.exclusive()
+                self.control.power_exit.is_some()
+                    || self.switching.exclusive()
                     || self.run.steam_starting
                     || self.updater.prevent_sleep(),
             );

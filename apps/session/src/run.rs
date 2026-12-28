@@ -1170,6 +1170,9 @@ fn probe_switch(
             .flat_map(|(_, members)| members)
             .collect();
         launch::verify_switch_steam(probe.steam.as_ref(), &apps, &members).map_err(reason)?;
+        if probe.system_exit {
+            crate::update_guard::check().map_err(reason)?;
+        }
         if permit.as_ref().is_some_and(|permit| !permit.active()) {
             return Err("会话已失去座席或关闭许可");
         }

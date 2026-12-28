@@ -176,6 +176,12 @@ impl Core {
         // Preserve keepalives, but consume no new commands while a confirmed
         // session exit is outstanding, including requests already in flight.
         if self.control.leaving.is_some()
+            || self.control.power_exit.is_some()
+                && !(matches!(&msg.command, Command::Field{key,..} if matches!(key.as_str(),"cancel"|"power.force"))
+                    || matches!(
+                        msg.command,
+                        Command::Back | Command::Home | Command::Quick | Command::TransitionDone(_)
+                    ))
             || self.switching.blocks_commands()
             || self.switching.exclusive()
                 && !(r == pages::UPDATES
@@ -776,6 +782,20 @@ impl Core {
                         self.done = true;
                     } else {
                         self.reject_core_exit()?;
+                    }
+                } else if matches!(
+                    action,
+                    workers::SystemAction::Shutdown | workers::SystemAction::Restart
+                ) {
+                    if result.is_ok() && seat.current() && self.may_finish_power(role, action) {
+                        self.control.transition = Some((role, action, seat));
+                        self.done = true;
+                    } else {
+                        self.reject_power(
+                            result
+                                .err()
+                                .unwrap_or("会话或任务状态已变化，已取消电源操作"),
+                        )?;
                     }
                 } else if result.is_ok() && self.may_finish_exit(&seat) {
                     self.control.transition = Some((role, action, seat));

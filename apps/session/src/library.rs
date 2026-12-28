@@ -1599,6 +1599,7 @@ impl Core {
                 deadline,
                 result,
             } => {
+                self.power_delivery(&task, run, deadline, &result);
                 self.switch_close
                     .end_delivery(&task, run, deadline, &result);
                 if !self.activity.ending_run(&task, run, deadline) {
@@ -1693,6 +1694,7 @@ impl Core {
             }
             Update::LocalExited { task, run } => {
                 self.switch_close.local_exited(&task, run);
+                self.power_local_exited(&task, run);
             }
             Update::DesktopRun { task, run } => {
                 if let Some(run) = run {
@@ -1804,6 +1806,7 @@ impl Core {
                 }
             }
             Update::Backup { task, run, status } => {
+                self.power_backup(&task, run, status.failed());
                 self.switch_close.backup(&task, run, status.failed());
                 self.pending_backups.remove(&task);
                 if let Ok(install) = uuid::Uuid::parse_str(&task) {

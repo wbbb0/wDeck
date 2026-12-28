@@ -70,17 +70,15 @@ fn row(key: &str, label: &str, value: impl Into<String>) -> Field {
     Field::new(key, label).value(value).readonly()
 }
 fn confirm(title: &str, note: impl Into<String>, label: &str, danger: bool) -> Page {
-    Page::new("updates.confirm", title)
-        .style(Style::Confirm)
-        .note(note)
-        .fields([
-            Field::new("cancel", "取消").cancel(),
-            Field::new("yes", label).confirm(if danger {
-                Emphasis::Danger
-            } else {
-                Emphasis::Primary
-            }),
-        ])
+    Page::new("updates.confirm", title).note(note).confirmation(
+        Field::new("cancel", "取消"),
+        Field::new("yes", label),
+        if danger {
+            Emphasis::Danger
+        } else {
+            Emphasis::Primary
+        },
+    )
 }
 fn prompt(p: &Proposal) -> Page {
     match &p.action {

@@ -747,6 +747,7 @@ impl Core {
         let game = self.game(&id.to_string()).ok();
         let title = game.as_ref().map_or("游戏", |game| &game.install.name);
         let mut page = Page::new("library-transfer", "跨盘迁移").note(title);
+        let back = Field::new("back", "返回");
         if let Some(task) = self.transfers.pending.get(&id) {
             transfer_paths(&mut page, task);
             if let Some(stage) = task.intent.staging_path() {
@@ -757,9 +758,7 @@ impl Core {
                 );
             }
             if let Some(Decision::Resume(job)) = self.transfers.decisions.get(&id) {
-                page.style = Style::Confirm;
-                page.cursor = "back".into();
-                match job {
+                let (label, tone) = match job {
                     Job::Keep => {
                         page.title = "保留现有副本？".into();
                         page.note = if task.switched {
@@ -767,21 +766,21 @@ impl Core {
                         } else {
                             "核对原位置后结束迁移，仍可从原位置启动。无法核对的暂存和目标数据会保留。"
                         }.into();
-                        page.push(
-                            Field::new("transfer-run", "确认保留").confirm(Emphasis::Primary),
-                        );
+                        ("确认保留", Emphasis::Primary)
                     }
                     Job::Recheck => {
                         page.title = "继续处理迁移？".into();
                         page.note =
                             "再次核对两处位置后继续。旧目录进入原卷回收站后仍会占用原卷空间。"
                                 .into();
-                        page.push(
-                            Field::new("transfer-run", "确认继续").confirm(Emphasis::Warning),
-                        );
+                        ("确认继续", Emphasis::Warning)
                     }
-                    Job::Execute => {}
-                }
+                    Job::Execute => {
+                        page.push(back.cancel());
+                        return page;
+                    }
+                };
+                return page.confirmation(back, Field::new("transfer-run", label), tone);
             } else if let Some(active) = self
                 .transfers
                 .running
@@ -858,8 +857,6 @@ impl Core {
                 page.push(Field::new("steps", "迁移步骤").readonly().note(
                     "复制并校验内容，再更新游戏入口。旧目录会移入原卷回收站，出现变化时保留。",
                 ));
-                page.style = Style::Confirm;
-                page.cursor = "back".into();
                 if game
                     .as_ref()
                     .is_some_and(|game| !game.options.args.is_empty())
@@ -873,7 +870,11 @@ impl Core {
                     );
                 }
                 page.push(Field::new("transfer-change", "更换目标").action());
-                page.push(Field::new("transfer-confirm", "确认迁移").confirm(Emphasis::Primary));
+                return page.confirmation(
+                    back,
+                    Field::new("transfer-confirm", "确认迁移"),
+                    Emphasis::Primary,
+                );
             } else {
                 if let Some(game) = game.as_ref() {
                     page.push(
@@ -957,24 +958,22 @@ impl Core {
             } else if matches!(self.transfers.decisions.get(&id), Some(Decision::UseOld))
                 && current_is_migrated
             {
-                page.style = Style::Confirm;
-                page.cursor = "back".into();
                 page.title = "使用旧卷上的副本？".into();
                 page.note = "仅在新位置无法确认时切换到可验证的旧副本。新卷上的便携存档可能更新，离线时无法核对或带回。两处文件都会保留。".into();
-                page.push(
-                    Field::new("transfer-use-old-confirm", "确认使用旧副本")
-                        .confirm(Emphasis::Warning),
+                return page.confirmation(
+                    back,
+                    Field::new("transfer-use-old-confirm", "确认使用旧副本"),
+                    Emphasis::Warning,
                 );
             } else if matches!(self.transfers.decisions.get(&id), Some(Decision::Restore))
                 && recoverable
             {
-                page.style = Style::Confirm;
-                page.cursor = "back".into();
                 page.title = "恢复旧目录副本？".into();
                 page.note = "把核对无误的旧副本恢复到原路径。现有游戏库位置继续使用。".into();
-                page.push(
-                    Field::new("transfer-restore-confirm", "确认恢复旧副本")
-                        .confirm(Emphasis::Warning),
+                return page.confirmation(
+                    back,
+                    Field::new("transfer-restore-confirm", "确认恢复旧副本"),
+                    Emphasis::Warning,
                 );
             } else {
                 if recoverable {
@@ -995,7 +994,7 @@ impl Core {
                     .readonly(),
             );
         }
-        page.push(Field::new("back", "返回").cancel());
+        page.push(back.cancel());
         page
     }
 

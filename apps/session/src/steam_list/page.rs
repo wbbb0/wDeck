@@ -1,5 +1,5 @@
 use super::*;
-use wdeck_protocol::{Emphasis, Field, Nav, Page, Style};
+use wdeck_protocol::{Emphasis, Field, Page};
 
 fn action(key: &str, label: &str) -> Field {
     Field::new(key, label).action()
@@ -16,16 +16,12 @@ fn confirm(key: &str, label: &str) -> Field {
 
 fn pagination(page: usize, count: usize, fields: &mut Vec<Field>) {
     if count > PAGE_SIZE {
-        fields.push(
-            action("list-prev", "上一页")
-                .footer(Nav::Lb, Emphasis::Normal)
-                .off(page == 0),
-        );
-        fields.push(
-            action("list-next", "下一页")
-                .footer(Nav::Rb, Emphasis::Normal)
-                .off((page + 1) * PAGE_SIZE >= count),
-        );
+        fields.extend(Field::page_buttons(
+            "list-prev",
+            "list-next",
+            page,
+            count.div_ceil(PAGE_SIZE),
+        ));
     }
 }
 
@@ -50,12 +46,11 @@ fn last_import(data: &Content) -> Option<String> {
 }
 
 fn confirm_page(id: &str, title: &str, note: impl Into<String>, key: &str, label: &str) -> Page {
-    let mut page = Page::new(id, title)
-        .style(Style::Confirm)
-        .note(note)
-        .fields([back(), confirm(key, label)]);
-    page.cursor = "list-back".into();
-    page
+    Page::new(id, title).note(note).confirmation(
+        Field::new("list-back", "返回"),
+        Field::new(key, label),
+        Emphasis::Primary,
+    )
 }
 
 impl Core {

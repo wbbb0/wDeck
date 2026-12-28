@@ -765,6 +765,19 @@ impl Field {
     pub fn cancel(self) -> Self {
         self.action().footer(Nav::B, Emphasis::Normal)
     }
+    /// Page indices start at zero. The caller chooses when to show the pair.
+    pub fn page_buttons(previous: &str, next: &str, index: usize, pages: usize) -> [Self; 2] {
+        [
+            Self::new(previous, "上一页")
+                .action()
+                .footer(Nav::Lb, Emphasis::Normal)
+                .off(index == 0),
+            Self::new(next, "下一页")
+                .action()
+                .footer(Nav::Rb, Emphasis::Normal)
+                .off(index >= pages.saturating_sub(1)),
+        ]
+    }
     pub fn readonly(mut self) -> Self {
         self.control = Control::Read;
         self.disabled = true;
@@ -1378,6 +1391,14 @@ impl Page {
         self.fields = fields.into_iter().collect();
         self
     }
+    /// Keep the review body and start on the safe B action, even with focusable rows.
+    pub fn confirmation(mut self, cancel: Field, accept: Field, tone: Emphasis) -> Self {
+        self.style = Style::Confirm;
+        self.cursor.clone_from(&cancel.key);
+        self.push(cancel.cancel());
+        self.push(accept.confirm(tone));
+        self
+    }
     pub fn push(&mut self, field: Field) {
         self.fields.push(field);
     }
@@ -1663,6 +1684,32 @@ mod tests {
         assert!(!page.same_sheet(&fresh));
         fresh.management_navigation = None;
         assert!(!page.same_sheet(&fresh));
+    }
+
+    #[test]
+    fn paged_confirmation_preserves_review_rows_and_uses_one_hint_per_action() {
+        let [prev, next] = Field::page_buttons("prev", "next", 0, 2);
+        assert!(prev.disabled && !next.disabled);
+        assert_eq!(prev.footer.unwrap().nav, Nav::Lb);
+        assert_eq!(next.footer.unwrap().nav, Nav::Rb);
+        let [prev, next] = Field::page_buttons("prev", "next", 1, 2);
+        assert!(!prev.disabled && next.disabled);
+        let page = Page::new("review", "核对")
+            .fields([Field::new("details", "详情").action(), prev, next])
+            .confirmation(
+                Field::new("back", "返回"),
+                Field::new("apply", "确认").off(true),
+                Emphasis::Warning,
+            );
+        assert_eq!(page.style, Style::Confirm);
+        assert_eq!(page.cursor, "back");
+        assert_eq!(page.fields.len(), 5);
+        assert_eq!(page.fields[0].key, "details");
+        assert_eq!(page.field("back").unwrap().footer.unwrap().nav, Nav::B);
+        let apply = page.field("apply").unwrap();
+        assert!(apply.disabled);
+        assert_eq!(apply.footer.unwrap().nav, Nav::Y);
+        assert_eq!(apply.footer.unwrap().emphasis, Emphasis::Warning);
     }
 
     #[test]

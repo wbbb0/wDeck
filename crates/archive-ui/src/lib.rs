@@ -1424,7 +1424,6 @@ fn render(view: &View) -> Page {
         return page;
     }
     if let Some(action) = &view.confirm_change {
-        page.style = Style::Confirm;
         let start = view.change_page * CHANGES_PER_PAGE;
         let (label, count) = match action {
             Change::Clear(review) => {
@@ -1469,21 +1468,17 @@ fn render(view: &View) -> Page {
             page.push(button("change-previous", "上一页").off(view.change_page == 0));
             page.push(button("change-next", "下一页").off(view.change_page + 1 >= pages));
         }
-        page.push(
-            button("change-confirm", label)
-                .confirm(Emphasis::Warning)
-                .off(blocked),
-        );
-        page.push(button("change-cancel", "取消").cancel());
-        page.cursor = "change-cancel".into();
         page.primary = "change-confirm".into();
         page.secondary = "change-cancel".into();
-        return page;
+        return page.confirmation(
+            Field::new("change-cancel", "取消"),
+            Field::new("change-confirm", label).off(blocked),
+            Emphasis::Warning,
+        );
     }
     if let Some(review) = &view.confirm {
         const TARGETS_PER_PAGE: usize = 16;
         let snapshot = review.snapshot();
-        page.style = Style::Confirm;
         page.note = "恢复前会保留现用版本。清单外的文件会原样保留。".into();
         page.push(
             Field::new("selected", "已选快照")
@@ -1524,16 +1519,14 @@ fn render(view: &View) -> Page {
             page.push(button("restore-previous", "上一页").off(view.restore_page == 0));
             page.push(button("restore-next", "下一页").off(view.restore_page + 1 >= pages));
         }
-        page.push(
-            button("restore-confirm", "确认恢复")
-                .confirm(Emphasis::Warning)
-                .off(busy || view.locked || view.recover_pending),
-        );
-        page.push(button("restore-cancel", "取消").cancel());
-        page.cursor = "restore-cancel".into();
         page.primary = "restore-confirm".into();
         page.secondary = "restore-cancel".into();
-        return page;
+        return page.confirmation(
+            Field::new("restore-cancel", "取消"),
+            Field::new("restore-confirm", "确认恢复")
+                .off(busy || view.locked || view.recover_pending),
+            Emphasis::Warning,
+        );
     }
     if let Some(roots) = &view.roots {
         page.push(

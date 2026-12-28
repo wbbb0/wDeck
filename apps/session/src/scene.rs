@@ -1670,6 +1670,11 @@ impl Core {
         self.pause_committed(&s);
         self.ui.resources.focus(&s);
         let owner = s.owner();
+        if owner.role == Some(Role::Shell) {
+            self.commit_notice_paint();
+        } else {
+            self.notice_shelf_closed();
+        }
         let generation = self.focus.epoch;
         if s.base.role.is_none() {
             self.tasks.select(&s.base.task, s.base.window);
@@ -1747,7 +1752,7 @@ impl Core {
             owner.role == Some(Role::Shell)
                 && !self.control.power_menu
                 && match reader {
-                    pages::Reader::Notice(id) => self.notices.contains(id),
+                    pages::Reader::Banner { id, generation } => self.notices.active(id, *generation),
                     pages::Reader::Warnings => true,
                 }
         });

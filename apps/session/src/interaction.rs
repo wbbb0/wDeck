@@ -204,10 +204,8 @@ impl Core {
                 return Ok(());
             }
         }
-        if let Command::Notice { id, revision } = msg.command {
-            if r == Role::Shell && generation == self.focus.epoch {
-                self.open_notice(&id, revision)?;
-            }
+        if let Command::NoticePresented { revision, key } = msg.command {
+            self.notice_presented(r, generation, revision, key);
             return Ok(());
         }
         if matches!(
@@ -995,7 +993,7 @@ impl Core {
     }
     pub(super) fn open_notice(&mut self, id: &str, revision: u64) -> Result<()> {
         // The passive banner owns no input. Only promote that exact live banner
-        // and bind its reader to the focus transaction that replaces it.
+        // and bind the feed entry to the focus transaction that replaces it.
         if !self.focus.passive_shell_visible()
             || !self.notice.as_ref().is_some_and(|n| {
                 n.id == id && n.generation == revision && n.visible_until > Instant::now()
@@ -1004,7 +1002,7 @@ impl Core {
         {
             return Ok(());
         }
-        self.open_reader(pages::Reader::Notice(id.to_owned()))
+        self.open_reader(pages::Reader::Banner { id: id.to_owned(), generation: revision })
     }
 
     pub(super) fn open_reader(&mut self, reader: pages::Reader) -> Result<()> {

@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod disk_tests;
 mod game;
+mod notice_feed;
 #[cfg(test)]
 mod observation_tests;
 pub(crate) mod proxy;
@@ -154,7 +155,6 @@ pub(super) enum View {
     LaunchLayout(String),
     Import(String),
     Shelf(ShelfTab),
-    Notice(String),
     Warnings,
     Activity(String),
     BackgroundExit(String, tasks::BackgroundExit),
@@ -339,22 +339,12 @@ fn device_waiting(page: Page, action: PendingAction) -> Page {
     pending
 }
 
-/// A floating reader stays on the Shell surface. It never replaces an
-/// importer draft or the underlying Home settings stack. A local picker
-/// still expires on loss of focus, just as it does for a regular sidebar.
+/// An entry intent bound to a single focus transaction. Only warnings use
+/// a floating reader. A banner always opens the regular sidebar feed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Reader {
-    Notice(String),
+    Banner { id: String, generation: u64 },
     Warnings,
-}
-
-impl Reader {
-    fn view(self) -> View {
-        match self {
-            Self::Notice(id) => View::Notice(id),
-            Self::Warnings => View::Warnings,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -374,6 +364,7 @@ pub(super) struct Pages {
     layout: Option<Role>,
     pub(super) shelf: ShelfTab,
     pub(super) pending_reader: Option<(u64, Reader)>,
+    notice_paint: Option<(u64, u64, String)>,
     sidebar_settings: Option<(u64, sidebar_settings::Destination)>,
     retained_home_device: bool,
     retained_settings_device: bool,
@@ -453,7 +444,7 @@ impl Pages {
     pub(super) fn reader_root(&self) -> bool {
         matches!(
             self.stacks.get(&Role::Shell).map(Vec::as_slice),
-            Some([View::Notice(_) | View::Warnings])
+            Some([View::Warnings])
         )
     }
     pub(super) fn take_reader(&mut self, epoch: u64) -> Option<Reader> {
@@ -724,11 +715,21 @@ impl Core {
                     .get(&r)
                     .is_none_or(|audio| same_audio_targets(&old.audio, audio));
             page.revision = original;
-            if same {
+            if same && (view != View::Shelf(ShelfTab::Notices)
+                || self.notices.issued_here(self.focus.epoch, old.wire.revision))
+            {
                 return;
             }
         }
+        let feed = view == View::Shelf(ShelfTab::Notices);
         let mut p = self.pages.grant(r, view, page);
+        if r == Role::Shell {
+            if feed {
+                self.notices.issued(self.focus.epoch, p.revision);
+            } else {
+                self.revoke_notice_feed();
+            }
+        }
         if r == SETTINGS {
             let movement = self
                 .pages
@@ -777,6 +778,9 @@ impl Core {
 
     pub(super) fn forget_page_client(&mut self, role: Role) -> Result<()> {
         self.withdraw_file_client(role);
+        if role == Role::Shell {
+            self.revoke_notice_feed();
+        }
         if role == Role::Home {
             self.transfers.revoke_route();
             for view in self.pages.stacks.remove(&role).unwrap_or_default() {
@@ -896,6 +900,7 @@ impl Core {
     }
     pub(super) fn back(&mut self, role: Role) -> Result<()> {
         match self.pages.view(role) {
+            Some(View::Shelf(ShelfTab::Notices)) if self.notices.collapse() => self.render_page(role),
             Some(View::Proxy) if self.pages.proxy.back() => self.render_page(role),
             Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout(_)) => {
                 let effect = self.layouts.back(&self.db)?;
@@ -960,9 +965,12 @@ impl Core {
     }
     pub(super) fn open_shelf(&mut self, reader: Option<Reader>) -> Result<()> {
         let role = Role::Shell;
+        if let Some(Reader::Banner { id, generation }) = reader {
+            return self.open_notice_feed(&id, generation);
+        }
         self.clear(role)?;
-        if let Some(reader) = reader {
-            return self.push(role, reader.view());
+        if reader == Some(Reader::Warnings) {
+            return self.push(role, View::Warnings);
         }
         let tab = self.pages.shelf;
         if tab == ShelfTab::Controls {
@@ -1106,18 +1114,12 @@ impl Core {
                 }
                 ShelfTab::System => self.sidebar_system_page(),
                 ShelfTab::Notices => {
-                    let mut feed = self.notices.page(None, false);
-                    self.monitor.warnings.prepend_to_feed(&mut feed);
+                    let live = self.notices.expanded_task().is_some_and(|task| self.openable_task(task));
+                    let mut feed = self.notices.page(live);
+                    self.monitor.warnings.append_to_feed(&mut feed);
                     feed
                 }
             },
-            View::Notice(id) => {
-                let live = self
-                    .notices
-                    .task(id)
-                    .is_some_and(|task| self.openable_task(&task));
-                self.notices.page(Some(id), live)
-            }
             View::Warnings => self.monitor.warnings.page(&self.games),
         };
         self.present(r, view, p);
@@ -1125,14 +1127,8 @@ impl Core {
         Ok(())
     }
     pub(super) fn system_notice(&mut self, event: notices::Wire) -> Result<()> {
-        let done = self.focus.valid(self.focus.epoch, Role::Shell)
-            && self.pages.reader_root()
-            && matches!(self.pages.view(Role::Shell), Some(View::Notice(id)) if self.notices.action_succeeded(&id, &event));
         if let Some(toast) = self.notices.handle(event) {
             self.toast(toast);
-        }
-        if done && !self.monitor.motion.closing(self.focus.epoch) {
-            return self.return_from_layer();
         }
         self.update_notices()
     }
@@ -1144,17 +1140,9 @@ impl Core {
                 .focus
                 .displayed_page()
                 .is_some_and(|t| t.role == Some(Role::Shell))
-            && matches!(
-                self.pages.view(Role::Shell),
-                Some(View::Shelf(ShelfTab::Notices) | View::Notice(_))
-            )
+            && self.pages.view(Role::Shell) == Some(View::Shelf(ShelfTab::Notices))
         {
-            if matches!(self.pages.view(Role::Shell), Some(View::Notice(id)) if !self.notices.contains(&id))
-            {
-                self.pop(Role::Shell)?;
-            } else {
-                self.render_page(Role::Shell)?;
-            }
+            self.render_page(Role::Shell)?;
         }
         Ok(())
     }
@@ -1439,6 +1427,9 @@ impl Core {
     }
 
     pub(super) fn field(&mut self, r: Role, revision: u64, key: &str, value: String) -> Result<()> {
+        if r == Role::Shell && key == "notices.clear" {
+            return self.clear_notice_snapshot(revision, &value);
+        }
         let Some((view, inner)) = self.pages.authorize(r, revision, key, &value) else {
             return Ok(());
         };
@@ -1447,6 +1438,11 @@ impl Core {
             return Ok(());
         }
         if r == Role::Shell {
+            if view == View::Shelf(ShelfTab::Notices)
+                && !self.notices.issued_here(self.focus.epoch, revision)
+            {
+                return Ok(());
+            }
             if view == View::Shelf(ShelfTab::System) && inner != self.focus.epoch {
                 return self.update_quick();
             }
@@ -1745,28 +1741,10 @@ impl Core {
                 }
                 Ok(())
             }
-            View::Shelf(ShelfTab::Notices) | View::Notice(_) => {
-                let detail = if let View::Notice(ref id) = view {
-                    Some(id.as_str())
-                } else {
-                    None
-                };
-                match self.notices.action(detail, key)? {
-                    notices::Effect::List => {
-                        self.restore_unlinked_imports();
-                        if detail.is_some() {
-                            self.pop(r)?;
-                        } else {
-                            self.render_page(r)?;
-                        }
-                    }
-                    notices::Effect::Detail(id) => {
-                        self.push(r, View::Notice(id))?;
-                    }
-                    notices::Effect::Task(id) => self.visit_task(&id)?,
-                }
-                Ok(())
-            }
+            View::Shelf(ShelfTab::Notices) => match self.notices.action(inner, key)? {
+                notices::Effect::Task(id) if self.openable_task(&id) => self.visit_task(&id),
+                notices::Effect::Task(_) | notices::Effect::List => self.update_notices(),
+            },
             View::Game(id) | View::Details(id) | View::Remove(id) | View::SteamInstall(id) => {
                 self.game_field(r, id, key, value)
             }
@@ -2075,29 +2053,20 @@ mod tests {
     }
 
     #[test]
-    fn banner_promotion_is_one_shot_and_does_not_retarget_the_shelf() {
+    fn only_warnings_have_a_floating_reader_and_entry_intents_are_one_shot() {
         let mut pages = Pages {
-            pending_reader: Some((42, Reader::Notice("old".into()))),
+            pending_reader: Some((42, Reader::Warnings)),
             ..Pages::default()
         };
         assert!(pages.take_reader(43).is_none());
         assert!(pages.take_reader(42).is_none());
-        pages.pending_reader = Some((44, Reader::Notice("live".into())));
-        let item = pages.take_reader(44).unwrap().view();
+        pages.pending_reader = Some((44, Reader::Warnings));
+        assert_eq!(pages.take_reader(44), Some(Reader::Warnings));
         assert!(pages.take_reader(44).is_none());
-        pages.stacks.insert(Role::Shell, vec![item.clone()]);
+        pages.stacks.insert(Role::Shell, vec![View::Warnings]);
         assert!(pages.reader_root());
-        pages
-            .stacks
-            .insert(Role::Shell, vec![View::Shelf(ShelfTab::Notices), item]);
+        pages.stacks.insert(Role::Shell, vec![View::Shelf(ShelfTab::Notices), View::Warnings]);
         assert!(!pages.reader_root());
-        pages.pending_reader = Some((45, Reader::Warnings));
-        assert!(pages.take_reader(46).is_none());
-        assert!(pages.take_reader(45).is_none());
-        pages
-            .stacks
-            .insert(Role::Shell, vec![Reader::Warnings.view()]);
-        assert!(pages.reader_root());
     }
 
     #[test]

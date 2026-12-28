@@ -132,15 +132,14 @@ impl Warnings {
         self.active().next().is_some()
     }
 
-    pub(super) fn prepend_to_feed(&self, page: &mut Page) {
+    pub(super) fn append_to_feed(&self, page: &mut Page) {
         if !self.visible() {
             return;
         }
         if page.fields.is_empty() {
             page.note.clear();
         }
-        page.fields.insert(
-            0,
+        page.push(
             Field::new(OPEN, "全局警告")
                 .note("无法确认部分游戏的手柄隔离")
                 .action(),
@@ -224,10 +223,10 @@ mod tests {
         assert!(!page.body.contains("未收录"));
         assert!(page.field(SWITCHER).is_some());
         let mut feed = Page::new("notices", "通知").note("暂无通知");
-        warnings.prepend_to_feed(&mut feed);
+        warnings.append_to_feed(&mut feed);
         assert_eq!(feed.fields[0].key, OPEN);
         assert!(feed.note.is_empty());
-        assert!(!feed.fields[0].unread);
+        assert!(!feed.fields[0].notice_new);
         assert!(warnings.update([], start + 5 * GRACE));
         assert!(warnings.current.is_empty());
         assert!(warnings.page(&[]).fields.is_empty());

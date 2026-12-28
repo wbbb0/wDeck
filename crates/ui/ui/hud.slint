@@ -4,7 +4,7 @@ export struct HudReading { label: string, value: string, available: bool }
 export struct HudData {
     rows: [HudReading], columns: int, width: float, height: float,
     vertical: bool, curve: image, scale-label: string, right: bool, bottom: bool,
-    editor-visible: bool, editor-top: bool,
+    editor-visible: bool, editor-top: bool, background-alpha: float,
 }
 export struct HudRect { x: float, y: float, width: float, height: float }
 export struct HudArea {
@@ -28,8 +28,8 @@ export component HudPanel inherits Rectangle {
         y: (parent.height - self.height) / 2;
         width: root.data.width * root.u;
         height: root.data.height * root.u;
-        background: Palette.paper.with-alpha(0.94);
-        border-color: Palette.line; border-width: 1px;
+        background: Palette.paper.with-alpha(root.data.background-alpha);
+        border-color: Palette.line.with-alpha(root.data.background-alpha); border-width: 1px;
         border-radius: 9 * root.u;
         clip: true;
 
@@ -46,10 +46,9 @@ export component HudPanel inherits Rectangle {
             }
             Rectangle {
                 y: 21 * root.u; height: 48 * root.u; width: parent.width;
-                background: Palette.raised; border-radius: 4 * root.u;
                 Rectangle {
                     y: parent.height / 2; width: parent.width; height: 1px;
-                    background: Palette.line;
+                    background: Palette.line.with-alpha(root.data.background-alpha);
                 }
                 if root.data.curve.width > 0 : Image {
                     width: parent.width; height: parent.height;
@@ -65,7 +64,7 @@ export component HudPanel inherits Rectangle {
             y: (root.data.vertical ? 79 : 5) * root.u + floor(i / root.columns) * self.height;
             if mod(i, root.columns) > 0 : Rectangle {
                 x: 0px; y: 4 * root.u; width: 1px; height: parent.height - 2 * self.y;
-                background: Palette.line;
+                background: Palette.line.with-alpha(root.data.background-alpha);
             }
             Label {
                 x: 6 * root.u; width: max(0px, number.x - self.x - 3 * root.u);

@@ -102,6 +102,8 @@ pub struct HudConfig {
     pub enabled: bool,
     pub layout: HudLayout,
     pub dock: HudDock,
+    /// Percentage of the background that shows through the HUD.
+    pub transparency: u8,
     pub horizontal: Vec<HudItem>,
     pub compact: Vec<HudItem>,
     pub vertical: Vec<HudItem>,
@@ -114,6 +116,7 @@ impl Default for HudConfig {
             enabled: false,
             layout: HudLayout::default(),
             dock: HudDock::default(),
+            transparency: Self::default_transparency(),
             horizontal: vec![Fps, Gpu, Cpu],
             compact: vec![Fps, FrameTime, Gpu, Cpu, Temperature, Battery],
             vertical: vec![Fps, FrameTime, Gpu, GpuFrame, Cpu, Queue],
@@ -122,6 +125,10 @@ impl Default for HudConfig {
 }
 
 impl HudConfig {
+    pub const fn default_transparency() -> u8 {
+        10
+    }
+
     pub fn items(&self, layout: HudLayout) -> &[HudItem] {
         match layout {
             HudLayout::Horizontal => &self.horizontal,
@@ -143,6 +150,8 @@ impl HudConfig {
 pub struct HudEditor {
     pub layout: HudLayout,
     pub items: Vec<HudItem>,
+    #[serde(default = "HudConfig::default_transparency")]
+    pub transparency: u8,
 }
 
 impl HudEditor {
@@ -175,6 +184,8 @@ pub struct HudView {
     pub layout: HudLayout,
     pub items: Vec<HudItem>,
     pub dock: HudDock,
+    #[serde(default = "HudConfig::default_transparency")]
+    pub transparency: u8,
     pub sample: HudSample,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<KeyboardEdge>,
@@ -238,6 +249,7 @@ mod tests {
             layout: HudLayout::Vertical,
             items: vec![HudItem::Gpu, HudItem::Cpu],
             dock: HudDock::BottomLeft,
+            transparency: 35,
             keyboard: Some(KeyboardEdge::Top),
             sample: HudSample::default(),
         };

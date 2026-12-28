@@ -48,6 +48,19 @@ def shell(binary, tmp):
             first = shot(link, 2)
             bounds = difference(blank, first)
             assert bounds and max(bounds[:2]) < 12 * unit, bounds
+            # Same layout and sample. An alpha-only change still repaints,
+            # while readable text survives a fully transparent backdrop.
+            panel = hud()
+            panel["Hud"]["transparency"] = 10
+            send(link, panel)
+            assert not difference(first, shot(link, 26))
+            panel["Hud"]["transparency"] = 100
+            send(link, panel)
+            clear = shot(link, 27)
+            assert difference(first, clear) and difference(blank, clear)
+            panel["Hud"]["transparency"] = 0
+            send(link, panel)
+            assert difference(clear, shot(link, 28))
             send(link, hud(fps=0))
             zero = shot(link, 3)
             send(link, hud(fps=None))
@@ -58,6 +71,22 @@ def shell(binary, tmp):
             send(link, hud("vertical"))
             vertical = difference(blank, shot(link, 6))
             assert compact and vertical and bounds[3] < compact[3] < vertical[3]
+            # Above the trace, the plot and the margin must use one background.
+            # A second half-opaque layer in the plot would leave only 25% visible.
+            graph = hud("vertical")
+            x, y = vertical[:2]
+            plot = (x + round(40 * unit), y + round(32 * unit))
+            margin = (x + round(6 * unit), plot[1])
+            colors = []
+            for serial, transparency in enumerate((50, 0, 100), 29):
+                graph["Hud"]["transparency"] = transparency
+                send(link, graph)
+                image = shot(link, serial)
+                colors.append(image.getpixel(plot))
+                assert colors[-1] == image.getpixel(margin), (transparency, colors[-1], image.getpixel(margin))
+            half, opaque, clear = colors
+            assert opaque != clear and clear == blank.getpixel(plot), colors
+            assert all(abs(a + b - 2 * c) <= 2 for a, b, c in zip(opaque, clear, half)), colors
             send(link, hud())
             send(link, {"VolumeIndicator": dict(percent=50, muted=False)})
             moved = shot(link, 7)

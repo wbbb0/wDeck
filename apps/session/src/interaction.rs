@@ -8,6 +8,7 @@ fn seat_allows_inactive(command: &Command) -> bool {
         Command::TransitionDone(_)
             | Command::Back
             | Command::Editor { visible: false, .. }
+            | Command::SettingsEditor { revision: 0, visible: false, .. }
             | Command::HideKeyboard { .. }
             | Command::LaunchAnchor { rect: None, .. }
             | Command::CancelBrowse { .. }
@@ -189,7 +190,19 @@ impl Core {
             return Ok(());
         }
         match msg.command {
-            Command::Editor { token, visible } => {
+            Command::SettingsEditor { revision, field, token, visible } if r == pages::SETTINGS => {
+                if revision == 0 && field.is_empty() && !visible {
+                    if self.pages.release_settings_token(token) {
+                        self.editor_target(r, 0, false)?;
+                    }
+                } else if self.pages.claim_settings_editor(token, revision, field) {
+                    self.editor_target(r, token, visible)?;
+                }
+            }
+            Command::SettingsReturn { revision, target } if r == pages::SETTINGS => {
+                self.settings_return(revision, target)?;
+            }
+            Command::Editor { token, visible } if !r.is_management() => {
                 self.editor_target(r, token, visible)?;
                 if r == Role::Import && token == 0 {
                     self.refresh_import()?;
@@ -254,7 +267,7 @@ impl Core {
                 self.pages.shelf = tab;
                 self.open_shelf(None)?;
             }
-            Command::SettingsCategory(category) if r == Role::Home => {
+            Command::SettingsCategory(category) if r == pages::SETTINGS => {
                 self.settings_category(r, category)?
             }
             Command::Details { revision, key } if r == Role::Shell => {

@@ -622,7 +622,6 @@ impl Core {
             (View::QuickLayout, _) => return self.quick_layout_field(r, key, &value),
             (View::System(_), "proxy") => return self.push(r, View::Proxy),
             (View::System(_), "idle") => {
-                self.read_startup();
                 return self.push(r, View::Idle);
             }
             (View::System(_), "sensitivity") => return self.push(r, View::Sensitivity),

@@ -19,6 +19,7 @@ pub mod uri;
 mod window;
 pub use images::Size;
 pub use panel::Panel;
+pub use settings::SettingsSnapshot;
 pub use slint;
 pub use wdeck_protocol as protocol;
 pub use window::{run, run_with};
@@ -160,6 +161,9 @@ fn hint(nav: Nav, label: &str, tone: Emphasis, disabled: bool) -> Hint {
 pub trait Application: 'static {
     fn handle(&mut self, c: &mut Context, event: Action);
     fn render(&mut self, c: &mut Context);
+    fn receive_page(&mut self, c: &mut Context, page: Option<Page>) {
+        c.set_page(page);
+    }
     fn render_underlay(&mut self, _c: &mut Context) {}
     /// Apply a drag or animation step, returning whether the viewport moved.
     fn scroll(&mut self, _surface: Surface, _delta: f32) -> bool {
@@ -591,6 +595,18 @@ impl Context {
     }
     fn publish_editor(&mut self) {
         if self.active && self.status.keyboard_routing {
+            if self.role == Role::App(ManagementKind::Settings) {
+                let (revision, field) = match &self.edit {
+                    Some(Edit::Field { revision, key, remote: true, .. }) => (*revision, key.clone()),
+                    None => (0, String::new()),
+                    _ => return,
+                };
+                self.send(Command::SettingsEditor {
+                    revision, field, token: self.editor_token,
+                    visible: self.edit.is_some() && self.w.get_editor_keys(),
+                });
+                return;
+            }
             self.send(Command::Editor {
                 token: if self.edit.is_some() {
                     self.editor_token
@@ -613,6 +629,7 @@ impl Context {
     }
     fn end_edit(&mut self) {
         if !self.w.get_editing() {
+            self.edit = None;
             return;
         }
         self.edit = None;
@@ -1420,7 +1437,13 @@ impl Runtime {
                 return;
             }
             Action::Receive(Event::Page(ref mut page)) => {
-                c.set_page(page.take().map(|p| *p));
+                let token = c.editor_token;
+                let renew = c.role == Role::App(ManagementKind::Settings) && c.edit.is_some();
+                self.app.receive_page(c, page.take().map(|p| *p));
+                // A refreshed device grant may have suspended this editor.
+                if renew && token == c.editor_token && c.edit.is_some() {
+                    c.publish_editor();
+                }
                 // The application can reconcile navigation such as the shell tab.
             }
             Action::Custom(ref s) if s == "ClearMessage" => {
@@ -1558,7 +1581,7 @@ impl Runtime {
             sidebar && c.remote.as_ref().is_some_and(|p| p.page.floating_reader()),
         );
         c.w.set_wide_editor(editor);
-        c.w.set_subpage(full && (c.role == Role::Home || editor));
+        c.w.set_subpage(full && (c.role == Role::Home || c.role.is_management() || editor));
         let settings_preview = c.render_categories();
         let map_visible = c.render_device_map();
         self.app.render_underlay(c);

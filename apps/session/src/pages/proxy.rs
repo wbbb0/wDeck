@@ -1,4 +1,4 @@
-//! Home owns the draft. Only a confirmed change reaches the serialized I/O lane.
+//! Settings owns the draft. Only a confirmed change reaches the serialized I/O lane.
 use super::*;
 use wdeck_proxy::{integration, Endpoint, Scope, Settings};
 
@@ -134,11 +134,11 @@ impl Draft {
                 .fields([
                     Field::new("name", "名称")
                         .value(name)
-                        .edit(wdeck_proxy::MAX_NAME_CHARS),
+                        .keep_edit().edit(wdeck_proxy::MAX_NAME_CHARS),
                     Field::new("url", "代理 URL")
                         .value(url)
                         .note("http://主机:端口")
-                        .edit(Endpoint::MAX_LENGTH),
+                        .keep_edit().edit(Endpoint::MAX_LENGTH),
                 ]);
                 if let Some(id) = id {
                     let hooks = integration::external_hooks_supported();
@@ -168,7 +168,7 @@ impl Draft {
                 )
                 .fields([Field::new("address", "域名、IP 或网段")
                     .value(value)
-                    .edit(wdeck_proxy::MAX_BYPASS_CHARS)]);
+                    .keep_edit().edit(wdeck_proxy::MAX_BYPASS_CHARS)]);
                 if old.is_some() {
                     page.push(delete_action());
                 }
@@ -297,6 +297,14 @@ fn confirm(id: &str, title: &str, note: &str, label: &str) -> Page {
 }
 
 impl State {
+    pub(super) fn exclusive(&self) -> bool {
+        self.approval.is_some() || matches!(self.panel, Panel::Delete(_))
+    }
+
+    pub(super) fn needs_load(&self) -> bool {
+        self.idle() && self.settings.is_none()
+    }
+
     pub(super) fn idle(&self) -> bool {
         self.pending.is_none()
     }
@@ -561,7 +569,7 @@ impl Core {
     }
 
     pub(super) fn proxy_field(&mut self, role: Role, key: &str, value: &str) -> Result<()> {
-        if role != Role::Home {
+        if !self.pages.settings_current(role, &View::Proxy) {
             return Ok(());
         }
         match self.pages.proxy.act(key, value) {
@@ -587,9 +595,13 @@ impl Core {
         if !self.pages.proxy.complete(ticket, reply) {
             return Ok(());
         }
-        match self.pages.stacks.get(&Role::Home) {
-            Some(stack) if stack.last() == Some(&View::Proxy) => self.render_page(Role::Home)?,
-            Some(stack) if stack.contains(&View::Proxy) => {}
+        match self.pages.view(SETTINGS) {
+            Some(View::Proxy) => self.render_page(SETTINGS)?,
+            Some(_) if !self.pages.proxy.exclusive() => {
+                if !self.pages.proxy.error.is_empty() {
+                    self.inform(self.pages.proxy.error.clone());
+                }
+            }
             _ => {
                 let state = std::mem::take(&mut self.pages.proxy);
                 if state.approval.is_some() {

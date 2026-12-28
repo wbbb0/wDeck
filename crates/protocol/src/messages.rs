@@ -154,6 +154,16 @@ pub enum Command {
         tab: ShelfTab,
     },
     SettingsCategory(SettingsCategory),
+    SettingsReturn {
+        revision: u64,
+        target: Option<SettingsRoute>,
+    },
+    SettingsEditor {
+        revision: u64,
+        field: String,
+        token: u64,
+        visible: bool,
+    },
     Quick,
     Home,
     ShowHome,
@@ -282,6 +292,7 @@ pub struct TaskMemory {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
+    SettingsBack { revision: u64 },
     ImportProgress(crate::ImportHeader),
     Network(crate::NetworkEvent),
     ToggleKeyboard,

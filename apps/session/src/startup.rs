@@ -75,7 +75,7 @@ impl Core {
     pub(super) fn set_startup(&mut self, role: Role, value: &str) -> Result<()> {
         let enabled = value.parse::<bool>()?;
         let state = &self.control.startup;
-        if role != Role::Home
+        if !self.pages.settings_current(role, &pages::View::Idle)
             || !self.startup_supported()
             || state.pending.is_some()
             || state.enabled != Some(!enabled)
@@ -102,8 +102,8 @@ impl Core {
                 self.inform("未能确认启动设置，请检查系统更新和启动配置");
             }
         }
-        if self.pages.view(Role::Home) == Some(pages::View::Idle) {
-            self.render_page(Role::Home)?;
+        if self.pages.view(pages::SETTINGS) == Some(pages::View::Idle) {
+            self.render_page(pages::SETTINGS)?;
         }
         Ok(())
     }

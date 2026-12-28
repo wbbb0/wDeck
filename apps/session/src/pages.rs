@@ -5,6 +5,7 @@ mod disk_tests;
 mod game;
 pub(crate) mod proxy;
 mod quick_layout;
+mod settings_navigation;
 mod sidebar_settings;
 #[cfg(test)]
 mod sidebar_tests;
@@ -22,6 +23,7 @@ mod warning_tests;
 mod wifi;
 use super::*;
 pub(super) use quick_layout::QuickLayout;
+pub(super) const SETTINGS: Role = Role::App(ManagementKind::Settings);
 use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
 
@@ -122,6 +124,8 @@ pub(super) enum View {
     Theme,
     QuickLayout,
     Device(String),
+    // Trusted deep link, resolved before installing a page permit.
+    SettingsTarget { device: SettingsDevice, cursor: Option<String> },
     Storage,
     Disk(disk::Screen),
     Hidden,
@@ -367,7 +371,11 @@ pub(super) struct Pages {
     pub(super) pending_reader: Option<(u64, Reader)>,
     sidebar_settings: Option<(u64, sidebar_settings::Destination)>,
     retained_home_device: bool,
-    device_cursor: Option<(u64, String)>,
+    retained_settings_device: bool,
+    pending_settings: Option<settings_navigation::Pending>,
+    settings_back: Option<u64>,
+    // Client identity and focus generation are checked before dispatch.
+    settings_editor: Option<(u64, u64, String)>,
     pub(super) root_picker: bool,
 }
 
@@ -447,21 +455,21 @@ impl Pages {
         self.scopes.get(&role).map(|scope| &scope.0)
     }
 
-    /// Losing focus never pops the Home route. Repeated transitions (window
-    /// startup, overlays, app switches) can still retire a pending refresh.
-    fn suspend_home_device(&mut self) -> Option<u64> {
-        let home = Role::Home;
-        let revision = self
-            .permits
-            .get(&home)
-            .filter(|p| {
-                matches!(p.view, View::Device(_)) && self.view(home).as_ref() == Some(&p.view)
-            })
+    /// Retain presentation only. Pending reads, pairing scopes and all
+    /// device write authority expire as soon as this host loses ownership.
+    fn suspend_device(&mut self, role: Role) -> Option<u64> {
+        let revision = self.permits.get(&role)
+            .filter(|p| matches!(p.view, View::Device(_)) && self.view(role).as_ref() == Some(&p.view))
             .map(|p| p.wire.revision);
-        if revision.is_some() || self.retained_home_device || self.scope(home).is_some() {
-            self.retire_device(home);
-            self.permits.remove(&home);
-            self.retained_home_device |= revision.is_some();
+        if revision.is_some() || self.scope(role).is_some() {
+            self.retire_device(role);
+            self.permits.remove(&role);
+            if role == SETTINGS {
+                self.retained_settings_device |= revision.is_some();
+                self.abandon_settings_navigation();
+            } else {
+                self.retained_home_device |= revision.is_some();
+            }
         }
         revision
     }
@@ -470,12 +478,18 @@ impl Pages {
         self.retire_device(role);
         self.permits.remove(&role);
         self.stacks.remove(&role);
+        if role == SETTINGS {
+            self.settings_back = None;
+            self.settings_editor = None;
+            self.pending_settings = None;
+            self.retained_settings_device = false;
+            if self.proxy.idle() {
+                self.proxy = proxy::State::default();
+            }
+        }
     }
 
     fn retire_device(&mut self, role: Role) {
-        if role == Role::Home {
-            self.device_cursor = None;
-        }
         self.scopes.remove(&role);
         self.pairing.remove(&role);
         self.wifi_scans.remove(&role);
@@ -653,6 +667,9 @@ impl Core {
         if r == Role::Home {
             self.pages.retained_home_device = false;
         }
+        if r == SETTINGS {
+            self.pages.retained_settings_device = false;
+        }
         if r == Role::Shell {
             if matches!(view, View::Shelf(_)) {
                 page.id = format!("rail.{}", page.id);
@@ -693,14 +710,25 @@ impl Core {
                 return;
             }
         }
-        let p = self.pages.grant(r, view, page);
+        let mut p = self.pages.grant(r, view, page);
+        if r == SETTINGS {
+            let movement = self.pages.pending_settings.take()
+                .map_or(SettingsMove::Replay, |intent| intent.movement);
+            self.pages.settings_wire(&mut p, movement);
+        }
         self.emit_page(r, Event::Page(Some(Box::new(p))));
     }
     pub(super) fn replay(&self, r: Role) {
-        if r == Role::Home && self.pages.retained_home_device {
+        if (r == Role::Home && self.pages.retained_home_device)
+            || (r == SETTINGS && (self.pages.retained_settings_device
+                || self.pages.pending_settings.is_some() || self.pages.device.contains_key(&r)))
+        {
             return;
         }
-        let p = self.pages.permits.get(&r).map(|p| p.wire.clone());
+        let mut p = self.pages.permits.get(&r).map(|p| p.wire.clone());
+        if let Some(page) = p.as_mut().filter(|_| r == SETTINGS) {
+            self.pages.settings_wire(page, SettingsMove::Replay);
+        }
         self.emit_page(r, Event::Page(p.map(Box::new)));
     }
     fn clear(&mut self, r: Role) {
@@ -712,12 +740,12 @@ impl Core {
             self.pages.retained_home_device = false;
         }
         self.pages.forget_client(r);
-        if r == Role::Home && self.pages.proxy.idle() {
-            self.pages.proxy = proxy::State::default();
-        }
         self.emit_page(r, Event::Page(None));
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
+        if role == SETTINGS {
+            return self.push_settings(view);
+        }
         let stack = self.pages.stacks.entry(role).or_default();
         let added = stack.last() != Some(&view);
         if added {
@@ -741,10 +769,6 @@ impl Core {
                 _ => {}
             }
         }
-        if added && view == View::Proxy {
-            self.pages.proxy = proxy::State::default();
-            self.proxy_request(proxy::Request::Load);
-        }
         let prior = self.pages.layout;
         if let Err(error) = self.render_page(role) {
             self.pages.layout = prior;
@@ -766,6 +790,9 @@ impl Core {
         Ok(())
     }
     pub(super) fn pop(&mut self, role: Role) -> Result<()> {
+        if role == SETTINGS {
+            return self.request_settings_back();
+        }
         self.pages.retire_device(role);
         let stack = self.pages.stacks.entry(role).or_default();
         // Leave the root painted while sliding out. A reversal can reuse it.
@@ -779,9 +806,6 @@ impl Core {
         }
         if removed == Some(View::SteamList) {
             self.steam_list_leave();
-        }
-        if removed == Some(View::Proxy) && self.pages.proxy.idle() {
-            self.pages.proxy = proxy::State::default();
         }
         if empty {
             self.clear(role);
@@ -842,7 +866,7 @@ impl Core {
                 self.open_task("files")
             }
             Route::Updates => self.push(r, View::Updates(updater::Screen::Hub)),
-            Route::System => self.push(r, View::System(SettingsCategory::Network)),
+            Route::System => self.open_management(ManagementKind::Settings, None, None),
             Route::Storage => self.push(r, View::Storage),
             Route::SteamList if r == Role::Home => self.open_steam_list(),
             Route::SteamList => Ok(()),
@@ -853,7 +877,7 @@ impl Core {
             Route::Disk => Ok(()),
             Route::Hidden => self.push(r, View::Hidden),
             Route::Library => self.go("home"),
-            Route::Appearance => self.push(r, View::Theme),
+            Route::Appearance => self.open_management(ManagementKind::Settings, None, Some(View::Theme)),
             Route::Steam => self.steam(),
         }
     }
@@ -880,6 +904,7 @@ impl Core {
             return Ok(());
         };
         let p = match &view {
+            View::SettingsTarget { .. } => anyhow::bail!("unresolved settings destination"),
             View::System(category) => self.system_page(*category)?,
             View::Idle => self.idle_page(),
             View::Proxy => self.pages.proxy.page(),
@@ -935,13 +960,18 @@ impl Core {
                         self.control.brightness.seal();
                     }
                     self.pages.device.insert(r, ticket);
-                    if r == Role::Home && self.pages.retained_home_device {
+                    if r == SETTINGS || (r == Role::Home && self.pages.retained_home_device) {
                         return Ok(());
                     }
                     Page::new("loading", "正在读取设备…")
                 } else {
                     if r == Role::Home {
                         self.pages.retained_home_device = false;
+                    }
+                    if r == SETTINGS && self.pages.pending_settings.as_ref().is_some_and(|p| p.movement == SettingsMove::Open) {
+                        self.inform("系统忙，请稍后重试");
+                        self.cancel_settings_target();
+                        return Ok(());
                     }
                     Page::new("busy", "系统忙，请稍后重试")
                 }
@@ -1026,14 +1056,9 @@ impl Core {
         role: Role,
         category: SettingsCategory,
     ) -> Result<()> {
-        let view = View::System(category);
-        if let Some(old @ View::System(_)) =
-            self.pages.stacks.get_mut(&role).and_then(|s| s.last_mut())
-        {
-            if *old != view {
-                *old = view;
-                self.pages.permits.remove(&role);
-                return self.render_page(role);
+        if let Some(view @ View::System(_)) = self.pages.view(role) {
+            if self.pages.settings_current(role, &view) {
+                return self.navigate_settings(View::System(category), SettingsMove::Category);
             }
         }
         Ok(())
@@ -1073,7 +1098,7 @@ impl Core {
         Ok(())
     }
     pub(super) fn refresh_backlights(&mut self) {
-        for role in [Role::Home, Role::Shell] {
+        for role in [Role::Home, Role::Shell, SETTINGS] {
             self.refresh_display(role);
         }
     }
@@ -1116,11 +1141,18 @@ impl Core {
             return;
         }
         self.pages.device.remove(&r);
-        let cursor = (r == Role::Home)
-            .then(|| self.pages.device_cursor.take())
-            .flatten()
-            .filter(|(expected, _)| *expected == ticket)
-            .map(|(_, key)| key);
+        let cursor = if r == SETTINGS {
+            self.pages.pending_settings.as_ref().and_then(|p| p.cursor.clone())
+        } else {
+            None
+        };
+        if r == SETTINGS && result.is_err()
+            && self.pages.pending_settings.as_ref().is_some_and(|p| p.movement == SettingsMove::Open)
+        {
+            self.inform("目标已更新，请重新选择");
+            self.cancel_settings_target();
+            return;
+        }
         let retained = r == Role::Home && std::mem::take(&mut self.pages.retained_home_device);
         let previous = self.pages.busy.remove(&r);
         let again = self.pages.reread_display.remove(&r);
@@ -1152,7 +1184,9 @@ impl Core {
                         if page.field(&key).is_some_and(|field| !field.disabled) {
                             page.cursor = key;
                         } else {
-                            page.note = "列表已更新，请重新选择".into();
+                            self.inform("目标已更新，请重新选择");
+                            self.cancel_settings_target();
+                            return;
                         }
                     }
                     if wifi_scan_due {
@@ -1166,7 +1200,7 @@ impl Core {
                         prior.wire.revision = prior.original;
                         prior.wire.error = message;
                         self.present(r, view, prior.wire);
-                    } else if retained {
+                    } else if retained || r == SETTINGS {
                         self.present(
                             r,
                             view,
@@ -1223,7 +1257,11 @@ impl Core {
     }
 
     pub(super) fn revoke_device_view(&mut self, role: Role) {
-        let retained = role == Role::Home && std::mem::take(&mut self.pages.retained_home_device);
+        let retained = match role {
+            Role::Home => std::mem::take(&mut self.pages.retained_home_device),
+            SETTINGS => std::mem::take(&mut self.pages.retained_settings_device),
+            _ => false,
+        };
         if retained || self.pages.scope(role).is_some() {
             self.pages.retire_device(role);
             self.pages.permits.remove(&role);
@@ -1231,12 +1269,18 @@ impl Core {
         }
     }
 
-    /// Home owns a persistent navigation stack. The sidebar is transient
-    /// and its device controls are rebuilt whenever it becomes the owner.
+    /// Home and Settings can keep presentation state when covered. The
+    /// transient sidebar acquires fresh controls each time it becomes owner.
     pub(super) fn device_surface(&mut self, owner: Option<Role>) -> Result<()> {
-        if owner != Some(Role::Home) {
-            if let Some(revision) = self.pages.suspend_home_device() {
-                self.emit_page(Role::Home, Event::SuspendPage { revision });
+        for role in [Role::Home, SETTINGS] {
+            if owner != Some(role) {
+                if let Some(revision) = self.pages.suspend_device(role) {
+                    self.emit_page(role, Event::SuspendPage { revision });
+                }
+                if role == SETTINGS {
+                    self.pages.settings_back = None;
+                    self.pages.settings_editor = None;
+                }
             }
         }
         if owner != Some(Role::Shell) {
@@ -1676,7 +1720,7 @@ impl Core {
 
     pub(super) fn update_audio_views(&mut self) -> Result<()> {
         let current = self.audio_snapshot();
-        for role in [Role::Home, Role::Shell] {
+        for role in [Role::Home, Role::Shell, SETTINGS] {
             let Some(view) = self.pages.view(role) else {
                 continue;
             };
@@ -1833,19 +1877,19 @@ mod tests {
             let first = pages.scopes.entry(home).or_default().0.clone();
             let old = pages.grant(home, view.clone(), page.clone());
             assert!(pages.authorize(home, old.revision, "test", "").is_some());
-            assert_eq!(pages.suspend_home_device(), Some(old.revision));
+            assert_eq!(pages.suspend_device(Role::Home), Some(old.revision));
             assert!(!first.live());
             assert!(pages.authorize(home, old.revision, "test", "").is_none());
             assert_eq!(pages.view(home), Some(view.clone()));
             let retry = pages.scopes.entry(home).or_default().0.clone();
             pages.device.insert(home, 42);
-            assert_eq!(pages.suspend_home_device(), None);
+            assert_eq!(pages.suspend_device(Role::Home), None);
             assert!(!retry.live() && !pages.device.contains_key(&home));
             let fresh = pages.grant(home, view, page);
             assert_ne!(fresh.revision, old.revision);
             assert!(pages.authorize(home, old.revision, "test", "").is_none());
         }
-        assert_eq!(Pages::default().suspend_home_device(), None);
+        assert_eq!(Pages::default().suspend_device(Role::Home), None);
     }
 
     #[test]

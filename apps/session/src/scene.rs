@@ -1726,6 +1726,10 @@ impl Core {
                     self.replay(Role::Home);
                 }
             }
+            Some(pages::SETTINGS) => {
+                self.restore_settings_device_view()?;
+                self.replay(pages::SETTINGS);
+            }
             Some(Role::Import) => {
                 self.workflow.resume_gallery(&owner.task)?;
                 self.refresh_import()?;

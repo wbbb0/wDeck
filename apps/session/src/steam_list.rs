@@ -270,7 +270,7 @@ fn import(
 struct PendingInstall {
     receipt: Receipt,
     permit: Permit,
-    viewer: Option<(Uuid, Uuid, u64)>,
+    viewer: Option<u64>,
 }
 
 pub(super) struct State {
@@ -454,6 +454,28 @@ impl State {
         }
     }
 
+    pub(super) fn covered(&mut self) {
+        if self.writing()
+            || matches!(
+                self.screen,
+                Screen::Install(_) | Screen::Pick(..) | Screen::PendingImport(_)
+            )
+        {
+            self.suspend();
+        }
+    }
+
+    fn suspend(&mut self) {
+        self.stop();
+        if !matches!(
+            self.screen,
+            Screen::Lists | Screen::Games | Screen::Detail(_)
+        ) {
+            self.show_contents();
+            self.redraw = true;
+        }
+    }
+
     pub(super) fn writing(&self) -> bool {
         self.busy.is_some_and(|(_, kind)| kind == BusyKind::Write)
     }
@@ -475,8 +497,16 @@ impl State {
         true
     }
 
-    fn viewer(&self, epoch: u64) -> Option<(Uuid, Uuid, u64)> {
-        self.selected.as_ref().map(|h| (h.id, h.revision, epoch))
+    fn install_source(&self, receipt: Receipt) -> Option<&Handle> {
+        self.selected.as_ref().filter(|handle| {
+            (handle.id, handle.revision) == receipt.list
+                && self
+                    .content
+                    .as_ref()
+                    .is_some_and(|content| content.games.contains_key(&receipt.app))
+                && self.client == Some(receipt.client)
+                && matches!(self.screen, Screen::Install(shown) if shown == receipt)
+        })
     }
 
     fn finish_install(&mut self, receipt: Receipt, epoch: u64) -> Option<bool> {
@@ -484,12 +514,7 @@ impl State {
             return None;
         }
         let pending = self.pending.take()?;
-        Some(
-            pending.viewer.is_some()
-                && pending.viewer == self.viewer(epoch)
-                && self.client == Some(receipt.client)
-                && matches!(self.screen, Screen::Install(shown) if shown == receipt),
-        )
+        Some(pending.viewer == Some(epoch) && self.install_source(receipt).is_some())
     }
 
     fn write(&mut self, handle: Option<Handle>, name: String, content: WriteBody, update: Update) {
@@ -656,14 +681,7 @@ impl Core {
         {
             return false;
         }
-        self.steam_list.stop();
-        if !matches!(
-            self.steam_list.screen,
-            Screen::Lists | Screen::Games | Screen::Detail(_)
-        ) {
-            self.steam_list.show_contents();
-            self.steam_list.redraw = true;
-        }
+        self.steam_list.suspend();
         false
     }
 
@@ -745,17 +763,26 @@ impl Core {
 
     fn confirm_install_from_list(&mut self, receipt: Receipt) -> Result<()> {
         let epoch = self.focus.epoch;
-        let list = &mut self.steam_list;
-        if self.monitor.install_pending
-            || list.install_pending()
+        if self.steam_install_pending()
+            || self.activity.closing("steam")
             || self.updater.frontend.writing()
             || self.updater.active()
             || self.updater.restart.is_some()
-            || list.client != Some(receipt.client)
+            || !self.tasks.steam_ready
+            || !self.tasks.steam_census_current
         {
-            list.message = "Steam 正忙或实例已变化，请返回重试";
+            self.steam_list.message = "Steam 正忙或实例已变化，请返回重试";
             return Ok(());
         }
+        let list = &mut self.steam_list;
+        let Some(handle) = list.install_source(receipt).cloned() else {
+            list.message = "清单或 Steam 实例已变化，请返回重新检查";
+            return Ok(());
+        };
+        let Some(seat) = self.monitor.seat.power_seat() else {
+            list.message = "当前会话已切换，请返回重新确认";
+            return Ok(());
+        };
         let Some(presence) = list.presence.clone().filter(|proof| {
             proof.state(receipt.app) == SteamPresenceKind::Absent
                 && proof
@@ -771,6 +798,9 @@ impl Core {
         let request = Install {
             receipt,
             presence,
+            store: Store::new(&self.paths.data),
+            handle,
+            seat,
             permit: permit.clone(),
             deadline: Instant::now() + Duration::from_secs(5),
         };
@@ -783,7 +813,7 @@ impl Core {
             list.pending = Some(PendingInstall {
                 receipt,
                 permit,
-                viewer: list.viewer(epoch),
+                viewer: Some(epoch),
             });
             list.message = "正在核实 Steam 和本机安装";
         } else {
@@ -809,7 +839,11 @@ impl Core {
             self.steam_list.message = error.unwrap_or("已交给 Steam，请在客户端确认");
             self.steam_list.screen = Screen::Detail(receipt.app);
             self.render_page(Role::Home)?;
-            if error.is_none() {
+            if error.is_none()
+                && self.tasks.steam_ready
+                && self.tasks.steam_census_current
+                && self.accepts_page_reply(Role::Home, self.focus.epoch)
+            {
                 self.go("steam")?;
             }
         } else if foreground {
@@ -1029,8 +1063,10 @@ impl State {
             "list-install" if let Screen::Detail(app) = self.screen => {
                 ensure!(self.status(app) == SteamPresenceKind::Absent);
                 if let Some(client) = self.client {
+                    let handle = self.selected.as_ref().context("list")?;
                     self.screen = Screen::Install(Receipt {
                         serial: Uuid::new_v4(),
+                        list: (handle.id, handle.revision),
                         app,
                         client,
                     });

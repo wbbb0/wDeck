@@ -3,8 +3,17 @@
 use super::*;
 
 pub(super) struct Request {
-    generation: u64,
-    import: Option<(u64, uuid::Uuid, bool)>,
+    pub(super) generation: u64,
+    pub(super) import: Option<(u64, uuid::Uuid, bool)>,
+}
+
+impl Request {
+    pub(super) fn current(&self, core: &Core) -> bool {
+        core.accepts_page_reply(Role::Files, self.generation)
+            && self.import.is_none_or(|origin| {
+                core.network.add == Some(origin) && core.network_add_origin().is_some()
+            })
+    }
 }
 
 pub(super) fn network_error(error: anyhow::Error) -> NetworkError {
@@ -20,19 +29,11 @@ impl Core {
         ticket: Ticket,
         info: ConnectionInfo,
         login: ConnectionLogin,
-        from_import: bool,
+        request: Request,
     ) -> wdeck_remote::Result<()> {
         if self.network.items.len() >= wdeck_remote::MAX_CONNECTIONS {
             return Err(NetworkError::Limit);
         }
-        let request = Request {
-            generation: self.focus.epoch,
-            import: if from_import {
-                Some(self.network.add.ok_or(NetworkError::Changed)?)
-            } else {
-                None
-            },
-        };
         let pool = self.network.pool.clone();
         self.network
             .queue(ticket, None, false, Effect::Create(request), move |stop| {
@@ -48,12 +49,7 @@ impl Core {
         cancelled: bool,
         result: wdeck_remote::Result<Reply>,
     ) {
-        let current = self.focus.valid(request.generation, Role::Files)
-            && request
-                .import
-                .is_none_or(|origin| self.network.add == Some(origin))
-            && self.control.leaving.is_none();
-        let result = if cancelled || !current {
+        let result = if cancelled || !request.current(self) {
             Err(NetworkError::Cancelled)
         } else {
             result.and_then(|reply| match reply {

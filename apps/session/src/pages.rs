@@ -26,7 +26,7 @@ use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
 
 #[cfg(test)]
-fn fixture_paths(home: &std::path::Path) -> Result<Paths> {
+pub(super) fn fixture_paths(home: &std::path::Path) -> Result<Paths> {
     use std::os::unix::fs::PermissionsExt;
     let data = home.join("data");
     let paths = Paths {
@@ -758,6 +758,7 @@ impl Core {
             if let Some((_, covered)) = stack.split_last_mut() {
                 match covered.last_mut() {
                     Some(View::Runtime(review)) => review.covered(),
+                    Some(View::SteamList) => self.steam_list.covered(),
                     Some(View::Repair(id)) => self.repair.covered(*id),
                     _ => {}
                 }

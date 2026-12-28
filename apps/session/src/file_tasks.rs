@@ -60,6 +60,7 @@ struct Mark {
     kind: Kind,
     row: Row,
     at: Instant,
+    run: Option<uuid::Uuid>,
 }
 
 struct Choice {
@@ -817,6 +818,7 @@ impl Core {
                             kind,
                             row,
                             at: Instant::now(),
+                            run: None,
                         });
                         self.ui
                             .emit(Role::Files, Event::FileAction(FileActionEvent::Mark(true)));
@@ -1106,6 +1108,13 @@ impl Core {
         let protected = self.file_protected(Some(id));
         let cancel = Cancellation::default();
         let token = uuid::Uuid::new_v4();
+        if matches!(kind, RunKind::Execute) && intent.undo_of().is_none() {
+            if let Some(mark) = self.files_tasks.mark.as_mut().filter(|mark| {
+                intent.kind == mark.kind && intent.source() == Some(mark.row.path().as_path())
+            }) {
+                mark.run = Some(token);
+            }
+        }
         self.files_tasks.running = Some(Running {
             id,
             run: token,
@@ -1297,8 +1306,13 @@ impl Core {
                         Role::Files,
                         Event::FileAction(FileActionEvent::Refresh(paths)),
                     );
-                    if ok {
-                        self.files_tasks.mark = None;
+                    if ok
+                        && self
+                            .files_tasks
+                            .mark
+                            .take_if(|mark| mark.run == Some(token))
+                            .is_some()
+                    {
                         self.ui
                             .emit(Role::Files, Event::FileAction(FileActionEvent::Mark(false)));
                     }
@@ -1406,6 +1420,75 @@ mod tests {
         assert!(!FileTasks::open(&db, root.path(), None)?
             .records
             .contains_key(&id));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and disposable session storage"]
+    fn storage_actor_file_close_preserves_claims_and_spares_a_later_mark() -> Result<()> {
+        ensure!(crate::enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (signals, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(
+            crate::pages::fixture_paths(temp.path())?,
+            false,
+            signals,
+            updates,
+        )?;
+        let home = temp.path();
+        std::fs::write(home.join("source"), b"fixture")?;
+        let folder = Folder::capture(home, home)?;
+        let row = folder
+            .rows(["source".to_owned()])?
+            .pop()
+            .flatten()
+            .context("source row")?;
+        let intent = storage::review(
+            storage::Request {
+                kind: Kind::Copy,
+                source: Some(&row),
+                target: Some((&folder, "copy")),
+            },
+            &core.file_protected(None),
+            &Cancellation::default(),
+        )?;
+        let mark = |core: &mut Core, key| -> Result<()> {
+            core.files_tasks.permit = Some(Permit {
+                key,
+                folder: folder.clone(),
+                rows: vec![Some(row.clone())],
+            });
+            core.file_action(
+                1,
+                FileActionCommand::Start {
+                    permit: key,
+                    row: Some(0),
+                    kind: FileActionKind::Copy,
+                },
+            )
+        };
+        mark(&mut core, 1)?;
+        core.run_file_action(intent, RunKind::Execute)?;
+        assert!(core.files_tasks.busy());
+        core.files_tasks.retire_focus();
+        assert!(core.files_tasks.permit.is_none() && core.files_tasks.mark.is_none());
+        assert!(core.files_tasks.busy());
+        assert!(core.files_tasks.claims().contains(&home.join("copy")));
+        mark(&mut core, 2)?;
+        while core.files_tasks.busy() {
+            let report = core
+                .files_tasks
+                .reports
+                .recv_timeout(Duration::from_secs(5))?;
+            core.file_report(report)?;
+        }
+        assert_eq!(std::fs::read(home.join("copy"))?, b"fixture");
+        assert!(core.files_tasks.claims().is_empty());
+        assert!(
+            core.files_tasks.mark.is_some(),
+            "old completion cleared a later selection"
+        );
         Ok(())
     }
 

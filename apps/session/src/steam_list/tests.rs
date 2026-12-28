@@ -52,12 +52,27 @@ fn creating_after_cancelled_deletion_never_replaces_unreadable_profile() {
     assert_eq!(std::fs::read(&original_head).unwrap(), before);
 }
 
+fn fixture_content() -> Content {
+    let mut content = Content::empty();
+    content.games.insert(
+        77,
+        Game {
+            appid: 77,
+            title: None,
+            source: Source::Unknown,
+            origin: Origin::Manual,
+        },
+    );
+    content
+}
+
 #[test]
 fn late_ack_cannot_reopen_steam_and_client_changes_do_not_cancel_local_writes() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path());
+    let content = fixture_content();
     let handle = store
-        .create("Fixture", &Content::empty(), &Permit::default())
+        .create("Fixture", &content, &Permit::default())
         .unwrap();
     let mut state = State::new(temp.path(), temp.path().to_owned());
     let client = ProcessIdentity {
@@ -65,18 +80,21 @@ fn late_ack_cannot_reopen_steam_and_client_changes_do_not_cancel_local_writes() 
         start_ticks: 1,
     };
     state.client(Some(client));
-    state.selected = Some(handle);
+    state.content = Some(Arc::new(content));
+    state.selected = Some(handle.clone());
     let receipt = Receipt {
+        list: (handle.id, handle.revision),
         serial: Uuid::new_v4(),
         app: 77,
         client,
     };
     state.screen = Screen::Install(receipt);
+    assert!(state.install_source(receipt).is_some());
     let authorization = Permit::default();
     state.pending = Some(PendingInstall {
         receipt,
         permit: authorization.clone(),
-        viewer: state.viewer(7),
+        viewer: Some(7),
     });
     assert!(authorization.claim());
     state.stop(); // B or focus loss after the worker already claimed the permit.
@@ -96,6 +114,155 @@ fn late_ack_cannot_reopen_steam_and_client_changes_do_not_cancel_local_writes() 
     assert!(state.client(Some(new_client)));
     assert!(write.live());
     assert!(matches!(state.screen, Screen::Detail(77)));
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and disposable session storage"]
+fn steam_list_actor_cover_revokes_dispatch_but_still_settles_the_right_task() -> Result<()> {
+    ensure!(crate::enabled("WD_ISOLATED"));
+    let temp = tempfile::tempdir()?;
+    let (signals, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(
+        crate::pages::fixture_paths(temp.path())?,
+        false,
+        signals,
+        updates,
+    )?;
+    let (send, requests) = crossbeam_channel::unbounded();
+    core.run.requests = send;
+    let root = temp.path().join("steam");
+    std::fs::create_dir_all(root.join("steamapps"))?;
+    std::fs::write(
+        root.join("steamapps/libraryfolders.vdf"),
+        format!(
+            r#""libraryfolders" {{ "0" {{ "path" "{}" "apps" {{ }} }} }}"#,
+            root.display()
+        ),
+    )?;
+    let store = Store::new(&core.paths.data);
+    let content = fixture_content();
+    let handle = store.create("Games", &content, &Permit::default())?;
+    let proof = presence::check(
+        &root,
+        &std::collections::BTreeSet::from([77]),
+        &store.root()?,
+        false,
+        None,
+    )?;
+    let owner = ProcessIdentity {
+        pid: 42,
+        start_ticks: 1,
+    };
+    core.focus.current = Some(crate::focus::Scene {
+        base: crate::focus::Target::ui(Role::Home, 1, "home".into()),
+        layer: None,
+    });
+    core.focus.confirmed = true;
+    core.tasks.steam_ready = true;
+    core.tasks.steam_census_current = true;
+    core.steam_list.client(Some(owner));
+    core.steam_list.selected = Some(handle.clone());
+    core.steam_list.content = Some(Arc::new(content));
+    core.steam_list.presence = Some(proof);
+    core.steam_list.needs_scan = false;
+    core.steam_list.screen = Screen::Detail(77);
+    core.push(Role::Home, View::SteamList)?;
+    core.tasks.groups.insert("steam".into(), vec![owner]);
+    assert!(core.background_exit("steam").is_some());
+    core.steam_list_field("list-install", "")?;
+    core.steam_list_field("list-install-yes", "")?;
+    let run::Start::SteamListInstall(request) = requests.try_recv()? else {
+        anyhow::bail!("expected install request");
+    };
+    assert!(request.live());
+    core.push(Role::Home, View::Power)?;
+    assert!(
+        !request.live(),
+        "covered confirmation still authorizes dispatch"
+    );
+    assert!(core.steam_list.blocks_power());
+    assert!(core.background_exit("steam").is_none());
+    core.pop(Role::Home)?;
+    let receipt = request.receipt;
+    core.steam_list_submitted(
+        Receipt {
+            serial: Uuid::new_v4(),
+            ..receipt
+        },
+        None,
+    )?;
+    assert!(core.steam_list.blocks_power());
+    core.steam_list_submitted(receipt, Some("cancelled"))?;
+    assert!(!core.steam_list.blocks_power());
+    assert!(core.background_exit("steam").is_some());
+    assert_eq!(core.pages.view(Role::Home), Some(View::SteamList));
+    assert!(core.focus.confirmed);
+
+    core.steam_list.screen = Screen::Detail(77);
+    core.steam_list_field("list-install", "")?;
+    assert!(matches!(core.steam_list.screen, Screen::Install(_)));
+    core.steam_list.selected.as_mut().unwrap().revision = Uuid::new_v4();
+    core.steam_list_field("list-install-yes", "")?;
+    assert!(requests.is_empty(), "confirmation crossed list revisions");
+
+    let window = wdeck_platform::WindowInfo {
+        window: 501,
+        pid: owner.pid,
+        pid_verified: true,
+        start_time: Some(owner.start_ticks),
+        transient_for: None,
+        kind: wdeck_platform::WindowKind::Normal,
+        override_redirect: false,
+        modal: false,
+        app_id: 769,
+        class: "fixture".into(),
+        title: "fixture".into(),
+        mapped: true,
+        overlay: false,
+        supports_delete: true,
+    };
+    core.tasks.windows.push(window);
+    let can_exit = |core: &Core| {
+        core.card_list()
+            .iter()
+            .any(|card| card.close == Some(wdeck_protocol::TaskClose::Steam))
+    };
+    assert!(can_exit(&core));
+    // A changed file on disk must also stop the launch worker, even before
+    // the actor observes a new list. Keep the old handle deliberately.
+    core.steam_list.selected = Some(handle.clone());
+    core.steam_list.screen = Screen::Detail(77);
+    core.steam_list_field("list-install", "")?;
+    core.steam_list_field("list-install-yes", "")?;
+    let run::Start::SteamListInstall(current) = requests.try_recv()? else {
+        anyhow::bail!("expected a second request");
+    };
+    assert!(current.live() && current.listed());
+    assert!(!can_exit(&core));
+    store.update(
+        &handle,
+        "Games",
+        &Content::empty(),
+        Update::Edit,
+        &Permit::default(),
+    )?;
+    assert!(!current.listed());
+    assert!(current.claim().is_err());
+    assert!(core.steam_list.blocks_power());
+    let replacement = ProcessIdentity {
+        start_ticks: 2,
+        ..owner
+    };
+    core.steam_list_client(Some(replacement))?;
+    core.tasks.windows[0].start_time = Some(replacement.start_ticks);
+    core.tasks.groups.insert("steam".into(), vec![replacement]);
+    assert_eq!(core.tasks.owned_window("steam").unwrap().window, 501);
+    assert!(!current.live());
+    core.steam_list_submitted(current.receipt, None)?;
+    assert!(!core.steam_list.blocks_power() && core.focus.confirmed);
+    assert!(can_exit(&core));
+    Ok(())
 }
 
 #[test]
@@ -143,16 +310,7 @@ fn catalogue_change_discards_inflight_absence_and_rescans_only_when_focused() {
     )
     .unwrap();
     let store = Store::new(temp.path());
-    let mut content = Content::empty();
-    content.games.insert(
-        77,
-        Game {
-            appid: 77,
-            title: None,
-            source: Source::Unknown,
-            origin: Origin::Manual,
-        },
-    );
+    let content = fixture_content();
     let ids = std::collections::BTreeSet::from([77]);
     let stale = presence::check(&root, &ids, &store.root().unwrap(), false, None).unwrap();
     assert_eq!(stale.state(77), SteamPresenceKind::Absent);

@@ -343,6 +343,7 @@ impl Core {
                         .and_then(|state| state.ready())
                         == review.checked_root.as_ref()))
             && !self.disk.blocks(game.install.id)
+            && !self.transfers.blocks(game.install.id)
             && !self.workflow.reserves_install(&game.install)
             && !self.repairing(game.install.id)
             && !self.pending_backups.contains(&review.id)
@@ -482,8 +483,7 @@ impl Core {
         else {
             return Ok(());
         };
-        let approved = self.focus.epoch == epoch
-            && self.focus.active().is_some_and(|t| t.role == Some(role))
+        let approved = self.accepts_page_reply(role, epoch)
             && review
                 .selected
                 .as_ref()
@@ -833,6 +833,16 @@ mod tests {
         core.focus.epoch += 1;
         finish(&mut core)?;
         assert!(core.game(&id)?.options.runtime.is_none());
+        assert_eq!(core.pages.permits[&Role::Home].wire.id, "runtime.choose");
+
+        // A queued reply can beat the compositor handoff during session exit.
+        press(&mut core, "proton-10")?;
+        press(&mut core, "adopt")?;
+        core.control.leaving = Some(Role::Home);
+        finish(&mut core)?;
+        assert!(core.game(&id)?.options.runtime.is_none());
+        assert!(!core.pending_launch.contains_key(&id));
+        core.control.leaving = None;
         assert_eq!(core.pages.permits[&Role::Home].wire.id, "runtime.choose");
 
         // Apply from the settings entry without dispatching a real game.

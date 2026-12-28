@@ -11,7 +11,7 @@ use uuid::Uuid;
 use wdeck_launcher::{LauncherError, ProcessIdentity, SteamPresence, SteamPresenceKind};
 use wdeck_storage::{fs::Dir, RootIdentity};
 
-use super::store::Permit;
+use super::store::{Handle, Permit, Store};
 
 pub(super) struct Presence {
     pub(super) scan: SteamPresence,
@@ -51,6 +51,7 @@ impl Presence {
 pub(crate) struct Receipt {
     pub(crate) serial: Uuid,
     pub(crate) app: u32,
+    pub(super) list: (Uuid, Uuid),
     pub(crate) client: ProcessIdentity,
 }
 
@@ -59,11 +60,14 @@ pub(crate) struct Install {
     pub(crate) deadline: Instant,
     pub(super) presence: Arc<Presence>,
     pub(super) permit: Permit,
+    pub(super) store: Store,
+    pub(super) handle: Handle,
+    pub(super) seat: crate::scene::PowerSeat,
 }
 
 impl Install {
     pub(crate) fn live(&self) -> bool {
-        self.permit.live() && Instant::now() < self.deadline
+        self.permit.live() && self.seat.current() && Instant::now() < self.deadline
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -77,7 +81,18 @@ impl Install {
         self.presence.verify(self.receipt.app, self.deadline)
     }
 
+    // Reopen the exact list revision on the launch worker. Checking the
+    // in-memory selection alone cannot detect a replaced or removed list.
+    pub(super) fn listed(&self) -> bool {
+        self.store
+            .load(&self.handle, false)
+            .is_ok_and(|content| content.games.contains_key(&self.receipt.app))
+    }
+
     pub(crate) fn claim(&self) -> wdeck_launcher::Result<()> {
+        if !self.live() || !self.listed() {
+            return Err(LauncherError::SteamActivityUnknown);
+        }
         self.verify()?;
         if self.live() && self.permit.claim() {
             Ok(())

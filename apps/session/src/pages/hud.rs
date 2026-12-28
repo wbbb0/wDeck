@@ -313,6 +313,14 @@ mod tests {
                 ("hud.tab.1", ""),
                 (GpuFrame.key(), "before:hud.frame_time"),
                 ("hud.tab.2", ""),
+                (GpuTemperature.key(), ""),
+                (CpuTemperature.key(), ""),
+                (Battery.key(), ""),
+                (Temperature.key(), ""),
+                (Temperature.key(), ""),
+                (Battery.key(), ""),
+                (CpuTemperature.key(), ""),
+                (GpuTemperature.key(), ""),
                 ("hud.tab.1", ""),
                 (GpuFrame.key(), ""),
                 ("hud.tab.0", ""),
@@ -397,6 +405,51 @@ mod tests {
         assert_eq!(field.reset_value(), Some(("10", false)));
         assert!(field.checked("0") && field.checked("5") && field.checked("100"));
         assert!(!field.checked("6"));
+        Ok(())
+    }
+
+    #[test]
+    fn saved_battery_temperature_and_chip_temperatures_remain_independent() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db::configure(&db)?;
+        db::set(
+            &db,
+            PREFERENCE,
+            &serde_json::json!({
+                "compact": ["temperature", "battery", "gpu", "cpu", "queue", "fps", "frame_time", "gpu_frame"]
+            }),
+        )?;
+        let mut config = load(&db)?;
+        assert_eq!(
+            config.compact,
+            [
+                Temperature,
+                Battery,
+                Gpu,
+                Cpu,
+                Queue,
+                Fps,
+                FrameTime,
+                GpuFrame
+            ]
+        );
+        let mut edited = config.clone();
+        for item in [CpuTemperature, GpuTemperature] {
+            let page = editor_page(&edited, Compact);
+            assert!(page.accepts(0, item.key(), "before:hud.temperature"));
+            edit_items(&mut edited, Compact, item.key(), "before:hud.temperature");
+        }
+        assert_eq!(edited.compact.len(), HudItem::ALL.len());
+        assert_eq!(
+            &edited.compact[..3],
+            &[CpuTemperature, GpuTemperature, Temperature]
+        );
+        assert_eq!(edited.horizontal, config.horizontal);
+        assert_eq!(edited.vertical, config.vertical);
+        save(&db, &mut config, edited)?;
+        assert_eq!(load(&db)?, config);
+        edit_items(&mut config, Compact, CpuTemperature.key(), "disable");
+        assert_eq!(&config.compact[..2], &[GpuTemperature, Temperature]);
         Ok(())
     }
 

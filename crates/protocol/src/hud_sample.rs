@@ -23,6 +23,11 @@ pub struct HudSample {
     /// Battery sensor, in tenths of a degree Celsius. Not SoC temperature.
     pub temperature_tenths_c: Option<i32>,
     pub battery_percent: Option<u8>,
+    /// Hottest available CPU or GPU thermal zone, in tenths of a degree Celsius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_temperature_tenths_c: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_temperature_tenths_c: Option<i32>,
 }
 
 impl HudSample {

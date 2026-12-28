@@ -18,6 +18,8 @@ fn reading(item: HudItem, sample: &HudSample) -> Option<i64> {
         HudItem::Queue => sample.queue_ms_per_sec.map(i64::from),
         HudItem::Temperature => sample.temperature_tenths_c.map(i64::from),
         HudItem::Battery => sample.battery_percent.map(i64::from),
+        HudItem::CpuTemperature => sample.cpu_temperature_tenths_c.map(i64::from),
+        HudItem::GpuTemperature => sample.gpu_temperature_tenths_c.map(i64::from),
     }
 }
 
@@ -30,7 +32,9 @@ fn row(item: HudItem, sample: &HudSample) -> HudReading {
             HudItem::FrameTime | HudItem::GpuFrame => format!("{:.1} ms", v as f64 / 1000.),
             HudItem::Gpu | HudItem::Cpu | HudItem::Battery => format!("{v}%"),
             HudItem::Queue => format!("{v} ms/s"),
-            HudItem::Temperature => format!("{:.1} °C", v as f64 / 10.),
+            HudItem::Temperature | HudItem::CpuTemperature | HudItem::GpuTemperature => {
+                format!("{:.1} °C", v as f64 / 10.)
+            }
         },
     );
     HudReading {
@@ -174,6 +178,8 @@ pub(crate) fn preview(editor: &HudEditor) -> HudData {
             queue_ms_per_sec: Some(4),
             temperature_tenths_c: Some(352),
             battery_percent: Some(81),
+            cpu_temperature_tenths_c: Some(615),
+            gpu_temperature_tenths_c: Some(573),
         },
     })
 }

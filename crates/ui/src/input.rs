@@ -749,7 +749,7 @@ impl Context {
             self.send(Command::Home);
             return None;
         }
-        if self.panel().is_none() {
+        if self.panel().is_none() || self.picker.is_some() && self.local.is_none() {
             return Some(event);
         }
         if matches!(event, Action::Nav(Nav::Lt)) && self.inspect_transfer() {
@@ -910,6 +910,9 @@ impl Context {
             Action::Nav(n @ (Nav::B | Nav::X | Nav::Y | Nav::Select))
                 if self.panel()?.footer(n).is_some() =>
             {
+                if n == Nav::Y && y_press.is_none() && self.panel()?.install_action() {
+                    return None;
+                }
                 self.page_shortcut(n, matches!(y_press, Some(YPress::FreshShortcut)))
             }
             Action::Nav(Nav::B) => {

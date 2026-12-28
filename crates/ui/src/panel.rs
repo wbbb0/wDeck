@@ -18,6 +18,7 @@ pub(crate) fn fresh_y(last: &mut Option<Instant>, now: Instant) -> bool {
 
 #[derive(Default)]
 pub struct Panel {
+    pub(crate) picker: Option<wdeck_protocol::PatchMode>,
     pub page: Page,
     pub index: usize,
     pub offset: usize,
@@ -360,7 +361,7 @@ impl Panel {
                 && (page.title != self.page.title
                     || page.note != self.page.note
                     || page.fields != self.page.fields));
-        if new_dialog {
+        if new_dialog || self.install_action() && self.page.revision != page.revision {
             self.button = None;
             self.guard_until = Some(Instant::now() + DOUBLE_PRESS);
         }
@@ -496,6 +497,15 @@ impl Panel {
         (fields.next().is_none() && matches!(field.control, Control::Action))
             .then_some((field, emphasis))
     }
+    pub(crate) fn install_action(&self) -> bool {
+        self.footer(Nav::Y)
+            .is_some_and(|(f, tone)| f.key == "patch.install" && tone == Emphasis::Danger)
+    }
+    pub(crate) fn rearm_install(&mut self) {
+        if self.install_action() {
+            self.guard_until = Some(Instant::now() + DOUBLE_PRESS);
+        }
+    }
     pub(crate) fn footer_command(
         &self,
         nav: Nav,
@@ -621,7 +631,9 @@ impl Panel {
             return order.render(&self.page, self.index, cache, w);
         }
         let p = &self.page;
-        let width = if detail {
+        let width = if self.picker.is_some() {
+            w.get_picker_width()
+        } else if detail {
             w.get_detail_width()
         } else if w.get_show_detail() && !p.dialog() && self.choice.is_none() {
             w.get_view_w() - w.get_detail_width()
@@ -637,7 +649,8 @@ impl Panel {
             w.get_view_w()
         };
         let dropdown = self.choice.is_some();
-        let hide_title = dropdown
+        let hide_title = self.picker.is_some()
+            || dropdown
             || p.style == Style::ControlDetail
             || p.tabs
             || !p.dialog()
@@ -674,7 +687,9 @@ impl Panel {
                 self.flow.scroll = (y - offset).max(0.);
             }
         }
-        let height = if dropdown {
+        let height = if self.picker.is_some() {
+            w.get_picker_height()
+        } else if dropdown {
             w.get_dropdown_h()
         } else if p.dialog() {
             (if self.has_buttons() {
@@ -763,6 +778,14 @@ impl Panel {
                 if p.style == Style::Feed && crate::notice::header(&field.key) {
                     item.kind = "notice".into();
                 }
+                if let (Some(mode), Control::Toggle(_)) = (self.picker, &field.control) {
+                    item.kind = if mode == wdeck_protocol::PatchMode::Members {
+                        "check"
+                    } else {
+                        "pick"
+                    }
+                    .into();
+                }
                 if p.tabs && matches!(field.control, Control::Text { secret: false, .. }) {
                     item.value = field.value.as_str().into();
                     if p.step == 1 {
@@ -797,7 +820,9 @@ impl Panel {
             }
         }
         // Keep pointer capture when a field refresh or a scroll changes rows.
-        let previous = if detail {
+        let previous = if self.picker.is_some() {
+            w.get_picker_data()
+        } else if detail {
             w.get_detail_data()
         } else if p.id == "settings.categories" {
             w.get_category_data()
@@ -1183,6 +1208,33 @@ mod tests {
                 .fields([Field::new("do", "").confirm(Emphasis::Primary)]),
         );
         assert_eq!(only.focused_button(), Some(Nav::B));
+    }
+
+    #[test]
+    fn a_replaced_patch_plan_or_focus_change_rearms_the_install_guard() {
+        let mut page = Page::new("patch.preview", "安装预览").fields([side(
+            "patch.install",
+            Nav::Y,
+            Emphasis::Danger,
+        )]);
+        page.revision = 1;
+        let mut panel = Panel::new(page.clone());
+        let expired = Instant::now() - DOUBLE_PRESS;
+        panel.guard_until = Some(expired);
+        panel.replace(page.clone());
+        assert_eq!(panel.guard_until, Some(expired));
+        page.revision = 2;
+        panel.replace(page);
+        let early = panel.guard_until.unwrap() - Duration::from_millis(1);
+        assert!(early > expired);
+        assert!(panel.footer_command(Nav::Y, early, false).is_none());
+        assert_eq!(
+            panel.footer_command(Nav::Y, early, true),
+            Some((2, "patch.install".into()))
+        );
+        panel.guard_until = Some(expired);
+        panel.rearm_install();
+        assert!(panel.guard_until.unwrap() > expired);
     }
 
     #[test]

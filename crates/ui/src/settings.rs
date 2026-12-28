@@ -103,6 +103,7 @@ impl Context {
         self.last_y = None;
         self.end_adjustment();
         self.clear();
+        self.set_picker(None);
         self.remote = None;
         self.underlay = None;
         self.categories = None;

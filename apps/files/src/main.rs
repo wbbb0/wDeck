@@ -184,7 +184,7 @@ impl Files {
     }
 
     fn active_browser(&mut self, c: &mut Context) {
-        if !self.organize.enabled || !c.active {
+        if !self.organize.enabled || !c.active || c.picker_active() {
             return;
         }
         self.organize.permit = None;
@@ -383,6 +383,13 @@ impl wdeck_ui::Application for Files {
         let browser = self.current();
         match event {
             Action::Receive(Event::FileAction(event)) => self.file_event(c, event),
+            // A grant renewed while a grid was covering this tab must not
+            // refresh its source listing until the grid has been retired.
+            Action::Receive(Event::Patch(_))
+                if !c.picker_active() && self.organize.permit.is_none() =>
+            {
+                self.active_browser(c);
+            }
             Action::Receive(Event::Network(event)) => {
                 let active = c.active;
                 if let NetworkEvent::Add { request, browser } = &event {

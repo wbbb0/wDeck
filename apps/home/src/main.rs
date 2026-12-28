@@ -171,6 +171,14 @@ impl Home {
             Field::new("profile", "选择输入布局").glyph("gamepad"),
             Field::new("settings", "游戏设置").glyph("settings"),
         ]);
+        if g.runner == Runner::Steam && g.available && !g.hidden {
+            menu.push(
+                Field::new("patch", "安装补丁")
+                    .glyph("download")
+                    .off(g.state.running || g.state.starting || g.state.paused)
+                    .action(),
+            );
+        }
         if !g.state.running
             && g.available
             && g.runner.platform().is_some()
@@ -395,6 +403,7 @@ impl Home {
                 }
                 let action = match key {
                     "settings" => GameAction::Settings,
+                    "patch" => GameAction::Patch,
                     "prepare" => GameAction::Prepare,
                     "details" => GameAction::Details,
                     "metadata" => GameAction::Metadata,

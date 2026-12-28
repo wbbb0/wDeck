@@ -22,6 +22,7 @@ pub struct Browser {
     net: network::Network,
     pub path: PathBuf,
     pub entries: Vec<Item>,
+    patch_rows: Vec<usize>,
     pub panel: Panel,
     pub hidden: bool,
     pub loading: bool,
@@ -223,6 +224,7 @@ impl Browser {
         self.ready = false;
         self.error.clear();
         self.entries.clear();
+        self.patch_rows.clear();
         self.truncated = false;
         self.restoring = bookmark;
         self.rebuild();
@@ -266,6 +268,7 @@ impl Browser {
             .parent
             .or_else(|| self.path.is_absolute().then(|| self.path.clone()));
         self.entries = result.entries;
+        self.patch_rows = result.patch_rows;
         if let Some(parent) = self.actual.as_ref() {
             for item in &mut self.entries {
                 if !item.path.is_absolute() {
@@ -443,18 +446,10 @@ impl Browser {
             } else {
                 item.size.map(crate::uri::bytes).unwrap_or_default()
             };
-            page.push(
-                Field::new(i.to_string(), &item.name)
-                    .glyph(if item.directory { "folder" } else { "file" })
-                    .value(info)
-                    .action(),
-            );
+            page.push(entry_field(i.to_string(), &item.name, item.directory, info));
         }
-        if self.ready && self.start > 0 {
-            page.push(Field::new("previous-page", "上一页").action());
-        }
-        if self.ready && self.start + self.entries.len() < self.total {
-            page.push(Field::new("next-page", "下一页").action());
+        if self.ready {
+            page_links(&mut page, self.start, self.entries.len(), self.total);
         }
         if self.path.as_os_str().is_empty()
             && matches!(self.picker, None | Some(Pick::Source))
@@ -630,14 +625,38 @@ impl Browser {
         self.menu_with_actions(c, files, Vec::new());
     }
 
+    /// Bind the menu to the exact delivered row, even across a local refresh.
+    fn patch_source(&self) -> Option<(String, PatchCommand)> {
+        let row = self.selected_row()?;
+        if !self.ready
+            || self.picker.is_some()
+            || self.net.active
+            || self.path.as_os_str().is_empty()
+            || !self.patch_rows.contains(&row)
+        {
+            return None;
+        }
+        let (browser, serial) = self.browser_ref();
+        Some((
+            format!("patch-{browser}-{serial}-{row}"),
+            PatchCommand::FromFiles {
+                browser,
+                serial,
+                row,
+            },
+        ))
+    }
     pub fn menu_with_actions(&self, c: &mut Context, files: bool, extra: Vec<Field>) {
         let mut p = Page::new(
             "file-actions",
             self.selected().map_or("文件管理", |it| &it.name),
         )
         .style(Style::Dialog);
-        for field in extra {
-            p.push(field);
+        // Keep the file manager's default action and group game operations
+        // before the longer list of file-management commands.
+        let mut extra = extra.into_iter();
+        if let Some(primary) = extra.next() {
+            p.push(primary);
         }
         if files {
             p.push(
@@ -645,6 +664,16 @@ impl Browser {
                     .off(self.selected().is_none())
                     .action(),
             );
+            if let Some((key, _)) = self.patch_source() {
+                p.push(
+                    Field::new(key, "作为游戏补丁安装")
+                        .glyph("gamepad")
+                        .action(),
+                );
+            }
+        }
+        p.fields.extend(extra);
+        if files {
             p.push(
                 Field::new("inspect-file", "文件属性")
                     .off(self.selected().is_none_or(|item| item.directory))
@@ -699,6 +728,11 @@ impl Browser {
     }
     pub fn menu_action(&mut self, c: &mut Context, key: &str) -> Operation {
         match key {
+            key if key.starts_with("patch-") => {
+                if let Some((_, request)) = self.patch_source().filter(|(id, _)| id == key) {
+                    c.send(Command::Patch(request));
+                }
+            }
             "roots" => self.go(c, PathBuf::new()),
             "search" => c.edit("files.search", "搜索当前目录", &self.filter, 180, false),
             "refresh" => self.refresh(c),
@@ -723,7 +757,7 @@ impl Browser {
         if self.net.active {
             return self.net.render(c, self.picker.is_some());
         }
-        if c.active && self.refresh_required {
+        if c.active && !c.picker_active() && self.refresh_required {
             self.refresh(c);
         }
         c.w.set_page(true);
@@ -747,6 +781,22 @@ impl Browser {
         );
     }
 }
+pub(crate) fn entry_field(key: String, name: &str, directory: bool, detail: String) -> Field {
+    Field::new(key, name)
+        .glyph(if directory { "folder" } else { "file" })
+        .value(detail)
+        .action()
+}
+
+pub(crate) fn page_links(page: &mut Page, start: usize, count: usize, total: usize) {
+    if start > 0 {
+        page.push(Field::new("previous-page", "上一页").action());
+    }
+    if start.saturating_add(count) < total {
+        page.push(Field::new("next-page", "下一页").action());
+    }
+}
+
 pub fn is_root(path: &Path) -> bool {
     path.as_os_str().is_empty()
 }
@@ -853,6 +903,47 @@ impl SourceScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn patch_menu_names_a_local_row_in_one_ordinary_snapshot_only() {
+        let mut tab = Browser {
+            path: "/mods".into(),
+            ..Default::default()
+        };
+        let Command::Browse(read) = tab.request(0, 96, None) else {
+            unreachable!()
+        };
+        tab.receive(Listing {
+            browser: read.browser,
+            serial: read.serial,
+            path: read.path,
+            start: 96,
+            total: 98,
+            entries: vec![Item::default(), Item::default()],
+            patch_rows: vec![1],
+            ..Default::default()
+        });
+        assert!(tab.patch_source().is_none());
+        tab.panel.locate("1");
+        let (key, source) = tab.patch_source().unwrap();
+        assert_eq!(
+            source,
+            PatchCommand::FromFiles {
+                browser: read.browser,
+                serial: read.serial,
+                row: 1
+            }
+        );
+        tab.picker = Some(Pick::Source);
+        assert!(tab.patch_source().is_none());
+        tab.picker = None;
+        tab.net.active = true;
+        assert!(tab.patch_source().is_none());
+        tab.net.active = false;
+        tab.serial += 1;
+        assert_ne!(tab.patch_source().unwrap().0, key);
+        tab.path.clear();
+        assert!(tab.patch_source().is_none());
+    }
     #[test]
     fn remote_selection_receipt_dismisses_only_the_submitting_browser_once() {
         let mut browser = Browser {

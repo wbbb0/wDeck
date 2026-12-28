@@ -5,8 +5,9 @@ export {TransferView, PreviewView}
 import {MemoryBar} from "memory.slint";
 export {MemoryBar}
 import {Library, LibraryBackdrop, LibraryView} from "library.slint";
+import {GameGrid, GridViewport} from "game-grid.slint";
 export {LibraryView}
-export {GridViewport} from "game-grid.slint";
+export {GridViewport}
 import {AppGrid} from "appgrid.slint";
 import {OrderedList} from "ordered-list.slint";
 import {EditorTabs} from "editor-tabs.slint";
@@ -126,6 +127,18 @@ export component Deck inherits Window {
     in property <bool> favorite-focus-direct;
     in property <int> library-grid-first;
     in property <LibraryView> painted-library;
+    in property <bool> picker;
+    in property <bool> picker-games;
+    in property <string> picker-title;
+    in property <string> picker-subtitle;
+    in property <string> picker-detail;
+    in property <SheetData> picker-data;
+    in property <[Hint]> picker-hints;
+    in property <GridViewport> painted-picker;
+    private property <bool> live-picker:picker && active && !modal && !dropdown && !editing && !motion-busy;
+    out property <float> picker-width:picker-frame.width / Palette.u;
+    out property <float> picker-height:(picker-frame.height - picker-foot.height - (picker-games ? 38 : 68)*Palette.u) / Palette.u;
+    public pure function picker-view() -> GridViewport { return picker-grid.viewport(); }
     out property <bool> game-grid-active: (library.visible && library.interactive) || (favorites.visible && favorites.interactive);
     public pure function library-view() -> LibraryView {
         if favorites.visible && favorites.interactive {return favorites.viewport();}
@@ -133,7 +146,7 @@ export component Deck inherits Window {
     }
     in property <StatusIndicators> status-indicators:{battery-percent:-1};
     in property <bool> quiet;
-    out property <bool> warning-interactive: active && !modal && dialog-progress<=0 && !editing
+    out property <bool> warning-interactive: active && !picker && !modal && dialog-progress<=0 && !editing
         && !dropdown && !motion-busy && !launch-visible && !progress-open && !wide-editor
         && !floating-reader && (sidebar-view ? sidebar-progress>=1 : sheet-mode);
     in property <[string]> tabs;
@@ -541,7 +554,7 @@ export component Deck inherits Window {
     if wide-editor : Rectangle { background:Palette.bg; }
     if sheet-mode : Header {
         visible:root.home-chrome>0;
-        interactive:root.active && !root.motion-busy;
+        interactive:root.active && !root.picker && !root.motion-busy;
         opacity:root.home-chrome;
         over-art:root.artwork;art-progress:root.have-featured ? root.displacement : 1;dragging:root.dragging;
         x:0px;y:0px;width:parent.width;height:root.head;
@@ -658,7 +671,7 @@ export component Deck inherits Window {
     }
     if sheet-mode && page && !map-visible && !data.order.active && (!root.settings-page || root.settings-wide || !root.categories-focused) : Sheet {
         focus-active:root.show-focus && !root.progress-open && !root.modal && !root.editing && !root.dropdown && (!root.settings-page || !root.categories-focused);
-        interactive:root.active && !root.progress-open && !root.modal && !root.dropdown && !root.editing && !root.motion-busy;
+        interactive:root.active && !root.picker && !root.progress-open && !root.modal && !root.dropdown && !root.editing && !root.motion-busy;
         input-context:root.dialog-context;
         x:root.settings-page && root.settings-wide ? root.category-width*Palette.u : 0px;
         width:parent.width - self.x - (root.show-detail ? root.detail-width*Palette.u : 0px);
@@ -725,6 +738,53 @@ export component Deck inherits Window {
                 root.touch("wake-end",0,0);
             }
         } }
+    }
+    // Keep the owner's sheet and tab selection mounted beneath the picker.
+    if picker : Rectangle {
+        background:#0009;
+        TouchArea { scroll-event(event)=>{ return accept; } }
+    }
+    picker-frame:=Rectangle {
+        visible:root.picker;
+        x:20*Palette.u;y:self.x;width:parent.width - 2*self.x;height:parent.height - 2*self.y;
+        border-radius:18*Palette.u;clip:true;background:Palette.bg;
+        TouchArea { scroll-event(event)=>{ return accept; } }
+        picker-grid:=GameGrid {
+            visible:root.picker && root.picker-games;
+            x:0px;y:0px;width:parent.width;height:root.picker-height*Palette.u;
+            items:root.picker-games ? root.grid : [];count:root.picker-games ? root.count : 0;first:root.library-grid-first;columns:root.columns;
+            current:root.current;scroll:root.scroll;dragging:root.dragging;
+            interactive:root.live-picker && root.picker-games;focus-active:self.interactive;
+            input-context:root.dialog-context;
+            gesture(op,px,py)=>{root.gesture(op,px,py);}
+            wheel(dx,dy)=>{root.wheel(dx,dy);}
+        }
+        if root.picker && !root.picker-games : Sheet {
+            x:0px;y:68*Palette.u;width:parent.width;height:root.picker-height*Palette.u;
+            data:root.picker-data;interactive:root.live-picker;focus-active:self.interactive;
+            input-context:root.dialog-context;
+            click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
+            wheel(n)=>{root.wheel(0,n);} pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
+        }
+        if root.picker && root.picker-games : Label {
+            x:28*Palette.u;width:parent.width - 2*self.x;
+            y:root.count>0 ? picker-foot.y - self.height : parent.height/2 - self.height/2;
+            height:38*Palette.u;text:root.picker-detail;color:Palette.subtle;
+            horizontal-alignment:center;
+        }
+        Label {
+            x:28*Palette.u;y:7*Palette.u;width:parent.width - 2*self.x;height:30*Palette.u;
+            text:root.picker-title;font-size:20*Palette.u;font-weight:750;
+        }
+        Label {
+            x:28*Palette.u;y:37*Palette.u;width:parent.width - 2*self.x;height:23*Palette.u;
+            text:root.picker-subtitle;color:Palette.subtle;font-size:13*Palette.u;
+        }
+        picker-foot:=Footer {
+            x:0px;y:parent.height - self.height;width:parent.width;height:53*Palette.u;
+            actions:root.picker-hints;context:root.footer-context;interactive:root.live-picker;
+            hit(id,context)=>{root.footer-action(id,context);}
+        }
     }
     if modal || (root.active && !Palette.reduced && dialog-progress>0) : Sheet {
         focus-active:root.show-focus && root.modal && !root.motion-busy && !root.editing && !root.dropdown;
@@ -797,7 +857,7 @@ export component Deck inherits Window {
     if progress-open : TransferDetails {
         x:0px;y:0px;width:parent.width;height:parent.height - root.foot;data:root.transfer;
     }
-    if !editing && show-focus && (!closing || role=="switcher" || role=="home")
+    if (!picker || modal || dropdown) && !editing && show-focus && (!closing || role=="switcher" || role=="home")
         && (role!="switcher" || (switcher-visible && !resume-from-home && motion-mode!=MotionPhase.shrink-home && motion-mode!=MotionPhase.hold-task))
         && (dropdown || !modal || !dialog-buttons || editing) && (foot>0px || (sidebar-view && modal)) : Footer {
         visible:root.home-chrome>0;

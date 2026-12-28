@@ -187,7 +187,8 @@ component ItemRow inherits Rectangle {
         Label { text:root.data.title; horizontal-alignment:center;y:parent.height/2 + 3*Palette.u;height:27*Palette.u; }
     }
     private property <bool> forward:data.kind=="link" && !tile && (capacity-row || data.value=="");
-    property <length> menu-room: data.kind=="menu" || data.kind=="choice" || (capacity-row && forward) ? 24*Palette.u : 0px;
+    private property <bool> pickable:data.kind=="pick" || data.kind=="check";
+    property <length> menu-room: pickable ? 48*Palette.u : data.kind=="menu" || data.kind=="choice" || (capacity-row && forward) ? 24*Palette.u : 0px;
     property <length> value-room: data.kind=="toggle" ? 57*Palette.u : data.value!="" ? min(trailing.preferred-width + 14*Palette.u, self.width*(compact && data.kind=="choice" ? 0.62 : 0.53)) : data.kind=="link" && !tile ? 25*Palette.u : 0px;
     trailing:=Label {
         visible:root.data.kind!="path";
@@ -228,6 +229,7 @@ component ItemRow inherits Rectangle {
     }
     area:=ScrollSurface {
         enabled:root.interactive;
+        width:parent.width - (root.pickable ? 60*Palette.u : 0px);height:parent.height;
         // A live range already binds the press to its input epoch and target
         // through range-token. Its own readback can advance the page revision.
         input-context:root.data.live-range ? 0 : root.input-context;
@@ -240,6 +242,27 @@ component ItemRow inherits Rectangle {
         live-slide:root.data.live-range;
         slide(token)=>{root.amount(token, root.pointer-fraction);}
         tap=>{root.click(root.data.id);}
+    }
+    if root.pickable : Rectangle {
+        x:parent.width - self.width;width:60*Palette.u;height:parent.height;
+        accessible-role:button;
+        accessible-label:root.data.kind=="pick" ? "选择" : root.data.on ? "取消勾选" : "勾选";
+        if root.data.kind=="pick" : Label {
+            text:"选择";color:Palette.accent-ink;horizontal-alignment:center;
+        }
+        if root.data.kind=="check" : Rectangle {
+            x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
+            width:23*Palette.u;height:self.width;border-radius:6*Palette.u;
+            border-width:1.5*Palette.u;border-color:Palette.accent-edge;
+            background:root.data.on ? Palette.accent : Palette.paper;
+            if root.data.on : Label {text:"✓";color:Palette.on-accent;horizontal-alignment:center;}
+        }
+        ScrollSurface {
+            enabled:root.interactive;input-context:root.input-context;
+            surface:root.scroll-surface;identity:root.data.id;
+            pan(phase,dy)=>{root.pan(phase,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+            tap=>{root.menu(root.data.id);}
+        }
     }
 }
 

@@ -694,6 +694,126 @@ def exercise_files_frame_setup(app, tmp):
         retire_network_tab(link, 2, browser)
 
 
+def exercise_patch_pickers(home, out, tmp):
+    def nav(*keys):
+        for button in keys:
+            send(link, {"Navigate": button})
+
+    def expect(ticket, action):
+        command = read(link)["command"]
+        assert command == {"Patch": {"Act": dict(ticket=ticket, action=action)}}, command
+
+    with client(home, "home", tmp) as (link, win):
+        game = dict(fixtures(tmp)[0], runner="steam")
+        send(link, {"Library": {"games": [game], "apps": []}})
+        browse_applied(link)
+        nav("y", *["down"] * 5, "a")
+        command = read(link)["command"]
+        assert command == {"Game": {"id": game["id"], "action": "Patch"}}, command
+
+    files = home.with_name("wdeck-files")
+    with client(files, "files", tmp) as (link, win):
+        root = read(link)["command"]["Browse"]
+        folder = dict(path="/mods", name="Mods", directory=True, size=None, detail="", icon="")
+        browse_reply(link, root, [folder])
+        browse_applied(link)
+        nav("a")
+        listing = read(link)["command"]["Browse"]
+        browse_reply(link, listing, [dict(folder, path="Data", name="Data")],
+                     start=96, total=97, patch_rows=[0], parent="/mods")
+        browse_applied(link)
+        nav("y", "down", "a")
+        command = read(link)["command"]
+        assert command == {"Patch": {"FromFiles": dict(browser=listing["browser"],
+                                                       serial=listing["serial"], row=0)}}, command
+        ticket = dict(request=3, step=7, revision=1)
+        games = [dict(id=g["id"], name=g["name"], detail="Steam · /library",
+                      unavailable="游戏正在运行" if i == 0 else "", favorite=g["favorite"],
+                      cover=g["art"]["cover"]) for i, g in enumerate(fixtures(tmp))]
+        query = dict(text="", favorites=False, sort="Recent")
+        picker = dict(title="选择游戏", subtitle="Data", note="", start=0, total=len(games),
+                      cursor=0, ticket=ticket, content={"Games": dict(games=games, query=query)})
+        send(link, {"Patch": picker})
+        browse_applied(link)
+        time.sleep(.4)
+        frame = screenshot(out, "patch-games")
+        nav("a", "y", "rb", "right", "a")
+        expect(ticket, {"Select": 1})
+        x, y = header_coordinates(frame, (410, 165))
+        xd("mousemove", x, y, "click", 1)
+        browse_applied(link)
+        xd("click", 1)
+        expect(ticket, {"Select": 2})
+        nav("x", "down", "a")
+        expect(ticket, {"Query": dict(query, favorites=True)})
+        nav("b")
+        expect(ticket, "Back")
+        send(link, {"Patch": None})
+        browse_applied(link)
+        nav("a")
+        assert read(link)["command"]["Browse"]["path"] == "/mods/Data"
+
+    def page(revision, mode="Members", **options):
+        ticket = dict(request=8, step=5, revision=revision)
+        rows = [dict(name="Data" if i == 0 else f"patch-{i:03}.xp3", detail="",
+                     directory=i == 0, selectable=True, selected=i == 1) for i in range(20)]
+        data = dict(mode=mode, rows=rows, current=mode != "Members", select_all=True,
+                    all_selected=False, done=True, hidden=False)
+        data.update(options)
+        picker = dict(ticket=ticket, title="选择补丁内容", subtitle="Game", note="已选 1 项",
+                      start=96, total=120, cursor=96, content={"Rows": data})
+        return dict(id="patch.picker", revision=revision, title="安装补丁", note="", art="",
+                    style="List", fields=[], cursor="", primary="", secondary="", steps=[],
+                    step=0, error="", patch=picker)
+
+    first = page(1)
+    with client(home, {"app": "game"}, tmp, page=first) as (link, win):
+        ticket = first["patch"]["ticket"]
+        frame = screenshot(out, "patch-members")
+        nav("a", "y", "down", "a", "rb", "x", "b")
+        for expected in [{"Open": 96}, {"Select": 96}, {"Select": 97}, "SelectAll", "Done", "Back"]:
+            expect(ticket, expected)
+        # Both pointer regions must survive drag and projection replacement.
+        x, y = header_coordinates(frame, (875, 124))
+        xd("mousemove", x, y, "click", 1)
+        expect(ticket, {"Select": 96})
+        xd("mousemove", x // 3, y, "click", 1)
+        expect(ticket, {"Open": 96})
+        xd("mousemove", x, y, "mousedown", 1, "mousemove", x, y + 110, "mouseup", 1)
+        browse_applied(link)
+        xd("mousemove", x, y, "mousedown", 1)
+        send(link, {"Page": page(2)})
+        browse_applied(link)
+        xd("mouseup", 1)
+        browse_applied(link)
+        source = page(3, "Source")
+        send(link, {"Page": source})
+        browse_applied(link)
+        nav("up", "a")
+        expect(source["patch"]["ticket"], "Current")
+        # A blocked descendant may still be browsed, never selected.
+        locked = page(4, select_all=False, done=False)
+        for row in locked["patch"]["content"]["Rows"]["rows"]:
+            row["selectable"] = False
+        send(link, {"Page": locked})
+        browse_applied(link)
+        nav("y", "rb", "x", "a")
+        expect(locked["patch"]["ticket"], {"Open": 96})
+        preview = dict(locked, id="patch.preview", revision=5, patch=None, fields=[
+            dict(key="patch.install", label="安装补丁", detail="", value="", icon="",
+                 control="Action", disabled=False, primary=False, footer=dict(nav="y", emphasis="Danger"))
+        ])
+        send(link, {"Page": preview})
+        browse_applied(link)
+        nav("a")
+        browse_applied(link)
+        time.sleep(.5)
+        nav("y", "y")
+        expect_page_field(link, 5, "patch.install")
+        browse_applied(link)
+    print("Patch picker ownership, row choices, locked selections and preview guard passed")
+
+
 def exercise_files(app, out, tmp, brand):
     with client(app, "files", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 文件管理"
@@ -4378,6 +4498,7 @@ if __name__=="__main__":
             exercise_dialog(home,args.out,Path(path))
             exercise_files_frame_setup(home.with_name("wdeck-files"), Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
+            exercise_patch_pickers(home, args.out, Path(path))
             exercise_file_actions(home.with_name("wdeck-files"), Path(path))
             exercise_network(home.with_name("wdeck-files"), args.out, Path(path))
             exercise_network_protocols(home.with_name("wdeck-files"), args.out, Path(path))

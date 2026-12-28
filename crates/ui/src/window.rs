@@ -19,6 +19,9 @@ fn sample_presentation(w: &Deck) {
     if w.get_game_grid_active() || w.get_painted_library().valid {
         w.set_painted_library(w.invoke_library_view());
     }
+    if w.get_picker() && w.get_picker_games() {
+        w.set_painted_picker(w.invoke_picker_view());
+    }
 }
 
 #[derive(Default)]
@@ -379,6 +382,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
         active: false,
         link,
         remote: None,
+        picker: None,
         revoked_through: Default::default(),
         transfer: Default::default(),
         underlay: None,

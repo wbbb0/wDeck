@@ -179,10 +179,11 @@ impl Frames {
         if !curve {
             return;
         }
+        let visible = (count as usize).min(HudSample::MAX_INTERVALS);
         data.intervals_us.extend(
             self.history
                 .iter()
-                .skip(self.history.len().saturating_sub(HudSample::MAX_INTERVALS))
+                .skip(self.history.len() - visible)
                 .map(|&(_, ns)| ((ns + 500) / 1000) as u32),
         );
     }
@@ -1007,6 +1008,26 @@ mod tests {
     }
 
     #[test]
+    fn recovered_curve_only_includes_the_covered_fps_window() {
+        let mut at = Instant::now();
+        let mut frames = Frames::default();
+        for _ in 0..20 {
+            at += Duration::from_millis(75);
+            assert!(frames.push(at, 16_000_000));
+        }
+        let mut sample = HudSample::default();
+        frames.project(at, &mut sample, true);
+        assert_eq!(sample, HudSample::default());
+        for _ in 0..50 {
+            at += Duration::from_millis(20);
+            assert!(frames.push(at, 20_000_000));
+        }
+        frames.project(at, &mut sample, true);
+        assert_eq!(sample.fps_tenths, Some(500));
+        assert_eq!(sample.intervals_us, vec![20_000; 50]);
+    }
+
+    #[test]
     fn immediate_replies_cannot_spin_forever_or_refresh_the_last_sample() {
         let at = Instant::now();
         let mut frames = Frames::default();
@@ -1496,8 +1517,8 @@ mod tests {
     fn history_and_expiry_are_bounded_independently() {
         let mut frames = Frames::default();
         let start = Instant::now();
-        for i in 1..=1000 {
-            frames.push(start + Duration::from_millis(i * 10), 10_000_000);
+        for i in 1..=2000 {
+            frames.push(start + Duration::from_millis(i * 5), 5_000_000);
         }
         assert!(frames.history.len() <= HISTORY);
         let at = start + Duration::from_secs(10);
@@ -1516,6 +1537,7 @@ mod tests {
         };
         frames.project(at, &mut last.data, true);
         assert_eq!(last.data.intervals_us.len(), HudSample::MAX_INTERVALS);
+        assert_eq!(frames.count(at - SECOND * 2, at - SECOND), Some(200));
         let stale = last.fresh(at + Duration::from_millis(751));
         assert_eq!(stale.gpu_frame_us, None);
         assert_eq!(stale.gpu_percent, Some(3));

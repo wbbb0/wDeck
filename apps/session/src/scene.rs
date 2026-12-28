@@ -473,8 +473,12 @@ impl Core {
     pub(super) fn switchable_task(&self, id: &str) -> bool {
         !self.ending_task(id) && self.known_task(id)
     }
+    fn task_role(&self, id: &str) -> Option<Role> {
+        role_of(id).or_else(|| self.management.role(id))
+    }
     pub(super) fn known_task(&self, id: &str) -> bool {
-        match role_of(id) {
+        match self.task_role(id) {
+            Some(Role::App(_)) => true,
             Some(Role::Home) => true,
             Some(Role::Files) => {
                 self.ui.alive(Role::Files) && !self.remove_after.contains(&Role::Files)
@@ -527,7 +531,7 @@ impl Core {
         // A failed compositor reply can precede the Windows event. Revalidate
         // the host and base together on a fresh scan, even for a UI base.
         if let Some(role) = scene.base.role.filter(|_| scene.switcher().is_none()) {
-            if role == Role::Import && !self.known_task(&scene.base.task) {
+            if (role == Role::Import || role.is_management()) && !self.known_task(&scene.base.task) {
                 return self.go("home");
             }
             if let Some(epoch) = self
@@ -690,7 +694,8 @@ impl Core {
         if self.ending_task(id) {
             return Ok(());
         }
-        if let Some(role) = role_of(id) {
+        self.management.abandon_other_entry(id);
+        if let Some(role) = self.task_role(id) {
             if role == Role::Import && !self.known_task(id) {
                 return Ok(());
             }
@@ -765,7 +770,7 @@ impl Core {
         if self.ending_task(id) {
             return None;
         }
-        match role_of(id) {
+        match self.task_role(id) {
             Some(role) if self.known_task(id) => self
                 .window_for(role)
                 .map(|window| Target::ui(role, window, id.into())),
@@ -1645,8 +1650,12 @@ impl Core {
         if owner.role.is_none() {
             self.present_scene(&s)?;
         }
-        if self.remove_after.contains(&Role::Files) && s.base.role != Some(Role::Files) {
-            self.retire_client(Role::Files);
+        if !self.remove_after.is_empty() {
+            for &role in Role::ALL {
+                if self.remove_after.contains(&role) && s.base.role != Some(role) {
+                    self.retire_client(role);
+                }
+            }
         }
         // Switching a shared host changes the binding, not the old draft.
         if let Some(role) = s.base.role {
@@ -1773,6 +1782,7 @@ impl Core {
                     self.replay(Role::Home);
                 }
             }
+            Some(role @ Role::App(_)) => self.present_management(role, &owner.task)?,
             Some(Role::Import) => {
                 self.workflow.resume_gallery(&owner.task)?;
                 self.refresh_import()?;
@@ -1920,6 +1930,14 @@ impl Core {
             .is_some_and(|l| l.host() == role)
         {
             self.focus.overlay = None;
+        }
+        if role.is_management() {
+            self.lost_management(role)?;
+            if waiting.is_some() || replace.is_some() {
+                self.inform("应用已退出");
+                return self.go("home");
+            }
+            return Ok(());
         }
         if role.is_layer() {
             if role == Role::Shell {

@@ -20,6 +20,7 @@ mod imports;
 mod legacy;
 mod library;
 mod library_transfer;
+mod management;
 mod motion;
 mod network;
 mod notices;
@@ -463,6 +464,7 @@ struct Core {
     deferred_toast: Option<Toast>,
     volume_indicator: audio::Indicator,
     waiting: Option<(Role, String, bool, Instant)>,
+    management: management::Instances,
     remove_after: HashSet<Role>,
     last_scene: HashMap<Role, (bool, String)>,
     bottom_events: u64,
@@ -644,6 +646,7 @@ impl Core {
             deferred_toast: None,
             volume_indicator: Default::default(),
             waiting: None,
+            management: management::Instances::default(),
             remove_after: HashSet::new(),
             last_scene: HashMap::new(),
             bottom_events: 0,

@@ -398,6 +398,7 @@ impl Core {
                 ..Default::default()
             });
         }
+        list.extend(self.management_cards());
         list.extend(self.workflow.cards().into_iter().filter_map(|mut card| {
             if self.imports.hidden(&card.id) {
                 return None;
@@ -551,6 +552,7 @@ impl Core {
         // delayed window teardown must not cancel any later request.
         self.cancel_storage_pickers()?;
         self.retire_files_preview();
+        self.management.forget_source("files");
         self.monitor.motion.forget_anchor("files");
         self.focus.forget("files");
         self.pending_files = None;
@@ -613,15 +615,18 @@ impl Core {
         {
             return Ok(());
         }
-        if task != "files" {
-            return Ok(());
-        }
-        let active = self.owner_task().as_deref() == Some("files");
-        self.retire_files()?;
-        if active {
-            self.base_closed("files")?;
-        } else {
-            self.retire_client(Role::Files);
+        match task {
+            "files" => {
+                let active = self.owner_task().as_deref() == Some("files");
+                self.retire_files()?;
+                if active {
+                    self.base_closed("files")?;
+                } else {
+                    self.retire_client(Role::Files);
+                }
+            }
+            k if self.management.role(k).is_some() => self.close_management(k)?,
+            _ => return Ok(()),
         }
         self.cards();
         Ok(())

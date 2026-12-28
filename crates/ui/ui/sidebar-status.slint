@@ -2,7 +2,6 @@ import {Palette,Glyph,Label} from "theme.slint";
 
 export struct StatusIndicators {
     has-warnings: bool,
-    unread: bool,
     wifi-enabled: bool,
     bluetooth-enabled: bool,
     clock: string,
@@ -102,7 +101,6 @@ export component StatusIcons inherits HorizontalLayout {
         interactive:root.interactive;input-context:root.input-context;
         hit=>{root.open-warnings();}
     }
-    if !root.sidebar && root.data.unread : Glyph {y:(parent.height - self.height)/2;kind:"bell";width:16*Palette.u;}
     if root.sidebar && root.quiet : Path {
         y:(parent.height - self.height)/2;width:15*Palette.u;height:self.width;
         viewbox-width:20;viewbox-height:20;stroke:Palette.ink;stroke-width:1.5*Palette.u;

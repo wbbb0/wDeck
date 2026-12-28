@@ -240,24 +240,17 @@ export component Footer inherits Rectangle {
     }
 }
 
+// Transient operation feedback stays dismissible and never opens the shelf.
 export component Banner inherits Rectangle {
-    in property <string> heading;
     in property <string> message;
     callback hit();
-    width:Palette.notice-width;
-    height: heading=="" ? 56*Palette.u : Palette.notice-height;
-    private property <length> text-width:self.width - (heading=="" ? 52 : 90)*Palette.u;
-    border-radius:14*Palette.u; border-width:1px; border-color:Palette.line;
+    width:Palette.notice-width;height:56*Palette.u;
+    border-radius:14*Palette.u;border-width:1px;border-color:Palette.line;
     background:Palette.raised;
-    Rectangle {x:14*Palette.u; y:16*Palette.u; width:3*Palette.u;height:parent.height - 2*self.y; background:Palette.accent;border-radius:3*Palette.u;}
-    if heading!="" : Rectangle {
-        x:parent.width - 47*Palette.u; y:(parent.height - self.height)/2;
-        width:32*Palette.u;height:self.width;border-radius:self.width/2;
-        background:Palette.paper;border-color:Palette.line;border-width:1px;
-        Glyph {kind:"home";width:19*Palette.u;x:(parent.width - self.width)/2;y:self.x;ink:Palette.ink;}
+    Rectangle {x:14*Palette.u;y:16*Palette.u;width:3*Palette.u;height:parent.height - 2*self.y;background:Palette.accent;border-radius:3*Palette.u;}
+    Label {
+        x:32*Palette.u;width:root.width - 52*Palette.u;height:parent.height;
+        vertical-alignment:center;wrap:word-wrap;font-size:13*Palette.u;text:root.message;
     }
-    if heading!="" : Label { x:32*Palette.u; width:root.text-width; y:12*Palette.u; height:26*Palette.u; font-size:16*Palette.u;font-weight:750;text:root.heading; }
-    Label {x:32*Palette.u;width:root.text-width; y:(root.heading=="" ? 0 : 32)*Palette.u;height:parent.height - self.y - (root.heading=="" ? 0 : 5)*Palette.u;
-        vertical-alignment:center; wrap:word-wrap;font-size:13*Palette.u;text:root.message;color:root.heading=="" ? Palette.ink : Palette.subtle;}
-    TouchArea { clicked=>{root.hit();} }
+    TouchArea {clicked=>{root.hit();}}
 }

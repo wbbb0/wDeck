@@ -12,7 +12,8 @@ import {Sheet,Document} from "sheet.slint";
 import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar} from "keyboard.slint";
 export {WordBar}
-import {Sidebar,Switcher,TaskArt,NoticeCard} from "layers.slint";
+import {Sidebar,Switcher,TaskArt,ReaderCard} from "layers.slint";
+import {NoticeContent, NoticeBody} from "notice.slint";
 import {StatusIndicators} from "sidebar-status.slint";
 export {StatusIndicators}
 import {LaunchVisual,LaunchScreen} from "launch.slint";
@@ -171,6 +172,10 @@ export component Deck inherits Window {
     in property <string> measure-body;
     in property <float> measure-width;
     out property <float> document-height:ruler.height/Palette.u;
+    out property <float> notice-body-height:notice-ruler.height/Palette.u;
+    notice-ruler:=NoticeBody {
+        visible:false;width:max(1px,root.measure-width*Palette.u);content:root.measure-body;
+    }
     out property <float> sidebar-width:Palette.sidebar-content/Palette.u;
     in property <bool> sidebar-actions;
     private property <length> sidebar-actions-height:sidebar-actions ? Palette.sidebar-footer-height : 0px;
@@ -233,8 +238,11 @@ export component Deck inherits Window {
     in property <float> application-row-height:92;
     in property <float> application-heading-height:49;
     in property <string> message;
-    in property <string> toast;
-    in property <string> toast-body;
+    in property <Line> toast;
+    in property <bool> notice-landing;
+    private property <bool> joining-notice:notice-landing && sidebar-view && active && !modal && !dropdown
+        && data.style=="feed" && data.offset==0 && data.lines.length>0 && data.marked==data.lines[0].id;
+    private property <float> notice-progress:joining-notice && !Palette.reduced ? sidebar-progress : 1;
     in property <bool> floating-reader;
     out property <float> notice-width:(Palette.notice-width - 2px)/Palette.u;
     out property <float> notice-view-height:(self.height - 2*Palette.notice-margin - 2px)/Palette.u - 53;
@@ -544,7 +552,7 @@ export component Deck inherits Window {
         wheel(n)=>{root.gesture("categories-wheel",0,n);}
         if root.settings-wide : Rectangle {x:parent.width - 1px;width:1px;background:Palette.line;}
     }
-    if sidebar-view && floating-reader && active : NoticeCard {
+    if sidebar-view && floating-reader && active : ReaderCard {
         data:root.data;hints:root.hints;progress:root.sidebar-progress;
         opened:!root.closing;input-context:root.dialog-context;footer-context:root.footer-context;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
@@ -552,7 +560,7 @@ export component Deck inherits Window {
         hit(id,context)=>{root.footer-action(id,context);}wheel(n)=>{root.wheel(0,n);}
     }
     if sidebar-view && active && !wide-editor && !floating-reader : Sidebar {
-        actions-height:root.sidebar-actions-height;
+        actions-height:root.sidebar-actions-height;notice-progress:root.notice-progress;
         tabs:root.shelf-tabs;power=>{root.action("Power");}
         indicators:root.status-indicators;quiet:root.quiet;
         warning-interactive:root.warning-interactive;
@@ -688,11 +696,26 @@ export component Deck inherits Window {
         waiting:root.launch-open;handoff:root.launch-handoff;can-back:root.launch-can-back;context:root.launch-context;
         back=>{root.action("LaunchBack");}
     }
-    if (message!="" && active && !progress-open) || (toast!="" && !active && role=="shell") : Banner {
-        x:root.width - self.width - Palette.notice-margin;y:root.active ? root.height - self.height - 63*Palette.u : Palette.notice-margin;
-        heading:root.active ? "" : root.toast;
-        message:root.active ? root.message : root.toast-body;
-        hit=>{root.action(root.active ? "ClearMessage" : "Toast");}
+    if message!="" && active && !progress-open : Banner {
+        x:root.width - self.width - Palette.notice-margin;y:root.height - self.height - 63*Palette.u;
+        message:root.message;hit=>{root.action("ClearMessage");}
+    }
+    // Session chooses exactly one owner. Neither host installs a hit area.
+    if root.toast.id!="" && ((root.role=="shell" && !root.active)
+        || (root.role=="switcher" && root.active && !root.nested-sidebar)) : NoticeContent {
+        x:root.width - self.width - Palette.notice-margin;y:Palette.notice-margin;
+        width:Palette.notice-width;height:Palette.notice-height;data:root.toast;prompt:1;
+    }
+    if root.joining-notice && root.notice-progress<1 : NoticeContent {
+        private property <float> t:root.notice-progress;
+        private property <length> pad:root.data.pad*Palette.u;
+        private property <length> target-width:Palette.sidebar-content - 2*pad;
+        private property <length> target-y:Palette.sidebar-status-height + (root.data.lines[0].top - root.data.scroll)*Palette.u;
+        width:Palette.notice-width + (target-width - Palette.notice-width)*t;
+        height:Palette.notice-height + (root.data.lines[0].height*Palette.u - Palette.notice-height)*t;
+        x:root.width - self.width - Palette.notice-margin - (pad - Palette.notice-margin)*t;
+        y:Palette.notice-margin + (target-y - Palette.notice-margin)*t;
+        data:root.data.lines[0];prompt:1 - t;expanded:true;selected:root.data.focus==0;
     }
     if volume-visible : Rectangle {
         x:root.role=="switcher" ? (parent.width - self.width)/2 : 18*Palette.u;

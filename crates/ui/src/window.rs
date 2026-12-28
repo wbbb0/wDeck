@@ -266,6 +266,9 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
                     rt.c.schedule_scroll(Duration::ZERO);
                 }
                 rt.c.mark_launch_painted();
+                if role.is_layer() {
+                    rt.c.notice_painted();
+                }
                 if rt.c.exit_token.is_some() && rt.c.w.get_exit_painted() {
                     if let Some(token) = rt.c.exit_token.take() {
                         // AfterRendering runs inside the draw call, before the
@@ -291,12 +294,22 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     // Winit's software renderer has no AfterRendering notifier. It draws
     // synchronously on RedrawRequested, before processing any further input.
     let capture_on_redraw = role == Role::Home && notifier.is_err();
+    let notices_on_redraw = role.is_layer() && notifier.is_err();
     let weak = w.as_weak();
     w.window().on_winit_window_event(move |_, event| {
         if capture_on_redraw && matches!(event, WindowEvent::RedrawRequested) {
             if let Some(w) = weak.upgrade() {
                 w.set_painted_library(w.invoke_library_view());
             }
+        }
+        if notices_on_redraw && matches!(event, WindowEvent::RedrawRequested) {
+            RT.with(|slot| {
+                if let Ok(mut runtime) = slot.try_borrow_mut() {
+                    if let Some(rt) = runtime.as_mut() {
+                        rt.c.notice_painted();
+                    }
+                }
+            });
         }
         on_window_event(event)
     });
@@ -341,7 +354,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
         waiting_art: String::new(),
         game_launch: None,
         msg_timer: slint::Timer::default(),
-        current_toast: None,
+        notices: Default::default(),
         scroll_timer: slint::Timer::default(),
         timed,
         contact: None,
@@ -480,7 +493,6 @@ fn status_indicators(status: &Status) -> StatusIndicators {
         .map_or(-1, i32::from);
     StatusIndicators {
         has_warnings: status.has_warnings,
-        unread: status.unread != 0,
         wifi_enabled: status.wifi == Some(true),
         bluetooth_enabled: status.bluetooth == Some(true),
         clock: status.clock.as_str().into(),

@@ -11,6 +11,7 @@ mod input;
 pub mod keyboard;
 mod launch;
 mod layout;
+mod notice;
 mod order;
 mod panel;
 pub mod scroll;
@@ -320,7 +321,7 @@ pub struct Context {
     waiting_art: String,
     game_launch: Option<launch::GameLaunch>,
     msg_timer: slint::Timer,
-    pub current_toast: Option<Toast>,
+    notices: notice::State,
     scroll_timer: slint::Timer,
     timed: bool,
     contact: Option<Contact>,
@@ -831,6 +832,9 @@ impl Context {
             self.cancel_scroll(Surface::Sheet);
         }
         self.settings_received(p.as_ref());
+        if self.role.is_layer() {
+            self.notice_page(p.as_ref());
+        }
         if let Some(old) = self.remote.as_ref() {
             if !same {
                 if let Some(bookmark) = Bookmark::capture(old) {
@@ -1116,6 +1120,9 @@ impl Runtime {
                 if pending && !self.c.frame.pending() {
                     self.app
                         .finish_frame(&mut self.c, matches!(event, Event::CommitFrame(_)));
+                    if self.c.notice_feed().is_some() {
+                        self.c.w.window().request_redraw();
+                    }
                 }
                 return;
             }
@@ -1472,9 +1479,7 @@ impl Runtime {
                 return;
             }
             Action::Receive(Event::Toast(t)) => {
-                c.w.set_toast(t.as_ref().map_or("", |x| &x.title).into());
-                c.w.set_toast_body(t.as_ref().map_or("", |x| &x.body).into());
-                c.current_toast = t;
+                c.set_notice_banner(t);
                 return;
             }
             Action::Receive(Event::VolumeIndicator(value)) => {
@@ -1669,15 +1674,6 @@ impl Runtime {
             Action::Custom(ref s) if s == "Home" && c.w.get_launch_visible() => {
                 event = Action::Nav(Nav::Home);
             }
-            Action::Custom(ref s) if s == "Toast" => {
-                if let Some(t) = &c.current_toast {
-                    c.send(Command::Notice {
-                        id: t.id.clone(),
-                        revision: t.generation,
-                    })
-                }
-                return;
-            }
             _ => {}
         }
         if c.active && c.w.get_launch_visible() {
@@ -1822,7 +1818,7 @@ impl Runtime {
             c.w.set_sidebar_actions(c.remote.as_ref().is_some_and(|p| {
                 !p.page.shelf_root()
                     || reset.is_some()
-                    || (!c.w.get_on_rail() && p.has_footer_actions())
+                    || ((!c.w.get_on_rail() || p.page.style == Style::Feed) && p.has_footer_actions())
             }));
         }
         let mut dialog = remote_modal || local_dialog;
@@ -1903,7 +1899,7 @@ impl Runtime {
             let menu = p
                 .field()
                 .is_some_and(|f| !f.disabled && matches!(f.control, Control::Menu));
-            if !compact || dialog || !c.w.get_on_rail() {
+            if !compact || dialog || !c.w.get_on_rail() || p.page.style == Style::Feed {
                 let mut rows = if compact && !dialog {
                     c.w.get_hints().iter().collect::<Vec<_>>()
                 } else if c.adjustable_control().is_some() {
@@ -2043,6 +2039,9 @@ impl Runtime {
             None
         };
         c.show_dialog(dialog_id);
+        if c.role.is_layer() {
+            c.notice_selection();
+        }
         if c.role == Role::Home && !c.w.get_closing() {
             if c.game_launch.is_some() {
                 c.refresh_game_launch_art();

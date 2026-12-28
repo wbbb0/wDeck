@@ -204,14 +204,19 @@ impl Motion {
         token
     }
     pub(super) fn arm(&mut self, generation: u64) {
-        let Some(exit) = self.exit.as_ref().filter(|exit| exit.generation == generation) else {
+        let Some(exit) = self
+            .exit
+            .as_ref()
+            .filter(|exit| exit.generation == generation)
+        else {
             return;
         };
         let timeout = match exit.step {
             ExitStep::Depart => Duration::from_millis(500),
             _ => Duration::from_millis(250),
         };
-        self.timer.get_or_insert_with(|| crossbeam_channel::after(timeout));
+        self.timer
+            .get_or_insert_with(|| crossbeam_channel::after(timeout));
     }
     fn finish(&mut self, epoch: u64, role: Option<Role>) -> Option<Exit> {
         self.timer = None;

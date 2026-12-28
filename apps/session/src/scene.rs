@@ -1320,9 +1320,8 @@ impl Core {
         if seat_active {
             self.idle_input(&ev)?;
         }
-        let interactive = seat_active
-            && self.control.leaving.is_none()
-            && self.monitor.interactive(self.managed);
+        let interactive =
+            seat_active && self.control.leaving.is_none() && self.monitor.interactive(self.managed);
         // The worker has already fenced ordinary controls for this shortcut.
         // Resolve a denied request even in the frame/verification gap.
         match &ev {

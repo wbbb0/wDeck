@@ -371,7 +371,10 @@ mod tests {
         }
         let home = clients.epoch(Role::Home).unwrap();
         let files = clients.epoch(Role::Files).unwrap();
-        assert_eq!(clients.slow(Some((Role::Home, home))), vec![(Role::Files, files)]);
+        assert_eq!(
+            clients.slow(Some((Role::Home, home))),
+            vec![(Role::Files, files)]
+        );
         clients.frame_received(Role::Home, home + 1);
         assert!(clients.slow(None).contains(&(Role::Home, home)));
         clients.frame_received(Role::Home, home);

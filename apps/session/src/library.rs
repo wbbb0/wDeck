@@ -1615,7 +1615,11 @@ impl Core {
         Ok(())
     }
     pub(super) fn refresh_import(&mut self) -> Result<()> {
-        if let Some(t) = self.focus.displayed_page().filter(|a| a.role == Some(Role::Import)) {
+        if let Some(t) = self
+            .focus
+            .displayed_page()
+            .filter(|a| a.role == Some(Role::Import))
+        {
             if !self.has_internal_editor() && !self.control.keyboard.busy() {
                 self.workflow.show_pending_failure(&t.task);
             }

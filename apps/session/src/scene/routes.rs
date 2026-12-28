@@ -382,7 +382,12 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let (tx, _signals) = crossbeam_channel::unbounded();
         let (updates, _clients) = crossbeam_channel::unbounded();
-        let mut core = Core::create(crate::pages::fixture_paths(temp.path())?, false, tx, updates)?;
+        let mut core = Core::create(
+            crate::pages::fixture_paths(temp.path())?,
+            false,
+            tx,
+            updates,
+        )?;
         core.waiting = None;
         core.focus.epoch = 7;
         core.focus.phase = Phase::Verify;
@@ -392,10 +397,16 @@ mod tests {
         });
         core.focus.confirmed = false;
         core.monitor.pad_routes.publish(7, Some(Role::Home), None);
-        core.input(InputEvent::RoutesReady { generation: 7, revision: 1 })?;
+        core.input(InputEvent::RoutesReady {
+            generation: 7,
+            revision: 1,
+        })?;
         let edge = |phase| InputEvent::Routed {
             generation: 7,
-            owner: InputOwner { layer: InputLayer::Foreground, instance: 7 },
+            owner: InputOwner {
+                layer: InputLayer::Foreground,
+                instance: 7,
+            },
             action: RoutedAction::Navigation(Navigation::Down),
             phase,
         };
@@ -409,7 +420,10 @@ mod tests {
         assert_eq!(core.monitor.pad_routes.revision(), 1);
         core.input(request(7))?;
         assert_eq!(core.monitor.pad_routes.revision(), 2);
-        core.input(InputEvent::RoutesReady { generation: 7, revision: 2 })?;
+        core.input(InputEvent::RoutesReady {
+            generation: 7,
+            revision: 2,
+        })?;
         core.focus.current = core.focus.target.take();
         core.focus.confirmed = true;
         core.focus.phase = Phase::Idle;

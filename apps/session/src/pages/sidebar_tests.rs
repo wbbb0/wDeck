@@ -98,10 +98,15 @@ fn sidebar_actor_uses_the_verified_application_and_keeps_overrides_separate() ->
     core.render_page(shell)?;
     let candidate = &core.pages.permits[&shell].wire;
     assert!(candidate.fields[2].checked(""));
-    assert!(matches!(&candidate.fields[1].control, Control::Choice { items, .. }
-        if items[0] == "跟随应用设置（节能）"));
+    assert!(
+        matches!(&candidate.fields[1].control, Control::Choice { items, .. }
+        if items[0] == "跟随应用设置（节能）")
+    );
     assert!(core.focused_install().is_none());
-    assert!(core.focus.page_receiver(core.focus.epoch, Role::Switcher).is_none());
+    assert!(core
+        .focus
+        .page_receiver(core.focus.epoch, Role::Switcher)
+        .is_none());
     core.focus.target = target;
     core.focus.phase = phase;
     core.focus.confirmed = true;

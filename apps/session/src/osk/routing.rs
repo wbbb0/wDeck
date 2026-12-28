@@ -155,7 +155,10 @@ impl Core {
         }
         // A visible internal editor may already have a touch in flight while
         // the worker acknowledgement for its controller is still outstanding.
-        let old = routes.capture.map(|g| g.destination).filter(|to| to.token != 0);
+        let old = routes
+            .capture
+            .map(|g| g.destination)
+            .filter(|to| to.token != 0);
         let token = routes.reserve(target);
         if target.is_some() {
             self.stop_layout_observation()?;
@@ -254,7 +257,7 @@ impl Core {
             || (to.role == Role::Shell
                 && self.control.keyboard.visible == Some(to.token)
                 && self.focus.passive_shell_visible()))
-            .then_some((to.role, to.token))
+        .then_some((to.role, to.token))
     }
 
     pub(crate) fn keyboard_reset(&mut self, generation: u64, id: u64) -> Result<()> {
@@ -664,7 +667,12 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let (tx, _signals) = crossbeam_channel::unbounded();
         let (updates, _clients) = crossbeam_channel::unbounded();
-        let mut core = Core::create(crate::pages::fixture_paths(temp.path())?, false, tx, updates)?;
+        let mut core = Core::create(
+            crate::pages::fixture_paths(temp.path())?,
+            false,
+            tx,
+            updates,
+        )?;
         core.focus.current = Some(Scene {
             base: focus::Target::ui(Role::Home, 1, "home".into()),
             layer: None,
@@ -679,7 +687,12 @@ mod tests {
         let old_revision = core.monitor.pad_routes.revision();
         core.suspend_keyboard_input()?;
         assert!(core.monitor.pad_routes.revision() > old_revision);
-        assert!(core.control.keyboard.routing.controller_target(old).is_none());
+        assert!(core
+            .control
+            .keyboard
+            .routing
+            .controller_target(old)
+            .is_none());
         assert!(core.has_internal_editor());
         core.editor_target(Role::Home, 11, true)?;
         let new = core.control.keyboard.routing.capture.unwrap().id;

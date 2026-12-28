@@ -257,7 +257,11 @@ impl Focus {
         self.displayed_scene().map(Scene::owner)
     }
     pub fn page_host(&self, role: Role) -> Role {
-        if role == Role::Shell && self.displayed_scene().is_some_and(Scene::sidebar_over_switcher) {
+        if role == Role::Shell
+            && self
+                .displayed_scene()
+                .is_some_and(Scene::sidebar_over_switcher)
+        {
             Role::Switcher
         } else {
             role

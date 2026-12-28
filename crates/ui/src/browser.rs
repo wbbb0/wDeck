@@ -75,7 +75,12 @@ impl Browser {
                 self.refresh_required = true;
             }
             Command::Network(command) => {
-                if let NetworkCommand::Query { serial, query: NetworkQuery::Discover, .. } = command.as_ref() {
+                if let NetworkCommand::Query {
+                    serial,
+                    query: NetworkQuery::Discover,
+                    ..
+                } = command.as_ref()
+                {
                     self.net.discard_discovery(*serial);
                 }
             }

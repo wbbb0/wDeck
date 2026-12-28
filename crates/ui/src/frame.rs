@@ -51,8 +51,10 @@ impl Gate {
             Command::Pong(_) | Command::PrivateSurface(_) => return Some(cmd),
             Command::CancelBrowse { browser, serial } => {
                 let before = self.setup.len();
-                self.setup.retain(|queued| !matches!(queued, Command::Browse(read)
-                    if read.browser == *browser && read.serial == *serial));
+                self.setup.retain(|queued| {
+                    !matches!(queued, Command::Browse(read)
+                    if read.browser == *browser && read.serial == *serial)
+                });
                 return (before == self.setup.len()).then_some(cmd);
             }
             Command::Network(command) => match command.as_ref() {
@@ -68,7 +70,9 @@ impl Gate {
                     query: NetworkQuery::Discover,
                     password: None,
                     ..
-                } | NetworkCommand::CancelAdd if self.opening_add => {}
+                }
+                | NetworkCommand::CancelAdd
+                    if self.opening_add => {}
                 _ => return None,
             },
             Command::Browse(_)
@@ -138,7 +142,9 @@ impl Context {
                 self.contacts.revoke();
                 self.cancel_order();
                 self.keyboard.cancel_touch();
-                self.w.global::<ScrollInput>().set_stopped_surface(Default::default());
+                self.w
+                    .global::<ScrollInput>()
+                    .set_stopped_surface(Default::default());
                 self.frame.discard(app);
                 self.frame.draw = false;
                 self.frame.target = Some(target.clone());
@@ -195,8 +201,13 @@ impl Context {
                 return false;
             }
             Event::Network(NetworkEvent::Add) if self.frame.pending() => {
-                if self.role == Role::Files && self.active && self.frame.target.as_ref()
-                    .is_some_and(|target| target.generation == self.link.generation)
+                if self.role == Role::Files
+                    && self.active
+                    && self
+                        .frame
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| target.generation == self.link.generation)
                 {
                     self.frame.opening_add = true;
                     return false;
@@ -330,11 +341,13 @@ mod tests {
             ..Default::default()
         };
         let network = |cmd| Command::Network(Box::new(cmd));
-        let discover = |serial, password| network(NetworkCommand::Query {
-            serial,
-            query: NetworkQuery::Discover,
-            password,
-        });
+        let discover = |serial, password| {
+            network(NetworkCommand::Query {
+                serial,
+                query: NetworkQuery::Discover,
+                password,
+            })
+        };
         assert!(gate.outgoing(discover(1, None)).is_none());
         assert!(gate.setup.is_empty());
         gate.opening_add = true;

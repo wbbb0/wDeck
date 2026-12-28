@@ -715,7 +715,19 @@ def exercise_network(app, out, tmp):
         nav("right","a")
         token=open_private_editor(link)
         xd("type","fixture-only")
+        public = dict(window=win, frame=dict(client=7, generation=1, content=0, privacy=token))
+        send(link, {"PresentFilesPreview": public})
+        browse_applied(link)  # A live password editor must never acknowledge.
         close_private_editor(link, token)
+        for change in [dict(generation=2), dict(content=1), dict(privacy=token+1)]:
+            stale = dict(public, frame=dict(public["frame"], **change))
+            send(link, {"PresentFilesPreview": stale})
+        send(link, {"PresentFilesPreview": dict(public, window=win+1)})
+        browse_applied(link)
+        send(link, {"PresentFilesPreview": public})
+        reply = read(link)
+        assert reply["generation"] == 1
+        assert reply["command"] == {"PrivateSurface": {"Presented": public}}
         screenshot(out,"network-account")
         nav("x")
         listing=command()["Query"]

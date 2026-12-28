@@ -68,10 +68,17 @@ pub struct PreviewShield {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FilesPresentation {
+    pub window: u32,
+    pub frame: FilesFrame,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Privacy {
     Begin(u64),
     End(u64),
     Cleared(PreviewShield),
+    Presented(FilesPresentation),
 }
 
 /// A private channel identifies the client incarnation. The focus generation
@@ -403,6 +410,7 @@ pub enum Event {
     },
     ShieldPreview(PreviewShield),
     PreviewShielded(u64),
+    PresentFilesPreview(FilesPresentation),
     TaskMemory(Vec<TaskMemory>),
     /// Cosmetic only. The session still validates every input and focus handoff.
     Transition {

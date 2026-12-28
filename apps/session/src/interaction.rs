@@ -54,7 +54,7 @@ impl Core {
         }
         // A hidden client can still retire a capture or close a private editor.
         if let Command::PrivateSurface(change) = msg.command {
-            self.preview_privacy(r, epoch, change);
+            self.preview_privacy(r, epoch, msg.generation, change);
             return Ok(());
         }
         // Home can already be mapped while one of the two exclusive device

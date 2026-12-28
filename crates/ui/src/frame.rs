@@ -12,13 +12,18 @@ use x11rb::{
     protocol::{damage::{ConnectionExt as _, ReportLevel}, xproto::{ConnectionExt as _,MapState}, Event as XEvent},
 };
 
+enum Submission {
+    First(Frame),
+    Public(FilesPresentation),
+}
+
 #[derive(Default)]
 pub(super) struct Gate {
     target: Option<FrameTarget>,
     ready: Option<Frame>,
     content: u64,
     draw: bool,
-    worker: Option<Sender<Frame>>,
+    worker: Option<Sender<Submission>>,
     setup: Vec<Command>,
 }
 
@@ -79,6 +84,20 @@ impl Context {
             && window::window_id(&self.w).ok() == Some(frame.target.window)
     }
 
+    fn public_files(&self, proof: FilesPresentation) -> bool {
+        self.role == Role::Files
+            && self.active
+            && self.task == "files"
+            && !self.frame.pending()
+            && self.link.generation == proof.frame.generation
+            && self.frame.content == proof.frame.content
+            && self.editor_token == proof.frame.privacy
+            && proof.frame.privacy != 0
+            && self.pending_secret.is_none()
+            && !self.w.get_secret()
+            && window::window_id(&self.w).ok() == Some(proof.window)
+    }
+
     pub(super) fn frame_event(&mut self, event: &Event) -> bool {
         self.frame.content = event.frame_content(self.frame.content);
         match event {
@@ -95,11 +114,20 @@ impl Context {
                 self.frame.setup.clear();
                 self.link.send(Command::FramePrepared(target.clone()));
             }
+            Event::PresentFilesPreview(proof) => {
+                if self.public_files(*proof) {
+                    let tx = self.frame.worker.get_or_insert_with(start_worker);
+                    // A preview is optional. Keep a slot for the next focus handoff.
+                    if tx.is_empty() {
+                        let _ = tx.try_send(Submission::Public(*proof));
+                    }
+                }
+            }
             Event::PresentFrame(frame) if self.matches_frame(frame) => {
                 self.frame.ready = None;
                 self.frame.draw = false;
                 let tx = self.frame.worker.get_or_insert_with(start_worker);
-                if tx.try_send(frame.clone()).is_err() {
+                if tx.try_send(Submission::First(frame.clone())).is_err() {
                     self.link.send(Command::FrameFailed {target: frame.target.clone(), content: Some(frame.content)});
                 }
             }
@@ -131,16 +159,32 @@ impl Context {
     }
 }
 
-fn start_worker() -> Sender<Frame> {
-    let (tx, rx) = bounded::<Frame>(1);
+fn start_worker() -> Sender<Submission> {
+    let (tx, rx) = bounded::<Submission>(2);
     std::thread::spawn(move || {
-        for frame in rx {
-            let presented = present(&frame).is_ok();
+        for submission in rx {
+            let presented = match &submission {
+                Submission::First(frame) => present(frame),
+                Submission::Public(proof) => {
+                    let ticket = *proof;
+                    present_window(ticket.window, move |c| c.public_files(ticket))
+                }
+            }
+            .is_ok();
             if slint::invoke_from_event_loop(move || {
                 RT.with(|slot| {
                     let mut runtime = slot.borrow_mut();
                     let Some(rt) = runtime.as_mut() else { return };
                     let c = &mut rt.c;
+                    let frame = match submission {
+                        Submission::First(frame) => frame,
+                        Submission::Public(proof) => {
+                            if presented && c.public_files(proof) {
+                                c.link.send(Command::PrivateSurface(Privacy::Presented(proof)));
+                            }
+                            return;
+                        }
+                    };
                     if c.frame.target.as_ref() != Some(&frame.target) {
                         return;
                     }

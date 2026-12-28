@@ -2,6 +2,10 @@
 //! a prerequisite: it can run its existing capture worker without a surface.
 use super::*;
 
+const PREVIEW_DELAY: Duration = Duration::from_millis(350);
+
+type Candidate = (tasks::WindowIdentity, FilesFrame);
+
 /// A closed editor is not evidence of a public buffer. Only the presentation
 /// path can supply a new public frame; the default for a new client is denial.
 #[derive(Default)]
@@ -10,7 +14,8 @@ pub(super) struct FilesPreview {
     token: u64,
     private: bool,
     waiting_for: Option<u64>,
-    public: Option<(tasks::WindowIdentity, FilesFrame)>,
+    pending: Option<Candidate>,
+    public: Option<Candidate>,
 }
 
 impl FilesPreview {
@@ -23,7 +28,7 @@ impl FilesPreview {
             token: request.token,
             private: true,
             waiting_for: switcher,
-            public: None,
+            ..Self::default()
         };
         true
     }
@@ -40,14 +45,41 @@ impl FilesPreview {
         true
     }
 
-    fn end(&mut self, client: u64, token: u64) {
-        if self.client == client && self.token == token {
-            self.private = false;
-            self.waiting_for = None;
+    fn end(&mut self, client: u64, token: u64) -> bool {
+        if !self.private || self.client != client || self.token != token {
+            return false;
+        }
+        self.private = false;
+        self.waiting_for = None;
+        true
+    }
+
+    fn invalidate(&mut self) {
+        self.pending = None;
+        self.public = None;
+    }
+
+    fn stage(&mut self, candidate: Candidate) {
+        self.invalidate();
+        let frame = candidate.1;
+        if !self.private
+            && frame.privacy == self.token
+            && (self.token == 0 || self.client == frame.client)
+        {
+            self.client = frame.client;
+            self.pending = Some(candidate);
         }
     }
 
-    fn source(
+    fn publish(&mut self, candidate: Candidate) -> bool {
+        if self.private || self.pending != Some(candidate) {
+            return false;
+        }
+        self.public = self.pending.take();
+        true
+    }
+
+    pub(super) fn source(
         &self,
         client: u64,
         window: &platform::WindowInfo,
@@ -104,11 +136,67 @@ fn source(
 impl Core {
     pub(super) fn retire_files_preview(&mut self) {
         self.monitor.files_preview = FilesPreview::default();
+        self.invalidate_files_preview();
+    }
+
+    pub(super) fn invalidate_files_preview(&mut self) {
+        self.monitor.files_preview.invalidate();
         self.ui
             .emit(Role::Switcher, Event::ForgetPreview { id: "files".into() });
     }
 
-    pub(super) fn preview_privacy(&mut self, role: Role, epoch: u64, change: Privacy) {
+    fn files_candidate(&self, scene: &focus::Scene) -> Option<Candidate> {
+        let window = self.window_for(Role::Files)?;
+        if scene.active_host() != Some(Role::Files)
+            || scene.base.task != "files"
+            || scene.base.window != window
+        {
+            return None;
+        }
+        let identity = self.tasks.windows.iter().find(|w| w.window == window)?;
+        Some((
+            identity.into(),
+            FilesFrame {
+                client: self.ui.epoch(Role::Files)?,
+                generation: self.focus.epoch,
+                content: self.ui.content(Role::Files)?,
+                privacy: self.monitor.files_preview.token,
+            },
+        ))
+    }
+
+    // Snapshot the private epoch before the first-frame request. A shield,
+    // client replacement or later activation invalidates this exact ticket.
+    pub(super) fn stage_files_preview(&mut self, scene: &focus::Scene) {
+        if let Some(candidate) = self.files_candidate(scene) {
+            self.monitor.files_preview.stage(candidate);
+        }
+    }
+
+    fn current_files_candidate(&self) -> Option<Candidate> {
+        if !self.focus.confirmed
+            || !self.monitor.seat.accepts_input()
+            || self.control.leaving.is_some()
+            || self.control.idle.input_blocked()
+        {
+            return None;
+        }
+        self.files_candidate(self.focus.current.as_ref()?)
+    }
+
+    pub(super) fn commit_files_preview(&mut self) {
+        if let Some(candidate) = self.current_files_candidate() {
+            self.monitor.files_preview.publish(candidate);
+        }
+    }
+
+    pub(super) fn preview_privacy(
+        &mut self,
+        role: Role,
+        epoch: u64,
+        generation: u64,
+        change: Privacy,
+    ) {
         match (role, change) {
             (Role::Files, Privacy::Begin(token)) => {
                 let request = PreviewShield {
@@ -143,7 +231,31 @@ impl Core {
                 self.ui
                     .emit(Role::Files, Event::PreviewShielded(request.token));
             }
-            (Role::Files, Privacy::End(token)) => self.monitor.files_preview.end(epoch, token),
+            (Role::Files, Privacy::End(token)) if self.monitor.files_preview.end(epoch, token) => {
+                if let Some((identity, frame)) = self.current_files_candidate() {
+                    self.monitor.files_preview.stage((identity, frame));
+                    self.ui.emit(
+                        Role::Files,
+                        Event::PresentFilesPreview(FilesPresentation {
+                            window: identity.window,
+                            frame,
+                        }),
+                    );
+                }
+            }
+            (Role::Files, Privacy::Presented(proof)) => {
+                let Some((identity, frame)) = self.current_files_candidate() else {
+                    return;
+                };
+                if generation == frame.generation
+                    && epoch == frame.client
+                    && proof.window == identity.window
+                    && proof.frame == frame
+                    && self.monitor.files_preview.publish((identity, frame))
+                {
+                    self.monitor.preview_timer = Some(crossbeam_channel::after(PREVIEW_DELAY));
+                }
+            }
             _ => {}
         }
     }
@@ -152,7 +264,7 @@ impl Core {
         self.monitor.preview_timer = None;
         if scene.layer.is_none() && eligible(scene.base.role, &scene.base.task) {
             // Let the first real content replace loading frames. No periodic sampling.
-            self.monitor.preview_timer = Some(crossbeam_channel::after(Duration::from_millis(350)));
+            self.monitor.preview_timer = Some(crossbeam_channel::after(PREVIEW_DELAY));
         }
     }
 
@@ -246,6 +358,59 @@ mod tests {
     }
 
     #[test]
+    fn files_need_new_public_pixels_from_the_same_instance_after_a_secret() {
+        let mut gate = FilesPreview::default();
+        let window = tasks::WindowIdentity {
+            window: 12,
+            pid: 8,
+            start_time: Some(7),
+        };
+        let first = FilesFrame {
+            client: 7,
+            generation: 1,
+            content: 2,
+            privacy: 0,
+        };
+        gate.stage((window, first));
+        assert!(gate.publish((window, first)));
+        assert!(!gate.publish((window, first)));
+        assert!(gate.begin(PreviewShield { client: 7, token: 4 }, Some(3)));
+        let frame = FilesFrame { privacy: 4, ..first };
+        gate.stage((window, frame));
+        assert!(!gate.publish((window, frame)));
+        assert!(!gate.end(7, 3));
+        assert!(gate.end(7, 4));
+        assert!(gate.public.is_none());
+        assert!(!gate.publish((window, frame)));
+        gate.stage((window, frame));
+        for stale in [
+            first,
+            FilesFrame { client: 8, ..frame },
+            FilesFrame { generation: 2, ..frame },
+            FilesFrame { content: 3, ..frame },
+        ] {
+            assert!(!gate.publish((window, stale)));
+        }
+        let reused = tasks::WindowIdentity {
+            start_time: Some(8),
+            ..window
+        };
+        assert!(!gate.publish((reused, frame)));
+        assert!(gate.public.is_none());
+        assert!(gate.publish((window, frame)));
+        assert!(!gate.end(7, 4));
+        assert_eq!(gate.public, Some((window, frame)));
+
+        // Interruption between submission and receipt retires either kind
+        // of proof, including a genuine first frame for a previous visit.
+        gate.stage((window, frame));
+        assert!(gate.begin(PreviewShield { client: 7, token: 5 }, None));
+        assert!(gate.end(7, 5));
+        assert!(!gate.publish((window, frame)));
+        assert!(gate.public.is_none());
+    }
+
+    #[test]
     fn only_the_live_confirmed_application_can_refresh_a_preview() {
         let base = focus::Target::ui(Role::Files, 12, "files".into());
         let mut card = Card {
@@ -292,7 +457,8 @@ mod tests {
         assert!(gate.source(1, &window, true).is_none());
         let frame = card.preview.as_mut().unwrap().files.take().unwrap();
         assert!(plan(&card, &window, false).is_none());
-        gate.public = Some(((&window).into(), frame));
+        gate.stage(((&window).into(), frame));
+        assert!(gate.publish(((&window).into(), frame)));
         assert!(gate.source(2, &window, true).is_none());
         card.preview = gate.source(1, &window, true);
         window.start_time = Some(46);

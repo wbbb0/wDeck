@@ -237,7 +237,7 @@ component ItemRow inherits Rectangle {
                 width:max(0px,parent.width/5 - 3*Palette.u);
                 height:parent.height;
                 border-radius:self.height/2;
-                background:Palette.accent.with-alpha(Palette.reduced || part==parent.active-part ? 0.88 : 0.3);
+                background:Palette.accent.with-alpha(part==parent.active-part ? 0.88 : 0.3);
             }
         }
         if root.data.kind=="range" : Rectangle {x:parent.width*root.fraction - self.width/2; y:(parent.height - self.height)/2;

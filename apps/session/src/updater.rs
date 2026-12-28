@@ -251,7 +251,7 @@ fn probe<L: PartialEq, T>(
     req: Request,
     check: impl Fn(&L, &NetworkRoute) -> Result<T, String>,
 ) -> Report<L, T> {
-    let mut retried = req == Request::Recheck;
+    let mut retried = req != Request::Check;
     loop {
         let current = match local() {
             Ok(value) => value,

@@ -106,6 +106,13 @@ fn check_retries_once_when_its_source_changes() {
     assert_eq!(checked.local, Some(4));
     assert!(checked.online.is_err());
     assert!(checked.key.is_empty());
+
+    let checked = probe(read, network, key, Request::Automatic, |current, _| {
+        version.set(current + 1);
+        Ok(*current + 10)
+    });
+    assert_eq!(version.get(), 5);
+    assert!(checked.online.is_err());
 }
 #[test]
 fn status_poll_and_sleep_guards_follow_the_task_not_the_visible_page() {

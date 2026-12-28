@@ -1889,6 +1889,7 @@ impl Core {
         if role == Role::Home {
             self.monitor.motion.clear_anchors();
         } else if role == Role::Files {
+            self.retire_files_preview();
             self.monitor.motion.forget_anchor("files");
         }
         if role == Role::Bottom {

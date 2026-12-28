@@ -42,7 +42,6 @@ struct Client {
     failed: Arc<AtomicBool>,
     window: u32,
     bound: bool,
-    private_surface: bool,
     standby: bool,
     spawned: Instant,
     probe: Option<(u64, Instant)>,
@@ -251,7 +250,6 @@ impl Clients {
                 exit_sent,
                 window: 0,
                 bound: false,
-                private_surface: false,
                 standby,
                 tx,
                 socket,
@@ -284,14 +282,6 @@ impl Clients {
             .get(&role)
             .filter(|c| c.bound && !c.failed.load(Ordering::Acquire))
             .map(|c| c.window)
-    }
-    pub fn private_surface(&mut self, role: Role, private: bool) {
-        if let Some(c) = self.active.get_mut(&role) {
-            c.private_surface = private;
-        }
-    }
-    pub fn preview_allowed(&self, role: Role) -> bool {
-        self.active.get(&role).is_some_and(|c| !c.private_surface)
     }
     pub fn owns(&self, w: &WindowInfo) -> bool {
         self.active

@@ -375,8 +375,13 @@ impl Core {
                     .windows
                     .iter()
                     .find(|w| w.window == xid)
-                    .filter(|_| self.ui.preview_allowed(Role::Files))
-                    .and_then(|w| crate::tasks::preview(w, self.blurred_apps.contains(":files"))),
+                    .and_then(|w| {
+                        self.monitor.files_preview.source(
+                            self.ui.epoch(Role::Files)?,
+                            w,
+                            self.blurred_apps.contains(":files"),
+                        )
+                    }),
                 title: "文件管理".into(),
                 subtitle: "文件和存储".into(),
                 close: Some(TaskClose::Internal {
@@ -545,6 +550,7 @@ impl Core {
         // Revoke this provider's outstanding choices at logical close. The
         // delayed window teardown must not cancel any later request.
         self.cancel_storage_pickers()?;
+        self.retire_files_preview();
         self.monitor.motion.forget_anchor("files");
         self.focus.forget("files");
         self.pending_files = None;

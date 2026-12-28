@@ -65,15 +65,9 @@ impl Core {
                 }
             }
         }
-        // A hidden window may finish repainting after it loses input focus.
-        // Only the current client can change its own capture eligibility.
-        if let Command::PrivateSurface(private) = msg.command {
-            self.ui.private_surface(r, private);
-            if r == Role::Files && private {
-                self.ui
-                    .emit(Role::Switcher, Event::ForgetPreview { id: "files".into() });
-                self.cards();
-            }
+        // A hidden client can still retire a capture or close a private editor.
+        if let Command::PrivateSurface(change) = msg.command {
+            self.preview_privacy(r, epoch, msg.generation, change);
             return Ok(());
         }
         // Home can already be mapped while one of the two exclusive device

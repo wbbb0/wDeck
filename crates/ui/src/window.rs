@@ -218,10 +218,6 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
                 if role == Role::Home {
                     rt.c.w.set_painted_library(rt.c.w.invoke_library_view());
                 }
-                if rt.c.private_surface && !rt.c.w.get_secret() {
-                    rt.c.private_surface = false;
-                    rt.c.send(Command::PrivateSurface(false));
-                }
                 if rt.c.fling.is_some() {
                     rt.c.schedule_scroll(Duration::ZERO);
                 }
@@ -285,7 +281,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
         edit: None,
         editor_limit: 0,
         editor_token: 0,
-        private_surface: false,
+        pending_secret: None,
         pointer_action: false,
         last_y: None,
         memory: HashMap::new(),

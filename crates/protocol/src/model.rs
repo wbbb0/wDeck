@@ -361,8 +361,20 @@ pub struct Application {
     pub pinned: bool,
     pub running: bool,
 }
+/// Files is a singleton. The card id names the instance and the enclosing
+/// WindowPreview identifies the physical drawable and its process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FilesFrame {
+    pub client: u64,
+    pub generation: u64,
+    pub content: u64,
+    pub privacy: u64,
+}
+
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WindowPreview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<FilesFrame>,
     #[serde(default)]
     pub blurred: bool,
     pub window: u32,

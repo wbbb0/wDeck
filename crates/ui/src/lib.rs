@@ -226,6 +226,14 @@ impl Action {
         }
     }
 }
+// A pending prompt contains no initial value and has no text input target.
+struct PendingSecret {
+    title: String,
+    limit: usize,
+    edit: Edit,
+    pointer: bool,
+}
+
 pub enum Edit {
     Field {
         revision: u64,
@@ -292,7 +300,7 @@ pub struct Context {
     edit: Option<Edit>,
     editor_limit: usize,
     editor_token: u64,
-    private_surface: bool,
+    pending_secret: Option<PendingSecret>,
     pointer_action: bool,
     last_y: Option<Instant>,
     memory: HashMap<(String, String, Option<usize>), Bookmark>,
@@ -579,7 +587,10 @@ impl Context {
         self.end_edit();
     }
     pub fn busy(&self) -> bool {
-        self.local.is_some() || self.remote.is_some() || self.edit.is_some()
+        self.local.is_some()
+            || self.remote.is_some()
+            || self.edit.is_some()
+            || self.pending_secret.is_some()
     }
     pub fn edit(&mut self, key: &str, title: &str, initial: &str, limit: usize, secret: bool) {
         self.editor(title, initial, limit, secret, Edit::Custom(key.into()));
@@ -588,9 +599,52 @@ impl Context {
         if self.sidebar() {
             return;
         }
+        if self.pending_secret.is_some() || (self.role == Role::Files && self.edit.is_some()) {
+            self.end_edit();
+        }
+        self.editor_token = self.editor_token.wrapping_add(1).max(1);
+        if self.role == Role::Files && secret {
+            if !self.active {
+                return;
+            }
+            self.pending_secret = Some(PendingSecret {
+                title: title.into(),
+                limit,
+                edit,
+                pointer: self.pointer_action,
+            });
+            let token = self.editor_token;
+            self.send(Command::PrivateSurface(Privacy::Begin(token)));
+            slint::Timer::single_shot(Duration::from_secs(3), move || {
+                RT.with(|slot| {
+                    let mut runtime = slot.borrow_mut();
+                    let Some(rt) = runtime.as_mut() else { return };
+                    let c = &mut rt.c;
+                    if c.editor_token == token && c.pending_secret.is_some() {
+                        c.end_edit();
+                        c.message("未能暂停任务预览，请重新打开密码输入");
+                    }
+                });
+            });
+            return;
+        }
+        self.open_editor(title, initial, limit, secret, edit);
+    }
+
+    fn confirm_private_editor(&mut self, token: u64) {
+        if self.role != Role::Files || !self.active || self.editor_token != token {
+            return;
+        }
+        if let Some(pending) = self.pending_secret.take() {
+            let pointer = std::mem::replace(&mut self.pointer_action, pending.pointer);
+            self.open_editor(&pending.title, "", pending.limit, true, pending.edit);
+            self.pointer_action = pointer;
+        }
+    }
+
+    fn open_editor(&mut self, title: &str, initial: &str, limit: usize, secret: bool, edit: Edit) {
         self.edit = Some(edit);
         self.editor_limit = limit;
-        self.editor_token = self.editor_token.wrapping_add(1).max(1);
         self.words.begin(&self.w, self.editor_token);
         self.w.set_reveal_password(false);
         self.w.set_secret(secret);
@@ -641,9 +695,14 @@ impl Context {
         }
     }
     fn end_edit(&mut self) {
+        if self.pending_secret.take().is_some() {
+            self.send(Command::PrivateSurface(Privacy::End(self.editor_token)));
+            return;
+        }
         if !self.w.get_editing() {
             return;
         }
+        let private = self.role == Role::Files && self.w.get_secret();
         self.edit = None;
         self.words.begin(&self.w, 0);
         self.w.set_value("".into());
@@ -656,6 +715,10 @@ impl Context {
         self.keyboard.reset();
         self.keyboard.render(&self.w);
         self.publish_editor();
+        if private {
+            // This closes an editor. It grants no capture permission.
+            self.send(Command::PrivateSurface(Privacy::End(self.editor_token)));
+        }
     }
     fn cancel_order(&mut self) {
         if let Some(order) = self.remote.as_mut().and_then(|p| p.order.as_mut()) {
@@ -1033,6 +1096,19 @@ impl Runtime {
         } else {
             event
         };
+        if self.c.pending_secret.is_some() {
+            match &event {
+                Action::Nav(Nav::B) | Action::Receive(Event::Navigate(Nav::B)) | Action::Dismiss => {
+                    self.c.end_edit();
+                    return;
+                }
+                Action::Receive(Event::Navigate(_)) => return,
+                Action::Receive(Event::Activation { .. } | Event::OpenPath(_) | Event::Pick { .. })
+                | Action::WindowBlur => self.c.end_edit(),
+                Action::Receive(_) | Action::Render | Action::Resize => {}
+                _ => return,
+            }
+        }
         let scrolled = match event {
             Action::Scroll(surface, phase)
                 if self.c.active
@@ -1165,6 +1241,10 @@ impl Runtime {
                 return;
             }
             Action::Receive(Event::Hello { .. }) => return,
+            Action::Receive(Event::PreviewShielded(token)) => {
+                c.confirm_private_editor(token);
+                event = Action::Render;
+            }
             Action::Receive(Event::ShowSwitcher) => {
                 if c.role == Role::Switcher
                     && !c.w.window().is_visible()

@@ -89,6 +89,9 @@ impl Core {
             stage: Stage::Preparing,
             output: Some(output),
         });
+        if host == Role::Files {
+            self.invalidate_files_preview();
+        }
         self.ui.emit(host, Event::PrepareFrame(target));
         Ok(())
     }
@@ -124,6 +127,9 @@ impl Core {
         }
         if self.focus.epoch == target.generation {
             self.focus.phase = Phase::Frame;
+            if role == Role::Files {
+                self.stage_files_preview(&scene);
+            }
             self.present_frame();
         }
         Ok(())
@@ -275,6 +281,9 @@ impl Core {
                     content,
                 }),
             );
+            if plan.host == Role::Files {
+                self.commit_files_preview();
+            }
             self.trace("input-ready");
         }
         self.activated(scene)

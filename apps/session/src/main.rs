@@ -184,6 +184,7 @@ struct Monitoring {
     playtime: playtime::Clock,
     seat: scene::SeatEvidence,
     motion: motion::Motion,
+    files_preview: previews::FilesPreview,
     preview_timer: Option<Receiver<Instant>>,
     departing_preview: Option<u64>,
     heartbeat: Option<PathBuf>,

@@ -620,7 +620,7 @@ fn source_check_lives_until_plan_completion_and_obeys_cancellation() -> Result<(
     let changes = folder.begin_check(&cancel)?;
     fs::write(&file, b"after scan")?;
     assert_eq!(
-        issue(&folder.finish_check(changes, &cancel).unwrap_err()),
+        issue(&folder.finish_check(changes.as_ref(), &cancel).unwrap_err()),
         Issue::SourceChanged
     );
     let token = cancel.clone();

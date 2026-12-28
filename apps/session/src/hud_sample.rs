@@ -628,7 +628,9 @@ impl Core {
         }
         self.monitor
             .hud_sampling
-            .role(&self.focus, self.overlay_role(), |role| self.ui.window(role))
+            .role(&self.focus, self.overlay_role(), |role| {
+                self.ui.window(role)
+            })
     }
 
     fn hud_source(&self, demand: Demand, host: Role) -> Option<Source> {
@@ -708,9 +710,11 @@ impl Core {
         let Some(host) = self.hud_sampling_role() else {
             return HudSample::default();
         };
-        if sampler.worker.as_ref().is_none_or(|w| {
-            w.demand != demand || w.source != self.hud_source(demand, host)
-        }) {
+        if sampler
+            .worker
+            .as_ref()
+            .is_none_or(|w| w.demand != demand || w.source != self.hud_source(demand, host))
+        {
             return HudSample::default();
         }
         sampler.report.fresh(Instant::now())
@@ -744,9 +748,12 @@ impl Core {
         let sample = if let Some(host) = self.hud_sampling_role() {
             let demand = Demand::from_config(&self.control.hud);
             let source = self.hud_source(demand, host);
-            self.monitor
-                .hud_sampling
-                .update(demand, source, &self.paths.runtime, self.focus.confirmed);
+            self.monitor.hud_sampling.update(
+                demand,
+                source,
+                &self.paths.runtime,
+                self.focus.confirmed,
+            );
             self.monitor.hud_sampling.report.fresh(Instant::now())
         } else {
             self.monitor.hud_sampling.retire();
@@ -1033,12 +1040,10 @@ mod tests {
                 assert_eq!(role, Some(Role::Shell));
                 assert_eq!(sampling.role(&focus, None, |_| None), None);
                 assert_eq!(sampling.role(&focus, None, |_| Some(43)), None);
-                let frames = builtin_frame_feed(
-                    &base,
-                    role,
-                    std::slice::from_ref(&window),
-                    |role, w| bound(role) == Some(w.window),
-                );
+                let frames =
+                    builtin_frame_feed(&base, role, std::slice::from_ref(&window), |role, w| {
+                        bound(role) == Some(w.window)
+                    });
                 assert!(frames);
                 let now = Instant::now();
                 let mut pending = Report {

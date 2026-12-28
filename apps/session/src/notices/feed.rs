@@ -104,7 +104,11 @@ impl Notices {
             return None;
         }
         let first = self.feed.last_paint().unwrap_or(0);
-        self.feed.grants.iter().enumerate().skip(first)
+        self.feed
+            .grants
+            .iter()
+            .enumerate()
+            .skip(first)
             .find_map(|(index, s)| (s.revision == revision).then_some(index))
     }
 
@@ -114,7 +118,13 @@ impl Notices {
         self.presented_at(epoch, revision, key, Instant::now())
     }
 
-    pub(super) fn presented_at(&mut self, epoch: u64, revision: u64, key: &str, now: Instant) -> bool {
+    pub(super) fn presented_at(
+        &mut self,
+        epoch: u64,
+        revision: u64,
+        key: &str,
+        now: Instant,
+    ) -> bool {
         let Some(index) = self.snapshot(epoch, revision) else {
             return false;
         };
@@ -316,9 +326,11 @@ impl Notices {
         }
         let target = match source {
             Clear::Ui(revision) => self.snapshot(epoch, revision),
-            Clear::Pad(at) if at <= Instant::now() => self.feed.grants.iter().rposition(|s| {
-                s.painted_at.is_some_and(|paint| paint <= at)
-            }),
+            Clear::Pad(at) if at <= Instant::now() => self
+                .feed
+                .grants
+                .iter()
+                .rposition(|s| s.painted_at.is_some_and(|paint| paint <= at)),
             Clear::Pad(_) => None,
         };
         let Some(index) = target else { return false };

@@ -79,7 +79,11 @@ impl Core {
         }
     }
 
-    pub(crate) fn clear_notice_snapshot(&mut self, source: notices::Clear, value: &str) -> Result<()> {
+    pub(crate) fn clear_notice_snapshot(
+        &mut self,
+        source: notices::Clear,
+        value: &str,
+    ) -> Result<()> {
         let role = Role::Shell;
         let Some(current) = self.pages.permits.get(&role) else {
             return Ok(());
@@ -189,7 +193,10 @@ mod tests {
         core.notice_presented(Role::Switcher, generation, newer, String::new());
         let edge = |phase, pressed_at| InputEvent::Routed {
             generation,
-            owner: InputOwner { layer: InputLayer::Sidebar, instance: generation },
+            owner: InputOwner {
+                layer: InputLayer::Sidebar,
+                instance: generation,
+            },
             action: RoutedAction::Navigation(Navigation::Options),
             phase,
             pressed_at,

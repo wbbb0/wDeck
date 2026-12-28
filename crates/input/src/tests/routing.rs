@@ -1149,7 +1149,9 @@ fn routed_sidebar_options_carries_the_device_press_time_through_a_delayed_poll()
     focus(&mut engine, UI, Preset::desktop());
     let sidebar = owner(InputLayer::Sidebar, 1);
     let mut table = routes(1);
-    table.set(sidebar, &[InputRule::receive(InputMask::ALL)]).unwrap();
+    table
+        .set(sidebar, &[InputRule::receive(InputMask::ALL)])
+        .unwrap();
     install(&mut engine, table, now);
     take(&mut engine);
     for pressed in [true, false] {
@@ -1157,7 +1159,10 @@ fn routed_sidebar_options_carries_the_device_press_time_through_a_delayed_poll()
             PhysicalEvent::Timed {
                 device: 1,
                 at: at(now, 5),
-                sample: DeviceSample::Button { button: Button::West, pressed },
+                sample: DeviceSample::Button {
+                    button: Button::West,
+                    pressed,
+                },
             },
             at(now, 125),
         );
@@ -1167,7 +1172,11 @@ fn routed_sidebar_options_carries_the_device_press_time_through_a_delayed_poll()
                 generation: 1,
                 owner: sidebar,
                 action: RoutedAction::Navigation(Navigation::Options),
-                phase: if pressed { InputPhase::Press } else { InputPhase::Release },
+                phase: if pressed {
+                    InputPhase::Press
+                } else {
+                    InputPhase::Release
+                },
                 pressed_at: pressed.then_some(at(now, 5)),
             }]
         );

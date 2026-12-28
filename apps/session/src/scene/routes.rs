@@ -257,7 +257,10 @@ impl Core {
             self.emit_page(role, event);
         } else if owner.layer == InputLayer::Sidebar
             && action == Navigation::Options
-            && self.focus.active().is_some_and(|target| target.role == Some(Role::Shell))
+            && self
+                .focus
+                .active()
+                .is_some_and(|target| target.role == Some(Role::Shell))
             && self.pages.view(Role::Shell) == Some(crate::pages::View::Shelf(ShelfTab::Notices))
         {
             // A later Navigate(X) would bind to the UI's newest paint.

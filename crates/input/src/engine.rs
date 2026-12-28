@@ -698,9 +698,12 @@ impl Engine {
             .flatten()
         {
             if now >= *due {
-                self.effects.push(Effect::Event(
-                    destination.navigation_event(self.generation, InputPhase::Repeat, None),
-                ));
+                self.effects
+                    .push(Effect::Event(destination.navigation_event(
+                        self.generation,
+                        InputPhase::Repeat,
+                        None,
+                    )));
                 *due = now + NAV_REPEAT_INTERVAL;
             }
         }

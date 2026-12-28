@@ -122,6 +122,9 @@ impl Core {
             return Ok(());
         }
         let token = routes.reserve(target);
+        if target.is_some() {
+            self.stop_layout_observation()?;
+        }
         self.send_input(Input::KeyboardCapture {
             generation: self.focus.epoch,
             token,

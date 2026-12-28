@@ -2,6 +2,8 @@
 //! capability scoped to its UI, route, owner and the module's own revision.
 #[cfg(test)]
 mod disk_tests;
+#[cfg(test)]
+mod observation_tests;
 mod game;
 pub(crate) mod proxy;
 mod quick_layout;
@@ -418,6 +420,9 @@ impl Pages {
         })
     }
 
+    pub(super) fn layout_host(&self) -> Option<Role> {
+        self.layout
+    }
     pub(super) fn showing_game_input(&self) -> bool {
         matches!(
             self.stacks.get(&Role::Shell).and_then(|s| s.last()),
@@ -718,6 +723,9 @@ impl Core {
         self.emit_page(r, Event::Page(None));
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
+        if self.pages.layout == Some(role) && self.pages.view(role).as_ref() != Some(&view) {
+            self.stop_layout_observation()?;
+        }
         let stack = self.pages.stacks.entry(role).or_default();
         let added = stack.last() != Some(&view);
         if added {
@@ -879,6 +887,17 @@ impl Core {
             self.clear(r);
             return Ok(());
         };
+        if self.pages.layout == Some(r) {
+            let retained = match &view {
+                View::Layout(owner) => self.layouts.retained_page(owner.as_deref(), false),
+                View::LaunchLayout(owner) => self.layouts.retained_page(Some(owner), true),
+                _ => None,
+            };
+            if let Some(page) = retained {
+                self.present(r, view, page);
+                return Ok(());
+            }
+        }
         let p = match &view {
             View::System(category) => self.system_page(*category)?,
             View::Idle => self.idle_page(),
@@ -1374,6 +1393,12 @@ impl Core {
                 self.import_result(out, true)
             }
             View::Sensitivity | View::Layout(_) | View::LaunchLayout(_) => {
+                if self.pages.layout != Some(r) {
+                    return Ok(());
+                }
+                if self.layouts.observing_device() && !self.layout_observation_allowed() {
+                    return self.stop_layout_observation();
+                }
                 match self.layouts.edit(&self.db, inner, key, &value) {
                     Ok(effect) => self.layout_result(effect),
                     Err(error) => {
@@ -1712,9 +1737,38 @@ impl Core {
         }
         self.update_quick()
     }
+    pub(super) fn layout_observation_allowed(&self) -> bool {
+        self.pages.layout.is_some_and(|role| {
+            self.focus.confirmed
+                && self.focus.current.as_ref().is_some_and(|scene| scene.active_host() == Some(self.focus.page_host(role)))
+                && matches!(self.pages.stacks.get(&role).and_then(|s| s.last()), Some(View::Layout(_) | View::LaunchLayout(_)))
+        }) && self.monitor.seat.accepts_input()
+            && self.monitor.interactive(self.managed)
+            && self.control.leaving.is_none()
+            && !self.control.idle.input_blocked()
+            && !self.control.idle.sleep_in_progress(Instant::now())
+            && !self.control.keyboard.holds_surface()
+            && !self.has_internal_editor()
+    }
+
+    pub(super) fn stop_layout_observation(&mut self) -> Result<()> {
+        if self.layouts.observing_device() {
+            // Revoke the local token and page before issuing the matching stop.
+            let effect = self.layouts.stop_observation(&self.db)?;
+            self.layout_result(effect)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn layout_result(&mut self, effect: LayoutEffect) -> Result<()> {
         for cmd in effect.commands {
             self.send_input(cmd)?;
+        }
+        if let Some(observation) = effect.start_observation {
+            if !self.layout_observation_allowed() {
+                return self.stop_layout_observation();
+            }
+            self.send_input(Input::StartObservation {generation: self.focus.epoch, observation})?;
         }
         if effect.changed {
             self.library();

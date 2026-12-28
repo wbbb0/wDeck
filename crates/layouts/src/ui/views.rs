@@ -584,7 +584,7 @@ impl Layouts {
         let device = self.devices.get(&id).ok_or(LayoutError::Missing)?;
         let mut model = Model::page("layout.test", clean_name(&device.name));
         model.page.note =
-            "此处显示实际输入和所选布局的映射。测试期间拦截普通手柄输入。用触摸、鼠标或键盘返回。"
+            "先松开所有按键并让摇杆回中。测试期间拦截普通手柄输入。用触摸、鼠标或键盘返回。"
                 .into();
         for &button in device
             .buttons
@@ -637,9 +637,9 @@ impl Layouts {
             "当前设备没有稳定路径，校准仅本次连接有效。".to_owned()
         };
         model.page.note = if axis.trigger() {
-            format!("先完全松开扳机并记录静止位置，再按到底后松开。{persistence}")
+            format!("先松开按键并让摇杆回中。轻按并松开扳机，记录静止位置，再按到底后松开。{persistence}")
         } else {
-            format!("先松开摇杆并记录中位，再把此轴分别推到两端。{persistence}")
+            format!("先松开按键并让摇杆回中。轻推并松开摇杆，记录中位，再把此轴分别推到两端。{persistence}")
         };
         let reading = self.live.axes.get(&axis).map(|(raw, _)| *raw);
         model.page.push(

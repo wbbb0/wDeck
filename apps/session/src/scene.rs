@@ -360,6 +360,7 @@ impl Core {
         let Some(command) = self.focus_guard.suspend(&mut self.focus, scene, identity) else {
             return Ok(());
         };
+        self.stop_layout_observation()?;
         self.send_input(command)?;
         self.refresh_focus_guard()
     }
@@ -546,6 +547,7 @@ impl Core {
             .or_else(|| self.focus_guard.recovery.as_ref().and_then(|r| r.menu));
         self.focus_guard.cancel();
         self.exchange_focus_to(None)?;
+        self.stop_layout_observation()?;
         self.focus.retire_input();
         self.focus.compositor += 2;
         self.focus.target = None;
@@ -708,6 +710,7 @@ impl Core {
         }
     }
     fn wait_for(&mut self, role: Role, task: &str, passive: bool) -> Result<()> {
+        self.stop_layout_observation()?;
         self.remember_game_input();
         let owner = if passive {
             self.focus.base().and_then(|target| target.role)
@@ -830,6 +833,9 @@ impl Core {
         self.layer(role, false)
     }
     pub(super) fn request_focus(&mut self, mut scene: Scene) -> Result<()> {
+        // BeginFocus closes the input gate. A passive banner uses Focus::banner
+        // without changing the input generation and never comes through here.
+        self.stop_layout_observation()?;
         self.remember_game_input();
         self.pages.cancel_sidebar_settings();
         self.keyboard_handoff(&mut scene);
@@ -947,14 +953,14 @@ impl Core {
         if self.wait_for_thaw()? {
             return Ok(());
         }
-        if let Some(next) = &self.focus.target {
-            if self.focus.current.as_ref().is_some_and(|s| {
-                s.base.task != next.base.task
-                    || s.owner().role != next.owner().role
-                        && (!s.covers_same_home(next) || self.layouts.observing_device())
-            }) {
-                self.leave_layouts()?;
-            }
+        // Home owns its page stack while covered or in the background. Only
+        // transient layout hosts are dismissed when their scene is replaced.
+        if self.pages.layout_host().is_some_and(|role| role != Role::Home)
+            && self.focus.current.as_ref().zip(self.focus.target.as_ref()).is_some_and(|(old, next)| {
+                old.base.task != next.base.task || old.owner().role != next.owner().role && !old.covers_same_home(next)
+            })
+        {
+            self.leave_layouts()?;
         }
         for cmd in self.focus.commands() {
             self.send_x(cmd)?;
@@ -1263,6 +1269,7 @@ impl Core {
         let active = self.monitor.seat.active();
         self.control.idle.seat_changed(active, observed_at);
         if !active {
+            self.stop_layout_observation()?;
             if self.monitor.sequence == 0 {
                 self.monitor.home_focused = false;
             }
@@ -1502,6 +1509,7 @@ impl Core {
                 }
             },
             InputEvent::OutputLost { generation, reason } if generation == self.focus.epoch => {
+                self.stop_layout_observation()?;
                 self.monitor.input_history.invalidate();
                 self.monitor.route.reset();
                 if !seat_active {
@@ -1560,10 +1568,12 @@ impl Core {
                     self.go("home")?;
                 }
             }
+            InputEvent::Observed { .. } if !self.layout_observation_allowed() => {
+                self.stop_layout_observation()?;
+            }
             InputEvent::DeviceAdded(_)
             | InputEvent::DeviceRemoved { .. }
-            | InputEvent::PhysicalAxis { .. }
-            | InputEvent::PhysicalButton { .. } => {
+            | InputEvent::Observed { .. } => {
                 if let InputEvent::DeviceAdded(d) = &ev {
                     eprintln!(
                         "wDeck input attached ({} buttons, {} axes)",
@@ -1851,6 +1861,9 @@ impl Core {
             Some(role)
         };
         if let Some(page) = page {
+            if self.pages.layout_host() == Some(page) {
+                self.stop_layout_observation()?;
+            }
             self.revoke_device_view(page);
         }
         eprintln!("wDeck: lost {role:?} UI");

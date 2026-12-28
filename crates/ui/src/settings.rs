@@ -255,8 +255,10 @@ impl Categories {
         }
         // A response for an intermediate stop must not steal a later
         // selection. Drop a pending destination if its capability disappeared.
-        if self.selected == settings.active || self.rail.page.field(self.selected.id()).is_none() {
+        if self.selected == settings.active {
             self.preview = None;
+        } else if self.rail.page.field(self.selected.id()).is_none() {
+            self.cancel_preview();
         }
         let reset = self.preview.is_none() && self.selected != settings.active;
         if reset {
@@ -265,6 +267,15 @@ impl Categories {
         if changed || reset {
             self.rail.locate(self.selected.id());
         }
+    }
+
+    fn cancel_preview(&mut self) -> bool {
+        if self.preview.take().is_none() {
+            return false;
+        }
+        // Entering a preview never authorizes the previously confirmed sheet.
+        self.focused = true;
+        true
     }
 
     fn destination<'a>(
@@ -287,7 +298,7 @@ impl Context {
         let Some(cats) = &mut self.categories else {
             return;
         };
-        if cats.preview.take().is_some() {
+        if cats.cancel_preview() {
             if let Some(settings) = self.remote.as_ref().and_then(|p| p.page.settings.as_ref()) {
                 cats.refresh(settings);
             }
@@ -408,10 +419,18 @@ impl Context {
                 }
                 self.choose_category(false);
             }
-            Action::Nav(Nav::A) if cats.focused => {
+            Action::Nav(Nav::A | Nav::Right) if cats.focused => {
                 cats.focused = false;
             }
-            Action::Nav(Nav::B) if !cats.focused && self.adjusting.is_none() => {
+            Action::Nav(Nav::B | Nav::Left) if !cats.focused && self.adjusting.is_none() => {
+                // As in the sidebar, adjacent cells take priority. Never move
+                // the old sheet's cursor underneath a pending visual preview.
+                if matches!(event, Action::Nav(Nav::Left))
+                    && cats.preview.is_none()
+                    && self.remote.as_mut().is_some_and(|p| p.step(Nav::Left))
+                {
+                    return true;
+                }
                 cats.focused = true;
                 cats.rail.locate(cats.selected.id());
             }
@@ -508,8 +527,10 @@ mod tests {
         assert_eq!(cats.destination(&expanded).unwrap().0, Developer);
         cats.selected = Developer;
         cats.preview = Some(Panel::default());
+        cats.focused = false;
         cats.refresh(&standard);
         assert!(cats.preview.is_none());
+        assert!(cats.focused);
         assert_eq!(cats.selected, Appearance);
         assert_eq!(cats.rail.index, 6);
         cats.refresh(&menu(Audio, &[Input, Audio, Network]));

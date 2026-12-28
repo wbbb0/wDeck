@@ -113,7 +113,7 @@ def switch(name, shortcut):
 
 def enter_settings():
     updates = wait("更新中心")
-    origin = switch("主页", "Escape")
+    origin = switch("主页", "ctrl+alt+h")
     assert updates.pid != origin.pid and updates.window != origin.window
     assert not clients("系统设置"), "Settings started before an explicit request"
     system_tile("updates", "settings")
@@ -185,9 +185,15 @@ def shared_quiet(settings):
     expect(False)
 
 
+def assert_retired(name, pid):
+    until = time.monotonic() + 5
+    while Path(f"/proc/{pid}").exists() and time.monotonic() < until:
+        time.sleep(.04)
+    assert not Path(f"/proc/{pid}").exists() and not clients(name), (name, pid)
+
+
 def recover_settings(origin, settings):
-    # Leave only Settings in the grid. Layouts and Updates have their own
-    # persistent cards after root B, just like Settings.
+    # These hosts were covered using Home. Only root Back retires a host.
     assert wait("主页") == origin
     for name in ("按键布局", "更新中心"):
         (client,) = clients(name)
@@ -212,6 +218,7 @@ def recover_settings(origin, settings):
     replacement = switch("系统设置", "Return")
     assert replacement.pid != settings.pid
     assert switch("主页", "Escape") == origin
+    assert_retired("系统设置", replacement.pid)
     print("Settings process isolation, card retirement, recovery and root B passed")
 
 
@@ -399,7 +406,8 @@ def update_center():
     assert not (home/".config/wdeck/proxy.json").exists()
     key("Escape", "Escape")
     assert switch("主页", "Escape") == origin
-    assert switch("更新中心", "Return") == updates, "ordinary Back must retain the Updates host"
+    assert_retired("更新中心", updates.pid)
+    assert switch("更新中心", "Return").pid != updates.pid
     stop()
     print("Update navigation, offline check, notifications and schedule passed")
 
@@ -418,7 +426,7 @@ def preferences():
     time.sleep(.35)
     key("e", "e", "Return")
     layouts_host = wait("按键布局")
-    switch("主页", "Escape")
+    switch("主页", "ctrl+alt+h")
     key("Right", "Return")
     origin, settings_host = enter_settings()
     key("Return", "Down", "Down", "Return")
@@ -487,10 +495,7 @@ def importer_lifetime():
         handoff("导入游戏","import:idle","Return")
         pid=focused_pid()
         handoff("主页","home","Escape")
-        until=time.monotonic()+4
-        while Path(f"/proc/{pid}").exists() and time.monotonic()<until:
-            time.sleep(.05)
-        assert not Path(f"/proc/{pid}").exists(), "unused Import client still alive"
+        assert_retired("导入游戏", pid)
     stop()
     print("Repeated last-draft close and on-demand Import restart passed")
 
@@ -505,14 +510,12 @@ def execute():
     layouts_pid = focused_pid()
     assert layouts_pid != home_pid, "Layouts opened inside Home"
     snap("02-layouts")
-    key("Escape")
-    wait("主页")
-    assert focused_pid() == home_pid
-    key("Return")
-    wait("按键布局")
-    assert focused_pid() == layouts_pid, "hot entry created a second Layouts host"
-    key("Escape")
-    wait("主页")
+    assert switch("主页", "ctrl+alt+h").pid == home_pid
+    assert switch("按键布局", "Return").pid == layouts_pid
+    assert switch("主页", "Escape").pid == home_pid
+    assert_retired("按键布局", layouts_pid)
+    assert switch("按键布局", "Return").pid != layouts_pid
+    assert switch("主页", "ctrl+alt+h").pid == home_pid
     key("Right","Return");snap("03-update")
     origin, settings = enter_settings()
     snap("04-system")
@@ -521,7 +524,8 @@ def execute():
     key("Up", "Up", "Up", "Return");snap("05-theme")
     key("Right", "Return", "Down", "Down", "Right", "Return");snap("06-light")
     control_layout()
-    key("Escape","Escape","Escape")
+    key("Escape","Escape")
+    assert switch("主页", "ctrl+alt+h") == origin
     recover_settings(origin, settings)
     system_tile("settings", "files")
     key("Return");wait("文件管理")

@@ -246,6 +246,9 @@ impl Core {
 
 #[derive(Default)]
 pub(super) struct Browser {
+    // The location survives a failed read. Only rows grant authority to
+    // enter or select an item, including the explicit current-directory row.
+    location: Location,
     rows: Option<Rows>,
     cursor: usize,
     history: Vec<(Location, usize)>,
@@ -257,10 +260,11 @@ impl Browser {
     pub(super) fn picker(&self, ticket: PatchTicket, name: &str, mode: PatchMode) -> PatchPicker {
         let rows = self.rows.as_ref();
         let total = rows.map_or(0, |r| r.total);
-        let subtitle = rows.filter(|r| !r.path.as_os_str().is_empty()).map_or_else(
-            || name.to_owned(),
-            |r| format!("{name} · {}", r.path.display()),
-        );
+        let subtitle = if self.location.path.as_os_str().is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name} · {}", self.location.path.display())
+        };
         PatchPicker {
             ticket,
             title: if mode == PatchMode::Target {
@@ -294,16 +298,6 @@ impl Browser {
             },
         }
     }
-
-    fn location(&self) -> Location {
-        self.rows
-            .as_ref()
-            .map(|r| Location {
-                path: r.path.clone(),
-                check: r.current.clone(),
-            })
-            .unwrap_or_default()
-    }
 }
 
 impl Draft {
@@ -329,6 +323,11 @@ impl Draft {
         self.error.clear();
         let ticket = self.ticket;
         let browser = self.browser();
+        // Pagination sends no check to allow the worker to reuse its snapshot.
+        // Retain the verified current directory for an explicit fresh read.
+        if location.check.is_some() || browser.location.path != location.path {
+            browser.location = location.clone();
+        }
         browser.rows = None;
         browser.cursor = cursor;
         browser.pending = Some(ticket);
@@ -357,6 +356,20 @@ impl Draft {
 
     fn browse_action(&mut self, core: &mut Core, action: PatchAction) -> Result<Next> {
         let browser = self.browser();
+        if let PatchAction::Hidden(value) = action {
+            if browser.pending.is_some() {
+                return Ok(Next::Ignore);
+            }
+            let cursor = if browser.hidden == value {
+                browser.cursor
+            } else {
+                0
+            };
+            browser.hidden = value;
+            let location = browser.location.clone();
+            self.ticket.step += 1;
+            return self.list(core, location, cursor);
+        }
         let Some(rows) = browser.rows.as_ref() else {
             return Ok(Next::Ignore);
         };
@@ -369,7 +382,7 @@ impl Draft {
                 if matches!(action, PatchAction::Open(_)) && entry.row.directory {
                     ensure!(browser.history.len() < 128, "目录层级过深");
                     let next = entry.location.clone();
-                    browser.history.push((browser.location(), i));
+                    browser.history.push((browser.location.clone(), i));
                     return self.list(core, next, 0);
                 }
                 if !entry.row.selectable {
@@ -385,12 +398,6 @@ impl Draft {
                     check: None,
                 };
                 return self.list(core, location, cursor);
-            }
-            PatchAction::Hidden(value) => {
-                browser.hidden = value;
-                let location = browser.location();
-                self.ticket.step += 1;
-                return self.list(core, location, 0);
             }
             _ => return Ok(Next::Ignore),
         };
@@ -436,6 +443,8 @@ impl Core {
             let browser = d.browser();
             browser.pending = None;
             let rows = result?;
+            ensure!(rows.path == browser.location.path, "目录已变化，请重新选择");
+            browser.location.check = rows.current.clone();
             browser.cursor = browser.cursor.min(rows.total.saturating_sub(1));
             browser.rows = Some(rows);
             Ok(Next::Show)

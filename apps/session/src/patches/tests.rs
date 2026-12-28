@@ -219,3 +219,83 @@ fn storage_actor_patch_game_entry_retires_its_root_and_revokes_old_passwords() -
     assert!(core.management_cards().next().is_none());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires isolated Xvfb and built Home"]
+fn storage_actor_patch_failed_page_retries_the_bound_directory_and_cursor() -> Result<()> {
+    fn settle(core: &mut Core) -> Result<()> {
+        while core.patch_picker.reading() {
+            let reply = core
+                .patch_picker
+                .reports
+                .recv_timeout(Duration::from_secs(5))?;
+            core.patch_query_result(reply)?;
+        }
+        Ok(())
+    }
+    fn picker(core: &Core) -> &PatchPicker {
+        core.game_permit_for_test().patch.as_deref().unwrap()
+    }
+    fn fail_page(core: &mut Core, cursor: usize) -> Result<PatchTicket> {
+        let ticket = picker(core).ticket;
+        core.patch_action(ticket, PatchAction::Page(cursor))?;
+        core.patch_rows_ready(ticket, Err(anyhow::anyhow!("临时读取失败")))?;
+        let failed = picker(core).ticket;
+        assert_eq!(picker(core).note, "临时读取失败");
+        core.patch_action(failed, PatchAction::Current)?;
+        core.patch_action(failed, PatchAction::Open(0))?;
+        assert_eq!(picker(core).ticket, failed);
+        Ok(failed)
+    }
+
+    ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    let tmp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(pages::fixture_paths(tmp.path())?, false, tx, updates)?;
+    let install = game(&mut core)?;
+    activate(&mut core, Role::Home, Role::Home.task())?;
+    core.game_action(&install.to_string(), GameAction::Patch)?;
+    present_actor(&mut core, GAME)?;
+    let path = tmp.path().join("Existing");
+    fs::create_dir(&path)?;
+    for i in 0..120 {
+        fs::create_dir(path.join(format!("Folder{i:03}")))?;
+    }
+    core.with_patch(install, |core, draft| {
+        draft.step(Screen::Source);
+        draft.list(
+            core,
+            Location {
+                path: path.clone(),
+                check: None,
+            },
+            0,
+        )
+    })?;
+    settle(&mut core)?;
+    assert_eq!(picker(&core).total, 120);
+    let failed = fail_page(&mut core, 119)?;
+    core.patch_action(failed, PatchAction::Hidden(false))?;
+    assert_ne!(picker(&core).ticket, failed);
+    settle(&mut core)?;
+    let page = picker(&core);
+    assert_eq!((page.total, page.cursor), (120, 119));
+    assert!(page.start > 0 && page.subtitle.ends_with("Existing"));
+
+    // A retry must not grant selection on an unverified replacement with
+    // the same path, even though a page turn can use the cached snapshot.
+    let failed = fail_page(&mut core, 0)?;
+    fs::rename(&path, tmp.path().join("Previous"))?;
+    fs::create_dir(&path)?;
+    fs::create_dir(path.join("Replacement"))?;
+    core.patch_action(failed, PatchAction::Hidden(false))?;
+    settle(&mut core)?;
+    let page = picker(&core);
+    assert!(page.subtitle.ends_with("Existing"));
+    assert!(page.note.contains("变化") || page.note.contains("改变"));
+    assert!(
+        matches!(&page.content, PatchContent::Rows { rows, current: false, .. } if rows.is_empty())
+    );
+    Ok(())
+}

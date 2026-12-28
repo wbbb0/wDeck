@@ -243,18 +243,10 @@ fn sidebar_actor_launch_dispatches_once_after_the_planned_home_commit() -> Resul
     core.focus.current = Some(home.clone());
     core.focus.confirmed = true;
     core.game_action(&id, GameAction::Play)?;
-    let (role, task, ..) = core.waiting.take().context("cold layout request")?;
-    assert_eq!(role, LAYOUTS);
-    let scene = Scene {
-        base: Target::ui(role, 2, task.clone()),
-        layer: None,
-    };
-    core.focus.target = Some(scene.clone());
-    core.focus.phase = focus::Phase::Present;
-    core.present_management(role, &task)?;
-    core.focus.phase = focus::Phase::Verify;
-    let generation = core.focus.compositor;
-    let committed = core.focus.commit(generation).context("layout commit")?;
+    let role = LAYOUTS;
+    let task = present_actor(&mut core, role)?;
+    let committed = core.focus.current.clone().context("layout commit")?;
+    assert_eq!(committed.base.task, task);
     core.activated(committed)?;
     let revision = core.pages.permits[&role].wire.revision;
     core.field(role, revision, "layout.launch", String::new())?;

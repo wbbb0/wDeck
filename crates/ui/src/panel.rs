@@ -1245,7 +1245,7 @@ mod tests {
         // Simulate a malformed wire field without violating the action
         // builder's precondition. Footer placement cannot grant persistence.
         let mut malformed = secret.clone();
-        malformed.footer = Field::new("action", "").footer(Nav::Y, Emphasis::Primary).footer;
+        malformed.footer = Field::new("action", "").action().footer(Nav::Y, Emphasis::Primary).footer;
         page.fields.push(malformed);
         assert!(!Panel::new(page).can_park());
         let mut page = plain;

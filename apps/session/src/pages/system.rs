@@ -764,7 +764,7 @@ impl Core {
         self.update_quick()
     }
 
-    fn execute(&mut self, role: Role, key: &str) -> Result<()> {
+    pub(super) fn execute(&mut self, role: Role, key: &str) -> Result<()> {
         if self.control.leaving.is_some() {
             return Ok(());
         }

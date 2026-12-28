@@ -1,6 +1,6 @@
 //! Signed release selection is separate from the vendor system updater.
 //! All I/O runs off the event loop. Only this session can approve the last step.
-use super::{route, Request, Schedule, Scope};
+use super::{route, Progress, Request, Schedule, Scope};
 use crate::{db, update_guard, Paths};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use serde::{Deserialize, Serialize};
@@ -339,7 +339,7 @@ impl Job {
                         let _ = self.tx.try_send(Reply::Progress(bytes));
                     }
                     Message::Verifying if !committed => {
-                        let _ = self.tx.try_send(Reply::Verifying);
+                        self.tx.send(Reply::Verifying).map_err(|_| CANCELLED)?;
                     }
                     Message::Ready { proof } if !committed => {
                         self.ready(&proof, start)?;
@@ -397,7 +397,7 @@ pub(crate) struct Frontend {
     installation: Option<Installation>,
     task: Option<Task>,
     pub status: Option<Status>,
-    pub progress: String,
+    pub progress: Progress,
     pub generation: u64,
     pub message: String,
     pub checked: bool,
@@ -407,7 +407,6 @@ pub(crate) struct Frontend {
 pub(super) struct Changed {
     pub message: Option<String>,
     pub checked: bool,
-    pub progress_only: bool,
 }
 impl Frontend {
     pub fn attach(&mut self, paths: &Paths, writable: bool, last: i64) {
@@ -422,6 +421,12 @@ impl Frontend {
     }
     pub fn busy(&self) -> bool {
         self.task.is_some()
+    }
+
+    pub fn checking(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|t| t.request == Action::Check || t.check_after_inspect)
     }
 
     pub fn cancellable(&self) -> bool {
@@ -552,7 +557,6 @@ impl Frontend {
             Err(crossbeam_channel::TryRecvError::Disconnected) => Reply::complete(Err(ERROR), None),
         };
         let mut effect = Changed {
-            progress_only: matches!(reply, Reply::Progress(_) | Reply::Verifying),
             message: None,
             checked: false,
         };
@@ -560,15 +564,10 @@ impl Frontend {
             Reply::Progress(_) | Reply::Verifying if task.cancel.load(Ordering::Acquire) => {}
             Reply::Progress(bytes) => {
                 if let Some(n) = task.proposal.as_ref().and_then(|p| p.bytes) {
-                    self.progress = format!(
-                        "正在下载 · {}% · {} / {} MiB",
-                        bytes.saturating_mul(100) / n,
-                        bytes / 1048576,
-                        n.div_ceil(1048576)
-                    );
+                    self.progress = Progress::measured("正在下载", bytes, n);
                 }
             }
-            Reply::Verifying => self.progress = "正在校验安装包".into(),
+            Reply::Verifying => self.progress = "正在校验并安装".into(),
             Reply::Ready(permit) => {
                 let grant = allow
                     && task.proposal.is_some()
@@ -583,7 +582,7 @@ impl Frontend {
             Reply::Complete(outcome) => {
                 let Outcome { result, local } = *outcome;
                 let task = self.task.take().unwrap();
-                self.progress.clear();
+                self.progress = Progress::default();
                 let previous = self.status.as_ref().and_then(|s| s.candidate.clone());
                 if task.request == Action::Check {
                     self.checked = true;
@@ -599,6 +598,10 @@ impl Frontend {
                         }
                         if task.proposal.is_some() {
                             effect.message = Some(self.message.clone());
+                        }
+                        if task.request == Action::Install && reason == CHANGED && !task.committing
+                        {
+                            self.request(Request::Check);
                         }
                     }
                     Ok(status) => {

@@ -524,7 +524,7 @@ impl Core {
             }
             if matches!(
                 self.pages.view(r),
-                Some(View::Updates(updater::Screen::Hub))
+                Some(View::Updates(updater::Screen::Advanced))
             ) && !self.pages.device.contains_key(&r)
                 && self.focus.active().is_some_and(|v| v.role == Some(r))
             {

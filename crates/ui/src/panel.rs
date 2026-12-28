@@ -714,8 +714,9 @@ fn image_line(f: &Field, cache: &mut Cache, image_size: Size) -> Line {
             }
             "range"
         }
+        Control::Progress { total: 0, .. } => "indeterminate",
         Control::Progress { done, total } => {
-            out.fraction = (*done as f32 / (*total).max(1) as f32).min(1.);
+            out.fraction = (*done as f32 / *total as f32).min(1.);
             "progress"
         }
         Control::Image(file) => {
@@ -735,6 +736,21 @@ fn image_line(f: &Field, cache: &mut Cache, image_size: Size) -> Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_without_a_total_uses_an_activity_meter() {
+        let mut cache = Cache::new();
+        let mut field = Field::new("installing", "正在安装");
+        field.control = Control::Progress { done: 0, total: 0 };
+        let activity = image_line(&field, &mut cache, Size::Icon);
+        assert_eq!(activity.kind.as_str(), "indeterminate");
+        assert!(activity.value.is_empty());
+
+        field.control = Control::Progress { done: 3, total: 4 };
+        let measured = image_line(&field, &mut cache, Size::Icon);
+        assert_eq!(measured.kind.as_str(), "progress");
+        assert_eq!(measured.fraction, 0.75);
+    }
     fn side(key: &str, nav: Nav, tone: Emphasis) -> Field {
         Field::new(key, key).action().footer(nav, tone)
     }

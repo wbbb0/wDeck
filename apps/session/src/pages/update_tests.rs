@@ -56,6 +56,7 @@ fn banana_actor_prepares_in_background_and_switches_only_when_idle() -> Result<(
     let ticket = core.runner_ticket(&record)?.unwrap();
     core.push(HOME, View::Updates(Screen::Hub))?;
     press(&mut core, "updates.banana")?;
+    press(&mut core, "banana.advanced")?;
     press(&mut core, "banana.rollback")?;
     let stale = page(&core).revision;
     press(&mut core, "cancel")?;
@@ -74,6 +75,7 @@ fn banana_actor_prepares_in_background_and_switches_only_when_idle() -> Result<(
     press(&mut core, "banana.cancel")?;
     wait(&mut core, false)?;
     assert_eq!(core.updater.banana.current().unwrap().tag, "build-2");
+    press(&mut core, "banana.advanced")?;
     press(&mut core, "banana.rollback")?;
     press(&mut core, "yes")?;
     wait(&mut core, true)?;
@@ -108,21 +110,22 @@ fn finish(core: &mut Core) -> Result<()> {
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
 fn ally_update_center_routes_only_supported_sources() -> Result<()> {
-    ensure!(
-        enabled("WD_ISOLATED") && !crate::update_guard::armada_supported(),
-        "isolated Ally checks only"
-    );
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
     let temp = tempfile::tempdir()?;
     let paths = fixture_paths(temp.path())?;
     let (tx, _signals) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
     let mut core = Core::create(paths, false, tx, updates)?;
+    // Exercise the Ally source configuration without requiring actual Ally DMI.
+    core.updater = updater::Center::without_armada_fixture(&core.db);
     core.push(HOME, View::Updates(Screen::Hub))?;
     let hub = page(&core);
     assert!(hub.field("armada").is_none());
     assert!(hub.field("client").is_some());
     assert!(hub.field("version.wdeck").is_some());
-    assert!(hub.field("online").is_some());
+    assert_eq!(hub.fields.first().unwrap().key, "online");
+    assert!(hub.field("updates.games").is_none());
+    assert!(hub.field("updates.diagnostics").is_none());
     core.update_field(HOME, &Screen::Hub, "armada", "")?;
     assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Hub)));
     core.update_task(true)?;
@@ -130,8 +133,8 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
 
     core.push(HOME, View::Updates(Screen::Armada))?;
     assert_eq!(page(&core).note, "系统更新由当前发行版管理");
-    assert!(page(&core).field("reboot").is_none());
-    core.update_field(HOME, &Screen::Armada, "reboot", "")?;
+    assert!(page(&core).field("armada.reboot").is_none());
+    core.update_field(HOME, &Screen::Armada, "armada.reboot", "")?;
     assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Armada)));
     core.pop(HOME)?;
     press(&mut core, "client")?;
@@ -139,6 +142,107 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
     core.pop(HOME)?;
     press(&mut core, "version.wdeck")?;
     assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Frontend)));
+    core.pop(HOME)?;
+    press(&mut core, "advanced")?;
+    assert!(page(&core).field("updates.games").is_some());
+    assert!(page(&core).field("updates.diagnostics").is_some());
+    core.pop(HOME)?;
+
+    use wdeck_launcher::steam_update::Phase;
+    for (phase, label, done, total) in [
+        (Phase::Downloading(None), "正在下载", 0, 0),
+        (Phase::Downloading(Some(27)), "正在下载", 27, 100),
+        (Phase::Installing, "正在安装", 0, 0),
+        (Phase::Verifying, "正在校验安装", 0, 0),
+    ] {
+        core.updater.phase = Some(phase);
+        core.render_page(HOME)?;
+        let meter = page(&core).field("steam.progress").unwrap();
+        assert_eq!(meter.label, label);
+        assert_eq!(meter.control, Control::Progress { done, total });
+        assert_eq!(
+            meter.value,
+            if total == 0 {
+                String::new()
+            } else {
+                format!("{done}%")
+            }
+        );
+        assert!(!page(&core).accepts(page(&core).revision, &meter.key, ""));
+        assert!(page(&core).field("steam.update").is_none());
+    }
+    press(&mut core, "client")?;
+    assert!(page(&core).field("steam.progress").is_some());
+    core.updater.phase = Some(Phase::Ready);
+    core.pop(HOME)?;
+    assert!(page(&core).field("steam.progress").is_none());
+    assert!(page(&core).field("steam.restart").is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED") && crate::update_guard::armada_supported());
+    use wdeck_device::armada::{Job, Local};
+    let temp = tempfile::tempdir()?;
+    let paths = fixture_paths(temp.path())?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(paths, false, tx, updates)?;
+    core.push(HOME, View::Updates(Screen::Hub))?;
+    let limit = Instant::now() + Duration::from_secs(10);
+    while core.updater.system.busy() {
+        ensure!(
+            Instant::now() < limit,
+            "local Armada inspection did not finish"
+        );
+        core.update_tick()?;
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    core.updater.job = Some(Job {
+        id: "fixture".into(),
+        action: "install".into(),
+        state: "running".into(),
+        progress: Some(72),
+        error: None,
+    });
+    core.render_page(HOME)?;
+    let meter = page(&core).field("armada.progress").unwrap();
+    assert_eq!(meter.label, "正在下载并安装");
+    assert_eq!(meter.value, "72%");
+    assert!(page(&core).field("armada.reboot").is_none());
+
+    core.updater.job.as_mut().unwrap().state = "done".into();
+    core.updater.writable = true;
+    core.updater.system.local = Some(Local {
+        current: "版本 A".into(),
+        digest: "boot-A".into(),
+        channel: "stable".into(),
+        previous: None,
+        previous_checksum: None,
+        pending: Some("版本 B".into()),
+        pending_digest: Some("boot-B".into()),
+        rollback: false,
+        channels: vec!["stable".into()],
+        repository: "fixture".into(),
+        helper: true,
+    });
+    core.render_page(HOME)?;
+    assert!(page(&core).field("armada.progress").is_none());
+    press(&mut core, "armada.reboot")?;
+    let stale = page(&core).revision;
+    assert!(page(&core).field("yes").is_some());
+    core.updater.system.local.as_mut().unwrap().pending = Some("版本 C".into());
+    core.render_page(HOME)?;
+    assert!(page(&core).field("yes").is_none());
+    core.field(HOME, stale, "yes", String::new())?;
+    assert!(core.control.leaving.is_none());
+    press(&mut core, "cancel")?;
+    assert_eq!(
+        page(&core).field("armada.reboot").unwrap().detail,
+        "重启后使用 版本 C"
+    );
     Ok(())
 }
 
@@ -176,27 +280,21 @@ fn frontend_actor_bridge() -> Result<()> {
         "{}",
         page(&core).note
     );
-    assert!(
-        page(&core).field("frontend.channel").is_some(),
-        "{}",
-        page(&core).note
-    );
-    press(&mut core, "online")?;
-    finish(&mut core)?;
+    press(&mut core, "frontend.advanced")?;
+    assert!(page(&core).field("frontend.channel").is_some());
+    core.pop(HOME)?;
+    let install = page(&core).revision;
     press(&mut core, "frontend.install")?;
-    assert_eq!(page(&core).id, "updates.confirm");
-    assert_eq!(page(&core).fields.first().unwrap().key, "cancel");
-    let stale = page(&core).revision;
-    press(&mut core, "cancel")?;
-    core.field(HOME, stale, "yes", String::new())?;
-    assert!(!core.updater.frontend.busy());
-    press(&mut core, "frontend.install")?;
-    press(&mut core, "yes")?;
     assert!(core.updater.prevent_sleep() && core.busy());
+    core.field(HOME, install, "frontend.install", String::new())?;
+    assert!(page(&core).field("frontend.install").is_none());
     core.open_full_steam_library()?;
     assert!(!core.pending_launch.contains_key("steam"));
     let cancel = page(&core).revision;
-    core.updater.frontend.progress = "正在下载 · 42%".into();
+    core.updater.frontend.progress = updater::Progress {
+        label: "正在下载".into(),
+        units: Some((42, 100)),
+    };
     core.render_page(HOME)?;
     assert_eq!(page(&core).revision, cancel);
     press(&mut core, "frontend.cancel")?;
@@ -205,17 +303,32 @@ fn frontend_actor_bridge() -> Result<()> {
     assert!(page(&core).field("frontend.install").is_none());
     press(&mut core, "online")?;
     finish(&mut core)?;
+    core.pop(HOME)?;
+    core.push(HOME, View::Updates(Screen::Hub))?;
     press(&mut core, "frontend.install")?;
-    press(&mut core, "yes")?;
+    assert!(page(&core).field("frontend.progress").is_some());
+    press(&mut core, "version.wdeck")?;
     core.field(HOME, cancel, "frontend.cancel", String::new())?;
     assert!(core.updater.frontend.cancellable());
+    core.pop(HOME)?;
     finish(&mut core)?;
     assert!(
         selected.canonicalize()?.ends_with("fixture-b"),
         "{}",
         page(&core).note
     );
+    assert!(page(&core).field("frontend.progress").is_none());
+    assert_eq!(
+        page(&core).field("frontend.selected").unwrap().label,
+        "下次启动 wDeck 生效"
+    );
+    press(&mut core, "frontend.reboot")?;
+    assert_eq!(page(&core).id, "confirm.restart");
+    assert_eq!(page(&core).fields.first().unwrap().key, "cancel");
+    press(&mut core, "cancel")?;
+    press(&mut core, "version.wdeck")?;
     assert!(page(&core).field("online").is_none());
+    press(&mut core, "frontend.advanced")?;
     press(&mut core, "frontend.rollback")?;
     press(&mut core, "yes")?;
     finish(&mut core)?;
@@ -224,7 +337,6 @@ fn frontend_actor_bridge() -> Result<()> {
     press(&mut core, "online")?;
     finish(&mut core)?;
     press(&mut core, "frontend.install")?;
-    press(&mut core, "yes")?;
     finish(&mut core)?;
     core.pop(HOME)?;
     paths.bin = root.join("releases/fixture-b/bin");
@@ -237,6 +349,7 @@ fn frontend_actor_bridge() -> Result<()> {
     press(&mut core, "online")?;
     finish(&mut core)?;
     assert!(page(&core).note.contains("更新源"), "{}", page(&core).note);
+    press(&mut core, "frontend.advanced")?;
     press(&mut core, "frontend.rollback")?;
     press(&mut core, "yes")?;
     finish(&mut core)?;

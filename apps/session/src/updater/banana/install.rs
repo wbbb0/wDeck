@@ -372,11 +372,11 @@ pub(super) fn switch(
             image.as_file_mut(),
         )?;
         let image = image.into_temp_path();
-        job.progress("已校验 SHA-256，正在隔离解包");
+        job.stage("正在安装 · 已校验下载，开始解包");
         extract(job, &image, stage.path())?;
         image.close().map_err(|_| STORAGE)?;
         job::private(stage.path(), "tools")?;
-        job.progress("正在核验架构、宿主与依赖");
+        job.progress("正在安装 · 核验架构、宿主与依赖");
         let build = probe(job, stage.path(), proposal.target.clone(), slot)?;
         if let Some(active) = old.active.as_ref().filter(|_| !proposal.repair) {
             tools::inherit(job, &active.root(data).join("tools"), stage.path(), &build)?;

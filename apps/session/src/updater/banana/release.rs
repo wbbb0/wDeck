@@ -204,6 +204,8 @@ pub(super) fn download(
     let mut status = Vec::new();
     let mut total = 0;
     let mut shown = 0;
+    let progress = |done| crate::updater::Progress::measured("正在下载", done, expected.bytes);
+    job.stage(progress(0));
     job.run(
         &mut cmd,
         1205,
@@ -217,7 +219,7 @@ pub(super) fn download(
             total += n as u64;
             let percent = total * 100 / expected.bytes;
             if percent != shown {
-                job.progress(format!("正在下载 · {percent}%"));
+                job.progress(progress(total));
                 shown = percent;
             }
             Ok(())

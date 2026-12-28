@@ -25,9 +25,44 @@ pub(super) enum Screen {
     BananaInstall(Box<banana::Proposal>),
     BananaPrepare(Box<banana::Prepare>),
     PrepareFrontend(frontend::Proposal),
+    Advanced,
+    ArmadaAdvanced,
+    FrontendAdvanced,
+    BananaAdvanced,
     Preferences,
     Confirm(Box<Proposal>),
-    OpenSteam(bool),
+    RestartSteam,
+    Reboot(Reboot),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Reboot {
+    Armada(Box<os::Local>),
+    Frontend(String),
+}
+
+#[derive(Default)]
+pub(super) struct Progress {
+    pub label: String,
+    pub units: Option<(u64, u64)>,
+}
+
+impl<T: Into<String>> From<T> for Progress {
+    fn from(label: T) -> Self {
+        Self {
+            label: label.into(),
+            units: None,
+        }
+    }
+}
+
+impl Progress {
+    fn measured(label: &str, done: u64, total: u64) -> Self {
+        Self {
+            label: label.into(),
+            units: Some((done, total)),
+        }
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Proposal {
@@ -203,39 +238,62 @@ fn system_key(l: &os::Local) -> String {
         l.repository, l.digest, l.channel, l.pending, l.pending_digest, l.rollback
     )
 }
-fn probe<L, T>(
-    local: Result<L, String>,
-    scope: Scope,
+fn probe<L: PartialEq, T>(
+    local: impl Fn() -> Result<L, String>,
+    network: impl Fn() -> Result<NetworkRoute, String>,
     source: impl Fn(&L) -> String,
     req: Request,
-    check: impl FnOnce(&L, &NetworkRoute) -> Result<T, String>,
+    check: impl Fn(&L, &NetworkRoute) -> Result<T, String>,
 ) -> Report<L, T> {
-    let local = match local {
-        Ok(v) => v,
-        Err(e) => {
-            return Report {
-                local: None,
-                key: String::new(),
-                online: Err(e),
+    let mut retried = false;
+    loop {
+        let current = match local() {
+            Ok(value) => value,
+            Err(error) => {
+                return Report {
+                    local: None,
+                    key: String::new(),
+                    online: Err(error),
+                }
             }
-        }
-    };
-    let mut key = String::new();
-    let online = route(scope).and_then(|r| {
-        key = identity(&source(&local), &r);
+        };
+        let route = match network() {
+            Ok(value) => value,
+            Err(error) => {
+                return Report {
+                    local: Some(current),
+                    key: String::new(),
+                    online: Err(error),
+                }
+            }
+        };
+        let key = identity(&source(&current), &route);
         if req == Request::Local {
-            return Ok(None);
+            return Report {
+                local: Some(current),
+                key,
+                online: Ok(None),
+            };
         }
-        let result = check(&local, &r)?;
-        if route(scope)? != r {
-            return Err("代理已更改，请重新检查".into());
+        let result = check(&current, &route);
+        let live = local();
+        if live.as_ref() == Ok(&current) && network().as_ref() == Ok(&route) {
+            return Report {
+                local: Some(current),
+                key,
+                online: result.map(Some),
+            };
         }
-        Ok(Some(result))
-    });
-    Report {
-        local: Some(local),
-        key,
-        online,
+        // Only repeat a read-only check once if its source changed while it
+        // was in flight. The new versions and route must still agree after it.
+        if retried {
+            return Report {
+                local: live.ok(),
+                key: String::new(),
+                online: Err("版本、通道或代理正在变化，请稍后检查".into()),
+            };
+        }
+        retried = true;
     }
 }
 enum Reply {
@@ -436,16 +494,7 @@ impl Center {
                     "channel" => "正在切换通道".into(),
                     "rollback" => "正在准备回退".into(),
                     _ => j.progress.map_or("正在准备更新".into(), |p| {
-                        format!(
-                            "{} · {p}%",
-                            if p < 60 {
-                                "正在下载"
-                            } else if p < 80 {
-                                "正在导入"
-                            } else {
-                                "正在部署"
-                            }
-                        )
+                        format!("正在下载并安装 · {p}%")
                     }),
                 },
                 _ => "正在启动更新".into(),
@@ -453,21 +502,40 @@ impl Center {
         }
         None
     }
-    pub fn steam_status(&self) -> Option<String> {
+
+    pub fn system_progress(&self) -> Option<Progress> {
+        if self.active() && !self.submitting && self.job_error.is_empty() {
+            if let Some(job) = self
+                .job
+                .as_ref()
+                .filter(|j| j.state == "running" && j.action == "install")
+            {
+                return Some(job.progress.map_or_else(
+                    || "正在准备系统更新".into(),
+                    |n| Progress::measured("正在下载并安装", u64::from(n), 100),
+                ));
+            }
+        }
+        self.system_status()
+            .map(Progress::from)
+            .or_else(|| self.system.checking().then(|| "正在检查更新".into()))
+    }
+
+    pub fn steam_progress(&self) -> Option<Progress> {
         if self.restart.is_some() {
             return Some("正在重启 Steam".into());
         }
-        Some(match self.phase? {
-            Phase::Checking => "Steam 正在检查".into(),
-            Phase::Downloading(Some(n)) => format!("下载中 · {n}%"),
-            Phase::Downloading(None) => "下载中".into(),
-            Phase::Installing => "安装中".into(),
-            Phase::Verifying => "校验中".into(),
-            Phase::Restarting => "重启中".into(),
-            Phase::Pending => "等待重启 Steam".into(),
-            Phase::Failed => "客户端更新失败".into(),
-            Phase::Ready => return None,
-        })
+        match self.phase {
+            Some(Phase::Downloading(Some(n))) => {
+                Some(Progress::measured("正在下载", u64::from(n), 100))
+            }
+            Some(Phase::Downloading(None)) => Some("正在下载".into()),
+            Some(Phase::Installing) => Some("正在安装".into()),
+            Some(Phase::Verifying) => Some("正在校验安装".into()),
+            Some(Phase::Checking) => Some("Steam 正在检查更新".into()),
+            Some(Phase::Restarting) => Some("正在启动 Steam".into()),
+            _ => self.client.checking().then(|| "正在检查更新".into()),
+        }
     }
     pub fn os_probe(&mut self, req: Request) {
         if !self.armada || self.active() || !self.system.begin(req) {
@@ -476,17 +544,11 @@ impl Center {
         self.next_job = Some(Instant::now());
         if !self.spawn(move || {
             Reply::System(Box::new(probe(
-                os::local(),
-                Scope::Armada,
+                os::local,
+                || route(Scope::Armada),
                 system_key,
                 req,
-                |l, r| {
-                    let candidate = os::check(l, r)?;
-                    if os::local()? != *l {
-                        return Err("系统部署已变化，请重新检查".into());
-                    }
-                    Ok(candidate)
-                },
+                os::check,
             )))
         }) {
             self.system.pending = None;
@@ -497,20 +559,17 @@ impl Center {
         if !self.client.begin(req) {
             return;
         }
+        if req == Request::Check && self.phase == Some(Phase::Failed) {
+            self.phase = None;
+        }
         let home = home.to_owned();
         if !self.spawn(move || {
             Reply::Steam(probe(
-                steam::local(&home),
-                Scope::Steam,
+                || steam::local(&home),
+                || route(Scope::Steam),
                 |l| format!("{}|{}", l.channel, l.version),
                 req,
-                |l, r| {
-                    let version = steam::check(l, r)?;
-                    if steam::local(&home)? != *l {
-                        return Err("Steam 版本或通道已变化，请重新检查".into());
-                    }
-                    Ok(version)
-                },
+                steam::check,
             ))
         }) {
             self.client.pending = None;
@@ -711,16 +770,22 @@ impl Core {
         } else {
             Screen::Steam
         };
-        if let Some(View::Updates(current)) = self.pages.view(Role::Home) {
+        while let Some(View::Updates(current)) = self.pages.view(Role::Home) {
             if matches!(
                 current,
-                Screen::Confirm(_) | Screen::OpenSteam(_) | Screen::PrepareFrontend(_)
+                Screen::Confirm(_)
+                    | Screen::RestartSteam
+                    | Screen::Reboot(_)
+                    | Screen::PrepareFrontend(_)
+                    | Screen::BananaInstall(_)
+                    | Screen::BananaPrepare(_)
             ) {
                 return self.go("home");
             }
-            if current != Screen::Hub && current != target {
-                self.pop(Role::Home)?;
+            if current == Screen::Hub || current == target {
+                break;
             }
+            self.pop(Role::Home)?;
         }
         if self.pages.view(Role::Home).is_none() {
             self.push(Role::Home, View::Updates(Screen::Hub))?;
@@ -742,8 +807,7 @@ impl Core {
         let writing = self.updater.frontend.writing();
         while let Some(change) = self.updater.frontend.poll(allow) {
             *render |= match self.pages.view(Role::Home) {
-                Some(View::Updates(Screen::Frontend)) => true,
-                Some(View::Updates(Screen::Hub)) => !change.progress_only,
+                Some(View::Updates(Screen::Frontend | Screen::Hub)) => true,
                 _ => writing != self.updater.frontend.writing(),
             };
             if change.checked {
@@ -906,6 +970,10 @@ impl Core {
                         | Screen::Armada
                         | Screen::Frontend
                         | Screen::Banana(..)
+                        | Screen::ArmadaAdvanced
+                        | Screen::FrontendAdvanced
+                        | Screen::BananaAdvanced
+                        | Screen::Reboot(_)
                 ))
             )
         {

@@ -96,6 +96,7 @@ fn title_requires_both_correct_family_and_a_probed_host() {
         cancel: job.cancelled,
         permit: Some(permit),
         committed: false,
+        check_after_local: false,
     });
     assert_eq!(b.readiness(&record.install), Ready::Busy);
     b.cancel();

@@ -1,11 +1,30 @@
-//! Local Settings history. Session issues a fresh page and validates every
-//! field before an entry can receive input again.
-use wdeck_protocol::{SettingsMove as Move, SettingsNavigation, SettingsRoute as Route};
+//! Presentation history belongs to one instance. A return target is a hint
+//! to the service, never an operation or a reusable grant.
+use wdeck_protocol::{SettingsMove as Move, SettingsRoute};
+
+const MAX_DEPTH: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Route {
+    Settings(SettingsRoute),
+    Entry(u64),
+}
+
+impl Route {
+    fn parent(self) -> Option<Self> {
+        match self {
+            Self::Settings(route) => route.parent().map(Self::Settings),
+            Self::Entry(_) => None,
+        }
+    }
+}
 
 struct Candidate<S> {
-    plan: SettingsNavigation,
+    route: Route,
+    movement: Move,
     dirty: bool,
     source: S,
+    revision: u64,
     reused: Option<usize>,
 }
 
@@ -34,54 +53,40 @@ impl<S> History<S> {
     }
 
     pub(super) fn shown(&self) -> Option<Route> {
-        self.candidate
-            .as_ref()
-            .map(|candidate| candidate.plan.route)
-            .or(self.current)
+        self.candidate.as_ref().map(|candidate| candidate.route).or(self.current)
     }
 
     /// Borrow a parked target for rendering without moving the back stack.
     /// The frame gate forbids user navigation until this candidate settles.
-    pub(super) fn stage(&mut self, plan: SettingsNavigation, dirty: bool, source: S) -> Option<S>
+    pub(super) fn stage(
+        &mut self, route: Route, movement: Move, dirty: bool, source: S, revision: u64,
+    ) -> Option<S>
     where
         S: Default,
     {
-        let (dirty, source) = if let Some(previous) = self.candidate.take() {
+        let (dirty, source, revision) = if let Some(previous) = self.candidate.take() {
             if let Some(index) = previous.reused {
                 self.trail[index].1 = source;
             }
-            (previous.dirty, previous.source)
+            (previous.dirty, previous.source, previous.revision)
         } else {
-            (dirty, source)
+            (dirty, source, revision)
         };
-        let reused = self
-            .trail
-            .iter()
-            .rposition(|(route, _)| *route == plan.route);
-        self.candidate = Some(Candidate {
-            plan,
-            dirty,
-            source,
-            reused,
-        });
+        let reused = self.trail.iter().rposition(|(r, _)| *r == route);
+        self.candidate = Some(Candidate { route, movement, dirty, source, revision, reused });
         reused.map(|index| std::mem::take(&mut self.trail[index].1))
     }
 
-    pub(super) fn finish(&mut self, commit: bool, park: impl FnOnce() -> S) -> Option<S> {
-        let Candidate {
-            plan,
-            dirty,
-            source,
-            reused,
-        } = self.candidate.take()?;
+    pub(super) fn finish(&mut self, commit: bool, park: impl FnOnce() -> S) -> Option<(S, bool, u64)> {
+        let Candidate { route, movement, dirty, source, revision, reused } = self.candidate.take()?;
         if commit {
-            self.apply(plan.route, plan.movement, dirty, || source);
+            self.apply(route, movement, dirty, || source);
             return None;
         }
         if let Some(index) = reused {
             self.trail[index].1 = park();
         }
-        Some(source)
+        Some((source, dirty, revision))
     }
 
     pub(super) fn previous(&self) -> Option<Route> {
@@ -90,6 +95,14 @@ impl<S> History<S> {
         self.current
             .and_then(Route::parent)
             .or_else(|| self.trail.last().map(|(route, _)| *route))
+    }
+
+    pub(super) fn full(&self, route: Route, movement: Move, dirty: bool) -> bool {
+        self.current != Some(route)
+            && self.trail.len() + 1 >= MAX_DEPTH
+            && matches!(movement, Move::Open | Move::Push)
+            && !(movement == Move::Open && !dirty && self.temporary.is_some())
+            && !self.trail.iter().any(|(saved, _)| *saved == route)
     }
 
     pub(super) fn apply(
@@ -160,9 +173,44 @@ mod tests {
     use super::*;
     use wdeck_protocol::{SettingsCategory as Cat, SettingsDevice as Dev};
 
-    const DISPLAY: Route = Route::Device(Dev::Display);
-    const WIFI: Route = Route::Device(Dev::Wifi);
-    const NETWORK: Route = Route::Category(Cat::Network);
+    const DISPLAY: Route = Route::Settings(SettingsRoute::Device(Dev::Display));
+    const WIFI: Route = Route::Settings(SettingsRoute::Device(Dev::Wifi));
+    const NETWORK: Route = Route::Settings(SettingsRoute::Category(Cat::Network));
+
+    #[test]
+    fn distinct_entries_of_the_same_page_keep_their_own_selection() {
+        let mut stack = History::<&str>::default();
+        stack.apply(Route::Entry(1), Move::Replay, false, || unreachable!());
+        stack.apply(Route::Entry(2), Move::Push, true, || "first");
+        stack.apply(Route::Entry(3), Move::Push, true, || "second");
+        stack.apply(Route::Entry(3), Move::Replay, false, || unreachable!());
+        for (id, selected) in [(2, "second"), (1, "first")] {
+            let target = Route::Entry(id);
+            assert_eq!(stack.previous(), Some(target));
+            assert_eq!(
+                stack.apply(target, Move::Back, false, || unreachable!()),
+                Some(selected)
+            );
+        }
+        assert_eq!(stack.previous(), None);
+    }
+
+    #[test]
+    fn depth_budget_allows_reuse_without_evicting_a_draft() {
+        let mut stack = History::default();
+        for id in 1..=MAX_DEPTH as u64 {
+            assert!(!stack.full(Route::Entry(id), Move::Push, true));
+            stack.apply(Route::Entry(id), Move::Push, true, || id - 1);
+        }
+        assert!(stack.full(Route::Entry(99), Move::Open, true));
+        assert!(!stack.full(Route::Entry(1), Move::Push, true));
+        assert_eq!(
+            stack.apply(Route::Entry(1), Move::Push, true, || MAX_DEPTH as u64),
+            Some(1)
+        );
+        assert_eq!(stack.trail.len(), MAX_DEPTH - 1);
+        assert_eq!(stack.previous(), Some(Route::Entry(MAX_DEPTH as u64)));
+    }
 
     #[test]
     fn direct_jump_returns_via_its_parent_and_keeps_the_original_sheet() {
@@ -177,7 +225,10 @@ mod tests {
             stack.apply(DISPLAY, Move::Back, false, || unreachable!()),
             Some(47)
         );
-        assert_eq!(stack.previous(), Some(Route::Category(Cat::Display)));
+        assert_eq!(
+            stack.previous(),
+            Some(Route::Settings(SettingsRoute::Category(Cat::Display)))
+        );
     }
 
     #[test]
@@ -185,7 +236,7 @@ mod tests {
         let mut stack = History::<u32>::default();
         stack.apply(NETWORK, Move::Open, false, || unreachable!());
         stack.apply(
-            Route::Category(Cat::Power),
+            Route::Settings(SettingsRoute::Category(Cat::Power)),
             Move::Category,
             false,
             || unreachable!(),
@@ -206,7 +257,7 @@ mod tests {
     fn replace_only_the_unedited_temporary_segment() {
         let mut stack = History::<u32>::default();
         stack.apply(
-            Route::Category(Cat::Display),
+            Route::Settings(SettingsRoute::Category(Cat::Display)),
             Move::Open,
             false,
             || unreachable!(),
@@ -214,7 +265,7 @@ mod tests {
         stack.apply(DISPLAY, Move::Push, false, || 1);
         stack.apply(WIFI, Move::Open, false, || 2);
         stack.apply(
-            Route::Device(Dev::Bluetooth),
+            Route::Settings(SettingsRoute::Device(Dev::Bluetooth)),
             Move::Open,
             false,
             || unreachable!(),
@@ -225,9 +276,9 @@ mod tests {
             Some(2)
         );
         stack.apply(WIFI, Move::Open, false, || 3);
-        stack.apply(Route::Theme, Move::Open, true, || 4);
+        stack.apply(Route::Settings(SettingsRoute::Theme), Move::Open, true, || 4);
         stack.apply(
-            Route::Category(Cat::Appearance),
+            Route::Settings(SettingsRoute::Category(Cat::Appearance)),
             Move::Back,
             false,
             || unreachable!(),
@@ -243,29 +294,17 @@ mod tests {
         let mut stack = History::<u32>::default();
         stack.apply(DISPLAY, Move::Open, false, || unreachable!());
         stack.apply(WIFI, Move::Open, true, || 10);
-        let plan = SettingsNavigation {
-            route: DISPLAY,
-            movement: Move::Open,
-        };
-        assert_eq!(stack.stage(plan, true, 20), Some(10));
+        assert_eq!(stack.stage(DISPLAY, Move::Open, true, 20, 7), Some(10));
         assert_eq!(stack.current, Some(WIFI));
-        assert_eq!(stack.finish(false, || 11), Some(20));
+        assert_eq!(stack.finish(false, || 11), Some((20, true, 7)));
         assert_eq!(stack.current, Some(WIFI));
         assert_eq!(stack.previous(), Some(NETWORK));
-        assert_eq!(stack.stage(plan, true, 21), Some(11));
+        assert_eq!(stack.stage(DISPLAY, Move::Open, true, 21, 8), Some(11));
         assert!(stack.finish(true, || unreachable!()).is_none());
         assert_eq!(stack.current, Some(DISPLAY));
         assert_eq!(stack.finish(false, || unreachable!()), None);
-        stack.apply(
-            Route::Category(Cat::Display),
-            Move::Back,
-            false,
-            || unreachable!(),
-        );
-        assert_eq!(
-            stack.apply(WIFI, Move::Back, false, || unreachable!()),
-            Some(21)
-        );
+        stack.apply(Route::Settings(SettingsRoute::Category(Cat::Display)), Move::Back, false, || unreachable!());
+        assert_eq!(stack.apply(WIFI, Move::Back, false, || unreachable!()), Some(21));
     }
 
     #[test]

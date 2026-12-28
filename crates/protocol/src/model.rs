@@ -1033,6 +1033,15 @@ pub struct SettingsNavigation {
     pub movement: SettingsMove,
 }
 
+/// Presentation identity within a management host. The service owns the
+/// active grant and validates requests independently of this navigation hint.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ManagementNavigation {
+    pub task: String,
+    pub entry: u64,
+    pub movement: SettingsMove,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SettingsPage {
     pub active: SettingsCategory,
@@ -1249,6 +1258,8 @@ pub struct Page {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_navigation: Option<SettingsNavigation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_navigation: Option<ManagementNavigation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_map: Option<DeviceMap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<Capacity>,
@@ -1274,6 +1285,11 @@ impl Page {
             && self.style == next.style
             && self.tabs == next.tabs
             && (!self.tabs || self.step == next.step)
+            && match (&self.management_navigation, &next.management_navigation) {
+                (None, None) => true,
+                (Some(old), Some(new)) => old.task == new.task && old.entry == new.entry,
+                _ => false,
+            }
     }
     /// Both endpoints renew the very same edit contract. Presentation
     /// changes are harmless. Secrets and changed originals never carry over.
@@ -1622,6 +1638,32 @@ impl Pick {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_scopes_presentation_and_never_renews_a_write() {
+        let mut page = Page::new("edit", "").fields([Field::new("name", "").edit(64).keep_edit()]);
+        let wire = serde_json::to_value(&page).unwrap();
+        assert!(wire.get("management_navigation").is_none());
+        page.revision = 7;
+        page.management_navigation = Some(ManagementNavigation {
+            task: "app:a".into(),
+            entry: 1,
+            movement: SettingsMove::Open,
+        });
+        let mut fresh: Page = serde_json::from_slice(&serde_json::to_vec(&page).unwrap()).unwrap();
+        fresh.revision = 8;
+        fresh.management_navigation.as_mut().unwrap().movement = SettingsMove::Replay;
+        assert!(page.preserves_edit(&fresh, "name"));
+        assert!(!fresh.accepts(7, "name", "new"));
+        assert!(fresh.accepts(8, "name", "new"));
+        fresh.management_navigation.as_mut().unwrap().entry = 2;
+        assert!(!page.preserves_edit(&fresh, "name"));
+        fresh.management_navigation.as_mut().unwrap().entry = 1;
+        fresh.management_navigation.as_mut().unwrap().task = "app:b".into();
+        assert!(!page.same_sheet(&fresh));
+        fresh.management_navigation = None;
+        assert!(!page.same_sheet(&fresh));
+    }
 
     #[test]
     fn stable_choices_authorize_values_and_only_renew_the_same_original() {

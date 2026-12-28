@@ -861,6 +861,7 @@ mod tests {
         browser.net.selecting = None;
         assert!(!browser.network_selection(19, 31));
     }
+
     #[test]
     fn cancelled_setup_reloads_only_the_affected_picker_with_a_new_request() {
         let mut tab = Browser {

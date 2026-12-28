@@ -34,6 +34,35 @@ fn seat_allows_inactive(command: &Command) -> bool {
     )
 }
 
+impl Controls {
+    // Only a matching completion may publish an absolute write, including its
+    // fallback reading after failure. Hardware steps are independent samples.
+    fn record_volume(
+        &mut self,
+        input: bool,
+        ticket: Option<u64>,
+        reading: Option<wdeck_device::AudioReading>,
+    ) -> bool {
+        if ticket.is_some_and(|ticket| !self.audio.finish(input, ticket)) {
+            return false;
+        }
+        if input {
+            self.snapshot.input_volume = reading;
+        } else {
+            self.snapshot.output_volume = reading;
+        }
+        true
+    }
+
+    fn record_brightness(&mut self, ticket: u64, light: Option<wdeck_device::Backlight>) -> bool {
+        if !self.brightness.finish(ticket) {
+            return false;
+        }
+        self.snapshot.main_backlight = light;
+        true
+    }
+}
+
 impl Core {
     // An asynchronous check may finish while the original input generation
     // is still visible but can no longer authorize a new action.
@@ -609,10 +638,7 @@ impl Core {
             }
             Update::AutoSleepRequested(seat, ok) => self.idle_sleep_report(ok, seat.current())?,
             Update::Brightness(reply) => {
-                // The same FIFO delivers status samples, settings and writes.
-                // Only the final write may retire the selected value.
-                self.control.snapshot.main_backlight = reply.light;
-                if self.control.brightness.finish(reply.ticket) {
+                if self.control.record_brightness(reply.ticket, reply.light) {
                     if let Some(error) = reply.error {
                         self.inform(format!("主屏亮度未调整，{error}"));
                     }
@@ -639,32 +665,18 @@ impl Core {
                     self.control.bottom_requested =
                         self.workers.queue(Work::WakeBottom { request: 0 });
                 }
-                if let Some(status) = audio.clone() {
-                    self.control.snapshot.merge_audio(status);
-                }
-                self.device_page(
-                    role,
-                    ticket,
-                    result.map(|p| *p),
-                    audio.clone(),
-                    wifi_scan_due,
-                );
-                if audio.is_some() {
-                    self.update_audio_views()?;
+                self.device_page(role, ticket, result.map(|p| *p), audio, wifi_scan_due)?;
+                if role == pages::SETTINGS {
+                    self.resume_settings_frame()?;
                 }
             }
             Update::Pairing { role, view, page } => self.pairing_page(role, view, *page),
             Update::Volume(reply) => {
                 let indicator = reply.indicator();
-                if reply.input {
-                    self.control.snapshot.input_volume = reply.reading;
-                } else {
-                    self.control.snapshot.output_volume = reply.reading;
+                if !self.control.record_volume(reply.input, reply.ticket, reply.reading) {
+                    return Ok(());
                 }
-                let latest = reply
-                    .ticket
-                    .is_none_or(|ticket| self.control.audio.finish(reply.input, ticket));
-                if latest && reply.scope.as_ref().is_none_or(|scope| scope.live()) {
+                if reply.scope.as_ref().is_none_or(|scope| scope.live()) {
                     if let Some(error) = reply.error {
                         self.inform(format!("音量未调整，{error}"));
                     }
@@ -1006,5 +1018,52 @@ impl Core {
         self.layer(Role::Shell, false)?;
         self.pages.pending_reader = Some((self.focus.epoch, reader));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod readback_tests {
+    use super::*;
+    use wdeck_device::{AudioLevel, AudioReading, Backlight};
+
+    #[test]
+    fn superseded_volume_cannot_overwrite_a_newer_snapshot_across_hosts() {
+        let mut controls = Controls::default();
+        let device = audio::tests::target(7);
+        let reading = |percent| Some(AudioReading {
+            target: device.clone(),
+            level: AudioLevel { percent, muted: false },
+        });
+        let old = audio::Scope::default();
+        for (ticket, scope, level) in [(1, old.clone(), 20), (2, audio::Scope::default(), 80)] {
+            let target = audio::Target { device: device.clone(), scope };
+            assert!(controls.audio.request(ticket, target, level, |_| true));
+        }
+        old.revoke();
+        assert!(controls.record_volume(false, Some(2), reading(80)));
+        assert!(!controls.record_volume(false, Some(1), reading(20)));
+        assert!(!controls.record_volume(false, Some(2), None));
+        assert_eq!(controls.snapshot.output_volume, reading(80));
+        // Physical steps have no absolute-write ticket.
+        assert!(controls.record_volume(false, None, reading(85)));
+        assert_eq!(controls.snapshot.output_volume, reading(85));
+    }
+
+    #[test]
+    fn superseded_brightness_cannot_clear_or_rewind_the_confirmed_level() {
+        let mut controls = Controls::default();
+        let light = |percent| Some(Backlight {
+            max: 100, requested: u32::from(percent), actual: u32::from(percent),
+            percent, write_blocked: false,
+        });
+        assert!(controls.brightness.request(5, 20, |_| true));
+        controls.brightness.seal();
+        assert!(controls.brightness.request(6, 40, |_| true));
+        assert!(!controls.record_brightness(5, light(20)));
+        assert_eq!(controls.snapshot.main_backlight, None);
+        // Failures may carry a different, authoritative readback.
+        assert!(controls.record_brightness(6, light(37)));
+        assert!(!controls.record_brightness(5, None));
+        assert_eq!(controls.snapshot.main_backlight, light(37));
     }
 }

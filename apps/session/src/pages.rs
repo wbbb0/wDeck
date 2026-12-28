@@ -378,6 +378,7 @@ pub(super) struct Pages {
     retained_home_device: bool,
     retained_settings_device: bool,
     pending_settings: Option<settings_navigation::Pending>,
+    settings_candidate: Option<settings_navigation::Candidate>,
     settings_back: Option<u64>,
     // Client identity and focus generation are checked before dispatch.
     settings_editor: Option<(u64, u64, String)>,
@@ -495,10 +496,9 @@ impl Pages {
             self.settings_back = None;
             self.settings_editor = None;
             self.pending_settings = None;
+            self.settings_candidate = None;
             self.retained_settings_device = false;
-            if self.proxy.idle() {
-                self.proxy = proxy::State::default();
-            }
+            self.proxy.release();
         }
     }
 
@@ -795,9 +795,6 @@ impl Core {
                 self.pending_files = None;
             }
         }
-        if role == SETTINGS && self.pages.proxy.idle() {
-            self.pages.proxy = proxy::State::default();
-        }
         if self.pages.layout == Some(role) {
             self.close_layout_editor()?;
         }
@@ -1078,6 +1075,11 @@ impl Core {
                         self.cancel_settings_target();
                         return Ok(());
                     }
+                    if r == SETTINGS && self.pages.settings_candidate.is_some() {
+                        // No scoped request was queued. Leave the old controls
+                        // untouched and let the frame owner recover its source.
+                        return Ok(());
+                    }
                     Page::new("busy", "系统忙，请稍后重试")
                 }
             }
@@ -1253,11 +1255,17 @@ impl Core {
         result: Result<Page, String>,
         audio: Option<AudioStatus>,
         wifi_scan_due: bool,
-    ) {
+    ) -> Result<()> {
         if self.pages.device.get(&r) != Some(&ticket) {
-            return;
+            if audio.is_some() {
+                // A submitted profile change can outlive its window. Obtain
+                // fresh hardware state without replaying an obsolete page.
+                self.workers.queue(Work::Refresh(workers::DeviceLane::Audio));
+            }
+            return Ok(());
         }
         self.pages.device.remove(&r);
+        let refresh_audio = audio.is_some();
         let cursor = if r == SETTINGS {
             self.pages
                 .pending_settings
@@ -1276,7 +1284,7 @@ impl Core {
         {
             self.inform("目标已更新，请重新选择");
             self.cancel_settings_target();
-            return;
+            return Ok(());
         }
         let retained = r == Role::Home && std::mem::take(&mut self.pages.retained_home_device);
         let previous = self.pages.busy.remove(&r);
@@ -1286,6 +1294,7 @@ impl Core {
             match result {
                 Ok(mut page) => {
                     if let Some(audio) = audio {
+                        self.control.snapshot.merge_audio(audio.clone());
                         self.pages.audio.insert(r, audio);
                         self.apply_audio_values(r, &mut page);
                     }
@@ -1312,7 +1321,7 @@ impl Core {
                         } else {
                             self.inform("目标已更新，请重新选择");
                             self.cancel_settings_target();
-                            return;
+                            return Ok(());
                         }
                     }
                     if wifi_scan_due {
@@ -1352,6 +1361,10 @@ impl Core {
                 }
             }
         }
+        if refresh_audio {
+            self.update_audio_views()?;
+        }
+        Ok(())
     }
 
     pub(super) fn pairing_page(&mut self, role: Role, ticket: u64, page: Page) {

@@ -7,7 +7,7 @@ mod applications;
 
 pub use applications::{launch_app, scan_apps, DesktopApp};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
@@ -15,8 +15,9 @@ use std::os::unix::fs::DirEntryExt;
 use std::path::{Component, Path, PathBuf};
 use wdeck_protocol::{BrowseRequest, Event, Item, Listing};
 use wdeck_storage::file_actions::ListedDirectory;
-use wdeck_storage::fs::{Dir, Identity};
+use wdeck_storage::fs::{Dir, Identity, RootIdentity};
 
+const MOUNTINFO_BYTES: u64 = 2 * 1024 * 1024;
 const PAGE_ITEMS: usize = 96;
 const PAGE_BYTES: usize = 2 * 1024 * 1024;
 const SCAN_LIMIT: usize = 250_000;
@@ -90,7 +91,7 @@ fn mount_points(table: &str) -> impl Iterator<Item = (PathBuf, &str)> + '_ {
 fn read_mounts() -> String {
     let mut table = Vec::new();
     if File::open("/proc/self/mountinfo")
-        .and_then(|file| file.take(2 * 1024 * 1024).read_to_end(&mut table))
+        .and_then(|file| file.take(MOUNTINFO_BYTES).read_to_end(&mut table))
         .is_err()
     {
         return String::new();
@@ -98,38 +99,35 @@ fn read_mounts() -> String {
     String::from_utf8_lossy(&table).into_owned()
 }
 
-fn remote_path(path: &Path, table: &str) -> bool {
-    remote_mount(path, mount_points(table))
+fn gvfs_path(path: &Path) -> bool {
+    path.starts_with("/run/user") && path.components().any(|part| part.as_os_str() == "gvfs")
 }
 
-fn remote_mount<'a, P: AsRef<Path>>(
-    path: &Path,
-    mounts: impl Iterator<Item = (P, &'a str)>,
-) -> bool {
-    if path.starts_with("/run/user") && path.components().any(|part| part.as_os_str() == "gvfs") {
-        return true;
-    }
-    mounts
-        .filter(|(point, _)| path.starts_with(point))
-        .max_by_key(|(point, _)| point.as_ref().components().count())
-        .is_some_and(|(_, kind)| {
-            matches!(
-                kind,
-                "autofs"
-                    | "cifs"
-                    | "smb3"
-                    | "smbfs"
-                    | "nfs"
-                    | "nfs4"
-                    | "9p"
-                    | "afs"
-                    | "ceph"
-                    | "coda"
-                    | "glusterfs"
-                    | "lustre"
-                    | "fuse"
-            ) || kind.starts_with("fuse.")
-        })
+fn remote_filesystem(kind: &str) -> bool {
+    matches!(
+        kind,
+        "autofs"
+            | "cifs"
+            | "smb3"
+            | "smbfs"
+            | "nfs"
+            | "nfs4"
+            | "9p"
+            | "afs"
+            | "ceph"
+            | "coda"
+            | "glusterfs"
+            | "lustre"
+            | "fuse"
+    ) || kind.starts_with("fuse.")
+}
+
+fn remote_path(path: &Path, table: &str) -> bool {
+    gvfs_path(path)
+        || mount_points(table)
+            .filter(|(point, _)| path.starts_with(point))
+            .max_by_key(|(point, _)| point.components().count())
+            .is_some_and(|(_, kind)| remote_filesystem(kind))
 }
 
 /// Use mount metadata and path components only. In particular, never open
@@ -155,28 +153,6 @@ fn location(name: &str, path: PathBuf, detail: &str) -> Item {
 pub struct SteamLocations(Vec<(PathBuf, Identity)>);
 
 impl SteamLocations {
-    /// Classify the actual common path, including a separate mount below
-    /// steamapps. Consult the mount table once and never open a candidate
-    /// while deciding which directory lane is safe.
-    pub fn uses_remote_lane<'a>(libraries: impl IntoIterator<Item = &'a Path>) -> bool {
-        let mut paths = libraries.into_iter().peekable();
-        if paths.peek().is_none() {
-            return false;
-        }
-        Self::remote_in(paths, &read_mounts())
-    }
-
-    fn remote_in<'a>(mut paths: impl Iterator<Item = &'a Path>, table: &str) -> bool {
-        // Parse and unescape each mount once for the whole set of libraries.
-        let points: Vec<_> = mount_points(table).collect();
-        paths.any(|root| {
-            remote_mount(
-                &root.join("steamapps/common"),
-                points.iter().map(|(path, kind)| (path, *kind)),
-            )
-        })
-    }
-
     pub fn discover<'a>(libraries: impl IntoIterator<Item = &'a Path>) -> Self {
         Self::discover_while(libraries, &|| true)
     }
@@ -187,10 +163,38 @@ impl SteamLocations {
         libraries: impl IntoIterator<Item = &'a Path>,
         current: &dyn Fn() -> bool,
     ) -> Self {
+        let mut roots = libraries.into_iter().peekable();
+        if roots.peek().is_none() {
+            return Self::default();
+        }
+        Self::discover_in(roots, &read_mounts(), current)
+    }
+
+    fn discover_in<'a>(
+        libraries: impl IntoIterator<Item = &'a Path>,
+        table: &str,
+        current: &dyn Fn() -> bool,
+    ) -> Self {
+        // A partial mount table cannot rule out an automounter further down.
+        if table.len() as u64 >= MOUNTINFO_BYTES {
+            return Self::default();
+        }
+        // Use the last mount at each point, just as remote_path does for ties.
+        // Unlike a requested directory, a shortcut must not touch any remote
+        // ancestor, even when a local volume covers the final common directory.
+        let mounts: HashMap<_, _> = mount_points(table).collect();
+        if !mounts.contains_key(Path::new("/")) {
+            return Self::default();
+        }
         let mut paths: Vec<_> = libraries
             .into_iter()
             .map(|root| root.join("steamapps/common"))
-            .filter(|path| browsable_path(path))
+            .filter(|path| browsable_path(path) && !gvfs_path(path))
+            .filter(|path| {
+                !path
+                    .ancestors()
+                    .any(|part| mounts.get(part).is_some_and(|kind| remote_filesystem(kind)))
+            })
             .collect();
         paths.sort_unstable();
         paths.dedup();
@@ -199,12 +203,18 @@ impl SteamLocations {
             if !current() {
                 break;
             }
-            let Ok(directory) = Dir::open(&path) else {
+            // Mounts may change after the metadata snapshot. Storage walks
+            // components with O_PATH and checks locality before opening for
+            // reading, so a newly appeared autofs map is not activated.
+            let Ok(origin) = RootIdentity::capture(&path) else {
                 continue;
             };
             if !current() {
                 break;
             }
+            let Ok(directory) = origin.open_verified(&path) else {
+                continue;
+            };
             let Ok(identity) = directory.identity() else {
                 continue;
             };
@@ -722,18 +732,48 @@ mod tests {
     }
 
     #[test]
-    fn steam_probe_lane_follows_the_longest_mount_at_common() {
-        let table = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
-                     2 1 8:2 / /local/steamapps/common rw - nfs server:/games rw\n\
-                     3 1 8:3 / /remote rw - cifs //server/share rw\n\
-                     4 3 8:4 / /remote/steamapps/common rw - ext4 /dev/sda2 rw";
-        let local = Path::new("/local");
-        let remote = Path::new("/remote");
-        assert!(SteamLocations::remote_in(
-            [remote, local].into_iter(),
-            table
-        ));
-        assert!(!SteamLocations::remote_in([remote].into_iter(), table));
+    fn steam_shortcuts_skip_remote_ancestors_before_opening_even_with_local_common() {
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path();
+        let roots = ["nfs", "smb", "auto", "fuse", "covered"].map(|name| base.join(name));
+        for root in &roots {
+            fs::create_dir_all(root.join("steamapps/common")).unwrap();
+        }
+        let base = base.display();
+        let table = format!(
+            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                     2 1 8:2 / {base}/nfs/steamapps/common rw - nfs server:/games rw\n\
+                     3 1 8:3 / {base}/smb rw - cifs //server/share rw\n\
+                     4 3 8:4 / {base}/smb/steamapps/common rw - ext4 /dev/sda2 rw\n\
+                     5 1 8:5 / {base}/auto/steamapps rw - autofs systemd rw\n\
+                     6 5 8:6 / {base}/auto/steamapps/common rw - ext4 /dev/sda3 rw\n\
+                     7 1 8:7 / {base}/fuse rw - fuse.sshfs sshfs rw\n\
+                     8 1 8:8 / {base}/covered rw - ext4 /dev/sda4 rw\n\
+                     9 8 8:9 / {base}/covered rw - autofs systemd rw"
+        );
+        let gvfs = Path::new("/run/user/wdeck-fixture/gvfs/test");
+        let blocked = roots.iter().map(PathBuf::as_path).chain([gvfs]);
+        let skipped = SteamLocations::discover_in(blocked, &table, &|| panic!("unexpected probe"));
+        assert_eq!(skipped, SteamLocations::default());
+        let visible = format!("{table}\n10 9 8:10 / {base}/covered rw - ext4 /dev/sda5 rw");
+        let found =
+            SteamLocations::discover_in(roots.iter().map(PathBuf::as_path), &visible, &|| true);
+        assert_eq!(found.0.len(), 1);
+        assert_eq!(found.0[0].0, roots[4].join("steamapps/common"));
+    }
+
+    #[test]
+    fn missing_or_truncated_mounts_do_not_authorize_steam_probes() {
+        let mut table = String::from("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n");
+        table.push_str(&" ".repeat(MOUNTINFO_BYTES as usize - table.len()));
+        for mounts in ["", table.as_str()] {
+            assert_eq!(
+                SteamLocations::discover_in([Path::new("/library")], mounts, &|| panic!(
+                    "unexpected probe"
+                )),
+                SteamLocations::default()
+            );
+        }
     }
 
     #[test]

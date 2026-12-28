@@ -66,14 +66,20 @@ impl Job {
             .map(|l| l.root.as_path())
     }
 
-    fn remote(&self) -> bool {
-        if self.steam.is_some() {
-            // Paging is entirely in memory. A fresh mixed list must use
-            // the remote lane if even one probe could block on a mount.
-            self.request.snapshot == 0 && SteamLocations::uses_remote_lane(self.library_roots())
-        } else {
-            wdeck_browse::uses_remote_lane(&self.request.path)
+    fn read(
+        &self,
+        home: &Path,
+        user: Option<&str>,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, &'static str> {
+        // Recheck registered libraries only on a fresh listing.
+        // Do not queue a full game scan or emit LocationsChanged
+        // from a read response: either would feed back into Browse.
+        let steam = SteamLocations::discover_while(self.library_roots(), current);
+        if !current() {
+            return Err("目录请求已失效");
         }
+        wdeck_browse::scan_with_locations(&self.request, home, &self.root, &steam, user, current)
     }
 }
 
@@ -176,28 +182,7 @@ pub(super) struct DirectoryWorkers {
 
 impl DirectoryWorkers {
     pub(super) fn new(home: PathBuf, updates: Sender<Update>) -> Self {
-        Self::start(
-            home,
-            updates,
-            TIMEOUT,
-            Arc::new(|job, home, user, current| {
-                // Recheck registered libraries only on a fresh listing.
-                // Do not queue a full game scan or emit LocationsChanged
-                // from a read response: either would feed back into Browse.
-                let steam = SteamLocations::discover_while(job.library_roots(), current);
-                if !current() {
-                    return Err("目录请求已失效");
-                }
-                wdeck_browse::scan_with_locations(
-                    &job.request,
-                    home,
-                    &job.root,
-                    &steam,
-                    user,
-                    current,
-                )
-            }),
-        )
+        Self::start(home, updates, TIMEOUT, Arc::new(Job::read))
     }
 
     fn start(home: PathBuf, updates: Sender<Update>, timeout: Duration, read: Arc<Reader>) -> Self {
@@ -230,7 +215,7 @@ impl DirectoryWorkers {
                         if !router_state.lock().unwrap().current(job) {
                             continue;
                         }
-                        job.remote()
+                        wdeck_browse::uses_remote_lane(&job.request.path)
                     }
                     Read::Verify(_, check) => check.remote,
                 };
@@ -864,29 +849,35 @@ mod tests {
     }
 
     #[test]
-    fn slow_steam_probes_leave_local_reads_verification_and_cached_pages_available() {
+    fn slow_steam_mounts_never_block_fresh_or_cached_locations_and_local_verification() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let file = root.join("example.zip");
+        let data = root.join("ordinary");
+        let common = root.join("steamapps/common");
+        let games = root.join("configured");
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let file = data.join("example.zip");
         std::fs::write(&file, b"fixture").unwrap();
         let (updates, receive) = bounded(12);
         let (started, observed) = bounded(3);
         let (release, blocked) = bounded(2);
+        let remote = Path::new("/run/user/wdeck-fixture/gvfs/slow");
         let mut workers = DirectoryWorkers::start(
             root.into(),
             updates,
             Duration::from_millis(1200),
             Arc::new(move |job, home, user, current| {
-                if job.request.path.as_os_str().is_empty() && job.request.browser != 1 {
-                    started.send(job.request.browser).unwrap();
-                    let _ = blocked.recv_timeout(Duration::from_secs(6));
-                    return Err("模拟迟到的 Steam 目录探测");
+                if job.request.path.starts_with(remote) {
+                    let _ = started.send(job.request.browser);
+                    let _ = blocked.recv_timeout(TIMEOUT);
+                    return Err("模拟迟到的远程目录读取");
                 }
-                wdeck_browse::scan(&job.request, home, &job.root, user, current)
+                job.read(home, user, current)
             }),
         );
         let mut libraries = library_at(root, true);
-        libraries.extend(library_at(Path::new("/run/user/1000/gvfs/fixture"), false));
+        libraries.extend(library_at(remote, true));
         workers.set_steam_locations(libraries);
         let visit = |browser, serial, snapshot, path: &Path| {
             let request = BrowseRequest {
@@ -896,10 +887,18 @@ mod tests {
                 path: path.into(),
                 ..Default::default()
             };
-            assert!(workers.visit(Role::Import, 3, request, root.into(), BrowseUse::Import));
+            assert!(workers.visit(Role::Import, 3, request, games.clone(), BrowseUse::Import));
         };
         let locations = Path::new("");
         let next = || receive.recv_timeout(TIMEOUT).unwrap();
+        // Occupy both remote workers and fill their six waiting slots.
+        for browser in 2..=3 {
+            visit(browser, 1, 0, remote);
+            assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), browser);
+        }
+        for browser in 4..=9 {
+            visit(browser, 1, 0, remote);
+        }
         visit(1, 1, 0, locations);
         let Update::Listed {
             page: first,
@@ -909,19 +908,29 @@ mod tests {
         else {
             panic!("missing initial location list");
         };
-        assert!(first.error.is_empty());
-        for browser in 2..=4 {
-            visit(browser, 1, 0, locations);
+        assert_eq!(first.browser, 1);
+        assert!(first.error.is_empty(), "{}", first.error);
+        for (name, path) in [
+            ("主目录", root.to_owned()),
+            ("下载", root.join("Downloads")),
+            ("wDeck 游戏目录", games.clone()),
+            ("Steam 游戏目录", common.clone()),
+        ] {
+            assert!(
+                first
+                    .entries
+                    .iter()
+                    .any(|e| e.name == name && e.path == path),
+                "{name}"
+            );
         }
-        for _ in 0..2 {
-            observed.recv_timeout(TIMEOUT).unwrap();
-        }
-        // Both remote workers are stalled. Paging the old snapshot and
-        // reading a normal local directory must still make progress.
+        assert!(!first.entries.iter().any(|e| e.path.starts_with(remote)));
+        // Paging must retain the original rows without probing again.
+        std::fs::remove_dir(&common).unwrap();
         visit(1, 2, first.snapshot, locations);
         assert!(matches!(next(), Update::Listed { page, proof: None, .. }
             if page.browser == 1 && page.entries == first.entries && page.error.is_empty()));
-        visit(5, 1, 0, root);
+        visit(10, 1, 0, &data);
         let Update::Listed {
             proof:
                 Some(PageProof::Local {
@@ -936,14 +945,26 @@ mod tests {
         let check = source.choice(wdeck_protocol::FileChoice::Row(0)).unwrap();
         assert!(workers.verify(11, check));
         assert!(matches!(next(), Update::VerifiedLocal(11, Some(item)) if item.path == file));
-        for _ in 0..3 {
-            assert!(matches!(next(), Update::Listed { page, proof: None, .. }
-                if (2..=4).contains(&page.browser) && page.error.contains("超时")));
+        let mut expired = Vec::new();
+        for _ in 2..=9 {
+            let Update::Listed {
+                page, proof: None, ..
+            } = next()
+            else {
+                panic!("missing remote timeout");
+            };
+            assert!(page.error.contains("超时"));
+            expired.push(page.browser);
         }
+        expired.sort_unstable();
+        assert_eq!(expired, (2..=9).collect::<Vec<_>>());
         release.send(()).unwrap();
         release.send(()).unwrap();
         assert!(receive.recv_timeout(Duration::from_millis(100)).is_err());
         assert!(observed.is_empty());
+        visit(1, 3, first.snapshot, locations);
+        assert!(matches!(next(), Update::Listed { page, proof: None, .. }
+            if page.browser == 1 && page.entries == first.entries && page.error.is_empty()));
     }
 
     #[test]

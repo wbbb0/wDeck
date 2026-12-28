@@ -214,3 +214,40 @@ fn settings_returns_a_typed_parent_even_on_a_cold_deep_link() {
         })
     ));
 }
+
+#[test]
+fn dialogs_borrow_only_committed_history_and_back_still_requires_a_fresh_revision() {
+    for kind in [ManagementKind::Game, ManagementKind::Updates] {
+        let mut state = Instance::<&str>::default();
+        let open = sheet(A, 1, 10, Move::Open);
+        state.project(kind, A, &open, false, false, || unreachable!());
+        let dialog = |rev, entry| sheet(A, rev, entry, Move::Push).style(wdeck_protocol::Style::Confirm);
+        for (rev, saved) in [(2, "committed"), (3, "uncommitted")] {
+            assert!(matches!(
+                state.project(kind, A, &dialog(rev, rev + 10), true, false, || saved),
+                Projection::Restore(None)
+            ));
+            assert_eq!(state.history.committed_source(), Some(&"committed"));
+            assert!(state.back(kind, rev).is_none());
+        }
+        assert!(state.finish(false, || unreachable!()));
+        assert!(state.history.committed_source().is_none());
+        assert!(state.back(kind, 1).is_none());
+        assert!(matches!(
+            state.project(kind, A, &sheet(A, 4, 10, Move::Replay), false, false, || unreachable!()),
+            Projection::Restore(Some("committed"))
+        ));
+        state.project(kind, A, &dialog(5, 20), false, false, || "renewed");
+        assert_eq!(state.history.committed_source(), Some(&"renewed"));
+        assert!(state.back(kind, 4).is_none());
+        assert!(matches!(
+            state.back(kind, 5),
+            Some(Command::ManagementReturn { revision: 5, target: Some(10) })
+        ));
+        assert!(matches!(
+            state.project(kind, A, &sheet(A, 6, 10, Move::Back), false, true, || unreachable!()),
+            Projection::Restore(Some("renewed"))
+        ));
+        assert!(state.back(kind, 5).is_none());
+    }
+}

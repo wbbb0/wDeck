@@ -2185,3 +2185,55 @@ fn xbox_game_override_is_preserved_when_switching_to_a_named_base() {
         Binding::Disabled
     );
 }
+
+#[test]
+fn ordinary_layout_edits_survive_only_the_same_live_object() {
+    let db = db();
+    let id = copy(&db, DESKTOP_ID, "Example", false).unwrap();
+    let mut ui = Layouts::default();
+    let name = "layout.name";
+    let keys = "layout.binding.keys";
+    for action in ["layout.copy", "layout.rename", "layout.new"] {
+        let mut page = ui.open(&db, None).unwrap().page.unwrap();
+        edit(&mut ui, &db, &mut page, "layout.library", "");
+        if action != "layout.new" {
+            edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
+        }
+        edit(&mut ui, &db, &mut page, action, "");
+        let mut fresh = ui.resume(&db, None).unwrap().page.unwrap();
+        assert_ne!(page.revision, fresh.revision);
+        assert_ne!(field(&page, name).edit_generation, 0);
+        assert!(page.preserves_edit(&fresh, name));
+        assert!(ui.edit(&db, page.revision, name, "invalid").is_err());
+        if action == "layout.new" {
+            let Control::Choice { index, .. } = &field(&fresh, "layout.base").control else {
+                panic!()
+            };
+            let other = if *index == 0 { "1" } else { "0" };
+            edit(&mut ui, &db, &mut fresh, "layout.base", other);
+            assert!(!page.preserves_edit(&fresh, name));
+        }
+    }
+
+    let install = Uuid::new_v4().to_string();
+    let mut global = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut global, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut global, "layout.button.South", "");
+    let refreshed = ui.resume(&db, None).unwrap().page.unwrap();
+    assert!(global.preserves_edit(&refreshed, keys));
+    assert!(ui.edit(&db, global.revision, keys, "Tab").is_err());
+    let mut game = ui.resume(&db, Some(&install)).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut game, "layout.owner_edit", "");
+    edit(&mut ui, &db, &mut game, "layout.button.South", "");
+    assert_eq!(field(&global, keys).value, field(&game, keys).value);
+    assert!(!global.preserves_edit(&game, keys));
+    assert!(!global.text_conflict(&game, keys));
+
+    let mut launch = ui.open_launch(&db, &install).unwrap().page.unwrap();
+    assert!(!field(&launch, "layout.launch").keep_edit);
+    edit(&mut ui, &db, &mut launch, "layout.new", "");
+    assert!(!field(&launch, name).keep_edit);
+    edit(&mut ui, &db, &mut launch, name, "One-shot");
+    edit(&mut ui, &db, &mut launch, "layout.button.South", "");
+    assert!(!field(&launch, keys).keep_edit);
+}

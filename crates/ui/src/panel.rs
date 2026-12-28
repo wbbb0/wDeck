@@ -220,6 +220,24 @@ impl Panel {
             .any(|f| matches!(f.control, Control::Text { secret: true, .. }))
     }
 
+    /// Copy the painted content and scroll position only. No editor, press,
+    /// range transaction or usable submission revision belongs to a backdrop.
+    pub(super) fn backdrop(&self) -> Self {
+        let mut page = self.page.clone();
+        page.revision = 0;
+        page.fields.extend(self.footer.iter().cloned());
+        let mut copy = Self {
+            viewport: self.viewport,
+            ..Self::default()
+        };
+        copy.replace(page);
+        copy.index = self.index;
+        // Flow derives the first visible row from this exact position. An
+        // initial row bookmark would snap a partial scroll to a row boundary.
+        copy.flow.scroll = self.flow.scroll;
+        copy
+    }
+
     /// Suspend a page while a picker owns the screen. Footer commands must
     /// survive this round trip just like the editable fields.
     pub fn into_page(mut self) -> Page {

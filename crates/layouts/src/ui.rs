@@ -70,7 +70,7 @@ enum View {
     Calibration(u64, Axis),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 enum EditTarget {
     New(String),
     Named(String),
@@ -272,7 +272,22 @@ struct Suspended {
     draft: Option<Draft>,
 }
 
+#[derive(Eq, PartialEq)]
+enum TextTarget {
+    Create(String),
+    Copy(String),
+    Rename(String),
+    Binding(EditTarget, BindingSource, bool),
+}
+
+struct TextEditor {
+    owner: Option<String>,
+    target: TextTarget,
+    generation: u64,
+}
+
 pub struct Layouts {
+    text_editor: Option<TextEditor>,
     suspended: BTreeMap<Option<String>, Suspended>,
     allow_virtual_gamepad: bool,
     native: bool,
@@ -304,6 +319,7 @@ impl Default for Layouts {
 impl Layouts {
     pub fn new(allow_virtual_gamepad: bool) -> Self {
         Self {
+            text_editor: None,
             suspended: BTreeMap::new(),
             allow_virtual_gamepad,
             native: false,
@@ -556,6 +572,7 @@ impl Layouts {
     }
 
     pub fn close(&mut self) -> LayoutEffect {
+        self.text_editor = None;
         self.suspended.clear();
         self.end_view()
     }

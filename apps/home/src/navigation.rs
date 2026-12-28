@@ -56,6 +56,16 @@ impl<S> History<S> {
         self.candidate.as_ref().map(|candidate| candidate.route).or(self.current)
     }
 
+    /// A staged destination must never become the backdrop for a second
+    /// candidate. Its source is the last committed presentation.
+    pub(super) fn committed_source(&self) -> Option<&S> {
+        if let Some(candidate) = &self.candidate {
+            self.current.map(|_| &candidate.source)
+        } else {
+            self.trail.last().map(|(_, saved)| saved)
+        }
+    }
+
     /// Borrow a parked target for rendering without moving the back stack.
     /// The frame gate forbids user navigation until this candidate settles.
     pub(super) fn stage(

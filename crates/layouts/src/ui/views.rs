@@ -36,7 +36,7 @@ impl Layouts {
                         format!("从 {name} 继承。未修改的项目会随来源布局更新。")
                     };
                     model.add(
-                        Field::new("layout.name", "新布局名称").edit(64).primary(),
+                        Field::new("layout.name", "新布局名称").edit(64).keep_edit().primary(),
                         Action::Copy(id.clone()),
                     );
                 } else {
@@ -44,6 +44,7 @@ impl Layouts {
                         Field::new("layout.name", "布局名称")
                             .value(name)
                             .edit(64)
+                            .keep_edit()
                             .primary(),
                         Action::Rename(id.clone()),
                     );
@@ -115,12 +116,46 @@ impl Layouts {
             self.revision = self.revision.saturating_add(1);
         }
         model.page.revision = self.revision;
+        self.scope_text_editor(&mut model.page);
         let effect = LayoutEffect {
             page: Some(model.page.clone()),
             ..LayoutEffect::default()
         };
         self.active = Some(model);
         Ok(effect)
+    }
+
+    fn scope_text_editor(&mut self, page: &mut Page) {
+        // The singleton may switch installations without changing the wire
+        // page id or field key. Only consecutive views of the same object
+        // share a generation. Nothing parked here is a draft or a permit.
+        let previous = self.text_editor.take();
+        let target = match (&self.view, &self.draft) {
+            (View::NewLayout, _) => TextTarget::Create(self.base.clone()),
+            (View::Copy(id), _) => TextTarget::Copy(id.clone()),
+            (View::Rename(id), _) => TextTarget::Rename(id.clone()),
+            (View::Binding(source, _), Some(draft)) => {
+                TextTarget::Binding(draft.target.clone(), *source, draft.fn_layer)
+            }
+            _ => return,
+        };
+        let Some(field) = page.fields.iter_mut().find(|f| f.keep_edit) else {
+            return;
+        };
+        if self.launching {
+            // The first-launch selector is a one-shot service request.
+            field.keep_edit = false;
+            return;
+        }
+        let generation = previous
+            .filter(|old| old.owner == self.owner && old.target == target)
+            .map_or(self.revision, |old| old.generation);
+        field.edit_generation = generation;
+        self.text_editor = Some(TextEditor {
+            owner: self.owner.clone(),
+            target,
+            generation,
+        });
     }
 
     fn launch_page(&self, db: &Connection) -> Result<Model> {
@@ -183,6 +218,7 @@ impl Layouts {
         m.add(
             Field::new("layout.name", "输入新名称并编辑")
                 .edit(64)
+                .keep_edit()
                 .primary(),
             Action::NewName,
         );

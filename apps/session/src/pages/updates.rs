@@ -657,14 +657,7 @@ mod tests {
             .management_cards()
             .find(|card| core.management.role(&card.id) == Some(game_host))
             .context("no Game instance")?;
-        core.focus.current = Some(crate::focus::Scene {
-            base: crate::focus::Target::ui(game_host, 3, game.id.clone()),
-            layer: None,
-        });
-        core.focus.confirmed = true;
-        core.focus.phase = crate::focus::Phase::Idle;
-        core.waiting = None;
-        core.present_management(game_host, &game.id)?;
+        assert_eq!(present_actor(&mut core, game_host)?, game.id);
         assert!(matches!(
             core.pages.view(game_host),
             Some(View::Runtime(review)) if review.id == record.id()

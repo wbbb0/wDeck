@@ -50,21 +50,12 @@ fn page(core: &Core) -> &Page {
 // Drive the same post-focus dispatch as the actor. The separate Xvfb smoke
 // test exercises actual processes and first-frame acknowledgement.
 pub(super) fn present_updates(core: &mut Core) -> Result<String> {
-    let mut ids = core
+    let id = present_actor(core, UPDATES)?;
+    let mut cards = core
         .management_cards()
-        .filter(|c| core.management.role(&c.id) == Some(UPDATES))
-        .map(|c| c.id)
-        .collect::<Vec<_>>();
-    assert_eq!(ids.len(), 1);
-    let id = ids.pop().unwrap();
-    core.focus.current = Some(crate::focus::Scene {
-        base: crate::focus::Target::ui(UPDATES, 2, id.clone()),
-        layer: None,
-    });
-    core.focus.confirmed = true;
-    core.focus.phase = crate::focus::Phase::Idle;
-    core.waiting = None;
-    core.present_management(UPDATES, &id)?;
+        .filter(|c| core.management.role(&c.id) == Some(UPDATES));
+    assert_eq!(cards.next().context("missing update card")?.id, id);
+    assert!(cards.next().is_none());
     Ok(id)
 }
 

@@ -57,6 +57,30 @@ pub(super) fn fixture_paths(home: &std::path::Path) -> Result<Paths> {
     Ok(paths)
 }
 
+// Actor fixtures stop short of running a compositor. Use the actual pending
+// task, present it as a candidate and commit its return chain only on success.
+// The Xvfb session smoke test covers the separate client and frame receipt.
+#[cfg(test)]
+pub(super) fn present_actor(core: &mut Core, role: Role) -> Result<String> {
+    let (requested, task, passive, _) = core.waiting.take().context("missing application entry")?;
+    assert_eq!(requested, role);
+    assert!(!passive && role.is_management());
+    let previous = core.focus.current.as_ref().map(|s| s.base.task.clone());
+    core.focus.target = Some(focus::Scene {
+        base: focus::Target::ui(role, role.app_id(), task.clone()),
+        layer: None,
+    });
+    core.focus.phase = focus::Phase::Present;
+    core.last_scene.insert(role, (true, task.clone()));
+    core.present_management(role, &task)?;
+    core.focus.phase = focus::Phase::Verify;
+    core.focus
+        .commit(core.focus.compositor)
+        .context("application activation failed")?;
+    core.management.commit(&task, previous.as_deref());
+    Ok(task)
+}
+
 const BOTTOM_PRESETS: &[u32] = &[0, 30, 60, 120];
 fn bottom_time_fields(page: &mut Page, timeout: u32) {
     let index = BOTTOM_PRESETS.iter().position(|&t| t == timeout);
@@ -176,6 +200,19 @@ pub(super) enum View {
 impl View {
     fn update_view(&self) -> bool {
         matches!(self, View::Updates(_) | View::Runtimes(_) | View::Diagnostics)
+    }
+
+    fn accepts_data_host(&self, role: Role) -> bool {
+        match self {
+            View::Saves(_) => role == SAVES,
+            View::SteamList => role == STEAM_LIST,
+            View::Storage | View::Disk(_) | View::Legacy | View::LibraryTransfer(_) => {
+                role == STORAGE
+            }
+            View::UpdateTarget(_) => false,
+            view if view.update_view() => role == UPDATES,
+            _ => !matches!(role, SAVES | STEAM_LIST | STORAGE | UPDATES),
+        }
     }
 }
 #[derive(Clone)]
@@ -656,8 +693,7 @@ impl Pages {
     }
     fn authorize(&self, r: Role, revision: u64, key: &str, value: &str) -> Option<(View, u64)> {
         let p = self.permits.get(&r)?;
-        if matches!(p.view, View::Saves(_)) != (r == SAVES)
-            || p.view.update_view() != (r == UPDATES)
+        if !p.view.accepts_data_host(r)
             || p.scope.as_ref().is_some_and(|scope| !scope.live())
             || self.view(r).as_ref() != Some(&p.view)
         {

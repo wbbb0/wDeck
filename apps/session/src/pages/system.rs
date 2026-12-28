@@ -19,7 +19,7 @@ fn developer_fields(debug_dark: &crate::workers::debug_dark::State) -> Vec<Field
             .note("保留在侧边栏，免打扰时不弹出横幅"),
         Field::new(TEST_TOAST, "发送测试 Toast")
             .action()
-            .note("仅在当前页面短暂显示"),
+            .note("在系统设置中短暂显示，不加入通知列表"),
     ]);
     fields
 }

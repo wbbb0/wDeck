@@ -192,6 +192,10 @@ impl Browser {
         if !self.path.as_os_str().is_empty() {
             return;
         }
+        self.invalidate_listing();
+    }
+    /// Keep a bookmark, never the previous serial's actionable rows.
+    pub fn invalidate_listing(&mut self) {
         if self.restoring.is_none() {
             self.restoring = self.bookmark();
         }
@@ -200,6 +204,7 @@ impl Browser {
         self.inspection = None;
         self.refresh_required = true;
         self.entries.clear();
+        self.patch_rows.clear();
         self.error.clear();
         self.rebuild();
     }

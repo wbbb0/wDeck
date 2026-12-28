@@ -529,6 +529,9 @@ pub enum Event {
     },
     OpenPath(PathBuf),
     OpenFiles,
+    /// Prefer this ordinary tab in the same Files client. No listing,
+    /// delegated request or file-action grant is restored with it.
+    RestoreFileTab(u64),
     FileRequest {
         request: u64,
         purpose: FilePurpose,
@@ -555,6 +558,7 @@ impl Event {
             | Self::HomeTab(_)
             | Self::Pick { .. }
             | Self::OpenPath(_)
+            | Self::RestoreFileTab(_)
             | Self::Library { .. } => previous + 1,
             _ => previous,
         }

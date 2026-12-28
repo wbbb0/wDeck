@@ -319,16 +319,30 @@ impl Files {
         self.tabs.push(tab);
     }
 
-    fn open_ordinary(&mut self, c: &mut Context) {
-        if self.current().is_some_and(|id| self.link(id).is_none()) {
-            return;
+    fn ordinary_index(&self, preferred: Option<u64>) -> Option<usize> {
+        preferred
+            .into_iter()
+            .chain(self.current())
+            .find_map(|id| self.find_tab(id).filter(|_| self.link(id).is_none()))
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .position(|tab| self.link(tab.browser_ref().0).is_none())
+            })
+    }
+
+    fn open_ordinary(&mut self, c: &mut Context, preferred: Option<u64>) {
+        if preferred.is_some() {
+            self.source_scope.dismiss();
+            c.clear();
+            self.organize.permit = None;
+            self.organize.revision = None;
         }
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| self.link(tab.browser_ref().0).is_none())
-        {
+        if let Some(index) = self.ordinary_index(preferred) {
             self.index = index;
+            if preferred.is_some() {
+                self.tabs[index].invalidate_listing();
+            }
         } else {
             self.open(c, PathBuf::new(), true);
         }
@@ -417,7 +431,8 @@ impl wdeck_ui::Application for Files {
                 }
             }
             Action::Receive(Event::OpenPath(path)) => self.open(c, path, false),
-            Action::Receive(Event::OpenFiles) => self.open_ordinary(c),
+            Action::Receive(Event::OpenFiles) => self.open_ordinary(c, None),
+            Action::Receive(Event::RestoreFileTab(id)) => self.open_ordinary(c, Some(id)),
             Action::Receive(Event::FileRequest {
                 request,
                 purpose,
@@ -599,6 +614,28 @@ mod tests {
             .attach(id, FilePurpose::Pick(pick), "/same".into())
             .unwrap()
             .0
+    }
+
+    #[test]
+    fn returning_to_an_ordinary_tab_never_selects_a_delegate_or_reused_slot() {
+        let mut files = Files::default();
+        let a = ordinary(&mut files);
+        let b = ordinary(&mut files);
+        assert_eq!(files.ordinary_index(Some(a)), Some(0));
+        assert_eq!(files.ordinary_index(None), Some(1));
+        files.remove_tab(0);
+        let replacement = ordinary(&mut files);
+        assert_eq!(files.ordinary_index(Some(a)), files.find_tab(replacement));
+        let delegated = attach(&mut files, 1, Pick::Source);
+        let (network, _) = files
+            .attach(2, FilePurpose::Network(4), PathBuf::new())
+            .unwrap();
+        for id in [network, delegated, a] {
+            assert_eq!(files.ordinary_index(Some(id)), files.find_tab(b));
+        }
+        files.remove_tab(0);
+        files.remove_tab(0);
+        assert_eq!(files.ordinary_index(Some(network)), None);
     }
 
     #[test]

@@ -70,7 +70,7 @@ pub(super) fn fixture_paths(home: &std::path::Path) -> Result<Paths> {
 pub(super) fn present_actor(core: &mut Core, role: Role) -> Result<String> {
     let (requested, task, passive, _) = core.waiting.take().context("missing application entry")?;
     assert_eq!(requested, role);
-    assert!(!passive && role.is_management());
+    assert!(!passive && (role.is_management() || role == Role::Home));
     let previous = core.focus.current.as_ref().map(|s| s.base.task.clone());
     core.focus.target = Some(focus::Scene {
         base: focus::Target::ui(role, role.app_id(), task.clone()),
@@ -78,12 +78,18 @@ pub(super) fn present_actor(core: &mut Core, role: Role) -> Result<String> {
     });
     core.focus.phase = focus::Phase::Present;
     core.last_scene.insert(role, (true, task.clone()));
-    core.present_management(role, &task)?;
+    if role == Role::Home {
+        core.present_home_page()?;
+    } else {
+        core.present_management(role, &task)?;
+    }
     core.focus.phase = focus::Phase::Verify;
     core.focus
         .commit(core.focus.compositor)
         .context("application activation failed")?;
     core.management.commit(&task, previous.as_deref());
+    core.finish_hidden_frame(core.focus.epoch, true);
+    core.finish_app_return(&task)?;
     Ok(task)
 }
 
@@ -220,6 +226,7 @@ impl View {
 
     fn accepts_data_host(&self, role: Role) -> bool {
         match self {
+            View::Hidden => role == Role::Home,
             View::Saves(_) => role == SAVES,
             View::SteamList => role == STEAM_LIST,
             View::Storage | View::Disk(_) | View::Legacy | View::LibraryTransfer(_) => {
@@ -419,8 +426,6 @@ pub(super) enum Reader {
 pub(super) struct Pages {
     stacks: HashMap<Role, Vec<View>>,
     tools: tool_navigation::Projections,
-    // Index of the one replaceable component path above the user's stack.
-    update_link: Option<usize>,
     permits: HashMap<Role, Permit>,
     serial: u64,
     device: HashMap<Role, u64>,
@@ -436,6 +441,9 @@ pub(super) struct Pages {
     pub(super) pending_reader: Option<(u64, Reader)>,
     notice_paint: Option<(u64, u64, String)>,
     retained_home_device: bool,
+    // Only the newly pushed Home sheet is provisional. Never undo an
+    // existing local visit when a second entry is canceled.
+    hidden_candidate: Option<u64>,
     retained_settings_device: bool,
     pending_settings: Option<settings_navigation::Pending>,
     settings_candidate: Option<settings_navigation::Candidate>,
@@ -520,13 +528,14 @@ impl Pages {
     }
 
     pub(super) fn contains_view(&self, role: Role, view: &View) -> bool {
-        self.stacks
-            .get(&role)
-            .is_some_and(|stack| stack.contains(view))
+        if let Some(task) = self.management_task(role) {
+            return self.tool_contains(role, task, view);
+        }
+        self.stacks.get(&role).is_some_and(|stack| stack.contains(view))
     }
 
     pub(super) fn view(&self, r: Role) -> Option<View> {
-        self.stacks.get(&r)?.last().cloned()
+        self.view_ref(r).cloned()
     }
     pub(super) fn reader_root(&self) -> bool {
         matches!(
@@ -575,9 +584,6 @@ impl Pages {
         self.retire_device(role);
         self.permits.remove(&role);
         self.stacks.remove(&role);
-        if role == UPDATES {
-            self.update_link = None;
-        }
         self.forget_management_editor(role);
         if role == SETTINGS {
             self.settings_back = None;
@@ -696,6 +702,7 @@ impl Pages {
     fn authorize(&self, r: Role, revision: u64, key: &str, value: &str) -> Option<(View, u64)> {
         let p = self.permits.get(&r)?;
         if !p.view.accepts_data_host(r)
+            || (p.view == View::Hidden && self.hidden_candidate.is_some())
             || p.scope.as_ref().is_some_and(|scope| !scope.live())
             || self.view(r).as_ref() != Some(&p.view)
         {
@@ -726,12 +733,7 @@ impl Core {
     }
 
     pub(super) fn replace_disk_screen(&mut self, screen: disk::Screen) -> Result<()> {
-        if let Some(view @ View::Disk(_)) = self
-            .pages
-            .stacks
-            .get_mut(&STORAGE)
-            .and_then(|s| s.last_mut())
-        {
+        if let Some(view @ View::Disk(_)) = self.pages.view_mut(STORAGE) {
             *view = View::Disk(screen);
             self.render_page(STORAGE)?;
         }
@@ -863,6 +865,15 @@ impl Core {
         }
         self.emit_page(r, Event::Page(p.map(Box::new)));
     }
+    fn saves_install(&self, role: Role, id: &str) -> Result<uuid::Uuid> {
+        let install = uuid::Uuid::parse_str(id)?;
+        ensure!(
+            role == SAVES && self.management_install(role) == Some(install),
+            "wrong Saves instance"
+        );
+        Ok(install)
+    }
+
     fn release_tool_view(&mut self, view: View) {
         match view {
             View::Repair(id) => self.release_repair(id),
@@ -906,6 +917,8 @@ impl Core {
         }
         if role == Role::Home {
             self.pages.retained_home_device = false;
+            self.pages.hidden_candidate = None;
+            self.management.forget_hidden_origin();
         }
         if role == LAYOUTS {
             self.cancel_launch_host(role);
@@ -922,7 +935,20 @@ impl Core {
         Ok(())
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
+        self.push_with_movement(role, view, SettingsMove::Push)
+    }
+
+    fn push_with_movement(&mut self, role: Role, view: View, movement: SettingsMove) -> Result<()> {
+        ensure!(
+            view != View::Hidden || role == Role::Home,
+            "wrong hidden games host"
+        );
         ensure!(view.update_view() == (role == UPDATES), "wrong update host");
+        // A rejected Saves handoff must not revoke the current installation's
+        // grant. Validate before changing the step, and again on live refresh.
+        if let View::Saves(id) = &view {
+            self.saves_install(role, id)?;
+        }
         if view == View::SteamList {
             ensure!(role == STEAM_LIST, "wrong Steam list host");
             if self.pages.view(role).is_none() {
@@ -949,19 +975,24 @@ impl Core {
             ) == (role == STORAGE),
             "wrong storage host"
         );
-        let stack = self.pages.stacks.entry(role).or_default();
-        let added = stack.last() != Some(&view);
-        let reuse = (role.is_management() || matches!(
-            view,
-            View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_) | View::SteamList
-        ))
-        .then(|| stack.iter().position(|entry| entry == &view))
-        .flatten();
+        let added = self.pages.view_ref(role) != Some(&view);
+        let mut previous = None;
+        let mut reuse = None;
+        let retire_legacy = view == View::Storage
+            && self.pages.contains_view(role, &View::Storage)
+            && self.pages.contains_view(role, &View::Legacy);
         if added {
-            let limit = if role.is_management() { 32 } else { 12 };
-            ensure!(stack.len() < limit || reuse.is_some(), "too many views");
-            stack.push(view.clone());
-            self.pages.step_push(role, reuse);
+            if let Some(tool) = self.pages.tool(role) {
+                previous = Some(tool.clone());
+                self.pages.change_tool(role, tool_navigation::Change::Enter(view.clone(), movement))?;
+            } else {
+                let stack = self.pages.stacks.entry(role).or_default();
+                if matches!(view, View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_) | View::SteamList) {
+                    reuse = stack.iter().position(|entry| entry == &view);
+                }
+                ensure!(stack.len() < 12 || reuse.is_some(), "too many views");
+                stack.push(view.clone());
+            }
             self.pages.retire_device(role);
         }
         if let (true, View::Updates(screen)) = (added, &view) {
@@ -977,9 +1008,10 @@ impl Core {
             if start_scan {
                 self.disk.leave();
             }
-            if added {
+            if let Some(original) = previous {
+                self.pages.undo_tool_push(role, original);
+            } else if added {
                 self.pages.stacks.entry(role).or_default().pop();
-                self.pages.undo_step_push(role, reuse);
             }
             return Err(error);
         }
@@ -987,59 +1019,43 @@ impl Core {
             if matches!(role, Role::Home | Role::App(ManagementKind::Game)) {
                 self.transfers.revoke_route();
             }
-            let stack = self.pages.stacks.get_mut(&role).expect("pushed view");
             if let Some(index) = reuse {
-                stack.remove(index);
-                // A new explicit entry supersedes the previous drill-down.
-                // Keep unrelated installations and their outstanding picks.
-                match view {
-                    View::Storage => {
-                        stack.retain(|v| !matches!(v, View::Legacy));
-                        self.monitor.legacy.leave();
-                    }
-                    View::Disk(disk::Screen::Overview) => {
-                        stack.retain(|v| !matches!(v, View::Disk(_)) || *v == view);
-                    }
-                    _ => {}
-                }
+                self.pages.stacks.get_mut(&role).expect("pushed view").remove(index);
             }
-            if let Some((_, covered)) = stack.split_last_mut() {
-                match covered.last_mut() {
-                    Some(View::Runtime(review)) => review.covered(),
-                    Some(View::SteamList) => self.steam_list.covered(),
-                    Some(View::Repair(id)) => self.repair.covered(*id),
-                    Some(View::LibraryTransfer(id)) => {
-                        self.transfers.covered(*id);
-                    }
-                    Some(View::Disk(disk::Screen::Confirm(_))) => {
-                        stack.remove(stack.len() - 2);
-                    }
-                    _ => {}
+            if retire_legacy {
+                self.monitor.legacy.leave();
+            }
+            match self.pages.covered_view(role) {
+                Some(View::Runtime(review)) => review.covered(),
+                Some(View::SteamList) => self.steam_list.covered(),
+                Some(View::Repair(id)) => self.repair.covered(*id),
+                Some(View::LibraryTransfer(id)) => {
+                    self.transfers.covered(*id);
                 }
+                _ => {}
             }
         }
         Ok(())
     }
+
     pub(super) fn pop(&mut self, role: Role) -> Result<()> {
         if role == SETTINGS {
             return self.request_settings_back();
         }
-        if self.pages.management_task(role).is_some()
-            && self.pages.stacks.get(&role).is_none_or(|s| s.len() <= 1) {
+        if self.pages.at_tool_root(role) {
             return self.return_from_management(role);
         }
         self.pages.retire_device(role);
-        let stack = self.pages.stacks.entry(role).or_default();
-        // Leave the root painted while sliding out. A reversal can reuse it.
-        if role == Role::Shell && stack.len() <= 1 {
-            return self.return_from_layer();
-        }
-        let removed = stack.pop();
-        if role == UPDATES && self.pages.update_link == Some(stack.len()) {
-            self.pages.update_link = None;
-        }
-        let empty = stack.is_empty();
-        self.pages.step_pop(role);
+        let (removed, empty) = if self.pages.management_task(role).is_some() {
+            (self.pages.change_tool(role, tool_navigation::Change::Pop)?, false)
+        } else {
+            let stack = self.pages.stacks.entry(role).or_default();
+            // Leave the root painted while sliding out. A reversal can reuse it.
+            if role == Role::Shell && stack.len() <= 1 {
+                return self.return_from_layer();
+            }
+            (stack.pop(), stack.is_empty())
+        };
         if removed == Some(View::Disk(disk::Screen::Overview)) {
             self.disk.leave();
         }
@@ -1084,9 +1100,7 @@ impl Core {
                 self.layout_result(effect)
             }
             Some(View::Saves(id)) => {
-                if role != SAVES
-                    || self.management_install(role) != Some(uuid::Uuid::parse_str(&id)?)
-                {
+                if self.saves_install(role, &id).is_err() {
                     return Ok(());
                 }
                 let Some(owner) = self.pages.archive else {
@@ -1104,7 +1118,11 @@ impl Core {
                 self.pop(role)
             }
             Some(View::LibraryTransfer(_)) => self.transfer_back(),
+            // Explicit Storage entries can prune disk/legacy drill-downs.
+            // Only the service knows which of those steps still exist.
+            Some(View::Storage | View::Disk(_) | View::Legacy) if role == STORAGE => self.pop(role),
             Some(View::SteamList) => self.steam_list_back(),
+            Some(View::Hidden) if role == Role::Home => self.leave_hidden_games(),
             Some(View::Import(ref id)) => {
                 let out = self.workflow.back(&self.db, id)?;
                 self.import_result(out, true)
@@ -1155,7 +1173,13 @@ impl Core {
                 )
             }
             Route::Disk => Ok(()),
-            Route::Hidden => self.push(r, View::Hidden),
+            Route::Hidden if r == Role::Home && self.pages.view(r).is_none() => {
+                self.push(r, View::Hidden)
+            }
+            Route::Hidden if matches!(r, SETTINGS | STORAGE | STEAM_LIST) => {
+                self.open_hidden_games(r)
+            }
+            Route::Hidden => Ok(()),
             Route::Library => self.go("home"),
             Route::Appearance => {
                 self.open_management(ManagementKind::Settings, None, Some(View::Theme))
@@ -1292,11 +1316,7 @@ impl Core {
                 }
             }
             View::Saves(id) => {
-                let install = uuid::Uuid::parse_str(id)?;
-                ensure!(
-                    r == SAVES && self.management_install(r) == Some(install),
-                    "wrong Saves instance"
-                );
+                let install = self.saves_install(r, id)?;
                 if self.archive_available(id)? {
                     let page = self.archive_page(id)?;
                     self.pages.archive = self.archives.view_ref(install);
@@ -1623,15 +1643,36 @@ impl Core {
             && !self.pages.device.contains_key(&role)
     }
 
-    /// Home may be opening a different settings route after focus is confirmed.
-    /// Restore the previous device page only when that handoff did not happen.
-    pub(super) fn restore_home_device_view(&mut self) -> Result<()> {
-        if self.needs_device_page(Role::Home) {
-            self.render_page(Role::Home)?;
+    pub(super) fn present_home_page(&mut self) -> Result<()> {
+        let home = Role::Home;
+        if self.management.entering_hidden() && self.pages.view(home) != Some(View::Hidden) {
+            self.push(home, View::Hidden)?;
+            self.pages.hidden_candidate = Some(self.focus.epoch);
+            return Ok(());
+        }
+        // Rollback drops the provisional grant. Rebuild the old sheet from
+        // live domain state instead of reviving its old permission.
+        if self.pages.view(home).is_some()
+            && !self.pages.permits.contains_key(&home)
+            && !self.pages.device.contains_key(&home)
+        {
+            self.render_page(home)?;
         } else {
-            self.refresh_display(Role::Home);
+            self.refresh_display(home);
+            self.replay(home);
         }
         Ok(())
+    }
+
+    pub(super) fn finish_hidden_frame(&mut self, generation: u64, committed: bool) {
+        if self.pages.hidden_candidate != Some(generation) {
+            return;
+        }
+        self.pages.hidden_candidate = None;
+        if !committed && self.pages.view(Role::Home) == Some(View::Hidden) {
+            self.pages.permits.remove(&Role::Home);
+            self.pages.stacks.get_mut(&Role::Home).unwrap().pop();
+        }
     }
 
     pub(super) fn field(&mut self, r: Role, revision: u64, key: &str, value: String) -> Result<()> {

@@ -309,6 +309,8 @@ impl Core {
                 || !self.monitor.seat.accepts_input()
                 || ((host == Role::Import || host.is_management())
                     && !self.switchable_task(&plan.target.task))
+                || (host.is_management()
+                    && !self.management_target_live(host, &plan.target.task).unwrap_or(false))
                 || (host == pages::SETTINGS
                     && !self.pages.settings_projection_ready(plan.target.generation))
             {
@@ -333,9 +335,13 @@ impl Core {
         let Some(scene) = self.focus.commit(generation) else {
             return Ok(());
         };
-        if scene.active_host().is_some_and(Role::is_management) {
+        if matches!(scene.active_host(), Some(Role::Home | Role::App(_))) {
             self.management
                 .commit(&scene.base.task, same_task.then_some(&scene.base.task));
+        }
+        self.finish_hidden_frame(generation, true);
+        if scene.layer.is_none() {
+            self.finish_app_return(&scene.base.task)?;
         }
         self.pages.finish_tool_frame(generation, true);
         self.trace("active");
@@ -371,8 +377,30 @@ impl Core {
         self.activated(scene)
     }
 
+    pub(super) fn cancel_frame_on_seat_loss(&mut self) {
+        // Before presentation the previously committed client may still be
+        // editing. Once projected, cancel_frame retires the new target instead.
+        if self.monitor.frame.as_ref().is_none_or(|p| p.stage == Stage::Preparing) {
+            if let Some(scene) = self.focus.current.as_ref() {
+                if let Some(host) = scene.active_host().filter(|role| role.is_management()) {
+                    self.suspend_management(host, &scene.base.task, self.focus.epoch);
+                }
+            }
+        }
+        self.cancel_frame();
+    }
+
+    fn suspend_management(&self, role: Role, task: &str, generation: u64) {
+        // Inactive Activation also ends a credential editor without discarding
+        // ordinary drafts. Seat loss may have no subsequent scene to do this.
+        self.ui.emit(role, Event::Activation {
+            task: task.to_owned(), generation, active: false, visible: false, sidebar: false,
+        });
+    }
+
     pub(super) fn cancel_frame(&mut self) {
         if let Some(plan) = self.monitor.frame.take() {
+            self.finish_hidden_frame(plan.target.generation, false);
             self.pages.finish_tool_frame(plan.target.generation, false);
             if plan.host == pages::SETTINGS {
                 self.pages
@@ -380,9 +408,13 @@ impl Core {
             }
             // In particular, seat loss may leave the target around for
             // recovery. It no longer owns a displayed page or verification.
+            let projected = self.focus.phase == Phase::Present || plan.stage != Stage::Preparing;
             self.focus.phase = Phase::Idle;
             if self.ui.epoch(plan.host) == Some(plan.epoch) {
-                self.ui.emit(plan.host, Event::CancelFrame(plan.target));
+                self.ui.emit(plan.host, Event::CancelFrame(plan.target.clone()));
+                if projected && plan.host.is_management() {
+                    self.suspend_management(plan.host, &plan.target.task, plan.target.generation);
+                }
             }
         }
     }
@@ -391,7 +423,6 @@ impl Core {
         let Some(plan) = &self.monitor.frame else {
             return Ok(());
         };
-        let management = plan.host.is_management();
         let source = self.focus.current.clone().filter(|s| {
             s.active_host().and_then(|r| self.ui.epoch(r)) == plan.source_epoch
                 && self.switcher_target(&s.base.task).as_ref() == Some(&s.base)
@@ -402,9 +433,9 @@ impl Core {
         });
         let restart = (plan.host == Role::Home && self.ui.epoch(plan.host) == Some(plan.epoch))
             .then_some(plan.epoch);
-        if management { self.abandon_management_entry(""); }
         self.cancel_launch_intent();
         self.cancel_frame();
+        self.abandon_management_entry("")?;
         self.monitor.motion.cancel();
         if let Some(scene) = source {
             self.request_focus(scene)

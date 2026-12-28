@@ -191,8 +191,7 @@ def recover_settings(origin, settings):
     assert wait("主页") == origin
     for name in ("按键布局", "更新中心"):
         (client,) = clients(name)
-        assert owned(name, client)
-        x.request_close(client.window)
+        crash(name, client)  # a covered host must ignore ordinary close input
         until = time.monotonic() + 5
         while clients(name) and time.monotonic() < until:
             time.sleep(.04)
@@ -418,9 +417,9 @@ def preferences():
     wait("主页", 12)
     time.sleep(.35)
     key("e", "e", "Return")
-    time.sleep(.35)
-    key("Escape", "Right", "Return")
-    time.sleep(.35)
+    layouts_host = wait("按键布局")
+    switch("主页", "Escape")
+    key("Right", "Return")
     origin, settings_host = enter_settings()
     key("Return", "Down", "Down", "Return")
     snap("proxy")
@@ -452,8 +451,8 @@ def preferences():
     key("Escape")
     time.sleep(.3)
     key("Down", "Down", "Return", "Down", "Down", "Return")
-    # Layout management is still a Home sheet in P4.
-    assert wait("主页") == origin
+    assert wait("按键布局") == layouts_host
+    assert clients("主页") == [origin]
     snap("layout-management")
     key("Down", "Down", "Down", "Return")
     snap("preset-library")

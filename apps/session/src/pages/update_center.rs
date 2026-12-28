@@ -145,8 +145,7 @@ impl Core {
             _ => target,
         };
         if current.is_some() && target == Destination::Resume {
-            self.replay(UPDATES);
-            return Ok(());
+            return self.render_page(UPDATES);
         }
         if matches!(
             current,
@@ -160,8 +159,7 @@ impl Core {
             ))
         ) {
             self.inform("请先完成当前更新确认");
-            self.replay(UPDATES);
-            return Ok(());
+            return self.render_page(UPDATES);
         }
         let screen = match target {
             Destination::Resume => Screen::Hub,
@@ -170,8 +168,7 @@ impl Core {
             Destination::Frontend => Screen::Frontend,
             Destination::Banana => {
                 if matches!(current, Some(View::Updates(Screen::Banana(..)))) {
-                    self.replay(UPDATES);
-                    return Ok(());
+                    return self.render_page(UPDATES);
                 }
                 Screen::Banana(None, uuid::Uuid::new_v4())
             }
@@ -180,25 +177,12 @@ impl Core {
             }
         };
         if current == Some(View::Updates(screen.clone())) {
-            self.replay(UPDATES);
-            return Ok(());
+            return self.render_page(UPDATES);
         }
-        if screen != Screen::Hub {
-            if current.is_none() {
-                self.probe_update_screen(&Screen::Hub);
-            }
-            let stack = self.pages.stacks.entry(UPDATES).or_default();
-            if let Some(index) = self.pages.update_link.take() {
-                stack.truncate(index);
-            }
-            if stack.is_empty() {
-                stack.push(View::Updates(Screen::Hub));
-            }
-            if !matches!(stack.last(), Some(View::Updates(s)) if s == &screen) {
-                self.pages.update_link = Some(stack.len());
-            }
+        if screen != Screen::Hub && current.is_none() {
+            self.probe_update_screen(&Screen::Hub);
         }
-        self.push(UPDATES, View::Updates(screen.clone()))?;
+        self.open_tool_step(UPDATES, View::Updates(screen.clone()))?;
         if let (
             Destination::Runner {
                 install,

@@ -8,6 +8,7 @@ struct Instance {
     role: Role,
     install: Option<Uuid>,
     origin: Option<String>,
+    committed: bool,
 }
 
 struct Entry {
@@ -22,6 +23,12 @@ pub(super) struct Instances {
     // Only an explicit cross-application entry carries a return path. Focus
     // acquisition can span several turns while a cold host is starting.
     entry: Option<Entry>,
+    // A return may end in Home, Files or an external application. Keep
+    // the outgoing origin in place until that exact destination commits.
+    returning: Option<(String, String)>,
+    // Home is a permanent root, not a live task card. Only its Hidden
+    // sheet can be called from a management application.
+    hidden_origin: Option<String>,
 }
 
 impl Instances {
@@ -45,6 +52,7 @@ impl Instances {
                 role,
                 install,
                 origin: None,
+                committed: false,
             },
         );
         Ok(task)
@@ -58,10 +66,24 @@ impl Instances {
         self.live.get(task).map(|item| item.role)
     }
 
-    pub(super) fn abandon_other_entry(&mut self, task: &str) {
-        if self.entry.as_ref().is_some_and(|e| e.task != task) {
-            self.entry = None;
+    fn abandon_other_entry(&mut self, keep: &str) -> Option<Entry> {
+        if self.returning.as_ref().is_some_and(|(_, target)| target != keep) {
+            self.returning = None;
         }
+        self.entry.take_if(|entry| entry.task != keep)
+    }
+
+    pub(super) fn finish_return(&mut self, task: &str) {
+        if let Some((from, target)) = self.returning.take() {
+            if target == task {
+                let _ = self.take_source(&from);
+            }
+        }
+    }
+
+    fn destination(&self, task: &str) -> Option<View> {
+        self.entry.as_ref().filter(|entry| entry.task == task)
+            .and_then(|entry| entry.view.clone())
     }
 
     fn forget(&mut self, task: &str) -> Option<Instance> {
@@ -72,7 +94,21 @@ impl Instances {
         self.live.remove(task)
     }
 
+    pub(super) fn entering_hidden(&self) -> bool {
+        self.destination(Role::Home.task()) == Some(View::Hidden)
+    }
+
+    pub(super) fn forget_hidden_origin(&mut self) {
+        self.hidden_origin = None;
+    }
+
     pub(super) fn forget_source(&mut self, task: &str) {
+        if self.returning.as_ref().is_some_and(|(from, target)| from == task || target == task) {
+            self.returning = None;
+        }
+        if self.hidden_origin.as_deref() == Some(task) {
+            self.forget_hidden_origin();
+        }
         if let Some(e) = self
             .entry
             .as_mut()
@@ -90,6 +126,12 @@ impl Instances {
     }
 
     fn set_origin(&mut self, task: &str, mut origin: Option<String>) {
+        if task == Role::Home.task() {
+            // Home -> Settings -> Hidden is a valid round trip. The sheet
+            // closes on return, so it is not an ancestor in the task graph.
+            self.hidden_origin = origin;
+            return;
+        }
         if origin.as_deref() == Some(task) {
             return;
         }
@@ -110,7 +152,10 @@ impl Instances {
     // Only an accepted frame changes the return chain. During presentation
     // Focus::base() refers to the candidate, not the last committed task.
     pub(super) fn commit(&mut self, task: &str, previous: Option<&str>) {
-        let entry = self.entry.take().filter(|entry| entry.task == task);
+        if let Some(instance) = self.live.get_mut(task) {
+            instance.committed = true;
+        }
+        let entry = self.entry.take_if(|entry| entry.task == task);
         if let Some(entry) = entry {
             self.set_origin(task, entry.origin);
         } else if previous != Some(task) {
@@ -119,6 +164,9 @@ impl Instances {
     }
 
     fn take_source(&mut self, task: &str) -> Option<String> {
+        if task == Role::Home.task() {
+            return self.hidden_origin.take();
+        }
         self.live.get_mut(task)?.origin.take()
     }
 }
@@ -135,23 +183,110 @@ impl Core {
                 && db::detached_get(&self.db, &id.to_string())?.is_some()))
     }
 
-    pub(crate) fn abandon_management_entry(&mut self, keep: &str) {
-        let view = self.management.entry.as_ref()
-            .filter(|e| e.task != keep && self.management.role(&e.task) == Some(pages::STORAGE))
-            .and_then(|e| e.view.clone());
-        self.management.abandon_other_entry(keep);
-        if let Some(view) = view {
-            self.abandon_storage_entry(&view);
+    pub(super) fn management_target_live(&self, role: Role, task: &str) -> Result<bool> {
+        let Some(instance) = self.management.live.get(task).filter(|i| i.role == role) else {
+            return Ok(false);
+        };
+        match instance.install {
+            Some(id) => self.managed_install_exists(role, id),
+            None => Ok(true),
         }
     }
 
-    pub(crate) fn resume_file_owner(&mut self, task: &str) -> Result<()> {
+    fn discard_entry(&mut self, entry: Entry) {
+        if let Some(view) = entry.view {
+            if self.management.role(&entry.task) == Some(pages::STORAGE) {
+                self.abandon_storage_entry(&view);
+            }
+        }
+    }
+
+    pub(crate) fn abandon_management_entry(&mut self, keep: &str) -> Result<()> {
+        let Some(entry) = self.management.abandon_other_entry(keep) else { return Ok(()) };
+        let task = entry.task.clone();
+        if self.focus.target.as_ref().is_some_and(|scene| scene.base.task == task) {
+            self.cancel_frame();
+        }
+        self.discard_entry(entry);
+        if self.management.live.get(&task).is_some_and(|instance| !instance.committed) {
+            self.close_management(&task)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_hidden_games(&mut self, role: Role) -> Result<()> {
+        let Some(active) = self.focus.active().filter(|active| {
+            self.focus.confirmed
+                && active.role == Some(role)
+                && self.management.role(&active.task) == Some(role)
+                && self.switchable_task(&active.task)
+        }) else {
+            return Ok(());
+        };
+        let home = Role::Home.task();
+        self.abandon_management_entry("")?;
+        self.management.entry = Some(Entry {
+            task: home.into(),
+            view: Some(View::Hidden),
+            origin: Some(active.task),
+        });
+        if let Err(error) = self.go(home) {
+            self.abandon_management_entry("")?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn leave_hidden_games(&mut self) -> Result<()> {
+        let Some(origin) = self
+            .management
+            .hidden_origin
+            .as_ref()
+            .filter(|task| self.management.role(task).is_some() && self.switchable_task(task))
+            .cloned()
+        else {
+            return self.pop(Role::Home);
+        };
+        // Keep the sheet until the caller actually presents. A failed return
+        // still has its original grant and can be attempted again.
+        self.management.returning = Some((Role::Home.task().into(), origin.clone()));
+        self.resume_management_source(&origin)
+    }
+
+    pub(super) fn finish_app_return(&mut self, task: &str) -> Result<()> {
+        let close_hidden = self
+            .management
+            .returning
+            .as_ref()
+            .is_some_and(|(from, target)| from == Role::Home.task() && target == task);
+        self.management.finish_return(task);
+        if task != Role::Home.task() {
+            self.management.forget_hidden_origin();
+        }
+        if close_hidden && self.pages.view(Role::Home) == Some(View::Hidden) {
+            self.pop(Role::Home)?;
+        }
+        Ok(())
+    }
+
+    // Restoring the owner of a temporary surface preserves its own caller.
+    // The caller must verify that its specific operation is still live.
+    pub(crate) fn resume_management_source(&mut self, task: &str) -> Result<()> {
+        self.abandon_management_entry(task)?;
         if self.management.role(task).is_some() {
             self.management.entry = Some(Entry {
                 task: task.to_owned(), view: None, origin: Some(task.to_owned()),
             });
         }
-        self.go(task)
+        self.go_management(task)
+    }
+
+    fn go_management(&mut self, task: &str) -> Result<()> {
+        if let Err(error) = self.go(task) {
+            self.abandon_management_entry("")?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn open_management(
@@ -167,9 +302,13 @@ impl Core {
             );
         }
         let task = self.management.resolve(kind, install)?;
-        if self.management.entry.as_ref().is_some_and(|e| e.task != task || e.view != view) {
-            self.abandon_management_entry("");
+        self.abandon_management_entry(&task)?;
+        if let Some(entry) = self.management.entry.take_if(|e| e.view != view) {
+            // Replacing the request within one instance must not retire it.
+            self.cancel_frame();
+            self.discard_entry(entry);
         }
+        self.management.returning = None;
         let origin = self
             .focus
             .base()
@@ -181,40 +320,27 @@ impl Core {
             view,
             origin,
         });
-        self.go(&task)
+        self.go_management(&task)
     }
 
     pub(super) fn present_management(&mut self, role: Role, task: &str) -> Result<()> {
-        ensure!(
-            self.management.role(task) == Some(role),
-            "retired application"
-        );
-        if let Some(install) = self.management.live[task].install {
-            ensure!(
-                self.managed_install_exists(role, install)?,
-                "retired installation"
-            );
-        }
+        ensure!(self.management_target_live(role, task)?, "retired application or installation");
         if role != pages::SETTINGS {
             let generation = self.monitor.frame.as_ref().map(|_| self.focus.epoch);
             self.pages.bind_tool(role, task, generation);
         }
-        let mut view = self.management.entry.as_mut()
-            .filter(|entry| entry.task == task)
-            .and_then(|entry| entry.view.take());
+        let mut view = self.management.destination(task);
         if view.is_none() && role == pages::SETTINGS && self.pages.view(role).is_none() {
             view = Some(View::System(SettingsCategory::Network));
         }
         if let Some(view) = view {
             self.enter_management_page(role, view)?;
+        } else if role == pages::SETTINGS {
+            self.restore_settings_device_view()?;
+            self.replay(role);
         } else {
-            if role == pages::SETTINGS {
-                self.restore_settings_device_view()?;
-                self.replay(role);
-            } else {
-                ensure!(self.pages.view(role).is_some(), "missing application work");
-                self.render_page(role)?;
-            }
+            ensure!(self.pages.view(role).is_some(), "missing application work");
+            self.render_page(role)?;
         }
         Ok(())
     }
@@ -227,20 +353,12 @@ impl Core {
         else {
             return Ok(());
         };
-        let origin = self
-            .management
-            .take_source(&active.task)
-            .filter(|task| self.switchable_task(task));
-        if let Some(task) = &origin {
-            if self.management.role(task).is_some() {
-                self.management.entry = Some(Entry {
-                    task: task.clone(),
-                    view: None,
-                    origin: Some(task.clone()),
-                });
-            }
-        }
-        self.go(origin.as_deref().unwrap_or("home"))
+        let target = self.management.live[&active.task].origin.as_deref()
+            .filter(|task| self.switchable_task(task))
+            .unwrap_or("home")
+            .to_owned();
+        self.management.returning = Some((active.task, target.clone()));
+        self.resume_management_source(&target)
     }
 
     pub(super) fn management_cards(&self) -> impl Iterator<Item = Card> + '_ {
@@ -262,16 +380,29 @@ impl Core {
         })
     }
 
-    pub(super) fn close_management(&mut self, task: &str) -> Result<()> {
-        if self.management.entry.as_ref().is_some_and(|e| e.task == task) {
-            self.abandon_management_entry("");
+    fn retire_management_task(&mut self, task: &str) -> Option<Role> {
+        if let Some(entry) = self.management.entry.take_if(|e| e.task == task) {
+            self.discard_entry(entry);
         }
-        let Some(item) = self.management.forget(task) else {
-            return Ok(());
-        };
+        let item = self.management.forget(task)?;
+        if self.waiting.as_ref().is_some_and(|wait| wait.1 == task) {
+            self.waiting = None;
+        }
         self.focus.forget(task);
         let role = item.role;
         self.release_tool_task(role, task);
+        if !item.committed && role == pages::SAVES {
+            if let Some(install) = item.install {
+                self.archives.close_view(install);
+            }
+        }
+        Some(role)
+    }
+
+    pub(super) fn close_management(&mut self, task: &str) -> Result<()> {
+        let Some(role) = self.retire_management_task(task) else {
+            return Ok(());
+        };
         let current = self.owner_task().as_deref() == Some(task);
         if !self.management.live.values().any(|i| i.role == role) {
             self.forget_page_client(role)?;
@@ -296,12 +427,7 @@ impl Core {
             .map(|(task, _)| task.clone())
             .collect();
         for task in retired {
-            if self.management.entry.as_ref().is_some_and(|e| e.task == task) {
-                self.abandon_management_entry("");
-            }
-            self.release_tool_task(role, &task);
-            self.focus.forget(&task);
-            self.management.forget(&task);
+            let _ = self.retire_management_task(&task);
         }
         self.remove_after.remove(&role);
         self.forget_page_client(role)?;
@@ -339,6 +465,38 @@ mod tests {
     }
 
     #[test]
+    fn hidden_sheet_preserves_its_callers_origin_until_the_return_commits() -> Result<()> {
+        let mut live = Instances::default();
+        let home = Role::Home.task();
+        let settings = live.resolve(ManagementKind::Settings, None)?;
+        live.set_origin(&settings, Some(home.into()));
+        live.entry = Some(Entry {
+            task: home.into(),
+            origin: Some(settings.clone()),
+            view: Some(View::Hidden),
+        });
+        assert!(live.entering_hidden());
+        assert!(live.hidden_origin.is_none());
+        live.commit(home, Some(&settings));
+        assert_eq!(live.hidden_origin.as_ref(), Some(&settings));
+        live.returning = Some((home.into(), settings.clone()));
+        let _ = live.abandon_other_entry(home);
+        live.commit(home, Some(home));
+        assert_eq!(live.hidden_origin.as_ref(), Some(&settings));
+        live.returning = Some((home.into(), settings.clone()));
+        live.finish_return(&settings);
+        assert!(live.hidden_origin.is_none());
+        assert_eq!(live.take_source(&settings).as_deref(), Some(home));
+        live.set_origin(home, Some(settings.clone()));
+        live.commit(home, Some("files"));
+        assert!(live.hidden_origin.is_none(), "ordinary switch");
+        live.set_origin(home, Some(settings.clone()));
+        live.forget(&settings);
+        assert!(live.hidden_origin.is_none(), "retired caller");
+        Ok(())
+    }
+
+    #[test]
     fn only_a_committed_entry_changes_an_explicit_return_path() -> Result<()> {
         let mut live = Instances::default();
         let task = live.resolve(ManagementKind::Settings, None)?;
@@ -348,7 +506,7 @@ mod tests {
             origin: Some("new".into()),
             view: None,
         });
-        live.abandon_other_entry("files");
+        assert!(live.abandon_other_entry("files").is_some());
         live.commit(&task, Some(&task));
         assert_eq!(live.live[&task].origin.as_deref(), Some("files"));
         live.commit(&task, Some("other application"));
@@ -378,10 +536,41 @@ mod tests {
             origin: Some(a.clone()),
             view: Some(View::Storage),
         });
-        live.abandon_other_entry(&c);
+        assert!(live.abandon_other_entry(&c).is_some());
         assert!(live.entry.is_none());
         assert_eq!(live.take_source(&c), Some(b));
         assert!(live.take_source(&c).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn retries_keep_the_entry_and_only_a_committed_return_consumes_the_source() -> Result<()> {
+        let mut live = Instances::default();
+        let parent = live.resolve(ManagementKind::Storage, None)?;
+        let child = live.resolve(ManagementKind::Updates, None)?;
+        live.set_origin(&parent, Some("files".into()));
+        live.entry = Some(Entry {
+            task: child.clone(), view: Some(View::Diagnostics), origin: Some(parent.clone()),
+        });
+        assert_eq!(live.destination(&child), Some(View::Diagnostics));
+        assert!(live.abandon_other_entry(&child).is_none());
+        assert!(!live.live[&child].committed);
+        assert_eq!(live.destination(&child), Some(View::Diagnostics));
+        live.commit(&child, Some(&parent));
+        assert!(live.live[&child].committed);
+        assert!(live.destination(&child).is_none());
+        live.returning = Some((child.clone(), parent.clone()));
+        assert!(live.abandon_other_entry("home").is_none());
+        live.finish_return(&parent);
+        assert_eq!(live.live[&child].origin.as_ref(), Some(&parent));
+        live.returning = Some((child.clone(), parent.clone()));
+        live.entry = Some(Entry {
+            task: parent.clone(), view: None, origin: Some(parent.clone()),
+        });
+        live.commit(&parent, Some(&child));
+        live.finish_return(&parent);
+        assert_eq!(live.take_source(&child), None);
+        assert_eq!(live.take_source(&parent).as_deref(), Some("files"));
         Ok(())
     }
 }

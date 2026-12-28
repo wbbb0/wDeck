@@ -674,11 +674,9 @@ impl Core {
             (_, "battery") => return self.push(r, View::Device("power".into())),
             (_, "theme") => return self.push(r, View::Theme),
             (_, "storage") => return self.open(r, Route::Storage),
-            (View::Storage, "hidden") => {
-                self.push(Role::Home, View::Hidden)?;
-                return self.go("home");
+            (View::Storage | View::System(SettingsCategory::Storage), "hidden") => {
+                return self.open(r, Route::Hidden)
             }
-            (_, "hidden") => return self.push(r, View::Hidden),
             (_, "power") => return self.push(r, View::Power),
             (_, "cancel") => return self.pop(r),
             (_, "double") => {
@@ -737,7 +735,7 @@ impl Core {
             }
             (View::Legacy, k) => self.legacy_request(k),
             (View::Hidden, k) if k.starts_with("unhide:") => {
-                self.game_action(&k[7..], GameAction::Restore)?
+                return self.game_action(&k[7..], GameAction::Restore)
             }
             (View::Power, k) if k.starts_with("stop:") => {
                 return self.confirm_background_exit(r, &k[5..])
@@ -881,7 +879,7 @@ impl Core {
 
     pub(super) fn show_exit_wait(&mut self, role: Role, key: &str) {
         let view = View::Confirm(key.to_owned());
-        if let Some(current) = self.pages.stacks.get_mut(&role).and_then(|s| s.last_mut()) {
+        if let Some(current) = self.pages.view_mut(role) {
             *current = view.clone();
         }
         self.present(

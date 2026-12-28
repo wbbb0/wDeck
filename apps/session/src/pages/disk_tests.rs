@@ -92,6 +92,7 @@ fn storage_saves_steam_and_updates_cannot_borrow_each_others_grants() {
     let roles = [HOME, SETTINGS, SAVES, STEAM_LIST, STORAGE, UPDATES];
     let id = uuid::Uuid::new_v4();
     for (owner, view) in [
+        (HOME, View::Hidden),
         (SAVES, View::Saves(id.to_string())),
         (STORAGE, View::Storage),
         (STORAGE, View::Legacy),
@@ -113,6 +114,21 @@ fn storage_saves_steam_and_updates_cannot_borrow_each_others_grants() {
             );
         }
     }
+}
+
+#[test]
+fn hidden_rows_stay_inert_until_the_home_frame_commits() {
+    let mut pages = Pages::default();
+    pages.stacks.insert(HOME, vec![View::Hidden]);
+    let wire = pages.grant(
+        HOME,
+        View::Hidden,
+        Page::new("hidden", "已隐藏的游戏").fields([Field::new("unhide:id", "恢复").action()]),
+    );
+    pages.hidden_candidate = Some(42);
+    assert!(pages.authorize(HOME, wire.revision, "unhide:id", "").is_none());
+    pages.hidden_candidate = None;
+    assert!(pages.authorize(HOME, wire.revision, "unhide:id", "").is_some());
 }
 
 #[test]
@@ -187,7 +203,16 @@ fn storage_actor_archive_replies_follow_the_install_and_generation() -> Result<(
     assert_eq!(save_page(&core).revision, revision);
     assert!(core.push(HOME, View::Saves(first.id())).is_err());
     assert!(core.push(SAVES, View::Saves(second.id())).is_err());
+    // A rejected entry never reached the host. Its current field grant must
+    // still work without a replay, and still belong to the first installation.
+    assert_eq!(core.pages.view(SAVES), Some(View::Saves(first.id())));
+    assert_eq!(core.pages.management_task(SAVES), Some(a.as_str()));
+    assert_eq!(
+        core.pages.permits.get(&SAVES).map(|p| p.wire.revision),
+        Some(revision)
+    );
     core.field(SAVES, revision, "manual-path", "save".into())?;
+    assert_eq!(save_page(&core).field("manual-path").unwrap().value, "save");
     save_press(&mut core, "manual-add")?;
     save_press(&mut core, "exchange-open")?;
     save_press(&mut core, "exchange-export")?;
@@ -252,8 +277,9 @@ fn storage_actor_save_file_requests_are_bound_to_the_requesting_instance() -> Re
     let first = publish(&mut core)?;
     let second = publish_named(&mut core, "Second")?;
     let mut offers = Vec::new();
+    let mut owners = Vec::new();
     for (game, browser, key) in [(&first, 8, "exchange-export"), (&second, 9, "exchange-import")] {
-        enter_saves(&mut core, game)?;
+        owners.push(enter_saves(&mut core, game)?);
         finish_archive(&mut core)?;
         save_press(&mut core, "exchange-open")?;
         save_press(&mut core, key)?;
@@ -283,6 +309,7 @@ fn storage_actor_save_file_requests_are_bound_to_the_requesting_instance() -> Re
     assert!(core.archives.picker_owner(second_pick).is_none());
     assert_eq!(core.archives.picker_owner(first_pick), Some(first_owner));
     assert!(save_page(&core).field("exchange-import").is_some());
+    assert_eq!(core.waiting.as_ref().map(|w| &w.1), Some(&owners[1]));
     let revision = save_page(&core).revision;
     core.file_tab_lifecycle(70, FileTabCommand::Current { browser: Some(8) })?;
     core.finish_file_request(70, 0, b, 9, 0, None)?;
@@ -290,6 +317,12 @@ fn storage_actor_save_file_requests_are_bound_to_the_requesting_instance() -> Re
     assert!(core.archives.picker_owner(first_pick).is_none());
     assert_eq!(save_page(&core).revision, revision);
     assert!(core.archives.page(first.install.id).unwrap().field("exchange-export").is_some());
+    assert_eq!(core.waiting.as_ref().map(|w| &w.1), Some(&owners[0]));
+    assert_eq!(core.pages.management_task(SAVES), Some(owners[1].as_str()));
+    present_actor(&mut core, SAVES)?;
+    assert_eq!(core.pages.management_task(SAVES), Some(owners[0].as_str()));
+    assert_eq!(core.pages.archive, Some(first_owner));
+    assert!(save_page(&core).field("exchange-export").is_some());
     Ok(())
 }
 
@@ -395,7 +428,7 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     core.go(&first_task)?;
     assert_eq!(focus_game(&mut core, 1)?, first_task);
     assert_eq!(core.pages.view(GAME), a);
-    assert_eq!(core.pages.stacks[&GAME].len(), 2);
+    assert_eq!(core.pages.views_mut(GAME).count(), 2);
     press(&mut core, "apply")?;
     core.go(&second_task)?;
     assert_eq!(focus_game(&mut core, 2)?, second_task);
@@ -486,11 +519,11 @@ fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Res
     let mut core = Core::create(actor_paths(&temp)?, false, tx, updates)?;
     let category = View::System(SettingsCategory::Storage);
     core.open_management(ManagementKind::Settings, None, Some(category.clone()))?;
-    present_actor(&mut core, SETTINGS)?;
+    let settings = present_actor(&mut core, SETTINGS)?;
     let revision = core.pages.permits[&SETTINGS].wire.revision;
     core.field(SETTINGS, revision, "storage", String::new())?;
-    present_actor(&mut core, STORAGE)?;
-    assert_eq!(core.pages.view(SETTINGS), Some(category));
+    let storage = present_actor(&mut core, STORAGE)?;
+    assert_eq!(core.pages.view(SETTINGS), Some(category.clone()));
     assert!(core.pages.view(HOME).is_none());
     assert!(core.push(HOME, View::Storage).is_err());
     assert!(core.push(STORAGE, View::Hidden).is_err());
@@ -499,15 +532,83 @@ fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Res
     core.field(STORAGE, revision, "game-pause", enable.to_string())?;
     assert_eq!(core.pause_default() == db::PauseMode::Auto, enable);
 
+    let mut root = storage_page(&core).clone();
+    core.pages.tool_wire(STORAGE, &mut root, SettingsMove::Replay);
+    let parent = root.management_navigation.context("storage projection")?.entry;
     storage_press(&mut core, "legacy")?;
     assert_eq!(core.pages.view(STORAGE), Some(View::Legacy));
+    let legacy = storage_page(&core).revision;
     core.back(STORAGE)?;
+    core.tool_return(STORAGE, legacy, Some(parent))?;
+    assert_eq!(core.pages.view(STORAGE), Some(View::Storage));
     let root = storage_page(&core).revision;
     core.legacy_complete(1, legacy::Inventory::default())?;
     assert_eq!(storage_page(&core).revision, root);
+    let id = publish(&mut core)?.id();
     storage_press(&mut core, "hidden")?;
+    assert!(core.pages.view(HOME).is_none(), "no early Home mutation");
+    core.present_home_page()?;
+    core.finish_hidden_frame(core.focus.epoch, false);
+    assert!(core.pages.view(HOME).is_none());
+    assert!(!core.pages.permits.contains_key(&HOME));
+    assert_eq!(present_actor(&mut core, HOME)?, "home");
     assert_eq!(core.pages.view(HOME), Some(View::Hidden));
     assert_eq!(core.pages.view(STORAGE), Some(View::Storage));
+
+    // A rescan while the sheet is open must replace its grant. A late row
+    // from before the rescan cannot restore a newly hidden installation.
+    let key = format!("unhide:{id}");
+    let old = core.pages.permits[&HOME].wire.revision;
+    db::set_hidden(&core.db, &id, true)?;
+    core.reload()?;
+    let hidden = &core.pages.permits[&HOME].wire;
+    assert_ne!(old, hidden.revision);
+    assert!(hidden.field(&key).is_some());
+    let revision = hidden.revision;
+    core.field(HOME, old, &key, String::new())?;
+    assert!(core.game(&id)?.hidden);
+    core.field(HOME, revision, &key, String::new())?;
+    assert!(!core.game(&id)?.hidden);
+    assert!(core.pages.permits[&HOME].wire.field(&key).is_none());
+
+    // B resumes the exact source. That return must preserve the older
+    // Settings -> Storage call chain, even though both hosts stay alive.
+    core.back(HOME)?;
+    assert_eq!(core.pages.view(HOME), Some(View::Hidden));
+    core.abandon_management_entry("")?;
+    core.go("home")?;
+    present_actor(&mut core, HOME)?;
+    assert_eq!(core.pages.view(HOME), Some(View::Hidden));
+    core.back(HOME)?;
+    assert_eq!(present_actor(&mut core, STORAGE)?, storage);
+    assert!(core.pages.view(HOME).is_none());
+    assert_eq!(core.pages.view(STORAGE), Some(View::Storage));
+    assert_eq!(storage_page(&core).field("hidden").unwrap().value, "0");
+    let revision = storage_page(&core).revision;
+    core.back(STORAGE)?;
+    core.tool_return(STORAGE, revision, None)?;
+    assert_eq!(present_actor(&mut core, SETTINGS)?, settings);
+    assert_eq!(core.pages.view(SETTINGS), Some(category.clone()));
+
+    let revision = core.pages.permits[&SETTINGS].wire.revision;
+    core.field(SETTINGS, revision, "hidden", String::new())?;
+    present_actor(&mut core, HOME)?;
+    core.back(HOME)?;
+    assert_eq!(present_actor(&mut core, SETTINGS)?, settings);
+    assert_eq!(core.pages.view(SETTINGS), Some(category));
+
+    // A lost source is not a new application entry. Local visits keep the
+    // normal Home B behavior and never inherit the obsolete return path.
+    let revision = core.pages.permits[&SETTINGS].wire.revision;
+    core.field(SETTINGS, revision, "hidden", String::new())?;
+    present_actor(&mut core, HOME)?;
+    core.lost_management(SETTINGS)?;
+    core.back(HOME)?;
+    assert!(core.waiting.is_none() && core.pages.view(HOME).is_none());
+    core.open(HOME, Route::Hidden)?;
+    assert_eq!(core.pages.view(HOME), Some(View::Hidden));
+    core.back(HOME)?;
+    assert!(core.waiting.is_none() && core.pages.view(HOME).is_none());
     Ok(())
 }
 
@@ -674,7 +775,7 @@ fn storage_actor_uninstall_and_reassociate() -> Result<()> {
     )?;
     core.open(HOME, Route::Disk)?;
     assert!(!core.disk.active && core.pages.view(HOME).is_none());
-    present_actor(&mut core, STORAGE)?;
+    let storage = present_actor(&mut core, STORAGE)?;
     assert!(core.disk.active);
     core.forget_page_client(HOME)?;
     assert!(core.disk.active);
@@ -728,25 +829,39 @@ fn storage_actor_uninstall_and_reassociate() -> Result<()> {
     storage_press(&mut core, &format!("game:{id}"))?;
     let retained = core.pages.view(STORAGE);
     storage_press(&mut core, "saves")?;
-    let saves = Role::App(ManagementKind::Saves);
-    present_actor(&mut core, saves)?;
-    assert_eq!(core.pages.view(saves), Some(View::Saves(game.id())));
-    assert_ne!(core.pages.permits[&saves].wire.id, "saves.unavailable");
-    core.return_from_management(saves)?;
-    present_actor(&mut core, STORAGE)?;
+    present_actor(&mut core, SAVES)?;
+    assert_eq!(core.pages.view(SAVES), Some(View::Saves(game.id())));
+    assert_ne!(save_page(&core).id, "saves.unavailable");
+    core.back(SAVES)?;
+    assert_eq!(present_actor(&mut core, STORAGE)?, storage);
     assert_eq!(core.pages.view(STORAGE), retained);
     storage_press(&mut core, "associate")?;
     let choose = format!("attach:{}", new.install.id);
     storage_press(&mut core, &choose)?;
     assert!(storage_page(&core).field("entry-0").is_some());
+    // Returning to Storage does not complete the detached archive inspection.
+    // The pending read must prevent association even without a prefix.
+    assert!(core.archives.busy_for_repair(id));
+    storage_press(&mut core, "yes")?;
+    assert!(!core.disk.busy() && core.game(&new.id()).is_ok());
+    let candidates = storage_page(&core).revision;
+    finish_archive(&mut core)?;
+    assert!(!core.archives.busy_for_repair(id));
+    assert_eq!(storage_page(&core).revision, candidates);
+
+    // Now exercise the worker's independent prefix check and a fresh retry.
+    storage_press(&mut core, &choose)?;
     let prefix = core.paths.prefixes.join(new.id());
     fs::create_dir(&prefix)?;
     storage_press(&mut core, "yes")?;
+    assert!(core.disk.blocks(id) && core.disk.blocks(new.install.id));
     finish(&mut core)?;
     assert!(core.game(&new.id()).is_ok());
+    assert!(prefix.is_dir() && !storage_page(&core).error.is_empty());
     fs::remove_dir(prefix)?;
     storage_press(&mut core, &choose)?;
     storage_press(&mut core, "yes")?;
+    assert!(core.disk.blocks(id) && core.disk.blocks(new.install.id));
     finish(&mut core)?;
     assert!(core.game(&new.id()).is_err(), "{}", storage_page(&core).error);
     let restored = core.game(&game.id())?;
@@ -777,18 +892,20 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     )?;
     let original_root = core.workflow.root().to_owned();
     core.choose_root(target.path().to_owned())?;
-    core.focus.current = Some(focus::Scene {
-        base: focus::Target::ui(HOME, 96, "home".into()),
-        layer: None,
-    });
-    core.focus.confirmed = true;
-    assert!(core.accepts_page_reply(HOME, core.focus.epoch));
+    // Consume the pending startup entry before checking for late navigation.
+    assert_eq!(present_actor(&mut core, HOME)?, "home");
+    let home_epoch = core.focus.epoch;
+    assert!(core.accepts_page_reply(HOME, home_epoch));
+    assert!(core.waiting.is_none() && core.pages.view(HOME).is_none());
 
     // A -> B -> A can have the same focus epoch and page identity. A late
     // volume check must not navigate on behalf of the earlier visit.
     core.route_default_move(original.clone())?;
-    core.push(HOME, View::Hidden)?;
+    core.open(HOME, Route::Hidden)?;
+    assert_eq!(core.pages.view(HOME), Some(View::Hidden));
     core.back(HOME)?;
+    assert_eq!(core.focus.epoch, home_epoch);
+    assert!(core.waiting.is_none() && core.pages.view(HOME).is_none());
     let old = core.transfers.reports.recv_timeout(WAIT)?;
     core.transfer_report(old)?;
     assert!(core.waiting.is_none() && core.pages.view(HOME).is_none());

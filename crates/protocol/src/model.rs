@@ -516,6 +516,10 @@ pub struct Field {
     pub value: String,
     pub icon: String,
     pub control: Control,
+    /// Stable wire values parallel to Choice.items. Older controls use an
+    /// index in the exact option snapshot authorized by the page revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_values: Option<Box<[String]>>,
     pub disabled: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unavailable: String,
@@ -699,11 +703,44 @@ impl Field {
         items: impl IntoIterator<Item = impl Into<String>>,
         index: usize,
     ) -> Self {
+        self.choice_values = None;
         self.control = Control::Choice {
             items: items.into_iter().map(Into::into).collect(),
             index,
         };
         self
+    }
+    /// Pair each display label with its domain value, independent of order.
+    pub fn choice_with_values(
+        mut self,
+        options: impl IntoIterator<Item = (impl ToString, impl Into<String>)>,
+        index: usize,
+    ) -> Self {
+        let (values, items): (Vec<_>, _) = options
+            .into_iter()
+            .map(|(value, label)| (value.to_string(), label.into()))
+            .unzip();
+        self.control = Control::Choice { items, index };
+        self.choice_values = Some(values.into_boxed_slice());
+        self
+    }
+    pub fn choice_index(&self, value: &str) -> Option<usize> {
+        let Control::Choice { items, .. } = &self.control else {
+            return None;
+        };
+        if let Some(values) = &self.choice_values {
+            if values.len() != items.len() || value.is_empty() {
+                return None;
+            }
+            let mut matches = values
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| id.as_str() == value);
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        } else {
+            value.parse::<usize>().ok().filter(|&i| i < items.len())
+        }
     }
     pub fn range(mut self, min: i32, max: i32, step: i32, value: i32) -> Self {
         self.control = Control::Range {
@@ -743,7 +780,7 @@ impl Field {
                 ..
             } if min < max => value.parse::<i32>().ok()? == *current,
             Control::Toggle(current) => (value == "true") == *current,
-            Control::Choice { index, .. } => value.parse::<usize>().ok()? == *index,
+            Control::Choice { index, .. } => self.choice_index(value)? == *index,
             Control::Text { secret: false, .. } => value == self.value,
             _ => return None,
         };
@@ -760,7 +797,7 @@ impl Field {
         }
         match &self.control {
             Control::Read | Control::Path | Control::Progress { .. } => false,
-            Control::Choice { items, .. } => value.parse::<usize>().is_ok_and(|x| x < items.len()),
+            Control::Choice { .. } => self.choice_index(value).is_some(),
             Control::Range { min, max, step, .. } => value.parse::<i32>().is_ok_and(|x| {
                 *step > 0
                     && (*min..=*max).contains(&x)
@@ -1019,6 +1056,10 @@ pub struct Page {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<EditableList>,
     pub cursor: String,
+    /// Nonzero only for explicit navigation. Replaying a page does not
+    /// issue another request, even when the write revision changes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cursor_request: u64,
     pub primary: String,
     pub secondary: String,
     pub steps: Vec<String>,
@@ -1057,10 +1098,25 @@ impl Page {
         }
         self
     }
+    /// Navigation identity excludes authorization revisions and opening hints.
+    pub fn same_sheet(&self, next: &Page) -> bool {
+        self.id == next.id
+            && self.style == next.style
+            && self.tabs == next.tabs
+            && (!self.tabs || self.step == next.step)
+    }
     /// Both endpoints renew the very same edit contract. Presentation
     /// changes are harmless. Secrets and changed originals never carry over.
     pub fn preserves_edit(&self, next: &Page, key: &str) -> bool {
-        if self.id != next.id || self.style != next.style {
+        self.same_edit(next, key, false)
+    }
+    /// An unchanged text contract with a different original is a conflict.
+    /// Keep the user's buffer for review without renewing its write permit.
+    pub fn text_conflict(&self, next: &Page, key: &str) -> bool {
+        self.same_edit(next, key, true)
+    }
+    fn same_edit(&self, next: &Page, key: &str, conflict: bool) -> bool {
+        if !self.same_sheet(next) {
             return false;
         }
         let (Some(original), Some(fresh)) = (self.field(key), next.field(key)) else {
@@ -1076,6 +1132,32 @@ impl Page {
             return false;
         }
         let mut display = original.clone();
+        if conflict {
+            if !matches!(original.control, Control::Text { .. }) || original.value == fresh.value {
+                return false;
+            }
+            display.value.clone_from(&fresh.value);
+        } else if let (Control::Choice { index, .. }, Some(values)) =
+            (&original.control, &original.choice_values)
+        {
+            let Control::Choice {
+                index: selected, ..
+            } = &fresh.control
+            else {
+                return false;
+            };
+            let Some(value) = values.get(*index) else {
+                return false;
+            };
+            if fresh.choice_values.is_none()
+                || original.choice_index(value) != Some(*index)
+                || fresh.choice_index(value) != Some(*selected)
+            {
+                return false;
+            }
+            display.choice_values.clone_from(&fresh.choice_values);
+            display.control.clone_from(&fresh.control);
+        }
         display.detail.clone_from(&fresh.detail);
         if self.tabs && next.tabs && self.step == 1 && next.step == 1 {
             // A candidate can arrive while the user is editing this value.
@@ -1348,6 +1430,33 @@ impl Pick {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_choices_authorize_values_and_only_renew_the_same_original() {
+        let field = |options, index| {
+            Field::new("mode", "模式")
+                .keep_edit()
+                .choice_with_values(options, index)
+                .default_value("wide")
+        };
+        let a = field([("wide", "显示"), ("small", "显示")], 0);
+        let b = field([("small", "小"), ("wide", "宽")], 1);
+        let page = Page::new("modes", "").fields([a]);
+        let mut next = Page::new("modes", "").fields([b]);
+        next.revision = 2;
+        assert!(page.preserves_edit(&next, "mode"));
+        assert_eq!(next.fields[0].reset_value(), Some(("wide", true)));
+        assert!(next.accepts(2, "mode", "small"));
+        assert!(!next.accepts(0, "mode", "small"));
+        assert!(!next.accepts(2, "mode", "0"));
+        next.fields[0] = field([("small", "小"), ("wide", "宽")], 0);
+        assert!(!page.preserves_edit(&next, "mode"));
+        next.fields[0] = field([("wide", "小"), ("wide", "宽")], 0);
+        assert!(!next.accepts(2, "mode", "wide"));
+        assert!(!page.preserves_edit(&next, "mode"));
+        let decoded: Page = serde_json::from_slice(&serde_json::to_vec(&page).unwrap()).unwrap();
+        assert_eq!(page, decoded);
+    }
 
     #[test]
     fn editor_candidate_is_scoped_to_one_visible_non_secret_text_control() {

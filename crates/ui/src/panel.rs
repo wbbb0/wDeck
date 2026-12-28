@@ -5,6 +5,7 @@ use crate::{
     strings, sync_rows, Cover, Deck, Line, PreviewView, SheetData,
 };
 use slint::ComponentHandle;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use wdeck_protocol::{Control, Emphasis, Field, Nav, Page, Style};
 
@@ -28,6 +29,8 @@ pub struct Panel {
     capacity: capacity::Layout,
     viewport: Option<(f32, bool, bool)>,
     pub choice: Option<Choice>,
+    // A cursor is an opening hint, not a second owner of the current row.
+    last_cursor: Option<(String, u64)>,
     range: Option<RangeIntent>,
 }
 struct RangeIntent {
@@ -38,10 +41,97 @@ struct RangeIntent {
 pub struct Choice {
     pub field: String,
     pub revision: u64,
-    pub remote: bool,
+    /// Local dialogs stay underneath their choice. Remote parents are
+    /// already held by Context and remain the sole authority for writes.
+    pub local_parent: Option<Box<Panel>>,
 }
 
 impl Panel {
+    fn choice_page(field: &Field) -> Option<(Page, usize)> {
+        let Control::Choice { items, index } = &field.control else {
+            return None;
+        };
+        if field.disabled || items.is_empty() {
+            return None;
+        }
+        let values = field.choice_values.as_deref();
+        if let Some(ids) = values {
+            let mut seen = HashSet::with_capacity(ids.len());
+            if *index >= items.len()
+                || items.len() != ids.len()
+                || ids.iter().any(|id| id.is_empty() || !seen.insert(id))
+            {
+                eprintln!("wdeck-ui: invalid or ambiguous choice values");
+                return None;
+            }
+        }
+        let page = Page::new("choice", &field.label)
+            .style(Style::Dialog)
+            .fields(items.iter().enumerate().map(|(i, label)| {
+                let key = values.map_or_else(|| i.to_string(), |ids| ids[i].clone());
+                Field::new(key, label)
+                    .value(if *index == i { "✓" } else { "" })
+                    .action()
+            }));
+        Some((page, (*index).min(items.len() - 1)))
+    }
+
+    pub(crate) fn dropdown(field: &Field, revision: u64, local: &mut Option<Self>) -> Option<Self> {
+        let (page, index) = Self::choice_page(field)?;
+        let mut menu = Self::new(page);
+        menu.index = index;
+        menu.choice = Some(Choice {
+            field: field.key.clone(),
+            revision,
+            local_parent: local.take().map(Box::new),
+        });
+        Some(menu)
+    }
+
+    /// A local popup borrows the parent's permit, never the popup row number.
+    pub(crate) fn refresh_choice(&mut self, parent: &Panel, next: &Page) -> Option<()> {
+        let choice = self.choice.as_ref()?;
+        let old = parent.page.field(&choice.field)?;
+        let fresh = next.field(&choice.field)?;
+        if choice.local_parent.is_some()
+            || !parent.page.same_sheet(next)
+            || parent.has_new_cursor(next)
+            || choice.revision != parent.page.revision
+        {
+            return None;
+        }
+        if choice.revision == next.revision && old == fresh {
+            return Some(());
+        }
+        parent.renewed_edit(Some(next), &choice.field, choice.revision)?;
+        if old.choice_values.is_none() {
+            // Indexed controls can only reuse an identical, unambiguous snapshot.
+            let Control::Choice { items, .. } = &old.control else {
+                return None;
+            };
+            let mut seen = HashSet::with_capacity(items.len());
+            if !items.iter().all(|s| seen.insert(s)) {
+                return None;
+            }
+        }
+        if old.control != fresh.control || old.choice_values != fresh.choice_values {
+            let (page, _) = Self::choice_page(fresh)?;
+            page.field(&self.field()?.key)?;
+            self.replace(page);
+        }
+        self.choice.as_mut()?.revision = next.revision;
+        Some(())
+    }
+
+    pub(crate) fn has_new_cursor(&self, next: &Page) -> bool {
+        !next.cursor.is_empty()
+            && (!self.page.same_sheet(next)
+                || self.last_cursor.as_ref().is_none_or(|(key, request)| {
+                    key != &next.cursor
+                        || next.cursor_request != 0 && next.cursor_request != *request
+                }))
+    }
+
     pub(crate) fn range_token(&self, field: &Field, focus: u64) -> Option<String> {
         let Control::Range { min, max, step, .. } = field.control else {
             return None;
@@ -129,7 +219,7 @@ impl Panel {
             || old.style != next.style
             || old.capacity.is_some() != next.capacity.is_some()
             || (old.capacity.is_some() && old.note.is_empty() != next.note.is_empty())
-            || (!next.cursor.is_empty() && next.cursor != old.cursor)
+            || self.has_new_cursor(next)
             || old.art.is_empty() != next.art.is_empty()
             || (old.error.is_empty() && old.progress.is_empty())
                 != (next.error.is_empty() && next.progress.is_empty())
@@ -156,11 +246,26 @@ impl Panel {
             .eq(next_rows)
     }
 
-    pub(crate) fn scroll_position(&self) -> f32 {
-        self.flow.scroll
+    pub(crate) fn anchor(&self) -> Option<f32> {
+        self.flow.row_y(self.index).map(|y| y - self.flow.scroll)
     }
-    pub(crate) fn restore_scroll(&mut self, scroll: f32) {
-        self.flow.scroll = scroll;
+    pub(crate) fn restore_anchor(&mut self, offset: f32) {
+        if let Some(y) = self.flow.row_y(self.index) {
+            self.flow.scroll = (y - offset).max(0.);
+        }
+    }
+    fn neighbor(&self, page: &Page) -> Option<usize> {
+        let remaining: HashMap<_, _> = page
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| (&field.key, index))
+            .collect();
+        let old = &self.page.fields;
+        old.iter()
+            .skip(self.index + 1)
+            .chain(old.iter().take(self.index).rev())
+            .find_map(|field| remaining.get(&field.key).copied())
     }
     pub fn replace(&mut self, mut page: Page) {
         if self
@@ -170,7 +275,28 @@ impl Panel {
         {
             self.range = None;
         }
-        let same = page.id == self.page.id && page.style == self.page.style;
+        let same = self.page.same_sheet(&page);
+        let locate = self.has_new_cursor(&page);
+        if !same {
+            self.last_cursor = None;
+        }
+        if locate {
+            self.last_cursor = Some((page.cursor.clone(), page.cursor_request));
+        }
+        // Reject collisions before splitting ordinary rows and footer actions.
+        let mut seen = HashMap::with_capacity(page.fields.len());
+        let mut ambiguous = Vec::new();
+        for (i, field) in page.fields.iter().enumerate() {
+            if let Some(previous) = seen.insert(&field.key, i) {
+                ambiguous.extend([previous, i]);
+            }
+        }
+        if !ambiguous.is_empty() {
+            eprintln!("wdeck-ui: duplicate field keys in page");
+            for i in ambiguous {
+                page.fields[i].disabled = true;
+            }
+        }
         let mut start_row = false;
         let footer: Vec<_> = page
             .fields
@@ -205,11 +331,17 @@ impl Panel {
             && (!same
                 || page.title != self.page.title
                 || binding::selected_tab(&page) != binding::selected_tab(&self.page));
-        let key = if same && page.cursor.is_empty() && !binding_changed {
-            self.field().map(|f| f.key.as_str()).unwrap_or_default()
+        let retain = same && !locate && !binding_changed;
+        let key = if retain {
+            self.page
+                .fields
+                .get(self.index)
+                .map(|f| f.key.as_str())
+                .unwrap_or_default()
         } else {
             &page.cursor
         };
+        let anchor = retain.then(|| self.anchor()).flatten();
         self.index = page
             .fields
             .iter()
@@ -225,8 +357,8 @@ impl Panel {
                                 .position(|f| binding::is_target(f) && !f.disabled)
                         })
                         .unwrap_or_default()
-                } else if same {
-                    self.index.min(page.fields.len().saturating_sub(1))
+                } else if retain {
+                    self.neighbor(&page).unwrap_or_default()
                 } else {
                     0
                 }
@@ -238,6 +370,9 @@ impl Panel {
         let (width, compact, hide_title) = self.viewport.unwrap_or((960., false, false));
         self.flow
             .build(&page, Metrics::new(&page, width, compact, hide_title));
+        if let Some(offset) = anchor {
+            self.restore_anchor(offset);
+        }
         if !same || page.list.is_none() {
             self.order = None;
         }
@@ -455,7 +590,11 @@ impl Panel {
             metrics.head = w.get_document_height().ceil();
         }
         if self.flow.metrics != metrics {
+            let anchor = self.flow.row_y(self.index).map(|y| y - self.flow.scroll);
             self.flow.build(p, metrics);
+            if let (Some(y), Some(offset)) = (self.flow.row_y(self.index), anchor) {
+                self.flow.scroll = (y - offset).max(0.);
+            }
         }
         let height = if dropdown {
             w.get_dropdown_h()
@@ -968,6 +1107,52 @@ mod tests {
         assert_eq!(p.index, 0);
         p.flow.reveal(p.index, &mut p.offset, 396.);
         assert_eq!(p.offset, 0);
+    }
+
+    #[test]
+    fn a_menu_cannot_reuse_an_ambiguous_snapshot_or_a_disabled_field() {
+        for items in [["same", "same"], ["one", "two"]] {
+            let field = Field::new("mode", "").keep_edit().choice(items, 0);
+            let mut next = Page::new("modes", "").fields([field.clone()]);
+            let panel = Panel::new(next.clone());
+            let mut menu = Panel::dropdown(&field, 0, &mut None).unwrap();
+            menu.step(Nav::Down);
+            next.revision = 1;
+            if items[0] == "one" {
+                next.fields[0] = field.clone().choice(["two", "one"], 1);
+            }
+            assert!(menu.refresh_choice(&panel, &next).is_none());
+            next.fields[0] = field.clone().off(true);
+            assert!(menu.refresh_choice(&panel, &next).is_none());
+            next.fields = vec![field.clone(), field];
+            assert!(menu.refresh_choice(&panel, &next).is_none());
+            assert!(Panel::new(next).page.fields.iter().all(|f| f.disabled));
+        }
+    }
+
+    #[test]
+    fn replay_does_not_reapply_the_initial_cursor_or_use_a_new_neighbor() {
+        let mut page = Page::new("display", "")
+            .fields(["wifi", "profile", "audio", "other"].map(|k| Field::new(k, k)));
+        page.cursor = "wifi".into();
+        let mut panel = Panel::new(page.clone());
+        panel.step(Nav::Down);
+        panel.replace(page.clone());
+        assert_eq!(panel.field().unwrap().key, "profile");
+        let mut refresh = page.clone();
+        refresh.cursor.clear();
+        panel.replace(refresh);
+        page.revision += 1;
+        page.fields.swap(1, 3);
+        page.fields.pop();
+        panel.replace(page.clone());
+        assert_eq!(panel.field().unwrap().key, "audio");
+        page.cursor_request = 3;
+        panel.replace(page.clone());
+        assert_eq!(panel.field().unwrap().key, "wifi");
+        panel.step(Nav::Down);
+        panel.replace(page);
+        assert_eq!(panel.field().unwrap().key, "other");
     }
 
     #[test]

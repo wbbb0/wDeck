@@ -2226,8 +2226,9 @@ def exercise_range_bursts(app, tmp, role):
             xd("mousemove", "--sync", "--window", win, 1010, 169, "mousedown", 1,
                "mousemove", "--sync", "--window", win, 1075, 169)
             drag_first, first_amount = adjustment(25)
+            page(26, first_amount)
             xd("mousemove", "--sync", "--window", win, 1170, 169, "mouseup", 1)
-            drag_last, last_amount = adjustment(25)
+            drag_last, last_amount = adjustment(26)
             assert first_amount >= 40 and last_amount > first_amount, (first_amount, last_amount)
             send(link, {"Adjusted":drag_first})
             page(26, last_amount)
@@ -2592,6 +2593,75 @@ def exercise_notices(app, out, tmp):
         field(30,"open.0")
         print("Shell notification feed, floating reader, focus and actions passed")
 
+def settled_content(region):
+    # Wait for the 220 ms viewport transition and verify two actual samples.
+    time.sleep(.3)
+    previous = ImageGrab.grab().crop(region).tobytes()
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        time.sleep(.1)
+        current = ImageGrab.grab().crop(region).tobytes()
+        if current == previous:
+            return current
+        previous = current
+    raise AssertionError("content did not settle")
+
+
+def exercise_covered_library(app, tmp):
+    with client(app, "home", tmp) as (link, _):
+        generation = 1
+        def activation(active, visible=True):
+            nonlocal generation
+            generation += 1
+            send(link, {"Activation": dict(generation=generation, active=active,
+                                           visible=visible, task="home")})
+
+        def nav(*buttons):
+            for button in buttons:
+                send(link, {"Navigate": button})
+
+        def content():
+            send(link, {"Ping": generation})
+            assert read(link)["command"] == {"Pong": generation}
+            return settled_content((0, 82, 1280, 642))
+
+        xd("mousemove", 1, 1)
+        games = fixtures(tmp)
+        games = [dict(game, id=f"{i}-{game['id']}", favorite=i % 2 == 0)
+                 for i in range(10) for game in games]
+        send(link, {"Library": dict(games=games, apps=[])})
+        send(link, {"HomeTab": "library"})
+        nav("x", "down", "down", "a", "down", "a", "right", "down", "down", "down")
+        library = content()
+        activation(False)
+        nav("down", "a", "x")
+        assert content() == library, "covered grid changed"
+        activation(True)
+        nav("rb", "x", "down", "down", "a", "down", "down", "a", "right", "right")
+        favorites = content()
+        assert favorites != library
+        nav("x", "down", "down", "a", "down", "down")
+        menu = content()
+        nav("a", "down")
+        dropdown = content()
+        assert dropdown != menu
+        activation(False)
+        nav("a", "b")
+        assert content() == dropdown, "covered local dropdown changed"
+        activation(False, visible=False)
+        time.sleep(8.2)
+        activation(True)
+        send(link, {"Page": None})
+        assert content() == dropdown, "hidden dropdown did not rebuild"
+        nav("b")
+        assert content() == menu, "cancel lost the parent filter menu"
+        nav("b")
+        assert content() == favorites, "favorites lost their independent filter or viewport"
+        nav("lb")
+        assert content() == library, "library lost its original filter or viewport"
+        print("Library and favorites retained separate filters, selections, viewport and local menu")
+
+
 def exercise_settings_categories(app, out, tmp):
     with client(app, "home", tmp) as (link, win):
         sample = quick_page(1, 38, 42, 0, "settings.network", "")["Page"]
@@ -2624,6 +2694,33 @@ def exercise_settings_categories(app, out, tmp):
         def nav(*buttons):
             for button in buttons:
                 send(link, {"Navigate": button})
+
+        generation = 1
+
+        def activate(active, visible=True):
+            nonlocal generation
+            generation += 1
+            send(link, {"Activation": dict(generation=generation, active=active,
+                                           visible=visible, task="home")})
+
+        def covered(region, replay=None):
+            # The session keeps the base visible while another window owns input.
+            xd("mousemove", 1, 1)
+            def pixels():
+                fence()
+                return settled_content(region)
+            original = pixels()
+            activate(False)
+            nav("down", "a", "b")
+            xd("key", "Down", "Return")
+            xd("mousemove", 120, 130, "click", 1, "mousemove", 1, 1)
+            assert pixels() == original, "covering settings changed focus or page content"
+            activate(True)
+            if replay is not None:
+                send(link, {"Page": replay})
+            assert pixels() == original, "returning to settings changed focus or page content"
+
+        covered((0, 82, 1280, 642))
         nav("right", "left", "a")
         fence()
         nav("down", "a")
@@ -2649,6 +2746,8 @@ def exercise_settings_categories(app, out, tmp):
         after = screenshot(out, "settings-categories-right-scroll")
         assert before.crop((0, 84, 400, 640)).tobytes() == after.crop((0, 84, 400, 640)).tobytes()
         assert before.crop((420, 84, 1260, 640)).tobytes() != after.crop((420, 84, 1260, 640)).tobytes()
+        nav("down")
+        covered((0, 82, 1280, 642), page("network", 3))
         nav("b", "down")
         assert read(link)["command"] == {"SettingsCategory": "display"}
         send(link, {"Page": page("display", 4)})
@@ -2667,10 +2766,86 @@ def exercise_settings_categories(app, out, tmp):
         nav("a")
         fence()
         screenshot(out, "settings-narrow-display")
+        covered((0, 0, 410, 540), page("display", 6))
         nav("a")
         expect("display", 6, 1)
         nav("b", "b")
         assert read(link)["command"] == "Back"
+        send(link, {"Page": None})
+        xd("windowsize", "--sync", win, 1280, 720)
+        choice = quick_page(7, 42, 40, 0, "device.display", "wifi")["Page"]
+        choice.update(style="List", fields=choice["fields"][2:5])
+        choice["fields"][-1]["keep_edit"] = True
+        send(link, {"Page": choice})
+        fence()
+        xd("mousemove", 700, 135, "mousedown", 1)
+        activate(False)
+        fence()
+        activate(True)
+        fence()
+        xd("mouseup", 1)
+        fence()  # A press from the previous activation must not select Wi-Fi.
+        nav("down", "down")
+        covered((0, 82, 1280, 642), choice)
+        nav("a", "down")
+        send(link, {"SuspendPage": {"revision": 7}})
+        covered((0, 82, 1280, 642))
+        # Neither activation nor a replay can authorize the old local dropdown.
+        send(link, {"Page": choice})
+        nav("a")
+        fence()
+        send(link, {"Page": dict(choice, revision=8)})
+        nav("a")
+        assert read(link)["command"] == {"Field": dict(revision=8, key="profile", value="1")}
+        # A hidden instance can release its display models, not the logical selection.
+        nav("a", "down")
+        activate(False, visible=False)
+        fence()
+        time.sleep(8.2)
+        activate(True)
+        send(link, {"Page": dict(choice, revision=8)})
+        nav("a")
+        assert read(link)["command"] == {"Field": dict(revision=8, key="profile", value="1")}
+
+        # Explicitly target the same key again. Replays of this request are inert.
+        jump = dict(choice, revision=9, cursor_request=21)
+        send(link, {"Page": jump})
+        nav("a")
+        assert read(link)["command"] == {"Field": dict(revision=9, key="wifi", value="")}
+        nav("down", "down", "a", "down")
+        send(link, {"Page": jump})
+        nav("a")
+        assert read(link)["command"] == {"Field": dict(revision=9, key="profile", value="1")}
+
+        # Identically labelled options can move. Only their values identify them.
+        field = choice["fields"][-1]
+        field.update(choice_values=["base", "fast", "slow"],
+                     control={"Choice": dict(items=["普通", "预设", "预设"], index=0)})
+        send(link, {"Page": dict(choice, revision=10)})
+        nav("a", "down")
+        send(link, {"SuspendPage": {"revision": 10}})
+        activate(False)
+        activate(False, visible=False)
+        activate(True)
+        send(link, {"Page": dict(choice, revision=10)})
+        nav("a")
+        fence()
+        field.update(choice_values=["slow", "base", "fast"],
+                     control={"Choice": dict(items=["预设", "普通", "性能"], index=1)})
+        send(link, {"Page": dict(choice, revision=11)})
+        send(link, {"Page": jump})  # stale read cannot regain permission
+        nav("a")
+        assert read(link)["command"] == {"Field": dict(revision=11, key="profile", value="fast")}
+
+        # Removing the highlighted option dismisses just the dropdown.
+        nav("a", "down")
+        field.update(choice_values=["slow", "base"],
+                     control={"Choice": dict(items=["预设", "普通"], index=1)})
+        send(link, {"Page": dict(choice, revision=12)})
+        nav("a")
+        fence()
+        nav("a")
+        assert read(link)["command"] == {"Field": dict(revision=12, key="profile", value="base")}
         print("Settings category preview, touch, separate scroll, restored focus and narrow navigation passed")
 
 
@@ -3203,6 +3378,7 @@ if __name__=="__main__":
             exercise_switcher(home.with_name("wdeck-switcher"), Path(path))
             raise SystemExit(0)
         if args.settings_only:
+            exercise_covered_library(home, Path(path))
             exercise_settings_categories(home, args.out, Path(path))
             exercise_control_center(home.with_name("wdeck-shell"), args.out, Path(path))
             raise SystemExit(0)
@@ -3233,5 +3409,6 @@ if __name__=="__main__":
             exercise_wireless(home, args.out, Path(path), "home")
         exercise_notices(home.with_name("wdeck-shell"), args.out, Path(path))
         if not args.shell_only:
+            exercise_covered_library(home, Path(path))
             exercise_settings_categories(home, args.out, Path(path))
         exercise_control_center(home.with_name("wdeck-shell"), args.out, Path(path))

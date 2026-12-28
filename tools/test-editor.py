@@ -295,7 +295,7 @@ with tempfile.TemporaryDirectory() as directory:
         expect(link, 51, "password", "X")
 
         # Only synthetic input. Compare the visible preview, never save a password screenshot.
-        page(link, 511, "password", secret=True)
+        page(link, 51, "password", secret=True)
         navigate(link, "a")
         token = editor_state(link, False)
         def region(box):
@@ -338,7 +338,7 @@ with tempfile.TemporaryDirectory() as directory:
             editor_key(link, token, code, shift=True)
         editor_key(link, token, "enter")
         editor_state(link, False, 0)
-        expect(link, 511, "password", "_a_-~!@#$%^&*()_+")
+        expect(link, 51, "password", "_a_-~!@#$%^&*()_+")
         page(link, 52, "limited", limit=3)
         navigate(link, "a")
         token = editor_state(link, False)
@@ -403,6 +403,31 @@ with tempfile.TemporaryDirectory() as directory:
         editor_key(link, token, "enter")
         editor_state(link, False, 0)
         expect(link, 63, "seconds", "45")
+
+        # An intervening write invalidates the saved original, even if a
+        # later snapshot happens to show its old value again.
+        page(link, 64, "seconds", "60", keep=True)
+        navigate(link, "a")
+        token = editor_state(link, False)
+        smoke.xd("type", "35")
+        smoke.send(link, {"SuspendPage": {"revision": 64}})
+        smoke.send(link, {"Activation": dict(generation=65, active=False, visible=False, task="import:next")})
+        page(link, 65, "seconds", "90", keep=True)
+        smoke.send(link, {"Activation": dict(generation=66, active=True, visible=True, task="import:next")})
+        editor_state(link, False, token)
+        editor_key(link, token, "enter")
+        ping(link, 660)
+        page(link, 67, "seconds", "60", keep=True)
+        editor_key(link, token, "enter")
+        ping(link, 670)
+        navigate(link, "b")
+        editor_state(link, False, 0)
+        navigate(link, "a")
+        fresh = editor_state(link, False)
+        assert fresh != token
+        editor_key(link, fresh, "enter")
+        editor_state(link, False, 0)
+        expect(link, 67, "seconds", "60")
 
         # Holding the main Enter key while another surface selects a word
         # must not submit the form on release.
@@ -501,6 +526,24 @@ with tempfile.TemporaryDirectory() as directory:
         editor_state(link, False, token)
         navigate(link, "b")
         editor_state(link, False, 0)
+
+        # A permit can be retired before the window loses focus. A secret
+        # editor must disappear immediately, with an empty new input buffer.
+        page(link, 76, "password", secret=True)
+        navigate(link, "a")
+        token = editor_state(link, False)
+        editor_key(link, token, "x")
+        smoke.send(link, {"SuspendPage": {"revision": 76}})
+        editor_state(link, False, 0)
+        editor_key(link, token, "enter")
+        ping(link, 761)
+        page(link, 77, "password", secret=True)
+        navigate(link, "a")
+        fresh = editor_state(link, False)
+        assert fresh != token
+        editor_key(link, fresh, "enter")
+        editor_state(link, False, 0)
+        expect(link, 77, "password", "")
         print("Mixed touch and controller commits, renewed activation and virtual shift passed")
 
 print("Real X11 clipboard, long names, password isolation, direct keys, and popup routing passed")

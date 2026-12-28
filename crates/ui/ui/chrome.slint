@@ -52,6 +52,7 @@ export component Pill inherits Rectangle {
 }
 
 export component Header inherits Rectangle {
+    in property <bool> interactive;
     in property <[string]> labels;
     in property <int> selected;
     in property <StatusIndicators> indicators;
@@ -77,6 +78,7 @@ export component Header inherits Rectangle {
     if subpage : Pill {
         x:26*Palette.u; y:(parent.height - self.height)/2;
         width:82*Palette.u; height:38*Palette.u; square:true; icon:"back";label:"返回";
+        interactive:root.interactive;press-target:"back/" + root.input-context;
         hit=>{root.back();}
     }
     if subpage : Label {
@@ -101,7 +103,10 @@ export component Header inherits Rectangle {
                 height:1.6*Palette.u; border-radius:self.height; width:min(title.preferred-width,parent.width - 12*Palette.u); background:Palette.accent-edge; }
             ta:=TouchArea {
                 x:0px;y:0px;width:parent.width;height:parent.height;
-                clicked=>{root.select(i);}
+                enabled:root.interactive;
+                property <int> pressed-context;
+                pointer-event(e)=>{if e.kind==PointerEventKind.down {self.pressed-context=root.input-context;}}
+                clicked=>{if self.pressed-context==root.input-context {root.select(i);}}
             }
         }
     }

@@ -254,7 +254,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         active: false,
         link,
         remote: None,
-        remote_suspended: false,
+        revoked_through: None,
         transfer: Default::default(),
         underlay: None,
         categories: None,

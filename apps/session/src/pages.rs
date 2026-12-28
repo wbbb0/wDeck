@@ -63,7 +63,10 @@ fn bottom_time_fields(page: &mut Page, timeout: u32) {
     page.push(
         Field::new("bottom.timeout", "副屏熄灯时间")
             .keep_edit()
-            .choice(names, index.unwrap_or(BOTTOM_PRESETS.len())),
+            .choice_with_values(
+                BOTTOM_PRESETS.iter().copied().chain([timeout]).zip(names),
+                index.unwrap_or(BOTTOM_PRESETS.len()),
+            ),
     );
     page.push(
         Field::new("bottom.seconds", "自定义秒数")
@@ -104,13 +107,10 @@ fn keyboard_fields(page: &mut Page, keyboard: &osk::Keyboard, bottom: bool) {
 
 fn bottom_seconds(key: &str, value: &str, current: u32) -> Option<u32> {
     match key {
-        "bottom.timeout" => {
-            let index = value.parse::<usize>().ok()?;
-            BOTTOM_PRESETS.get(index).copied().or_else(|| {
-                (index == BOTTOM_PRESETS.len() && !BOTTOM_PRESETS.contains(&current))
-                    .then_some(current)
-            })
-        }
+        "bottom.timeout" => value
+            .parse::<u32>()
+            .ok()
+            .filter(|t| BOTTOM_PRESETS.contains(t) || *t == current),
         "bottom.seconds" => value.parse::<u32>().ok().filter(|v| (5..=3600).contains(v)),
         _ => None,
     }
@@ -1241,6 +1241,7 @@ impl Core {
                     if let Some(key) = cursor {
                         if page.field(&key).is_some_and(|field| !field.disabled) {
                             page.cursor = key;
+                            page.cursor_request = ticket;
                         } else {
                             page.note = "列表已更新，请重新选择".into();
                         }
@@ -2090,12 +2091,14 @@ mod tests {
     fn display_timeout_accepts_only_the_shown_values() {
         let mut page = Page::new("device.display", "显示");
         bottom_time_fields(&mut page, 45);
-        for (i, t) in [0, 30, 60, 120, 45].into_iter().enumerate() {
-            let v = i.to_string();
+        for t in [0, 30, 60, 120, 45] {
+            let v = t.to_string();
             assert!(page.accepts(0, "bottom.timeout", &v));
             assert_eq!(bottom_seconds("bottom.timeout", &v, 45), Some(t));
         }
+        assert!(!page.accepts(0, "bottom.timeout", "1"));
         assert_eq!(bottom_seconds("bottom.timeout", "4", 60), None);
+        assert_eq!(bottom_seconds("bottom.timeout", "45", 60), None);
         for invalid in ["", "0", "4", "3601", "-500", "5.0"] {
             assert_eq!(bottom_seconds("bottom.seconds", invalid, 0), None);
         }

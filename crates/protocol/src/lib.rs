@@ -46,7 +46,10 @@ mod tests {
     fn pre_frame_handshake_is_rejected_in_both_directions() {
         let old = &[1, 0, 1, 0, 0, 0, b'1'][..];
         for limit in [EVENT_LIMIT, REQUEST_LIMIT] {
-            assert_eq!(receive::<_, u64>(old, limit).unwrap_err().to_string(), "incompatible protocol");
+            assert_eq!(
+                receive::<_, u64>(old, limit).unwrap_err().to_string(),
+                "incompatible protocol"
+            );
         }
     }
 

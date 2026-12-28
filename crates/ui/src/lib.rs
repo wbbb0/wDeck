@@ -390,7 +390,9 @@ impl Context {
     }
 
     pub fn send(&mut self, cmd: Command) {
-        let Some(cmd) = self.frame.outgoing(cmd) else { return };
+        let Some(cmd) = self.frame.outgoing(cmd) else {
+            return;
+        };
         // Cover pointer, footer, keyboard and pad submissions during a reread.
         if let Command::Field { revision, .. }
         | Command::Adjust { revision, .. }
@@ -1016,7 +1018,9 @@ impl Runtime {
             if self.c.frame_event(event) {
                 return;
             }
-        } else if self.c.frame.pending() && !matches!(event, Action::Render | Action::Resize | Action::WindowBlur) {
+        } else if self.c.frame.pending()
+            && !matches!(event, Action::Render | Action::Resize | Action::WindowBlur)
+        {
             return;
         }
         let event = if self.c.role == Role::Import {

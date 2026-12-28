@@ -83,7 +83,10 @@ pub struct Frame {
 pub enum Command {
     FramePrepared(FrameTarget),
     FrameReady(Frame),
-    FrameFailed { target: FrameTarget, content: Option<u64> },
+    FrameFailed {
+        target: FrameTarget,
+        content: Option<u64>,
+    },
     Network(Box<crate::NetworkCommand>),
     Editor {
         token: u64,
@@ -432,7 +435,11 @@ impl Event {
     pub fn frame_content(&self, previous: u64) -> u64 {
         match self {
             Self::Activation { .. } => 0,
-            Self::Page(_) | Self::HomeTab(_) | Self::Pick { .. } | Self::OpenPath(_) | Self::Library { .. } => previous + 1,
+            Self::Page(_)
+            | Self::HomeTab(_)
+            | Self::Pick { .. }
+            | Self::OpenPath(_)
+            | Self::Library { .. } => previous + 1,
             _ => previous,
         }
     }

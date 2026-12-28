@@ -13,14 +13,20 @@ fn sidebar_actor_retires_observation_before_focus_handoff_without_losing_the_dra
     let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
     let home = Role::Home;
     let base = Target::ui(home, 1, "home".into());
-    core.focus.current = Some(Scene { base: base.clone(), layer: None });
+    core.focus.current = Some(Scene {
+        base: base.clone(),
+        layer: None,
+    });
     core.focus.confirmed = true;
     core.focus.epoch = 7;
     core.focus.phase = focus::Phase::Idle;
     core.waiting = None;
     core.input(InputEvent::DeviceAdded(DeviceInfo {
-        id: 22, name: "Fixture".into(), path: "inputplumber:xb360".into(),
-        buttons: vec![Button::South], axes: vec![Axis::LeftX],
+        id: 22,
+        name: "Fixture".into(),
+        path: "inputplumber:xb360".into(),
+        buttons: vec![Button::South],
+        axes: vec![Axis::LeftX],
     }))?;
     let press = |core: &mut Core, key: &str, value: &str| {
         let revision = core.pages.permits[&home].wire.revision;
@@ -37,7 +43,10 @@ fn sidebar_actor_retires_observation_before_focus_handoff_without_losing_the_dra
     press(&mut core, "layout.test.axis.LeftX", "")?;
     assert_eq!(core.pages.permits[&home].wire.id, "layout.calibration");
     let stale = core.pages.permits[&home].wire.revision;
-    let side = Scene { base: base.clone(), layer: Some(Layer::new(Role::Shell, 2, false)) };
+    let side = Scene {
+        base: base.clone(),
+        layer: Some(Layer::new(Role::Shell, 2, false)),
+    };
     core.request_focus(side)?;
     assert!(!core.layouts.observing_device());
     assert_eq!(core.pages.permits[&home].wire.id, "layout.devices");
@@ -56,8 +65,15 @@ fn sidebar_actor_retires_observation_before_focus_handoff_without_losing_the_dra
     assert!(core.layouts.observing_device());
     core.control.idle.begin_explicit_sleep();
     core.input(InputEvent::Observed {
-        observation: Observation {device: 22, generation: 1},
-        sample: DeviceSample::Axis {axis: Axis::LeftX, raw: 999, normalized: 1.0},
+        observation: Observation {
+            device: 22,
+            generation: 1,
+        },
+        sample: DeviceSample::Axis {
+            axis: Axis::LeftX,
+            raw: 999,
+            normalized: 1.0,
+        },
     })?;
     assert!(!core.layouts.observing_device());
     core.control.idle.finish_explicit_sleep(false);
@@ -71,14 +87,21 @@ fn sidebar_actor_retires_observation_before_focus_handoff_without_losing_the_dra
     press(&mut core, "layout.button.South", "")?;
     press(&mut core, "layout.binding.keys", "Tab")?;
     let editor = core.pages.permits[&home].wire.clone();
-    assert!(core.layouts.retained_page(Some("other-installation"), false).is_none());
+    assert!(core
+        .layouts
+        .retained_page(Some("other-installation"), false)
+        .is_none());
     assert!(core.layouts.retained_page(None, true).is_none());
     assert_eq!(editor.id, "layout.editor");
     core.push(home, View::Theme)?;
     core.pop(home)?;
     assert_eq!(core.pages.permits[&home].wire.fields, editor.fields);
     press(&mut core, "layout.save", "")?;
-    assert_eq!(core.layouts.preset(&core.db, None)?.binding(Button::South),
-        wdeck_input::Binding::Key {key: wdeck_input::Key::Tab});
+    assert_eq!(
+        core.layouts.preset(&core.db, None)?.binding(Button::South),
+        wdeck_input::Binding::Key {
+            key: wdeck_input::Key::Tab
+        }
+    );
     Ok(())
 }

@@ -217,9 +217,15 @@ impl Focus {
     }
     pub fn nested_sidebar(&self) -> bool {
         if self.phase == Phase::Present {
-            self.target.as_ref().is_some_and(Scene::sidebar_over_switcher)
+            self.target
+                .as_ref()
+                .is_some_and(Scene::sidebar_over_switcher)
         } else {
-            self.confirmed && self.current.as_ref().is_some_and(Scene::sidebar_over_switcher)
+            self.confirmed
+                && self
+                    .current
+                    .as_ref()
+                    .is_some_and(Scene::sidebar_over_switcher)
         }
     }
     /// Translate only after checking the authenticated transport identity and

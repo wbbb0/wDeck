@@ -2,9 +2,9 @@
 //! capability scoped to its UI, route, owner and the module's own revision.
 #[cfg(test)]
 mod disk_tests;
+mod game;
 #[cfg(test)]
 mod observation_tests;
-mod game;
 pub(crate) mod proxy;
 mod quick_layout;
 mod sidebar_settings;
@@ -1815,8 +1815,15 @@ impl Core {
     pub(super) fn layout_observation_allowed(&self) -> bool {
         self.pages.layout.is_some_and(|role| {
             self.focus.confirmed
-                && self.focus.current.as_ref().is_some_and(|scene| scene.active_host() == Some(self.focus.page_host(role)))
-                && matches!(self.pages.stacks.get(&role).and_then(|s| s.last()), Some(View::Layout(_) | View::LaunchLayout(_)))
+                && self
+                    .focus
+                    .current
+                    .as_ref()
+                    .is_some_and(|scene| scene.active_host() == Some(self.focus.page_host(role)))
+                && matches!(
+                    self.pages.stacks.get(&role).and_then(|s| s.last()),
+                    Some(View::Layout(_) | View::LaunchLayout(_))
+                )
         }) && self.monitor.seat.accepts_input()
             && self.monitor.interactive(self.managed)
             && self.control.leaving.is_none()
@@ -1843,7 +1850,10 @@ impl Core {
             if !self.layout_observation_allowed() {
                 return self.stop_layout_observation();
             }
-            self.send_input(Input::StartObservation {generation: self.focus.epoch, observation})?;
+            self.send_input(Input::StartObservation {
+                generation: self.focus.epoch,
+                observation,
+            })?;
         }
         if effect.changed {
             self.library();

@@ -9,7 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 use wdeck_protocol::{
-    receive, send, Command, Event, Frame, FrameTarget, Game, Request, Role, Route, Status, EVENT_LIMIT, REQUEST_LIMIT,
+    receive, send, Command, Event, Frame, FrameTarget, Game, Request, Role, Route, Status,
+    EVENT_LIMIT, REQUEST_LIMIT,
 };
 
 const HINT: &str = "窗口预览 · 方向键浏览，返回主页后按 Esc 退出";
@@ -52,13 +53,25 @@ fn serve(channel: &UnixStream) -> Result<()> {
         },
     })?;
     let online: Request = receive(channel, REQUEST_LIMIT)?;
-    let Command::Online { window } = online.command else { anyhow::bail!("主页启动失败") };
-    ensure!(window != 0 && online.generation == 0 && online.seq == 1, "主页启动失败");
-    let target = FrameTarget { generation: 1, window, task: Role::Home.task().into(), sidebar: false };
+    let Command::Online { window } = online.command else {
+        anyhow::bail!("主页启动失败")
+    };
+    ensure!(
+        window != 0 && online.generation == 0 && online.seq == 1,
+        "主页启动失败"
+    );
+    let target = FrameTarget {
+        generation: 1,
+        window,
+        task: Role::Home.task().into(),
+        sidebar: false,
+    };
     reply(Event::PrepareFrame(target.clone()))?;
     let prepared: Request = receive(channel, REQUEST_LIMIT)?;
-    ensure!(prepared.seq == 2 && matches!(prepared.command, Command::FramePrepared(t) if t == target),
-        "主页准备失败");
+    ensure!(
+        prepared.seq == 2 && matches!(prepared.command, Command::FramePrepared(t) if t == target),
+        "主页准备失败"
+    );
     reply(Event::Library {
         games: examples(),
         apps: vec![],
@@ -74,15 +87,22 @@ fn serve(channel: &UnixStream) -> Result<()> {
     let frame = Frame { target, content: 0 };
     reply(Event::PresentFrame(frame.clone()))?;
     let ready: Request = receive(channel, REQUEST_LIMIT)?;
-    ensure!(ready.generation == 1 && ready.seq == 3
-        && matches!(ready.command, Command::FrameReady(f) if f == frame), "主页首帧失败");
+    ensure!(
+        ready.generation == 1
+            && ready.seq == 3
+            && matches!(ready.command, Command::FrameReady(f) if f == frame),
+        "主页首帧失败"
+    );
     reply(Event::CommitFrame(frame))?;
     reply(Event::Message(HINT.into()))?;
     channel.set_read_timeout(None)?;
     let mut seq = 3;
     while let Ok(request) = receive::<_, Request>(channel, REQUEST_LIMIT) {
         seq += 1;
-        ensure!(request.seq == seq && request.generation == 1, "预览连接已失效");
+        ensure!(
+            request.seq == seq && request.generation == 1,
+            "预览连接已失效"
+        );
         match request.command {
             Command::Open(Route::Power) | Command::Back | Command::Exit => {
                 reply(Event::Exit)?;

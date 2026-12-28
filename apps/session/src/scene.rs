@@ -966,10 +966,19 @@ impl Core {
         }
         // Home owns its page stack while covered or in the background. Only
         // transient layout hosts are dismissed when their scene is replaced.
-        if self.pages.layout_host().is_some_and(|role| role != Role::Home)
-            && self.focus.current.as_ref().zip(self.focus.target.as_ref()).is_some_and(|(old, next)| {
-                old.base.task != next.base.task || old.owner().role != next.owner().role && !old.covers_same_home(next)
-            })
+        if self
+            .pages
+            .layout_host()
+            .is_some_and(|role| role != Role::Home)
+            && self
+                .focus
+                .current
+                .as_ref()
+                .zip(self.focus.target.as_ref())
+                .is_some_and(|(old, next)| {
+                    old.base.task != next.base.task
+                        || old.owner().role != next.owner().role && !old.covers_same_home(next)
+                })
         {
             self.leave_layouts()?;
         }
@@ -1625,7 +1634,8 @@ impl Core {
             self.network.forget_ui(Role::Import);
         }
         if let Some(role) = s.base.role {
-            self.last_scene.insert(role, (s.active_host() == Some(role), s.base.task.clone()));
+            self.last_scene
+                .insert(role, (s.active_host() == Some(role), s.base.task.clone()));
         }
         self.keyboard_focus(&s)?;
         self.update_performance()?;
@@ -1660,8 +1670,13 @@ impl Core {
         let generation = self.focus.epoch;
         let retained = s.switcher().is_some()
             && self.focus.current.as_ref().and_then(Scene::switcher) == s.switcher();
-        let same_sidebar = retained && s.sidebar_over_switcher()
-            && self.focus.current.as_ref().is_some_and(Scene::sidebar_over_switcher);
+        let same_sidebar = retained
+            && s.sidebar_over_switcher()
+            && self
+                .focus
+                .current
+                .as_ref()
+                .is_some_and(Scene::sidebar_over_switcher);
         // Prepare the document before the active frame. Keep the compact
         // banner painted until the same window owns focus.
         let popup = self.pages.take_reader(generation).filter(|reader| {
@@ -1821,7 +1836,11 @@ impl Core {
         } else if role == Role::Files {
             self.cancel_storage_pickers()?;
         }
-        let failed_frame = self.monitor.frame.as_ref().is_some_and(|plan| plan.host == role);
+        let failed_frame = self
+            .monitor
+            .frame
+            .as_ref()
+            .is_some_and(|plan| plan.host == role);
         let intended = self.intended_scene().cloned();
         let owns_input = intended.as_ref().and_then(Scene::active_host) == Some(role);
         if (role == Role::Shell && self.control.keyboard.holds_surface()) || owns_input {
@@ -1903,7 +1922,8 @@ impl Core {
         } else if failed_frame {
             self.abort_frame()?;
             if role == Role::Home && self.waiting.is_none() {
-                self.ui.start(&self.paths.bin, role, &self.theme, &self.status)?;
+                self.ui
+                    .start(&self.paths.bin, role, &self.theme, &self.status)?;
                 self.library();
             }
         } else if let Some(task) = waiting.or(replace) {

@@ -5,11 +5,17 @@
 use super::*;
 use anyhow::{ensure, Result};
 use crossbeam_channel::{bounded, Sender};
-use i_slint_backend_winit::{invoke_from_active_event_loop, winit::event::WindowEvent, WinitWindowAccessor};
+use i_slint_backend_winit::{
+    invoke_from_active_event_loop, winit::event::WindowEvent, WinitWindowAccessor,
+};
 use std::os::fd::AsRawFd;
 use x11rb::{
     connection::Connection,
-    protocol::{damage::{ConnectionExt as _, ReportLevel}, xproto::{ConnectionExt as _,MapState}, Event as XEvent},
+    protocol::{
+        damage::{ConnectionExt as _, ReportLevel},
+        xproto::{ConnectionExt as _, MapState},
+        Event as XEvent,
+    },
 };
 
 #[derive(Default)]
@@ -34,11 +40,18 @@ impl Gate {
             return Some(cmd);
         }
         match cmd {
-            Command::Pong(_) | Command::PrivateSurface(_) | Command::CancelBrowse { .. }
-            => Some(cmd),
-            Command::Network(ref command) if matches!(command.as_ref(), NetworkCommand::Cancel(_)) => Some(cmd),
-            Command::Browse(_) | Command::FileAction(FileActionCommand::Browser(_))
-            | Command::Editor { .. } | Command::TransitionDone(_) => {
+            Command::Pong(_) | Command::PrivateSurface(_) | Command::CancelBrowse { .. } => {
+                Some(cmd)
+            }
+            Command::Network(ref command)
+                if matches!(command.as_ref(), NetworkCommand::Cancel(_)) =>
+            {
+                Some(cmd)
+            }
+            Command::Browse(_)
+            | Command::FileAction(FileActionCommand::Browser(_))
+            | Command::Editor { .. }
+            | Command::TransitionDone(_) => {
                 if self.setup.len() < 32 {
                     self.setup.push(cmd);
                 } else {
@@ -53,18 +66,26 @@ impl Gate {
 
 pub(super) fn blocked(event: &WindowEvent) -> bool {
     RT.with(|slot| {
-        let Ok(runtime) = slot.try_borrow() else { return false };
-        let Some(rt) = runtime.as_ref() else { return false };
+        let Ok(runtime) = slot.try_borrow() else {
+            return false;
+        };
+        let Some(rt) = runtime.as_ref() else {
+            return false;
+        };
         let gate = &rt.c.frame;
-        gate.pending() && match event {
-            // Keep software renderer damage until the fenced draw. The
-            // backend otherwise consumes it on an earlier partial redraw.
-            WindowEvent::RedrawRequested => !gate.draw && gate.ready.is_none(),
-            WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
-            | WindowEvent::MouseWheel { .. } | WindowEvent::Touch(_) | WindowEvent::Ime(_)
-            | WindowEvent::CursorMoved { .. } => true,
-            _ => false,
-        }
+        gate.pending()
+            && match event {
+                // Keep software renderer damage until the fenced draw. The
+                // backend otherwise consumes it on an earlier partial redraw.
+                WindowEvent::RedrawRequested => !gate.draw && gate.ready.is_none(),
+                WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::Touch(_)
+                | WindowEvent::Ime(_)
+                | WindowEvent::CursorMoved { .. } => true,
+                _ => false,
+            }
     })
 }
 
@@ -86,7 +107,10 @@ impl Context {
                 if target.generation < self.link.generation
                     || window::window_id(&self.w).ok() != Some(target.window)
                 {
-                    self.link.send(Command::FrameFailed {target: target.clone(), content: None});
+                    self.link.send(Command::FrameFailed {
+                        target: target.clone(),
+                        content: None,
+                    });
                     return true;
                 }
                 self.frame.draw = false;
@@ -100,10 +124,15 @@ impl Context {
                 self.frame.draw = false;
                 let tx = self.frame.worker.get_or_insert_with(start_worker);
                 if tx.try_send(frame.clone()).is_err() {
-                    self.link.send(Command::FrameFailed {target: frame.target.clone(), content: Some(frame.content)});
+                    self.link.send(Command::FrameFailed {
+                        target: frame.target.clone(),
+                        content: Some(frame.content),
+                    });
                 }
             }
-            Event::CommitFrame(frame) if self.frame.ready.as_ref() == Some(frame) && self.matches_frame(frame) => {
+            Event::CommitFrame(frame)
+                if self.frame.ready.as_ref() == Some(frame) && self.matches_frame(frame) =>
+            {
                 self.frame.target = None;
                 self.frame.ready = None;
                 if self.timed {
@@ -120,9 +149,17 @@ impl Context {
                 self.active = false;
             }
             Event::PresentFrame(_) | Event::CommitFrame(_) | Event::CancelFrame(_) => {}
-            Event::Activation { active: true, generation, task, sidebar, .. }
-                if self.role != Role::Bottom && !self.frame.target.as_ref().is_some_and(|target| {
-                    target.generation == *generation && target.task == *task && target.sidebar == *sidebar
+            Event::Activation {
+                active: true,
+                generation,
+                task,
+                sidebar,
+                ..
+            } if self.role != Role::Bottom
+                && !self.frame.target.as_ref().is_some_and(|target| {
+                    target.generation == *generation
+                        && target.task == *task
+                        && target.sidebar == *sidebar
                 }) => {}
             Event::Navigate(_) if self.frame.pending() => {}
             _ => return false,
@@ -148,10 +185,15 @@ fn start_worker() -> Sender<Frame> {
                         c.frame.ready = Some(frame.clone());
                         c.link.send(Command::FrameReady(frame));
                     } else {
-                        c.link.send(Command::FrameFailed {target: frame.target, content: Some(frame.content)});
+                        c.link.send(Command::FrameFailed {
+                            target: frame.target,
+                            content: Some(frame.content),
+                        });
                     }
                 });
-            }).is_err() {
+            })
+            .is_err()
+            {
                 break;
             }
         }
@@ -166,7 +208,10 @@ fn present(frame: &Frame) -> Result<()> {
 
 /// Call on a bounded worker. The predicate runs on the UI thread immediately
 /// before drawing. Callers must revalidate their own content on completion.
-pub(crate) fn present_window(window: u32, current: impl FnOnce(&Context) -> bool + Send + 'static) -> Result<()> {
+pub(crate) fn present_window(
+    window: u32,
+    current: impl FnOnce(&Context) -> bool + Send + 'static,
+) -> Result<()> {
     let (conn, _) = x11rb::connect(None)?;
     conn.damage_query_version(1, 1)?.reply()?;
     ensure!(
@@ -174,7 +219,8 @@ pub(crate) fn present_window(window: u32, current: impl FnOnce(&Context) -> bool
         "unmapped target"
     );
     let damage = conn.generate_id()?;
-    conn.damage_create(damage, window, ReportLevel::NON_EMPTY)?.check()?;
+    conn.damage_create(damage, window, ReportLevel::NON_EMPTY)?
+        .check()?;
     conn.damage_subtract(damage, 0u32, 0u32)?.check()?;
     // Creation reports the previous contents. Drain through a round trip
     // before allowing any candidate redraw.
@@ -191,7 +237,10 @@ pub(crate) fn present_window(window: u32, current: impl FnOnce(&Context) -> bool
             Some(rt.c.w.clone_strong())
         });
         let Some(w) = window else { return };
-        let drawn = w.window().dispatch_winit_window_event(event_loop, &WindowEvent::RedrawRequested).is_ok();
+        let drawn = w
+            .window()
+            .dispatch_winit_window_event(event_loop, &WindowEvent::RedrawRequested)
+            .is_ok();
         // Leave normal redraws enabled after this submission. Suppressing
         // another requested redraw here could strand winit's pending flag.
         let _ = tx.send(drawn);
@@ -200,13 +249,21 @@ pub(crate) fn present_window(window: u32, current: impl FnOnce(&Context) -> bool
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         while let Some(event) = conn.poll_for_event()? {
-            if matches!(event, XEvent::DamageNotify(e) if e.damage == damage && e.drawable == window) {
-                ensure!(conn.get_window_attributes(window)?.reply()?.map_state == MapState::VIEWABLE, "hidden window");
+            if matches!(event, XEvent::DamageNotify(e) if e.damage == damage && e.drawable == window)
+            {
+                ensure!(
+                    conn.get_window_attributes(window)?.reply()?.map_state == MapState::VIEWABLE,
+                    "hidden window"
+                );
                 return Ok(());
             }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let mut fd = libc::pollfd { fd: conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut fd = libc::pollfd {
+            fd: conn.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
         // The worker owns the connection and the pollfd until poll returns.
         ensure!(
             unsafe { libc::poll(&mut fd, 1, remaining.as_millis() as i32) } > 0

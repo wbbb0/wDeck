@@ -584,8 +584,7 @@ impl Layouts {
         let device = self.devices.get(&id).ok_or(LayoutError::Missing)?;
         let mut model = Model::page("layout.test", clean_name(&device.name));
         model.page.note =
-            "先松开所有按键并让摇杆回中。测试期间拦截普通手柄输入。用触摸、鼠标或键盘返回。"
-                .into();
+            "先松开所有按键并让摇杆回中。测试期间拦截普通手柄输入。用触摸、鼠标或键盘返回。".into();
         for &button in device
             .buttons
             .iter()

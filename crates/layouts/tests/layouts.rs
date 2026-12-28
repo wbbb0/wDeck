@@ -5,9 +5,10 @@ use std::{
 };
 use uuid::Uuid;
 use wdeck_input::{
-    spawn_simulated, Axis, AxisCalibration, Binding, Button, DeviceInfo, DeviceSample, DeviceSelector, Observation,
-    InputCommand, InputEvent, Key, MouseButton, Navigation, OutputButton, OutputEvent, OutputMode,
-    PhysicalEvent, Preset, StickConfig, StickMode, SystemAction, Target,
+    spawn_simulated, Axis, AxisCalibration, Binding, Button, DeviceInfo, DeviceSample,
+    DeviceSelector, InputCommand, InputEvent, Key, MouseButton, Navigation, Observation,
+    OutputButton, OutputEvent, OutputMode, PhysicalEvent, Preset, StickConfig, StickMode,
+    SystemAction, Target,
 };
 use wdeck_layouts::{
     apply_saved_calibrations, associate, copy, delete, install_schema, list, name, preset,
@@ -1307,7 +1308,11 @@ fn vn_keys_pointer_and_scroll_follow_the_focused_receiver() {
 fn observed_axis(observation: Observation, raw: i32) -> InputEvent {
     InputEvent::Observed {
         observation,
-        sample: DeviceSample::Axis {axis: Axis::LeftX, raw, normalized: 0.0},
+        sample: DeviceSample::Axis {
+            axis: Axis::LeftX,
+            raw,
+            normalized: 0.0,
+        },
     }
 }
 
@@ -1321,66 +1326,125 @@ fn observation_interruption_retains_the_mapping_draft() {
     edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
     let stop = ui.stop_observation(&db).unwrap();
     assert!(stop.commands.is_empty() && stop.page.is_none());
-    assert_ne!(ui.preset(&db, None).unwrap().binding(Button::South), Binding::Key { key: Key::Tab });
+    assert_ne!(
+        ui.preset(&db, None).unwrap().binding(Button::South),
+        Binding::Key { key: Key::Tab }
+    );
     edit(&mut ui, &db, &mut page, "layout.save", "");
-    assert_eq!(ui.preset(&db, None).unwrap().binding(Button::South), Binding::Key { key: Key::Tab });
+    assert_eq!(
+        ui.preset(&db, None).unwrap().binding(Button::South),
+        Binding::Key { key: Key::Tab }
+    );
 }
 
 #[test]
 fn interrupted_calibration_cannot_receive_stale_samples_or_commit() {
     let db = db();
     let mut ui = Layouts::default();
-    ui.event(&db, &InputEvent::DeviceAdded(fixture_pad())).unwrap();
+    ui.event(&db, &InputEvent::DeviceAdded(fixture_pad()))
+        .unwrap();
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.devices", "");
     let button = |observation| InputEvent::Observed {
         observation,
-        sample: DeviceSample::Button { button: Button::South, pressed: true },
+        sample: DeviceSample::Button {
+            button: Button::South,
+            pressed: true,
+        },
     };
     let start = |ui: &mut Layouts, page: &mut Page| {
-        edit(ui, &db, page, "layout.device.22", "").start_observation.unwrap()
+        edit(ui, &db, page, "layout.device.22", "")
+            .start_observation
+            .unwrap()
     };
     let calibrate = |ui: &mut Layouts, page: &mut Page| {
-        let next = edit(ui, &db, page, "layout.test.axis.LeftX", "").start_observation.unwrap();
+        let next = edit(ui, &db, page, "layout.test.axis.LeftX", "")
+            .start_observation
+            .unwrap();
         assert!(field(page, "layout.cal.neutral").disabled);
-        *page = ui.event(&db, &observed_axis(next, 0)).unwrap().page.unwrap();
+        *page = ui
+            .event(&db, &observed_axis(next, 0))
+            .unwrap()
+            .page
+            .unwrap();
         edit(ui, &db, page, "layout.cal.neutral", "");
         next
     };
     let first = start(&mut ui, &mut page);
     let old = calibrate(&mut ui, &mut page);
     ui.event(&db, &observed_axis(old, -500)).unwrap();
-    let ready = ui.event(&db, &observed_axis(old, 500)).unwrap().page.unwrap();
+    let ready = ui
+        .event(&db, &observed_axis(old, 500))
+        .unwrap()
+        .page
+        .unwrap();
     assert!(!field(&ready, "layout.cal.apply").disabled);
     let stopped = ui.stop_observation(&db).unwrap();
-    assert!(matches!(stopped.commands.as_slice(), [InputCommand::StopObservation(token)] if *token == old));
+    assert!(
+        matches!(stopped.commands.as_slice(), [InputCommand::StopObservation(token)] if *token == old)
+    );
     page = stopped.page.unwrap();
     assert_eq!(page.id, "layout.devices");
     assert!(ui.stop_observation(&db).unwrap().commands.is_empty());
-    assert!(ui.edit(&db, ready.revision, "layout.cal.apply", "").is_err());
-    assert!(ui.event(&db, &observed_axis(old, 777)).unwrap().page.is_none());
+    assert!(ui
+        .edit(&db, ready.revision, "layout.cal.apply", "")
+        .is_err());
+    assert!(ui
+        .event(&db, &observed_axis(old, 777))
+        .unwrap()
+        .page
+        .is_none());
     let test = start(&mut ui, &mut page);
     assert!(test.generation > old.generation);
     assert!(ui.event(&db, &button(first)).unwrap().page.is_none());
-    assert!(ui.event(&db, &button(Observation {device: 23, ..test})).unwrap().page.is_none());
+    assert!(ui
+        .event(&db, &button(Observation { device: 23, ..test }))
+        .unwrap()
+        .page
+        .is_none());
     assert!(ui.event(&db, &button(test)).unwrap().page.is_some());
     let current = calibrate(&mut ui, &mut page);
-    for stale in [old, test, Observation { device: 23, ..current }] {
-        assert!(ui.event(&db, &observed_axis(stale, -800)).unwrap().page.is_none());
+    for stale in [
+        old,
+        test,
+        Observation {
+            device: 23,
+            ..current
+        },
+    ] {
+        assert!(ui
+            .event(&db, &observed_axis(stale, -800))
+            .unwrap()
+            .page
+            .is_none());
     }
     ui.event(&db, &observed_axis(current, 600)).unwrap();
     assert!(ui.edit(&db, page.revision, "layout.cal.apply", "").is_err());
-    let fresh = ui.event(&db, &observed_axis(current, -200)).unwrap().page.unwrap();
+    let fresh = ui
+        .event(&db, &observed_axis(current, -200))
+        .unwrap()
+        .page
+        .unwrap();
     assert_eq!(field(&fresh, "layout.cal.minimum").value, "-200");
     assert_eq!(field(&fresh, "layout.cal.maximum").value, "600");
     let back = ui.back(&db).unwrap();
-    assert!(matches!(back.commands.as_slice(), [InputCommand::StopObservation(token)] if *token == current));
+    assert!(
+        matches!(back.commands.as_slice(), [InputCommand::StopObservation(token)] if *token == current)
+    );
     let resumed = back.start_observation.unwrap();
     assert!(resumed.generation > current.generation);
     let switch = ui.open(&db, Some(&Uuid::new_v4().to_string())).unwrap();
-    assert!(matches!(switch.commands.as_slice(), [InputCommand::StopObservation(token)] if *token == resumed));
+    assert!(
+        matches!(switch.commands.as_slice(), [InputCommand::StopObservation(token)] if *token == resumed)
+    );
     assert!(ui.event(&db, &button(resumed)).unwrap().page.is_none());
-    assert_eq!(db.query_row("SELECT COUNT(*) FROM wdeck_layout_calibrations", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM wdeck_layout_calibrations", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
 }
 
 fn fixture_pad() -> DeviceInfo {
@@ -1397,17 +1461,22 @@ fn fixture_pad() -> DeviceInfo {
 fn replacing_a_device_with_the_same_id_retires_its_calibration() {
     let db = db();
     let mut ui = Layouts::default();
-    ui.event(&db, &InputEvent::DeviceAdded(fixture_pad())).unwrap();
+    ui.event(&db, &InputEvent::DeviceAdded(fixture_pad()))
+        .unwrap();
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.devices", "");
     edit(&mut ui, &db, &mut page, "layout.device.22", "");
     edit(&mut ui, &db, &mut page, "layout.test.axis.LeftX", "");
     let mut replacement = fixture_pad();
     replacement.path = "/dev/input/by-id/replacement".into();
-    let effect = ui.event(&db, &InputEvent::DeviceAdded(replacement)).unwrap();
+    let effect = ui
+        .event(&db, &InputEvent::DeviceAdded(replacement))
+        .unwrap();
     assert!(!ui.observing_device());
     assert_eq!(effect.page.unwrap().id, "layout.devices");
-    assert!(ui.edit(&db, page.revision, "layout.cal.neutral", "").is_err());
+    assert!(ui
+        .edit(&db, page.revision, "layout.cal.neutral", "")
+        .is_err());
 }
 
 #[test]
@@ -1423,7 +1492,10 @@ fn inputplumber_calibration_survives_event_node_changes() {
 fn exercise_calibration(path: &str) {
     let db = db();
     let mut ui = Layouts::default();
-    let info = DeviceInfo { path: path.into(), ..fixture_pad() };
+    let info = DeviceInfo {
+        path: path.into(),
+        ..fixture_pad()
+    };
     ui.event(&db, &InputEvent::DeviceAdded(info.clone()))
         .unwrap();
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
@@ -1436,7 +1508,10 @@ fn exercise_calibration(path: &str) {
             &db,
             &InputEvent::Observed {
                 observation: test,
-                sample: DeviceSample::Button { button: Button::South, pressed: true },
+                sample: DeviceSample::Button {
+                    button: Button::South,
+                    pressed: true,
+                },
             },
         )
         .unwrap()
@@ -1459,10 +1534,10 @@ fn exercise_calibration(path: &str) {
     let effect = edit(&mut ui, &db, &mut page, "layout.test.axis.LeftX", "");
     let observation = effect.start_observation.unwrap();
     assert!(observation.generation > test.generation);
-    assert!(matches!(effect.commands.as_slice(), [InputCommand::StopObservation(old)] if *old == test));
-    let update = |ui: &mut Layouts, raw| {
-        ui.event(&db, &observed_axis(observation, raw)).unwrap()
-    };
+    assert!(
+        matches!(effect.commands.as_slice(), [InputCommand::StopObservation(old)] if *old == test)
+    );
+    let update = |ui: &mut Layouts, raw| ui.event(&db, &observed_axis(observation, raw)).unwrap();
     page = update(&mut ui, 30).page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.cal.neutral", "");
     update(&mut ui, -920);
@@ -1503,7 +1578,9 @@ fn exercise_calibration(path: &str) {
     }];
     apply_saved_calibrations(&db, &mut devices).unwrap();
     assert_eq!(devices[0].calibration[&Axis::LeftX], *calibration);
-    let next = edit(&mut ui, &db, &mut page, "layout.device.22", "").start_observation.unwrap();
+    let next = edit(&mut ui, &db, &mut page, "layout.device.22", "")
+        .start_observation
+        .unwrap();
     assert!(next.generation > observation.generation);
     let removed = ui
         .event(&db, &InputEvent::DeviceRemoved { device: 22 })

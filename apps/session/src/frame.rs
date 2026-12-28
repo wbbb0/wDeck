@@ -52,19 +52,33 @@ impl Plan {
 
 impl Core {
     pub(super) fn prepare_frame(&mut self, output: Input) -> Result<()> {
-        let Some(scene) = self.focus.target.as_ref() else { return Ok(()) };
-        let Some(host) = scene.active_host() else { return Ok(()) };
-        let Some(epoch) = self.ui.epoch(host) else { return self.go("home") };
+        let Some(scene) = self.focus.target.as_ref() else {
+            return Ok(());
+        };
+        let Some(host) = scene.active_host() else {
+            return Ok(());
+        };
+        let Some(epoch) = self.ui.epoch(host) else {
+            return self.go("home");
+        };
         let target = FrameTarget {
             generation: self.focus.epoch,
             window: scene.owner().window,
-            task: if host.is_layer() { host.task().into() } else { scene.base.task.clone() },
+            task: if host.is_layer() {
+                host.task().into()
+            } else {
+                scene.base.task.clone()
+            },
             sidebar: scene.sidebar_over_switcher(),
         };
         if self.window_for(host) != Some(target.window) {
             return self.go("home");
         }
-        let source_epoch = self.focus.current.as_ref().and_then(Scene::active_host)
+        let source_epoch = self
+            .focus
+            .current
+            .as_ref()
+            .and_then(Scene::active_host)
             .and_then(|r| self.ui.epoch(r));
         self.focus.phase = Phase::Frame;
         self.monitor.frame = Some(Plan {
@@ -79,13 +93,25 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn frame_prepared(&mut self, role: Role, epoch: u64, target: FrameTarget) -> Result<()> {
-        let Some(plan) = &self.monitor.frame else { return Ok(()) };
-        if !plan.matches(role,epoch,&target) || plan.stage != Stage::Preparing
-            || !plan.bound(&self.focus, &self.ui) || !self.monitor.seat.accepts_input() {
+    pub(super) fn frame_prepared(
+        &mut self,
+        role: Role,
+        epoch: u64,
+        target: FrameTarget,
+    ) -> Result<()> {
+        let Some(plan) = &self.monitor.frame else {
+            return Ok(());
+        };
+        if !plan.matches(role, epoch, &target)
+            || plan.stage != Stage::Preparing
+            || !plan.bound(&self.focus, &self.ui)
+            || !self.monitor.seat.accepts_input()
+        {
             return Ok(());
         }
-        let Some(scene) = self.focus.target.clone() else { return Ok(()) };
+        let Some(scene) = self.focus.target.clone() else {
+            return Ok(());
+        };
         if role == Role::Import && !self.switchable_task(&target.task) {
             return self.abort_frame();
         }
@@ -104,17 +130,36 @@ impl Core {
     }
 
     fn present_frame(&mut self) {
-        let Some(plan) = &mut self.monitor.frame else { return };
-        let Some(content) = self.ui.content(plan.host) else { return };
+        let Some(plan) = &mut self.monitor.frame else {
+            return;
+        };
+        let Some(content) = self.ui.content(plan.host) else {
+            return;
+        };
         plan.stage = Stage::Presenting(content);
-        self.ui.emit(plan.host, Event::PresentFrame(Frame {target: plan.target.clone(),content}));
+        self.ui.emit(
+            plan.host,
+            Event::PresentFrame(Frame {
+                target: plan.target.clone(),
+                content,
+            }),
+        );
     }
 
-    pub(super) fn frame_ready(&mut self, role: Role, epoch: u64, generation: u64, frame: Frame) -> Result<()> {
-        let Some(plan) = &mut self.monitor.frame else { return Ok(()) };
-        if !plan.bound(&self.focus,&self.ui)
+    pub(super) fn frame_ready(
+        &mut self,
+        role: Role,
+        epoch: u64,
+        generation: u64,
+        frame: Frame,
+    ) -> Result<()> {
+        let Some(plan) = &mut self.monitor.frame else {
+            return Ok(());
+        };
+        if !plan.bound(&self.focus, &self.ui)
             || !self.monitor.seat.accepts_input()
-            || !plan.accept(role,epoch,generation,&frame) {
+            || !plan.accept(role, epoch, generation, &frame)
+        {
             return Ok(());
         }
         if self.managed && role == Role::Home && self.monitor.sequence == 0 {
@@ -128,12 +173,17 @@ impl Core {
 
     pub(super) fn release_frame_output(&mut self) -> Result<()> {
         let controls_ready = self.monitor.controls_ready();
-        let Some(plan) = &mut self.monitor.frame else { return Ok(()) };
-        let Stage::Ready(content) = plan.stage else { return Ok(()) };
-        if !plan.bound(&self.focus,&self.ui) || !self.monitor.seat.accepts_input() {
+        let Some(plan) = &mut self.monitor.frame else {
+            return Ok(());
+        };
+        let Stage::Ready(content) = plan.stage else {
+            return Ok(());
+        };
+        if !plan.bound(&self.focus, &self.ui) || !self.monitor.seat.accepts_input() {
             return Ok(());
         }
-        if self.managed && self.monitor.sequence == 0 && plan.host == Role::Home && !controls_ready {
+        if self.managed && self.monitor.sequence == 0 && plan.host == Role::Home && !controls_ready
+        {
             // check_controls() owns this wait. Resume the normal focus
             // deadline only after both exclusive device grabs have arrived.
             self.focus.since = None;
@@ -155,9 +205,17 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn frame_failed(&mut self, role: Role, epoch: u64, target: FrameTarget, failed: Option<u64>) -> Result<()> {
-        let Some(plan) = &self.monitor.frame else { return Ok(()) };
-        if !plan.matches(role,epoch,&target) || !plan.bound(&self.focus,&self.ui) {
+    pub(super) fn frame_failed(
+        &mut self,
+        role: Role,
+        epoch: u64,
+        target: FrameTarget,
+        failed: Option<u64>,
+    ) -> Result<()> {
+        let Some(plan) = &self.monitor.frame else {
+            return Ok(());
+        };
+        if !plan.matches(role, epoch, &target) || !plan.bound(&self.focus, &self.ui) {
             return Ok(());
         }
         match (plan.stage, failed) {
@@ -172,20 +230,31 @@ impl Core {
     }
 
     pub(super) fn commit_scene(&mut self, generation: u64) -> Result<()> {
-        let Some(scene) = self.focus.target.as_ref() else { return Ok(()) };
+        let Some(scene) = self.focus.target.as_ref() else {
+            return Ok(());
+        };
         if let Some(host) = scene.active_host() {
-            let Some(plan) = &self.monitor.frame else { return Ok(()) };
-            let Stage::Verifying(content) = plan.stage else { return Ok(()) };
-            if !plan.bound(&self.focus, &self.ui) || !self.monitor.seat.accepts_input()
-                || (host == Role::Import && !self.switchable_task(&plan.target.task)) {
+            let Some(plan) = &self.monitor.frame else {
+                return Ok(());
+            };
+            let Stage::Verifying(content) = plan.stage else {
+                return Ok(());
+            };
+            if !plan.bound(&self.focus, &self.ui)
+                || !self.monitor.seat.accepts_input()
+                || (host == Role::Import && !self.switchable_task(&plan.target.task))
+            {
                 return self.abort_frame();
             }
-            if self.ui.content(host) != Some(content) ||
-                (self.managed && self.monitor.sequence == 0 && !self.monitor.controls_ready()) {
+            if self.ui.content(host) != Some(content)
+                || (self.managed && self.monitor.sequence == 0 && !self.monitor.controls_ready())
+            {
                 return self.request_focus(scene.clone());
             }
         }
-        let Some(scene) = self.focus.commit(generation) else { return Ok(()) };
+        let Some(scene) = self.focus.commit(generation) else {
+            return Ok(());
+        };
         self.trace("active");
         if let Some(plan) = self.monitor.frame.take() {
             if plan.host == Role::Home {
@@ -195,7 +264,10 @@ impl Core {
             let Stage::Verifying(content) = plan.stage else {
                 anyhow::bail!("invalid frame commit");
             };
-            ensure!(self.monitor.interactive(self.managed), "startup not confirmed");
+            ensure!(
+                self.monitor.interactive(self.managed),
+                "startup not confirmed"
+            );
             self.ui.emit(
                 plan.host,
                 Event::CommitFrame(Frame {
@@ -217,11 +289,15 @@ impl Core {
     }
 
     pub(super) fn abort_frame(&mut self) -> Result<()> {
-        let Some(plan) = &self.monitor.frame else { return Ok(()) };
+        let Some(plan) = &self.monitor.frame else {
+            return Ok(());
+        };
         let source = self.focus.current.clone().filter(|s| {
             s.active_host().and_then(|r| self.ui.epoch(r)) == plan.source_epoch
                 && self.switcher_target(&s.base.task).as_ref() == Some(&s.base)
-                && s.layer.as_ref().is_none_or(|layer| self.window_for(layer.host()) == Some(layer.window))
+                && s.layer
+                    .as_ref()
+                    .is_none_or(|layer| self.window_for(layer.host()) == Some(layer.window))
                 && self.focus.target.as_ref() != Some(s)
         });
         let restart = (plan.host == Role::Home && self.ui.epoch(plan.host) == Some(plan.epoch))
@@ -239,8 +315,12 @@ impl Core {
     }
 
     pub(super) fn check_frame_timeout(&mut self) -> Result<()> {
-        if self.monitor.frame.is_some() && self.monitor.seat.checks_focus_timeout()
-            && self.focus.since.is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
+        if self.monitor.frame.is_some()
+            && self.monitor.seat.checks_focus_timeout()
+            && self
+                .focus
+                .since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
         {
             return self.abort_frame();
         }
@@ -269,8 +349,12 @@ mod tests {
             let heartbeat = dir.path().join("heartbeat");
             core.monitor.heartbeat = Some(heartbeat.clone());
             let devices = |core: &mut Core| -> Result<()> {
-                core.monitor.controller_nodes.insert("inputplumber:xb360".into(), 1);
-                core.monitor.controller_nodes.insert("inputplumber:keyboard".into(), 2);
+                core.monitor
+                    .controller_nodes
+                    .insert("inputplumber:xb360".into(), 1);
+                core.monitor
+                    .controller_nodes
+                    .insert("inputplumber:keyboard".into(), 2);
                 core.release_frame_output()
             };
             if devices_first {
@@ -304,7 +388,9 @@ mod tests {
             let (home, epoch, msg) = pump(&mut core, true)?.unwrap();
             assert_eq!(home, Role::Home);
             assert!(core.focus.page_receiver(msg.generation, home).is_none());
-            let Command::FrameReady(frame) = msg.command.clone() else { unreachable!() };
+            let Command::FrameReady(frame) = msg.command.clone() else {
+                unreachable!()
+            };
             core.frame_ready(home, epoch + 1, msg.generation, frame.clone())?;
             core.frame_ready(Role::Shell, epoch, msg.generation, frame)?;
             core.checkpoint(false)?;
@@ -345,26 +431,56 @@ mod tests {
 
     #[test]
     fn only_the_requested_frame_can_advance_a_same_window_return() {
-        let target = FrameTarget { generation: 15, window: 12, task: "import:a".into(), sidebar: false };
+        let target = FrameTarget {
+            generation: 15,
+            window: 12,
+            task: "import:a".into(),
+            sidebar: false,
+        };
         let mut plan = Plan {
-            host: Role::Import, epoch: 2, target: target.clone(), source_epoch: Some(2),
-            stage: Stage::Preparing, output: None,
+            host: Role::Import,
+            epoch: 2,
+            target: target.clone(),
+            source_epoch: Some(2),
+            stage: Stage::Preparing,
+            output: None,
         };
         let frame = Frame { target, content: 3 };
-        assert!(!plan.accept(Role::Import,2,15,&frame));
+        assert!(!plan.accept(Role::Import, 2, 15, &frame));
         plan.stage = Stage::Presenting(3);
         for old in [
-            Frame { content: 2, ..frame.clone() },
-            Frame { target: FrameTarget { generation: 13, ..frame.target.clone() }, ..frame.clone() },
-            Frame { target: FrameTarget { task: "import:b".into(), ..frame.target.clone() }, ..frame.clone() },
-            Frame { target: FrameTarget { window: 14, ..frame.target.clone() }, ..frame.clone() },
+            Frame {
+                content: 2,
+                ..frame.clone()
+            },
+            Frame {
+                target: FrameTarget {
+                    generation: 13,
+                    ..frame.target.clone()
+                },
+                ..frame.clone()
+            },
+            Frame {
+                target: FrameTarget {
+                    task: "import:b".into(),
+                    ..frame.target.clone()
+                },
+                ..frame.clone()
+            },
+            Frame {
+                target: FrameTarget {
+                    window: 14,
+                    ..frame.target.clone()
+                },
+                ..frame.clone()
+            },
         ] {
-            assert!(!plan.accept(Role::Import,2,15,&old));
+            assert!(!plan.accept(Role::Import, 2, 15, &old));
         }
-        assert!(!plan.accept(Role::Home,2,15,&frame));
-        assert!(!plan.accept(Role::Import,1,15,&frame));
-        assert!(!plan.accept(Role::Import,2,14,&frame));
-        assert!(plan.accept(Role::Import,2,15,&frame));
-        assert!(!plan.accept(Role::Import,2,15,&frame));
+        assert!(!plan.accept(Role::Home, 2, 15, &frame));
+        assert!(!plan.accept(Role::Import, 1, 15, &frame));
+        assert!(!plan.accept(Role::Import, 2, 14, &frame));
+        assert!(plan.accept(Role::Import, 2, 15, &frame));
+        assert!(!plan.accept(Role::Import, 2, 15, &frame));
     }
 }

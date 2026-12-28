@@ -50,7 +50,9 @@ impl Core {
         match msg.command {
             Command::FramePrepared(target) => return self.frame_prepared(r, epoch, target),
             Command::FrameReady(frame) => return self.frame_ready(r, epoch, msg.generation, frame),
-            Command::FrameFailed {target,content} => return self.frame_failed(r, epoch, target, content),
+            Command::FrameFailed { target, content } => {
+                return self.frame_failed(r, epoch, target, content)
+            }
             _ => {}
         }
         // A Files tab can lose focus while a credential check is still

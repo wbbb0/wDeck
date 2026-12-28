@@ -6,8 +6,9 @@ use std::{
 };
 use uuid::Uuid;
 use wdeck_input::{
-    Axis, AxisCalibration, Binding, Button, DeviceInfo, DeviceSample, InputCommand, InputEvent, Key, MouseButton, Observation,
-    OutputMode, Preset, StickConfig, StickMode, StickSide, XboxStick,
+    Axis, AxisCalibration, Binding, Button, DeviceInfo, DeviceSample, InputCommand, InputEvent,
+    Key, MouseButton, Observation, OutputMode, Preset, StickConfig, StickMode, StickSide,
+    XboxStick,
 };
 use wdeck_protocol::{DeviceKind, Field, Page, Style};
 
@@ -428,8 +429,14 @@ impl Layouts {
     /// Repainting a covered layout must not re-open it from its root. A
     /// different installation or launch dialog still gets a fresh editor.
     pub fn retained_page(&self, owner: Option<&str>, launching: bool) -> Option<Page> {
-        if owner != self.owner.as_deref() || self.launching != launching
-            || (self.draft.is_none() && !matches!(self.view, View::Devices | View::Test(_) | View::Calibration(_, _))) {
+        if owner != self.owner.as_deref()
+            || self.launching != launching
+            || (self.draft.is_none()
+                && !matches!(
+                    self.view,
+                    View::Devices | View::Test(_) | View::Calibration(_, _)
+                ))
+        {
             return None;
         }
         self.active.as_ref().map(|model| model.page.clone())
@@ -468,10 +475,16 @@ impl Layouts {
             return Err(LayoutError::Missing);
         }
         let preset = self.preset(db, self.owner.as_deref())?;
-        self.observation_generation = self.observation_generation.checked_add(1).ok_or(LayoutError::Changed)?;
+        self.observation_generation = self
+            .observation_generation
+            .checked_add(1)
+            .ok_or(LayoutError::Changed)?;
         let mut effect = self.retire_observation();
         self.live.preset = Some(preset);
-        self.observed = Some(Observation { device, generation: self.observation_generation });
+        self.observed = Some(Observation {
+            device,
+            generation: self.observation_generation,
+        });
         effect.start_observation = self.observed;
         Ok(effect)
     }
@@ -694,7 +707,11 @@ impl Layouts {
             }
             Action::Calibration(axis) => {
                 let device = self.observed.ok_or(LayoutError::Missing)?.device;
-                if !self.devices.get(&device).is_some_and(|device| device.axes.contains(&axis)) {
+                if !self
+                    .devices
+                    .get(&device)
+                    .is_some_and(|device| device.axes.contains(&axis))
+                {
                     return Err(LayoutError::Missing);
                 }
                 // The test page and calibration page never share queued samples.
@@ -791,7 +808,8 @@ impl Layouts {
             return self.stop_observation(db);
         }
         if matches!(self.view, View::Devices)
-            || (self.device == DeviceKind::Generic && matches!(self.view, View::Editor | View::EditorOptions))
+            || (self.device == DeviceKind::Generic
+                && matches!(self.view, View::Editor | View::EditorOptions))
         {
             return self.publish(db, false);
         }
@@ -800,7 +818,9 @@ impl Layouts {
 
     pub fn event(&mut self, db: &Connection, event: &InputEvent) -> Result<LayoutEffect> {
         match event {
-            InputEvent::DeviceAdded(device) if self.devices.len() < 32 || self.devices.contains_key(&device.id) => {
+            InputEvent::DeviceAdded(device)
+                if self.devices.len() < 32 || self.devices.contains_key(&device.id) =>
+            {
                 self.devices.insert(device.id, device.clone());
                 return self.devices_changed(db);
             }
@@ -808,13 +828,22 @@ impl Layouts {
                 self.devices.remove(device);
                 return self.devices_changed(db);
             }
-            InputEvent::Observed { observation, sample: DeviceSample::Button { button, pressed } }
-                if self.observed == Some(*observation) && matches!(self.view, View::Test(_)) => {
+            InputEvent::Observed {
+                observation,
+                sample: DeviceSample::Button { button, pressed },
+            } if self.observed == Some(*observation) && matches!(self.view, View::Test(_)) => {
                 self.live.buttons.insert(*button, *pressed);
                 return self.publish(db, true);
             }
-            InputEvent::Observed { observation, sample: DeviceSample::Axis {axis, raw, normalized} }
-                if self.observed == Some(*observation) => {
+            InputEvent::Observed {
+                observation,
+                sample:
+                    DeviceSample::Axis {
+                        axis,
+                        raw,
+                        normalized,
+                    },
+            } if self.observed == Some(*observation) => {
                 if !normalized.is_finite() {
                     return Ok(LayoutEffect::default());
                 }

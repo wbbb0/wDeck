@@ -684,10 +684,7 @@ impl Core {
             let sequence = self.monitor.sequence + 1;
             if let Some(path) = &self.monitor.heartbeat {
                 let tmp = path.with_extension("part");
-                fs::write(
-                    &tmp,
-                    format!("{} {}\n", std::process::id(), sequence),
-                )?;
+                fs::write(&tmp, format!("{} {}\n", std::process::id(), sequence))?;
                 fs::rename(tmp, path)?;
             }
             self.monitor.sequence = sequence;
@@ -863,8 +860,13 @@ impl Core {
             let preview = self.monitor.preview_timer.as_ref().unwrap_or(&never);
             let launched = self.monitor.launch_timer.as_ref().unwrap_or(&never);
             // An animation timeout is not a first-frame acknowledgement.
-            let motion = self.monitor.motion.timer.as_ref()
-                .filter(|_| self.monitor.frame.is_none()).unwrap_or(&never);
+            let motion = self
+                .monitor
+                .motion
+                .timer
+                .as_ref()
+                .filter(|_| self.monitor.frame.is_none())
+                .unwrap_or(&never);
             let keyboard = self.control.keyboard.events();
             let keyboard_exit = self.control.keyboard.exit.as_ref().unwrap_or(&never);
             crossbeam_channel::select! {

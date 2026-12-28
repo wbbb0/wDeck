@@ -5,8 +5,9 @@ use crate::{
     fs::{Dir, Stamp},
     names::{absolute_path, archive_path, component_key, target_key, ArchivePaths},
     problem,
-    tree::TreeWalk,
-    Cancellation, Issue, Limits, Result, RootIdentity, WorkOptions, WorkPhase,
+    relocation::Changes,
+    tree::scan_patch_inventory,
+    Cancellation, Issue, Limits, Result, RootIdentity,
 };
 use anyhow::Context;
 use std::{
@@ -49,11 +50,17 @@ fn changed() -> anyhow::Error {
     problem(Issue::SourceChanged, "patch snapshot changed")
 }
 
+fn order(path: &Path, file: bool) -> (Option<&Path>, bool, Option<&std::ffi::OsStr>) {
+    (path.parent(), file, path.file_name())
+}
+
 impl Index {
     fn new(
         limits: Limits,
         entries: impl Iterator<Item = (PathBuf, Option<u64>, Option<Stamp>)>,
-    ) -> Self {
+        cancel: &Cancellation,
+    ) -> Result<Self> {
+        cancel.check()?;
         let snapshot = Uuid::new_v4();
         let mut members: Vec<_> = entries
             .map(|(path, bytes, stamp)| Member {
@@ -64,23 +71,22 @@ impl Index {
             })
             .collect();
         // Direct children form one slice, independent of UI pagination.
+        cancel.check()?;
         members.sort_unstable_by(|a, b| {
-            a.path
-                .parent()
-                .cmp(&b.path.parent())
-                .then_with(|| a.bytes.is_some().cmp(&b.bytes.is_some()))
-                .then_with(|| a.path.file_name().cmp(&b.path.file_name()))
+            order(&a.path, a.bytes.is_some()).cmp(&order(&b.path, b.bytes.is_some()))
         });
+        cancel.check()?;
         let mut retained_bytes = members.capacity() * std::mem::size_of::<Member>();
         for (slot, member) in members.iter_mut().enumerate() {
             member.id.slot = slot;
             retained_bytes += member.path.capacity();
         }
-        Self {
+        cancel.check()?;
+        Ok(Self {
             members,
             limits,
             retained_bytes,
-        }
+        })
     }
 
     /// For a *completed* listing from a restricted decoder. The adapter must
@@ -116,15 +122,18 @@ impl Index {
             paths.reserve(&path, bytes)?;
             count += 1;
         }
+        cancel.check()?;
         if count != declared || paths.is_empty() {
             return Err(problem(
                 Issue::InvalidArchive,
                 "incomplete or empty archive listing",
             ));
         }
-        let index = Self::new(limits, paths.into_members().map(|(p, b)| (p, b, None)));
-        cancel.check()?;
-        Ok(index)
+        Self::new(
+            limits,
+            paths.into_members().map(|(p, b)| (p, b, None)),
+            cancel,
+        )
     }
 
     /// Retained buffer estimate for the session's aggregate draft budget.
@@ -200,55 +209,84 @@ impl Folder {
         let dir = origin.open_verified(path)?;
         let mount = dir.mount_id()?;
         let stamp = Stamp::of(&dir.metadata()?);
-        let options = WorkOptions {
-            limits,
-            progress: cancel.progress.clone(),
-            ..Default::default()
-        };
-        let mut walk = TreeWalk::index(&options, cancel, WorkPhase::Scan);
-        walk.limit_index_paths(PATH_BYTES);
-        walk.visit_dir(&dir, Path::new(""), None)?;
-        let tree = walk.finish_unordered()?;
+        let (tree, changes) = scan_patch_inventory(&dir, limits, cancel, PATH_BYTES)?;
         let index = Index::new(
             limits,
             tree.items.into_iter().map(|item| {
                 let bytes = item.is_file().then_some(item.bytes);
                 (item.path, bytes, item.stamp)
             }),
-        );
-        cancel.check()?;
-        let current = origin.open_verified(path)?;
-        if mount != current.mount_id()? || stamp != Stamp::of(&current.metadata()?) {
-            return Err(changed());
-        }
-        Ok(Self {
+            cancel,
+        )?;
+        let folder = Self {
             path: path.into(),
             origin: origin.clone(),
             mount,
             stamp,
             index,
-        })
+        };
+        folder.finish_check(changes, cancel)?;
+        Ok(folder)
     }
 
     pub fn index(&self) -> &Index {
         &self.index
     }
 
-    pub fn verify(&self, cancel: &Cancellation) -> Result<()> {
-        let now = Self::scan(&self.path, &self.origin, self.index.limits, cancel)?;
-        if now.mount != self.mount
-            || now.stamp != self.stamp
-            || now.index.members.len() != self.index.members.len()
-            || now
-                .index
-                .members
-                .iter()
-                .zip(&self.index.members)
-                .any(|(a, b)| a.path != b.path || a.bytes != b.bytes || a.stamp != b.stamp)
-        {
+    fn open_current(&self) -> Result<Dir> {
+        let dir = self.origin.open_verified(&self.path)?;
+        if self.mount != dir.mount_id()? || self.stamp != Stamp::of(&dir.metadata()?) {
             return Err(changed());
         }
-        Ok(())
+        Ok(dir)
+    }
+
+    fn begin_check(&self, cancel: &Cancellation) -> Result<Option<Changes>> {
+        cancel.check()?;
+        let dir = self.open_current()?;
+        let (tree, changes) = scan_patch_inventory(&dir, self.index.limits, cancel, PATH_BYTES)?;
+        let members = &self.index.members;
+        if members.len() != tree.items.len() {
+            return Err(changed());
+        }
+        // The walker rejects duplicate names. Compare its inventory with the
+        // original sorted slice, without building or sorting a second index.
+        for item in tree.items {
+            cancel.check()?;
+            let key = order(&item.path, item.is_file());
+            let slot = members
+                .binary_search_by(|m| order(&m.path, m.bytes.is_some()).cmp(&key))
+                .map_err(|_| changed())?;
+            if members[slot].stamp != item.stamp {
+                return Err(changed());
+            }
+        }
+        Ok(changes)
+    }
+
+    fn finish_check(&self, changes: Option<Changes>, cancel: &Cancellation) -> Result<()> {
+        cancel.check()?;
+        let root = self.open_current()?;
+        if let Some(changes) = changes {
+            changes.check()?;
+        } else {
+            // The filesystem or watch budget may prevent a complete watch.
+            // Re-probe every recorded path after the last callback and target
+            // lookup. No progress callbacks during this final metadata pass.
+            for member in &self.index.members {
+                cancel.check()?;
+                let info = root.metadata_path(&member.path)?;
+                if member.stamp != Some(Stamp::of(&info)) || (info.is_file() && info.nlink() != 1) {
+                    return Err(changed());
+                }
+            }
+            self.open_current()?;
+        }
+        cancel.check()
+    }
+
+    pub fn verify(&self, cancel: &Cancellation) -> Result<()> {
+        self.finish_check(self.begin_check(cancel)?, cancel)
     }
 
     /// Rebuild after every selection or destination change. Compare complete
@@ -263,7 +301,7 @@ impl Folder {
         cancel.check()?;
         let selected = self.index.selected(parent, ids)?;
         absolute_path(target.game)?;
-        self.verify(cancel)?;
+        let changes = self.begin_check(cancel)?;
         let game = target.origin.open_verified(target.game)?;
         check_disjoint(
             std::slice::from_ref(&self.path),
@@ -284,7 +322,7 @@ impl Folder {
                 }
             }
         }
-        cancel.check()?;
+        self.finish_check(changes, cancel)?;
         Ok(plan)
     }
 }

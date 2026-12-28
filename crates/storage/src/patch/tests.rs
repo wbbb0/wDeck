@@ -1,5 +1,5 @@
 use super::*;
-use crate::issue;
+use crate::{issue, tree::TreeWalk, WorkOptions, WorkPhase};
 use std::{
     fs,
     os::unix::{ffi::OsStringExt, fs::symlink, net::UnixListener},
@@ -479,6 +479,118 @@ fn ambiguous_or_unsafe_targets_are_blocked_without_writes() -> Result<()> {
     }
     assert_eq!(fs::read(src.join("file"))?, b"new");
     Ok(())
+}
+
+#[test]
+fn preview_rejects_in_place_rewrite_from_last_scan_callback() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let src = temp.path().join("patch");
+    let game = temp.path().join("game");
+    fs::create_dir(&src)?;
+    fs::create_dir(&game)?;
+    let file = src.join("one");
+    fs::write(&file, b"old")?;
+    let folder = scan(&src)?;
+    let id = child(folder.index(), None, "one");
+    let origin = RootIdentity::capture(&game)?;
+    let worker = Cancellation::default().with_progress(Some(std::sync::Arc::new(move |p| {
+        if p.phase == WorkPhase::Scan && p.entries == 1 {
+            fs::write(&file, b"new bytes").unwrap();
+        }
+    })));
+    let result = folder.preview(None, &[id], root(&game, &origin), &worker);
+    assert_eq!(fs::read(src.join("one"))?, b"new bytes");
+    assert_eq!(Stamp::of(&fs::metadata(&src)?), folder.stamp);
+    assert_eq!(issue(&result.unwrap_err()), Issue::SourceChanged);
+    assert!(game.read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn watch_exhaustion_rechecks_every_member_after_the_last_callback() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let src = temp.path().join("patch");
+    let game = temp.path().join("game");
+    fs::create_dir(&src)?;
+    fs::create_dir(&game)?;
+    // Root plus 4096 children exceeds Changes' per-operation watch budget.
+    for n in 0..4096 {
+        fs::create_dir(src.join(n.to_string()))?;
+    }
+    let file = src.join("0/unselected");
+    fs::write(&file, b"old")?;
+    let folder = scan(&src)?;
+    let id = child(folder.index(), None, "1");
+    let origin = RootIdentity::capture(&game)?;
+    let cancel = Cancellation::default();
+    assert!(folder.begin_check(&cancel)?.is_none());
+    let preview = |token: &Cancellation| folder.preview(None, &[id], root(&game, &origin), token);
+    assert_eq!(preview(&cancel)?.directories, 1);
+    let worker = cancel.with_progress(Some(std::sync::Arc::new(move |p| {
+        if p.phase == WorkPhase::Scan && p.entries == 4097 {
+            fs::write(&file, b"changed").unwrap();
+        }
+    })));
+    assert_eq!(issue(&preview(&worker).unwrap_err()), Issue::SourceChanged);
+    assert!(game.read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn source_check_lives_until_plan_completion_and_obeys_cancellation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let file = temp.path().join("one");
+    fs::write(&file, b"old")?;
+    let folder = scan(temp.path())?;
+    let cancel = Cancellation::default();
+    let changes = folder.begin_check(&cancel)?;
+    fs::write(&file, b"after scan")?;
+    assert_eq!(
+        issue(&folder.finish_check(changes, &cancel).unwrap_err()),
+        Issue::SourceChanged
+    );
+    let token = cancel.clone();
+    let worker = cancel
+        .clone()
+        .with_progress(Some(std::sync::Arc::new(move |_| token.cancel())));
+    let fresh = scan(temp.path())?;
+    assert_eq!(issue(&fresh.verify(&worker).unwrap_err()), Issue::Cancelled);
+    assert_eq!(
+        issue(&fresh.finish_check(None, &cancel).unwrap_err()),
+        Issue::Cancelled
+    );
+    Ok(())
+}
+
+#[test]
+fn cancellation_precedes_materializing_members_or_handling_archive_eof() {
+    let cancel = Cancellation::default();
+    cancel.cancel();
+    let entries = std::iter::once_with(|| panic!("must not build a cancelled index"));
+    assert_eq!(
+        issue(
+            &Index::new(Limits::default(), entries, &cancel)
+                .err()
+                .unwrap()
+        ),
+        Issue::Cancelled
+    );
+
+    let cancel = Cancellation::default();
+    let eof = std::iter::from_fn(|| {
+        cancel.cancel();
+        None::<Result<(&str, Option<u64>)>>
+    });
+    let headers = std::iter::once(Ok(("a", Some(1)))).chain(eof);
+    // Even a short EOF must honor cancellation before validation and sorting.
+    assert_eq!(
+        issue(
+            &Index::from_archive(headers, 2, Limits::default(), &cancel)
+                .err()
+                .unwrap()
+        ),
+        Issue::Cancelled
+    );
 }
 
 #[test]

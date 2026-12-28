@@ -88,6 +88,12 @@ impl SeatEvidence {
         !self.ever_active || self.active()
     }
 
+    pub(super) fn checks_control_timeout(&self) -> bool {
+        // Preserve the startup timeout. After the first authorization a
+        // queued seat change must not allow an old timeout to end the session.
+        !self.ever_active || self.accepts_input()
+    }
+
     fn accept(&mut self, activity: wdeck_input::SeatActivity) -> bool {
         if !self.required
             || self
@@ -1263,6 +1269,9 @@ impl Core {
         let active = self.monitor.seat.active();
         self.control.idle.seat_changed(active, observed_at);
         if !active {
+            if !self.monitor.seat.checks_control_timeout() || self.monitor.sequence == 0 {
+                self.monitor.clear_control_loss();
+            }
             if self.monitor.sequence == 0 {
                 self.monitor.home_focused = false;
             }
@@ -2011,8 +2020,21 @@ mod tests {
             .power_seat()
             .unwrap()
             .still_active());
-        assert!(seat.checks_focus_timeout());
-        seat.ever_active = true;
+        assert!(seat.checks_focus_timeout() && seat.checks_control_timeout());
+        let mut monitor = Monitoring {
+            seat,
+            controller_notified: true,
+            controller_missing: Some(Instant::now() - Duration::from_secs(16)),
+            home_focused: true,
+            ..Default::default()
+        };
+        monitor.seat.ever_active = true;
+        assert_eq!(
+            monitor.control_timeout(true, false, Instant::now()),
+            (None, false)
+        );
+        assert!(monitor.controller_missing.is_none() && !monitor.controller_notified);
+        seat = monitor.seat;
         assert!(!seat.active());
         assert!(!seat.checks_focus_timeout());
         assert!(SeatEvidence::new(false).checks_focus_timeout());

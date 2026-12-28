@@ -804,7 +804,8 @@ impl Core {
         self.go("home")
     }
     pub(super) fn frontend_available(&self) -> bool {
-        !self.busy_except_frontend()
+        self.monitor.seat.accepts_input()
+            && !self.busy_except_frontend()
             && self.control.leaving.is_none()
             && !self.control.idle.sleep_in_progress(Instant::now())
             && !self.updater.steam_updating()

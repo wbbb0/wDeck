@@ -270,12 +270,20 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     assert!(core.transfer_selected(Pick::LocalDirectory(serial), selection())?);
     assert!(!core.transfer_selected(Pick::LocalDirectory(serial), selection())?);
     press(&mut core, "transfer-review")?;
+    assert!(!core.transfers.busy() && core.frontend_available());
     let message = core.transfers.reports.recv_timeout(WAIT)?;
     core.transfer_report(message)?;
     assert!(page(&core).field("transfer-prepare").is_some());
     assert!(!target.path().join("VN").exists());
 
+    core.control.idle.begin_explicit_sleep();
     press(&mut core, "transfer-prepare")?;
+    assert!(page(&core)
+        .field("transfer-prepare")
+        .is_some_and(|f| !f.disabled));
+    core.control.idle.finish_explicit_sleep(false);
+    press(&mut core, "transfer-prepare")?;
+    assert!(core.transfers.busy() && !core.frontend_available());
     let message = core.transfers.reports.recv_timeout(WAIT)?;
     core.transfer_report(message)?;
     assert!(target.path().join("VN").is_dir());
@@ -296,6 +304,9 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     assert!(!core.archive_available(&original.id())?);
     // A resumed operation may finish with no foreground draft in memory.
     core.transfer_focus_to(Some(Role::Shell), None);
+    assert!(core.busy() && !core.frontend_available());
+    core.execute(HOME, "exit")?;
+    assert!(!core.done);
     while core.transfers.busy() {
         let message = core.transfers.reports.recv_timeout(WAIT)?;
         core.transfer_report(message)?;

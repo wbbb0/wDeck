@@ -251,7 +251,7 @@ impl Core {
         }
         let scope = self.action_scope(intent);
         self.pop(Role::Home)?;
-        if self.disk.busy() || scope.is_err() {
+        if self.disk.busy() || scope.is_err() || !self.admit_task() {
             self.inform("游戏、设置或任务状态已变化，请重新核对");
             return Ok(());
         }

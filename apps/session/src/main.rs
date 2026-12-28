@@ -232,6 +232,38 @@ impl Monitoring {
                 .all(|key| self.controller_nodes.contains_key(*key))
     }
 
+    fn clear_control_loss(&mut self) {
+        self.controller_missing = None;
+        self.controller_notified = false;
+    }
+
+    fn control_timeout(
+        &mut self,
+        managed: bool,
+        gamescope: bool,
+        now: Instant,
+    ) -> (Option<&'static str>, bool) {
+        if !managed || !self.home_focused || !self.seat.checks_control_timeout() {
+            self.clear_control_loss();
+            return (None, false);
+        }
+        if self.controls_ready() {
+            let notice = self.controller_notified.then_some("手柄已重新连接");
+            self.clear_control_loss();
+            return (notice, false);
+        }
+        let elapsed = now.saturating_duration_since(*self.controller_missing.get_or_insert(now));
+        let can_wait = self.sequence > 0 && gamescope;
+        let warn = elapsed >= Duration::from_secs(3) && !self.controller_notified;
+        self.controller_notified |= warn;
+        let notice = warn.then_some(if can_wait {
+            "手柄暂不可用，可继续使用触摸或键鼠"
+        } else {
+            "设备控制异常，任务结束后将返回原会话"
+        });
+        (notice, !can_wait && elapsed >= Duration::from_secs(15))
+    }
+
     fn can_publish(&self, managed: bool) -> bool {
         // Startup requires confirmed focus AND both exclusive device grabs.
         // Later disconnections use the reconnection grace period while keeping
@@ -285,6 +317,35 @@ mod monitoring_tests {
         assert!(m.can_publish(true) && !m.accepts(true, &play));
         m.sequence = 1;
         assert!(m.accepts(true, &play) && m.accepts(true, &add));
+    }
+
+    #[test]
+    fn only_a_published_gamescope_session_can_wait_out_a_continuous_loss() {
+        let now = Instant::now();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        for (gamescope, sequence, expires) in [(false, 1, true), (true, 0, true), (true, 1, false)]
+        {
+            let mut m = Monitoring {
+                home_focused: true,
+                sequence,
+                ..Default::default()
+            };
+            assert_eq!(m.control_timeout(true, gamescope, now), (None, false));
+            assert_eq!(m.control_timeout(true, gamescope, at(2)), (None, false));
+            assert!(m.control_timeout(true, gamescope, at(3)).0.is_some());
+            assert_eq!(m.control_timeout(true, gamescope, at(14)), (None, false));
+            assert_eq!(m.control_timeout(true, gamescope, at(15)), (None, expires));
+            m.controller_nodes.insert("inputplumber:keyboard".into(), 1);
+            m.controller_nodes.insert("inputplumber:xb360".into(), 2);
+            assert_eq!(
+                m.control_timeout(true, gamescope, at(16)),
+                (Some("手柄已重新连接"), false)
+            );
+            m.controller_nodes.clear();
+            assert_eq!(m.control_timeout(true, gamescope, at(16)), (None, false));
+            assert_eq!(m.control_timeout(false, gamescope, at(60)), (None, false));
+            assert!(m.controller_missing.is_none() && !m.controller_notified);
+        }
     }
 
     #[test]
@@ -654,7 +715,6 @@ impl Core {
         self.refresh_focus_guard()?;
         self.checkpoint()?;
         self.idle_tick()?;
-        self.check_controls();
         self.refresh_game_input()?;
         self.release_unused_importer();
         for (role, epoch) in self.ui.slow() {
@@ -710,42 +770,35 @@ impl Core {
         }
         self.expire_volume_indicator()?;
         self.status();
+        self.check_controls();
         Ok(())
     }
     fn check_controls(&mut self) {
-        if !self.managed || !self.monitor.home_focused {
-            return;
+        let now = Instant::now();
+        let (notice, expired) =
+            self.monitor
+                .control_timeout(self.managed, wdeck_launcher::gamescope_x86(), now);
+        if let Some(text) = notice {
+            self.inform(text);
         }
-        if !self.monitor.seat.checks_focus_timeout() {
-            self.monitor.controller_missing = None;
-            return;
-        }
-        if self.monitor.controls_ready() {
-            if std::mem::take(&mut self.monitor.controller_notified) {
-                self.inform("手柄已重新连接");
-            }
-            self.monitor.controller_missing = None;
-            return;
-        }
-        let elapsed = self
-            .monitor
-            .controller_missing
-            .get_or_insert_with(Instant::now)
-            .elapsed();
-        let can_wait = self.monitor.sequence > 0 && wdeck_launcher::gamescope_x86();
-        if elapsed >= Duration::from_secs(3) && !self.monitor.controller_notified {
-            self.monitor.controller_notified = true;
-            self.inform(if can_wait {
-                "手柄暂不可用，可继续使用触摸或键鼠"
-            } else {
-                "设备控制异常，任务结束后将返回原会话"
-            });
-        }
-        if !can_wait && elapsed >= Duration::from_secs(15) && !self.busy() {
+        if expired
+            && self.control.leaving.is_none()
+            && !self.control.idle.sleep_in_progress(now)
+            && !self.busy()
+        {
             eprintln!("wDeck control lease unavailable, returning to stock");
             self.done = true;
         }
     }
+    fn may_finish_exit(&self, seat: &scene::PowerSeat) -> bool {
+        self.managed
+            && self.monitor.sequence > 0
+            && seat.current()
+            && self.monitor.seat.accepts_input()
+            && !self.control.idle.sleep_in_progress(Instant::now())
+            && !self.busy()
+    }
+
     /// Validate a normal exit while the queues and current UI are still live.
     /// Returning a zero status would log the user out just as surely as a
     /// successful request. Losing this grant must instead resume the session.
@@ -762,13 +815,14 @@ impl Core {
             if STOP.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            if self.managed && self.monitor.sequence > 0 && !self.busy() && seat.still_active() {
+            if self.may_finish_exit(&seat) && seat.still_active() {
                 return Ok(Some(action));
             }
             self.done = false;
             if self.pages.waiting_for_exit(role) {
                 self.pop(role)?;
             }
+            self.inform("会话或任务状态已变化，已取消退出");
         }
     }
 
@@ -831,6 +885,10 @@ impl Core {
                                 self.monitor.input_history.invalidate();
                                 self.monitor.route.clear_evidence();
                                 self.monitor.controller_nodes.insert(d.path.clone(),d.id);
+                                if self.monitor.controls_ready() {
+                                    // A new loss can arrive before the next periodic tick.
+                                    self.check_controls();
+                                }
                             },
                             wdeck_input::InputEvent::DeviceRemoved{device} => {
                                 self.monitor.input_history.invalidate();
@@ -1011,6 +1069,12 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
         managed || std::env::args().nth(1).as_deref() == Some("--preview"),
         "Use the session supervisor or supply --preview on an isolated X display"
     );
+    let recover_audio =
+        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--recover-audio"));
+    ensure!(
+        !recover_audio || !wdeck_launcher::gamescope_x86(),
+        "--recover-audio is only supported by the Armada supervisor"
+    );
     if managed && cfg!(target_arch = "x86_64") {
         handheld::verify_login()?;
     }
@@ -1023,9 +1087,8 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
         return workers::recover_main(&paths, std::env::var("WDECK_SESSION_ID")?);
     }
     if managed && !wdeck_launcher::gamescope_x86() {
-        let cleanup = std::env::args().nth(1).as_deref() == Some("--recover-audio");
         let recovered = wdeck_device::recover_interrupted_audio();
-        if cleanup {
+        if recover_audio {
             return recovered.map_err(Into::into);
         }
         if let Err(e) = recovered {

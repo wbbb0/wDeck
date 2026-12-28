@@ -1270,8 +1270,8 @@ impl Core {
         let Some((view, inner)) = self.pages.authorize(r, revision, key, &value) else {
             return Ok(());
         };
-        if self.updater.frontend.writing() && matches!(view, View::Import(_) | View::Saves(_)) {
-            self.inform("请等待 wDeck 更新准备完成");
+        if matches!(view, View::Import(_) | View::Saves(_)) && !self.admit_task() {
+            self.inform("系统正忙，请稍后重试");
             return Ok(());
         }
         if r == Role::Shell {

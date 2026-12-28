@@ -1,7 +1,7 @@
 //! Signed release selection is separate from the vendor system updater.
 //! All I/O runs off the event loop. Only this session can approve the last step.
 use super::{route, Progress, Request, Schedule, Scope};
-use crate::{db, update_guard, Paths};
+use crate::{db, scene::PowerSeat, update_guard, Paths};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 const ERROR: &str = "未能核对版本，请检查安装文件";
 const CHANGED: &str = "版本或来源已变化，请重新检查";
 const CANCELLED: &str = "操作已取消，启动版本未更改";
+const SEAT_CHANGED: &str = "当前会话已变化，启动版本未更改";
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -218,7 +219,7 @@ impl Installation {
 struct Job {
     install: Installation,
     request: Action,
-    proposal: Option<Proposal>,
+    proposal: Option<(Proposal, PowerSeat)>,
     cancel: Arc<AtomicBool>,
     tx: Sender<Reply>,
 }
@@ -235,9 +236,9 @@ impl Job {
     }
 
     fn ready(&self, proof: &str, start: Instant) -> Result<()> {
-        if self.proposal.as_ref().is_none_or(|p| p.proof != proof) {
+        let Some((_, seat)) = self.proposal.as_ref().filter(|(p, _)| p.proof == proof) else {
             return Err(CHANGED);
-        }
+        };
         // Vendor checks may perform I/O. Only signal the UI thread for the
         // short-lived grant after they have completed.
         update_guard::check().map_err(|_| "请先确认系统更新已结束")?;
@@ -245,10 +246,17 @@ impl Job {
         self.tx
             .send_timeout(Reply::Ready(give), Duration::from_millis(500))
             .map_err(|_| CANCELLED)?;
-        if !take.recv_timeout(Duration::from_secs(2)).unwrap_or(false) {
-            return Err(CANCELLED);
+        let granted = take.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
+        self.stop(start, false)?;
+        // Check the original seat. Dropping and reacquiring the seat while
+        // downloading must not authorize an old installation request.
+        if !seat.still_active() {
+            return Err(SEAT_CHANGED);
         }
-        self.stop(start, false)
+        if !granted {
+            return Err("系统状态已变化，启动版本未更改");
+        }
+        Ok(())
     }
 
     fn perform(&self) {
@@ -286,7 +294,7 @@ impl Job {
         let mut child = Process(cmd.spawn().map_err(|_| ERROR)?);
         let mut input = child.0.stdin.take().ok_or(ERROR)?;
         let mut output = child.0.stdout.take().ok_or(ERROR)?;
-        let query = serde_json::json!({"op":self.request,"library":self.install.library,"proof":self.proposal.as_ref().map(|p| &p.proof)});
+        let query = serde_json::json!({"op":self.request,"library":self.install.library,"proof":self.proposal.as_ref().map(|(p, _)| &p.proof)});
         writeln!(input, "{query}").map_err(|_| ERROR)?;
         let mut buffer = [0; 2048];
         let mut line = Vec::with_capacity(256);
@@ -333,7 +341,7 @@ impl Job {
                             && self
                                 .proposal
                                 .as_ref()
-                                .and_then(|p| p.bytes)
+                                .and_then(|(p, _)| p.bytes)
                                 .is_some_and(|n| bytes <= n) =>
                     {
                         let _ = self.tx.try_send(Reply::Progress(bytes));
@@ -352,7 +360,7 @@ impl Job {
                         if self
                             .proposal
                             .as_ref()
-                            .is_some_and(|p| p.target != status.selected)
+                            .is_some_and(|(p, _)| p.target != status.selected)
                         {
                             return Err(CHANGED);
                         }
@@ -463,7 +471,7 @@ impl Frontend {
             None
         }
     }
-    fn begin(&mut self, action: Action, proposal: Option<Proposal>, automatic: bool) {
+    fn begin(&mut self, action: Action, proposal: Option<(Proposal, PowerSeat)>, automatic: bool) {
         if self.busy() {
             return;
         }
@@ -500,7 +508,7 @@ impl Frontend {
         self.message.clear();
         self.task = Some(Task {
             request: action,
-            proposal,
+            proposal: proposal.map(|(p, _)| p),
             cancel,
             events,
             automatic,
@@ -535,13 +543,17 @@ impl Frontend {
         };
         self.begin(action, None, req == Request::Automatic)
     }
-    pub fn submit(&mut self, proposal: &Proposal) {
+    pub fn submit(&mut self, proposal: &Proposal, seat: PowerSeat) {
         if self.busy() || self.offer(proposal.action == Action::Rollback).as_ref() != Some(proposal)
         {
             self.message = CHANGED.into();
             return;
         }
-        self.begin(proposal.action.clone(), Some(proposal.clone()), false)
+        self.begin(
+            proposal.action.clone(),
+            Some((proposal.clone(), seat)),
+            false,
+        )
     }
     pub fn auto(&mut self, schedule: Schedule) {
         if self.running().is_some() && schedule.due(self.last, db::now(), !self.checked) {
@@ -593,7 +605,7 @@ impl Frontend {
                     Err(reason) => {
                         self.message = reason.into();
                         self.status = local;
-                        if task.committing {
+                        if task.committing && reason != SEAT_CHANGED {
                             self.message = "请核对下次启动版本，切换结果需要确认".into();
                         }
                         if task.proposal.is_some() {
@@ -691,7 +703,10 @@ mod tests {
         f.poll(true);
         assert!(!f.writing());
         assert!(f.offer(true).is_some());
-        f.submit(&stale);
+        f.submit(
+            &stale,
+            crate::scene::SeatEvidence::new(false).power_seat().unwrap(),
+        );
         assert_eq!(f.message, CHANGED);
         assert!(!f.busy());
     }

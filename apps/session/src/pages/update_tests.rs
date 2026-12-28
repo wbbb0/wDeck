@@ -322,6 +322,11 @@ fn frontend_actor_bridge() -> Result<()> {
     core.field(HOME, cancel, "frontend.cancel", String::new())?;
     assert!(core.updater.frontend.cancellable());
     core.pop(HOME)?;
+    core.pop(HOME)?;
+    assert!(core.busy() && core.frontend_available() && !core.admit_task());
+    core.execute(HOME, "exit")?;
+    assert!(!core.done);
+    core.push(HOME, View::Updates(Screen::Hub))?;
     finish(&mut core)?;
     assert!(
         selected.canonicalize()?.ends_with("fixture-b"),

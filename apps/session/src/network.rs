@@ -341,7 +341,9 @@ impl Core {
                 login,
             } if r == Role::Files => {
                 let ticket = (r, epoch, serial);
-                if let Some(login) = login {
+                if !self.admit_task() {
+                    self.saved_network(serial, Err(NetworkError::Busy), false)?;
+                } else if let Some(login) = login {
                     if let Err(error) = self.create_network(ticket, info, login, from_import) {
                         self.saved_network(serial, Err(error), false)?;
                     }
@@ -356,6 +358,7 @@ impl Core {
                 }
             }
             Forget(path) => {
+                ensure!(self.admit_task(), NetworkError::Busy);
                 let ticket = self.network.mutation_ticket(r, epoch);
                 self.start_clear(ticket, &path, Change::Forget)?;
             }
@@ -364,6 +367,7 @@ impl Core {
                     return Err(NetworkError::Busy.into());
                 }
                 if matches!(cmd, Remove(_)) {
+                    ensure!(self.admit_task(), NetworkError::Busy);
                     let ticket = self.network.mutation_ticket(r, epoch);
                     self.start_clear(ticket, path, Change::Remove)?;
                 } else {

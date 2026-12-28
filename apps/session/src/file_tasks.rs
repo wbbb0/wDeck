@@ -1087,7 +1087,11 @@ impl Core {
             self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);
             return Ok(());
         }
-        if self.files_tasks.busy() || self.transfers.busy() || self.updater.prevent_sleep() {
+        if self.files_tasks.busy()
+            || self.transfers.busy()
+            || self.updater.prevent_sleep()
+            || !self.admit_task()
+        {
             self.inform("请先完成正在处理的系统或文件操作");
             return Ok(());
         }

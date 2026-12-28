@@ -552,11 +552,28 @@ impl Core {
         }
     }
 
+    pub(super) fn retire_patch_grid(&mut self) {
+        if self.patch_picker_ticket(Role::Files).is_some() {
+            self.forget_file_patch();
+            self.ui.emit(Role::Files, Event::Patch(None));
+        }
+    }
+
     pub(super) fn show_file_requests(&mut self) {
         let Some(epoch) = self.ui.epoch(Role::Files) else {
             return;
         };
-        for event in self.file_requests.offer(epoch) {
+        let offered = self.file_requests.offer(epoch);
+        if self.patch_picker_ticket(Role::Files).is_some() {
+            // Restoring the suspended tab keeps its picker. A new destination
+            // must retire the picker before the client can bind another tab.
+            if offered.is_empty() && !matches!(self.file_requests.ordinary, Some(Some(_))) {
+                self.file_requests.ordinary = None;
+                return;
+            }
+            self.retire_patch_grid();
+        }
+        for event in offered {
             self.ui.emit(Role::Files, event);
         }
         if let Some(path) = self.file_requests.ordinary.take() {
@@ -714,6 +731,7 @@ impl Core {
             FileTabCommand::Closed { request, empty } => {
                 if self.file_requests.ack(request, epoch)
                     && empty
+                    && self.patch_picker_ticket(Role::Files).is_none()
                     && self.file_requests.entries.is_empty()
                     && self.file_requests.ordinary.is_none()
                 {
@@ -908,6 +926,76 @@ mod tests {
             PathBuf::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and built Files"]
+    fn patch_actor_a_new_file_request_retires_the_grid_and_releases_its_tab() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"), "isolated only");
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+        let files = Role::Files;
+        core.ui
+            .start(&core.paths.bin, files, &core.theme, &core.status)?;
+        let epoch = core.ui.epoch(files).unwrap();
+        core.focus.current = Some(focus::Scene {
+            base: focus::Target::ui(files, files.app_id(), files.task().into()),
+            layer: None,
+        });
+        core.focus.phase = focus::Phase::Idle;
+        core.focus.confirmed = true;
+        let path = temp.path().join("sources");
+        fs::create_dir_all(path.join("patch"))?;
+        let req = BrowseRequest {
+            path: path.clone(),
+            browser: 7,
+            serial: 12,
+            ..Default::default()
+        };
+        core.file_action(epoch, FileActionCommand::Browser(Some(7)))?;
+        assert!(core.files_tasks.browsing(epoch, &req));
+        core.local_sources.files(epoch, &req);
+        let snapshot = wdeck_browse::scan(&req, &path, &path, None, || true).unwrap();
+        let listing = snapshot.page(&req);
+        let proof = PickPage::from_snapshot(&listing, &snapshot).unwrap();
+        core.local_sources.listed(files, epoch, &listing, proof);
+        core.patch_command(
+            files,
+            epoch,
+            PatchCommand::FromFiles {
+                browser: 7,
+                serial: 12,
+                row: 0,
+            },
+        )?;
+        let ticket = core.patch_picker_ticket(files).context("missing grid")?;
+        core.show_file_requests();
+        assert_eq!(core.patch_picker_ticket(files), Some(ticket));
+        let delegated = request(&mut core.file_requests, 1, Pick::Source);
+        core.show_file_requests();
+        assert!(core.patch_picker_ticket(files).is_none());
+        assert!(core.file_requests.bind(delegated, epoch, 9));
+        assert!(core.retire_file_request(delegated).is_some());
+        core.file_tab_lifecycle(
+            epoch,
+            FileTabCommand::Closed {
+                request: delegated,
+                empty: false,
+            },
+        )?;
+        assert!(core.file_requests.entries.is_empty());
+        core.patch_command(
+            files,
+            epoch,
+            PatchCommand::Act {
+                ticket,
+                action: PatchAction::Select(0),
+            },
+        )?;
+        assert!(core.patch_picker_ticket(files).is_none());
+        Ok(())
     }
 
     #[test]

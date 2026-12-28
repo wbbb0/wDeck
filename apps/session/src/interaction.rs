@@ -89,7 +89,12 @@ impl Core {
         if r == Role::Files {
             if let Command::FileTab(command) = &msg.command {
                 if !matches!(command, FileTabCommand::Finish { .. }) {
-                    if self.patch_picker_ticket(r).is_some() {
+                    if self.patch_picker_ticket(r).is_some()
+                        && !matches!(
+                            command,
+                            FileTabCommand::Closed { .. } | FileTabCommand::Busy { .. }
+                        )
+                    {
                         return Ok(());
                     }
                     return self.file_tab_lifecycle(epoch, *command);

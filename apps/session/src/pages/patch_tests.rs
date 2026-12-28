@@ -60,6 +60,42 @@ fn click(core: &mut Core, key: &str) -> Result<u64> {
 }
 
 #[test]
+#[ignore = "requires isolated Xvfb and built storage client"]
+fn patch_actor_orphan_receipt_is_reviewable_without_touching_files() -> Result<()> {
+    ensure!(crate::enabled("WD_ISOLATED"), "isolated only");
+    let temp = tempfile::tempdir()?;
+    let paths = fixture_paths(temp.path())?;
+    let dir = temp.path().join("saved-stage");
+    fs::create_dir(&dir)?;
+    let proof = wdeck_storage::RootIdentity::capture(&dir)?;
+    let job = uuid::Uuid::new_v4();
+    let install = uuid::Uuid::new_v4();
+    let receipt = serde_json::json!([{"id":job,"install":install,"app":"42","game":temp.path().join("Gone"),
+        "origin":proof,"build":"100","stage":{"path":dir,"origin":proof}}]);
+    db::set(&paths.database()?, "patch-publication-v1", &receipt)?;
+    let (signals, _events) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(paths, false, signals, updates)?;
+    assert_eq!(core.patch_jobs.review(install), Some(job));
+    assert!(!core.patch_jobs.has_work());
+    core.open(Role::Home, Route::Storage)?;
+    present_actor(&mut core, STORAGE)?;
+    let page = &core.pages.permits[&STORAGE].wire;
+    let key = format!("patch-review:{job}");
+    assert!(page.field(&key).is_some());
+    let old = page.revision;
+    core.field(STORAGE, old, &key, String::new())?;
+    let confirmation = core.pages.permits[&STORAGE].wire.revision;
+    core.field(STORAGE, old, "patch.checked", String::new())?;
+    assert_eq!(core.patch_jobs.review(install), Some(job));
+    core.field(STORAGE, confirmation, "patch.checked", String::new())?;
+    assert!(core.patch_jobs.review(install).is_none());
+    assert_eq!(core.pages.view(STORAGE), Some(View::Storage));
+    assert!(dir.is_dir());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires isolated Xvfb and built management client"]
 fn patch_actor_from_game_to_confirmed_files() -> Result<()> {
     ensure!(crate::enabled("WD_ISOLATED"), "isolated only");

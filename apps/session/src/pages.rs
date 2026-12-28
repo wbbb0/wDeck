@@ -179,6 +179,7 @@ pub(super) enum View {
         cursor: Option<String>,
     },
     Storage,
+    PatchReview(uuid::Uuid),
     Disk(disk::Screen),
     Hidden,
     Legacy,
@@ -235,9 +236,11 @@ impl View {
             View::Patch(..) => role == GAME,
             View::Saves(_) => role == SAVES,
             View::SteamList => role == STEAM_LIST,
-            View::Storage | View::Disk(_) | View::Legacy | View::LibraryTransfer(_) => {
-                role == STORAGE
-            }
+            View::Storage
+            | View::Disk(_)
+            | View::Legacy
+            | View::LibraryTransfer(_)
+            | View::PatchReview(_) => role == STORAGE,
             View::UpdateTarget(_) => false,
             view if view.update_view() => role == UPDATES,
             _ => !matches!(role, SAVES | STEAM_LIST | STORAGE | UPDATES),
@@ -983,7 +986,11 @@ impl Core {
         ensure!(
             matches!(
                 view,
-                View::Storage | View::Disk(_) | View::Legacy | View::LibraryTransfer(_)
+                View::Storage
+                    | View::Disk(_)
+                    | View::Legacy
+                    | View::LibraryTransfer(_)
+                    | View::PatchReview(_)
             ) == (role == STORAGE),
             "wrong storage host"
         );
@@ -1153,7 +1160,9 @@ impl Core {
             Some(View::LibraryTransfer(_)) => self.transfer_back(),
             // Explicit Storage entries can prune disk/legacy drill-downs.
             // Only the service knows which of those steps still exist.
-            Some(View::Storage | View::Disk(_) | View::Legacy) if role == STORAGE => {
+            Some(View::Storage | View::Disk(_) | View::Legacy | View::PatchReview(_))
+                if role == STORAGE =>
+            {
                 self.pop_back(role)
             }
             Some(View::SteamList) => self.steam_list_back(),
@@ -1283,6 +1292,7 @@ impl Core {
                 .quick_layout
                 .page(self.control.debug_dark.supported()),
             View::Storage => self.storage_page()?,
+            View::PatchReview(job) => self.patch_review_page(*job),
             View::Disk(screen) => self.disk_page(screen)?,
             View::Hidden => self.hidden_page(),
             View::Legacy => self.legacy_page(),

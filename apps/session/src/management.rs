@@ -21,6 +21,7 @@ struct Return {
     from: String,
     target: String,
     close: bool,
+    file_tab: Option<(u64, u64)>,
 }
 
 impl Return {
@@ -29,6 +30,7 @@ impl Return {
             from,
             target: target.into(),
             close: false,
+            file_tab: None,
         }
     }
 }
@@ -312,6 +314,13 @@ impl Core {
             return Ok(());
         };
         if self.finish_patch_return(&pending.from)? {
+            if let Some((epoch, browser)) = pending.file_tab.filter(|_| task == Role::Files.task())
+            {
+                if self.ui.epoch(Role::Files) == Some(epoch) {
+                    self.retire_patch_grid();
+                    self.ui.emit(Role::Files, Event::RestoreFileTab(browser));
+                }
+            }
             return Ok(());
         }
         if pending.from == Role::Home.task() && self.pages.view(Role::Home) == Some(View::Hidden) {
@@ -330,8 +339,16 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn return_patch_to(&mut self, task: &str, target: &str) -> Result<()> {
-        self.management.returning = Some(Return::resume(task.to_owned(), target));
+    pub(super) fn return_patch_to(
+        &mut self,
+        task: &str,
+        target: &str,
+        file_tab: Option<(u64, u64)>,
+    ) -> Result<()> {
+        self.management.returning = Some(Return {
+            file_tab,
+            ..Return::resume(task.to_owned(), target)
+        });
         self.resume_management_source(target)
     }
 
@@ -446,6 +463,7 @@ impl Core {
             from: active.task,
             target: target.clone(),
             close: back && target == Role::Home.task(),
+            file_tab: None,
         });
         self.resume_management_source(&target)
     }

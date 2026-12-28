@@ -361,7 +361,7 @@ impl Core {
     }
     pub(super) fn storage_page(&self) -> Result<Page> {
         let root = db::library_root(&self.db, &self.paths)?;
-        Ok(Page::new("storage", "游戏库管理").fields([
+        let mut page = Page::new("storage", "游戏库管理").fields([
             Field::new("root", "默认安装位置")
                 .note(format!(
                     "{} · 只影响以后的安装，不移动已有游戏",
@@ -382,7 +382,33 @@ impl Core {
                 .note(self.paths.prefixes.to_string_lossy().as_ref())
                 .glyph("folder"),
             Field::new("legacy", "未关联的本地数据").glyph("storage"),
-        ]))
+        ]);
+        for (job, app, path) in self.patch_jobs.reviews() {
+            page.push(
+                Field::new(format!("patch-review:{job}"), format!("Steam · {app}"))
+                    .note(path.display().to_string())
+                    .section("待核实的补丁安装")
+                    .value("核实")
+                    .action(),
+            );
+        }
+        Ok(page)
+    }
+
+    pub(super) fn patch_review_page(&self, job: uuid::Uuid) -> Page {
+        let mut page = Page::new("storage.patch-review", "核实补丁安装");
+        let Some((_, app, path)) = self.patch_jobs.reviews().find(|(id, _, _)| *id == job) else {
+            return page.fields([Field::new("back", "返回").cancel()]);
+        };
+        page.note = "上次安装未能确认全部写入或清理结果。请先核对原游戏目录，必要时在 Steam 验证游戏文件。确认后只清除记录，保留磁盘文件。".into();
+        page.push(Field::new("patch.app", "Steam AppID").value(app).readonly());
+        page.push(
+            Field::new("patch.path", "原安装位置")
+                .value(path.display().to_string())
+                .readonly(),
+        );
+        page.push(Field::new("patch.checked", "已核实，清除记录").confirm(Emphasis::Danger));
+        page
     }
     pub(super) fn hidden_page(&self) -> Page {
         let mut p = Page::new("hidden", "已隐藏的游戏");
@@ -893,6 +919,27 @@ impl Core {
             (View::Storage, "legacy") => {
                 self.legacy_request("refresh");
                 return self.push(r, View::Legacy);
+            }
+            (View::Storage, k) if k.starts_with("patch-review:") && r == STORAGE => {
+                let Some(id) = k
+                    .strip_prefix("patch-review:")
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                else {
+                    return Ok(());
+                };
+                if self.patch_jobs.reviews().any(|(job, _, _)| job == id) {
+                    return self.push(r, View::PatchReview(id));
+                }
+                return self.render_page(r);
+            }
+            (View::PatchReview(job), "patch.checked") if r == STORAGE => {
+                if self.patch_jobs.reviews().any(|(id, _, _)| id == *job) {
+                    if let Err(error) = self.acknowledge_patch_review(*job) {
+                        self.inform(error.to_string());
+                        return Ok(());
+                    }
+                }
+                return self.pop_back(r);
             }
             (View::Legacy, k) => self.legacy_request(k),
             (View::Hidden, k) if k.starts_with("unhide:") => {

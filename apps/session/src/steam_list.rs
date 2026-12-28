@@ -940,11 +940,7 @@ impl Core {
             if record.hidden {
                 return self.open(ROLE, Route::Hidden);
             }
-            return self.open_management(
-                ManagementKind::Game,
-                Some(record.install.id),
-                Some(View::Details(record.id())),
-            );
+            return self.open_game_view(record.install.id, View::Details(record.id()));
         }
         if key == "list-pick"
             && self.steam_list.busy.is_none()

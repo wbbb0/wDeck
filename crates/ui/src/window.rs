@@ -87,8 +87,33 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     // Slint translates a second finger and TouchPhase::Cancelled into a
     // release of the primary mouse button. Neither event is a list drop.
     let list_contact = std::cell::Cell::new(None);
+    let keyboard_contact = std::cell::Cell::new(None);
     w.window().on_winit_window_event(move |_, event| {
         if let WindowEvent::Touch(touch) = event {
+            // The Slint backend emulates one mouse. Never let another finger
+            // or a cancelled contact commit a held main/bottom key.
+            if let Some(id) = keyboard_contact.get() {
+                if touch.id != id {
+                    return EventResult::PreventDefault;
+                }
+                if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                    keyboard_contact.set(None);
+                    if touch.phase == TouchPhase::Cancelled {
+                        dispatch(Action::Touch("key-cancel".into(), 0., 0.));
+                        if role == Role::Bottom {
+                            dispatch(Action::Touch("cancel".into(), 0., 0.));
+                        }
+                    }
+                }
+            } else if touch.phase == TouchPhase::Started
+                && list_contact.get().is_none()
+                && (role == Role::Bottom
+                    || weak.upgrade().is_some_and(|w| {
+                        w.get_editing() || w.get_main_keyboard() || w.get_keyboard_backdrop()
+                    }))
+            {
+                keyboard_contact.set(Some(touch.id));
+            }
             if let Some(id) = list_contact.get() {
                 if id != touch.id {
                     return EventResult::PreventDefault;
@@ -100,6 +125,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
                     }
                 }
             } else if touch.phase == TouchPhase::Started
+                && keyboard_contact.get().is_none()
                 && weak
                     .upgrade()
                     .is_some_and(|w| w.get_page() && !w.get_modal() && w.get_data().order.active)
@@ -120,6 +146,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
             }
             WindowEvent::Focused(false) => {
                 list_contact.set(None);
+                keyboard_contact.set(None);
                 dispatch(Action::WindowBlur);
             }
             WindowEvent::MouseInput {
@@ -181,6 +208,9 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
                     return;
                 };
                 let Some(rt) = runtime.as_mut() else { return };
+                if let Some(region) = rt.c.keyboard_region.as_mut() {
+                    region.publish(&rt.c.w);
+                }
                 if rt.c.private_surface && !rt.c.w.get_secret() {
                     rt.c.private_surface = false;
                     rt.c.send(Command::PrivateSurface(false));
@@ -240,6 +270,8 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         last_y: None,
         memory: HashMap::new(),
         keyboard: Keyboard::default(),
+        keyboard_region: None,
+        editor_manual: false,
         words: Default::default(),
         status: indicators,
         theme: appearance,
@@ -292,7 +324,17 @@ fn register(role: Role, conn: x11rb::rust_connection::RustConnection, tries: u8)
                 let mut runtime = slot.borrow_mut();
                 let Some(rt) = runtime.as_mut() else { return };
                 match mark_window(&rt.c.w, role, &conn) {
-                    Ok(key) => rt.c.send(Command::Online { window: key }),
+                    Ok(key) => {
+                        if role == Role::Shell {
+                            let Ok(mut region) = KeyboardRegion::new(conn, key) else {
+                                let _ = slint::quit_event_loop();
+                                return;
+                            };
+                            region.publish(&rt.c.w);
+                            rt.c.keyboard_region = Some(region);
+                        }
+                        rt.c.send(Command::Online { window: key });
+                    }
                     Err(_) if tries < 100 => register(role, conn, tries + 1),
                     Err(e) => {
                         eprintln!("UI window: {e}");
@@ -303,6 +345,55 @@ fn register(role: Role, conn: x11rb::rust_connection::RustConnection, tries: u8)
         },
     );
 }
+// Report the same physical band Slint paints, including dock transitions.
+// Only the platform adapter may install it, and only in keyboard mode.
+pub(super) struct KeyboardRegion {
+    connection: x11rb::rust_connection::RustConnection,
+    window: u32,
+    atom: u32,
+    last: Option<[u32; 2]>,
+}
+
+impl KeyboardRegion {
+    fn new(connection: x11rb::rust_connection::RustConnection, window: u32) -> Result<Self> {
+        let atom = connection
+            .intern_atom(false, b"_WDECK_KEYBOARD_REGION")?
+            .reply()?
+            .atom;
+        Ok(Self {
+            connection,
+            window,
+            atom,
+            last: None,
+        })
+    }
+
+    fn publish(&mut self, w: &Deck) {
+        let scale = w.window().scale_factor();
+        let limit = w.window().size().height;
+        let y = w.get_keyboard_y();
+        let pixel = |v: f32| ((v * scale).round() as u32).min(limit);
+        let band = [pixel(y), pixel(y + w.get_keyboard_height())];
+        if self.last == Some(band) {
+            return;
+        }
+        if self
+            .connection
+            .change_property32(
+                PropMode::REPLACE,
+                self.window,
+                self.atom,
+                AtomEnum::CARDINAL,
+                &band,
+            )
+            .is_ok()
+            && self.connection.flush().is_ok()
+        {
+            self.last = Some(band);
+        }
+    }
+}
+
 pub(crate) fn theme(w: &Deck, t: &Theme) {
     let p = w.global::<Palette>();
     p.set_light(t.light);

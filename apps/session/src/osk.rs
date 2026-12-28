@@ -9,6 +9,8 @@ use std::process::{Child, Stdio};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Hint {
+    Press,
+    Retained,
     Show,
     Hide,
     Resumed,
@@ -49,6 +51,12 @@ impl Keyboard {
             || self.opening.is_some()
             || self.visible.is_some()
             || self.backdrop.is_some()
+    }
+    fn request_manual(&mut self) -> bool {
+        if self.backdrop.is_none() {
+            self.automatic = false;
+        }
+        self.busy()
     }
     pub fn holds_surface(&self) -> bool {
         self.busy() || self.exit.is_some()
@@ -124,6 +132,8 @@ impl Probe {
                     };
                     let Ok(epoch) = epoch.parse() else { break };
                     let show = match action {
+                        "press" => Hint::Press,
+                        "retained" => Hint::Retained,
                         "show" => Hint::Show,
                         "hide" => Hint::Hide,
                         "resumed" => Hint::Resumed,
@@ -141,6 +151,7 @@ impl Probe {
 
 impl Core {
     pub(super) fn discard_covered_keyboard(&mut self) {
+        self.renew_bottom_keyboard();
         // The normal sleep gate resets a live controller capture. While
         // covered there is no such capture, so discard the picture directly.
         if self.control.keyboard.backdrop.is_some()
@@ -170,13 +181,13 @@ impl Core {
         kb.dismiss(false);
     }
     pub(super) fn open_keyboard(&mut self) -> Result<()> {
-        if self.control.keyboard.backdrop.is_some() {
-            return self.return_from_layer();
-        }
         if self.focus.nested_sidebar() {
             // The cards have no text target. Never send simulated keys to
             // the application underneath this overlay.
             return Ok(());
+        }
+        if self.control.keyboard.backdrop.is_some() {
+            return self.return_from_layer();
         }
         let Some(base) = self.focus.base().cloned() else {
             return Ok(());
@@ -194,30 +205,52 @@ impl Core {
         if scene.keyboard_host().is_some() && self.control.keyboard.automatic {
             return self.recheck_keyboard_editor(scene);
         }
-        if (self.control.keyboard.auto || self.control.keyboard.auto_bottom())
+        let detect = self.control.keyboard.auto || self.control.keyboard.auto_bottom();
+        if (detect || self.control.keyboard.routing.manual)
             && scene.owner().role.is_none()
             && !scene.base.task.starts_with("window:")
             && self.focus.confirmed
         {
-            let window = scene.base.window;
-            if let Some(w) = self
-                .tasks
-                .windows
-                .iter()
-                .find(|w| w.window == window && w.pid_verified)
-            {
-                let slot = &mut self.control.keyboard.probe;
-                if slot.is_none() {
-                    *slot = Probe::start().ok();
-                }
-                if let Some(probe) = slot {
-                    if probe.target(self.focus.epoch, window, w.pid).is_err() {
-                        *slot = None;
-                    }
-                }
-            }
+            self.observe_keyboard_target(scene.base.window, detect);
         }
         self.ready_keyboard()
+    }
+    fn sync_manual_probe(&mut self) {
+        let kb = &mut self.control.keyboard;
+        if kb.auto || kb.auto_bottom() {
+            return;
+        }
+        if kb.routing.manual || kb.visible.is_some() {
+            if let Some(target) = self
+                .focus
+                .active()
+                .filter(|w| w.role.is_none() && !w.task.starts_with("window:"))
+            {
+                self.observe_keyboard_target(target.window, false);
+            }
+        } else if let Some(probe) = kb.probe.as_mut() {
+            let _ = probe.target(0, 0, 0);
+        }
+    }
+    fn observe_keyboard_target(&mut self, window: u32, detect_editor: bool) {
+        let Some(w) = self
+            .tasks
+            .windows
+            .iter()
+            .find(|w| w.window == window && w.pid_verified)
+        else {
+            return;
+        };
+        let slot = &mut self.control.keyboard.probe;
+        if slot.is_none() {
+            *slot = Probe::start().ok();
+        }
+        if let Some(probe) = slot {
+            let pid = if detect_editor { w.pid } else { 0 };
+            if probe.target(self.focus.epoch, window, pid).is_err() {
+                *slot = None;
+            }
+        }
     }
     pub(super) fn keyboard_hint(&mut self, hint: Option<(u64, Hint)>) -> Result<()> {
         let Some((epoch, hint)) = hint else {
@@ -225,7 +258,9 @@ impl Core {
             if self.control.keyboard.automatic && self.control.keyboard.busy() {
                 self.hide_keyboard()?;
             }
-            self.end_auto_bottom()?;
+            if !self.has_internal_editor() {
+                self.end_auto_bottom()?;
+            }
             eprintln!("wDeck keyboard: accessibility detection unavailable");
             return Ok(());
         };
@@ -233,7 +268,7 @@ impl Core {
             return Ok(());
         }
         if matches!(hint, Hint::Resumed | Hint::Expired) {
-            if !self.awaiting_keyboard_editor() {
+            if !self.awaiting_keyboard_editor() || self.rechecking_external_press() {
                 return Ok(());
             }
             if hint == Hint::Expired {
@@ -242,7 +277,22 @@ impl Core {
             self.keyboard_editor_confirmed();
             return self.ready_keyboard();
         }
-        let show = hint == Hint::Show;
+        if hint == Hint::Press {
+            return self.external_keyboard_press();
+        }
+        // A drag can confirm the previous field, but must never reopen
+        // a keyboard dismissed by the user while that field stayed focused.
+        if hint == Hint::Retained
+            && !self.rechecking_external_press()
+            && !self.bottom_keyboard_active()
+        {
+            return Ok(());
+        }
+        let show = matches!(hint, Hint::Show | Hint::Retained);
+        if show && self.rechecking_external_press() && self.awaiting_keyboard_editor() {
+            self.keyboard_editor_confirmed();
+            return self.ready_keyboard();
+        }
         if self.control.keyboard.auto_bottom() && !self.control.keyboard.busy() {
             return self.auto_bottom_hint(show);
         }
@@ -318,12 +368,15 @@ impl Core {
     }
     pub(super) fn keyboard_ack(&mut self, token: u64) -> Result<()> {
         if self.control.keyboard.opening == Some(token) {
-            if !self.attach_overlay(token) {
+            let Some(token) = self.control.keyboard.routing.attach_overlay() else {
                 return self.hide_keyboard();
-            }
+            };
             self.control.keyboard.opening = None;
             self.control.keyboard.visible = Some(token);
-            self.end_auto_bottom()?;
+            if !self.rechecking_external_press() {
+                self.sync_manual_probe();
+                self.end_auto_bottom()?;
+            }
             self.ui.resources.keyboard(Some(Role::Shell));
             let event = if self.control.keyboard.backdrop.take().is_some() {
                 Event::RestoreKeyboard { token }
@@ -339,6 +392,9 @@ impl Core {
     }
     fn dismiss_keyboard(&mut self, allow_motion: bool) -> Result<()> {
         self.set_keyboard_capture(None)?;
+        self.dismiss_keyboard_surface(allow_motion)
+    }
+    fn dismiss_keyboard_surface(&mut self, allow_motion: bool) -> Result<()> {
         self.ui.resources.keyboard(None);
         let animate = allow_motion
             && !self.theme.reduced
@@ -346,6 +402,7 @@ impl Core {
             && !self.control.idle.input_blocked()
             && self.control.leaving.is_none();
         self.control.keyboard.dismiss(animate);
+        self.sync_manual_probe();
         self.ui.emit(Role::Shell, Event::TouchKeyboard { token: 0 });
         if self.control.keyboard.exit.is_some() {
             return Ok(());
@@ -407,6 +464,24 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_show_preserves_pending_and_visible_keyboard_leases() {
+        let mut kb = Keyboard {
+            pending: Some((3, 9)),
+            automatic: true,
+            ..Keyboard::default()
+        };
+        assert!(kb.request_manual());
+        assert_eq!(kb.pending, Some((3, 9)));
+        assert!(!kb.automatic);
+        kb.pending = None;
+        kb.visible = Some(12);
+        assert!(kb.request_manual());
+        assert_eq!(kb.visible, Some(12));
+        kb.dismiss(false);
+        assert!(!kb.request_manual());
+    }
+
     #[test]
     fn exit_keeps_only_the_surface_and_never_grants_input() {
         let mut kb = Keyboard {

@@ -202,7 +202,7 @@ export component Editor inherits Rectangle {
     changed expanded=>{if root.interactive {input.focus();}}
     changed interactive=>{if root.interactive {input.focus();}}
     background:#0009;
-    EditorTouch {revision:root.words.revision; activate=>{root.action("B");}}
+    EditorTouch {revision:root.words.revision; activate=>{root.action("EditorOutside");}}
     Rectangle {
         width:min(parent.width - 40*Palette.u,840*Palette.u);
         property <length> preview-height:(root.preview ? 36 : root.composing ? 44 : 0)*Palette.u;
@@ -244,7 +244,7 @@ export component Editor inherits Rectangle {
                     }
                     if root.secret && ((e.modifiers.control && (e.text=="v" || e.text=="V"))
                         || (e.modifiers.shift && e.text==Key.Insert)) {return accept;}
-                    if e.text==Key.Escape {if !e.repeat {root.action("B");}return accept;}
+                    if e.text==Key.Escape {if !e.repeat {root.action("EditorEscape");}return accept;}
                     if e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10) {
                         if !e.repeat {root.action("Y");}return accept;
                     }

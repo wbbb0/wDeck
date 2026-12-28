@@ -12,12 +12,19 @@ if os.getppid() != parent:
 
 import gi
 
-gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi, GLib
+from gi.repository import GLib
 
-Atspi.set_timeout(180, 350)
-state = Atspi.StateType
-screen = Atspi.CoordType.SCREEN
+# Manual keyboards only need XI2. Keep observing real pointer boundaries
+# when the desktop does not ship the optional accessibility binding.
+try:
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+except (ValueError, ImportError):
+    Atspi = None
+else:
+    Atspi.set_timeout(180, 350)
+    state = Atspi.StateType
+    screen = Atspi.CoordType.SCREEN
 
 
 def is_editor(node):
@@ -115,10 +122,23 @@ editor = None
 parked = None
 
 
+def recheck(tap):
+    # A drag is not a new editor request. Re-enable the previously clicked
+    # editor only if that exact accessibility object still has focus.
+    global editor, watch
+    if tap != revision or not editor:
+        return False
+    watch += 1
+    if check_editor(editor, watch):
+        print(epoch, "retained")
+        GLib.timeout_add(350, check_editor, editor, watch)
+    return False
+
+
 def inspect(tap, point, retry=True):
     global watch, editor
     if tap != revision or position() is None:
-        return False
+        return recheck(tap)
     try:
         node = editable_at(*point)
     except GLib.Error:
@@ -130,6 +150,8 @@ def inspect(tap, point, retry=True):
         GLib.timeout_add(350, check_editor, node, watch)
     elif retry:
         GLib.timeout_add(130, inspect, tap, point, False)
+    else:
+        return recheck(tap)
     return False
 
 
@@ -174,17 +196,26 @@ def stationary(begin, end, point):
 
 
 def button(press, timestamp):
-    global start, revision
-    revision += 1
+    global start, revision, watch
     point = position()
     if press:
-        start = (point, timestamp) if point else None
+        if point:
+            revision += 1
+            watch += 1
+            print(epoch, "press")
+            # pid=0 observes only the pointer for a manual keyboard.
+            start = (point, timestamp) if pid and Atspi else None
         return
-    if start and point and (timestamp - start[1]) % (1 << 32) <= 650:
-        if (sum((a - b) ** 2 for a, b in zip(start[0], point)) <= 16 ** 2
-                and stationary(start[1], timestamp, point)):
-            GLib.timeout_add(55, inspect, revision, point)
+    if not start:
+        return
+    origin, began = start
     start = None
+    if (point and (timestamp - began) % (1 << 32) <= 650
+            and sum((a - b) ** 2 for a, b in zip(origin, point)) <= 16 ** 2
+            and stationary(began, timestamp, point)):
+        GLib.timeout_add(55, inspect, revision, point)
+    else:
+        recheck(revision)
 
 
 def drain(*_):

@@ -169,9 +169,11 @@ class Test:
         xd("mousemove", *first, "mousedown", 1)
         self.exchange([CONTACT])
         self.brightness(True)
+        self.target(30, show=False)  # A new grant must not finish the wake contact.
         self.shot("wake-held", dark=True)
         xd("mouseup", 1)
         self.exchange([RELEASE])
+        self.target(0, editor=False, show=False)
         self.key(2.2, 2, "a")
 
         self.key(0.6, 4)
@@ -212,6 +214,9 @@ class Test:
         self.key(.55, 0, "f1", token=43)
         self.target(43, editor=False)  # Retain the user's surface.
         self.key(.55, 0, "f1", token=43)
+        # A new grant can cross the previous target's override in flight.
+        self.target(44)
+        self.key(.55, 0, "f1", token=44)
         self.target(44, show=False)  # Manual keyboard can serve an editor.
         self.key(.55, 0, "f1", token=44)
         self.target(0, editor=False, show=False)

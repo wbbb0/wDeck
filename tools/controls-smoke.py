@@ -5,6 +5,9 @@ Run with a 1280x720 Xvfb screen and pass the wdeck-import and wdeck-shell binari
 """
 
 import argparse
+from contextlib import closing
+import os
+import runpy
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -228,7 +231,8 @@ def exercise_sidebar(app, temporary):
 
 def exercise_keyboard(app, temporary):
     # Passive shells may emit only the keyboard actions bound to the current token.
-    with smoke.client(app, "shell", temporary) as (link, _):
+    x11 = runpy.run_path(str(Path(__file__).parent / "check-focus/x11.py"))["X11"]
+    with closing(x11(os.environ["DISPLAY"])) as display, smoke.client(app, "shell", temporary) as (link, window):
         link.settimeout(4)
         activation = dict(generation=2, active=False, visible=True, task="shell")
         smoke.send(link, {"Activation": activation})
@@ -250,6 +254,11 @@ def exercise_keyboard(app, temporary):
             lo, hi = sorted((start, end))
             assert any(lo + 4 < y < hi - 4 for y in edges), (start, end, edges)
             assert abs(edges[-1] - end) < 4, (start, end, edges)
+            top, stop = display.property(window, "_WDECK_KEYBOARD_REGION")
+            if end == 720:
+                assert top == stop, (top, stop)
+            else:
+                assert (top, stop) == (end, end + 367), (top, stop, end)
 
         time.sleep(.1)
         smoke.send(link, {"TouchKeyboard": {"token": 71}})
@@ -276,6 +285,8 @@ def exercise_keyboard(app, temporary):
             values = dict(token=token, code=code, ctrl=False, alt=False, shift=False)
             expect(link, {"TypeKey": dict(values, **modifiers)})
 
+        smoke.xd("mousemove", 92, 80, "click", 1)
+        ping(link, 800)  # An outside click must not issue HideKeyboard.
         click(1.1, 3)
         click(2.2, 2)
         chord("a", shift=True)
@@ -473,7 +484,32 @@ def exercise_keyboard(app, temporary):
         ping(link, 820)
         click(2.2, 2)
         chord("a", token=77)
-        print("Sidebar covers the inert keyboard, restores only suspended grants and honors local Hide")
+        # A foreground press can replace an editor within the same scene.
+        # The original contact, modifiers, and queued controller actions expire.
+        pad("rt", token=77)
+        pad("rt", False, token=77)
+        pad("right", token=77)
+        pad("lt", token=77)
+        smoke.xd("mousemove", *point(1.7, 0), "mousedown", 1)
+        ping(link, 822)
+        smoke.send(link, "KeyboardBackdrop")
+        restore(81)
+        ping(link, 823)
+        smoke.xd("mouseup", 1)
+        pad("a", token=77)
+        ping(link, 824)
+        pad("a", token=81)
+        chord("f2", token=81)
+        smoke.send(link, "KeyboardBackdrop")
+        for generation in [11, 12, 13]:  # Cards, nested sidebar, cards.
+            smoke.send(link, {"Activation": dict(activation, generation=generation, visible=False)})
+            pad("a", token=81)
+            ping(link, 830 + generation)
+        active_shell(14, False)
+        restore(82)
+        pad("a", token=82)
+        chord("f2", token=82)
+        print("Sidebar and switcher suspend contacts, restore only fresh grants and honor local Hide")
 
 
 def main():

@@ -37,7 +37,7 @@ pub(super) struct Routes {
     editor: Option<Destination>,
     bottom: Option<Bottom>,
     restore_at: Option<Instant>,
-    manual: bool,
+    pub(super) manual: bool,
     recent_touch: Option<Instant>,
 }
 impl Routes {
@@ -66,6 +66,23 @@ impl Routes {
             .editor
             .filter(|e| Some(*e) == self.editor)
     }
+    // Even a manually selected lower surface with no automatic target
+    // must retire its previous (possibly zero) token after an interruption.
+    fn renew_bottom(&mut self) -> bool {
+        if self.restore_at.is_some() || (self.bottom.is_none() && !self.manual) {
+            return false;
+        }
+        let id = self.next();
+        self.bottom
+            .get_or_insert(Bottom {
+                id,
+                editor: None,
+                show: false,
+                overridden: false,
+            })
+            .id = id;
+        true
+    }
     fn external_key(&self, id: u64) -> bool {
         self.restore_at.is_none()
             && self.editor.is_none()
@@ -82,6 +99,21 @@ impl Routes {
             self.opening_since = None;
         }
         true
+    }
+    pub(in crate::osk) fn attach_overlay(&mut self) -> Option<u64> {
+        let grant = self.capture.as_mut().filter(|g| {
+            g.ready
+                && g.destination
+                    == (Destination {
+                        role: Role::Shell,
+                        token: 0,
+                    })
+        })?;
+        // A second editor can be selected without a compositor transaction.
+        // Use the freshly acknowledged capture, never a recycled scene ID.
+        grant.destination.token = grant.id;
+        self.opening_since = None;
+        Some(grant.id)
     }
     fn controller_target(&self, id: u64) -> Option<Destination> {
         self.capture
@@ -134,22 +166,6 @@ impl Core {
         self.set_keyboard_capture(Some((Role::Shell, 0)))?;
         Ok(self.control.keyboard.routing.ready())
     }
-    pub(in crate::osk) fn attach_overlay(&mut self, token: u64) -> bool {
-        let routes = &mut self.control.keyboard.routing;
-        let Some(grant) = routes.capture.as_mut().filter(|g| {
-            g.ready
-                && g.destination
-                    == (Destination {
-                        role: Role::Shell,
-                        token: 0,
-                    })
-        }) else {
-            return false;
-        };
-        grant.destination.token = token;
-        routes.opening_since = None;
-        true
-    }
     pub(crate) fn keyboard_ready(&mut self, generation: u64, id: u64) -> Result<()> {
         if generation == self.focus.epoch && self.control.keyboard.routing.acknowledge(id) {
             self.ready_keyboard()?;
@@ -169,17 +185,21 @@ impl Core {
         // itself. It takes priority over an external X11 keyboard every time.
         let manual =
             target.is_some() && self.control.keyboard.busy() && !self.control.keyboard.automatic;
-        if target.is_some() && self.control.keyboard.holds_surface() {
-            self.dismiss_keyboard(false)?;
-        }
         self.control.keyboard.routing.editor = target;
-        self.set_keyboard_capture(target.filter(|_| visible).map(|e| (role, e.token)))?;
+        self.set_keyboard_capture(
+            target
+                .filter(|_| visible || manual)
+                .map(|e| (role, e.token)),
+        )?;
+        if target.is_some() && self.control.keyboard.holds_surface() {
+            self.dismiss_keyboard_surface(false)?;
+        }
         if let Some(editor) = target {
             self.route_bottom(
                 Some(editor),
                 !visible && !manual && self.control.keyboard.auto_bottom(),
             )?;
-            if manual && !visible {
+            if manual {
                 self.emit_page(role, Event::ToggleKeyboard);
             }
         } else if previously.is_some() {
@@ -201,8 +221,8 @@ impl Core {
                 token: 0,
             });
         }
-        if self.control.keyboard.busy() {
-            return self.hide_keyboard();
+        if self.control.keyboard.request_manual() {
+            return Ok(());
         }
         if let Some(editor) = self.control.keyboard.routing.editor {
             if self.focus.valid(self.focus.epoch, editor.role) {
@@ -292,8 +312,25 @@ impl Core {
         }
         self.keyboard_priority();
     }
+    pub(in crate::osk) fn renew_bottom_keyboard(&mut self) {
+        if self.control.keyboard.routing.renew_bottom() {
+            self.publish_bottom_target();
+        }
+    }
+    pub(crate) fn bottom_keyboard_disconnected(&mut self) -> Result<()> {
+        let routes = &mut self.control.keyboard.routing;
+        routes.manual = false;
+        routes.recent_touch = None;
+        self.end_auto_bottom()
+    }
     pub(crate) fn manual_bottom_keyboard(&mut self, keyboard: bool) {
-        self.control.keyboard.routing.manual = keyboard;
+        let routes = &mut self.control.keyboard.routing;
+        routes.manual = keyboard;
+        // A new target may already have replaced the token in BottomOverride.
+        if let Some(b) = routes.bottom.as_mut() {
+            b.overridden = true;
+        }
+        self.sync_manual_probe();
         self.bottom_input_activity();
     }
     pub(crate) fn bottom_input_activity(&mut self) {
@@ -366,7 +403,7 @@ impl Core {
             }
         }
     }
-    fn defer_bottom_restore(&mut self) {
+    pub(in crate::osk) fn defer_bottom_restore(&mut self) {
         // Adjacent fields may open in the same UI turn. Revoke delivery at
         // once, but let the next editor reuse the already-visible surface.
         let routes = &mut self.control.keyboard.routing;
@@ -474,6 +511,13 @@ impl Core {
         {
             return Ok(());
         }
+        if self
+            .focus
+            .active()
+            .is_none_or(|target| target.role.is_some_and(Role::is_layer))
+        {
+            return Ok(());
+        }
         if self.control.keyboard.routing.external_key(id) {
             return self.send_input(Input::TouchKey {
                 generation,
@@ -548,6 +592,33 @@ mod tests {
         assert_eq!(r.editor_target(92), None);
     }
     #[test]
+    fn interruption_retires_manual_and_editor_contacts_without_changing_the_surface() {
+        let mut routes = Routes {
+            manual: true,
+            ..Routes::default()
+        };
+        assert!(routes.external_key(0));
+        assert!(routes.renew_bottom());
+        assert!(!routes.external_key(0));
+        let grant = routes.bottom.unwrap().id;
+        assert!(routes.external_key(grant));
+        let editor = Destination {
+            role: Role::Home,
+            token: 21,
+        };
+        routes.editor = Some(editor);
+        routes.bottom.as_mut().unwrap().editor = Some(editor);
+        assert!(routes.renew_bottom());
+        assert_eq!(routes.editor_target(grant), None);
+        assert_eq!(
+            routes.editor_target(routes.bottom.unwrap().id),
+            Some(editor)
+        );
+        assert!(!routes.lower_visible());
+        routes.restore_at = Some(Instant::now());
+        assert!(!routes.renew_bottom());
+    }
+    #[test]
     fn a_revoked_automatic_key_cannot_land_during_visual_restore() {
         let mut r = Routes::default();
         assert!(r.external_key(0));
@@ -566,6 +637,22 @@ mod tests {
         r.restore_at = None;
         assert!(!r.external_key(4));
         assert!(r.external_key(0));
+    }
+    #[test]
+    fn new_editor_in_the_same_scene_needs_a_new_controller_and_surface_grant() {
+        let mut routes = Routes::default();
+        let first = routes.reserve(Some((Role::Shell, 0)));
+        assert!(routes.acknowledge(first));
+        let old_token = routes.attach_overlay().unwrap();
+        let next = routes.reserve(Some((Role::Shell, 0)));
+        assert!(routes.controller_target(first).is_none());
+        assert!(!routes.acknowledge(first));
+        assert_eq!(routes.attach_overlay(), None);
+        assert!(routes.acknowledge(next));
+        let token = routes.attach_overlay().unwrap();
+        assert_ne!(token, old_token);
+        assert_eq!(routes.controller_target(next).unwrap().token, token);
+        assert_eq!(routes.attach_overlay(), None);
     }
     #[test]
     fn pad_events_need_both_worker_and_overlay_acknowledgements() {

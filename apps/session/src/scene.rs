@@ -718,7 +718,7 @@ impl Core {
         self.files_tasks.retire_focus();
         self.plan_departure_preview(role == Role::Switcher || !role.is_layer());
         self.pages.cancel_sidebar_settings();
-        self.reset_keyboard(true);
+        self.keyboard_waiting_for(role);
         self.monitor.motion.cancel();
         self.focus_guard.cancel();
         self.device_surface(None)?;
@@ -1865,6 +1865,8 @@ impl Core {
             self.monitor.motion.forget_anchor("files");
         }
         if role == Role::Bottom {
+            self.control.bottom_lit = false;
+            self.bottom_keyboard_disconnected()?;
             self.send_input(Input::SetBottomState(wdeck_input::BottomState::Suspended))?;
             self.start_bottom();
             if self.focus.confirmed {

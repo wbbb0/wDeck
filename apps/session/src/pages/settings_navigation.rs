@@ -2,6 +2,11 @@
 //! plus at most one unresolved navigation until its device read completes.
 use super::*;
 
+pub(super) struct Candidate {
+    generation: u64,
+    source: Option<View>,
+}
+
 pub(super) struct Pending {
     pub(super) movement: SettingsMove,
     pub(super) cursor: Option<String>,
@@ -32,11 +37,58 @@ fn settings_view(route: SettingsRoute) -> View {
 }
 
 impl Pages {
+    pub(crate) fn begin_settings_frame(&mut self, generation: u64) {
+        let source = self.pending_settings.as_ref()
+            .map_or_else(|| self.view(SETTINGS), |pending| pending.origin.clone());
+        self.settings_candidate = Some(Candidate { generation, source });
+    }
+
+    pub(crate) fn settings_read_pending(&self) -> bool {
+        matches!(self.view(SETTINGS), Some(View::Device(_)))
+            && self.device.contains_key(&SETTINGS)
+            && self.scope(SETTINGS).is_some_and(|scope| scope.live())
+    }
+
+    pub(crate) fn settings_projection_ready(&self, generation: u64) -> bool {
+        self.settings_candidate.as_ref().is_some_and(|c| c.generation == generation)
+            && !self.retained_settings_device && self.pending_settings.is_none()
+            && self.permits.get(&SETTINGS).is_some_and(|permit| {
+                (!matches!(permit.view, View::Device(_)) || permit.scope.is_some())
+                    && self.settings_permit(permit.wire.revision).is_some()
+            })
+    }
+
+    pub(crate) fn finish_settings_frame(&mut self, generation: u64, committed: bool) {
+        let Some(candidate) = self.settings_candidate.take_if(|c| c.generation == generation)
+        else { return };
+        if committed {
+            return;
+        }
+        // The source is a route, never a cached capability. Re-read it on
+        // the next activation, even if it happened to use the same device.
+        self.retire_device(SETTINGS);
+        self.permits.remove(&SETTINGS);
+        self.settings_back = None;
+        self.settings_editor = None;
+        self.pending_settings = None;
+        self.retained_settings_device = false;
+        if let Some(view) = candidate.source {
+            self.stacks.insert(SETTINGS, vec![view]);
+        } else {
+            self.stacks.remove(&SETTINGS);
+        }
+    }
+
     pub(super) fn settings_wire(&self, p: &mut Page, movement: SettingsMove) {
         let Some(route) = self.view(SETTINGS).as_ref().and_then(settings_route) else {
             return;
         };
         p.settings_navigation = Some(SettingsNavigation { route, movement });
+    }
+
+    pub(super) fn projects_shared_settings(&self) -> bool {
+        // Every category carries the other categories' instant previews.
+        matches!(self.view(SETTINGS), Some(View::System(_) | View::Theme))
     }
 
     pub(crate) fn settings_current(&self, role: Role, view: &View) -> bool {
@@ -183,8 +235,8 @@ impl Core {
                 self.replay(SETTINGS);
                 return Ok(());
             }
-            if movement == SettingsMove::Back && self.pages.proxy.idle() {
-                self.pages.proxy = proxy::State::default();
+            if movement == SettingsMove::Back {
+                self.pages.proxy.release();
             }
         }
         let origin = match self.pages.pending_settings.take() {
@@ -253,9 +305,10 @@ impl Core {
     }
 
     pub(crate) fn restore_settings_device_view(&mut self) -> Result<()> {
-        if self.pages.view(SETTINGS).is_some()
-            && !self.pages.permits.contains_key(&SETTINGS)
-            && !self.pages.device.contains_key(&SETTINGS)
+        if self.pages.projects_shared_settings()
+            || (self.pages.view(SETTINGS).is_some()
+                && !self.pages.permits.contains_key(&SETTINGS)
+                && !self.pages.device.contains_key(&SETTINGS))
         {
             self.render_page(SETTINGS)?;
         } else if self.pages.pending_settings.is_none() {
@@ -268,6 +321,64 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_cancel_restores_the_service_route_but_never_its_prior_grant() {
+        let mut pages = Pages::default();
+        let source = View::System(SettingsCategory::Appearance);
+        pages.stacks.insert(SETTINGS, vec![source.clone()]);
+        let original = pages.grant(SETTINGS, source.clone(), Page::new("appearance", "外观"));
+        pages.begin_settings_frame(13);
+        let target = View::Device("wifi".into());
+        pages.stacks.insert(SETTINGS, vec![target.clone()]);
+        let lease = pages.scopes.entry(SETTINGS).or_default().0.clone();
+        pages.device.insert(SETTINGS, 30);
+        assert!(!pages.settings_projection_ready(13));
+        assert!(pages.settings_read_pending());
+        pages.device.remove(&SETTINGS);
+        let projected = pages.grant(SETTINGS, target.clone(), Page::new("wifi", "网络"));
+        assert!(pages.settings_projection_ready(13));
+        assert!(!pages.settings_projection_ready(12));
+        pages.finish_settings_frame(12, false);
+        assert_eq!(pages.view(SETTINGS), Some(target.clone()));
+        pages.finish_settings_frame(13, false);
+        assert!(!lease.live());
+        assert_eq!(pages.view(SETTINGS), Some(source));
+        assert!(pages.settings_permit(original.revision).is_none());
+        assert!(pages.settings_permit(projected.revision).is_none());
+        pages.begin_settings_frame(14);
+        pages.stacks.insert(SETTINGS, vec![target.clone()]);
+        pages.scopes.entry(SETTINGS).or_default();
+        pages.grant(SETTINGS, target.clone(), Page::new("wifi", "网络"));
+        assert!(pages.settings_projection_ready(14));
+        pages.finish_settings_frame(14, true);
+        pages.finish_settings_frame(14, false);
+        assert_eq!(pages.view(SETTINGS), Some(target));
+    }
+
+    #[test]
+    fn a_pending_device_read_cannot_confirm_an_empty_or_revoked_frame() {
+        let mut pages = Pages::default();
+        pages.begin_settings_frame(21);
+        assert!(!pages.settings_projection_ready(21));
+        let view = View::Device("display".into());
+        pages.stacks.insert(SETTINGS, vec![view.clone()]);
+        pages.grant(SETTINGS, view.clone(), Page::new("busy", "设备繁忙"));
+        assert!(!pages.settings_projection_ready(21));
+        pages.device.insert(SETTINGS, 50);
+        let lease = pages.scopes.entry(SETTINGS).or_default().0.clone();
+        assert!(pages.settings_read_pending());
+        pages.grant(SETTINGS, view, Page::new("display", "显示"));
+        pages.retained_settings_device = true;
+        assert!(!pages.settings_projection_ready(21));
+        pages.retained_settings_device = false;
+        lease.revoke();
+        assert!(!pages.settings_read_pending());
+        assert!(!pages.settings_projection_ready(21));
+        pages.finish_settings_frame(21, false);
+        assert!(pages.view(SETTINGS).is_none());
+        assert!(!pages.device.contains_key(&SETTINGS));
+    }
 
     #[test]
     fn only_public_settings_routes_can_be_returned_by_the_app() {
@@ -293,6 +404,22 @@ mod tests {
         ] {
             assert_eq!(settings_route(&invalid), None);
         }
+    }
+
+    #[test]
+    fn shared_settings_include_inactive_category_previews_and_skip_editors() {
+        let mut pages = Pages::default();
+        for view in [View::System(SettingsCategory::Appearance),
+            View::System(SettingsCategory::Network), View::Theme] {
+            pages.stacks.insert(SETTINGS, vec![view]);
+            assert!(pages.projects_shared_settings());
+        }
+        for view in [View::Device("wifi".into()), View::Proxy, View::QuickLayout, View::Idle] {
+            pages.stacks.insert(SETTINGS, vec![view]);
+            assert!(!pages.projects_shared_settings());
+        }
+        pages.stacks.remove(&SETTINGS);
+        assert!(!pages.projects_shared_settings());
     }
 
     #[test]

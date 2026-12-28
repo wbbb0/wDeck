@@ -190,7 +190,7 @@ def exercise(link, directory, output):
                field("status", "Bangumi", "Read", value="当前来源请求失败，检查连接后可重试", disabled=True)]
     results += [field(f"result-{i}", f"星海漫游 {i + 1}", detail="2026 · PC / Switch 2")
                 for i in range(8)]
-    search = editor(0, 40, [field("query", "游戏名或编号", text, value="星海漫游"), *sources, *results],
+    search = editor(0, 39, [field("query", "游戏名或编号", text, value="星海漫游"), *sources, *results],
                     sources=len(sources))
     show(link, search)
     first = shot("search")
@@ -205,14 +205,14 @@ def exercise(link, directory, output):
     navigate(link, "down")
     navigate(link, "right")
     navigate(link, "a")
-    expect_field(link, 40, "search", "")
+    expect_field(link, 39, "search", "")
     navigate(link, "left")
     navigate(link, "down")
-    expect_field(link, 40, "source-1", "")
+    expect_field(link, 39, "source-1", "")
     pointer(100, 306, "click", 1)
-    expect_field(link, 40, "source-2", "")
+    expect_field(link, 39, "source-2", "")
     navigate(link, "rb")
-    expect_field(link, 40, "next", "")
+    expect_field(link, 39, "next", "")
     print("Source rail, independent transfer progress and stale task guard passed")
 
     category = {"Choice": dict(items=["ADV", "RPG", "ACT"], index=1)}
@@ -223,26 +223,27 @@ def exercise(link, directory, output):
               field("date", "发行日期", text, inline=True, keep_edit=True),
               field("alias", "别名", text, value="Stellar Tide", keep_edit=True)]
     basic = editor(1, 41, fields)
-    show(link, basic)
+    show(link, dict(basic, revision=40))
     shot("text")
     navigate(link, "a")
-    expect_field(link, 41, "title-values", "")
+    expect_field(link, 40, "title-values", "")
     smoke.key("Return")
-    expect_field(link, 41, "title-values", "")
+    expect_field(link, 40, "title-values", "")
     pointer(150, 175, "click", 1)
-    expect_field(link, 41, "title-values", "")
+    expect_field(link, 40, "title-values", "")
     navigate(link, "x")
     navigate(link, "lt")
     smoke.send(link, {"ImportProgress": dict(header, done=85 << 25)})
     ping(link, 403)
     navigate(link, "y")
-    expect_field(link, 41, "title", "星海漫游")
+    expect_field(link, 40, "title", "星海漫游")
     smoke.key("space")
     smoke.xd("type", "New title")
-    show(link, dict(basic, revision=141))
-    smoke.key("Return")
-    expect_field(link, 141, "title", "New title")
     show(link, basic)
+    smoke.key("Return")
+    expect_field(link, 41, "title", "New title")
+    # A stale replay must not replace the latest editing grant.
+    show(link, dict(basic, revision=40))
     pointer(150, 175, "click", 3)
     smoke.key("Return")
     expect_field(link, 41, "title", "星海漫游")

@@ -158,6 +158,13 @@ impl Engine {
             _ => true,
         });
         self.reset_pad_gate();
+        // Losing the private output lease also retires bottom output, except
+        // when that lease is merely paused for the main keyboard.
+        if !keep_keyboard_request
+            || self.keyboard_pending_until.is_none() && !self.keyboard_intercepting()
+        {
+            self.cancel(|source| matches!(source, Source::Bottom(_)));
+        }
         self.mapped.active = false;
     }
 

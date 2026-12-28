@@ -1311,6 +1311,7 @@ impl Core {
         self.launch_focused(id);
         self.monitor.motion.forget_anchor(id);
         self.focus.forget(id);
+        self.management.forget_source(id);
         self.ui.resources.forget(id);
         self.pause.forget(id);
         self.layouts.set_xbox_run(id, None);
@@ -1626,7 +1627,11 @@ impl Core {
         Ok(())
     }
     pub(super) fn refresh_import(&mut self) -> Result<()> {
-        if let Some(t) = self.focus.active().filter(|a| a.role == Some(Role::Import)) {
+        if let Some(t) = self
+            .focus
+            .displayed_page()
+            .filter(|a| a.role == Some(Role::Import))
+        {
             if !self.has_internal_editor() && !self.control.keyboard.busy() {
                 self.workflow.show_pending_failure(&t.task);
             }
@@ -1648,7 +1653,7 @@ impl Core {
         if let [Outcome::Progress(key)] = items.as_slice() {
             if self
                 .focus
-                .active()
+                .displayed_page()
                 .is_some_and(|a| a.role == Some(Role::Import) && a.task == *key)
             {
                 if let Some(header) = self.workflow.import_header(key) {

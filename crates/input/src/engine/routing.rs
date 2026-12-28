@@ -344,6 +344,7 @@ impl Engine {
             || !self.devices.contains_key(&observation.device)
         {
             self.change_observation(None);
+            self.event(InputEvent::ObservationLost(observation));
             return;
         }
         self.change_observation(Some(observation));

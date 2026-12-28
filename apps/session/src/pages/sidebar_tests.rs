@@ -87,6 +87,29 @@ fn sidebar_actor_uses_the_verified_application_and_keeps_overrides_separate() ->
     let index = core.games.iter().position(|r| r.id() == game).unwrap();
     core.games[index].options.performance.profile = Some(Eco);
     let saved = core.layouts.summary(&core.db, Some(&game))?.name;
+    // A nested candidate must render the game underneath without granting
+    // that candidate permission to change the game or its settings.
+    let phase = core.focus.phase;
+    let mut grid = core.focus.current.clone().unwrap();
+    grid.layer = Some(Layer::new(Role::Switcher, 77, false));
+    let target = core.focus.target.replace(grid.with_sidebar(true).unwrap());
+    core.focus.phase = crate::focus::Phase::Frame;
+    core.focus.confirmed = false;
+    core.render_page(shell)?;
+    let candidate = &core.pages.permits[&shell].wire;
+    assert!(candidate.fields[2].checked(""));
+    assert!(
+        matches!(&candidate.fields[1].control, Control::Choice { items, .. }
+        if items[0] == "跟随应用设置（节能）")
+    );
+    assert!(core.focused_install().is_none());
+    assert!(core
+        .focus
+        .page_receiver(core.focus.epoch, Role::Switcher)
+        .is_none());
+    core.focus.target = target;
+    core.focus.phase = phase;
+    core.focus.confirmed = true;
     core.render_page(shell)?;
     let page = &core.pages.permits[&shell].wire;
     assert!(page.fields[2].checked(""));
@@ -171,5 +194,209 @@ fn sidebar_actor_uses_the_verified_application_and_keeps_overrides_separate() ->
     assert_eq!(core.games[index].options.performance, game_settings);
     core.services.power = power;
     core.managed = false;
+    Ok(())
+}
+
+// The isolated preview cannot provide a real access point or writable audio
+// endpoint. Supply only device replies here. All page grants, commands,
+// target matching and invalidation still go through the Session actor.
+#[test]
+#[ignore = "requires isolated X11 and built Home and Files"]
+fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+    // Simulate a committed Files scene in place of the initial Home handoff.
+    core.waiting = None;
+    core.ui
+        .start(&core.paths.bin, Role::Files, &core.theme, &core.status)?;
+    let selected = "device.wifi.network.wlan0:74657374:2:1:1:1";
+    let other = "device.wifi.network.wlan1:74657374:2:1:1:1";
+    let list = |target: &str| {
+        Page::new("device.network", "Wi-Fi").fields([
+            Field::new("device.wifi.scan", "刷新").action(),
+            Field::new(target, "Test network").action(),
+        ])
+    };
+    let mut instance = None;
+    for nested in [false, true] {
+        let host = if nested { Role::Switcher } else { Role::Shell };
+        let scene = Scene {
+            base: Target::ui(Role::Files, 1, "files".into()),
+            layer: Some(Layer::new(host, 2, false)),
+        };
+        core.focus.current = Some(if nested {
+            scene.with_sidebar(true).unwrap()
+        } else {
+            scene
+        });
+        core.focus.confirmed = true;
+        core.focus.phase = crate::focus::Phase::Idle;
+        let role = core.focus.page_receiver(core.focus.epoch, host).unwrap();
+        assert_eq!(role, Role::Shell);
+        let origin = View::System(SettingsCategory::Display);
+        core.navigate_settings(origin.clone(), SettingsMove::Open)?;
+        let wifi = View::Device("wifi".into());
+        core.pages.stacks.insert(role, vec![wifi.clone()]);
+        core.pages.scopes.entry(role).or_default();
+        let menu = Page::new(format!("{selected}.actions"), "Test network")
+            .style(Style::Menu)
+            .fields([Field::new("device.wifi.password", "密码")
+                .password()
+                .value("fixture-only")]);
+        core.present(role, wifi.clone(), menu);
+        let page = &core.pages.permits[&role].wire;
+        let key = "sidebar.settings.open.0";
+        assert!(page.field("device.wifi.password").is_none());
+        assert!(page.field(key).unwrap().value.is_empty());
+        let revision = page.revision;
+        core.field(role, revision, key, "fixture-only".into())?;
+        assert!(core.waiting.is_none());
+        core.field(role, revision, key, String::new())?;
+        let (destination, task, _, _) = core.waiting.take().unwrap();
+        assert_eq!(destination, SETTINGS);
+        assert!(core.pages.authorize(role, revision, key, "").is_none());
+        let original = instance.get_or_insert_with(|| task.clone());
+        assert_eq!(original.as_str(), task.as_str());
+        assert_eq!(core.management_cards().count(), 1);
+        assert!(core.management_cards().all(|card| card.preview.is_none()));
+        core.focus.current = Some(Scene {
+            base: Target::ui(SETTINGS, 3, task.clone()),
+            layer: None,
+        });
+        core.focus.phase = crate::focus::Phase::Idle;
+        core.focus.confirmed = true;
+        core.present_management(SETTINGS, &task)?;
+        assert_eq!(core.pages.view(SETTINGS), Some(wifi));
+        let ticket = core.pages.device[&SETTINGS];
+        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false)?;
+        let first = &core.pages.permits[&SETTINGS].wire;
+        assert_eq!(first.cursor, selected);
+        assert_eq!(first.cursor_request, ticket);
+        assert!(first.field("device.wifi.password").is_none());
+        let old = first.revision;
+
+        // Refresh after the jump. A later list never repeats that cursor
+        // request, even when the same row is still present.
+        let refresh = core.pages.next();
+        core.pages.device.insert(SETTINGS, refresh);
+        core.device_page(SETTINGS, refresh, Ok(list(selected)), None, false)?;
+        let refreshed = &core.pages.permits[&SETTINGS].wire;
+        assert!(refreshed.cursor.is_empty());
+        assert_eq!(refreshed.cursor_request, 0);
+        assert!(core.pages.authorize(SETTINGS, old, selected, "").is_none());
+
+        // Settings owns history. Exercise the exact parent / retained route
+        // replies before asking Session to return to the original Files task.
+        for category in [SettingsCategory::Network, SettingsCategory::Display] {
+            let revision = core.pages.permits[&SETTINGS].wire.revision;
+            core.request_settings_back()?;
+            core.settings_return(revision, Some(SettingsRoute::Category(category)))?;
+            assert_eq!(core.pages.view(SETTINGS), Some(View::System(category)));
+        }
+
+        // Replace the adapter at the same index with the same display name.
+        // Its new identity cannot inherit a cursor, a permit or a password.
+        core.navigate_settings(
+            View::SettingsTarget {
+                device: SettingsDevice::Wifi,
+                cursor: Some(selected.into()),
+            },
+            SettingsMove::Open,
+        )?;
+        let next = core.pages.device[&SETTINGS];
+        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false)?;
+        assert_eq!(core.pages.device.get(&SETTINGS), Some(&next));
+        core.device_page(SETTINGS, next, Ok(list(other)), None, false)?;
+        assert_eq!(core.pages.view(SETTINGS), Some(origin));
+        let restored = &core.pages.permits[&SETTINGS].wire;
+        assert!(restored.field(other).is_none());
+        assert!(core.pages.authorize(SETTINGS, old, selected, "").is_none());
+        assert!(core.pages.pending_settings.is_none());
+        let revision = restored.revision;
+        core.request_settings_back()?;
+        core.settings_return(revision, None)?;
+        let (destination, task, _, _) = core.waiting.take().unwrap();
+        assert_eq!((destination, task.as_str()), (Role::Files, "files"));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn sidebar_actor_settings_and_sidebar_ignore_an_older_volume_reply() -> Result<()> {
+    use wdeck_device::{AudioLevel, AudioReading};
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+    let output = "device.audio.output.volume";
+    let reading = |percent| AudioReading {
+        target: audio::tests::target(47),
+        level: AudioLevel { percent, muted: false },
+    };
+    core.control.snapshot.output_volume = Some(reading(40));
+    let grant = |core: &mut Core, role| {
+        let view = View::Device("audio".into());
+        core.pages.stacks.insert(role, vec![view.clone()]);
+        core.pages.scopes.entry(role).or_default();
+        let audio = core.audio_snapshot();
+        core.pages.audio.insert(role, audio);
+        core.present(
+            role,
+            view,
+            Page::new("device.audio", "声音")
+                .fields([Field::new(output, "音量").range(0, 100, 1, 40)]),
+        );
+        core.pages.permits[&role].wire.revision
+    };
+    let old = grant(&mut core, SETTINGS);
+    let settings = core.pages.scope(SETTINGS).unwrap().clone();
+    let issue = |core: &mut Core, ticket, scope, level| {
+        let target = audio::Target {
+            device: audio::tests::target(47),
+            scope,
+        };
+        core.control.audio.request(ticket, target, level, |write| {
+            assert_eq!(write.take().2, level);
+            true
+        })
+    };
+    assert!(issue(&mut core, 101, settings.clone(), 45));
+    core.pages.suspend_device(SETTINGS);
+    assert!(!settings.live());
+    let shell_revision = grant(&mut core, Role::Shell);
+    let shell = core.pages.scope(Role::Shell).unwrap().clone();
+    assert!(issue(&mut core, 102, shell.clone(), 65));
+    core.update_audio_views()?;
+    // A continuous gesture retains its own old revision, never that of a
+    // covered Settings page. No physical volume command leaves this fixture.
+    assert!(core.pages.authorize(Role::Shell, shell_revision, output, "70").is_some());
+    assert!(core.pages.authorize(SETTINGS, old, output, "70").is_none());
+    assert!(issue(&mut core, 103, shell.clone(), 70));
+    let reply = |ticket, scope, percent| {
+        workers::Update::Volume(audio::Readback {
+            input: false,
+            ticket: Some(ticket),
+            scope: Some(scope),
+            reading: Some(reading(percent)),
+            error: None,
+            output_stepped: false,
+        })
+    };
+    core.work(reply(102, shell.clone(), 65))?;
+    assert_eq!(core.control.audio.displayed(&reading(65), &shell), 70);
+    core.work(reply(103, shell, 70))?;
+    grant(&mut core, SETTINGS);
+    core.update_audio_views()?;
+    core.work(reply(101, settings, 45))?;
+    assert_eq!(core.control.snapshot.output_volume.as_ref().unwrap().level.percent, 70);
+    for role in [SETTINGS, Role::Shell] {
+        let field = core.pages.permits[&role].wire.field(output).unwrap();
+        assert!(matches!(field.control, Control::Range { value: 70, .. }));
+    }
     Ok(())
 }

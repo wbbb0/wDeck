@@ -25,7 +25,7 @@ pub struct Browser {
     pub panel: Panel,
     pub hidden: bool,
     pub loading: bool,
-    locations_dirty: bool,
+    refresh_required: bool,
     stack: Vec<PathBuf>,
     memory: HashMap<PathBuf, Bookmark>,
     before_search: Option<Bookmark>,
@@ -67,6 +67,29 @@ impl Browser {
     }
     pub fn network_selection(&self, browser: u64, serial: u64) -> bool {
         self.id == browser && self.net.selecting == Some(serial)
+    }
+    /// A cancelled first frame never dispatched its queued reads. Keep the
+    /// tab and bookmark, and issue a fresh read only when it is visible again.
+    pub fn discard_setup(&mut self, command: &Command) {
+        match command {
+            Command::Browse(read)
+                if self.loading && self.browser_ref() == (read.browser, read.serial) =>
+            {
+                self.loading = false;
+                self.refresh_required = true;
+            }
+            Command::Network(command) => {
+                if let NetworkCommand::Query {
+                    serial,
+                    query: NetworkQuery::Discover,
+                    ..
+                } = command.as_ref()
+                {
+                    self.net.discard_discovery(*serial);
+                }
+            }
+            _ => {}
+        }
     }
     pub fn network_active(&self) -> bool {
         self.net.active
@@ -174,7 +197,7 @@ impl Browser {
         self.loading = false;
         self.ready = false;
         self.inspection = None;
-        self.locations_dirty = true;
+        self.refresh_required = true;
         self.entries.clear();
         self.error.clear();
         self.rebuild();
@@ -196,7 +219,7 @@ impl Browser {
         self.serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         self.inspection = None;
         self.loading = true;
-        self.locations_dirty = false;
+        self.refresh_required = false;
         self.ready = false;
         self.error.clear();
         self.entries.clear();
@@ -700,7 +723,7 @@ impl Browser {
         if self.net.active {
             return self.net.render(c, self.picker.is_some());
         }
-        if c.active && self.locations_dirty {
+        if c.active && self.refresh_required {
             self.refresh(c);
         }
         c.w.set_page(true);
@@ -838,6 +861,27 @@ mod tests {
         browser.net.selecting = None;
         assert!(!browser.network_selection(19, 31));
     }
+    #[test]
+    fn cancelled_setup_reloads_only_the_affected_picker_with_a_new_request() {
+        let mut tab = Browser {
+            path: "/tmp".into(),
+            picker: Some(Pick::Root),
+            ..Default::default()
+        };
+        let old = tab.request(0, 0, None);
+        let current = tab.request(0, 0, None);
+        tab.discard_setup(&old);
+        assert!(tab.loading && !tab.refresh_required);
+        let (_, serial) = tab.browser_ref();
+        tab.discard_setup(&current);
+        assert!(!tab.loading && tab.refresh_required);
+        let Command::Browse(next) = tab.request(0, 0, None) else {
+            unreachable!()
+        };
+        assert_ne!(next.serial, serial);
+        assert!(tab.loading && !tab.refresh_required);
+        assert_eq!(tab.picker, Some(Pick::Root));
+    }
 
     #[test]
     fn changed_library_retires_the_old_locations_request_in_every_tab() {
@@ -861,16 +905,16 @@ mod tests {
                 ..Default::default()
             };
             if i < 2 {
-                assert!(!b.ready && !b.waiting_for(&old) && b.locations_dirty);
+                assert!(!b.ready && !b.waiting_for(&old) && b.refresh_required);
                 let Command::Browse(new) = b.request(0, 0, None) else {
                     unreachable!()
                 };
-                assert!(!b.locations_dirty);
+                assert!(!b.refresh_required);
                 b.receive(old.clone());
                 assert!(!b.ready && b.loading);
                 old.serial = new.serial;
             } else {
-                assert!(!b.locations_dirty && b.waiting_for(&old));
+                assert!(!b.refresh_required && b.waiting_for(&old));
             }
             b.receive(old);
             assert!(b.ready);

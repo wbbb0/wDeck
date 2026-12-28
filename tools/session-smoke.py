@@ -1,19 +1,61 @@
 #!/usr/bin/env python3
 """Use a disposable HOME on a dedicated Xvfb display. No service overrides."""
-import os, subprocess, sys, time, tempfile, signal, sqlite3, json, ctypes
+import os, subprocess, sys, time, tempfile, signal, sqlite3, json
+from collections import namedtuple
 from pathlib import Path
-from PIL import ImageGrab
+from PIL import ImageGrab, ImageChops
+sys.path.insert(0, str(Path(__file__).resolve().parent / "check-focus"))
+from x11 import X11
 binary=Path(sys.argv[1]).resolve()
 out=Path(sys.argv[2]).resolve()
 out.mkdir(parents=True, exist_ok=True)
 assert "WD_ISOLATED" in os.environ and os.environ["DISPLAY"].startswith(":")
 # Keep Xvfb alive across the intentional gap between complete session launches.
 # Without a client the server may reset while the next session connects.
-x11 = ctypes.CDLL("libX11.so.6")
-x11.XOpenDisplay.restype = ctypes.c_void_p
-x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-display_guard = x11.XOpenDisplay(None)
-assert display_guard, "dedicated Xvfb display unavailable"
+x = X11(os.environ["DISPLAY"])
+# The caption checks the visible title. The marker and timing key identify
+# the host even when multiple roles share wdeck-home.
+Host = namedtuple("Host", "key marker program")
+Client = namedtuple("Client", "window pid")
+hosts = {
+    "主页": Host("home", 902611, "wdeck-home"),
+    "文件管理": Host("files", 902612, "wdeck-files"),
+    "导入游戏": Host("import:idle", 902613, "wdeck-import"),
+    "全局侧边栏": Host("shell", 902614, "wdeck-shell"),
+    "后台": Host("switcher", 902615, "wdeck-switcher"),
+    "系统设置": Host("settings", 902617, "wdeck-home"),
+}
+
+
+def clients(name):
+    host = hosts[name]
+    return [Client(w, x.word(w, "_NET_WM_PID")) for w in x.children()
+            if x.word(w, "_WDECK_CLIENT") == host.marker]
+
+
+def owned(name, client):
+    # Never kill a process on the strength of an X11 property or title.
+    if not client.pid or p.poll() is not None:
+        return False
+    proc = Path(f"/proc/{client.pid}")
+    try:
+        parent = (proc/"stat").read_text().rsplit(")", 1)[1].split()[1]
+        return (int(parent) == p.pid and
+                (proc/"exe").samefile(binary.with_name(hosts[name].program)))
+    except FileNotFoundError:
+        return False
+
+
+def crash(name, client):
+    descriptor = os.pidfd_open(client.pid)
+    try:
+        if clients(name) != [client] or not owned(name, client):
+            raise RuntimeError(f"lost isolated {name} client")
+        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+    finally:
+        os.close(descriptor)
+
+
 def run(*args):
     return subprocess.run(list(map(str,args)),text=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL).stdout.strip()
 def key(*keys):
@@ -21,23 +63,130 @@ def key(*keys):
         run("xdotool","key","--delay","35",k);time.sleep(.105)
 def active():
     return run("xdotool","getwindowfocus","getwindowname").removeprefix("wDeck · ")
-def ready(name):
-    roles = {"主页": "home", "文件管理": "files", "导入游戏": "import:idle",
-             "后台": "switcher", "全局侧边栏": "shell"}
+def ready(name, after):
     # Focus can precede the first drawable update. Require the UI's commit
     # receipt for this handoff before injecting the next ordinary command.
-    lines = (out/"smoke.log").read_bytes()[session_start:].rpartition(b"timing session request ")[2]
-    return f"timing {roles[name]} input-ready ".encode() in lines
+    lines = (out/"smoke.log").read_bytes()[max(session_start, after):]
+    latest = lines.rpartition(b"timing session request ")[2]
+    return f"timing {hosts[name].key} input-ready ".encode() in latest
 
 
-def wait(name,delay=6):
+def wait(name,delay=6,*,after=0):
     until=time.monotonic()+delay
     while time.monotonic()<until:
         if p.poll() is not None: break
-        if active()==name and ready(name):return
+        if active() == name and ready(name, after):
+            window = x.keyboard()
+            live = clients(name)
+            if len(live) == 1 and live[0].window == window and owned(name, live[0]):
+                return live[0]
         time.sleep(.06)
     print(run("xwininfo","-root","-tree"))
-    raise AssertionError((name,active()))
+    raise AssertionError((name, active(), clients(name)))
+
+
+def switch(name, shortcut):
+    # A nested sidebar can replace the switcher without changing X focus.
+    # Only a fresh handoff can satisfy a request to the same physical host.
+    offset = (out/"smoke.log").stat().st_size
+    key(shortcut)
+    return wait(name, after=offset)
+
+
+def enter_settings():
+    origin = wait("主页")
+    assert not clients("系统设置"), "Settings started before an explicit request"
+    key("Escape", "Down")  # Close Updates, move to the System tile.
+    settings = switch("系统设置", "Return")
+    assert settings.pid != origin.pid and settings.window != origin.window
+    assert clients("主页") == [origin]
+    return origin, settings
+
+
+def covered_choice(origin, settings):
+    # The wDeck proxy dropdown has an actual selected item. Its subsequent
+    # assignment checks both selection and revision after all the handoffs.
+    def panel():
+        time.sleep(.35)
+        w, h = map(int, run("xdotool", "getdisplaygeometry").split())
+        return ImageGrab.grab(bbox=(w//6, h//5, 5*w//6, 4*h//5)).convert("RGB")
+
+    before = panel()
+
+    def changed():
+        diff = ImageChops.difference(before, panel()).convert("L")
+        return sum(diff.histogram()[18:]) / (diff.width * diff.height)
+
+    def restored(client):
+        assert client == settings and clients("主页") == [origin]
+        assert changed() < .002, "covering Settings changed the open proxy dropdown"
+
+    assert not clients("全局侧边栏")
+    shell = switch("全局侧边栏", "ctrl+alt+q")
+    assert changed() > .04, "cold sidebar did not cover Settings"
+    restored(switch("系统设置", "ctrl+alt+q"))
+    assert switch("全局侧边栏", "ctrl+alt+q") == shell
+    assert changed() > .04, "warm sidebar did not cover Settings"
+    restored(switch("系统设置", "Escape"))
+    grid = switch("后台", "alt+Tab")
+    time.sleep(.35)
+    assert switch("后台", "ctrl+alt+q") == grid
+    time.sleep(.35)
+    assert switch("后台", "Escape") == grid
+    time.sleep(.35)
+    restored(switch("系统设置", "Return"))  # the only task card
+    assert switch("主页", "ctrl+alt+h") == origin
+    restored(switch("系统设置", "Return"))  # reopen the same Home tile
+    print("Cold and warm sidebar, nested sidebar, task card and Home restored Settings")
+
+
+def shared_quiet(settings):
+    # Unlike the physical volume control, this is writable in --preview.
+    def expect(value):
+        until = time.monotonic() + 3
+        with sqlite3.connect(home/".local/share/wdeck/library.sqlite") as db:
+            while time.monotonic() < until:
+                row = db.execute("SELECT value FROM preferences WHERE name='theme'").fetchone()
+                if row and json.loads(row[0]).get("quiet", False) is value:
+                    return
+                time.sleep(.04)
+        raise AssertionError(("stale quiet control", value))
+
+    key("Return")
+    expect(True)
+    switch("全局侧边栏", "ctrl+alt+q")
+    time.sleep(.35)
+    key("Down", "Return")  # Second row, first column of the default layout.
+    expect(False)
+    assert switch("系统设置", "ctrl+alt+q") == settings
+    key("Return")
+    expect(True)
+    key("Return")
+    expect(False)
+
+
+def recover_settings(origin, settings):
+    # Root B returns to the original Home tile. The only remaining card is
+    # Settings, so choosing it from Home must resume the same live process.
+    assert wait("主页") == origin
+    switch("后台", "alt+Tab")
+    time.sleep(.35)
+    assert switch("系统设置", "Return") == settings
+    crash("系统设置", settings)
+    assert wait("主页") == origin
+    assert not clients("系统设置")
+    grid = switch("后台", "alt+Tab")
+    time.sleep(.35)
+    key("Return")
+    time.sleep(.35)
+    assert x.keyboard() == grid.window and not clients("系统设置"), "dead Settings card"
+    assert switch("主页", "Escape") == origin
+    replacement = switch("系统设置", "Return")
+    assert replacement.pid != settings.pid
+    assert switch("主页", "Escape") == origin
+    print("Settings process isolation, card retirement, recovery and root B passed")
+
+
 def snap(name):
     time.sleep(.27)
     frame=ImageGrab.grab()
@@ -237,12 +386,12 @@ def preferences():
     time.sleep(.35)
     key("Escape", "Right", "Return")
     time.sleep(.35)
-    key("Escape", "Down", "Return")
-    time.sleep(.35)
+    origin, settings_host = enter_settings()
     key("Return", "Down", "Down", "Return")
     snap("proxy")
     key("Down", "Return")
     snap("proxy-choice")
+    covered_choice(origin, settings_host)
     key("Up", "Return")
     time.sleep(.4)
     settings = json.loads(config.read_text())
@@ -268,6 +417,8 @@ def preferences():
     key("Escape")
     time.sleep(.3)
     key("Down", "Down", "Return", "Down", "Down", "Return")
+    # Layout management is still a Home sheet in P4.
+    assert wait("主页") == origin
     snap("layout-management")
     key("Down", "Down", "Down", "Return")
     snap("preset-library")
@@ -316,11 +467,16 @@ def execute():
     snap("01-home")
     key("e","e","Return");snap("02-layouts")
     key("Escape","Right","Return");snap("03-update")
-    key("Escape","Down","Return");snap("04-system")
-    key("Down","Down","Down","Down","Down","Return","Down","Down","Return");snap("05-theme")
+    origin, settings = enter_settings()
+    snap("04-system")
+    key("Down","Down","Down","Down","Down","Return")
+    shared_quiet(settings)
+    key("Down","Down","Return");snap("05-theme")
     key("Right","Return","Down","Down","Return");snap("06-light")
     control_layout()
-    key("Escape","Escape","Escape","Left","Return");wait("文件管理")
+    key("Escape","Escape","Escape")
+    recover_settings(origin, settings)
+    key("Left","Return");wait("文件管理")
     snap("07-files");key("Return","ctrl+t");snap("08-tabs")
     key("alt+Tab");wait("后台");snap("09-switcher")
     key("Escape");wait("文件管理")
@@ -337,8 +493,9 @@ def execute():
     key("alt+Tab");wait("后台");snap("16-switcher")
     key("Escape");wait("导入游戏")
     key("ctrl+alt+h");wait("主页")
-    old=focused_pid();os.kill(old,signal.SIGKILL)
-    time.sleep(.55);wait("主页");assert focused_pid()!=old
+    old = wait("主页")
+    crash("主页", old)
+    time.sleep(.55);wait("主页");assert focused_pid()!=old.pid
     snap("17-recovered")
     def active_drafts():
         with sqlite3.connect(home/".local/share/wdeck/library.sqlite") as db:
@@ -380,5 +537,5 @@ with tempfile.TemporaryDirectory(prefix="wd-home-") as d, (out/"smoke.log").open
         if p.poll() is None:stop()
         log.flush()
         print("\n".join(s for s in (out/"smoke.log").read_text().splitlines() if not s.startswith("timing "))[-1200:])
-x11.XCloseDisplay(display_guard)
+x.close()
 print("session checks passed")

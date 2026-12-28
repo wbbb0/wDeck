@@ -588,7 +588,14 @@ impl Engine {
 
     fn reset_pad_gate(&mut self) {
         self.repeat = None;
-        self.cancel(|_| true);
+        // A keyboard shortcut fences the controller only. A bottom mouse
+        // press can own the same output until its own contact terminates.
+        self.cancel(|source| {
+            matches!(
+                source,
+                Source::Pad(..) | Source::Stick(..) | Source::StickDirection(..)
+            )
+        });
         self.neutralize_gamepad();
         self.gamepad = None;
         self.mapped.axes = [0; 6];
@@ -1001,9 +1008,16 @@ impl Engine {
     }
 
     fn bottom_action(&mut self, action: BottomAction) {
+        // The bottom contact is already authorized. While the private pad
+        // is paused it can surrender a held output but cannot start a new one.
         if matches!(self.target, Target::Game { .. })
             && (self.preset.mode == OutputMode::Gamepad
                 || self.mapped_mode() && !self.mapped.active && !self.keyboard_intercepting())
+            && !matches!(
+                action,
+                BottomAction::Key { pressed: false, .. }
+                    | BottomAction::MouseButton { pressed: false, .. }
+            )
         {
             return;
         }
@@ -1133,7 +1147,11 @@ impl Engine {
                 self.cancel(|source| source.belongs(id));
                 self.cancel_contacts(|c, _| c.device == id);
                 if self.observing(id) {
+                    let lost = self.observe;
                     self.change_observation(None);
+                    if let Some(observation) = lost.filter(|o| o.generation != 0) {
+                        self.event(InputEvent::ObservationLost(observation));
+                    }
                 }
                 if self.home.as_ref().is_some_and(|press| press.device == id) {
                     self.home = None;
@@ -1409,6 +1427,12 @@ impl Engine {
             {
                 self.toggle_keyboard(now);
             } else if owner.is_some_and(|o| o.layer != InputLayer::Foreground) {
+                // A handoff fences the modifier along with the old pad. While
+                // it remains physically down, another shortcut edge must not
+                // become ordinary navigation. Do not re-arm the old Fn layer.
+                if !fn_layer && self.keyboard_shortcut(button, true) && self.modifier_held(id) {
+                    return;
+                }
                 if let Some(action) = navigation(button) {
                     self.navigate(source, action, now);
                 }
@@ -1466,6 +1490,16 @@ impl Engine {
         } else {
             self.preset.fn_button
         }
+    }
+
+    fn modifier_held(&self, id: u64) -> bool {
+        self.modifier().is_some_and(|modifier| {
+            self.devices.iter().any(|(&other, device)| {
+                self.shares_controller(id, other)
+                    && (!self.mapped_mode() || self.mapped.includes(other))
+                    && device.held.contains(modifier)
+            })
+        })
     }
 
     fn keyboard_shortcut(&self, button: Button, fn_layer: bool) -> bool {

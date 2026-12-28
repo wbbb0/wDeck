@@ -72,6 +72,257 @@ fn install(engine: &mut Engine, routes: InputRoutes, now: Instant) {
 }
 
 #[test]
+fn repeated_up_with_the_original_fn_held_does_not_move_the_keyboard() {
+    let now = Instant::now();
+    for (target, preset) in [
+        (UI, Preset::desktop()),
+        (GAME, Preset::desktop()),
+        (GAME, Preset::native()),
+    ] {
+        let mut engine = Engine::default();
+        attach_at(
+            &mut engine,
+            1,
+            "inputplumber:keyboard",
+            vec![],
+            [0.; 6],
+            now,
+        );
+        attach_at(&mut engine, 2, "inputplumber:xb360", vec![], [0.; 6], now);
+        attach(&mut engine, 3, vec![], [0.; 6], now);
+        focus(&mut engine, target, preset);
+        install(&mut engine, routes(1), now);
+        take(&mut engine);
+        button(&mut engine, 1, Button::BackLeft, true, now);
+        button(&mut engine, 2, Button::Up, true, now);
+        assert!(matches!(
+            take(&mut engine).0.as_slice(),
+            [InputEvent::System {
+                action: SystemAction::ToggleKeyboard,
+                ..
+            }]
+        ));
+        let mut table = routes(2);
+        let keyboard = owner(InputLayer::Keyboard, 3);
+        table
+            .set(keyboard, &[InputRule::receive(InputMask::GAMEPAD)])
+            .unwrap();
+        install(&mut engine, table, now);
+        button(&mut engine, 2, Button::Up, false, now);
+        take(&mut engine);
+        button(&mut engine, 2, Button::Up, true, now);
+        engine.repeat_navigation(at(now, 400));
+        button(&mut engine, 2, Button::Up, false, at(now, 401));
+        let (events, outputs) = take(&mut engine);
+        assert!(outputs.is_empty());
+        assert!(events.iter().all(|e| matches!(
+            e,
+            InputEvent::System {
+                action: SystemAction::ToggleKeyboard,
+                ..
+            }
+        )));
+        // The held modifier belongs only to this handheld.
+        for id in [3, 2] {
+            if id == 2 {
+                button(&mut engine, 1, Button::BackLeft, false, at(now, 402));
+            }
+            button(&mut engine, id, Button::Up, true, at(now, 403));
+            button(&mut engine, id, Button::Up, false, at(now, 404));
+            let events = take(&mut engine).0;
+            assert_eq!(events.len(), 2);
+            for (event, phase) in events
+                .into_iter()
+                .zip([InputPhase::Press, InputPhase::Release])
+            {
+                assert_eq!(
+                    event,
+                    InputEvent::Routed {
+                        generation: 1,
+                        owner: keyboard,
+                        action: RoutedAction::Navigation(Navigation::Up),
+                        phase,
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn keyboard_request_retires_only_pad_references_to_the_shared_mouse_button() {
+    let now = Instant::now();
+    for grant in [true, false] {
+        let mut engine = Engine::default();
+        attach(&mut engine, 1, vec![], [0.; 6], now);
+        focus(&mut engine, GAME, Preset::desktop());
+        install(&mut engine, routes(1), now);
+        engine.configure(InputCommand::SetBottomState(BottomState::On), now);
+        engine.configure(
+            InputCommand::BottomContacts {
+                generation: 1,
+                sequence: 1,
+                count: 1,
+                editor: None,
+            },
+            now,
+        );
+        let bottom = |pressed| InputCommand::BottomAction {
+            generation: 1,
+            sequence: 1,
+            action: BottomAction::MouseButton {
+                button: MouseButton::Left,
+                pressed,
+            },
+        };
+        engine.configure(bottom(true), now);
+        button(&mut engine, 1, Button::LeftShoulder, true, now);
+        assert_eq!(take(&mut engine).1, [mouse(true)]);
+        button(&mut engine, 1, Button::BackLeft, true, now);
+        button(&mut engine, 1, Button::Up, true, now);
+        assert!(take(&mut engine).1.is_empty());
+        if grant {
+            let mut table = routes(2);
+            table
+                .set(
+                    owner(InputLayer::Keyboard, 2),
+                    &[InputRule::receive(InputMask::GAMEPAD)],
+                )
+                .unwrap();
+            install(&mut engine, table, now);
+        } else {
+            engine.tick_timeouts(at(now, 501));
+        }
+        button(&mut engine, 1, Button::LeftShoulder, false, at(now, 510));
+        assert!(take(&mut engine).1.is_empty());
+        engine.configure(bottom(false), at(now, 520));
+        assert_eq!(take(&mut engine).1, [mouse(false)]);
+    }
+}
+
+#[test]
+fn mapped_pause_still_allows_the_last_bottom_mouse_release() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, GAME, Preset::mapped_xbox());
+    install(&mut engine, routes(1), now);
+    engine.set_mapped_sources(Some([1, 2]));
+    engine.private_route.request = Some(1);
+    engine.set_mapped_active(true);
+    engine.configure(InputCommand::SetBottomState(BottomState::On), now);
+    engine.configure(
+        InputCommand::BottomContacts {
+            generation: 1,
+            sequence: 9,
+            count: 1,
+            editor: None,
+        },
+        now,
+    );
+    let mouse_edge = |pressed| InputCommand::BottomAction {
+        generation: 1,
+        sequence: 9,
+        action: BottomAction::MouseButton {
+            button: MouseButton::Left,
+            pressed,
+        },
+    };
+    engine.configure(mouse_edge(true), now);
+    assert_eq!(take(&mut engine).1, [mouse(true)]);
+    button(&mut engine, 1, Button::BackLeft, true, now);
+    button(&mut engine, 1, Button::Up, true, now);
+    engine.set_mapped_active(false);
+    let (events, outputs) = take(&mut engine);
+    assert!(matches!(
+        events.as_slice(),
+        [InputEvent::MappedSystem {
+            action: SystemAction::ToggleKeyboard,
+            request: 1,
+            ..
+        }]
+    ));
+    assert!(outputs.is_empty());
+    engine.configure(mouse_edge(false), now);
+    assert_eq!(take(&mut engine).1, [mouse(false)]);
+    engine.configure(mouse_edge(true), now);
+    assert!(take(&mut engine).1.is_empty());
+}
+
+#[test]
+fn a_missing_observation_channel_reports_loss_only_for_a_new_request() {
+    let mut engine = Engine::default();
+    let now = Instant::now();
+    focus(&mut engine, UI, Preset::desktop());
+    install(&mut engine, routes(1), now);
+    take(&mut engine);
+    let observation = Observation {
+        device: 8,
+        generation: 3,
+    };
+    let start = InputCommand::StartObservation {
+        generation: 1,
+        observation,
+    };
+    engine.configure(start.clone(), now);
+    engine.configure(start, now);
+    assert_eq!(
+        take(&mut engine).0,
+        [InputEvent::ObservationLost(observation)]
+    );
+}
+
+#[test]
+fn resync_notifies_the_exact_observer_before_normal_input_resumes() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach_at(
+        &mut engine,
+        1,
+        "inputplumber:keyboard",
+        vec![],
+        [0.; 6],
+        now,
+    );
+    attach_at(&mut engine, 2, "inputplumber:xb360", vec![], [0.; 6], now);
+    focus(&mut engine, UI, Preset::desktop());
+    install(&mut engine, routes(1), now);
+    let observation = Observation {
+        device: 2,
+        generation: 5,
+    };
+    engine.configure(
+        InputCommand::StartObservation {
+            generation: 1,
+            observation,
+        },
+        now,
+    );
+    take(&mut engine);
+    engine.physical(
+        PhysicalEvent::Resynchronized {
+            device: 1,
+            held: vec![],
+            axes: [0.; 6],
+        },
+        now,
+    );
+    button(&mut engine, 2, Button::South, true, now);
+    assert_eq!(
+        take(&mut engine).0,
+        [
+            InputEvent::ObservationLost(observation),
+            InputEvent::Routed {
+                generation: 1,
+                owner: owner(InputLayer::Foreground, 1),
+                action: RoutedAction::Navigation(Navigation::Confirm),
+                phase: InputPhase::Press,
+            },
+        ]
+    );
+}
+
+#[test]
 fn partial_takeover_preserves_other_sources_and_blocks_replay() {
     let now = Instant::now();
     let mut engine = Engine::default();

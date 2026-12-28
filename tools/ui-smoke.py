@@ -1270,6 +1270,7 @@ def exercise_import(app, out, tmp, brand):
         selected=read(link)["command"]
         assert selected == local_selection(request, "Source", 0, scope=4), selected
         send(link, {"ImportPickerClosed": dict(task="import")})
+        network_closed(link, request["browser"])
         browse_applied(link)
         updated = screenshot(out, "import-after-picker")
         bounds = header_coordinates(start, (13, 13, 195, 52))

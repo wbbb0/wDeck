@@ -163,7 +163,10 @@ fn hint(nav: Nav, label: &str, tone: Emphasis, disabled: bool) -> Hint {
 
 pub trait Application: 'static {
     fn handle(&mut self, c: &mut Context, event: Action);
+    /// Release local state for setup that never reached the session.
+    fn discard_setup(&mut self, _command: &Command) {}
     fn render(&mut self, c: &mut Context);
+    fn finish_frame(&mut self, _c: &mut Context, _committed: bool) {}
     fn receive_page(&mut self, c: &mut Context, page: Option<Page>) {
         c.set_page(page);
     }
@@ -303,6 +306,7 @@ pub struct Context {
     pub local: Option<Panel>,
     link: Link,
     frame: frame::Gate,
+    contacts: std::rc::Rc<window::Contacts>,
     art: Cache,
     edit: Option<Edit>,
     editor_limit: usize,
@@ -1107,7 +1111,11 @@ impl Runtime {
 
     fn handle(&mut self, event: Action) {
         if let Action::Receive(event) = &event {
-            if self.c.frame_event(event) {
+            let pending = self.c.frame.pending();
+            if self.c.frame_event(event, self.app.as_mut()) {
+                if pending && !self.c.frame.pending() {
+                    self.app.finish_frame(&mut self.c, matches!(event, Event::CommitFrame(_)));
+                }
                 return;
             }
         } else if self.c.frame.pending()

@@ -155,6 +155,7 @@ impl Core {
                 Event::ImportClosed { task } => {
                     changed |= self.notices.retire_task(task);
                     self.focus.forget(task);
+                    self.management.forget_source(task);
                     task
                 }
                 Event::ImportPickerClosed { task } => task,

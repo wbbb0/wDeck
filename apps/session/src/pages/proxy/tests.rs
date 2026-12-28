@@ -26,8 +26,48 @@ fn save(state: &mut State, key: &str, value: &str) {
     assert_eq!(Some(&change.original), state.settings.as_ref());
     state.pending = Some(9);
     assert!(!state.page().accepts(0, key, value));
-    assert!(!state.complete(8, Reply::Error("late")));
-    assert!(state.complete(9, Reply::Saved(change.next)));
+    assert_eq!(state.complete(8, Reply::Error("late")), Completion::Stale);
+    assert_eq!(state.complete(9, Reply::Saved(change.next)), Completion::Current);
+}
+
+#[test]
+fn closing_a_slow_save_drops_the_draft_and_approval_but_settles_its_ticket() {
+    for mode in 0..3 {
+        let mut current = state();
+        enter(&mut current, "profiles", "");
+        enter(&mut current, "add", "");
+        enter(&mut current, "name", "Old instance");
+        enter(&mut current, "url", "http://old.example:80");
+        let Some(Request::Save(change)) = current.act("save", "").unwrap() else {
+            panic!("expected a pending save")
+        };
+        current.pending = Some(7);
+        current.release();
+        current.release();
+        assert!(!current.idle());
+        assert!(!current.needs_load());
+        assert!(current.page().field("url").is_none());
+        assert!(current.settings.is_none());
+        assert!(!current.exclusive());
+        assert_eq!(current.complete(6, Reply::Error("late")), Completion::Stale);
+        let reply = match mode {
+            0 => Reply::Saved(change.next),
+            1 => Reply::Confirm(change),
+            _ => Reply::Error("保存失败"),
+        };
+        let Completion::Released(message) = current.complete(7, reply) else {
+            panic!("a closed instance must not receive its old reply")
+        };
+        assert_eq!(message.is_some(), mode != 0);
+        assert!(current.needs_load());
+        assert!(current.settings.is_none() && !current.exclusive());
+        assert!(current.page().field("yes").is_none());
+        current.pending = Some(8);
+        assert_eq!(current.complete(7, Reply::Error("stale")), Completion::Stale);
+        assert_eq!(current.complete(8, Reply::Loaded(Settings::default())), Completion::Current);
+        assert!(current.page().field("profiles").is_some());
+        assert!(current.page().field("url").is_none());
+    }
 }
 
 #[test]
@@ -101,7 +141,7 @@ fn bypass_draft_discard_and_failed_save_never_publish() {
         assert!(route.endpoint().is_none() && route.no_proxy().contains("example.test"));
     }
     state.pending = Some(3);
-    assert!(state.complete(3, Reply::Error("保存失败")));
+    assert_eq!(state.complete(3, Reply::Error("保存失败")), Completion::Current);
     assert_eq!(state.page().field("address").unwrap().value, "example.test");
     assert_eq!(state.settings, Some(Settings::default()));
     save(&mut state, "save", "");

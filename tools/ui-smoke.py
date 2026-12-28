@@ -505,6 +505,101 @@ def finish_file_request(link, ticket, listing, selection=None, pending=False):
     assert read(link)["command"] == {"FileTab": {"Closed": dict(request=ticket, empty=False)}}
 
 
+def network_operation(link, kind, browser, request=None):
+    operation = read(link)["command"]["Network"][kind]
+    assert operation["browser"] == browser and operation["serial"] > 0, (kind, browser)
+    if kind == "Save":
+        assert operation["request"] == request, (browser, request)
+    return operation
+
+
+def network_closed(link, browser):
+    command = read(link)["command"]
+    assert command == {"Network": {"Close": dict(browser=browser)}}, command
+
+
+def open_delegated_tab(link, ticket, purpose, path=""):
+    # FileTab lifecycle receipts can precede the frame commit. Directory reads cannot.
+    send(link, {"FileRequest": dict(request=ticket, purpose=purpose, path=path)})
+    send(link, {"Ping": ticket})
+    command = read(link)["command"]
+    assert "Opened" in command.get("FileTab", {}), ("missing FileTab.Opened", ticket, command)
+    opened = command["FileTab"]["Opened"]
+    browser = opened["browser"]
+    assert browser > 0 and opened == dict(request=ticket, browser=browser), opened
+    assert read(link)["command"] == {"FileTab": {"Current": dict(browser=browser)}}
+    assert read(link)["command"] == {"Pong": ticket}
+    return browser
+
+
+def retire_network_tab(link, ticket, browser):
+    send(link, {"RetireFileRequest": ticket})
+    network_closed(link, browser)
+    assert read(link)["command"] == {"FileTab": {"Closed": dict(request=ticket, empty=False)}}
+
+
+def exercise_files_frame_setup(app, tmp):
+    with client(app, "files", tmp) as (link, window):
+        initial = read(link)["command"]["Browse"]
+        browse_reply(link, initial)
+        browse_applied(link)
+
+        def prepare(generation):
+            target = dict(window=window, task="files", generation=generation, sidebar=False)
+            write(link, {"PrepareFrame": target})
+            frame_reply(link, "FramePrepared", target)
+            write(link, {"Activation": dict(generation=generation, active=True,
+                                             visible=True, task="files")})
+            return dict(target=target, content=0)
+
+        def present(frame):
+            write(link, {"PresentFrame": frame})
+            frame_reply(link, "FrameReady", frame)
+            serial = frame["target"]["generation"]
+            write(link, {"Ping": serial})
+            assert read(link)["command"] == {"Pong": serial}, "setup escaped before commit"
+
+        cancelled = prepare(2)
+        picker = open_delegated_tab(link, 1, {"Pick": "Root"}, "/tmp")
+        assert picker != initial["browser"]
+        present(cancelled)
+        write(link, {"CancelFrame": cancelled["target"]})
+        retry = prepare(3)
+        present(retry)
+        write(link, {"CommitFrame": retry})
+        reply = read(link)
+        request = reply["command"]["Browse"]
+        assert reply["generation"] == 3 and request["browser"] == picker and request["path"] == "/tmp"
+        browse_reply(link, request)
+        browse_applied(link)
+        write(link, {"Navigate": "close"})
+        finish_file_request(link, 1, request)
+
+        # Session binds the network request to the temporary browser only after Opened.
+        cancelled = prepare(4)
+        browser = open_delegated_tab(link, 2, {"Network": 41})
+        add = {"Network": {"Add": dict(request=41, browser=browser)}}
+        write(link, {"Network": {"Catalog": []}})
+        write(link, add)
+        present(cancelled)
+        write(link, {"CancelFrame": cancelled["target"]})
+        retry = prepare(5)
+        write(link, add)
+        present(retry)
+        write(link, {"CommitFrame": retry})
+        write(link, {"Ping": 6})
+        reply = read(link)
+        query = reply["command"]["Network"]["Query"]
+        assert reply["generation"] == 5 and query["browser"] == browser and query["serial"] > 0
+        assert query["query"] == "Discover" and query["password"] is None
+        assert read(link)["command"] == {"Pong": 6}, "cancelled discovery was replayed"
+        write(link, {"Navigate": "b"})
+        assert read(link)["command"] == {"Network": {"Cancel": query["serial"]}}
+        assert read(link)["command"] == {"Network": {"EndDiscovery": query["serial"]}}
+        assert read(link)["command"] == {"Network": {"CancelAdd": add["Network"]["Add"]}}
+        retire_network_tab(link, 2, browser)
+
+
 def exercise_files(app, out, tmp, brand):
     with client(app, "files", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 文件管理"
@@ -620,8 +715,9 @@ def exercise_files(app, out, tmp, brand):
         assert read(link)["command"] == {"FileTab": {"Current": dict(browser=first["browser"])}}
         send(link, {"Navigate": "close"})
         finish_file_request(link, 1, first, pending=True)
-        for _ in range(9):
+        for browser in reversed(ordinary):
             send(link, {"Navigate": "close"})
+            network_closed(link, browser)
         assert read(link)["command"] == "Exit"
         print("Nine ordinary tabs and two temporary tabs survived reverse completion and reactivation")
     with client(app, "files", tmp) as (link, win):
@@ -640,8 +736,10 @@ def exercise_files(app, out, tmp, brand):
         key("ctrl+t")
         pending=read(link)["command"]["Browse"]
         send(link, {"Navigate":"close"})
+        network_closed(link, pending["browser"])
         assert read(link)["command"]=={"CancelBrowse":dict(browser=pending["browser"],serial=pending["serial"])}
         key("ctrl+w")
+        network_closed(link, request["browser"])
         assert read(link)["command"]=="Exit"
 
 def exercise_file_actions(app, tmp):
@@ -727,11 +825,15 @@ def exercise_network(app, out, tmp):
         for direction in directions:
             send(link,{"Navigate":direction})
             time.sleep(.13)
-    def root(items):
-        request=read(link)["command"]["Browse"]
-        send(link,items)
-        browse_reply(link,request)
+    def root(items, cancelling=None):
+        request = read(link)["command"]["Browse"]
+        assert request["browser"] > 0 and request["path"] == ""
+        if cancelling is not None:
+            assert command() == {"Cancel": cancelling["serial"]}
+        send(link, items)
+        browse_reply(link, request)
         browse_applied(link)
+        return request["browser"]
     def command():
         return read(link)["command"]["Network"]
     def answer(q,items,omitted=0):
@@ -741,10 +843,10 @@ def exercise_network(app, out, tmp):
     exe=dict(name="Start.exe",directory=False)
     with client(app,"files",tmp) as (link,win):
         link.settimeout(3)
-        root({"Network":{"Catalog":[]}})
+        original = root({"Network":{"Catalog":[]}})
         nav("a","a")
         screenshot(out,"network-new")
-        q=command()["Query"]
+        q = network_operation(link, "Query", original)
         assert q["query"]=="Discover" and q["password"] is None
         host=dict(host="192.0.2.10",port=1445,name="Atlas",details="Linux · DiskStation",protocol="Smb")
         other=dict(host,host="192.0.2.11",port=445,name="Studio",details="Mac mini")
@@ -755,7 +857,7 @@ def exercise_network(app, out, tmp):
             retry()
             assert command()=={"EndDiscovery":q["serial"]}
             old=q
-            q=command()["Query"]
+            q = network_operation(link, "Query", original)
             assert q["query"]=="Discover" and q["serial"]!=old["serial"]
             nav("x")  # Coalesce repeats while discovery is pending.
             send(link,{"Network":{"Discovered":dict(serial=old["serial"],result={"Ok":[]})}})
@@ -787,25 +889,25 @@ def exercise_network(app, out, tmp):
         assert reply["command"] == {"PrivateSurface": {"Presented": public}}
         screenshot(out,"network-account")
         nav("x")
-        listing=command()["Query"]
+        listing = network_operation(link, "Query", original)
         endpoint=listing["query"]["Probe"]["endpoint"]
         assert endpoint==dict(server,host=host["host"],port=1445,user="fixture-user")
         assert listing["password"]=="fixture-only"
         answer(listing,shares)
         nav("y")
-        create=command()["Save"]
+        create = network_operation(link, "Save", original)
         assert create["info"]["label"]=="Atlas" and create["info"]["endpoint"]==endpoint
         assert create["login"]==dict(password="fixture-only") and create["info"]["save_password"]
         assert "fixture-only" not in json.dumps(create["info"])
         send(link,{"Network":{"Saved":dict(serial=create["serial"],result={"Err":"Vault"})}})
         browse_applied(link)
         nav("lt","down","right","a","y")
-        retry=command()["Save"]
+        retry = network_operation(link, "Save", original)
         assert retry["login"]==dict(password="fixture-only") and not retry["info"]["save_password"]
         send(link,{"Network":{"Saved":dict(serial=retry["serial"],result={"Err":"Denied"})}})
         browse_applied(link)
         nav("b","b")
-        again=command()["Query"]
+        again = network_operation(link, "Query", original)
         assert again["query"]=="Discover"
         assert command()=={"Cancel":again["serial"]}
         assert command()=={"EndDiscovery":again["serial"]}
@@ -816,80 +918,119 @@ def exercise_network(app, out, tmp):
         nav("y","down","down","down","down","a")
         screenshot(out,"network-editor")
         nav("x")
-        probe=command()["Query"]
+        probe = network_operation(link, "Query", original)
         assert probe["query"]=={"Probe":dict(endpoint=ep, configuration=dict(key="c1", revision=1, parts=[]))},probe
         answer(probe,[folder])
         nav("y","y")
-        save=command()["Save"]
-        assert save["info"]==info and not save["from_import"]
+        save = network_operation(link, "Save", original)
+        assert save["info"] == info
         send(link,{"Ping":817})
         assert read(link)["command"]=={"Pong":817},"duplicate save"
         nav("new")
-        root(catalog)
+        temporary = root(catalog, cancelling=save)
+        assert temporary != original
         nav("down","a")
-        other=command()["Query"]
+        other = network_operation(link, "Query", temporary)
         send(link,{"Network":{"Saved":dict(serial=save["serial"],result={"Ok":"c1"})}})
         answer(other,[folder])
         nav("a")
-        continued=command()["Query"]
-        assert continued["query"]["List"]["parts"]==["Game"]
+        continued = network_operation(link, "Query", temporary)
+        assert continued["query"]["List"]["parts"] == ["Game"]
         nav("close")
-        assert command()=={"Cancel":continued["serial"]}
+        assert command() == {"Release": dict(browser=temporary, snapshot=continued["serial"])}
+        assert command() == {"Cancel": continued["serial"]}
+        network_closed(link, temporary)
         nav("a")
-        first=command()["Query"]
+        first = network_operation(link, "Query", original)
         assert first["query"]["List"]["parts"]==[]
         nav("x")
-        root(catalog)
+        sibling = root(catalog)
+        assert sibling not in (original, temporary)
         nav("down","a")
-        second=command()["Query"]
+        second = network_operation(link, "Query", sibling)
         assert first["serial"]!=second["serial"]
         answer(second,[folder])
         screenshot(out,"network-folder")
         answer(first,[dict(name="Other",directory=True)])
         nav("a")
-        child=command()["Query"]
-        assert child["query"]["List"]["parts"]==["Game"]
-        answer(child,[exe])
-        nav("y","a","a")
-        chosen=command()["Select"]["source"]
-        assert chosen["location"]["parts"]==["Game"] and chosen["directory"],chosen
+        child = network_operation(link, "Query", sibling)
+        assert child["query"]["List"]["parts"] == ["Game"]
+        answer(child, [exe])
+        nav("y", "a", "a")
+        selected = network_operation(link, "Select", sibling)
+        assert selected["serial"] > selected["snapshot"] == child["serial"]
+        assert selected["source"] == dict(location=dict(key="c1", revision=1, parts=["Game"]), directory=True)
+        send(link, {"Network": {"Selected": dict(browser=sibling, serial=selected["serial"], result={"Ok": None})}})
+        browse_applied(link)
         nav("lb","a")
-        child=command()["Query"]
+        child = network_operation(link, "Query", original)
         assert child["query"]["List"]["parts"]==["Other"]
         nav("b")
         assert command()=={"Cancel":child["serial"]}
         answer(child,[exe])
         screenshot(out,"network-list")
-        send(link,{"Network":"Add"})
-        first=command()["Query"]
-        assert first["query"]=="Discover"
-        nav("x","b")
-        assert command()=={"Cancel":first["serial"]}
-        assert command()=={"EndDiscovery":first["serial"]}
-        assert command()=="CancelAdd"
-        send(link,{"Network":"Add"})
-        second=command()["Query"]
-        nav("a","right","a")
-        assert command()=={"Cancel":second["serial"]}
-        assert command()=={"EndDiscovery":second["serial"]}
-        xd("type","fixture/games")
+        # A Files request and its network call use independent ID spaces.
+        delegated = open_delegated_tab(link, 11, {"Network": 81})
+        assert delegated not in (original, sibling)
+        send(link, catalog)
+        for wrong in [dict(request=11, browser=delegated), dict(request=81, browser=original)]:
+            send(link, {"Network": {"Add": wrong}})
+            browse_applied(link)  # Neither a file ticket nor an ordinary tab is a provider.
+        binding = dict(request=81, browser=delegated)
+        send(link, {"Network": {"Add": binding}})
+        first = network_operation(link, "Query", delegated)
+        assert first["query"] == "Discover" and first["password"] is None
+        send(link, {"Network": {"Add": binding}})
+        nav("x", "b")
+        assert command() == {"Cancel": first["serial"]}
+        assert command() == {"EndDiscovery": first["serial"]}
+        assert command() == {"CancelAdd": binding}
+        retire_network_tab(link, 11, delegated)
+
+        replacement = open_delegated_tab(link, 12, {"Network": 82})
+        assert replacement not in (original, sibling, delegated)
+        send(link, catalog)
+        send(link, {"Network": {"Add": binding}})
+        send(link, {"Network": {"Add": dict(binding, browser=replacement)}})
+        browse_applied(link)
+        send(link, {"Network": {"Add": dict(request=82, browser=replacement)}})
+        second = network_operation(link, "Query", replacement)
+        assert second["query"] == "Discover" and second["password"] is None
+        assert second["serial"] > first["serial"]
+        nav("a", "right", "a")
+        assert command() == {"Cancel": second["serial"]}
+        assert command() == {"EndDiscovery": second["serial"]}
+        xd("type", "fixture/games")
         key("Return")
         nav("y")
-        save=command()["Save"]
-        created=save["info"]
-        assert save["from_import"] and created["endpoint"]==server and created["label"]=="fixture" and not created["key"],created
+        save = network_operation(link, "Save", replacement, request=82)
+        created = save["info"]
+        assert created["endpoint"] == server and created["label"] == "fixture" and not created["key"], created
+        added = dict(info=dict(created, key="c2", revision=1), connected=False, busy=False)
+        updated = {"Network": {"Catalog": [*catalog["Network"]["Catalog"], added]}}
+        send(link, updated)
+        send(link, {"Network": {"Saved": dict(serial=save["serial"], result={"Ok": "c2"})}})
+        retire_network_tab(link, 12, replacement)
+        # The misaddressed Add must not have replaced the ordinary tab in the background.
+        nav("a")
+        restored = network_operation(link, "Query", original)
+        assert restored["query"] == {"List": dict(key="c1", revision=1, parts=[])}
+        answer(restored, [folder])
+        nav("b")
+        assert command() == {"Release": dict(browser=original, snapshot=restored["serial"])}
+        browse_applied(link)
     with client(app,"files",tmp) as (link,win):
         link.settimeout(3)
         login=dict(info=dict(info,save_password=True,endpoint=dict(ep,user="fixture-user")),connected=False,busy=False)
-        root({"Network":{"Catalog":[login]}})
+        original = root({"Network":{"Catalog":[login]}})
         nav("down","a")
-        q=command()["Query"]
+        q = network_operation(link, "Query", original)
         send(link,{"Network":{"Result":dict(serial=q["serial"],result={"Err":"Password"})}})
         token=open_private_editor(link)
         screenshot(out,"network-login")
         xd("type","testonly")
         close_private_editor(link, token)
-        q=command()["Query"]
+        q = network_operation(link, "Query", original)
         assert q["query"]["Authenticate"]["remember"] and q["password"]=="testonly"
         send(link,{"Network":{"Result":dict(serial=q["serial"],result={"Err":"Denied"})}})
         browse_applied(link)
@@ -898,7 +1039,7 @@ def exercise_network(app, out, tmp):
         token=open_private_editor(link)
         xd("type","replaced")
         close_private_editor(link, token)
-        q=command()["Query"]
+        q = network_operation(link, "Query", original)
         assert q["query"]["Authenticate"]["remember"] and q["password"]=="replaced"
         send(link,{"Network":{"Result":dict(serial=q["serial"],result={"Err":"Vault"})}})
         browse_applied(link)
@@ -906,55 +1047,97 @@ def exercise_network(app, out, tmp):
         token=open_private_editor(link)
         xd("type","session")
         close_private_editor(link, token)
-        q=command()["Query"]
+        q = network_operation(link, "Query", original)
         assert not q["query"]["Authenticate"]["remember"] and q["password"]=="session"
         answer(q,[folder],omitted=1)
         nav("a")
-        child=command()["Query"]
+        child = network_operation(link, "Query", original)
         assert child["query"]["List"]["parts"]==["Game"]
         answer(child,[],omitted=2)
         nav("a")
-        retry=command()["Query"]
+        retry = network_operation(link, "Query", original)
         assert retry["query"]==child["query"]
         answer(retry,[exe])
     with client(app,"files",tmp) as (link,win):
         link.settimeout(3)
         login["info"]["save_password"]=False
-        root({"Network":{"Catalog":[login]}})
+        original = root({"Network":{"Catalog":[login]}})
         nav("down","y","down","a")
         token=open_private_editor(link, delayed=True)
         xd("type","temporary")
         key("F2","F2","F2")
         close_private_editor(link, token)
-        q=command()["Query"]
+        q = network_operation(link, "Query", original)
         assert not q["query"]["Authenticate"]["remember"] and q["password"]=="temporary"
     with client(app.with_name("wdeck-import"),"import",tmp) as (link,_):
         link.settimeout(3)
         send(link,{"Pick":dict(purpose="Source",path="")})
-        root(catalog)
-        nav("a","down","a")
-        assert command()=="Add"
-        send(link,{"Network":{"Catalog":[dict(info=dict(info,endpoint=server),connected=False,busy=False)]}})
-        browse_applied(link)
-        send(link,{"Network":{"AddFinished":"c1"}})
-        browse_applied(link)
+        picker = root(catalog)
+        nav("a", "down", "a")
+        cancelled = network_operation(link, "Add", picker)
+        old = dict(request=81, browser=picker, serial=cancelled["serial"], result={"Err": "Cancelled"})
+        send(link, {"Network": {"AddFinished": old}})
+        assert command() == {"AckAdd": dict(request=81, browser=picker)}
         nav("a")
-        first=command()["Query"]
-        assert first["query"]["List"]["parts"]==[]
-        answer(first,shares)
-        screenshot(out,"network-shares")
-        nav("y","down","a")  # Y cannot import the entire share.
-        child=command()["Query"]
-        assert child["query"]["List"]["parts"]==["Library"]
-        answer(child,[folder])
+        add = network_operation(link, "Add", picker)
+        assert add["serial"] > cancelled["serial"]
+        receipt = dict(request=82, browser=picker, serial=add["serial"], result={"Ok": "c2"})
+        # Wrong browser must not acknowledge. A late receipt for a previous call is
+        # acknowledged for cleanup, but cannot consume the current picker request.
+        send(link, {"Network": {"AddFinished": dict(receipt, browser=picker + 1)}})
+        browse_applied(link)
+        send(link, {"Network": {"AddFinished": old}})
+        assert command() == {"AckAdd": dict(request=81, browser=picker)}
+        nav("a")
+        assert network_operation(link, "Add", picker) == add
+
+        send(link, {"Activation": dict(generation=2, active=False, visible=False, task="import")})
+        send(link, updated)
+        send(link, {"Network": {"AddFinished": receipt}})
+        assert command() == {"AckAdd": dict(request=82, browser=picker)}
+        nav("a")
+        browse_applied(link)  # A background return neither takes focus nor starts a listing.
+        send(link, {"Activation": dict(generation=3, active=True, visible=True, task="import")})
+        nav("a")
+        first = network_operation(link, "Query", picker)
+        location = dict(key="c2", revision=1, parts=[])
+        assert first["query"] == {"List": location}
+        answer(first, shares)
+        screenshot(out, "network-shares")
+        nav("y")  # Y cannot import the entire share.
+        browse_applied(link)
+        nav("down", "a")
+        child = network_operation(link, "Query", picker)
+        assert child["query"] == {"List": dict(location, parts=["Library"])}
+        answer(child, [folder])
         nav("b")
-        answer(command()["Query"],shares)
+        parent = network_operation(link, "Query", picker)
+        assert parent["query"] == first["query"]
+        answer(parent, shares)
         nav("a")
-        child=command()["Query"]
-        assert child["query"]["List"]["parts"]==["Library"]
-        answer(child,[folder])
+        restored = network_operation(link, "Query", picker)
+        assert restored["query"] == child["query"] and restored["serial"] > child["serial"]
+        answer(restored, [folder])
         nav("y")
-        assert command()["Select"]["source"]==dict(location=dict(key="c1",revision=1,parts=["Library","Game"]),directory=True)
+        selection = network_operation(link, "Select", picker)
+        assert selection["serial"] > selection["snapshot"] == restored["serial"]
+        assert selection["source"] == dict(location=dict(location, parts=["Library", "Game"]), directory=True)
+        # A stale success must not dismiss this picker or allow a second submission.
+        accepted = dict(browser=picker, serial=selection["serial"], result={"Ok": None})
+        for wrong in (dict(accepted, browser=picker + 1), dict(accepted, serial=child["serial"])):
+            send(link, {"Network": {"Selected": wrong}})
+            nav("y")
+            browse_applied(link)
+        send(link, {"Network": {"Selected": dict(accepted, result={"Err": "Changed"})}})
+        nav("y")
+        retry = network_operation(link, "Select", picker)
+        assert retry["serial"] > selection["serial"] and retry == dict(selection, serial=retry["serial"])
+        send(link, {"Network": {"Selected": accepted}})
+        browse_applied(link)
+        send(link, {"Network": {"Selected": dict(accepted, serial=retry["serial"])}})
+        assert command() == {"Release": dict(browser=picker, snapshot=restored["serial"])}
+        network_closed(link, picker)
+        browse_applied(link)
     print("Network editor, manual test, tabs, late replies, EXE scope and remote picker passed")
 
 
@@ -973,11 +1156,14 @@ def exercise_network_protocols(app, out, tmp):
         browse_reply(link, request)
         browse_applied(link)
         nav("a", "a")
-        discovery = command()["Query"]
-        assert discovery["query"] == "Discover"
+        browser = request["browser"]
+        assert browser > 0
+        discovery = network_operation(link, "Query", browser)
+        assert discovery["query"] == "Discover" and discovery["password"] is None
         nav(*(["down"] * position), "a")
         assert command() == {"Cancel": discovery["serial"]}
         assert command() == {"EndDiscovery": discovery["serial"]}
+        return browser
 
     def apply_reply(query):
         send(link, {"Network": {"Result": dict(serial=query["serial"], result={"Ok": []})}})
@@ -985,12 +1171,12 @@ def exercise_network_protocols(app, out, tmp):
 
     with client(app, "files", tmp) as (link, _):
         link.settimeout(3)
-        editor(1)
+        browser = editor(1)
         nav("right", "a")
         xd("type", "https://fixture:4443/Inbox")
         key("Return")
         nav("x")
-        query = command()["Query"]
+        query = network_operation(link, "Query", browser)
         assert query["query"] == {"Probe": {"endpoint": dict(
             host="fixture", port=4443, base=["Inbox"], user="",
             remember_session=False, protocol="WebDav",
@@ -1000,12 +1186,12 @@ def exercise_network_protocols(app, out, tmp):
 
     with client(app, "files", tmp) as (link, _):
         link.settimeout(3)
-        editor(2)
+        browser = editor(2)
         nav("right", "a")
         xd("type", "ftp://fixture:2121/Inbox")
         key("Return")
         nav("x")
-        query = command()["Query"]
+        query = network_operation(link, "Query", browser)
         endpoint = query["query"]["Probe"]["endpoint"]
         assert endpoint["protocol"] == "Ftps"
         apply_reply(query)
@@ -1017,7 +1203,7 @@ def exercise_network_protocols(app, out, tmp):
         send(link, {"Ping": 784})
         assert read(link)["command"] == {"Pong": 784}
         nav("x", "y")
-        approved = command()["Query"]
+        approved = network_operation(link, "Query", browser)
         scope = dict(host="fixture", port=2121, root=["Inbox"], user="")
         assert approved["query"]["Probe"]["endpoint"] == dict(
             endpoint, protocol={"Ftp": {"confirmed": scope}}
@@ -1041,7 +1227,7 @@ def exercise_network_protocols(app, out, tmp):
         assert read(link)["command"] == {"Pong": 787}, "the opening Y must not also confirm"
         time.sleep(0.5)
         nav("y")
-        saved = command()["Save"]
+        saved = network_operation(link, "Save", browser)
         assert not saved["info"]["save_password"]
         assert saved["info"]["endpoint"]["protocol"] == {"Ftp": {"confirmed": scope}}
     print("Network protocols, HTTPS and explicit FTPS default, scoped FTP cancel and save passed")
@@ -1121,6 +1307,7 @@ def exercise_import(app, out, tmp, brand):
                 browse_reply(link, request, [])
                 browse_applied(link)
                 key("Escape")
+                network_closed(link, request["browser"])
                 assert read(link)["command"]=="DismissPicker"
         print("Import header, EXE scope, isolated draft picker and direct launch entry passed")
 
@@ -3561,6 +3748,7 @@ if __name__=="__main__":
         if not args.shell_only:
             brand=exercise(home, args.out, Path(path))
             exercise_dialog(home,args.out,Path(path))
+            exercise_files_frame_setup(home.with_name("wdeck-files"), Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_file_actions(home.with_name("wdeck-files"), Path(path))
             exercise_network(home.with_name("wdeck-files"), args.out, Path(path))

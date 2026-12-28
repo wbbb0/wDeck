@@ -4,7 +4,7 @@ mod graphics;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::counters::{CounterDelta, Reading};
+pub use linux::counters::{CounterDelta, CounterSelection, Reading};
 #[cfg(target_os = "linux")]
 pub use linux::observe::FrameReader;
 #[cfg(target_os = "linux")]

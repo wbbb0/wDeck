@@ -64,7 +64,7 @@ pub(super) fn present_updates(core: &mut Core) -> Result<String> {
     core.focus.confirmed = true;
     core.focus.phase = crate::focus::Phase::Idle;
     core.waiting = None;
-    core.present_management(UPDATES, &id)?;
+    core.present_management_actor(UPDATES, &id)?;
     Ok(id)
 }
 
@@ -134,7 +134,7 @@ fn banana_actor_prepares_in_background_and_switches_only_when_idle() -> Result<(
     );
     assert!(core.pending_launch.is_empty());
     assert!(core.pages.view(UPDATES).is_none());
-    assert!(core.pages.update_link.is_none());
+    assert!(!core.pages.has_update_link());
     let ticket = core.runner_ticket(&record)?.unwrap();
     core.open(Role::Home, Route::Updates)?;
     assert_ne!(present_updates(&mut core)?, task);
@@ -203,7 +203,25 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
     core.updater = updater::Center::without_armada_fixture(&core.db);
     core.pages.stacks.insert(Role::Home, vec![View::Hidden]);
     core.open(Role::Home, Route::Updates)?;
+    let abandoned = core.waiting.as_ref().context("no cold request")?.1.clone();
+    core.abandon_management_entry("")?;
+    assert!(core.management.role(&abandoned).is_none());
+    assert_eq!(core.management_cards().count(), 0);
+    core.open_updates(updater::Destination::Steam)?;
     let task = present_updates(&mut core)?;
+    assert_ne!(task, abandoned);
+    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Steam)));
+    let first_revision = page(&core).revision;
+    core.back(UPDATES)?;
+    core.tool_return(UPDATES, first_revision, Some(u64::MAX))?;
+    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Steam)));
+    core.tool_return(UPDATES, first_revision, None)?;
+    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Steam)));
+    core.back(UPDATES)?;
+    core.tool_return(UPDATES, first_revision, None)?;
+    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Hub)));
+    core.open(Role::Home, Route::Updates)?;
+    assert_eq!(present_updates(&mut core)?, task);
     assert_eq!(core.pages.view(Role::Home), Some(View::Hidden));
     assert!(!core.openable_task(updater::SYSTEM));
     assert!(core.openable_task(updater::CLIENT));
@@ -264,7 +282,7 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
     assert!(!core.updater.banana.busy());
     core.pop(UPDATES)?;
     assert_eq!(core.pages.view(UPDATES), Some(View::Runtimes(0)));
-    assert!(core.pages.update_link.is_none());
+    assert!(!core.pages.has_update_link());
     core.pop(UPDATES)?;
     core.pop(UPDATES)?;
     assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Hub)));

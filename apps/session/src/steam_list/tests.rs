@@ -458,7 +458,7 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
     let handle = store.create("Games", &content, &Permit::default())?;
     core.open(wdeck_protocol::Role::Home, wdeck_protocol::Route::SteamList)?;
     let task = core.management_cards().next().context("list instance")?.id;
-    core.present_management(ROLE, &task)?;
+    core.present_management_actor(ROLE, &task)?;
     let report = core.steam_list.reports.recv_timeout(Duration::from_secs(8))?;
     core.steam_list_report(report)?;
     core.focus.current = Some(crate::focus::Scene {
@@ -535,7 +535,7 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
     let role = Role::App(ManagementKind::Game);
     let game = core.management_cards().find(|c| core.management.role(&c.id) == Some(role))
         .context("game instance")?.id;
-    core.present_management(role, &game)?;
+    core.present_management_actor(role, &game)?;
     assert_eq!(core.pages.view(role), Some(View::Details(id.to_string())));
     assert!(core.pages.view(Role::Home).is_none());
     assert!(matches!(core.steam_list.screen, Screen::Detail(77)));
@@ -547,7 +547,7 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
     core.focus.confirmed = true;
     core.return_from_management(role)?;
     assert!(matches!(&core.waiting, Some((ROLE, destination, ..)) if destination == &task));
-    core.present_management(ROLE, &task)?;
+    core.present_management_actor(ROLE, &task)?;
     assert!(matches!(core.steam_list.screen, Screen::Detail(77)));
     Ok(())
 }

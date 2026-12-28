@@ -96,14 +96,14 @@ fn version(value: &RuntimeFingerprint) -> String {
 
 /// A later task can cover a review on the same stack. Retire only its
 /// original ticket. A covered page must require a fresh confirmation.
-fn finish_check(stack: &mut [View], ticket: u64) -> Option<(Box<Review>, u64)> {
-    let top = stack.len().checked_sub(1)?;
-    for (index, view) in stack.iter_mut().enumerate() {
+fn finish_check<'a>(stack: impl IntoIterator<Item = &'a mut View>, ticket: u64) -> Option<(Box<Review>, u64)> {
+    let mut views = stack.into_iter().peekable();
+    while let Some(view) = views.next() {
         if let View::Runtime(review) = view {
             if let Some((pending, epoch)) = review.checking {
                 if pending == ticket {
                     review.checking = None;
-                    return (index == top).then(|| (review.clone(), epoch));
+                    return views.peek().is_none().then(|| (review.clone(), epoch));
                 }
             }
         }
@@ -290,7 +290,7 @@ impl Core {
             _ => return Ok(()),
         };
         if let Some(View::Runtimes(page)) =
-            self.pages.stacks.get_mut(&role).and_then(|s| s.last_mut())
+            self.pages.view_mut(role)
         {
             *page = next;
         }
@@ -475,7 +475,7 @@ impl Core {
             return Ok(());
         }
         if let Some(View::Runtime(current)) =
-            self.pages.stacks.get_mut(&role).and_then(|s| s.last_mut())
+            self.pages.view_mut(role)
         {
             current.checking = Some((ticket, self.focus.epoch));
         }
@@ -487,11 +487,7 @@ impl Core {
         ticket: u64,
         read: Option<RuntimeFingerprint>,
     ) -> Result<()> {
-        let Some((review, epoch)) = self
-            .pages
-            .stacks
-            .get_mut(&role)
-            .and_then(|stack| finish_check(stack, ticket))
+        let Some((review, epoch)) = finish_check(self.pages.views_mut(role), ticket)
         else {
             return Ok(());
         };
@@ -664,7 +660,7 @@ mod tests {
         core.focus.confirmed = true;
         core.focus.phase = crate::focus::Phase::Idle;
         core.waiting = None;
-        core.present_management(game_host, &game.id)?;
+        core.present_management_actor(game_host, &game.id)?;
         assert!(matches!(
             core.pages.view(game_host),
             Some(View::Runtime(review)) if review.id == record.id()

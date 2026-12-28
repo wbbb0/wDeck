@@ -699,7 +699,7 @@ impl Core {
         if self.ending_task(id) {
             return Ok(());
         }
-        self.abandon_management_entry(id);
+        self.abandon_management_entry(id)?;
         if let Some(role) = self.task_role(id) {
             if role == Role::Import && !self.known_task(id) {
                 return Ok(());
@@ -857,6 +857,7 @@ impl Core {
         // without changing the input generation and never comes through here.
         self.stop_layout_observation()?;
         self.cancel_frame();
+        self.abandon_management_entry(&scene.base.task)?;
         self.remember_game_input();
         self.pages.cancel_sidebar_settings();
         self.keyboard_handoff(&mut scene);
@@ -1342,7 +1343,7 @@ impl Core {
             if !self.monitor.seat.checks_control_timeout() || self.monitor.sequence == 0 {
                 self.monitor.clear_control_loss();
             }
-            self.cancel_frame();
+            self.cancel_frame_on_seat_loss();
             if self.monitor.sequence == 0 {
                 self.monitor.home_focused = false;
             }

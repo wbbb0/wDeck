@@ -36,7 +36,7 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
     assert_eq!(core.management.role(&task), Some(STEAM_LIST));
     assert_eq!(core.pages.view(Role::Home), None);
     // Complete the cold entry without waiting for a compositor in the actor fixture.
-    core.present_management(STEAM_LIST, &task)?;
+    core.present_management_actor(STEAM_LIST, &task)?;
     core.focus.current = Some(crate::focus::Scene {
         base: crate::focus::Target::ui(STEAM_LIST, 1, task.clone()),
         layer: None,
@@ -59,7 +59,7 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
     core.exchange_focus_to(Some(Role::Shell))?;
     assert!(!core.pages.permits.contains_key(&STEAM_LIST));
     core.open(Role::Home, Route::SteamList)?;
-    core.present_management(STEAM_LIST, &task)?;
+    core.present_management_actor(STEAM_LIST, &task)?;
     assert_eq!(core.management_cards().count(), 1);
     assert_ne!(core.pages.permits[&STEAM_LIST].wire.revision, draft.revision);
     core.field(STEAM_LIST, draft.revision, "list-text", "expired".into())?;
@@ -166,7 +166,7 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
     core.open(Role::Home, Route::SteamList)?;
     let next = core.management_cards().next().context("reopened Steam list")?.id;
     assert_ne!(task, next);
-    core.present_management(STEAM_LIST, &next)?;
+    core.present_management_actor(STEAM_LIST, &next)?;
     finish(&mut core)?;
     assert_eq!(core.pages.permits[&STEAM_LIST].wire.id, "steam-lists");
     assert!(core.pages.permits[&STEAM_LIST].wire.fields.iter().any(|f| f.key.starts_with("list-open/")));

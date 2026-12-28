@@ -149,7 +149,7 @@ fn enter_saves(core: &mut Core, game: &db::Record) -> Result<String> {
     core.game_action(&game.id(), GameAction::Saves)?;
     let (role, task, ..) = core.waiting.take().context("missing Saves handoff")?;
     assert_eq!(role, SAVES);
-    core.present_management(role, &task)?;
+    core.present_management_actor(role, &task)?;
     assert_eq!(core.management_install(role), Some(game.install.id));
     assert_eq!(core.pages.view(role), Some(View::Saves(game.id())));
     assert!(core.pages.view(HOME).is_none());
@@ -256,8 +256,9 @@ fn storage_actor_save_file_requests_are_bound_to_the_requesting_instance() -> Re
     let first = publish(&mut core)?;
     let second = publish_named(&mut core, "Second")?;
     let mut offers = Vec::new();
+    let mut owners = Vec::new();
     for (game, browser, key) in [(&first, 8, "exchange-export"), (&second, 9, "exchange-import")] {
-        enter_saves(&mut core, game)?;
+        owners.push(enter_saves(&mut core, game)?);
         finish_archive(&mut core)?;
         save_press(&mut core, "exchange-open")?;
         save_press(&mut core, key)?;
@@ -287,6 +288,7 @@ fn storage_actor_save_file_requests_are_bound_to_the_requesting_instance() -> Re
     assert!(core.archives.picker_owner(second_pick).is_none());
     assert_eq!(core.archives.picker_owner(first_pick), Some(first_owner));
     assert!(save_page(&core).field("exchange-import").is_some());
+    assert_eq!(core.waiting.as_ref().map(|w| &w.1), Some(&owners[1]));
     let revision = save_page(&core).revision;
     core.file_tab_lifecycle(70, FileTabCommand::Current { browser: Some(8) })?;
     core.finish_file_request(70, 0, b, 9, 0, None)?;
@@ -294,6 +296,12 @@ fn storage_actor_save_file_requests_are_bound_to_the_requesting_instance() -> Re
     assert!(core.archives.picker_owner(first_pick).is_none());
     assert_eq!(save_page(&core).revision, revision);
     assert!(core.archives.page(first.install.id).unwrap().field("exchange-export").is_some());
+    assert_eq!(core.waiting.as_ref().map(|w| &w.1), Some(&owners[0]));
+    assert_eq!(core.pages.management_task(SAVES), Some(owners[1].as_str()));
+    present_actor(&mut core, SAVES)?;
+    assert_eq!(core.pages.management_task(SAVES), Some(owners[0].as_str()));
+    assert_eq!(core.pages.archive, Some(first_owner));
+    assert!(save_page(&core).field("exchange-export").is_some());
     Ok(())
 }
 
@@ -419,7 +427,7 @@ fn present_actor(core: &mut Core, role: Role) -> Result<()> {
     });
     core.focus.phase = focus::Phase::Idle;
     core.focus.confirmed = true;
-    core.present_management(role, &task)
+    core.present_management_actor(role, &task)
 }
 
 #[test]

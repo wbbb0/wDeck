@@ -1111,7 +1111,7 @@ def exercise_import(app, out, tmp, brand):
 def exercise_dialog(app, out, tmp):
     with client(app, "home", tmp) as (link, _):
         link.settimeout(3)
-        page=quick_page(37, 60, 40, 0, "test-confirm", "")["Page"]
+        page=quick_page(36, 60, 40, 0, "test-confirm", "")["Page"]
         page.update(title="替换整个目标目录？", style="Confirm", note="旧目录及全部内容将移至回收站。")
         row=dict(page["fields"][2], icon="", value="", control="Action")
         cancel=dict(row, key="back", label="取消", footer=dict(nav="b", emphasis="Normal"))
@@ -1120,9 +1120,9 @@ def exercise_dialog(app, out, tmp):
         send(link, {"Page":page})
         send(link, {"Navigate":"y"})
         send(link, {"Ping":20})
-        assert read(link)["command"]=={"Field":dict(revision=37,key="commit",value="")}, "fresh Y lost on new dialog"
+        assert read(link)["command"]=={"Field":dict(revision=36,key="commit",value="")}, "fresh Y lost on new dialog"
         assert read(link)["command"]=={"Pong":20}
-        page.update(revision=137, note="另一项危险操作")
+        page.update(revision=37, note="另一项危险操作")
         send(link, {"Page":page})
         send(link, {"Navigate":"y"})
         send(link, {"Ping":120})
@@ -1145,8 +1145,10 @@ def exercise_dialog(app, out, tmp):
         for x,which in [(512,"back"),(777,"commit")]:
             xd("mousemove",x,432,"click",1)
             expect(which)
+        old = dict(page)
         page.update(revision=38,fields=[cancel,dict(accept,disabled=True)])
         send(link,{"Page":page})
+        send(link,{"Page":old})  # A late enabled revision cannot restore approval.
         time.sleep(.5)
         key("Right","Menu")
         xd("mousemove",777,432,"click",1)

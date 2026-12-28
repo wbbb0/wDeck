@@ -24,6 +24,12 @@ impl Management {
 }
 
 impl Application for Management {
+    fn finish_frame(&mut self, c: &mut Context, committed: bool) {
+        if let Some(original) = self.history.finish(committed, || c.park_settings()) {
+            c.restore_settings(Some(original), None);
+        }
+    }
+
     fn receive_page(&mut self, c: &mut Context, mut page: Option<Page>) {
         if self.kind == ManagementKind::Settings {
             if let Some(next) = page.as_mut() {
@@ -33,7 +39,16 @@ impl Application for Management {
                 self.revision = next.revision;
             }
             if let Some(plan) = page.as_mut().and_then(|p| p.settings_navigation.take()) {
-                if self.history.current != Some(plan.route) {
+                let reposition = c.staging_settings() && !self.history.staging()
+                    && plan.movement == SettingsMove::Open
+                    && page.as_ref().is_some_and(|p| p.cursor_request != 0)
+                    && !c.settings_dirty();
+                if self.history.shown() != Some(plan.route) || reposition {
+                    if c.staging_settings() {
+                        let state = self.history.stage(plan, c.settings_dirty(), c.park_settings());
+                        c.restore_settings(state, page);
+                        return;
+                    }
                     let state =
                         self.history
                             .apply(plan.route, plan.movement, c.settings_dirty(), || {

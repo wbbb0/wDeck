@@ -4,6 +4,7 @@ const RAIL_ID: &str = "settings.categories";
 
 /// A parked Settings sheet is never rendered or dispatched directly. It
 /// participates only in set_page's reconciliation with a fresh projection.
+#[derive(Default)]
 pub struct SettingsSnapshot {
     sheet: Option<Panel>,
     choice: Option<Panel>,
@@ -12,6 +13,10 @@ pub struct SettingsSnapshot {
 }
 
 impl Context {
+    pub fn staging_settings(&self) -> bool {
+        self.role == Role::App(ManagementKind::Settings) && self.frame.pending()
+    }
+
     pub fn settings_dirty(&self) -> bool {
         self.edit.is_some()
             || self.local.is_some()
@@ -68,7 +73,16 @@ impl Context {
                 }
             }
         }
-        self.set_page(page);
+        if page.is_some() {
+            self.set_page(page);
+        } else {
+            // Rollback may restore a sheet for display while inactive. It can
+            // only accept input after Session has issued a new revision.
+            debug_assert!(!self.active);
+            if let Some(sheet) = &self.remote {
+                self.revoked_through = Some(self.revoked_through.unwrap_or(0).max(sheet.page.revision));
+            }
+        }
         // Only services that renewed the same non-private edit may receive
         // this draft. The keyboard always gets a new local editor token.
         let Some(value) = value else { return };

@@ -1311,6 +1311,7 @@ impl Core {
         self.launch_focused(id);
         self.monitor.motion.forget_anchor(id);
         self.focus.forget(id);
+        self.management.forget_source(id);
         self.ui.resources.forget(id);
         self.pause.forget(id);
         self.layouts.set_xbox_run(id, None);

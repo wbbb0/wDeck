@@ -31,11 +31,24 @@ pub(super) struct Gate {
     draw: bool,
     worker: Option<Sender<Submission>>,
     setup: Vec<Command>,
+    settings_editor: Option<(u64, String, u64)>,
 }
 
 impl Gate {
     pub fn pending(&self) -> bool {
         self.target.is_some()
+    }
+
+    fn clear_setup(&mut self) {
+        self.setup.clear();
+        self.settings_editor = None;
+    }
+
+    fn take_settings_editor(&mut self, edit: Option<&Edit>, token: u64, page: Option<u64>) -> bool {
+        let Some((revision, field, issued)) = self.settings_editor.take() else { return false };
+        issued == token && page == Some(revision)
+            && matches!(edit, Some(Edit::Field { remote: true, key, revision: r, conflicted: false })
+                if *r == revision && key == &field)
     }
 
     // Only application setup traffic is retained. Native presses and navigation
@@ -52,6 +65,13 @@ impl Gate {
                 if matches!(command.as_ref(), NetworkCommand::Cancel(_)) =>
             {
                 Some(cmd)
+            }
+            Command::SettingsEditor { revision, field, token, .. } => {
+                // Activation can publish an old token before the renewed page
+                // arrives. Recompute visibility only for the surviving edit.
+                self.settings_editor = (revision != 0 && token != 0)
+                    .then_some((revision, field, token));
+                None
             }
             Command::Browse(_)
             | Command::FileAction(FileActionCommand::Browser(_))
@@ -135,7 +155,7 @@ impl Context {
                 self.frame.draw = false;
                 self.frame.target = Some(target.clone());
                 self.frame.ready = None;
-                self.frame.setup.clear();
+                self.frame.clear_setup();
                 self.link.send(Command::FramePrepared(target.clone()));
             }
             Event::PresentFilesPreview(proof) => {
@@ -169,11 +189,16 @@ impl Context {
                 for command in self.frame.setup.drain(..) {
                     self.link.send(command);
                 }
+                if self.frame.take_settings_editor(
+                    self.edit.as_ref(), self.editor_token, self.remote.as_ref().map(|p| p.page.revision),
+                ) && self.role == Role::App(ManagementKind::Settings) && !self.remote_suspended() {
+                    self.publish_editor();
+                }
             }
             Event::CancelFrame(target) if self.frame.target.as_ref() == Some(target) => {
                 self.frame.target = None;
                 self.frame.ready = None;
-                self.frame.setup.clear();
+                self.frame.clear_setup();
                 self.active = false;
             }
             Event::PresentFrame(_) | Event::CommitFrame(_) | Event::CancelFrame(_) => {}
@@ -315,5 +340,45 @@ pub(crate) fn present_window(
                 && fd.revents & libc::POLLIN != 0,
             "no drawable update"
         );
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_latest_settings_editor_is_registered_once_after_a_matching_frame() {
+        let mut gate = Gate {
+            target: Some(FrameTarget {
+                generation: 2, window: 9, task: "settings:1".into(), sidebar: false,
+            }),
+            ..Gate::default()
+        };
+        let register = |revision, token| Command::SettingsEditor {
+            revision, field: "bottom.seconds".into(), token, visible: true,
+        };
+        let edit = Edit::Field {
+            revision: 23, key: "bottom.seconds".into(), remote: true, conflicted: false,
+        };
+        for token in 1..50 {
+            assert!(gate.outgoing(register(22, token)).is_none());
+        }
+        assert!(gate.outgoing(register(23, 50)).is_none());
+        assert!(gate.setup.is_empty());
+        assert!(gate.take_settings_editor(Some(&edit), 50, Some(23)));
+        assert!(!gate.take_settings_editor(Some(&edit), 50, Some(23)));
+        assert!(gate.outgoing(register(22, 50)).is_none());
+        assert!(!gate.take_settings_editor(Some(&edit), 50, Some(23)));
+        assert!(gate.outgoing(register(23, 50)).is_none());
+        assert!(!gate.take_settings_editor(Some(&edit), 51, Some(23)));
+        assert!(gate.outgoing(register(23, 50)).is_none());
+        assert!(gate.outgoing(Command::SettingsEditor {
+            revision: 0, field: String::new(), token: 50, visible: false,
+        }).is_none());
+        assert!(!gate.take_settings_editor(Some(&edit), 50, Some(23)));
+        assert!(gate.outgoing(register(23, 50)).is_none());
+        gate.clear_setup();
+        assert!(!gate.take_settings_editor(Some(&edit), 50, Some(23)));
     }
 }

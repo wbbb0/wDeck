@@ -164,6 +164,7 @@ fn hint(nav: Nav, label: &str, tone: Emphasis, disabled: bool) -> Hint {
 pub trait Application: 'static {
     fn handle(&mut self, c: &mut Context, event: Action);
     fn render(&mut self, c: &mut Context);
+    fn finish_frame(&mut self, _c: &mut Context, _committed: bool) {}
     fn receive_page(&mut self, c: &mut Context, page: Option<Page>) {
         c.set_page(page);
     }
@@ -1107,7 +1108,11 @@ impl Runtime {
 
     fn handle(&mut self, event: Action) {
         if let Action::Receive(event) = &event {
+            let pending = self.c.frame.pending();
             if self.c.frame_event(event) {
+                if pending && !self.c.frame.pending() {
+                    self.app.finish_frame(&mut self.c, matches!(event, Event::CommitFrame(_)));
+                }
                 return;
             }
         } else if self.c.frame.pending()

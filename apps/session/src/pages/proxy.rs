@@ -68,11 +68,19 @@ impl Request {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum Completion {
+    Stale,
+    Current,
+    Released(Option<&'static str>),
+}
+
 #[derive(Default)]
 pub(super) struct State {
     settings: Option<Settings>,
     panel: Panel,
     pending: Option<u64>,
+    released: bool,
     approval: Option<Box<Change>>,
     error: String,
     cursor: String,
@@ -300,6 +308,16 @@ fn confirm(id: &str, title: &str, note: &str, label: &str) -> Page {
 }
 
 impl State {
+    /// The serialized worker still owns a submitted change. A new instance
+    /// waits for its settlement without inheriting the old editor or consent.
+    pub(super) fn release(&mut self) {
+        *self = Self {
+            pending: self.pending,
+            released: self.pending.is_some(),
+            ..Self::default()
+        };
+    }
+
     pub(super) fn exclusive(&self) -> bool {
         self.approval.is_some() || matches!(self.panel, Panel::Delete(_))
     }
@@ -516,11 +534,18 @@ impl State {
         Ok(None)
     }
 
-    fn complete(&mut self, ticket: u64, reply: Reply) -> bool {
+    fn complete(&mut self, ticket: u64, reply: Reply) -> Completion {
         if self.pending != Some(ticket) {
-            return false;
+            return Completion::Stale;
         }
         self.pending = None;
+        if std::mem::take(&mut self.released) {
+            return Completion::Released(match reply {
+                Reply::Error(message) => Some(message),
+                Reply::Confirm(_) => Some("未接管已有代理设置，请重新打开网络代理并确认"),
+                Reply::Loaded(_) | Reply::Saved(_) => None,
+            });
+        }
         match reply {
             Reply::Loaded(value) => self.settings = Some(value),
             Reply::Saved(value) => {
@@ -557,7 +582,7 @@ impl State {
                 self.error = message.into();
             }
         }
-        true
+        Completion::Current
     }
 }
 
@@ -586,6 +611,9 @@ impl Core {
     pub(crate) fn proxy_complete(&mut self, ticket: u64, reply: Reply) -> Result<()> {
         // A temporarily covered editor still owns its reply. Leaving settings
         // entirely forfeits any request for approval but never masks a failed write.
+        if self.pages.proxy.pending != Some(ticket) {
+            return Ok(());
+        }
         if let Reply::Saved(after) = &reply {
             let before = self.pages.proxy.settings.as_ref();
             let changed =
@@ -595,8 +623,19 @@ impl Core {
                 changed(Scope::Steam),
             );
         }
-        if !self.pages.proxy.complete(ticket, reply) {
-            return Ok(());
+        match self.pages.proxy.complete(ticket, reply) {
+            Completion::Stale => return Ok(()),
+            Completion::Released(message) => {
+                if let Some(message) = message {
+                    self.inform(message);
+                }
+                if self.pages.view(SETTINGS) == Some(View::Proxy) {
+                    self.proxy_request(Request::Load);
+                    self.render_page(SETTINGS)?;
+                }
+                return Ok(());
+            }
+            Completion::Current => {}
         }
         match self.pages.view(SETTINGS) {
             Some(View::Proxy) => self.render_page(SETTINGS)?,

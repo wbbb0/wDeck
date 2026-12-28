@@ -663,7 +663,7 @@ impl Core {
                     "light" | "dark" => theme.light = key == "light",
                     _ => theme.accent = key[5..].parse::<u8>()?.min(7),
                 }
-                self.apply_theme(theme)?;
+                return self.apply_theme(theme);
             }
             (View::Storage, "root") => {
                 let path = db::library_root(&self.db, &self.paths)?;
@@ -768,7 +768,12 @@ impl Core {
         if self.theme.quiet {
             self.hide_toast()?;
         }
-        Ok(())
+        // The broadcast updates the palette, not the values or revisions
+        // of toggle fields. Keep both page grants in sync even for shortcuts.
+        if self.pages.projects_shared_settings() {
+            self.render_page(SETTINGS)?;
+        }
+        self.update_quick()
     }
 
     pub(crate) fn step_main_brightness(&mut self, up: bool) -> Result<()> {

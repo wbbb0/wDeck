@@ -7,6 +7,7 @@ use focus::{Phase, Scene};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Preparing,
+    WaitingSettings,
     Presenting(u64),
     Ready(u64),
     Verifying(u64),
@@ -115,22 +116,54 @@ impl Core {
         let Some(scene) = self.focus.target.clone() else {
             return Ok(());
         };
-        if role == Role::Import && !self.switchable_task(&target.task) {
+        if (role == Role::Import || role.is_management()) && !self.switchable_task(&target.task) {
             return self.abort_frame();
         }
         // Only the page builders see this provisional target. current, history,
         // page_receiver and input confirmation stay on the uncommitted path.
         self.focus.phase = Phase::Present;
+        if role == pages::SETTINGS {
+            self.pages.begin_settings_frame(target.generation);
+        }
         if let Err(error) = self.present_scene(&scene) {
             self.abort_frame()?;
             return Err(error);
         }
         if self.focus.epoch == target.generation {
             self.focus.phase = Phase::Frame;
+            if role == pages::SETTINGS {
+                if let Some(plan) = self.monitor.frame.as_mut() {
+                    plan.stage = Stage::WaitingSettings;
+                }
+                return self.resume_settings_frame();
+            }
             if role == Role::Files {
                 self.stage_files_preview(&scene);
             }
             self.present_frame();
+        }
+        Ok(())
+    }
+
+    /// A device read may finish after Activation. A mapped window or its
+    /// previous sheet is not the first frame of this Settings destination.
+    pub(super) fn resume_settings_frame(&mut self) -> Result<()> {
+        let Some(plan) = self.monitor.frame.as_ref().filter(|plan|
+            plan.host == pages::SETTINGS && plan.stage == Stage::WaitingSettings)
+        else { return Ok(()) };
+        if !plan.bound(&self.focus, &self.ui) || !self.monitor.seat.accepts_input() {
+            return self.abort_frame();
+        }
+        let ready = self.pages.settings_projection_ready(plan.target.generation);
+        if ready && self.ui.content(plan.host) == Some(0) {
+            // An unchanged device read may have been coalesced by present().
+            // Re-emit the current grant after this generation's Activation.
+            self.replay(plan.host);
+        }
+        if ready && self.ui.content(plan.host).is_some_and(|content| content > 0) {
+            self.present_frame();
+        } else if !self.pages.settings_read_pending() {
+            return self.abort_frame();
         }
         Ok(())
     }
@@ -188,6 +221,9 @@ impl Core {
         if !plan.bound(&self.focus, &self.ui) || !self.monitor.seat.accepts_input() {
             return Ok(());
         }
+        if plan.host == pages::SETTINGS && !self.pages.settings_projection_ready(plan.target.generation) {
+            return self.abort_frame();
+        }
         if self.managed && self.monitor.sequence == 0 && plan.host == Role::Home && !controls_ready
         {
             // check_controls() owns this wait. Resume the normal focus
@@ -230,7 +266,8 @@ impl Core {
                 self.present_frame();
                 Ok(())
             }
-            (Stage::Preparing, None) | (Stage::Presenting(_), Some(_)) => self.abort_frame(),
+            (Stage::Preparing | Stage::WaitingSettings, None)
+            | (Stage::Presenting(_), Some(_)) => self.abort_frame(),
             _ => Ok(()),
         }
     }
@@ -248,7 +285,8 @@ impl Core {
             };
             if !plan.bound(&self.focus, &self.ui)
                 || !self.monitor.seat.accepts_input()
-                || (host == Role::Import && !self.switchable_task(&plan.target.task))
+                || ((host == Role::Import || host.is_management()) && !self.switchable_task(&plan.target.task))
+                || (host == pages::SETTINGS && !self.pages.settings_projection_ready(plan.target.generation))
             {
                 return self.abort_frame();
             }
@@ -258,9 +296,13 @@ impl Core {
                 return self.request_focus(scene.clone());
             }
         }
+        let same_task = self.focus.current.as_ref().is_some_and(|old| old.base.task == scene.base.task);
         let Some(scene) = self.focus.commit(generation) else {
             return Ok(());
         };
+        if scene.active_host().is_some_and(Role::is_management) {
+            self.management.commit(&scene.base.task, same_task.then_some(&scene.base.task));
+        }
         self.trace("active");
         if let Some(plan) = self.monitor.frame.take() {
             if plan.host == Role::Home {
@@ -274,6 +316,9 @@ impl Core {
                 self.monitor.interactive(self.managed),
                 "startup not confirmed"
             );
+            if plan.host == pages::SETTINGS {
+                self.pages.finish_settings_frame(plan.target.generation, true);
+            }
             self.ui.emit(
                 plan.host,
                 Event::CommitFrame(Frame {
@@ -291,6 +336,9 @@ impl Core {
 
     pub(super) fn cancel_frame(&mut self) {
         if let Some(plan) = self.monitor.frame.take() {
+            if plan.host == pages::SETTINGS {
+                self.pages.finish_settings_frame(plan.target.generation, false);
+            }
             if self.ui.epoch(plan.host) == Some(plan.epoch) {
                 self.ui.emit(plan.host, Event::CancelFrame(plan.target));
             }
@@ -301,6 +349,9 @@ impl Core {
         let Some(plan) = &self.monitor.frame else {
             return Ok(());
         };
+        if plan.host.is_management() {
+            self.management.abandon_other_entry("home");
+        }
         let source = self.focus.current.clone().filter(|s| {
             s.active_host().and_then(|r| self.ui.epoch(r)) == plan.source_epoch
                 && self.switcher_target(&s.base.task).as_ref() == Some(&s.base)
@@ -436,6 +487,25 @@ mod tests {
             assert_eq!(core.focus.page_receiver(recovery, home), Some(home));
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_settings_window_cannot_confirm_its_old_content_during_a_device_read() {
+        let target = FrameTarget {
+            generation: 6, window: 19, task: "settings:3".into(), sidebar: false,
+        };
+        let mut plan = Plan {
+            host: pages::SETTINGS, epoch: 8, target: target.clone(),
+            source_epoch: None, stage: Stage::WaitingSettings, output: None,
+        };
+        let mut frame = Frame { target, content: 0 };
+        assert!(!plan.accept(pages::SETTINGS, 8, 6, &frame));
+        frame.content = 1;
+        assert!(!plan.accept(pages::SETTINGS, 8, 6, &frame));
+        plan.stage = Stage::Presenting(2);
+        assert!(!plan.accept(pages::SETTINGS, 8, 6, &frame));
+        frame.content = 2;
+        assert!(plan.accept(pages::SETTINGS, 8, 6, &frame));
     }
 
     #[test]

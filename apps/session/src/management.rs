@@ -103,12 +103,30 @@ impl Instances {
         }
     }
 
+    // Only an accepted frame changes the return chain. During presentation
+    // Focus::base() refers to the candidate, not the last committed task.
+    pub(super) fn commit(&mut self, task: &str, previous: Option<&str>) {
+        let entry = self.entry.take().filter(|entry| entry.task == task);
+        if let Some(entry) = entry {
+            self.set_origin(task, entry.origin);
+        } else if previous != Some(task) {
+            self.set_origin(task, None);
+        }
+    }
+
     fn take_source(&mut self, task: &str) -> Option<String> {
         self.live.get_mut(task)?.origin.take()
     }
 }
 
 impl Core {
+    pub(crate) fn management_install(&self, role: Role) -> Option<Uuid> {
+        let target = self.focus.active().filter(|target| target.role == Some(role));
+        let task = target.as_ref().map(|target| target.task.as_str())
+            .or_else(|| self.last_scene.get(&role).map(|(_, task)| task.as_str()))?;
+        self.management.live.get(task).filter(|item| item.role == role)?.install
+    }
+
     pub(crate) fn open_management(
         &mut self,
         kind: ManagementKind,
@@ -141,23 +159,15 @@ impl Core {
             self.management.role(task) == Some(role),
             "retired application"
         );
-        let explicit = self
-            .management
-            .entry
-            .as_ref()
-            .is_some_and(|e| e.task == task);
-        let entry = if explicit {
-            self.management.entry.take()
-        } else {
-            None
-        };
-        let mut view = None;
-        if let Some(entry) = entry {
-            self.management.set_origin(task, entry.origin);
-            view = entry.view;
-        } else if self.owner_task().as_deref() != Some(task) {
-            self.management.set_origin(task, None);
+        if let Some(install) = self.management_install(role) {
+            ensure!(
+                self.games.iter().any(|game| game.install.id == install),
+                "retired installation"
+            );
         }
+        let mut view = self.management.entry.as_mut()
+            .filter(|entry| entry.task == task)
+            .and_then(|entry| entry.view.take());
         if view.is_none() && role == pages::SETTINGS && self.pages.view(role).is_none() {
             view = Some(View::System(SettingsCategory::Network));
         }
@@ -280,6 +290,31 @@ mod tests {
         assert!(live.take_source(&saves).is_none());
         assert_ne!(a, live.resolve(ManagementKind::Game, Some(install))?);
         assert!(live.role(&b).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_committed_entry_changes_an_explicit_return_path() -> Result<()> {
+        let mut live = Instances::default();
+        let task = live.resolve(ManagementKind::Settings, None)?;
+        live.set_origin(&task, Some("files".into()));
+        live.entry = Some(Entry {
+            task: task.clone(),
+            origin: Some("new".into()),
+            view: None,
+        });
+        live.abandon_other_entry("files");
+        live.commit(&task, Some(&task));
+        assert_eq!(live.live[&task].origin.as_deref(), Some("files"));
+        live.commit(&task, Some("other application"));
+        assert!(live.take_source(&task).is_none());
+        live.entry = Some(Entry {
+            task: task.clone(),
+            origin: Some("game".into()),
+            view: None,
+        });
+        live.commit(&task, Some("game"));
+        assert_eq!(live.take_source(&task).as_deref(), Some("game"));
         Ok(())
     }
 

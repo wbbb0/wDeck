@@ -948,6 +948,17 @@ impl Core {
             self.send_x(Display::Scan)
         }
     }
+    fn resume_committed_source(&mut self) -> Result<()> {
+        if let Some(scene) = self.focus.current.clone().filter(|scene| {
+            self.switcher_target(&scene.base.task).as_ref() == Some(&scene.base)
+                && scene.layer.as_ref().is_none_or(|layer| {
+                    self.window_for(layer.host()) == Some(layer.window)
+                })
+        }) {
+            return self.request_focus(scene);
+        }
+        self.go("home")
+    }
     fn start_waiting(&mut self, role: Role) -> Result<()> {
         if let Err(error) = self
             .ui
@@ -961,7 +972,7 @@ impl Core {
                     self.lost_management(role)?;
                 }
                 self.inform("应用未能启动，请稍后重试");
-                return self.go("home");
+                return self.resume_committed_source();
             }
             return Err(error);
         }
@@ -1941,9 +1952,12 @@ impl Core {
         }
         if role.is_management() {
             self.lost_management(role)?;
+            if failed_frame {
+                return self.abort_frame();
+            }
             if waiting.is_some() || replace.is_some() {
                 self.inform("应用已退出");
-                return self.go("home");
+                return self.resume_committed_source();
             }
             return Ok(());
         }

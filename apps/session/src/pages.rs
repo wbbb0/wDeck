@@ -25,6 +25,7 @@ mod warning_tests;
 mod wifi;
 use super::*;
 pub(super) use quick_layout::QuickLayout;
+pub(super) const UPDATES: Role = Role::App(ManagementKind::Updates);
 pub(super) const SETTINGS: Role = Role::App(ManagementKind::Settings);
 use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
@@ -162,6 +163,14 @@ pub(super) enum View {
     Runtimes(usize),
     Diagnostics,
     Updates(updater::Screen),
+    // Only Session may request a component or a game-specific preparation.
+    UpdateTarget(updater::Destination),
+}
+
+impl View {
+    fn update_view(&self) -> bool {
+        matches!(self, View::Updates(_) | View::Runtimes(_) | View::Diagnostics)
+    }
 }
 #[derive(Clone)]
 struct Permit {
@@ -360,6 +369,8 @@ impl Reader {
 #[derive(Default)]
 pub(super) struct Pages {
     stacks: HashMap<Role, Vec<View>>,
+    // Index of the one replaceable component path above the user's stack.
+    update_link: Option<usize>,
     permits: HashMap<Role, Permit>,
     serial: u64,
     device: HashMap<Role, u64>,
@@ -494,6 +505,9 @@ impl Pages {
         self.retire_device(role);
         self.permits.remove(&role);
         self.stacks.remove(&role);
+        if role == UPDATES {
+            self.update_link = None;
+        }
         if role == SETTINGS {
             self.settings_back = None;
             self.settings_editor = None;
@@ -612,7 +626,8 @@ impl Pages {
     }
     fn authorize(&self, r: Role, revision: u64, key: &str, value: &str) -> Option<(View, u64)> {
         let p = self.permits.get(&r)?;
-        if p.scope.as_ref().is_some_and(|scope| !scope.live())
+        if p.view.update_view() != (r == UPDATES)
+            || p.scope.as_ref().is_some_and(|scope| !scope.live())
             || self.view(r).as_ref() != Some(&p.view)
         {
             return None;
@@ -801,6 +816,7 @@ impl Core {
         Ok(())
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
+        ensure!(view.update_view() == (role == UPDATES), "wrong update host");
         if self.pages.layout == Some(role) && self.pages.view(role).as_ref() != Some(&view) {
             self.stop_layout_observation()?;
         }
@@ -820,21 +836,8 @@ impl Core {
             stack.push(view.clone());
             self.pages.retire_device(role);
         }
-        if added {
-            use updater::{Request, Screen};
-            match &view {
-                View::Updates(Screen::Hub) => {
-                    self.updater.frontend.request(Request::Local);
-                    self.updater.os_probe(Request::Local);
-                    self.updater.client_probe(&self.paths.home, Request::Local);
-                }
-                View::Updates(Screen::Frontend) => self.updater.frontend.request(Request::Local),
-                View::Updates(Screen::Armada) => self.updater.os_probe(Request::Local),
-                View::Updates(Screen::Steam) => {
-                    self.updater.client_probe(&self.paths.home, Request::Local)
-                }
-                _ => {}
-            }
+        if let (true, View::Updates(screen)) = (added, &view) {
+            self.probe_update_screen(screen);
         }
         let prior = self.pages.layout;
         if let Err(error) = self.render_page(role) {
@@ -874,6 +877,9 @@ impl Core {
             return self.return_from_layer();
         }
         let removed = stack.pop();
+        if role == UPDATES && self.pages.update_link == Some(stack.len()) {
+            self.pages.update_link = None;
+        }
         let empty = stack.is_empty();
         if removed == Some(View::Disk(disk::Screen::Overview)) {
             self.disk.leave();
@@ -897,6 +903,9 @@ impl Core {
     }
     pub(super) fn back(&mut self, role: Role) -> Result<()> {
         match self.pages.view(role) {
+            Some(View::Updates(updater::Screen::Hub)) if role == UPDATES => {
+                self.return_from_management(role)
+            }
             Some(View::Proxy) if self.pages.proxy.back() => self.render_page(role),
             Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout(_)) => {
                 let effect = self.layouts.back(&self.db)?;
@@ -943,7 +952,7 @@ impl Core {
             }
             Route::Layouts => self.push(r, View::Layout(None)),
             Route::Files(path) => self.open_files(path),
-            Route::Updates => self.push(r, View::Updates(updater::Screen::Hub)),
+            Route::Updates => self.open_updates(updater::Destination::Resume),
             Route::System => self.open_management(ManagementKind::Settings, None, None),
             Route::Storage => self.push(r, View::Storage),
             Route::SteamList if r == Role::Home => self.open_steam_list(),
@@ -992,6 +1001,7 @@ impl Core {
         }
         let p = match &view {
             View::SettingsTarget { .. } => anyhow::bail!("unresolved settings destination"),
+            View::UpdateTarget(_) => anyhow::bail!("unresolved update destination"),
             View::System(category) => self.system_page(*category)?,
             View::Idle => self.idle_page(),
             View::Proxy => self.pages.proxy.page(),
@@ -1444,6 +1454,15 @@ impl Core {
             View::Disk(screen) => self.disk_field(screen, key, &value),
             View::Runtime(review) => self.review_action(r, review, key),
             View::Runtimes(n) => self.runtime_list_action(r, *n, key),
+            View::Diagnostics => match key {
+                "storage" => self.open_management(ManagementKind::Storage, None, Some(View::Storage)),
+                "display" => self.open_management(
+                    ManagementKind::Settings,
+                    None,
+                    Some(View::Device("display".into())),
+                ),
+                _ => Ok(()),
+            },
             View::Updates(screen) => self.update_field(r, screen, key, &value),
             View::Activity(id) => self.activity_action(id, key),
             View::BackgroundExit(id, exit) => self.background_action(r, id, exit, key),

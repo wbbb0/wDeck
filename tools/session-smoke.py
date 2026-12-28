@@ -23,7 +23,7 @@ def active():
     return run("xdotool","getwindowfocus","getwindowname").removeprefix("wDeck · ")
 def ready(name):
     roles = {"主页": "home", "文件管理": "files", "导入游戏": "import:idle",
-             "后台": "switcher", "全局侧边栏": "shell"}
+             "后台": "switcher", "全局侧边栏": "shell", "更新中心": "updates"}
     # Focus can precede the first drawable update. Require the UI's commit
     # receipt for this handoff before injecting the next ordinary command.
     lines = (out/"smoke.log").read_bytes()[session_start:].rpartition(b"timing session request ")[2]
@@ -190,7 +190,11 @@ def update_center():
     p = start()
     wait("主页",12)
     time.sleep(.35)
+    home_pid = focused_pid()
     key("e","e","Right","Return")
+    wait("更新中心")
+    updates_pid = focused_pid()
+    assert updates_pid != home_pid, "Updates must run separately from Home"
     snap("updates")
     key("Return")
     time.sleep(.55)
@@ -217,6 +221,12 @@ def update_center():
         prefs = json.loads(db.execute("SELECT value FROM preferences WHERE name='update_center'").fetchone()[0])
         assert prefs["schedule"] == "Weekly"
     assert not (home/".config/wdeck/proxy.json").exists()
+    key("Escape", "Escape", "Escape")
+    wait("主页")
+    assert focused_pid() == home_pid
+    key("Return")
+    wait("更新中心")
+    assert focused_pid() == updates_pid, "ordinary Back must retain the Updates host"
     stop()
     print("Update navigation, offline check, notifications and schedule passed")
 

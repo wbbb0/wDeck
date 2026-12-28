@@ -289,19 +289,15 @@ impl Core {
             {
                 self.open(r, route)?
             }
-            Command::Switch { id }
-                if r == Role::Switcher && id == updater::SYSTEM && self.updater.active() =>
-            {
-                self.update_task(true)?
+            Command::Switch { id } if r == Role::Switcher => {
+                if let Some(target) = self.updater.work_target(&id) {
+                    self.open_updates(target)?;
+                } else if self.switchable_task(&id) && !self.imports.hidden(&id) {
+                    self.depart(&id, 0)?;
+                } else {
+                    self.cards();
+                }
             }
-            Command::Switch { id }
-                if r == Role::Switcher
-                    && self.switchable_task(&id)
-                    && !self.imports.hidden(&id) =>
-            {
-                self.depart(&id, 0)?
-            }
-            Command::Switch { .. } if r == Role::Switcher => self.cards(),
             Command::Close { id, action } if r == Role::Switcher => self.close(&id, action)?,
             Command::Pause { id, run, paused } if r == Role::Switcher => {
                 self.manual_pause(&id, &run, paused)?

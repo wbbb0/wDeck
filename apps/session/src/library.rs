@@ -335,6 +335,7 @@ impl Core {
         if refresh_disk {
             self.scan_disk(true)?;
         }
+        self.refresh_update_catalog()?;
         self.library();
         self.cards();
         if self.pages.showing_game_input() {
@@ -390,15 +391,18 @@ impl Core {
                 ..Default::default()
             });
         }
-        if let Some(status) = self.updater.system_status() {
-            list.push(Card {
-                id: updater::SYSTEM.into(),
-                title: "Armada 系统更新".into(),
-                subtitle: status,
-                ..Default::default()
-            });
-        }
         list.extend(self.management_cards());
+        if let Some(work) = self.updater.work_card() {
+            if let Some(live) = list
+                .iter_mut()
+                .find(|card| self.management.role(&card.id) == Some(pages::UPDATES))
+            {
+                // The close action still targets only this live UI instance.
+                live.subtitle = format!("Armada · {}", work.subtitle);
+            } else {
+                list.push(work);
+            }
+        }
         list.extend(self.workflow.cards().into_iter().filter_map(|mut card| {
             if self.imports.hidden(&card.id) {
                 return None;
@@ -1617,10 +1621,10 @@ impl Core {
         if steam_refresh {
             self.refresh_steam_details()?;
             if matches!(
-                self.pages.view(Role::Home),
+                self.pages.view(pages::UPDATES),
                 Some(View::Updates(updater::Screen::Hub | updater::Screen::Steam))
             ) {
-                self.render_page(Role::Home)?;
+                self.render_page(pages::UPDATES)?;
             }
         }
         Ok(())

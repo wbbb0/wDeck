@@ -134,6 +134,10 @@ impl Pages {
 impl Core {
     pub(crate) fn enter_management_page(&mut self, role: Role, view: View) -> Result<()> {
         ensure!(role.is_management(), "management role required");
+        if let View::UpdateTarget(target) = view {
+            ensure!(role == UPDATES, "wrong update target host");
+            return self.enter_updates(target);
+        }
         if role != SETTINGS {
             return self.push(role, view);
         }

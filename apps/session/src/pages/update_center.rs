@@ -1,6 +1,6 @@
 //! Update center. Rows carry view-scoped requests, never executable paths.
 use super::*;
-use crate::updater::{Progress, Proposal, Reboot, Request, Schedule, Screen};
+use crate::updater::{Destination, Progress, Proposal, Reboot, Request, Schedule, Screen};
 use wdeck_device::armada::Action;
 use wdeck_launcher::steam_update::Phase;
 
@@ -111,6 +111,115 @@ fn prompt(p: &Proposal) -> Page {
     }
 }
 impl Core {
+    pub(super) fn probe_update_screen(&mut self, screen: &Screen) {
+        if matches!(screen, Screen::Hub | Screen::Frontend) {
+            self.updater.frontend.request(Request::Local);
+        }
+        if matches!(screen, Screen::Hub | Screen::Armada) {
+            self.updater.os_probe(Request::Local);
+        }
+        if matches!(screen, Screen::Hub | Screen::Steam) {
+            self.updater.client_probe(&self.paths.home, Request::Local);
+        }
+    }
+
+    /// Resolve the request only once the singleton owns its new focus epoch.
+    /// A link may replace a previous link, never the user's ordinary path or
+    /// a pending confirmation. No navigation action owns the underlying job.
+    pub(super) fn enter_updates(&mut self, target: Destination) -> Result<()> {
+        let current = self.pages.view(UPDATES);
+        let target = match target {
+            Destination::Runner { install, position, .. }
+                if !self.games.iter().any(|game| {
+                    game.install.id == install
+                        && !game.hidden
+                        && game.install.position_version == position
+                        && self.runner_readiness(game).is_some()
+                }) =>
+            {
+                self.inform("游戏资料已变化，请重新选择");
+                Destination::Resume
+            }
+            _ if !self.updater.current_target(target) => {
+                self.inform("该更新任务已结束");
+                Destination::Resume
+            }
+            _ => target,
+        };
+        if current.is_some() && target == Destination::Resume {
+            self.replay(UPDATES);
+            return Ok(());
+        }
+        if matches!(
+            current,
+            Some(View::Updates(
+                Screen::Confirm(_)
+                    | Screen::RestartSteam
+                    | Screen::Reboot(_)
+                    | Screen::PrepareFrontend(_)
+                    | Screen::BananaInstall(_)
+                    | Screen::BananaPrepare(_)
+            ))
+        ) {
+            self.inform("请先完成当前更新确认");
+            self.replay(UPDATES);
+            return Ok(());
+        }
+        let screen = match target {
+            Destination::Resume => Screen::Hub,
+            Destination::Armada | Destination::Work(_) => Screen::Armada,
+            Destination::Steam => Screen::Steam,
+            Destination::Frontend => Screen::Frontend,
+            Destination::Banana => {
+                if matches!(current, Some(View::Updates(Screen::Banana(..)))) {
+                    self.replay(UPDATES);
+                    return Ok(());
+                }
+                Screen::Banana(None, uuid::Uuid::new_v4())
+            }
+            Destination::Runner { install, .. } => {
+                Screen::Banana(Some(install), uuid::Uuid::new_v4())
+            }
+        };
+        if current == Some(View::Updates(screen.clone())) {
+            self.replay(UPDATES);
+            return Ok(());
+        }
+        if screen != Screen::Hub {
+            if current.is_none() {
+                self.probe_update_screen(&Screen::Hub);
+            }
+            let stack = self.pages.stacks.entry(UPDATES).or_default();
+            if let Some(index) = self.pages.update_link.take() {
+                stack.truncate(index);
+            }
+            if stack.is_empty() {
+                stack.push(View::Updates(Screen::Hub));
+            }
+            if !matches!(stack.last(), Some(View::Updates(s)) if s == &screen) {
+                self.pages.update_link = Some(stack.len());
+            }
+        }
+        self.push(UPDATES, View::Updates(screen.clone()))?;
+        if let (
+            Destination::Runner {
+                install,
+                readiness: RunnerReadiness::Prepare,
+                play,
+                ..
+            },
+            Screen::Banana(_, view),
+        ) = (target, screen)
+        {
+            if let Ok(game) = self.game(&install.to_string()) {
+                if game.available {
+                    self.confirm_banana(&game, view, play)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn armada_summary(&self) -> String {
         let u = &self.updater;
         if u.active() {
@@ -714,7 +823,7 @@ impl Core {
         key: &str,
         value: &str,
     ) -> Result<()> {
-        if r != Role::Home {
+        if r != UPDATES {
             return Ok(());
         }
         if !self.updater.armada_supported()
@@ -734,7 +843,9 @@ impl Core {
             (Screen::Banana(..), "banana.advanced") => {
                 return self.push(r, View::Updates(Screen::BananaAdvanced))
             }
-            (Screen::BananaAdvanced, "banana.proxy") => return self.push(r, View::Proxy),
+            (Screen::BananaAdvanced, "banana.proxy") | (Screen::Preferences, "proxy") => {
+                return self.open_management(ManagementKind::Settings, None, Some(View::Proxy))
+            }
             (Screen::Banana(..), "online") => self.updater.banana.check(false),
             (Screen::Banana(..), "banana.cancel") => self.updater.banana.cancel(),
             (Screen::Hub | Screen::Banana(..), "banana.install")
@@ -745,8 +856,12 @@ impl Core {
                 return self.push(r, View::Updates(Screen::BananaInstall(Box::new(proposal))));
             }
             (Screen::Banana(Some(id), view), "banana.prepare") => {
-                let g = self.game(&id.to_string())?;
-                return self.confirm_banana(&g, *view, false);
+                if let Ok(g) = self.game(&id.to_string()) {
+                    if g.available && !g.hidden {
+                        return self.confirm_banana(&g, *view, false);
+                    }
+                }
+                return self.render_page(r);
             }
             (Screen::BananaInstall(_) | Screen::BananaPrepare(_), "yes") => {
                 if self.updater.frontend.writing()
@@ -809,7 +924,6 @@ impl Core {
             (Screen::Advanced, "updates.games") => return self.push(r, View::Runtimes(0)),
             (Screen::Advanced, "updates.diagnostics") => return self.push(r, View::Diagnostics),
             (Screen::Advanced, "updates.check") => self.scan_runtimes(),
-            (Screen::Preferences, "proxy") => return self.push(r, View::Proxy),
             (Screen::Preferences, _) => self.updater.option(&self.db, key, value)?,
             (Screen::Frontend, "online") => self.updater.frontend.request(Request::Check),
             (Screen::Hub | Screen::Armada | Screen::Steam, "online") => {

@@ -2904,6 +2904,10 @@ def exercise_wireless(app, out, tmp, role="shell"):
         menu = dict(page,id=active["key"]+".actions",style="Menu",revision=42,title="Studio 5G",
                     note="WPA3 个人 · 信号 88% · 02:00:12:34:56:78",fields=[disconnect,forget,cancel])
         show(menu,"wifi-menu")
+        if role == "shell":
+            # The hidden Back prompt leaves blank space owned by the menu.
+            xd("mousemove", 65, 685, "click", 1)
+            fence()
         trigger(42,forget,"down","a")
         confirm = dict(page,id="device.confirm",style="Confirm",revision=43,title="忘记网络",
                        note="删除「Studio 5G」的已保存配置？再次连接可能需要输入密码。",

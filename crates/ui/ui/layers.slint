@@ -97,8 +97,9 @@ export component Sidebar inherits Rectangle {
     callback outside();
     callback dismiss();
     clip:true;
-    // Blank space inside the sidebar (including an empty footer) is inert.
-    TouchArea {x:0px;width:max(0px,panel.x);clicked=>{root.dismiss();}}
+    // The outside target belongs to the live sidebar, never to blank space
+    // in the panel or in a menu's full-width footer above it.
+    TouchArea {x:0px;width:max(0px,panel.x);enabled:panel.interactive;clicked=>{root.dismiss();}}
     panel:=Rectangle {
         width:Palette.sidebar-content + Palette.sidebar-rail;
         x:root.width - root.progress*self.width;

@@ -432,6 +432,7 @@ impl Core {
     // The service itself owns the busy state until its result has been consumed.
     pub(crate) fn admit_task(&mut self) -> bool {
         self.control.leaving.is_none()
+            && self.control.power_exit.is_none()
             && !self.switching.exclusive()
             && !self.done
             && self.monitor.seat.accepts_input()
@@ -444,6 +445,7 @@ impl Core {
     }
     pub(crate) fn busy_except_frontend(&self) -> bool {
         self.switching.exclusive()
+            || self.control.power_exit.is_some()
             || !self.tasks.groups.is_empty()
             || !self.pending_backups.is_empty()
             || self.update_conflict()
@@ -497,14 +499,23 @@ impl Core {
             ])
     }
 
-    fn power_blocked(&self, key: &str) -> bool {
+    pub(super) fn power_blocked(&self, key: &str) -> bool {
+        if matches!(key, "off" | "restart") {
+            return self.power_blocker().is_some() || !self.pending_backups.is_empty();
+        }
         self.switching.exclusive()
             || self.updater.frontend.writing()
             || (key != "sleep" && self.busy_except_frontend())
     }
     pub(super) fn confirm_page(&self, key: &str) -> Page {
         let blocked = self.power_blocked(key);
-        let message = if blocked {
+        let message = if matches!(key, "off" | "restart") {
+            if blocked {
+                self.power_blocker().unwrap_or("请等待存档备份完成").into()
+            } else {
+                "将先请求应用正常退出。若有应用无法退出或有未保存的内容，会再次询问。".into()
+            }
+        } else if blocked {
             let items = self
                 .card_list()
                 .into_iter()
@@ -948,6 +959,9 @@ impl Core {
             (View::Power, k) if k.starts_with("stop:") => {
                 return self.confirm_background_exit(r, &k[5..])
             }
+            (View::Power, "off" | "restart") if r == Role::Shell => {
+                return self.confirm_sidebar_power(key)
+            }
             (View::Power, _) => return self.push(r, View::Confirm(key.into())),
             (View::QuickDisconnect { control, adapter }, "yes") => {
                 self.pop(r)?;
@@ -1098,6 +1112,9 @@ impl Core {
         ) else {
             return Ok(());
         };
+        if matches!(action, SystemAction::Shutdown | SystemAction::Restart) {
+            return self.begin_power_exit(role, action, seat);
+        }
         if !self
             .control
             .request_exit(role, action, seat, |work| self.workers.queue(work))
@@ -1336,6 +1353,7 @@ mod tests {
         clear(&mut core)?;
         core.network.forget_ui(Role::Files);
         assert!(core.network.writing() && core.busy() && !core.frontend_available());
+        assert!(core.power_blocked("off") && core.power_blocked("restart"));
         core.execute(Role::Home, "return")?;
         assert!(!core.done && core.control.leaving.is_none());
         let report = core.network.rx.recv_timeout(Duration::from_secs(3))?;

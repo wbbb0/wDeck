@@ -415,6 +415,10 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
         .iter()
         .any(|c| c.id == work.id && c.close.is_none()));
     core.open_updates(core.updater.work_target(&work.id).unwrap())?;
+    // present_actor skips process startup. A live client generation is
+    // required to exercise the asynchronous power authorization below.
+    core.ui
+        .start(&core.paths.bin, UPDATES, &core.theme, &core.status)?;
     let reopened = present_updates(&mut core)?;
     assert_ne!(reopened, live);
     assert_eq!(
@@ -458,6 +462,28 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
         page(&core).field("armada.reboot").unwrap().detail,
         "重启后使用 版本 C"
     );
+    press(&mut core, "armada.reboot")?;
+    // Losing the original deployment during the asynchronous preflight
+    // revokes it even if the Updates app stays focused.
+    let (sender, requests) = crossbeam_channel::unbounded();
+    core.run.requests = sender;
+    let system = core.workers.fixture_chassis();
+    core.managed = true;
+    core.monitor.sequence = 1;
+    press(&mut core, "yes")?;
+    let run::Start::SwitchProbe {
+        permit: Some(permit),
+        ..
+    } = requests.try_recv()?
+    else {
+        anyhow::bail!("missing power preflight")
+    };
+    assert!(permit.current() && core.control.power_exit.is_some());
+    core.updater.system.local.as_mut().unwrap().pending = Some("版本 D".into());
+    core.revoke_stale_power()?;
+    assert!(!permit.current() && core.control.power_exit.is_none() && system.is_empty());
+    assert!(page(&core).field("yes").is_none());
+    press(&mut core, "cancel")?;
     press(&mut core, "armada.reboot")?;
     // Project the already authorized exit without queuing a real power action.
     core.show_exit_wait(UPDATES, "restart");

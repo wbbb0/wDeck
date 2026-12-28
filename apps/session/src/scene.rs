@@ -798,6 +798,28 @@ impl Core {
         }
         .filter(|base| self.focus.closing != Some(base.window))
     }
+    // A game or desktop window must not be the surface holding up the
+    // shutdown dialog. Move the sidebar over Home before granting the first
+    // confirmation. Preserve its host, including a nested switcher.
+    pub(super) fn confirm_sidebar_power(&mut self, key: &str) -> Result<()> {
+        if let Some(mut scene) = self
+            .focus
+            .current
+            .clone()
+            .filter(|s| s.base.role.is_none() && s.owner().role == Some(Role::Shell))
+        {
+            let Some(home) = self.home_target() else {
+                self.inform("主页尚未就绪，请稍后重试");
+                return Ok(());
+            };
+            scene.base = home;
+            self.request_focus(scene)?;
+            self.control.power_confirm = Some((self.focus.epoch, key.into()));
+            return Ok(());
+        }
+        self.push(Role::Shell, pages::View::Confirm(key.into()))
+    }
+
     pub(super) fn home_under_switcher(&mut self) -> Result<()> {
         if self.window_for(Role::Home).is_none() {
             return self.wait_for(Role::Home, "home", false);
@@ -1906,7 +1928,14 @@ impl Core {
                     self.cards();
                     self.sample_memory(true);
                 }
-                if std::mem::take(&mut self.control.power_menu) {
+                if let Some((_, key)) =
+                    self.control.power_confirm.take().filter(|(epoch, _)| {
+                        *epoch == generation && s.base.role == Some(Role::Home)
+                    })
+                {
+                    self.open(Role::Shell, Route::Power)?;
+                    self.push(Role::Shell, pages::View::Confirm(key))?;
+                } else if std::mem::take(&mut self.control.power_menu) {
                     self.open(Role::Shell, Route::Power)?;
                 }
             }

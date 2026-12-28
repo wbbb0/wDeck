@@ -159,6 +159,7 @@ fn isolated_game_wizard() -> Result<()> {
     present_actor(&mut core, GAME)?;
     core.patch_focus_changed()?;
     settle(&mut core)?;
+    core.assert_power_draft("游戏补丁");
     let i = row(&core, "主目录");
     act(&mut core, PatchAction::Open(i))?;
     let i = row(&core, "patch");
@@ -186,6 +187,7 @@ fn isolated_game_wizard() -> Result<()> {
     assert_eq!(shown(&core).id, "patch.preview");
     let first = click(&mut core, "patch.target")?;
     settle(&mut core)?;
+    core.assert_power_draft("游戏补丁");
     let i = row(&core, "Content");
     fs::create_dir(game.join("Another"))?;
     act(&mut core, PatchAction::Select(i))?;
@@ -204,6 +206,7 @@ fn isolated_game_wizard() -> Result<()> {
         .running(record.install.id)
         .context("missing install job")?;
     assert!(core.patch_reserves(&record) && core.busy());
+    assert!(core.power_blocker().is_some());
     core.field(GAME, approved, "patch.install", String::new())?;
     assert_eq!(core.patch_jobs.running(record.install.id), Some(job));
     core.game_action(&id, GameAction::Play)?;

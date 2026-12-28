@@ -403,6 +403,8 @@ struct Controls {
     keyboard: osk::Keyboard,
     double_home: bool,
     power_menu: bool,
+    power_exit: Option<pages::power::Exit>,
+    power_confirm: Option<(u64, String)>,
     startup: startup::Startup,
     leaving: Option<Role>,
     transition: Option<(Role, workers::SystemAction, scene::PowerSeat)>,
@@ -767,6 +769,7 @@ impl Core {
         self.refresh_warnings()?;
         self.update_tick()?;
         self.switch_tick()?;
+        self.power_tick()?;
         self.keyboard_tick()?;
         self.sample_memory(false);
         self.refresh_focus_guard()?;
@@ -889,6 +892,17 @@ impl Core {
                 self.reject_core_exit()?;
                 continue;
             }
+            if matches!(
+                action,
+                workers::SystemAction::Shutdown | workers::SystemAction::Restart
+            ) {
+                if seat.current() && self.may_finish_power(role, action) && seat.still_active() {
+                    return Ok(Some(action));
+                }
+                self.done = false;
+                self.reject_power("会话或任务状态已变化，已取消电源操作")?;
+                continue;
+            }
             if self.may_finish_exit(&seat) && seat.still_active() {
                 return Ok(Some(action));
             }
@@ -1008,6 +1022,7 @@ impl Core {
                 self.sync_native()?;
             }
             self.revoke_stale_switch()?;
+            self.revoke_stale_power()?;
             self.retire_stale_hud();
             self.track_playtime();
         }

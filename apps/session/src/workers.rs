@@ -222,6 +222,13 @@ pub struct Workers {
     main_thread: Option<thread::JoinHandle<()>>,
 }
 impl Workers {
+    #[cfg(test)]
+    pub(super) fn fixture_chassis(&mut self) -> Receiver<Work> {
+        let (tx, rx) = bounded(8);
+        self.chassis = tx;
+        rx
+    }
+
     pub fn new(paths: &Paths, seat: Option<String>) -> Self {
         let (tx, rx) = bounded(100);
         let directories = directory::DirectoryWorkers::new(paths.home.clone(), tx.clone());

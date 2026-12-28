@@ -12,6 +12,9 @@ mod notice_feed;
 mod observation_tests;
 #[cfg(test)]
 mod patch_tests;
+pub(crate) mod power;
+#[cfg(test)]
+mod power_tests;
 pub(crate) mod proxy;
 mod quick_layout;
 mod settings_navigation;
@@ -1118,6 +1121,9 @@ impl Core {
         Ok(())
     }
     pub(super) fn back(&mut self, role: Role) -> Result<()> {
+        if self.cancel_power(role) {
+            return self.pop_back(role);
+        }
         match self.pages.view(role) {
             Some(View::Updates(updater::Screen::SwitchCore)) if role == UPDATES => {
                 self.dismiss_core_switch()
@@ -1265,6 +1271,10 @@ impl Core {
             let expired = Page::new("game.expired", "此游戏已不可用")
                 .fields([Field::new("back", "返回").cancel()]);
             self.present(r, view, expired);
+            return Ok(());
+        }
+        if let Some(page) = self.power_progress(r, &view) {
+            self.present(r, view, page);
             return Ok(());
         }
         let p = match &view {
@@ -1734,6 +1744,13 @@ impl Core {
         let Some((view, inner)) = self.pages.authorize(r, revision, key, &value) else {
             return Ok(());
         };
+        if self.control.power_exit.is_some() {
+            return match key {
+                "cancel" if self.cancel_power(r) => self.pop_back(r),
+                "power.force" if self.control.leaving.is_none() => self.force_power(r),
+                _ => Ok(()),
+            };
+        }
         if r == GAME && (!self.focus.confirmed || !self.accepts_page_reply(r, self.focus.epoch)) {
             return Ok(());
         }

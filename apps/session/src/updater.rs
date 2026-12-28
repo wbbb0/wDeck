@@ -840,6 +840,7 @@ impl Core {
     pub(super) fn frontend_available(&self) -> bool {
         self.monitor.seat.accepts_input()
             && !self.update_conflict()
+            && self.control.power_exit.is_none()
             && !self.switching.exclusive()
             && self.pending_backups.is_empty()
             && self.launching.is_none()
@@ -1027,7 +1028,10 @@ impl Core {
         }
         self.poll_frontend(&mut render)?;
         render |= self.poll_banana()?;
-        if self.control.leaving.is_none() && !self.switching.exclusive() {
+        if self.control.leaving.is_none()
+            && self.control.power_exit.is_none()
+            && !self.switching.exclusive()
+        {
             self.updater.maintain(&self.paths.home);
         }
         if render

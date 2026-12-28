@@ -256,6 +256,13 @@ impl State {
         }
         None
     }
+    pub(super) fn picker_for(&self, task: &str) -> Option<(u64, u64, u64)> {
+        self.pickers
+            .iter()
+            .find(|(_, step)| step.task == task)
+            .map(|(&(epoch, browser), step)| (epoch, browser, step.revision))
+    }
+
     pub(super) fn blocks_switch(&self) -> bool {
         !self.pending.is_empty() || !self.pickers.is_empty()
     }

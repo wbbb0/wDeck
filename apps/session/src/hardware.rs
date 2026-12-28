@@ -291,6 +291,10 @@ impl Core {
         if lid && wdeck_launcher::gamescope_x86() {
             return Ok(());
         }
+        if self.control.power_exit.is_some() {
+            self.inform("正在准备关机或重启，暂时无法休眠");
+            return Ok(());
+        }
         if self.switching.exclusive() || self.run.steam_starting || self.updater.prevent_sleep() {
             self.inform("正在更新，暂时无法休眠");
             return Ok(());

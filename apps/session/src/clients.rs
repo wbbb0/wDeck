@@ -308,6 +308,11 @@ impl Clients {
         self.retiring
             .retain(|_, c| !c.reaped || windows.iter().any(|w| excludes(c.process, c.window, w)));
     }
+    #[cfg(test)]
+    pub(super) fn fixture_window(&mut self, role: Role, window: u32) {
+        assert!(self.online(role, window));
+        self.active.get_mut(&role).unwrap().bound = true;
+    }
     pub fn online(&mut self, role: Role, window: u32) -> bool {
         if window <= 1
             || role != Role::Bottom

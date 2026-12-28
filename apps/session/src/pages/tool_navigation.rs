@@ -357,6 +357,36 @@ impl Pages {
             .is_some_and(|b| b.role == role && b.top() == Some(view))
     }
 
+    /// A temporary patch step must never displace an unrelated transaction,
+    /// confirmation or editor. Ordinary detail and settings stacks survive.
+    pub(crate) fn accepts_patch(&self, task: &str) -> bool {
+        self.tools.tasks.get(task).is_none_or(|b| {
+            b.role == GAME
+                && b.steps
+                    .iter()
+                    .all(|s| matches!(s.view, View::Game(_) | View::Details(_)))
+        })
+    }
+
+    /// Called only after the exact caller has presented. Return whether the
+    /// instance had no other work and can be retired instead of popping root.
+    pub(crate) fn finish_patch_step(&mut self, task: &str, view: &View) -> Option<bool> {
+        if !self.tool_top(GAME, task, view) {
+            return None;
+        }
+        if self.management_task(GAME) == Some(task) {
+            self.permits.remove(&GAME);
+        }
+        let tool = self.tools.tasks.get_mut(task)?;
+        tool.back = None;
+        if tool.steps.len() == 1 {
+            return Some(true);
+        }
+        tool.steps.pop();
+        tool.movement = Some(SettingsMove::Back);
+        Some(false)
+    }
+
     pub(super) fn view_ref(&self, role: Role) -> Option<&View> {
         match self.tool(role) {
             Some(tool) => tool.top(),

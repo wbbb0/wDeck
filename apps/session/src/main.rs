@@ -36,6 +36,7 @@ mod overlay;
 mod pages;
 mod patch_jobs;
 mod patch_picker;
+mod patches;
 mod pause;
 mod playtime;
 mod previews;
@@ -448,6 +449,7 @@ struct Core {
     archives: wdeck_archive_ui::Archives,
     files_tasks: file_tasks::FileTasks,
     pub(crate) patch_jobs: patch_jobs::Jobs,
+    patches: patches::Patches,
     transfers: library_transfer::Transfers,
     steam_list: steam_list::State,
     disk: disk::State,
@@ -623,6 +625,7 @@ impl Core {
             network,
             archives,
             files_tasks,
+            patches: Default::default(),
             transfers,
             disk: disk::State::default(),
             layouts: wdeck_layouts::Layouts::new(false)

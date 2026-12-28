@@ -104,6 +104,10 @@ const LOCALES: &[(&str, &str)] = &[
 
 impl Core {
     pub(crate) fn open_game_view(&mut self, install: uuid::Uuid, view: View) -> Result<()> {
+        if !matches!(view, View::Patch(..)) && self.patches.has_draft(install) {
+            self.inform("请先完成或退出此游戏的补丁向导");
+            return Ok(());
+        }
         if !self
             .games
             .iter()
@@ -119,6 +123,11 @@ impl Core {
     // belongs to the window, independently of the strings in those controls.
     pub(super) fn game_view_live(&self, role: Role, view: &View) -> bool {
         let install = match view {
+            View::Patch(install, request) => {
+                return role == GAME
+                    && self.management_install(role) == Some(*install)
+                    && self.patches.matches(*install, *request);
+            }
             View::Game(id) | View::Details(id) | View::Remove(id) => uuid::Uuid::parse_str(id).ok(),
             View::SteamInstall {
                 id,
@@ -156,14 +165,23 @@ impl Core {
         let Some(permit) = self.pages.permits.get(&GAME) else {
             return false;
         };
-        matches!(key, "args" | "cwd" | "java")
-            && matches!(permit.view, View::Game(_))
+        let password = key == "patch.password"
+            && matches!(permit.view, View::Patch(..))
+            && self.focus.page_receiver(self.focus.epoch, GAME) == Some(GAME);
+        (password
+            || (matches!(key, "args" | "cwd" | "java") && matches!(permit.view, View::Game(_))))
             && self.pages.view(GAME).as_ref() == Some(&permit.view)
             && self.game_view_live(GAME, &permit.view)
             && permit.wire.revision == revision
             && permit.wire.field(key).is_some_and(|field| {
-                !field.disabled && matches!(field.control, Control::Text { secret: false, .. })
+                !field.disabled
+                    && matches!(field.control, Control::Text { secret, .. } if secret == password)
             })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn game_permit_for_test(&self) -> &Page {
+        &self.pages.permits[&GAME].wire
     }
 
     pub(super) fn profile_field(&self, preference: Option<Profile>) -> Field {

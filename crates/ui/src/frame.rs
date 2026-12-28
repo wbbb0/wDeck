@@ -79,9 +79,9 @@ impl Gate {
             Command::SettingsEditor { revision, field, token, .. } => {
                 // Activation can publish an old token before the renewed page
                 // arrives. Recompute visibility only for the surviving edit.
-                self.settings_editor = (revision != 0 && token != 0)
-                    .then_some((revision, field, token));
-                None
+                self.settings_editor = (*revision != 0 && *token != 0)
+                    .then(|| (*revision, field.clone(), *token));
+                return None;
             }
             Command::Network(command) => match command.as_ref() {
                 NetworkCommand::Cancel(serial) => {

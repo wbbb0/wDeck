@@ -271,7 +271,7 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         core.present_management(SETTINGS, &task)?;
         assert_eq!(core.pages.view(SETTINGS), Some(wifi));
         let ticket = core.pages.device[&SETTINGS];
-        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false);
+        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false)?;
         let first = &core.pages.permits[&SETTINGS].wire;
         assert_eq!(first.cursor, selected);
         assert_eq!(first.cursor_request, ticket);
@@ -282,7 +282,7 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         // request, even when the same row is still present.
         let refresh = core.pages.next();
         core.pages.device.insert(SETTINGS, refresh);
-        core.device_page(SETTINGS, refresh, Ok(list(selected)), None, false);
+        core.device_page(SETTINGS, refresh, Ok(list(selected)), None, false)?;
         let refreshed = &core.pages.permits[&SETTINGS].wire;
         assert!(refreshed.cursor.is_empty());
         assert_eq!(refreshed.cursor_request, 0);
@@ -307,9 +307,9 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
             SettingsMove::Open,
         )?;
         let next = core.pages.device[&SETTINGS];
-        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false);
+        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false)?;
         assert_eq!(core.pages.device.get(&SETTINGS), Some(&next));
-        core.device_page(SETTINGS, next, Ok(list(other)), None, false);
+        core.device_page(SETTINGS, next, Ok(list(other)), None, false)?;
         assert_eq!(core.pages.view(SETTINGS), Some(origin));
         let restored = &core.pages.permits[&SETTINGS].wire;
         assert!(restored.field(other).is_none());

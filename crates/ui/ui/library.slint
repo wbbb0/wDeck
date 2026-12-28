@@ -225,8 +225,11 @@ export component Library inherits Rectangle {
     pure function card-x(index: int, featured: bool) -> length {
         return self.side + (featured ? index : mod(index,max(1,self.columns)))*self.pitch;
     }
-    pure function card-y(index: int, featured: bool) -> length {
-        return featured ? 8*Palette.u : 5*Palette.u + floor(index/max(1,self.columns))*self.line;
+    private property <float> grid-inset: 69;
+    // Combine logical insets before scaling so the outline and its viewport
+    // keep their original subpixel alignment on fractional display scales.
+    pure function card-y(index: int, featured: bool, inset: float) -> length {
+        return featured ? 8*Palette.u : (inset + 5)*Palette.u + floor(index/max(1,self.columns))*self.line;
     }
     public pure function entry(index: int, featured: bool, settled: bool) -> EntryBounds {
         let offset-x = settled ? self.pitch*self.shift : featured-view.offset-x;
@@ -234,8 +237,8 @@ export component Library inherits Rectangle {
         let displacement = settled ? self.travel*self.displacement : self.y-offset;
         let grid-top = (self.have-featured ? self.travel - displacement : 0px) + grid-view.y;
         let x = self.card-x(index,featured) - (featured ? offset-x : 0px);
-        let y = featured ? featured-view.y + self.card-y(index,true) - displacement
-            : grid-top + self.card-y(index,false) - offset-y;
+        let y = featured ? featured-view.y + self.card-y(index,true,0) - displacement
+            : grid-top + self.card-y(index,false,0) - offset-y;
         return { x:x, y:y, width:self.tw, height:self.th,
             visible:y>=max(0px,featured ? 0px : grid-top) && y+self.th<=self.height };
     }
@@ -271,7 +274,7 @@ export component Library inherits Rectangle {
             left:root.pitch*root.shift;direct:root.dragging || !root.visible;
             for item in root.featured : Tile {
                 x:root.card-x(item.index,true);
-                y:root.card-y(item.index,true);width:root.tw;height:root.th;data:item;
+                y:root.card-y(item.index,true,0);width:root.tw;height:root.th;data:item;
                 visible:root.featured-launch-source=="" || item.id!=root.featured-launch-source;
             }
 
@@ -279,10 +282,10 @@ export component Library inherits Rectangle {
     }
     all:=Rectangle {
         y:root.have-featured ? root.travel - root.y-offset : 0px; height:root.height; width:root.width;clip:true;
-        grid-view:=ScrollViewport {y:69*Palette.u;width:parent.width;height:parent.height - self.y;top:root.line*root.scroll;direct:root.dragging || !root.visible;
+        grid-view:=ScrollViewport {y:root.grid-inset*Palette.u;width:parent.width;height:parent.height - self.y;top:root.line*root.scroll;direct:root.dragging || !root.visible;
             for item in root.grid : Tile {
                 x:root.card-x(item.index,false);
-                y:root.card-y(item.index,false);
+                y:root.card-y(item.index,false,0);
                 width:root.tw; height:root.th;
                 data:item;
                 visible:root.grid-launch-source=="" || item.id!=root.grid-launch-source;
@@ -320,8 +323,8 @@ export component Library inherits Rectangle {
             property <int> card-index: root.top ? root.featured-index : root.current;
             direct:root.dragging || root.focus-direct || root.y-offset!=root.travel*root.displacement;
             x:(on-hero ? hero-x + featured-view.offset-x : root.card-x(card-index,root.top)) - 4*Palette.u;
-            y:(on-hero ? stage.play-y : (root.top ? featured-view.y : grid-view.y)
-                + root.card-y(card-index,root.top)) - 4*Palette.u;
+            y:(on-hero ? stage.play-y : (root.top ? featured-view.y : 0px)
+                + root.card-y(card-index,root.top,root.grid-inset)) - 4*Palette.u;
             width:(on-hero ? hero-width : root.tw) + 8*Palette.u;
             height:(on-hero ? stage.play-height : root.th) + 8*Palette.u;
             radius:on-hero ? self.height/2 : 15*Palette.u;

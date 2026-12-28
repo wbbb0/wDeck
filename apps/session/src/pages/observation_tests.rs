@@ -12,15 +12,7 @@ fn sidebar_actor_retires_observation_before_focus_handoff_without_losing_the_dra
     let (updates, _clients) = crossbeam_channel::unbounded();
     let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
     let host = LAYOUTS;
-    let base = Target::ui(host, 1, "app:layouts".into());
-    core.focus.current = Some(Scene {
-        base: base.clone(),
-        layer: None,
-    });
-    core.focus.confirmed = true;
-    core.focus.epoch = 7;
-    core.focus.phase = focus::Phase::Idle;
-    core.waiting = None;
+    present_actor(&mut core, Role::Home)?;
     core.input(InputEvent::DeviceAdded(DeviceInfo {
         id: 22,
         name: "Fixture".into(),
@@ -33,18 +25,24 @@ fn sidebar_actor_retires_observation_before_focus_handoff_without_losing_the_dra
         core.field(host, revision, key, value.into())
     };
     let device = "layout.device.22";
-    core.enter_management_page(host, View::Layout(None))?;
+    core.open(Role::Home, Route::Layouts)?;
+    let task = present_actor(&mut core, host)?;
+    assert_eq!(core.pages.management_task(host), Some(task.as_str()));
+    let base = core.focus.active().context("committed Layouts target")?;
     press(&mut core, "layout.devices", "")?;
     press(&mut core, device, "")?;
     assert!(core.layouts.observing_device());
     assert!(core.focus.banner(2, true).is_some());
-    assert_eq!(core.focus.ack_banner(core.focus.compositor, 1), Some(true));
+    assert_eq!(
+        core.focus.ack_banner(core.focus.compositor, base.window),
+        Some(true)
+    );
     assert!(core.layout_observation_allowed());
     press(&mut core, "layout.test.axis.LeftX", "")?;
     assert_eq!(core.pages.permits[&host].wire.id, "layout.calibration");
     let stale = core.pages.permits[&host].wire.revision;
     let side = Scene {
-        base: base.clone(),
+        base,
         layer: Some(Layer::new(Role::Shell, 2, false)),
     };
     core.request_focus(side)?;
@@ -53,12 +51,8 @@ fn sidebar_actor_retires_observation_before_focus_handoff_without_losing_the_dra
     core.field(host, stale, "layout.cal.neutral", String::new())?;
     core.map()?;
     assert_eq!(core.pages.view(host), Some(View::Layout(None)));
-    // Complete a return to Layouts without waiting for a real compositor.
-    core.focus.current = Some(Scene { base, layer: None });
-    core.focus.target = None;
-    core.focus.phase = focus::Phase::Idle;
-    core.focus.confirmed = true;
-    core.render_page(host)?;
+    core.go(&task)?;
+    assert_eq!(present_actor(&mut core, host)?, task);
     assert_eq!(core.pages.permits[&host].wire.id, "layout.devices");
     assert!(!core.layouts.observing_device());
     press(&mut core, device, "")?;
@@ -93,9 +87,11 @@ fn sidebar_actor_retires_observation_before_focus_handoff_without_losing_the_dra
         .is_none());
     assert!(core.layouts.retained_page(None, true).is_none());
     assert_eq!(editor.id, "layout.editor");
-    core.enter_management_page(host, View::Sensitivity)?;
+    core.open_management(ManagementKind::Layouts, None, Some(View::Sensitivity))?;
+    assert_eq!(present_actor(&mut core, host)?, task);
     assert_eq!(core.pages.permits[&host].wire.id, "layout.speed");
-    core.enter_management_page(host, View::Layout(None))?;
+    core.open_layout(None)?;
+    assert_eq!(present_actor(&mut core, host)?, task);
     assert_eq!(core.pages.permits[&host].wire.fields, editor.fields);
     press(&mut core, "layout.save", "")?;
     assert_eq!(
@@ -117,60 +113,52 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
     let game = super::disk_tests::publish(&mut core)?;
     let id = game.id();
-    let home = Target::ui(Role::Home, 1, "home".into());
-    let confirm = |core: &mut Core, base: Target| {
-        core.focus.current = Some(Scene { base, layer: None });
-        core.focus.confirmed = true;
-        core.focus.target = None;
-        core.focus.phase = focus::Phase::Idle;
-        core.waiting = None;
+    let activate = |core: &mut Core| {
+        let scene = core.focus.current.clone().context("committed application")?;
+        core.activated(scene)
     };
-    confirm(&mut core, home.clone());
+    present_actor(&mut core, Role::Home)?;
+    let home = core.focus.current.clone().context("startup Home")?;
     core.open(Role::Home, Route::Layouts)?;
-    let (role, task, ..) = core.waiting.clone().context("missing cold Layouts entry")?;
-    assert_eq!(role, LAYOUTS);
     assert!(core.pages.view(Role::Home).is_none());
-    let host = Target::ui(role, 2, task.clone());
-    confirm(&mut core, host.clone());
-    core.present_management(role, &task)?;
+    let role = LAYOUTS;
+    let task = present_actor(&mut core, role)?;
+    assert_eq!(core.pages.management_task(role), Some(task.as_str()));
     let global = core.pages.permits[&role].wire.revision;
     core.field(role, global, "layout.temporary_edit", String::new())?;
     let draft = core.pages.permits[&role].wire.clone();
     assert_eq!(draft.id, "layout.editor");
-    confirm(&mut core, home.clone());
+    core.go("home")?;
+    present_actor(&mut core, Role::Home)?;
     core.game_action(&id, GameAction::Profile)?;
-    confirm(&mut core, host.clone());
-    core.present_management(role, &task)?;
+    assert_eq!(present_actor(&mut core, role)?, task);
     assert_eq!(core.pages.view(role), Some(View::Layout(Some(id.clone()))));
     assert_eq!(core.management_cards().count(), 1);
     core.field(role, draft.revision, "layout.save", String::new())?;
     assert_eq!(core.pages.permits[&role].wire.id, "layout.main");
-    confirm(&mut core, home.clone());
+    core.go("home")?;
+    present_actor(&mut core, Role::Home)?;
     assert!(core.open_launch_layout(game.install.id, uuid::Uuid::new_v4()).is_err());
     core.game_action(&id, GameAction::Play)?;
     let intent = core.monitor.launch_intent.as_ref().context("planned Play")?.id;
     let cold_epoch = core.focus.epoch;
     core.open_launch_layout(game.install.id, intent)?;
     assert_eq!(core.focus.epoch, cold_epoch);
-    confirm(&mut core, host.clone());
-    core.present_management(role, &task)?;
+    assert_eq!(present_actor(&mut core, role)?, task);
     let chooser = core.pages.permits[&role].wire.clone();
     assert_eq!(chooser.id, "layout.launch");
-    // Preparing the first frame alone does not authorize the write.
+    // Committing the page alone does not arm the launch. The matching
+    // foreground activation must still accept this exact task and epoch.
     core.field(role, chooser.revision, "layout.launch", String::new())?;
     assert!(core.layouts.needs_choice(&core.db, &id)?);
-    core.activated(Scene { base: host.clone(), layer: None })?;
+    activate(&mut core)?;
     core.open_launch_layout(game.install.id, intent)?;
     assert_eq!(core.pages.permits[&role].wire.revision, chooser.revision);
-    core.request_focus(Scene {
-        base: home.clone(),
-        layer: None,
-    })?;
+    core.request_focus(home)?;
     assert!(core.monitor.launch_intent.is_none());
-    confirm(&mut core, home.clone());
+    // Even reversing the handoff before Home commits must not revive Play.
     core.go(&task)?;
-    confirm(&mut core, host.clone());
-    core.present_management(role, &task)?;
+    assert_eq!(present_actor(&mut core, role)?, task);
     let inactive = &core.pages.permits[&role].wire;
     assert_ne!(inactive.revision, chooser.revision);
     assert!(inactive.field("layout.launch").is_some_and(|f| f.disabled));
@@ -179,13 +167,13 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     assert!(core.layouts.needs_choice(&core.db, &id)?);
     assert!(!core.pending_launch.contains_key(&id));
     assert!(core.monitor.launch_intent.is_none());
-    confirm(&mut core, home.clone());
+    core.go("home")?;
+    present_actor(&mut core, Role::Home)?;
     core.game_action(&id, GameAction::Play)?;
     let next = core.monitor.launch_intent.as_ref().context("new Play")?.id;
     assert_ne!(next, intent);
-    confirm(&mut core, host.clone());
-    core.present_management(role, &task)?;
-    core.activated(Scene { base: host.clone(), layer: None })?;
+    assert_eq!(present_actor(&mut core, role)?, task);
+    activate(&mut core)?;
     let revision = core.pages.permits[&role].wire.revision;
     core.finish_launch_layout(game.install.id, intent, true)?;
     core.field(role, chooser.revision, "layout.launch", String::new())?;
@@ -195,11 +183,10 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     assert!(core.monitor.launch_intent.is_none());
     assert!(core.layouts.needs_choice(&core.db, &id)?);
     assert!(core.waiting.as_ref().is_some_and(|(target, ..)| *target == Role::Home));
-    confirm(&mut core, home.clone());
+    present_actor(&mut core, Role::Home)?;
     core.game_action(&id, GameAction::Play)?;
-    confirm(&mut core, host.clone());
-    core.present_management(role, &task)?;
-    core.activated(Scene { base: host, layer: None })?;
+    assert_eq!(present_actor(&mut core, role)?, task);
+    activate(&mut core)?;
     let confirmed = core.pages.permits[&role].wire.revision;
     assert_ne!(confirmed, revision);
     core.field(role, confirmed, "layout.launch", String::new())?;
@@ -210,16 +197,22 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     assert_eq!(core.monitor.launch_intent.as_ref().map(|call| call.id), Some(resume));
     // A new user request for Home cannot impersonate the pending handoff.
     core.go("home")?;
-    confirm(&mut core, home.clone());
-    core.activated(Scene { base: home, layer: None })?;
+    present_actor(&mut core, Role::Home)?;
+    activate(&mut core)?;
     assert!(core.monitor.launch_intent.is_none());
     assert!(!core.pending_launch.contains_key(&id));
-    core.enter_management_page(role, View::Layout(None))?;
+    core.open(Role::Home, Route::Layouts)?;
+    assert_eq!(present_actor(&mut core, role)?, task);
     let restored = &core.pages.permits[&role].wire;
     assert_eq!(restored.fields, draft.fields);
     assert_ne!(restored.revision, draft.revision);
-    core.forget_page_client(role)?;
-    core.enter_management_page(role, View::Layout(None))?;
+    core.go("home")?;
+    present_actor(&mut core, Role::Home)?;
+    core.lost_management(role)?;
+    assert!(core.management.role(&task).is_none());
+    assert!(core.pages.management_task(role).is_none());
+    core.open(Role::Home, Route::Layouts)?;
+    assert_ne!(present_actor(&mut core, role)?, task);
     assert_eq!(core.pages.permits[&role].wire.id, "layout.main");
     Ok(())
 }

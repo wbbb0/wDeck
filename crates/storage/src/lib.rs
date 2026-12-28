@@ -13,6 +13,7 @@ mod flush;
 mod jobs;
 mod names;
 mod operations;
+pub mod patch;
 mod preview;
 mod protection;
 mod rar;

@@ -3,15 +3,14 @@
 
 use super::{Damage, RecoveryStep};
 use crate::fs::Dir;
-use crate::names::{archive_path, path_key};
+use crate::names::{archive_path, ArchivePaths};
 use crate::tree::check_space;
 use crate::{issue, problem, Issue, Limits, Result, SessionPassword};
 use libc::{c_char, c_int, c_long, c_uint, c_void, wchar_t};
-use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::{mem, ptr, slice};
 
 const DLL_VERSION_MIN: i32 = 8;
@@ -383,53 +382,10 @@ fn password(context: &Context, message: c_uint, first: c_long, second: c_long) -
     Ok(())
 }
 
-struct Item {
-    path: PathBuf,
-    directory: bool,
-    explicit: bool,
-}
-
-fn reserve_path(
-    known: &mut HashMap<String, Item>,
-    path: &Path,
-    directory: bool,
-    limits: Limits,
-) -> Result<()> {
-    let mut parts: Vec<_> = path
-        .ancestors()
-        .filter(|part| !part.as_os_str().is_empty())
-        .collect();
-    parts.reverse();
-    for part in parts {
-        let explicit = part == path;
-        let directory = !explicit || directory;
-        let key = path_key(part, limits.depth)?;
-        if let Some(item) = known.get_mut(&key) {
-            if item.path != part || item.directory != directory || explicit && item.explicit {
-                return Err(problem(Issue::Conflict, "conflicting RAR entry paths"));
-            }
-            item.explicit |= explicit;
-        } else {
-            if known.len() >= limits.entries {
-                return Err(problem(Issue::Limit, "RAR contains too many entries"));
-            }
-            known.insert(
-                key,
-                Item {
-                    path: part.into(),
-                    directory,
-                    explicit,
-                },
-            );
-        }
-    }
-    Ok(())
-}
-
 fn extract(first: &str, context: &mut Context) -> Result<()> {
     let library = Library::open()?;
     let archive = Archive::open(&library, first, context)?;
-    let mut paths = HashMap::new();
+    let mut paths = ArchivePaths::new(context.limits, usize::MAX);
     let mut notices = 0;
     while let Some((header, name)) = archive.header(context)? {
         context.encrypted |= header.flags & 4 != 0;
@@ -460,9 +416,9 @@ fn extract(first: &str, context: &mut Context) -> Result<()> {
             return Err(problem(Issue::Limit, "RAR dictionary exceeds worker limit"));
         }
         let path = archive_path(&name, directory, context.limits.depth)?;
-        reserve_path(&mut paths, &path, directory, context.limits)?;
-        let (parent, name) = context.root.path_parent(&path, true)?;
         let length = (u64::from(header.unpacked_high) << 32) | u64::from(header.unpacked_size);
+        paths.reserve(&path, (!directory).then_some(length))?;
+        let (parent, name) = context.root.path_parent(&path, true)?;
         if directory {
             if length != 0 {
                 return Err(problem(

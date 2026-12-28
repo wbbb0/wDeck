@@ -292,6 +292,7 @@ pub(crate) struct TreeWalk<'a> {
     flush: crate::flush::FlushQueue,
     changes: Option<Changes>,
     user_files: bool,
+    index_budget: Option<(usize, usize)>,
 }
 
 impl<'a> TreeWalk<'a> {
@@ -321,6 +322,7 @@ impl<'a> TreeWalk<'a> {
             flush: Default::default(),
             changes: None,
             user_files: false,
+            index_budget: None,
         }
     }
 
@@ -334,11 +336,16 @@ impl<'a> TreeWalk<'a> {
         walk
     }
 
-    pub(crate) fn finish(mut self) -> Result<Tree> {
-        self.flush.finish()?;
-        self.tree
-            .items
+    pub(crate) fn finish(self) -> Result<Tree> {
+        let mut tree = self.finish_unordered()?;
+        tree.items
             .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        Ok(tree)
+    }
+
+    /// The patch index groups siblings itself instead of sorting by full path.
+    fn finish_unordered(mut self) -> Result<Tree> {
+        self.flush.finish()?;
         self.options.progress_with_total(
             self.phase,
             self.tree.bytes,
@@ -346,6 +353,21 @@ impl<'a> TreeWalk<'a> {
             self.input_bytes,
         );
         Ok(self.tree)
+    }
+
+    /// Watch each directory before reading its entries. A partial watch
+    /// is discarded by visit_dir, so callers can fall back to revalidation.
+    fn scan_watched(&mut self, dir: &Dir) -> Result<Option<Changes>> {
+        if dir.supports_live_stamps() {
+            self.changes = Changes::new().ok();
+        }
+        self.visit_dir(dir, Path::new(""), None)?;
+        Ok(self.changes.take())
+    }
+
+    /// Account for queued siblings too, before retaining a directory listing.
+    pub(crate) fn limit_index_paths(&mut self, bytes: usize) {
+        self.index_budget = Some((self.options.limits.entries, bytes));
     }
 
     fn remaining_items(&self) -> usize {
@@ -361,14 +383,31 @@ impl<'a> TreeWalk<'a> {
         self.cancel.check()?;
         if self.changes.as_mut().is_some_and(|changes| {
             changes
-                .watch_publication(source, path.as_os_str().is_empty())
+                .watch_publication(source, !self.tree.indexed && path.as_os_str().is_empty())
                 .is_err()
         }) {
             self.changes = None;
         }
         let before = Stamp::of(&source.metadata()?);
         let mut seen = HashSet::new();
-        let mut names = source.entries(self.remaining_items())?;
+        let mut names = if let Some((entries, bytes)) = self.index_budget.as_mut() {
+            let mut names = Vec::new();
+            let prefix = path.as_os_str().len() + usize::from(!path.as_os_str().is_empty());
+            for entry in source.read_dir()? {
+                self.cancel.check()?;
+                let name = entry?.file_name();
+                *entries = entries
+                    .checked_sub(1)
+                    .ok_or_else(|| problem(Issue::Limit, "input has too many entries"))?;
+                *bytes = bytes
+                    .checked_sub(prefix + name.len())
+                    .ok_or_else(|| problem(Issue::Limit, "input paths exceed index budget"))?;
+                names.push(name);
+            }
+            names
+        } else {
+            source.entries(self.remaining_items())?
+        };
         if self.options.on_entry.is_some() && destination.is_some() {
             names.sort_by_key(|name| EntryKind::from_name(Path::new(name)).is_none());
         }
@@ -567,7 +606,10 @@ fn user_metadata(source: &File, destination: &File) -> Result<()> {
 }
 
 pub(crate) fn scan_dir(dir: &Dir, limits: Limits, cancel: &Cancellation) -> Result<Tree> {
-    scan_contents(dir, limits, cancel, None).map(|(tree, _)| tree)
+    let options = scan_options(limits, cancel);
+    let mut walk = TreeWalk::new(&options, cancel, WorkPhase::Verify);
+    walk.visit_dir(dir, Path::new(""), None)?;
+    walk.finish()
 }
 
 pub(crate) fn scan_inventory(
@@ -585,30 +627,36 @@ pub(crate) fn scan_for_publication(
     limits: Limits,
     cancel: &Cancellation,
 ) -> Result<(Tree, Option<Changes>)> {
-    let changes = if dir.supports_live_stamps() {
-        Changes::new().ok()
-    } else {
-        None
-    };
-    scan_contents(dir, limits, cancel, changes)
+    let options = scan_options(limits, cancel);
+    let mut walk = TreeWalk::new(&options, cancel, WorkPhase::Verify);
+    let changes = walk.scan_watched(dir)?;
+    Ok((walk.finish()?, changes))
 }
 
-fn scan_contents(
+pub(crate) fn scan_patch_inventory(
     dir: &Dir,
     limits: Limits,
     cancel: &Cancellation,
-    changes: Option<Changes>,
+    path_bytes: usize,
 ) -> Result<(Tree, Option<Changes>)> {
-    let options = WorkOptions {
+    let options = scan_options(limits, cancel);
+    let mut walk = TreeWalk::index(&options, cancel, WorkPhase::Scan);
+    walk.limit_index_paths(path_bytes);
+    let changes = walk.scan_watched(dir)?;
+    let tree = walk.finish_unordered()?;
+    cancel.check()?;
+    if let Some(watch) = &changes {
+        watch.check()?;
+    }
+    Ok((tree, changes))
+}
+
+fn scan_options(limits: Limits, cancel: &Cancellation) -> WorkOptions {
+    WorkOptions {
         limits,
         progress: cancel.progress.clone(),
         ..WorkOptions::default()
-    };
-    let mut walk = TreeWalk::new(&options, cancel, WorkPhase::Verify);
-    walk.changes = changes;
-    walk.visit_dir(dir, Path::new(""), None)?;
-    let changes = walk.changes.take();
-    Ok((walk.finish()?, changes))
+    }
 }
 
 /// In-memory evidence from the current full scan of the private payload.

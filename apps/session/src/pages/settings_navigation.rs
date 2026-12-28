@@ -39,6 +39,11 @@ impl Pages {
         p.settings_navigation = Some(SettingsNavigation { route, movement });
     }
 
+    pub(super) fn projects_shared_settings(&self) -> bool {
+        // Every category carries the other categories' instant previews.
+        matches!(self.view(SETTINGS), Some(View::System(_) | View::Theme))
+    }
+
     pub(crate) fn settings_current(&self, role: Role, view: &View) -> bool {
         role == SETTINGS
             && self
@@ -253,9 +258,10 @@ impl Core {
     }
 
     pub(crate) fn restore_settings_device_view(&mut self) -> Result<()> {
-        if self.pages.view(SETTINGS).is_some()
-            && !self.pages.permits.contains_key(&SETTINGS)
-            && !self.pages.device.contains_key(&SETTINGS)
+        if self.pages.projects_shared_settings()
+            || (self.pages.view(SETTINGS).is_some()
+                && !self.pages.permits.contains_key(&SETTINGS)
+                && !self.pages.device.contains_key(&SETTINGS))
         {
             self.render_page(SETTINGS)?;
         } else if self.pages.pending_settings.is_none() {
@@ -293,6 +299,22 @@ mod tests {
         ] {
             assert_eq!(settings_route(&invalid), None);
         }
+    }
+
+    #[test]
+    fn shared_settings_include_inactive_category_previews_and_skip_editors() {
+        let mut pages = Pages::default();
+        for view in [View::System(SettingsCategory::Appearance),
+            View::System(SettingsCategory::Network), View::Theme] {
+            pages.stacks.insert(SETTINGS, vec![view]);
+            assert!(pages.projects_shared_settings());
+        }
+        for view in [View::Device("wifi".into()), View::Proxy, View::QuickLayout, View::Idle] {
+            pages.stacks.insert(SETTINGS, vec![view]);
+            assert!(!pages.projects_shared_settings());
+        }
+        pages.stacks.remove(&SETTINGS);
+        assert!(!pages.projects_shared_settings());
     }
 
     #[test]

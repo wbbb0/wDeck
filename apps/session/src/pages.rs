@@ -1253,11 +1253,17 @@ impl Core {
         result: Result<Page, String>,
         audio: Option<AudioStatus>,
         wifi_scan_due: bool,
-    ) {
+    ) -> Result<()> {
         if self.pages.device.get(&r) != Some(&ticket) {
-            return;
+            if audio.is_some() {
+                // A submitted profile change can outlive its window. Obtain
+                // fresh hardware state without replaying an obsolete page.
+                self.workers.queue(Work::Refresh(workers::DeviceLane::Audio));
+            }
+            return Ok(());
         }
         self.pages.device.remove(&r);
+        let refresh_audio = audio.is_some();
         let cursor = if r == SETTINGS {
             self.pages
                 .pending_settings
@@ -1276,7 +1282,7 @@ impl Core {
         {
             self.inform("目标已更新，请重新选择");
             self.cancel_settings_target();
-            return;
+            return Ok(());
         }
         let retained = r == Role::Home && std::mem::take(&mut self.pages.retained_home_device);
         let previous = self.pages.busy.remove(&r);
@@ -1286,6 +1292,7 @@ impl Core {
             match result {
                 Ok(mut page) => {
                     if let Some(audio) = audio {
+                        self.control.snapshot.merge_audio(audio.clone());
                         self.pages.audio.insert(r, audio);
                         self.apply_audio_values(r, &mut page);
                     }
@@ -1312,7 +1319,7 @@ impl Core {
                         } else {
                             self.inform("目标已更新，请重新选择");
                             self.cancel_settings_target();
-                            return;
+                            return Ok(());
                         }
                     }
                     if wifi_scan_due {
@@ -1352,6 +1359,10 @@ impl Core {
                 }
             }
         }
+        if refresh_audio {
+            self.update_audio_views()?;
+        }
+        Ok(())
     }
 
     pub(super) fn pairing_page(&mut self, role: Role, ticket: u64, page: Page) {

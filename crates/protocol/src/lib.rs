@@ -7,6 +7,8 @@ pub use hud::*;
 mod hud_sample;
 pub use hud_sample::HudSample;
 mod messages;
+mod patch;
+pub use patch::*;
 mod remote;
 pub use remote::*;
 mod model;

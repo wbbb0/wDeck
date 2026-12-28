@@ -1302,6 +1302,8 @@ pub struct Page {
     /// A catalog preview. Importer tabs and their step permissions are unrelated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hud_editor: Option<crate::HudEditor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<Box<crate::PatchPicker>>,
     pub cursor: String,
     /// Nonzero only for explicit navigation. Replaying a page does not
     /// issue another request, even when the write revision changes.

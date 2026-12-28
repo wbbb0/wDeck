@@ -722,7 +722,6 @@ impl Core {
         s.keyboard_routing = self.managed;
         s.bottom_keyboard =
             self.control.keyboard.auto_bottom() && self.ui.window(Role::Bottom).is_some();
-        s.unread = self.notices.unread();
         s.has_warnings = self.monitor.warnings.visible();
         if self.status != s {
             self.status = s;

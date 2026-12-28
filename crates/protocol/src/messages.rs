@@ -258,9 +258,12 @@ pub enum Command {
         task: String,
         rect: Option<LaunchRect>,
     },
-    Notice {
-        id: String,
+    /// A visible rail.notices projection and subsequent selection changes.
+    /// Send after actual presentation, including on the nested host. key is
+    /// the selected header key or empty when no notice is selected.
+    NoticePresented {
         revision: u64,
+        key: String,
     },
     Bottom {
         sequence: u64,

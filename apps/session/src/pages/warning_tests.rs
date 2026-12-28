@@ -29,7 +29,7 @@ fn warnings_actor_shares_one_reader_and_never_steals_focus() -> Result<()> {
     assert!(!core.status.has_warnings);
     core.open(home, Route::Warnings)?;
     assert!(core.pages.pending_reader.is_none());
-    let unread = core.status.unread;
+    let history = core.notices.page(false);
     core.tasks.groups.insert(
         game.clone(),
         vec![ProcessIdentity {
@@ -40,7 +40,7 @@ fn warnings_actor_shares_one_reader_and_never_steals_focus() -> Result<()> {
     core.monitor.warnings.confirm_for_test(&core.tasks);
     core.status();
     assert!(core.status.has_warnings);
-    assert_eq!(core.status.unread, unread);
+    assert_eq!(core.notices.page(false), history);
     assert_eq!(core.focus.active(), Some(base.clone()));
     assert_eq!(core.pages.permits[&home].wire.revision, previous);
     assert!(core.pages.pending_reader.is_none());
@@ -49,14 +49,17 @@ fn warnings_actor_shares_one_reader_and_never_steals_focus() -> Result<()> {
         base,
         layer: Some(Layer::new(shell, 2, false)),
     });
-    core.pages.shelf = ShelfTab::Notices;
-    core.open_shelf(None)?;
+    let item = core.notices.push_local("通知", "保留警告");
+    core.open_notice_feed(&item.id, item.generation)?;
     let feed = &core.pages.permits[&shell].wire;
     let token = feed.revision;
+    assert_eq!(feed.fields[0].key, format!("notices.open.{}", item.id));
     assert!(feed.accepts(token, warnings::OPEN, ""));
     assert!(feed.shelf_root());
     core.field(shell, token, warnings::OPEN, String::new())?;
     assert_eq!(core.pages.view(shell), Some(View::Warnings));
+    core.field(shell, token, "notices.clear", String::new())?;
+    assert!(core.notices.contains(&item.id));
     let nested = &core.pages.permits[&shell].wire;
     assert!(!nested.floating_reader());
     assert!(nested.accepts(nested.revision, warnings::SWITCHER, ""));
@@ -65,6 +68,11 @@ fn warnings_actor_shares_one_reader_and_never_steals_focus() -> Result<()> {
     core.open(shell, Route::Warnings)?;
     core.back(shell)?;
     assert_eq!(core.pages.view(shell), Some(View::Shelf(ShelfTab::Notices)));
+    let current = core.pages.permits[&shell].wire.revision;
+    core.field(shell, current, "notices.clear", String::new())?;
+    assert!(!core.notices.contains(&item.id));
+    assert!(core.monitor.warnings.visible());
+    assert!(core.pages.permits[&shell].wire.field(warnings::OPEN).is_some());
     core.open_shelf(Some(Reader::Warnings))?;
     let popup = &core.pages.permits[&shell].wire;
     assert!(popup.floating_reader());
@@ -73,7 +81,7 @@ fn warnings_actor_shares_one_reader_and_never_steals_focus() -> Result<()> {
     core.monitor.warnings.confirm_for_test(&core.tasks);
     core.render_page(shell)?;
     assert!(!core.status.has_warnings);
-    assert_eq!(core.status.unread, unread);
+    assert_eq!(core.notices.page(false).fields, history.fields);
     assert!(core.pages.permits[&shell].wire.fields.is_empty());
     core.field(shell, stale, warnings::SWITCHER, String::new())?;
     assert_eq!(core.pages.view(shell), Some(View::Warnings));

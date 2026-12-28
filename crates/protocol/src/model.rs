@@ -176,7 +176,6 @@ pub struct Status {
     /// Connected network strength, 1..=3. None when disconnected or unknown.
     pub wifi_bars: Option<u8>,
     pub bluetooth_connected: bool,
-    pub unread: usize,
     /// The session currently has an actionable global warning.
     pub has_warnings: bool,
 }
@@ -643,7 +642,7 @@ pub struct Field {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub timestamp: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unread: bool,
+    pub notice_new: bool,
     /// Presentation only. A section starts a row and never becomes a focus target.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub section: String,
@@ -1249,6 +1248,16 @@ pub struct Page {
     pub logo: String,
     pub style: Style,
     pub fields: Vec<Field>,
+    /// Feed header key ("notices.open.<id>") or empty. Body/error belong
+    /// to this header. Its action fields follow it in the same scroll area:
+    /// notices.task, notices.action.<index>, notices.close. X always invokes
+    /// the notices.clear footer, Y the notices.latest footer.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notice_expanded: String,
+    /// Exact Toast generation for an explicit banner-to-feed transfer, or 0.
+    /// Match the ID in notice_expanded as well. A replay is not a new motion.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub notice_banner: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<EditableList>,
     /// A catalog preview. Importer tabs and their step permissions are unrelated.
@@ -1373,7 +1382,7 @@ impl Page {
             display.details.clone_from(&fresh.details);
         }
         display.timestamp.clone_from(&fresh.timestamp);
-        display.unread = fresh.unread;
+        display.notice_new = fresh.notice_new;
         display.effect = fresh.effect;
         display == *fresh
     }

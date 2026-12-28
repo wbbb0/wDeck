@@ -1386,10 +1386,10 @@ impl Core {
         Ok(())
     }
     fn refresh_task_notice(&mut self, id: &str) -> Result<()> {
-        if let Some(View::Notice(key)) = self.pages.view(Role::Shell) {
-            if self.notices.task(&key).as_deref() == Some(id) {
-                self.update_notices()?;
-            }
+        if self.pages.view(Role::Shell) == Some(View::Shelf(ShelfTab::Notices))
+            && self.notices.expanded_task() == Some(id)
+        {
+            self.update_notices()?;
         }
         Ok(())
     }

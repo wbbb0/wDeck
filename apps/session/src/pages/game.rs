@@ -498,13 +498,6 @@ impl Core {
             "layout" => return self.push(role, View::Layout(Some(id.into()))),
             "saves" => {
                 if role == Role::Shell {
-                    if self.archives.busy() {
-                        self.inform("请等待进行中的存档操作完成");
-                        return Ok(());
-                    }
-                    if let Some(View::Saves(_)) = self.pages.view(Role::Home) {
-                        self.pop(Role::Home)?;
-                    }
                     self.push(Role::Home, View::Saves(id.into()))?;
                     return self.go("home");
                 }
@@ -539,7 +532,9 @@ impl Core {
                     return Ok(());
                 }
                 let _guard = if g.steam.is_none() {
-                    if self.pending_backups.contains(id) || self.archives.busy_for(g.install.id) {
+                    if self.pending_backups.contains(id)
+                        || self.archives.busy_for_repair(g.install.id)
+                    {
                         self.inform("请等待此游戏的存档操作完成");
                         return Ok(());
                     }

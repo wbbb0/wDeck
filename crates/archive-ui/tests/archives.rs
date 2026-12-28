@@ -42,6 +42,7 @@ fn exchange_picker_rejects_stale_tickets_and_receiving_needs_a_separate_restore_
                 entry: fixture.roots.game.join("start.exe"),
                 protected: Vec::new(),
             }),
+            0,
         )?;
         archives.exchange_context(title.into(), Vec::new());
         finish(&mut archives, fixture)?;
@@ -54,7 +55,7 @@ fn exchange_picker_rejects_stale_tickets_and_receiving_needs_a_separate_restore_
     let pick = edit(&mut export, &from, "exchange-export", "")?
         .into_iter()
         .find_map(|outcome| match outcome {
-            Outcome::Pick(pick) => Some(pick),
+            Outcome::Pick(_, pick) => Some(pick),
             _ => None,
         })
         .unwrap();
@@ -64,20 +65,36 @@ fn exchange_picker_rejects_stale_tickets_and_receiving_needs_a_separate_restore_
     assert!(export
         .exchange_picked(Pick::LocalDirectory(ticket + 1), None)
         .is_empty());
-    assert!(export
-        .exchange_focus(Some(wdeck_protocol::Role::Files), Some(pick))
-        .is_empty());
-    assert!(export.picker_matches(pick));
-    assert!(!export
-        .exchange_focus(Some(wdeck_protocol::Role::Shell), None)
-        .is_empty());
+    let owner = export.current_ref().unwrap();
+    assert_eq!(export.picker_owner(pick), Some(owner));
+    export.view(&from.db, Uuid::new_v4(), from.roots.clone())?;
+    finish(&mut export, &from)?;
+    let other = export.current_ref().unwrap();
+    assert_eq!(export.picker_owner(pick), Some(owner));
+    assert!(
+        matches!(export.exchange_picked(pick, None).as_slice(), [Outcome::Page(id, _)] if *id == owner)
+    );
+    assert_eq!(export.current_ref().unwrap(), other);
     assert!(export.exchange_picked(pick, None).is_empty());
-    assert!(!export.picker_matches(pick));
+    assert!(export.picker_owner(pick).is_none());
+    export.view_with_clearance(
+        &from.db,
+        from.install,
+        from.roots.clone(),
+        Some(RootIdentity::capture(&from.roots.game)?),
+        Some(Clearance {
+            entry: from.roots.game.join("start.exe"),
+            protected: Vec::new(),
+        }),
+        0,
+    )?;
+    assert_eq!(export.current_ref(), Some(owner));
+    export.back();
     edit(&mut export, &from, "exchange-open", "")?;
     let pick = edit(&mut export, &from, "exchange-export", "")?
         .into_iter()
         .find_map(|outcome| match outcome {
-            Outcome::Pick(pick) => Some(pick),
+            Outcome::Pick(_, pick) => Some(pick),
             _ => None,
         })
         .unwrap();
@@ -100,7 +117,7 @@ fn exchange_picker_rejects_stale_tickets_and_receiving_needs_a_separate_restore_
     let pick = edit(&mut import, &to, "exchange-import", "")?
         .into_iter()
         .find_map(|outcome| match outcome {
-            Outcome::Pick(pick) => Some(pick),
+            Outcome::Pick(_, pick) => Some(pick),
             _ => None,
         })
         .unwrap();
@@ -440,6 +457,7 @@ fn clear_confirmation_is_safe_and_clear_preserves_unselected_files() -> Result<(
         fixture.roots.clone(),
         None,
         Some(clearance.clone()),
+        0,
     )?;
     finish(&mut archives, &fixture)?;
     edit(&mut archives, &fixture, "candidate-0", "true")?;
@@ -1105,6 +1123,81 @@ fn history_does_not_create_archive_directories_or_install_locks() -> Result<()> 
 }
 
 #[test]
+fn other_install_browsing_preserves_the_first_change_review() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut archives = fixture.open()?;
+    let first = fixture.install;
+    let other = Uuid::new_v4();
+    let clearance = Clearance {
+        protected: Vec::new(),
+        entry: fixture.roots.game.join("play.exe"),
+    };
+    archives.view_with_clearance(
+        &fixture.db,
+        first,
+        fixture.roots.clone(),
+        None,
+        Some(clearance.clone()),
+        0,
+    )?;
+    finish(&mut archives, &fixture)?;
+    edit(&mut archives, &fixture, "candidate-0", "true")?;
+    edit(&mut archives, &fixture, "clear-saves", "")?;
+    finish(&mut archives, &fixture)?;
+    let review = archives.page().unwrap();
+    assert_eq!(review.primary, "change-confirm");
+    assert!(archives.busy_for_repair(first));
+    archives.view(&fixture.db, other, fixture.roots.clone())?;
+    finish(&mut archives, &fixture)?;
+    assert!(!archives.busy_for_repair(other));
+    assert!(archives.busy_for_repair(first));
+    assert!(archives
+        .edit(
+            &fixture.db,
+            review.revision,
+            "change-confirm",
+            String::new()
+        )?
+        .is_empty());
+    let resumed = archives.view_with_clearance(
+        &fixture.db,
+        first,
+        fixture.roots.clone(),
+        None,
+        Some(clearance),
+        0,
+    )?;
+    assert_eq!(resumed.primary, "change-confirm");
+    edit(&mut archives, &fixture, "change-cancel", "")?;
+    assert!(!archives.busy_for_repair(first));
+    Ok(())
+}
+
+#[test]
+fn reopening_an_install_rejects_the_closed_generations_result_and_binding() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut archives = fixture.open()?;
+    let id = fixture.install;
+    let roots = &fixture.roots;
+    archives.view(&fixture.db, id, roots.clone())?;
+    let owner = archives.current_ref().unwrap();
+    let stale = archives.events().recv_timeout(Duration::from_secs(5))?;
+    assert!(matches!(archives.back().as_slice(), [Outcome::Close(old)] if *old == owner));
+    archives.view_with_clearance(&fixture.db, id, roots.clone(), None, None, 1)?;
+    let current = archives.current_ref().unwrap();
+    assert_ne!(owner, current);
+    finish(&mut archives, &fixture)?;
+    let revision = archives.page().unwrap().revision;
+    assert!(archives.handle(&fixture.db, stale)?.is_empty());
+    assert!(archives.current_revision(current, revision));
+    assert!(!archives.current_revision(owner, revision));
+    assert!(archives.binding_matches(&fixture.db, id, Some(roots), None, 1)?);
+    assert!(!archives.binding_matches(&fixture.db, id, Some(roots), None, 0)?);
+    assert!(!archives.busy_for_repair(id));
+    Ok(())
+}
+
+#[test]
 fn stale_page_worker_never_replaces_another_install_page() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut archives = fixture.open()?;
@@ -1134,7 +1227,7 @@ fn snapshot_remains_busy_after_closing_the_view_while_inspection_is_idle() -> Re
     finish(&mut archives, &fixture)?;
     edit(&mut archives, &fixture, "snapshot", "")?;
     assert!(archives.busy());
-    assert!(matches!(archives.back().as_slice(), [Outcome::Close]));
+    assert!(matches!(archives.back().as_slice(), [Outcome::Close(_)]));
     assert!(archives.busy());
     assert!(archives.busy_for(fixture.install));
     assert!(archives.removal_guard(fixture.install).is_err());

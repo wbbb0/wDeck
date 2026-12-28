@@ -1,6 +1,6 @@
 use super::*;
 use std::path::PathBuf;
-use wdeck_protocol::{Nav, Pick, PickedPath, Role};
+use wdeck_protocol::{Nav, Pick, PickedPath};
 use wdeck_saves::exchange::{
     Comparison, Directory, ExportReview, ImportReview, ReceivedReview, Scope, SyncDirectory,
 };
@@ -29,10 +29,15 @@ pub(super) struct Form {
     context: Option<Context>,
     state: Option<Step>,
     page: usize,
-    returning_from_picker: bool,
 }
 
 impl Form {
+    pub(super) fn has_review(&self) -> bool {
+        matches!(
+            self.state,
+            Some(Step::Export(..) | Step::Import(..) | Step::Restore(_))
+        )
+    }
     pub(super) fn is_open(&self) -> bool {
         self.state.is_some()
     }
@@ -88,8 +93,11 @@ pub(super) enum Job {
 }
 
 impl Job {
-    pub(super) fn mutates_saves(&self) -> bool {
-        matches!(self, Self::Receive(_, _) | Self::Restore(_))
+    fn writes(&self) -> bool {
+        matches!(
+            self,
+            Self::Publish(..) | Self::Receive(..) | Self::Restore(_) | Self::Abandon | Self::Unlink
+        )
     }
 
     fn description(&self) -> &'static str {
@@ -233,7 +241,20 @@ impl Archives {
     }
 
     pub fn exchange_context(&mut self, game: String, protected: Vec<PathBuf>) -> Option<Page> {
-        let view = self.active.as_mut()?;
+        let view = self.views.get_mut(&self.active?)?;
+        if view.exchange.is_open()
+            && view
+                .exchange
+                .context
+                .as_ref()
+                .is_some_and(|old| old.protected != protected)
+        {
+            // Keep the original proof while a worker still owns its inputs.
+            if view.running.is_some() {
+                return self.page();
+            }
+            reset_exchange(view);
+        }
         view.exchange.context = Some(Context {
             game,
             device: self.exchange_device.clone(),
@@ -248,7 +269,7 @@ impl Archives {
         clearance: Option<&Clearance>,
         protected: &[PathBuf],
     ) -> bool {
-        self.active.as_ref().is_some_and(|view| {
+        self.views.get(&id).is_some_and(|view| {
             view.install == id
                 && view.clearance.as_deref() == clearance
                 && view
@@ -259,30 +280,37 @@ impl Archives {
         })
     }
 
-    pub fn exchange_picker_open(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|view| matches!(view.exchange.state, Some(Step::Choose(..))))
+    pub fn picker_owner(&self, picker: Pick) -> Option<ViewRef> {
+        self.views.values().find(|view| {
+            matches!(view.exchange.state, Some(Step::Choose(purpose, request)) if purpose.picker(request) == picker)
+        }).map(View::reference)
     }
 
-    pub fn picker_matches(&self, picker: Pick) -> bool {
-        self.active.as_ref().is_some_and(|view| {
-            matches!(view.exchange.state, Some(Step::Choose(purpose, request)) if purpose.picker(request) == picker)
-        })
+    pub fn cancel_pickers(&mut self) -> Vec<Outcome> {
+        let owners: Vec<_> = self
+            .views
+            .values()
+            .filter_map(|view| {
+                matches!(view.exchange.state, Some(Step::Choose(..))).then_some(view.install)
+            })
+            .collect();
+        let mut results = Vec::new();
+        for id in owners {
+            reset_exchange(self.views.get_mut(&id).unwrap());
+            results.extend(self.updated_for(id));
+        }
+        results
     }
 
     pub fn exchange_picked(&mut self, picker: Pick, selection: Option<PickedPath>) -> Vec<Outcome> {
-        let Some(view) = self.active.as_mut() else {
+        let Some(owner) = self.picker_owner(picker) else {
             return Vec::new();
         };
-        let Some(Step::Choose(purpose, request)) = view.exchange.state else {
+        let view = self.views.get_mut(&owner.install).unwrap();
+        let Some(Step::Choose(purpose, _)) = view.exchange.state else {
             return Vec::new();
         };
-        if purpose.picker(request) != picker {
-            return Vec::new();
-        }
         view.exchange.state = Some(Step::Menu);
-        view.exchange.returning_from_picker = true;
         if let Some(selection) = selection {
             let job = match purpose {
                 Purpose::Export if selection.directory => Some(Job::OpenExport(selection.path)),
@@ -291,14 +319,14 @@ impl Archives {
                 _ => None,
             };
             if let Some(job) = job {
-                self.start_exchange(job);
+                self.start_exchange(owner.install, job);
             }
         }
-        self.updated()
+        self.updated_for(owner.install)
     }
 
     pub(super) fn exchange_field(&mut self, key: &str) -> Vec<Outcome> {
-        let Some(view) = self.active.as_mut() else {
+        let Some(view) = self.active.and_then(|id| self.views.get_mut(&id)) else {
             return Vec::new();
         };
         if view.exchange.context.is_none() {
@@ -342,8 +370,9 @@ impl Archives {
             self.serial = self.serial.saturating_add(1);
             view.exchange.state = Some(Step::Choose(purpose, self.serial));
             view.status.clear();
+            let owner = view.reference();
             let mut result = self.updated();
-            result.push(Outcome::Pick(purpose.picker(self.serial)));
+            result.push(Outcome::Pick(owner, purpose.picker(self.serial)));
             return result;
         }
         let job = match (key, view.exchange.state.as_ref()) {
@@ -368,13 +397,14 @@ impl Archives {
             _ => None,
         };
         if let Some(job) = job {
-            self.start_exchange(job);
+            let install = view.install;
+            self.start_exchange(install, job);
         }
         self.updated()
     }
 
-    pub(super) fn start_exchange(&mut self, job: Job) {
-        let Some(view) = self.active.as_mut() else {
+    pub(super) fn start_exchange(&mut self, id: Uuid, job: Job) {
+        let Some(view) = self.views.get_mut(&id) else {
             return;
         };
         let (Some(roots), Some(context)) = (view.roots.clone(), view.exchange.context.clone())
@@ -388,8 +418,7 @@ impl Archives {
         self.serial = self.serial.saturating_add(1);
         let serial = self.serial;
         self.exchange_worker = Some(serial);
-        self.workers
-            .insert(serial, (view.install, job.mutates_saves()));
+        self.workers.insert(serial, (view.install, job.writes()));
         view.running = Some(serial);
         view.exchange.state = Some(Step::Working(job.description(), Instant::now()));
         view.exchange.page = 0;
@@ -445,12 +474,12 @@ impl Archives {
             .and_then(|r| r.exchange.as_ref())
             .is_some_and(|r| r.changed);
         let matches = self
-            .active
-            .as_ref()
-            .is_some_and(|v| v.running == Some(event.serial) && v.install == event.install);
+            .views
+            .get(&event.install)
+            .is_some_and(|v| v.running == Some(event.serial));
         let mut output = Vec::new();
         if matches {
-            let view = self.active.as_mut().unwrap();
+            let view = self.views.get_mut(&event.install).unwrap();
             view.running = None;
             view.read_cancel = None;
             view.exchange.page = 0;
@@ -485,7 +514,7 @@ impl Archives {
                     };
                 }
             }
-            output.extend(self.updated());
+            output.extend(self.updated_for(event.install));
         }
         if changed {
             output.push(Outcome::SummaryChanged(event.install));
@@ -493,29 +522,18 @@ impl Archives {
         output
     }
 
-    pub fn exchange_focus(&mut self, next: Option<Role>, pending: Option<Pick>) -> Vec<Outcome> {
-        let Some(view) = self.active.as_mut() else {
-            return Vec::new();
-        };
-        let keep = match view.exchange.state {
-            None => return Vec::new(),
-            Some(Step::Choose(purpose, request)) => {
-                next == Some(Role::Files) && pending == Some(purpose.picker(request))
-            }
-            Some(_) => next == Some(Role::Home) && view.exchange.returning_from_picker,
-        };
-        if keep {
-            if next == Some(Role::Home) {
-                view.exchange.returning_from_picker = false;
-            }
-            return Vec::new();
-        }
-        reset_exchange(view);
-        self.updated()
-    }
-
     pub fn exchange_tick(&mut self) -> Vec<Outcome> {
-        let Some(view) = self.active.as_mut() else {
+        let Some(worker) = self.exchange_worker else {
+            return Vec::new();
+        };
+        let Some(&(id, _)) = self.workers.get(&worker) else {
+            return Vec::new();
+        };
+        let Some(view) = self
+            .views
+            .get_mut(&id)
+            .filter(|v| v.running == Some(worker))
+        else {
             return Vec::new();
         };
         if !matches!(view.exchange.state, Some(Step::Working(_, since)) if since.elapsed() > WAIT_LIMIT)
@@ -525,7 +543,7 @@ impl Archives {
         reset_exchange(view);
         view.exchange.state = Some(Step::Menu);
         view.status = "读取或发布等待超时。挂载仍可能在返回，请稍后重新核对。".into();
-        self.updated()
+        self.updated_for(id)
     }
 }
 
@@ -536,7 +554,6 @@ fn reset_exchange(view: &mut View) {
     view.running = None;
     view.exchange.state = None;
     view.exchange.page = 0;
-    view.exchange.returning_from_picker = false;
     view.status.clear();
 }
 

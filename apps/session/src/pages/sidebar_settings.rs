@@ -268,17 +268,30 @@ impl Core {
                 HomeTab::System
             }),
         );
-        self.discard_home_settings()?;
+        // Preserve open editors and their outstanding requests across a handoff.
+        let retained = self.pages.stacks.get(&Role::Home).is_some_and(|stack| {
+            stack.iter().any(|view| {
+                matches!(
+                    view,
+                    View::Repair(_) | View::Saves(_) | View::LibraryTransfer(_)
+                )
+            })
+        });
+        if !retained {
+            self.discard_home_settings()?;
+        }
         let cursor = match &destination {
             Destination::Device(_, row) => row.clone(),
             _ => None,
         };
         let (parent, target) = destination.views();
-        if let Some(parent) = parent {
+        if let Some(parent) = parent.filter(|_| !retained) {
             self.pages.stacks.insert(Role::Home, vec![parent]);
         }
         if self.push(Role::Home, target).is_err() {
-            self.clear(Role::Home);
+            if !retained {
+                self.clear(Role::Home);
+            }
             self.inform("无法打开设置，请稍后重试");
         } else if let (Some(key), Some(&ticket)) = (cursor, self.pages.device.get(&Role::Home)) {
             self.pages.device_cursor = Some((ticket, key));
@@ -288,19 +301,9 @@ impl Core {
 
     fn discard_home_settings(&mut self) -> Result<()> {
         let role = Role::Home;
-        let displaced = self.pages.stacks.remove(&role).unwrap_or_default();
         self.clear(role);
         if self.pages.layout == Some(role) {
             self.leave_layouts()?;
-        }
-        if let Some(View::Repair(id)) = displaced
-            .iter()
-            .find(|view| matches!(view, View::Repair(_)))
-        {
-            self.repair_back(*id)?;
-        }
-        if displaced.iter().any(|view| matches!(view, View::Saves(_))) {
-            self.archives.leave_view();
         }
         self.pages.root_picker = false;
         if matches!(self.pending_files, Some((Some(Pick::Root), _))) {

@@ -1836,11 +1836,11 @@ impl Core {
         if matches!(role, Role::Import | Role::Files) {
             self.workers.retire_browser(role, epoch);
         }
-        if role == Role::Home
-            || (role == Role::Files
-                && (self.archives.exchange_picker_open() || self.transfers.picker_open()))
-        {
+        if role == Role::Home {
+            self.forget_page_client(role);
             self.exchange_focus_to(None)?;
+        } else if role == Role::Files {
+            self.cancel_storage_pickers()?;
         }
         let intended = self.intended_scene().cloned();
         let owns_input = intended.as_ref().and_then(Scene::active_host) == Some(role);

@@ -369,6 +369,7 @@ pub(super) struct Pages {
     retained_home_device: bool,
     device_cursor: Option<(u64, String)>,
     pub(super) root_picker: bool,
+    pub(super) archive: Option<wdeck_archive_ui::ViewRef>,
 }
 
 #[derive(Default)]
@@ -703,6 +704,45 @@ impl Core {
         let p = self.pages.permits.get(&r).map(|p| p.wire.clone());
         self.emit_page(r, Event::Page(p.map(Box::new)));
     }
+    fn release_tool_view(&mut self, view: View) {
+        match view {
+            View::Repair(id) => self.release_repair(id),
+            View::LibraryTransfer(id) => self.release_transfer(id),
+            View::Saves(id) => {
+                if let Ok(install) = uuid::Uuid::parse_str(&id) {
+                    if self
+                        .pending_files
+                        .as_ref()
+                        .and_then(|(pick, _)| *pick)
+                        .and_then(|pick| self.archives.picker_owner(pick))
+                        .is_some_and(|owner| owner.install == install)
+                    {
+                        self.pending_files = None;
+                    }
+                    self.archives.close_view(install);
+                    if self
+                        .pages
+                        .archive
+                        .is_some_and(|owner| owner.install == install)
+                    {
+                        self.pages.archive = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn forget_page_client(&mut self, role: Role) {
+        if role == Role::Home {
+            self.transfers.revoke_route();
+            for view in self.pages.stacks.remove(&role).unwrap_or_default() {
+                self.release_tool_view(view);
+            }
+        }
+        self.pages.forget_client(role);
+    }
+
     fn clear(&mut self, r: Role) {
         if r == Role::Home {
             if self.pages.view(r) == Some(View::SteamList) {
@@ -711,7 +751,7 @@ impl Core {
             self.disk.leave();
             self.pages.retained_home_device = false;
         }
-        self.pages.forget_client(r);
+        self.forget_page_client(r);
         if r == Role::Home && self.pages.proxy.idle() {
             self.pages.proxy = proxy::State::default();
         }
@@ -720,8 +760,14 @@ impl Core {
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
         let stack = self.pages.stacks.entry(role).or_default();
         let added = stack.last() != Some(&view);
+        let reuse = matches!(
+            view,
+            View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_)
+        )
+        .then(|| stack.iter().position(|entry| entry == &view))
+        .flatten();
         if added {
-            ensure!(stack.len() < 12, "too many views");
+            ensure!(stack.len() < 12 || reuse.is_some(), "too many views");
             stack.push(view.clone());
             self.pages.retire_device(role);
         }
@@ -754,7 +800,13 @@ impl Core {
             return Err(error);
         }
         if added {
+            if role == Role::Home {
+                self.transfers.revoke_route();
+            }
             let stack = self.pages.stacks.get_mut(&role).expect("pushed view");
+            if let Some(index) = reuse {
+                stack.remove(index);
+            }
             if let Some((_, covered)) = stack.split_last_mut() {
                 match covered.last_mut() {
                     Some(View::Runtime(review)) => review.covered(),
@@ -783,6 +835,12 @@ impl Core {
         if removed == Some(View::Proxy) && self.pages.proxy.idle() {
             self.pages.proxy = proxy::State::default();
         }
+        if let Some(view) = removed {
+            if role == Role::Home {
+                self.transfers.revoke_route();
+            }
+            self.release_tool_view(view);
+        }
         if empty {
             self.clear(role);
         } else {
@@ -797,6 +855,7 @@ impl Core {
                 let effect = self.layouts.back(&self.db)?;
                 self.layout_result(effect)
             }
+            Some(View::Saves(_)) if self.pages.archive.is_none() => self.pop(role),
             Some(View::Saves(_)) => {
                 let out = self.archives.back();
                 self.save_result(out)
@@ -946,7 +1005,18 @@ impl Core {
                     Page::new("busy", "系统忙，请稍后重试")
                 }
             }
-            View::Saves(id) => self.archive_page(id)?,
+            View::Saves(id) => {
+                if self.archive_available(id)? {
+                    let page = self.archive_page(id)?;
+                    self.pages.archive = self.archives.current_ref();
+                    page
+                } else {
+                    self.pages.archive = None;
+                    Page::new("saves.unavailable", "存档暂不可用")
+                        .note("请先完成此游戏的文件操作，或返回游戏详情重新核对。")
+                        .fields([Field::new("back", "返回").cancel()])
+                }
+            }
             View::LaunchLayout(id) => {
                 self.pages.layout = Some(r);
                 let effect = self.layouts.open_launch(&self.db, id)?;
@@ -1327,7 +1397,7 @@ impl Core {
                                 || self.pending_launch.contains_key(&game_id)
                                 || self.pending_backups.contains(&game_id)
                                 || self.archives.busy_for_repair(game.install.id)
-                                || matches!(self.pages.view(Role::Home), Some(View::Saves(ref id)) if id==&game_id)
+                                || self.transfers.blocks(game.install.id)
                                 || self.workflow.editing(&game.install.id)
                                 || self.repairing(game.install.id)
                         }
@@ -1350,7 +1420,7 @@ impl Core {
                         || self.pending_backups.contains(&game_id)
                         || self.archives.busy_for_repair(install_id)
                         || self.repairing(install_id)
-                        || matches!(self.pages.view(Role::Home), Some(View::Saves(ref s)) if s == &game_id)
+                        || self.transfers.blocks(install_id)
                     {
                         self.inform("游戏位置已变化或正在使用，请先结束游戏、存档和修复操作");
                         return Ok(());
@@ -1386,9 +1456,12 @@ impl Core {
                 }
             }
             View::Saves(id) => {
-                if !self.archive_available(id)? {
-                    self.inform("请先完成此游戏的文件操作");
-                    return Ok(());
+                if key == "back" {
+                    return self.back(r);
+                }
+                if !self.archive_available(id)? || !self.archive_binding_matches(id)? {
+                    self.inform("游戏或存档配置已变化，请重新核对");
+                    return self.render_page(r);
                 }
                 if key.starts_with("exchange-")
                     && !matches!(key, "exchange-back" | "exchange-next" | "exchange-previous")

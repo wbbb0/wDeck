@@ -298,18 +298,64 @@ impl Core {
             .pending_files
             .as_ref()
             .and_then(|(pick, _)| pick.filter(|pick| pick.is_local()));
-        self.transfer_focus_to(role, picker);
         if self.steam_list_focus(role, picker) {
             self.render_page(Role::Home)?;
         }
-        let outcomes = self.archives.exchange_focus(role, picker);
         if picker.is_some_and(|pick| {
-            !self.archives.picker_matches(pick)
+            self.archives.picker_owner(pick).is_none()
                 && !self.transfers.match_picker(pick)
                 && !self.steam_list_picker_matches(pick)
         }) {
             self.pending_files = None;
         }
+        Ok(())
+    }
+
+    pub(super) fn archive_visible(&self, owner: wdeck_archive_ui::ViewRef) -> bool {
+        self.pages.archive == Some(owner)
+            && self.pages.view(Role::Home)
+                == Some(crate::pages::View::Saves(owner.install.to_string()))
+    }
+
+    pub(super) fn archive_selection(
+        &mut self,
+        purpose: Pick,
+        selection: Option<PickedPath>,
+    ) -> Result<()> {
+        let Some(owner) = self.archives.picker_owner(purpose) else {
+            return Ok(());
+        };
+        let ready = selection.is_none()
+            || (self.exchange_ready(&owner.install.to_string())? && self.admit_task());
+        let outputs = self
+            .archives
+            .exchange_picked(purpose, selection.filter(|_| ready));
+        self.save_result(outputs)?;
+        if self.archive_visible(owner) {
+            self.go("home")?;
+        }
+        if !ready {
+            self.inform("游戏或文件操作状态已变化，请重新选择");
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel_storage_pickers(&mut self) -> Result<()> {
+        if self
+            .pending_files
+            .as_ref()
+            .and_then(|(pick, _)| *pick)
+            .is_some_and(|pick| {
+                pick.is_repair()
+                    || self.transfers.match_picker(pick)
+                    || self.archives.picker_owner(pick).is_some()
+            })
+        {
+            self.pending_files = None;
+        }
+        self.repair.cancel_pickers();
+        self.transfers.cancel_pickers();
+        let outcomes = self.archives.cancel_pickers();
         self.save_result(outcomes)
     }
 
@@ -322,8 +368,24 @@ impl Core {
         paths
     }
 
+    pub(super) fn archive_binding_matches(&self, id: &str) -> Result<bool> {
+        if let Ok(game) = self.game(id) {
+            self.archives.binding_matches(
+                &self.db,
+                game.install.id,
+                Some(&game.roots(&self.paths)),
+                game.install.origin.as_ref(),
+                game.install.position_version,
+            )
+        } else {
+            self.archives
+                .binding_matches(&self.db, Uuid::parse_str(id)?, None, None, 0)
+        }
+    }
+
     pub(super) fn exchange_ready(&self, id: &str) -> Result<bool> {
         if !self.archive_available(id)?
+            || !self.archive_binding_matches(id)?
             || self.tasks.present(id)
             || self.pending_launch.contains_key(id)
             || self.dispatched.contains(id)
@@ -345,7 +407,6 @@ impl Core {
     }
 
     pub(super) fn archive_page(&mut self, id: &str) -> Result<Page> {
-        ensure!(self.archive_available(id)?, "请先完成文件操作");
         if let Ok(g) = self.game(id) {
             let clearance = self.clear_scope(&g)?;
             let page = self.archives.view_with_clearance(
@@ -354,6 +415,7 @@ impl Core {
                 g.roots(&self.paths),
                 g.install.origin.clone(),
                 clearance,
+                g.install.position_version,
             )?;
             let protected = self.exchange_protected(&g);
             Ok(self

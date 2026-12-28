@@ -34,6 +34,7 @@ mod nup;
 mod osk;
 mod overlay;
 mod pages;
+mod patches;
 mod pause;
 mod playtime;
 mod previews;
@@ -445,6 +446,7 @@ struct Core {
     repair: repair::State,
     archives: wdeck_archive_ui::Archives,
     files_tasks: file_tasks::FileTasks,
+    patches: patches::Patches,
     transfers: library_transfer::Transfers,
     steam_list: steam_list::State,
     disk: disk::State,
@@ -618,6 +620,7 @@ impl Core {
             network,
             archives,
             files_tasks,
+            patches: Default::default(),
             transfers,
             disk: disk::State::default(),
             layouts: wdeck_layouts::Layouts::new(false)

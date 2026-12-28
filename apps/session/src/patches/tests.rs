@@ -1,0 +1,221 @@
+//! The actor drives real management bindings, permitted pages and receipts
+//! against a disposable library. No real Steam installation is accessed.
+use super::*;
+use crate::{file_requests::PickPage, pages::present_actor};
+use wdeck_launcher::{SteamCatalog, SteamGame, SteamInstallState, SteamInstallation};
+
+fn activate(core: &mut Core, role: Role, task: &str) -> Result<()> {
+    core.waiting = None;
+    core.focus.current = Some(focus::Scene {
+        base: focus::Target::ui(role, role.app_id(), task.to_owned()),
+        layer: None,
+    });
+    core.focus.phase = focus::Phase::Idle;
+    core.focus.confirmed = true;
+    core.patch_focus_changed()
+}
+
+fn game(core: &mut Core) -> Result<Uuid> {
+    let library = core.paths.home.join("Steam");
+    let catalog = SteamCatalog {
+        games: vec![SteamGame {
+            app_id: "42".into(),
+            title: "示例".into(),
+            demo: false,
+            artwork: Default::default(),
+            installations: vec![SteamInstallation {
+                path: library.join("steamapps/common/Example"),
+                library,
+                state: SteamInstallState::Ready,
+                build_id: Some("1".into()),
+            }],
+        }],
+        libraries: Vec::new(),
+        unclassified: 0,
+        complete: true,
+    };
+    db::reconcile_roots(&core.db, &catalog, None, &core.games)?;
+    core.reload()?;
+    Ok(db::steam_id("42").unwrap())
+}
+
+fn files(core: &mut Core, install: Uuid) -> Result<PatchTicket> {
+    core.ui
+        .start(&core.paths.bin, Role::Files, &core.theme, &core.status)?;
+    activate(core, Role::Files, Role::Files.task())?;
+    let epoch = core.ui.epoch(Role::Files).unwrap();
+    let path = core.paths.home.join("sources");
+    fs::create_dir_all(path.join("Source"))?;
+    let request = BrowseRequest {
+        path: path.clone(),
+        browser: 7,
+        serial: 12,
+        ..Default::default()
+    };
+    let snapshot = wdeck_browse::scan(&request, &path, &path, None, || true).unwrap();
+    let listing = snapshot.page(&request);
+    let proof = PickPage::from_snapshot(&listing, &snapshot).unwrap();
+    let check = proof.choice(FileChoice::Row(0)).unwrap();
+    core.local_sources.files(epoch, &request);
+    core.local_sources
+        .listed(Role::Files, epoch, &listing, proof);
+    core.begin_file_patch(7, 12, 0, check)?;
+    let first = core.patch_picker_ticket(Role::Files).unwrap();
+    let query = PatchQuery {
+        text: "示例".into(),
+        ..Default::default()
+    };
+    core.patch_action(first, PatchAction::Query(query))?;
+    let pending = core.patch_picker_ticket(Role::Files).unwrap();
+    assert_ne!(first, pending);
+    core.patch_games_ready(first, Err(anyhow::anyhow!("迟到的查询")))?;
+    assert_eq!(core.patch_picker_ticket(Role::Files), Some(pending));
+    core.patch_games_ready(
+        pending,
+        Ok(Games {
+            start: 98,
+            total: 99,
+            games: vec![(
+                install,
+                PatchGame {
+                    id: install.to_string(),
+                    name: "示例".into(),
+                    ..Default::default()
+                },
+            )],
+        }),
+    )?;
+    let ready = core.patch_picker_ticket(Role::Files).unwrap();
+    core.patch_action(pending, PatchAction::Select(98))?;
+    core.patch_action(ready, PatchAction::Select(0))?;
+    assert!(!core.patches.has_draft(install));
+    Ok(ready)
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and built Home and Files"]
+fn storage_actor_patch_handoff_retries_preserve_the_entry_and_existing_game_stack() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    let tmp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(pages::fixture_paths(tmp.path())?, false, tx, updates)?;
+    let install = game(&mut core)?;
+    let game = install.to_string();
+    activate(&mut core, Role::Home, Role::Home.task())?;
+    core.game_action(&game, GameAction::Details)?;
+    let owner = present_actor(&mut core, GAME)?;
+    let details = View::Details(game.clone());
+    assert!(core.pages.tool_top(GAME, &owner, &details));
+    let ticket = files(&mut core, install)?;
+    core.patch_action(ticket, PatchAction::Select(98))?;
+    let aborted = core.patches.drafts[&install].ticket.request;
+    assert!(core.patches.drafts[&install].task.is_none());
+    assert!(!core.patch_jobs.has_work());
+    core.abandon_management_entry(Role::Files.task())?;
+    assert!(!core.patches.has_draft(install));
+    assert!(core.pages.tool_top(GAME, &owner, &details));
+    activate(&mut core, Role::Files, Role::Files.task())?;
+    let retry = core.patch_picker_ticket(Role::Files).unwrap();
+    assert_ne!(retry, ticket);
+    core.patch_action(retry, PatchAction::Select(98))?;
+    assert_eq!(present_actor(&mut core, GAME)?, owner);
+    assert!(core.patch_picker_ticket(Role::Files).is_none());
+    let request = core.patches.drafts[&install].ticket.request;
+    assert_ne!(request, aborted);
+    assert_eq!(
+        core.patches.drafts[&install].task.as_deref(),
+        Some(owner.as_str())
+    );
+    // This is only a catalog row, deliberately not a usable Steam root.
+    assert!(matches!(
+        core.patches.drafts[&install].screen,
+        Screen::Finished
+    ));
+    core.patch_back(install, aborted)?;
+    assert!(core.waiting.is_none());
+    core.patch_back(install, request)?;
+    assert_eq!(core.waiting.as_ref().unwrap().0, Role::Files);
+    assert!(core.patches.has_draft(install));
+    core.abandon_management_entry(&owner)?;
+    activate(&mut core, GAME, &owner)?;
+    assert!(core
+        .pages
+        .tool_top(GAME, &owner, &View::Patch(install, request)));
+    core.patch_back(install, request)?;
+    activate(&mut core, Role::Files, Role::Files.task())?;
+    core.finish_app_return(Role::Files.task())?;
+    assert!(!core.patches.has_draft(install));
+    assert!(core.pages.tool_top(GAME, &owner, &details));
+    assert_eq!(
+        core.management.by_install(GAME, install),
+        Some(owner.as_str())
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and built Home"]
+fn storage_actor_patch_game_entry_retires_its_root_and_revokes_old_passwords() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    let tmp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(pages::fixture_paths(tmp.path())?, false, tx, updates)?;
+    let install = game(&mut core)?;
+    activate(&mut core, Role::Home, Role::Home.task())?;
+    core.game_action(&install.to_string(), GameAction::Patch)?;
+    let owner = present_actor(&mut core, GAME)?;
+    let request = core.patches.drafts[&install].ticket.request;
+    let password = "patch.password";
+    let preview = Uuid::new_v4();
+    core.with_patch(install, |_, d| {
+        d.step(Screen::Previewing(preview));
+        Ok(Next::Show)
+    })?;
+    let invalid = SessionPassword::new(String::new()).err().unwrap();
+    core.patch_job_event(JobEvent::Previewed(preview, Err(invalid)))?;
+    let before = core.game_permit_for_test().clone();
+    assert_eq!(before.id, "patch.password");
+    assert!(before.field("patch.install").is_none());
+    assert!(core.game_editor_allowed(before.revision, password));
+    assert!(!core.game_editor_allowed(before.revision, "args"));
+    assert!(!before.accepts(before.revision, password, &"a".repeat(509)));
+    let stale = Uuid::new_v4();
+    core.with_patch(install, |_, d| {
+        d.encrypted = true;
+        d.step(Screen::Scanning(stale));
+        Ok(Next::Show)
+    })?;
+    assert!(!core.game_editor_allowed(before.revision, password));
+    core.focus.retire_input();
+    core.patch_focus_changed()?;
+    assert!(matches!(
+        core.patches.drafts[&install].screen,
+        Screen::Password
+    ));
+    assert!(!core.patches.drafts[&install].encrypted);
+    core.patch_job_event(JobEvent::Scanned(stale, Err(anyhow::anyhow!("stale"))))?;
+    activate(&mut core, GAME, &owner)?;
+    let restored = core.game_permit_for_test().clone();
+    assert_ne!(restored.revision, before.revision);
+    assert!(!core.game_editor_allowed(before.revision, password));
+    assert!(core.game_editor_allowed(restored.revision, password));
+    assert!(restored.field(password).unwrap().value.is_empty());
+    core.field(GAME, before.revision, password, "discard".into())?;
+    assert_eq!(core.game_permit_for_test(), &restored);
+    core.with_patch(install, |_, d| {
+        d.step(Screen::Source);
+        Ok(Next::Show)
+    })?;
+    let ticket = core.patch_picker_ticket(GAME).unwrap();
+    core.patch_action(ticket, PatchAction::Cancel)?;
+    assert!(core
+        .pages
+        .tool_top(GAME, &owner, &View::Patch(install, request)));
+    present_actor(&mut core, Role::Home)?;
+    assert!(!core.patches.has_draft(install));
+    assert!(core.management.by_install(GAME, install).is_none());
+    assert!(core.management_cards().next().is_none());
+    Ok(())
+}

@@ -1,5 +1,9 @@
 mod appinfo;
 mod catalogue;
+#[cfg(target_os = "linux")]
+mod steam_patch;
+#[cfg(target_os = "linux")]
+pub use steam_patch::SteamPatchTarget;
 mod steam_presence;
 pub use steam_presence::{SteamPresence, SteamPresenceKind, SteamProduct};
 #[cfg(target_os = "linux")]
@@ -157,7 +161,10 @@ fn regular_file(path: &Path) -> io::Result<File> {
 }
 
 fn read_bounded(path: &Path, max: usize) -> io::Result<Vec<u8>> {
-    let file = regular_file(path)?;
+    read_file_bounded(regular_file(path)?, max)
+}
+
+fn read_file_bounded(file: File, max: usize) -> io::Result<Vec<u8>> {
     if file.metadata()?.len() > max as u64 {
         return Err(io::ErrorKind::InvalidData.into());
     }

@@ -110,11 +110,7 @@ pub fn discover_steam(steam_root: &Path) -> Result<SteamCatalog> {
     let mut complete = manifests.complete && missing == 0;
     for manifest in &manifests.entries {
         let Some(installation) = manifest.installation() else {
-            if manifest.flags & FULLY_INSTALLED != 0
-                || manifest.update_activity()
-                || manifest.app_running()
-                || manifest.update_required()
-            {
+            if manifest.expects_install() {
                 complete = false;
             }
             continue;
@@ -190,6 +186,13 @@ impl Manifest {
         })
     }
 
+    pub(crate) fn expects_install(&self) -> bool {
+        self.flags & FULLY_INSTALLED != 0
+            || self.update_activity()
+            || self.app_running()
+            || self.update_required()
+    }
+
     pub(crate) fn update_activity(&self) -> bool {
         self.flags & UPDATE_ACTIVITY_FLAGS != 0
     }
@@ -199,6 +202,20 @@ impl Manifest {
     pub(crate) fn app_running(&self) -> bool {
         self.flags & 8192 != 0
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_patch_state(&self) -> Result<()> {
+        if self.app_running() {
+            Err(LauncherError::SteamActiveGame)
+        } else if self.update_activity() || self.update_required() {
+            Err(LauncherError::SteamBusy)
+        } else if self.flags != FULLY_INSTALLED {
+            Err(LauncherError::SteamActivityUnknown)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn ready(&self) -> Option<SteamInstallation> {
         self.installation()
             .filter(|installation| installation.state == SteamInstallState::Ready)
@@ -214,33 +231,15 @@ pub(crate) fn scan_manifests(root: &Path) -> Result<ManifestSnapshot> {
     let (libraries, mut complete) = library_roots(&root);
     let mut entries = Vec::new();
     for library in &libraries {
-        let Ok(children) = fs::read_dir(library.root.join("steamapps")) else {
-            complete = false;
-            continue;
-        };
-        for (index, entry) in children.enumerate() {
-            if index == 8192 {
-                complete = false;
-                break;
-            }
-            let Ok(entry) = entry else {
-                complete = false;
-                continue;
-            };
-            let name = entry.file_name();
-            let Some(name) = name
-                .to_str()
-                .and_then(|name| name.strip_prefix("appmanifest_")?.strip_suffix(".acf"))
-            else {
-                continue;
-            };
-            let Ok(id) = app_id(name) else { continue };
-            if let Some(manifest) = manifest(&entry.path(), &library.root, id) {
+        complete &= visit_manifests(&library.root.join("steamapps"), &|| false, |path, id| {
+            let Some(id) = id else { return Ok(true) };
+            if let Some(manifest) = manifest(path, &library.root, id) {
                 entries.push(manifest);
+                Ok(true)
             } else {
-                complete = false;
+                Ok(false)
             }
-        }
+        })?;
     }
     Ok(ManifestSnapshot {
         root,
@@ -248,6 +247,41 @@ pub(crate) fn scan_manifests(root: &Path) -> Result<ManifestSnapshot> {
         entries,
         complete,
     })
+}
+
+/// Visit before classification, path normalization or AppID deduplication.
+/// Tolerant callers can ignore malformed names, strict callers cannot.
+pub(crate) fn visit_manifests(
+    directory: &Path,
+    stopped: &dyn Fn() -> bool,
+    mut visit: impl FnMut(&Path, Option<u32>) -> Result<bool>,
+) -> Result<bool> {
+    let Ok(children) = fs::read_dir(directory) else {
+        return Ok(false);
+    };
+    let mut complete = true;
+    for (index, entry) in children.enumerate() {
+        if index == 8192 || (index % 64 == 0 && stopped()) {
+            return Ok(false);
+        }
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(raw) = name
+            .as_encoded_bytes()
+            .strip_prefix(b"appmanifest_")
+            .and_then(|name| name.strip_suffix(b".acf"))
+        else {
+            continue;
+        };
+        let id = std::str::from_utf8(raw)
+            .ok()
+            .and_then(|name| app_id(name).ok());
+        complete &= visit(&entry.path(), id)?;
+    }
+    Ok(complete)
 }
 
 pub(crate) fn library_roots(root: &Path) -> (Vec<SteamLibrary>, bool) {
@@ -280,29 +314,8 @@ fn library_paths(root: &Path) -> LibraryPaths {
     let Some(data) = library_index(root) else {
         return scan;
     };
-    let Some(libraries) = data.get("libraryfolders").and_then(kv::Value::map) else {
-        return scan;
-    };
-    let paths = libraries
-        .iter()
-        .filter(|(key, _)| key.bytes().all(|byte| byte.is_ascii_digit()));
-    // An empty or partially rewritten index cannot prove that another library was removed.
-    scan.indexed = libraries
-        .keys()
-        .any(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
     let mut seen = BTreeSet::from([root.to_owned()]);
-    for (index, (_, entry)) in paths.enumerate() {
-        if index == 63 {
-            scan.indexed = false;
-            break;
-        }
-        let value = entry.text().or_else(|| entry.map()?.get("path")?.text());
-        let Some(path) = value.map(PathBuf::from).filter(|path| {
-            path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
-        }) else {
-            scan.indexed = false;
-            continue;
-        };
+    scan.indexed = visit_libraries(&data, |_, path, _| {
         scan.protected.insert(path.clone());
         let path = path.canonicalize().unwrap_or(path);
         scan.protected.insert(path.clone());
@@ -313,23 +326,67 @@ fn library_paths(root: &Path) -> LibraryPaths {
                 available,
             });
         }
-    }
+    });
     scan
 }
 
+/// Pass the original index paths to the caller before resolving any links.
+pub(crate) fn visit_libraries(
+    data: &kv::Map,
+    mut visit: impl FnMut(&str, PathBuf, &kv::Value),
+) -> bool {
+    let Some(libraries) = data.get("libraryfolders").and_then(kv::Value::map) else {
+        return false;
+    };
+    let paths = libraries
+        .iter()
+        .filter(|(key, _)| key.bytes().all(|byte| byte.is_ascii_digit()));
+    // An empty or partially rewritten index cannot prove that another library was removed.
+    let mut indexed = libraries
+        .keys()
+        .any(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
+    for (index, (key, entry)) in paths.enumerate() {
+        if index == 63 {
+            indexed = false;
+            break;
+        }
+        let value = entry.text().or_else(|| entry.map()?.get("path")?.text());
+        let Some(path) = value.map(PathBuf::from).filter(|path| {
+            path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
+        }) else {
+            indexed = false;
+            continue;
+        };
+        visit(key, path, entry);
+    }
+    indexed
+}
+
 pub(crate) fn library_index(root: &Path) -> Option<BTreeMap<String, kv::Value>> {
-    let bytes = match read_bounded(&root.join("steamapps/libraryfolders.vdf"), 4 * 1024 * 1024) {
+    read_library_index(|path, max| read_bounded(&root.join(path), max))
+}
+
+pub(crate) fn read_library_index(
+    mut read: impl FnMut(&str, usize) -> io::Result<Vec<u8>>,
+) -> Option<kv::Map> {
+    let bytes = match read("steamapps/libraryfolders.vdf", 4 * 1024 * 1024) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            read_bounded(&root.join("config/libraryfolders.vdf"), 4 * 1024 * 1024)
+            read("config/libraryfolders.vdf", 4 * 1024 * 1024)
         }
         other => other,
     };
     kv::parse(&bytes.ok()?)
 }
 
+pub(crate) const MANIFEST_LIMIT: usize = 2 * 1024 * 1024;
+
 pub(crate) fn manifest(path: &Path, root: &Path, app: u32) -> Option<Manifest> {
-    let bytes = read_bounded(path, 2 * 1024 * 1024).ok()?;
-    let data = kv::parse(&bytes)?;
+    let bytes = read_bounded(path, MANIFEST_LIMIT).ok()?;
+    parse_manifest(&bytes, root, app)
+}
+
+pub(crate) fn parse_manifest(bytes: &[u8], root: &Path, app: u32) -> Option<Manifest> {
+    let data = kv::parse(bytes)?;
     let fields = data.get("appstate")?.map()?;
     let field = |key| fields.get(key).and_then(kv::Value::text);
     if app_id(field("appid")?).ok()? != app {

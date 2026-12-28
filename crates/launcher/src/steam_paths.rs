@@ -27,38 +27,21 @@ impl SteamRoot {
         &self.path
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mount_device(&self) -> Option<(u64, u64)> {
+        self.mount.map(|id| (id, self.device))
+    }
+
     pub(crate) fn capture(path: &Path) -> io::Result<Self> {
         let path = path.canonicalize()?;
         #[cfg(target_os = "linux")]
         {
-            use std::os::{
-                fd::AsRawFd,
-                unix::fs::{MetadataExt, OpenOptionsExt},
-            };
+            use std::os::unix::fs::OpenOptionsExt;
             let dir = fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&path)?;
-            let fd = dir.as_raw_fd();
-            let metadata = dir.metadata()?;
-            if fs::read_link(format!("/proc/self/fd/{fd}"))? != path {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let bytes = read_bounded(Path::new(&format!("/proc/self/fdinfo/{fd}")), 4096)?;
-            let mount = std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|text| {
-                    text.lines()
-                        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse::<u64>().ok())
-                })
-                .filter(|mount| *mount != 0)
-                .ok_or(io::ErrorKind::InvalidData)?;
-            Ok(Self {
-                path,
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                mount: Some(mount),
-            })
+            Self::from_directory(path, &dir)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -72,6 +55,38 @@ impl SteamRoot {
                 mount: None,
             })
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_path(path: &Path, dir: &fs::File) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        if fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))? != path {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_directory(path: PathBuf, dir: &fs::File) -> io::Result<Self> {
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+        let fd = dir.as_raw_fd();
+        let metadata = dir.metadata()?;
+        Self::verify_path(&path, dir)?;
+        let bytes = read_bounded(Path::new(&format!("/proc/self/fdinfo/{fd}")), 4096)?;
+        let mount = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse::<u64>().ok())
+            })
+            .filter(|mount| *mount != 0)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            mount: Some(mount),
+        })
     }
 }
 

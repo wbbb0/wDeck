@@ -11,7 +11,7 @@ use std::{
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,22 +29,28 @@ pub struct SteamProduct {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Stamp {
+pub(crate) struct Stamp {
     device: u64,
     inode: u64,
     size: u64,
     times: [i64; 4],
 }
 
+impl From<&fs::Metadata> for Stamp {
+    fn from(m: &fs::Metadata) -> Self {
+        Self {
+            device: m.dev(),
+            inode: m.ino(),
+            size: m.len(),
+            times: [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()],
+        }
+    }
+}
+
 impl Stamp {
     fn of(path: &Path) -> io::Result<Option<Self>> {
         match fs::symlink_metadata(path) {
-            Ok(m) if m.is_file() || m.is_dir() => Ok(Some(Self {
-                device: m.dev(),
-                inode: m.ino(),
-                size: m.len(),
-                times: [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()],
-            })),
+            Ok(m) if m.is_file() || m.is_dir() => Ok(Some(Self::from(&m))),
             Ok(_) => Err(io::Error::from(io::ErrorKind::InvalidData)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -284,23 +290,18 @@ impl SteamPresence {
     }
 
     pub fn read_products(root: &Path, candidates: &BTreeSet<u32>) -> BTreeMap<u32, SteamProduct> {
-        appinfo::read_info_limited(
-            root,
-            candidates,
-            96 * 1024 * 1024,
-            Instant::now() + Duration::from_millis(750),
-        )
-        .into_iter()
-        .map(|(id, info)| {
-            (
-                id,
-                SteamProduct {
-                    name: info.name,
-                    game: info.kind != appinfo::Kind::Other,
-                },
-            )
-        })
-        .collect()
+        appinfo::read_info_limited(root, candidates, &|| false)
+            .into_iter()
+            .map(|(id, info)| {
+                (
+                    id,
+                    SteamProduct {
+                        name: info.name,
+                        game: info.kind != appinfo::Kind::Other,
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn state(&self, id: u32) -> SteamPresenceKind {

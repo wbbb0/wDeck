@@ -34,6 +34,14 @@ impl Core {
         if !self.ui.valid(r, epoch, msg.seq) {
             return Ok(());
         }
+        // These replies carry no user action. The private channel, serial,
+        // navigation and window must all match even before the first heartbeat.
+        match msg.command {
+            Command::FramePrepared(target) => return self.frame_prepared(r, epoch, target),
+            Command::FrameReady(frame) => return self.frame_ready(r, epoch, msg.generation, frame),
+            Command::FrameFailed {target,content} => return self.frame_failed(r, epoch, target, content),
+            _ => {}
+        }
         // A Files tab can lose focus while a credential check is still
         // queued. It may cancel its own request after the input handoff.
         if matches!(r, Role::Files | Role::Import) {
@@ -58,7 +66,9 @@ impl Core {
         // Home can already be mapped while one of the two exclusive device
         // grabs is still pending. No client may create work in this interval.
         if !self.monitor.accepts(self.managed, &msg.command) {
-            self.inform("正在连接手柄，请稍候");
+            if self.monitor.frame.is_none() {
+                self.inform("正在连接手柄，请稍候");
+            }
             return Ok(());
         }
         let generation = msg.generation;

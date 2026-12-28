@@ -74,9 +74,12 @@ def fixtures(directory, count):
                        sha256=hashlib.sha256("".join(sorted(hashes)).encode()).hexdigest())
 
 
+PROTOCOL = 2
+
+
 def packet(event):
     data = json.dumps(event, separators=(",", ":")).encode()
-    return struct.pack("<HI", 1, len(data)) + data
+    return struct.pack("<HI", PROTOCOL, len(data)) + data
 
 
 def read_exact(channel, size):
@@ -91,7 +94,7 @@ def read_exact(channel, size):
 
 def receive(channel):
     version, size = struct.unpack("<HI", read_exact(channel, 6))
-    if version != 1 or not 0 < size <= 128 * 1024:
+    if version != PROTOCOL or not 0 < size <= 128 * 1024:
         raise ValueError(f"invalid UI packet version={version} size={size}")
     return json.loads(read_exact(channel, size))
 
@@ -298,6 +301,23 @@ class Client:
         self.launched = launched
         self.challenge = 0
         self.generation = 0
+
+    def activate(self, generation, *content, show=None):
+        target = dict(generation=generation, window=self.window, task=self.role, sidebar=False)
+        self.channel.sendall(packet({"PrepareFrame": target}))
+        if receive(self.channel)["command"] != {"FramePrepared": target}:
+            raise RuntimeError("unexpected preparation reply")
+        result = self.commands(activation(self.role, True, True, generation), *content)
+        if show is not None:
+            show(self.window)
+            result["mapped"] = now()
+        frame = dict(target=target, content=len(content))
+        self.channel.sendall(packet({"PresentFrame": frame}))
+        ready = receive(self.channel)
+        if ready["command"] != {"FrameReady": frame} or ready["generation"] != generation:
+            raise RuntimeError("unexpected frame reply")
+        self.channel.sendall(packet({"CommitFrame": frame}))
+        return result
 
     def commands(self, *events, expect=None):
         self.challenge += 1
@@ -534,7 +554,7 @@ def paced(client, damage, steps, period_ms, processes, threshold):
 
 def start_home(home, damage, games, x, geometry, threshold):
     x.show(home.window)
-    home.commands(activation("home", True, True), {"HomeTab": "library"})
+    home.activate(1, {"HomeTab": "library"})
     time.sleep(.35)
     sx, sy = geometry[0] * 3 // 4, geometry[1] // 4
     blank = x.pixels(home.window, sx, sy)
@@ -657,16 +677,15 @@ def transitions(args, root, out, label, games, env, x, processes):
                 stamp = now()
                 epoch = next_generation()
                 home.commands(activation("home", False, True, epoch))
-                result = shell.commands(activation("shell", True, True, epoch), quick_page())
-                x.show(shell.window)
-                return dict(result, start=stamp, mapped=now())
+                result = shell.activate(epoch, quick_page(), show=x.show)
+                return dict(result, start=stamp)
 
             def close_sidebar():
                 epoch = next_generation()
                 x.hide(shell.window)
                 shell.commands(activation("shell", False, False, epoch))
                 x.show(home.window)
-                home.commands(activation("home", True, True, epoch))
+                home.activate(epoch)
 
             def background(seconds):
                 home.commands(activation("home", False, False, next_generation()))
@@ -674,7 +693,7 @@ def transitions(args, root, out, label, games, env, x, processes):
                 time.sleep(seconds)
                 stamp = now()
                 x.show(home.window)
-                return dict(home.commands(activation("home", True, True, next_generation())), start=stamp)
+                return dict(home.activate(next_generation()), start=stamp)
 
             side_cold = open_sidebar()
             time.sleep(.30)
@@ -756,7 +775,7 @@ def main():
                    geometry=args.geometry, display=args.server, software_gl=args.software_gl,
                    events_per_pass=args.events,
                    binary_sha256={role: sha256(args.binaries / ("wdeck-" + role)) for role in ("home", "shell")},
-                   clock="CLOCK_MONOTONIC microseconds", smoke_protocol="UI stdin socketpair v1",
+                   clock="CLOCK_MONOTONIC microseconds", smoke_protocol=f"UI stdin socketpair v{PROTOCOL}",
                    interpretation={
                        "dispatch": "IPC send through UI event handling and following Pong receipt",
                        "render": "Slint AfterRendering callback before external presentation",

@@ -176,6 +176,9 @@ pub enum Phase {
     Thaw,
     Compositor,
     Output,
+    /// Render the candidate with its own page context, without granting input.
+    Present,
+    Frame,
     Verify,
 }
 #[derive(Default)]
@@ -197,21 +200,27 @@ pub struct Focus {
 }
 impl Focus {
     pub fn active(&self) -> Option<Target> {
-        if self.confirmed {
+        if self.phase == Phase::Present {
+            self.target.as_ref().map(Scene::owner)
+        } else if self.confirmed {
             self.current.as_ref().map(Scene::owner)
         } else {
             None
         }
     }
     pub fn base(&self) -> Option<&Target> {
-        self.current.as_ref().map(|s| &s.base)
+        if self.phase == Phase::Present {
+            self.target.as_ref().map(|s| &s.base)
+        } else {
+            self.current.as_ref().map(|s| &s.base)
+        }
     }
     pub fn nested_sidebar(&self) -> bool {
-        self.confirmed
-            && self
-                .current
-                .as_ref()
-                .is_some_and(Scene::sidebar_over_switcher)
+        if self.phase == Phase::Present {
+            self.target.as_ref().is_some_and(Scene::sidebar_over_switcher)
+        } else {
+            self.confirmed && self.current.as_ref().is_some_and(Scene::sidebar_over_switcher)
+        }
     }
     /// Translate only after checking the authenticated transport identity and
     /// current generation. The standalone Shell cannot control a nested page.
@@ -410,7 +419,7 @@ impl Focus {
     }
     pub fn scene_to_validate(&self) -> Option<&Scene> {
         match self.phase {
-            Phase::Output | Phase::Verify => self.target.as_ref(),
+            Phase::Output | Phase::Present | Phase::Frame | Phase::Verify => self.target.as_ref(),
             Phase::Idle if self.confirmed => self.current.as_ref(),
             _ => None,
         }

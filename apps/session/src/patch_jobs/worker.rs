@@ -1,5 +1,6 @@
 use super::*;
 use std::{ffi::OsStr, sync::Weak};
+use wdeck_launcher::LauncherError;
 use wdeck_storage::{
     check_disjoint,
     fs::{Dir, Stamp},
@@ -10,11 +11,49 @@ use wdeck_storage::{
 const INDEX_BUDGET: usize = 64 * 1024 * 1024;
 const MAX_DRAFTS: usize = 4;
 
+fn target_evidence<T>(evidence: wdeck_launcher::Result<T>, cancel: &Cancellation) -> Result<T> {
+    cancel.check()?;
+    evidence.map_err(|error| {
+        let reason = match &error {
+            LauncherError::SteamMountUnavailable => "无法核实 Steam 库挂载，请检查本地存储卷",
+            LauncherError::SteamActivityUnknown => "无法核实 Steam 库清单、游戏类型或安装状态",
+            LauncherError::InvalidAppId => "Steam 游戏编号无效，请重新扫描游戏库",
+            LauncherError::SteamBusy => "此游戏需要更新或正在下载，请先在 Steam 中完成操作",
+            _ => crate::run::reason(error.clone()),
+        };
+        anyhow::Error::new(error).context(reason)
+    })
+}
+
+pub(super) fn current_origin(
+    steam: &SteamRoot,
+    target: &SteamPatchTarget,
+    cancel: &Cancellation,
+) -> Result<RootIdentity> {
+    let file = target_evidence(
+        target.revalidate_cancellable(steam.path(), &|| cancel.is_cancelled()),
+        cancel,
+    )?;
+    let dir = Dir::from_file(file)?;
+    let origin = RootIdentity::from_dir(&dir)?;
+    ensure!(
+        origin.open_verified(target.path())?.identity()? == dir.identity()?,
+        "游戏目录已变化"
+    );
+    Ok(origin)
+}
+
 impl Game {
     fn check_client(&self) -> Result<()> {
         // A missing client in the actor's last census is not proof of exit.
-        wdeck_launcher::verify_switch_steam(self.client.as_ref(), &[], &[])?;
-        Ok(())
+        wdeck_launcher::verify_switch_steam(self.client.as_ref(), &[], &[]).map_err(|error| {
+            let reason = match &error {
+                LauncherError::SteamBusy if self.client.is_none() => "请先完全退出未接管的 Steam",
+                LauncherError::ProcessUnavailable => "无法核实 Steam 进程状态",
+                _ => crate::run::reason(error.clone()),
+            };
+            anyhow::Error::new(error).context(reason)
+        })
     }
 
     fn capture(self, scope: &Scope, cancel: &Cancellation) -> Result<Arc<Checked>> {
@@ -25,20 +64,16 @@ impl Game {
         );
         check_disjoint(std::slice::from_ref(&self.path), &scope.common, cancel)?;
         self.check_client()?;
-        let evidence = SteamPatchTarget::capture_cancellable(
-            self.steam.path(),
-            &self.app,
-            &self.path,
-            &|| cancel.is_cancelled(),
+        let evidence = target_evidence(
+            SteamPatchTarget::capture_cancellable(
+                self.steam.path(),
+                &self.app,
+                &self.path,
+                &|| cancel.is_cancelled(),
+            ),
+            cancel,
         )?;
-        let dir = Dir::from_file(
-            evidence.revalidate_cancellable(self.steam.path(), &|| cancel.is_cancelled())?,
-        )?;
-        let origin = RootIdentity::from_dir(&dir)?;
-        ensure!(
-            origin.open_verified(&self.path)?.identity()? == dir.identity()?,
-            "游戏目录已变化"
-        );
+        let origin = current_origin(&self.steam, &evidence, cancel)?;
         Ok(Arc::new(Checked {
             game: self,
             evidence,
@@ -53,13 +88,8 @@ impl Checked {
         let state = wdeck_launcher::steam_root_state();
         ensure!(state.ready() == Some(&self.game.steam), "Steam 目录已变化");
         self.game.check_client()?;
-        let file = self
-            .evidence
-            .revalidate_cancellable(self.game.steam.path(), &|| cancel.is_cancelled())?;
-        let dir = Dir::from_file(file)?;
         ensure!(
-            RootIdentity::from_dir(&dir)? == self.origin
-                && self.origin.open_verified(self.path())?.identity()? == dir.identity()?,
+            current_origin(&self.game.steam, &self.evidence, cancel)? == self.origin,
             "游戏目录已变化"
         );
         cancel.check()
@@ -381,5 +411,33 @@ pub(super) fn run(rx: Receiver<Request>, reports: Sender<Reply>) {
         if reports.send(Reply::Complete(id, event)).is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_errors_preserve_stage_and_cancellation() {
+        let cancel = Cancellation::default();
+        for (error, hint) in [
+            (LauncherError::SteamMountUnavailable, "挂载"),
+            (LauncherError::SteamLibraryChanged, "已变化"),
+            (LauncherError::SteamActiveGame, "退出"),
+            (LauncherError::SteamActivityUnknown, "清单"),
+            (LauncherError::SteamBusy, "更新"),
+        ] {
+            let result = target_evidence::<()>(Err(error.clone()), &cancel).unwrap_err();
+            assert_eq!(result.downcast_ref::<LauncherError>(), Some(&error));
+            assert!(result.to_string().contains(hint));
+        }
+        cancel.cancel();
+        let result =
+            target_evidence::<()>(Err(LauncherError::SteamMountUnavailable), &cancel).unwrap_err();
+        assert_eq!(
+            wdeck_storage::issue(&result),
+            wdeck_storage::Issue::Cancelled
+        );
     }
 }

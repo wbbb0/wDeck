@@ -11,16 +11,32 @@ fn db() -> Result<Connection> {
 }
 
 fn choice(path: &Path) -> Check {
+    let parent = if path.is_file() {
+        path.parent().unwrap()
+    } else {
+        path
+    };
     let request = BrowseRequest {
-        path: path.into(),
+        path: parent.into(),
         browser: 1,
         serial: 1,
         ..Default::default()
     };
-    let snapshot = wdeck_browse::scan(&request, path, path, None, || true).unwrap();
-    PickPage::from_snapshot(&snapshot.page(&request), &snapshot)
+    let snapshot = wdeck_browse::scan(&request, parent, parent, None, || true).unwrap();
+    let page = snapshot.page(&request);
+    let choice = if path == parent {
+        FileChoice::Current
+    } else {
+        FileChoice::Row(
+            page.entries
+                .iter()
+                .position(|item| Some(item.path.as_os_str()) == path.file_name())
+                .unwrap(),
+        )
+    };
+    PickPage::from_snapshot(&page, &snapshot)
         .unwrap()
-        .choice(FileChoice::Current)
+        .choice(choice)
         .unwrap()
 }
 
@@ -31,6 +47,18 @@ pub(crate) fn patch_fixture(home: &Path) -> Result<(PathBuf, PathBuf)> {
     ensure!(home.is_absolute(), "expected an isolated home");
     fs::create_dir_all(home.join(".local/share"))?;
     fs::create_dir(&steam)?;
+    if crate::enabled("WD_PATCH_SUBVOLUME") {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            Command::new("btrfs")
+                .args(["subvolume", "create"])
+                .arg(&apps)
+                .status()?
+                .success(),
+            "could not create test subvolume"
+        );
+        ensure!(fs::metadata(&steam)?.dev() != fs::metadata(&apps)?.dev());
+    }
     fs::create_dir_all(&path)?;
     fs::create_dir(steam.join("appcache"))?;
     fs::write(
@@ -65,7 +93,8 @@ fn fixture(home: &Path) -> Result<(Game, Scope, PathBuf)> {
     let (path, patch) = super::patch_fixture(home)?;
     let steam = home.join(".local/share/Steam");
     let data = home.join("private");
-    fs::create_dir(&data)?;
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&data)?;
     let scope = Scope {
         saves: data.join("saves"),
         source: vec![steam, path.clone()],
@@ -168,7 +197,28 @@ fn guarded_publication() -> Result<()> {
 }
 
 fn isolated_worker(home: &Path) -> Result<()> {
+    ensure!(
+        home.read_dir()?.next().is_none(),
+        "expected an empty test HOME"
+    );
     let (game, scope, patch) = fixture(home)?;
+    let archive = crate::enabled("WD_PATCH_ZIP");
+    let source_path = if archive {
+        let path = home.join("patch.zip");
+        ensure!(
+            Command::new("python3")
+                .args(["-I", "-B", "-m", "zipfile", "-c"])
+                .arg(&path)
+                .args(["Data", "old"])
+                .current_dir(&patch)
+                .status()?
+                .success(),
+            "could not create test archive"
+        );
+        path
+    } else {
+        patch.clone()
+    };
     let db = db()?;
     let mut jobs = Jobs::open(&db)?;
     let mut denied = scope.clone();
@@ -183,14 +233,14 @@ fn isolated_worker(home: &Path) -> Result<()> {
     let target = target?;
     let id = jobs.send(Work::Scan(choice(&game.path), None), scope.clone())?;
     assert!(matches!(jobs.receive(&db, id)?, Event::Scanned(_, Err(_))));
-    let id = jobs.send(Work::Scan(choice(&patch), None), scope.clone())?;
+    let id = jobs.send(Work::Scan(choice(&source_path), None), scope.clone())?;
     let Event::Scanned(ticket, source) = jobs.receive(&db, id)? else {
         panic!()
     };
     assert_eq!(ticket, id);
     let source = source?;
-    assert_eq!(source.path(), patch);
-    assert_eq!(source.input_bytes(), 0);
+    assert_eq!(source.path(), source_path);
+    assert_eq!(source.input_bytes() > 0, archive);
     let ids = source
         .index()
         .children(None)?
@@ -285,9 +335,54 @@ fn isolated_worker(home: &Path) -> Result<()> {
         target: target?,
         ..plan
     };
-    fs::write(patch.join("old"), b"changed")?;
+    fs::write(
+        if archive {
+            source_path
+        } else {
+            patch.join("old")
+        },
+        b"changed",
+    )?;
     assert!(jobs.preview(&db, &plan, &scope).is_err());
     fs::write(home.join("verified"), [])?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "explicit read-only access to the user's local Steam catalogue"]
+fn read_only_steam_targets() -> Result<()> {
+    use wdeck_launcher::{
+        discover_steam, steam_root_state, verify_switch_steam, SteamInstallState,
+    };
+    ensure!(
+        crate::enabled("WD_INSPECT_STEAM"),
+        "read-only check not requested"
+    );
+    let state = steam_root_state();
+    let steam = state.ready().context("Steam root unavailable")?;
+    let catalogue = discover_steam(steam.path())?;
+    let client = verify_switch_steam(None, &[], &[]);
+    eprintln!("client without lease: {client:?}");
+    let mut checked = 0;
+    let mut total = 0;
+    let cancel = Cancellation::default();
+    for game in &catalogue.games {
+        for install in &game.installations {
+            if install.state != SteamInstallState::Ready {
+                continue;
+            }
+            total += 1;
+            let result = SteamPatchTarget::capture(steam.path(), &game.app_id, &install.path)
+                .map_err(anyhow::Error::from)
+                .and_then(|target| worker::current_origin(steam, &target, &cancel));
+            match result {
+                Ok(_) => checked += 1,
+                Err(e) => eprintln!("target {total}: {e}"),
+            }
+        }
+    }
+    eprintln!("checked {checked}/{total} ready Steam targets");
+    ensure!(total > 0 && checked == total);
     Ok(())
 }
 

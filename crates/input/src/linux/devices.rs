@@ -658,9 +658,12 @@ fn unordered_conflict(
     }) else {
         return false;
     };
-    // No cross-clock comparison: the other node must have contributed no
-    // report and still be drained *after* both reads, in either fd order.
-    pending.iter().any(|(_, node, _)| node != xbox) || !peer_idle(!xbox)
+    // Only a button edge on the other node can change the chord. Complete
+    // analog-only reports must not interrupt a held direction. Still require
+    // a drained peer after both reads, since a partial report may hide a key.
+    pending.iter().any(|(_, node, event)| {
+        node != xbox && matches!(event.sample(), Some((_, DeviceSample::Button { .. })))
+    }) || !peer_idle(!xbox)
 }
 
 fn queue_empty(fd: std::os::fd::BorrowedFd<'_>) -> bool {
@@ -1498,6 +1501,36 @@ mod filter_tests {
                 );
                 assert!(unordered_conflict(&events, |_| false));
             }
+        }
+    }
+
+    #[test]
+    fn a_complete_stick_report_does_not_make_a_separate_fn_edge_ambiguous() {
+        let mut reports = [
+            (
+                SystemTime::UNIX_EPOCH,
+                false,
+                PhysicalEvent::Button {
+                    device: 1,
+                    button: Button::BackLeft,
+                    pressed: true,
+                },
+            ),
+            (
+                SystemTime::UNIX_EPOCH,
+                true,
+                PhysicalEvent::Axis {
+                    device: 2,
+                    axis: Axis::LeftX,
+                    raw: 2000,
+                    normalized: 0.06,
+                },
+            ),
+        ];
+        for _ in 0..2 {
+            assert!(!unordered_conflict(&reports, |xbox| xbox));
+            assert!(unordered_conflict(&reports, |_| false));
+            reports.reverse();
         }
     }
 

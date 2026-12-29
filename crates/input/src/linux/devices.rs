@@ -690,6 +690,10 @@ impl Devices {
         self.mapped_sources = mapped;
     }
 
+    pub fn keyboard_read_before(&self) -> Option<(u64, Duration)> {
+        self.order.keyboard
+    }
+
     pub fn retire_reports(&mut self) {
         let pending = !self.order.pending.is_empty();
         self.order.clear();
@@ -958,6 +962,9 @@ impl Devices {
             }
             if let Some(kind) = managed {
                 let xbox = kind == "xb360";
+                // A partially timed pair cannot supply evidence for a
+                // chassis hold. Decoded ordinary buttons are still usable.
+                let clock = clock.filter(|_| paired_clock);
                 let mapped = self
                     .mapped_sources
                     .is_some_and(|ids| ids.contains(&device.info.id));

@@ -4,7 +4,7 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
-mod gestures;
+pub(crate) mod gestures;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod x11 {
@@ -1182,7 +1182,8 @@ fn reserves_safety_keys_and_only_consumes_one_home_terminal_action() {
             vec![InputEvent::SidebarGesture {
                 press: SidebarPress {
                     generation: 1,
-                    gesture: 1,
+                    gesture: 0, // numbered only when the worker actually delivers it
+                    lease: None,
                     pressed_at: None,
                     source: SidebarSource::QuickAccess { device: 1 },
                     banner: SidebarBanner::Unknown

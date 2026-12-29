@@ -1530,7 +1530,7 @@ impl Core {
             Action::Home => self.show_home(),
             Action::Previous => self.previous(),
             Action::Switcher => self.toggle(Role::Switcher),
-            Action::Sidebar => Ok(()), // side effects require SidebarGesture evidence
+            Action::Sidebar | Action::Screenshot => Ok(()), // Require typed press evidence.
             // Only open the menu. Selection and confirmation still belong to the shell.
             Action::PowerMenu => self.chassis(hardware::Button::Power),
             Action::VolumeUp => self.chassis(hardware::Button::Up),

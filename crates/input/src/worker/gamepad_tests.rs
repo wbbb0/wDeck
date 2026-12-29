@@ -305,16 +305,26 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
             timed(Button::QuickAccess, false),
         ])
         .unwrap();
-    wait(InputEvent::SidebarGesture {
-        press: SidebarPress {
-            generation: 7,
-            gesture: 1,
-            pressed_at: Some(changed_at),
-            source: SidebarSource::QuickAccess { device: 1 },
-            banner,
-        },
-        fn_held: true,
-    });
+    let until = Instant::now() + deadline;
+    loop {
+        let remaining = until.saturating_duration_since(Instant::now());
+        match worker.events.recv_timeout(remaining).unwrap() {
+            InputEvent::SidebarGesture { press, fn_held } => {
+                assert!(fn_held && press.current() && press.lease.is_some());
+                assert_eq!(press.generation, 7);
+                assert_ne!(press.gesture, 0);
+                assert_eq!(press.pressed_at, Some(changed_at));
+                assert_eq!(press.source, SidebarSource::QuickAccess { device: 1 });
+                assert_eq!(press.banner, banner);
+                break;
+            }
+            event @ (InputEvent::Error { .. }
+            | InputEvent::OutputLost { .. }
+            | InputEvent::System { .. }
+            | InputEvent::Screenshot(_)) => panic!("{event:?}"),
+            _ => {}
+        }
+    }
     assert_eq!(reports.recv_timeout(deadline).unwrap(), (3, 0, 0));
     physical
         .send(vec![timed(Button::BackLeft, false), raw(0, 0)])

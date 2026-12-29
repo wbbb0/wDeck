@@ -163,6 +163,7 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
     let mut route = InputRoute {
         engine: Engine::default(),
         backend: LinuxBackend::new(InputOptions {
+            system_keys: Default::default(),
             display: Some(display),
             devices: Vec::new(),
         })

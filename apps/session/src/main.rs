@@ -131,6 +131,7 @@ impl Services {
         tx: Sender<Signal>,
         db: &rusqlite::Connection,
         managed: bool,
+        system_keys: wdeck_input::SystemKeys,
     ) -> Result<Self> {
         let display = std::env::var("DISPLAY").context("DISPLAY is required")?;
         let mut devices = vec![];
@@ -151,6 +152,7 @@ impl Services {
         };
         let x = platform::spawn_with_focus(Some(display.clone()), control)?;
         let pad = wdeck_input::spawn(wdeck_input::InputOptions {
+            system_keys,
             devices,
             display: Some(display),
         })?;
@@ -537,7 +539,13 @@ impl Core {
         } else {
             None
         };
-        let services = Services::open(&paths, tx, &db, managed)?;
+        let services = Services::open(
+            &paths,
+            tx,
+            &db,
+            managed,
+            wdeck_layouts::system_keys(device_kind),
+        )?;
         let bottom_timeout = db::preference::<u32>(&db, "bottom_timeout")?
             .filter(|v| *v == 0 || (5..=3600).contains(v))
             .unwrap_or(60);

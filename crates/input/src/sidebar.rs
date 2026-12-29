@@ -38,6 +38,7 @@ pub struct SidebarPress {
     pub source: SidebarSource,
     pub pressed_at: Option<Instant>,
     pub banner: SidebarBanner,
+    pub(crate) lease: Option<crate::SourceLease>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,6 +48,10 @@ pub enum SidebarTarget<'a> {
 }
 
 impl SidebarPress {
+    pub fn current(&self) -> bool {
+        self.lease.as_ref().is_none_or(crate::SourceLease::current)
+    }
+
     /// The caller checks its focus plan, source lease and one-shot gesture id.
     /// Unknown, replaced and expired presses have no fallback action.
     pub fn resolve(&self, current: Option<&Notice>, now: Instant) -> Option<SidebarTarget<'_>> {
@@ -144,6 +149,7 @@ impl SidebarTimeline {
             source,
             pressed_at,
             banner,
+            lease: None,
         }
     }
 }

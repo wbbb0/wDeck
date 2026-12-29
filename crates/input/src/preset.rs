@@ -272,6 +272,7 @@ choices!(SystemAction {
     Sidebar,
     PowerMenu,
     ToggleKeyboard,
+    Screenshot,
 });
 
 impl SystemAction {

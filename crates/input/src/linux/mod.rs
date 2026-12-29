@@ -302,6 +302,9 @@ impl Backend for LinuxBackend {
         Ok(())
     }
 
+    fn keyboard_read_before(&self) -> Option<(u64, Duration)> {
+        self.devices.keyboard_read_before()
+    }
     fn retire_reports(&mut self) {
         self.devices.retire_reports();
     }

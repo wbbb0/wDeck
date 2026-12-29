@@ -55,7 +55,8 @@ impl InputWorker {
 pub fn spawn(options: InputOptions) -> io::Result<InputWorker> {
     #[cfg(target_os = "linux")]
     {
-        start(crate::linux::LinuxBackend::new(options)?)
+        let keys = options.system_keys;
+        start_with_keys(crate::linux::LinuxBackend::new(options)?, keys)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -69,12 +70,21 @@ pub fn spawn(options: InputOptions) -> io::Result<InputWorker> {
 
 pub fn spawn_simulated() -> io::Result<(InputWorker, Sender<PhysicalEvent>, Receiver<OutputEvent>)>
 {
+    spawn_simulated_with_keys(SystemKeys::Generic)
+}
+
+pub fn spawn_simulated_with_keys(
+    keys: SystemKeys,
+) -> io::Result<(InputWorker, Sender<PhysicalEvent>, Receiver<OutputEvent>)> {
     let (physical_tx, physical_rx) = mpsc::channel();
     let (output_tx, output_rx) = mpsc::channel();
-    let worker = start(FakeBackend {
-        physical: physical_rx,
-        output: output_tx,
-    })?;
+    let worker = start_with_keys(
+        FakeBackend {
+            physical: physical_rx,
+            output: output_tx,
+        },
+        keys,
+    )?;
     Ok((worker, physical_tx, output_rx))
 }
 
@@ -138,6 +148,9 @@ pub(crate) trait Backend: Send + 'static {
     ) -> Result<(), OutputLoss> {
         Ok(())
     }
+    fn keyboard_read_before(&self) -> Option<(u64, Duration)> {
+        None
+    }
     fn retire_reports(&mut self) {}
     fn idle_tracking(&mut self, _enabled: bool) {}
     fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>>;
@@ -193,7 +206,12 @@ impl Backend for FakeBackend {
     }
 }
 
-fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
+#[cfg(test)]
+fn start(backend: impl Backend) -> io::Result<InputWorker> {
+    start_with_keys(backend, SystemKeys::Generic)
+}
+
+fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<InputWorker> {
     let (channel, command_rx) = mpsc::channel();
     #[cfg(target_os = "linux")]
     let wake = Arc::new(crate::wake::Wake::new()?);
@@ -209,6 +227,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
         .name("wdeck-input".into())
         .spawn(move || {
             let mut engine = Engine::default();
+            engine.keys = keys;
             let mut next_command = None;
             let mut mapped_frame = Vec::new();
             let mut next_keyboard_focus_check = Instant::now();
@@ -238,6 +257,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                 if stop {
                     break;
                 }
+                let read_started = Instant::now();
                 let mut batch = backend.poll(now);
                 // A device edge can arrive during poll. Validate against the
                 // end of this read, never against the preceding wakeup.
@@ -385,6 +405,9 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                 if refresh_seat(&mut engine, &mut backend, &event_tx, now) {
                     mapped_frame.clear();
                     continue;
+                }
+                if let Some((id, before)) = backend.keyboard_read_before() {
+                    engine.settle_quick(id, before, read_started);
                 }
                 engine.tick_game_output(now);
                 engine.repeat_navigation(now);
@@ -811,7 +834,13 @@ fn drain(
     if wrote && result.is_ok() {
         result = backend.flush();
     }
-    outgoing.retain(|event| {
+    outgoing.retain_mut(|event| {
+        if let InputEvent::SidebarGesture { press, .. } = event {
+            return engine.sidebar_current(press) && backend.seat_active();
+        }
+        if let InputEvent::Screenshot(press) = event {
+            return engine.screenshot_current(press) && backend.seat_active();
+        }
         let generation = match event {
             InputEvent::Stopped { generation }
             | InputEvent::RoutesReady { generation, .. }
@@ -863,6 +892,7 @@ fn drain(
                     | InputEvent::BottomEditorContact { .. }
                     | InputEvent::BottomEditorKey { .. }
                     | InputEvent::System { .. }
+                    | InputEvent::Screenshot(_)
                     | InputEvent::SidebarGesture {
                         press: SidebarPress {
                             source: SidebarSource::Mapping { .. },
@@ -907,6 +937,24 @@ fn drain(
                     | InputEvent::MainGate { .. }
             )
         {
+            if let Some(gesture) = match &mut event {
+                InputEvent::SidebarGesture { press, .. } => Some(&mut press.gesture),
+                InputEvent::Screenshot(press) => Some(&mut press.gesture),
+                _ => None,
+            } {
+                // One sequence for worker terminals, independent of X. Issued
+                // after verification in actual send order, never on key down.
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                if *gesture == 0 {
+                    let Ok(serial) =
+                        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    else {
+                        continue;
+                    };
+                    *gesture = serial;
+                }
+            }
             let _ = events.send(event);
         }
     }
@@ -940,6 +988,7 @@ fn fault(
                 | InputEvent::Home { .. }
                 | InputEvent::QuickAccess { .. }
                 | InputEvent::SidebarGesture { .. }
+                | InputEvent::Screenshot(_)
                 | InputEvent::BottomEditorContact { .. }
                 | InputEvent::BottomEditorKey { .. }
                 | InputEvent::System { .. }
@@ -980,6 +1029,146 @@ fn fault(
 #[cfg(test)]
 mod fault_tests {
     use super::*;
+
+    #[test]
+    fn terminal_order_follows_completion_and_replay_keeps_the_number() {
+        use crate::tests::gestures::*;
+        let now = Instant::now();
+        for us in [399_999, 400_000] {
+            let mut engine = handheld(now, Target::Ui { window: 1 }, Preset::desktop());
+            engine.keys = SystemKeys::PocketDs;
+            let (tx, rx) = mpsc::channel();
+            let mut backend = FailingOutput::default();
+            quick(&mut engine, true, 0, now, now);
+            timed(&mut engine, 2, Button::Extra, true, now);
+            timed(&mut engine, 2, Button::Extra, false, now);
+            drain(&mut engine, &mut backend, &tx).unwrap();
+            let first = rx.try_recv().unwrap();
+            let InputEvent::Screenshot(first_press) = &first else {
+                panic!()
+            };
+            assert_eq!(
+                first_press.control,
+                ScreenshotControl::Button(Button::Extra)
+            );
+            let released = now + Duration::from_micros(us);
+            quick(&mut engine, false, us, released, released);
+            engine.event(first.clone());
+            drain(&mut engine, &mut backend, &tx).unwrap();
+            let second = rx.try_recv().unwrap();
+            let second_id = match second {
+                InputEvent::Screenshot(press) if us == 400_000 => press.gesture,
+                InputEvent::SidebarGesture { press, .. } if us < 400_000 => press.gesture,
+                other => panic!("{other:?}"),
+            };
+            assert!(first_press.gesture > 0 && second_id > first_press.gesture);
+            assert_eq!(rx.try_recv().unwrap(), first);
+            assert!(rx.try_recv().is_err());
+            engine.physical(PhysicalEvent::Disconnect { device: 1 }, now);
+            assert!(!first_press.current());
+        }
+    }
+
+    #[test]
+    fn screenshot_delivery_checks_focus_and_never_replays_failed_reports() {
+        use crate::tests::gestures::*;
+        for mapped in [false, true] {
+            for first_delivered in [false, true] {
+                let mut preset = if mapped {
+                    Preset::mapped_xbox()
+                } else {
+                    Preset::desktop()
+                };
+                preset.bindings.insert(
+                    Button::South,
+                    Binding::System {
+                        action: SystemAction::Screenshot,
+                    },
+                );
+                let now = Instant::now();
+                let mut engine = handheld(now, Target::Game { window: 2 }, preset);
+                engine.set_mapped_sources(Some([1, 2]));
+                engine.private_route.request = Some(7);
+                engine.set_mapped_active(true);
+                let (tx, rx) = mpsc::channel();
+                let mut backend = FailingOutput::default();
+                for succeed in [first_delivered, false] {
+                    timed(&mut engine, 1, Button::South, true, now);
+                    timed(&mut engine, 1, Button::South, false, now);
+                    backend.reject_verify = !succeed;
+                    let result = drain(&mut engine, &mut backend, &tx);
+                    if !succeed {
+                        fault(&mut engine, &mut backend, &tx, result.unwrap_err());
+                        break;
+                    }
+                    result.unwrap();
+                }
+                let shots: Vec<_> = rx
+                    .try_iter()
+                    .filter_map(|event| match event {
+                        InputEvent::Screenshot(press) => Some(press.source),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(shots.len(), usize::from(first_delivered));
+                if first_delivered {
+                    assert_eq!(
+                        shots[0],
+                        if mapped {
+                            ScreenshotSource::Mapped { request: 7 }
+                        } else {
+                            ScreenshotSource::Layout
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mapped_keyboard_revoke_discards_mappings_but_not_chassis_terminals() {
+        use crate::tests::gestures::*;
+        let now = Instant::now();
+        let mut preset = Preset::mapped_xbox();
+        preset.bindings.insert(
+            Button::South,
+            Binding::System {
+                action: SystemAction::Screenshot,
+            },
+        );
+        preset.bindings.insert(
+            Button::East,
+            Binding::System {
+                action: SystemAction::ToggleKeyboard,
+            },
+        );
+        let mut engine = handheld(now, Target::Game { window: 2 }, preset);
+        engine.keys = SystemKeys::PocketDs;
+        engine.set_mapped_sources(Some([1, 2]));
+        engine.private_route.request = Some(5);
+        engine.private_route.wanted = true;
+        engine.private_route.acknowledged = Some(PadState::Forwarding);
+        engine.set_mapped_active(true);
+        timed(&mut engine, 2, Button::Extra, true, now);
+        timed(&mut engine, 1, Button::South, true, now);
+        timed(&mut engine, 1, Button::East, true, now);
+        engine.revoke_mapped(true);
+        let (tx, rx) = mpsc::channel();
+        drain(&mut engine, &mut FailingOutput::default(), &tx).unwrap();
+        assert!(matches!(
+            rx.try_iter().collect::<Vec<_>>().as_slice(),
+            [
+                InputEvent::Screenshot(ScreenshotPress {
+                    source: ScreenshotSource::Chassis,
+                    ..
+                }),
+                InputEvent::MappedSystem {
+                    action: SystemAction::ToggleKeyboard,
+                    ..
+                }
+            ]
+        ));
+    }
 
     #[test]
     fn losing_output_discards_queued_shortcuts() {

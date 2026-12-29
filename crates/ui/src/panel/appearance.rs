@@ -118,7 +118,9 @@ fn swatch_focus_hover_and_mode_candidates_only_recolor_the_sample() {
         // Only count the left pane. Its filled action is large even when the
         // text or font fallback changes.
         let count = pixels
-            .chunks_exact(960)
+            .as_chunks::<960>()
+            .0
+            .iter()
             .skip(80)
             .take(380)
             .flat_map(|row| &row[40..540])

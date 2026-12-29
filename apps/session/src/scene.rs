@@ -6,6 +6,7 @@ use wdeck_input::{
 };
 
 mod routes;
+mod screenshot;
 mod windows;
 pub(crate) use routes::Routes;
 
@@ -1523,6 +1524,15 @@ impl Core {
     pub(super) fn home_shortcut(&mut self) -> Result<()> {
         self.toggle(Role::Switcher)
     }
+    pub(super) fn accepts_layout_system(&self, generation: u64) -> bool {
+        self.managed
+            && self.monitor.route.epoch() != Some(generation)
+            && self
+                .focus
+                .game_target(generation)
+                .is_some_and(|owner| owns_target(&self.ui, &self.tasks, owner, &self.tasks.windows))
+    }
+
     fn mapped_action(&mut self, action: wdeck_input::SystemAction) -> Result<()> {
         use wdeck_input::SystemAction as Action;
         match action {
@@ -1590,15 +1600,16 @@ impl Core {
             self.idle_input(&ev)?;
         }
         if let InputEvent::SidebarGesture { press, fn_held } = ev {
-            if self.switching.blocks_commands() {
-                return Ok(());
-            }
             return self.sidebar_gesture(press, fn_held);
         }
         let interactive = seat_active
             && !self.switching.blocks_commands()
             && self.control.leaving.is_none()
             && self.monitor.interactive(self.managed);
+        if let InputEvent::Screenshot(press) = ev {
+            self.receive_screenshot(press, interactive);
+            return Ok(());
+        }
         // The worker has already fenced ordinary controls for this shortcut.
         // Resolve a denied request even in the frame/verification gap.
         match &ev {
@@ -1669,13 +1680,7 @@ impl Core {
             } if self.accepts_mapped_system(generation, request, action) => {
                 self.mapped_action(action)?;
             }
-            InputEvent::System { generation, action }
-                if self.managed
-                    && self.monitor.route.epoch() != Some(generation)
-                    && self.focus.game_target(generation).is_some_and(|owner| {
-                        owns_target(&self.ui, &self.tasks, owner, &self.tasks.windows)
-                    }) =>
-            {
+            InputEvent::System { generation, action } if self.accepts_layout_system(generation) => {
                 self.mapped_action(action)?;
             }
             InputEvent::QuickAccess {

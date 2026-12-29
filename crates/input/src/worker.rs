@@ -930,7 +930,7 @@ fn drain(
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 if *gesture == 0 {
                     let Ok(serial) = NEXT
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     else {
                         continue;
                     };

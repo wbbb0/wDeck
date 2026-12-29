@@ -253,6 +253,9 @@ pub(super) fn preview(page: &mut Page, t: &Task) {
     if let Some(id) = t.native_id {
         page.push(readonly("native-id", "本体 ID", &format!("{id:016X}")));
     }
+    if t.new_import() {
+        page.push(readonly("handling", "处理方式", pages::handling(t)));
+    }
     if let Some(g) = &t.existing {
         if !g.root.as_os_str().is_empty() {
             page.path("current", "当前位置", &g.root);

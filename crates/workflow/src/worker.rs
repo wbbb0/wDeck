@@ -82,6 +82,7 @@ pub(crate) enum Completion {
     Preview(u64, u64, Option<storage::ImportPreview>),
     Progress(Cancellation, Progress),
     Candidates(crate::discovery::Origin, crate::discovery::Batch),
+    RemotePlan(Cancellation, u64, [u8; 32]),
     DiscoveryDone(Cancellation),
     // None retires all previews from a failed extraction before another pass.
     Entry(Cancellation, u64, Option<Arc<storage::EntryPreview>>),
@@ -97,6 +98,7 @@ pub(crate) enum Completion {
     RestorePrepared(Result<Box<storage::PreparedRestore>>),
     Cleanup(Box<Job>, Result<()>),
     Metadata(u64, Result<Metadata>),
+    Submission(u64, Result<Box<crate::submission::Saved>>),
 }
 
 pub(crate) enum Action {
@@ -218,9 +220,10 @@ pub(crate) fn dispatch(
         storage::MoveRoots,
         Option<crate::network::Download>,
         Option<ProtectionProbe>,
+        Option<crate::submission::SelectionFiles>,
     ),
 ) {
-    let (move_roots, mut download, probe) = sources;
+    let (move_roots, mut download, probe, selected) = sources;
     std::thread::spawn(move || {
         let protected = if let Some(read) = probe.filter(|_| {
             matches!(
@@ -301,6 +304,8 @@ pub(crate) fn dispatch(
             }
             Ok(())
         };
+        let check_selection =
+            |job: &Job| selected.as_ref().map_or(Ok(()), |files| files.check(job));
         let completion = match work {
             Work::Create(plan, expected) => {
                 let result = if download.is_some() {
@@ -422,6 +427,7 @@ pub(crate) fn dispatch(
                 let result = job
                     .check_roots(&protected, &cancel, download.is_some())
                     .and_then(|()| storage::check_job_library(&job, &protected, &cancel))
+                    .and_then(|()| check_selection(&job))
                     .and_then(|()| {
                         if job.plan.mode == storage::ImportMode::Move {
                             storage::verify_move_for_publish(&job, &cancel, &protected, &move_roots)
@@ -472,6 +478,7 @@ pub(crate) fn dispatch(
                 let result = job
                     .check_roots(&protected, &cancel, download.is_some())
                     .and_then(|()| storage::check_job_library(&job, &protected, &cancel))
+                    .and_then(|()| check_selection(&job))
                     .and_then(|()| {
                         storage::verify_replacement(
                             &job,

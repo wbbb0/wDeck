@@ -56,6 +56,10 @@ impl Task {
             self.matches_entry(prepared),
             "启动文件或运行器已变化，请重新选择"
         );
+        self.check_platform()
+    }
+
+    pub(crate) fn check_platform(&self) -> Result<()> {
         if self.runner.platform().is_some() {
             ensure!(
                 self.platform_confirmed
@@ -72,6 +76,7 @@ impl Task {
     }
 
     pub(crate) fn reset_probe(&mut self) {
+        self.editor.platform_review = false;
         self.probe = Probe::Idle;
         self.pe = None;
         self.editor.images.retain(|id, _| !id.starts_with("exe|"));

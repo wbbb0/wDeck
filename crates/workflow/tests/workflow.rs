@@ -192,6 +192,9 @@ fn only_the_last_closed_draft_can_release_the_shared_importer() -> Result<()> {
 fn reach_confirm(wizard: &mut Workflow, fixture: &Fixture, key: &str) -> Result<()> {
     for _ in 0..10 {
         let page = wizard.page(key).unwrap();
+        if page.accepts(page.revision, "confirm", "") && !wizard.busy() {
+            return Ok(());
+        }
         if page.accepts(page.revision, "art-next", "") {
             break;
         }
@@ -488,7 +491,7 @@ fn rejected_prepare_result_stays_actionable_until_sqlite_recovers() -> Result<()
         assert_eq!(ready.state, JobState::Ready);
         assert_eq!(ready.generation, pending.generation + 1);
         let ready = wizard.page(&key).unwrap();
-        assert!(ready.field("art-next").is_some());
+        assert!(ready.field("confirm").is_some());
         assert!(ready.error.is_empty());
         assert_eq!(fixture.count()?, 0);
     }
@@ -561,7 +564,7 @@ fn rejected_cancel_and_confirm_writes_leave_the_prepared_task_intact() -> Result
     )?;
     assert!(wizard.cancel(&fixture.db, &key).is_err());
     let failures = field(&mut wizard, &fixture, &key, "confirm", "")?;
-    assert!(matches!(failures.as_slice(), [Outcome::ImportFailed(_)]));
+    assert!(matches!(failures.as_slice(), [Outcome::Inform(_)]));
     assert!(!wizard.busy());
     let still_confirming = wizard.page(&key).unwrap();
     assert_eq!(still_confirming.id, original.id);
@@ -1244,7 +1247,7 @@ fn early_entry_is_selected_by_path_and_survives_manifest_reordering() -> Result<
     }
     let ready = wizard.page(&key).unwrap();
     assert_eq!(ready.field("entry-path-info-0").unwrap().detail, selected);
-    assert!(ready.accepts(ready.revision, "art-next", ""));
+    assert!(ready.accepts(ready.revision, "confirm", ""));
     Ok(())
 }
 
@@ -1872,6 +1875,26 @@ fn classified_conflict_never_replaces_and_source_removal_is_separate() -> Result
     assert_eq!(fs::read(retained.join("old"))?, b"old");
     assert!(target.join("起動.exe").exists() && !target.join("old").exists());
     assert!(fixture.source.exists());
+    assert!(wizard.page(&key).is_none());
+    assert!(wizard.import_tile(&key).is_none());
+    // Only a legacy, explicitly opened completion page offers retirement.
+    let job = wdeck_storage::list(&fixture.db)?.pop().unwrap();
+    let mut legacy = serde_json::json!({
+        "id": job.id, "revision": 1, "source": fixture.source, "source_directory": true,
+        "mode": "copy", "root": fixture.library, "entry": "起動.exe", "runner": "proton",
+        "name": "作品", "destination_name": "作品", "maker": "", "art": {}, "hidden": false,
+        "step": "Done"
+    });
+    legacy["existing"] = serde_json::Value::Null;
+    fixture.db.execute(
+        "INSERT INTO workflow_tasks VALUES (?1, ?2)",
+        params![key, legacy.to_string()],
+    )?;
+    let mut wizard = fixture.open()?;
+    wizard.set_move_roots(roots)?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
     let done = wizard.page(&key).unwrap();
     assert_eq!(done.cursor, "close");
     assert!(wizard.import_tile(&key).is_none());
@@ -2264,7 +2287,7 @@ fn move_reserves_source_paths_on_the_same_disk_and_can_cancel() -> Result<()> {
 }
 
 #[test]
-fn review_card_can_be_parked_until_next_session_without_deleting_evidence() -> Result<()> {
+fn dismissing_submitted_review_keeps_the_only_recovery_route() -> Result<()> {
     let fixture = Fixture::new()?;
     let key;
     {
@@ -2293,7 +2316,7 @@ fn review_card_can_be_parked_until_next_session_without_deleting_evidence() -> R
     assert!(!wizard.busy());
     assert!(wizard.cards().iter().any(|card| card.id == key));
     wizard.cancel(&fixture.db, &key)?;
-    assert!(wizard.cards().iter().all(|card| card.id != key));
+    assert!(wizard.cards().iter().any(|card| card.id == key));
     assert!(fixture.open()?.cards().iter().any(|card| card.id == key));
     assert!(retained.join("起動.exe").is_file());
     assert_eq!(fs::read(target.join("foreign.txt"))?, b"foreign contents");
@@ -2342,7 +2365,8 @@ fn metadata_worker_stays_busy_after_closing_its_page() -> Result<()> {
 }
 
 #[test]
-fn retaining_the_card_through_cleanup_keeps_the_published_record() -> Result<()> {
+fn verification_can_cancel_until_authorized_then_the_card_retires_after_registration() -> Result<()>
+{
     use wdeck_protocol::ImportClose;
     let fixture = Fixture::new()?;
     let mut wizard = fixture.open()?;
@@ -2353,13 +2377,17 @@ fn retaining_the_card_through_cleanup_keeps_the_published_record() -> Result<()>
     field(&mut wizard, &fixture, &key, "confirm", "")?;
     assert!(wizard.confirm_close(&fixture.db, &key, cancel)?.is_empty());
     while wizard.busy() {
-        let policy = wizard.close_policy(&key).unwrap();
-        assert_eq!(policy.action, ImportClose::CloseView);
-        assert!(wizard.confirm_close(&fixture.db, &key, policy)?.is_empty());
+        if let Some(policy) = wizard.close_policy(&key) {
+            if policy.action == ImportClose::CloseView {
+                assert!(wizard.confirm_close(&fixture.db, &key, policy)?.is_empty());
+            } else {
+                assert_eq!(policy.action, ImportClose::CancelJob);
+            }
+        }
         event(&mut wizard, &fixture, register)?;
     }
-    assert!(wizard.close_policy(&key).unwrap().can_hide);
-    assert!(wizard.has_card(&key) && wizard.page(&key).is_some());
+    assert!(wizard.close_policy(&key).is_none());
+    assert!(!wizard.has_card(&key) && wizard.page(&key).is_none());
     assert_eq!(fixture.count()?, 1);
     Ok(())
 }
@@ -2418,7 +2446,7 @@ fn published_result_keeps_its_cleanup_when_the_task_snapshot_update_is_rejected(
     };
     assert!(outcomes.iter().any(|outcome| matches!(
         outcome,
-        Outcome::Notify(toast) if toast.id == key && toast.body.contains("已加入游戏库")
+        Outcome::Notify(toast) if toast.id == key && toast.body.contains("已添加到游戏库")
     )));
     assert!(wizard.busy());
     wizard.cancel(&fixture.db, &key)?;

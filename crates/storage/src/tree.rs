@@ -38,6 +38,10 @@ pub struct EntryPreview {
 }
 
 impl EntryPreview {
+    pub fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
     pub(crate) fn new(path: &Path, kind: EntryKind, parent: Dir, meta: &Metadata) -> Self {
         Self {
             candidate: EntryCandidate {
@@ -52,11 +56,7 @@ impl EntryPreview {
     /// Archive manifests are built by scanning the extracted output. A
     /// replacement under the same relative name cannot inherit its evidence.
     pub fn matches_archive(&self, prepared: &crate::Prepared) -> bool {
-        let files = &prepared.tree.items;
-        prepared.archive.is_some()
-            && files
-                .binary_search_by(|item| item.path.cmp(&self.candidate.path))
-                .is_ok_and(|i| files[i].is_file() && files[i].stamp == Some(self.stamp))
+        prepared.archive.is_some() && prepared.entry_stamp(&self.candidate.path) == Some(self.stamp)
     }
 
     pub fn open(&self) -> Result<File> {

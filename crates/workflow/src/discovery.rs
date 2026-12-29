@@ -385,6 +385,15 @@ impl Reporter {
         }
     }
 
+    pub(super) fn plan(&self, digest: [u8; 32]) {
+        if let Some(generation) = self.generation {
+            let _ = self.send.send(WorkerEvent {
+                key: self.key.clone(),
+                completion: Completion::RemotePlan(self.cancel.clone(), generation, digest),
+            });
+        }
+    }
+
     pub(super) fn flush(&mut self, finished: bool) {
         let completed_empty = finished && self.count == 0;
         if self.cancel.is_cancelled() || (self.batch.is_empty() && !completed_empty) {

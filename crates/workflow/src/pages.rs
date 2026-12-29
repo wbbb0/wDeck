@@ -145,6 +145,16 @@ fn byte_label(bytes: Option<u64>) -> String {
     }
 }
 
+pub(crate) fn handling(task: &Task) -> &'static str {
+    match task.mode {
+        ImportMode::Reference => "原地登记",
+        ImportMode::Copy if task.source_directory == Some(false) => "复制到库，保留原文件",
+        ImportMode::Copy => "复制到库，保留原目录",
+        ImportMode::Move => "移动到库",
+        ImportMode::ExtractRar => "解包入库，保留压缩包",
+    }
+}
+
 pub(crate) fn issue(issue: Issue) -> &'static str {
     match issue {
         Issue::Cancelled => "导入已取消",
@@ -426,6 +436,7 @@ pub(crate) fn page(
     metadata_running: bool,
     can_sample: bool,
 ) -> Page {
+    let step = task.page_step();
     let move_available = task.source_directory != Some(false)
         && task
             .source
@@ -433,7 +444,7 @@ pub(crate) fn page(
             .is_some_and(|source| move_roots.allows(source));
     let move_library = move_roots.allows_library(&task.root);
     let mut page = Page::new(
-        format!("{key}/{}/{:?}", task.id, task.step),
+        format!("{key}/{}/{:?}", task.id, step),
         if task.is_draft() {
             "添加游戏".into()
         } else {
@@ -442,7 +453,7 @@ pub(crate) fn page(
     )
     .style(
         if matches!(
-            task.step,
+            step,
             Step::Confirm | Step::MoveConfirm | Step::ReplaceConfirm | Step::TrashConfirm
         ) {
             Style::Confirm
@@ -452,7 +463,7 @@ pub(crate) fn page(
     );
     page.revision = task.revision;
     if !matches!(
-        task.step,
+        step,
         Step::Source | Step::Entry | Step::Metadata | Step::Artwork
     ) {
         page.note = status(task).into();
@@ -462,7 +473,7 @@ pub(crate) fn page(
         .map(|failure| task_issue(task, failure))
         .unwrap_or(&task.message)
         .into();
-    if matches!(task.step, Step::Preparing | Step::Publishing) {
+    if matches!(step, Step::Preparing | Step::Publishing) {
         // Network byte accounting belongs to ImportHeader, including during
         // metadata editing. Keep legacy counters for other operations.
         if let Some(progress) = task.progress.filter(|progress| {
@@ -516,7 +527,7 @@ pub(crate) fn page(
             .map(String::from)
             .collect()
     };
-    page.step = match task.step {
+    page.step = match step {
         Step::Source => 0,
         Step::Creating => 0,
         Step::Preparing => {
@@ -536,7 +547,7 @@ pub(crate) fn page(
         _ => page.steps.len() - 1,
     };
     let mut footer = Vec::new();
-    match task.step {
+    match step {
         Step::Source => {
             let (start_label, mode_note) = source_mode(task.mode);
             let known_kind = selected_source_kind(task).is_some();
@@ -722,7 +733,7 @@ pub(crate) fn page(
             if let Some(field) = can_sample.then(|| sample_retry(task)).flatten() {
                 page.push(field);
             }
-            if task.new_import() && task.issue.is_none() {
+            if task.new_import() && !task.submitted() && task.issue.is_none() {
                 entry_fields(&mut page, task);
             }
         }
@@ -730,16 +741,7 @@ pub(crate) fn page(
         Step::Metadata | Step::Artwork => unreachable!(),
         Step::Confirm => {
             if task.existing.is_none() {
-                page.note = match task.mode {
-                    ImportMode::Reference => "原地登记",
-                    ImportMode::Copy if task.source_directory == Some(false) => {
-                        "复制到库，保留原文件"
-                    }
-                    ImportMode::Copy => "复制到库，保留原目录",
-                    ImportMode::Move => "移动到库",
-                    ImportMode::ExtractRar => "解包入库，保留压缩包",
-                }
-                .into();
+                page.note = handling(task).into();
                 if let Some(path) = &task.source {
                     page.path("origin", "来源", path);
                 }
@@ -784,7 +786,7 @@ pub(crate) fn page(
             } else if task.mode == ImportMode::Move {
                 "继续确认移动"
             } else {
-                "确认入库"
+                "确认导入"
             };
             page.push(button("confirm", label).primary().off(blocked));
             page.primary = "confirm".into();
@@ -921,44 +923,52 @@ pub(crate) fn page(
         .relocation
         .as_ref()
         .is_some_and(|g| g.managed.is_some())
-        && (task.step == Step::Confirm
-            || task.issue.is_some() && matches!(task.step, Step::Creating | Step::Preparing))
+        && (step == Step::Confirm
+            || task.issue.is_some() && matches!(step, Step::Creating | Step::Preparing))
     {
         footer.push(button("back", "返回编辑").footer(Nav::X, Emphasis::Normal));
+    }
+    if task.submitted() && step == Step::Confirm {
+        page.push(button("edit-submission", "修改资料"));
     }
     if task.issue.is_some()
         && task.relocation.is_none()
         && task.existing.is_none()
-        && matches!(task.step, Step::Creating | Step::Preparing | Step::Confirm)
+        && matches!(step, Step::Creating | Step::Preparing | Step::Confirm)
     {
         page.push(button("reopen-plan", "保留资料并重选处理方式"));
     }
     if matches!(
-        task.step,
+        step,
         Step::Artwork | Step::MoveConfirm | Step::ReplaceConfirm | Step::TrashConfirm
-    ) || task.step == Step::Metadata && task.existing.is_none()
-        || task.step == Step::Confirm && task.relocation.is_none()
+    ) || step == Step::Metadata && task.existing.is_none()
+        || step == Step::Confirm && task.relocation.is_none()
     {
-        footer.push(if task.step == Step::Confirm && task.new_import() {
-            button("back", "返回修改").cancel()
+        footer.push(if step == Step::Confirm && task.new_import() {
+            button(
+                "back",
+                if task.submitted() {
+                    "关闭"
+                } else {
+                    "返回修改"
+                },
+            )
+            .cancel()
         } else {
             button("back", "上一步").footer(Nav::X, Emphasis::Normal)
         });
     }
     let can_close = (page.style != Style::Confirm
-        && !matches!(
-            task.step,
-            Step::Cancelling | Step::Trashing | Step::TrashConfirm
-        ))
-        || (task.step == Step::Confirm && task.relocation.is_some());
+        && !matches!(step, Step::Cancelling | Step::Trashing | Step::TrashConfirm))
+        || (step == Step::Confirm && task.relocation.is_some());
     if can_close
-        && (!task.new_import() || matches!(task.step, Step::Done | Step::Review))
+        && (!task.new_import() || matches!(step, Step::Done | Step::Review))
         && !task
             .prepared
             .as_ref()
             .is_some_and(|job| job.state == JobState::Publishing)
     {
-        let (nav, tone) = match task.step {
+        let (nav, tone) = match step {
             Step::Done => (Nav::Y, Emphasis::Primary),
             Step::Review => (Nav::Lb, Emphasis::Normal),
             _ if page.dialog() => (Nav::B, Emphasis::Normal),
@@ -967,7 +977,7 @@ pub(crate) fn page(
         footer.push(
             button(
                 "close",
-                if matches!(task.step, Step::Done | Step::Review) {
+                if matches!(step, Step::Done | Step::Review) {
                     "关闭"
                 } else if task.relocation.is_some() {
                     "取消移动"
@@ -990,7 +1000,7 @@ pub(crate) fn page(
         }
     }
     if matches!(
-        task.step,
+        step,
         Step::Source
             | Step::Entry
             | Step::Metadata
@@ -999,7 +1009,7 @@ pub(crate) fn page(
             | Step::MoveConfirm
     ) {
         if let Some(field) = page.fields.iter_mut().find(|f| f.key == page.primary) {
-            let emphasis = if task.step == Step::MoveConfirm {
+            let emphasis = if step == Step::MoveConfirm {
                 Emphasis::Warning
             } else {
                 Emphasis::Primary
@@ -1011,7 +1021,7 @@ pub(crate) fn page(
             });
         }
     }
-    if task.step == Step::Confirm {
+    if step == Step::Confirm {
         page.cursor = "final-name".into();
     }
     page
@@ -1147,9 +1157,9 @@ mod tests {
         assert_eq!(field(&artwork, "tab-prev").footer.unwrap().nav, Nav::Lb);
         assert_eq!(field(&artwork, "tab-next").footer.unwrap().nav, Nav::Rb);
         assert_eq!(field(&artwork, "back").footer.unwrap().nav, Nav::B);
-        assert_eq!(field(&artwork, "art-next").footer.unwrap().nav, Nav::Y);
+        assert_eq!(field(&artwork, "confirm").footer.unwrap().nav, Nav::Y);
         assert!(artwork.field("close").is_none());
-        assert_eq!(artwork.primary, "art-next");
+        assert_eq!(artwork.primary, "confirm");
     }
 
     #[test]

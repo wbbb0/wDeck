@@ -191,6 +191,38 @@ impl super::Workflow {
     }
 }
 
+/// Bind delayed publication to the same directory decisions the editor saw.
+/// An anonymous credit that acquired an identity meanwhile needs review too.
+pub(super) fn bindings(
+    db: &Connection,
+    developer: &str,
+    details: &GameDetails,
+) -> Result<Vec<String>> {
+    credits(developer, details)
+        .into_iter()
+        .filter(|m| !m.name.trim().is_empty())
+        .map(|m| Ok(canonicalize(db, m)?.id))
+        .collect()
+}
+
+fn credits(developer: &str, details: &GameDetails) -> Vec<Maker> {
+    let name = developer.trim();
+    if name.is_empty() {
+        return Vec::new();
+    }
+    if details
+        .makers
+        .first()
+        .is_none_or(|m| name_key(&m.name) != name_key(name))
+    {
+        return vec![Maker {
+            name: name.to_owned(),
+            ..Default::default()
+        }];
+    }
+    details.makers.clone()
+}
+
 fn resolve(db: &Connection, incoming: Maker) -> Result<Maker> {
     let mut canonical = canonicalize(db, incoming)?;
     if canonical.id.is_empty() {
@@ -218,21 +250,7 @@ fn resolve(db: &Connection, incoming: Maker) -> Result<Maker> {
 /// Called inside the same transaction that commits the installation. Do not
 /// mutate historical records as a side effect of adopting a new alias.
 pub fn save(db: &Connection, developer: &str, details: &mut GameDetails) -> Result<()> {
-    let name = developer.trim();
-    if name.is_empty() {
-        details.makers.clear();
-        return Ok(());
-    }
-    let mut incoming = details.makers.clone();
-    if incoming
-        .first()
-        .is_none_or(|m| name_key(&m.name) != name_key(name))
-    {
-        incoming = vec![Maker {
-            name: name.to_owned(),
-            ..Default::default()
-        }];
-    }
+    let incoming = credits(developer, details);
     let mut resolved: Vec<Maker> = Vec::new();
     for maker in incoming {
         if maker.name.trim().is_empty() {

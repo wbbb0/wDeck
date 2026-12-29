@@ -71,7 +71,7 @@ fn check_queued_folder_entries(copy: bool) -> Result<()> {
     let page = wizard.page(&key).unwrap();
     assert_eq!(page.field("entry-path-info-0").unwrap().detail, "b/Run.EXE");
     assert!(!page.accepts(page.revision, "art-next", ""));
-    assert!(page.field("confirm").is_none());
+    assert!(!page.accepts(page.revision, "confirm", ""));
     assert_eq!(fixture.count()?, 0);
 
     wizard.handle(&fixture.db, first, register)?;
@@ -80,7 +80,7 @@ fn check_queued_folder_entries(copy: bool) -> Result<()> {
     }
     let page = wizard.page(&key).unwrap();
     assert_eq!(page.field("entry-path-info-0").unwrap().detail, "b/Run.EXE");
-    assert!(page.accepts(page.revision, "art-next", ""));
+    assert!(page.accepts(page.revision, "confirm", ""));
     assert_eq!(fixture.count()?, 0);
     Ok(())
 }

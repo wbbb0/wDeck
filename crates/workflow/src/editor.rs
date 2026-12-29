@@ -85,6 +85,9 @@ pub(crate) struct Editor {
     pub art_undo: Option<ArtworkUndo>,
     pub auto_title: bool,
     pub frozen: bool,
+    // NUP evidence can arrive before the rest of the payload. The review
+    // dialog is transient while the durable file phase stays Preparing.
+    pub platform_review: bool,
 }
 #[derive(Clone, Default, Debug, Eq, PartialEq)]
 pub(crate) enum Overlay {
@@ -506,7 +509,9 @@ pub(crate) fn blocked(t: &Task) -> bool {
         && (t.probe != entry::Probe::Ready || t.native_id.is_none())
         || !valid_date(&t.details.released)
         || t.managed_target().is_err()
-        || t.pending_meta.is_some()
+        || t.pending_meta.as_ref().is_some_and(|request| {
+            !t.new_import() || request.open_preview && request.artwork.is_some()
+        })
         || t.editor.proposed.is_some()
         || t.existing.is_none() && t.mode != ImportMode::Reference && pages::destination(t).is_err()
 }
@@ -574,8 +579,11 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
         return page;
     }
     page.metadata_editor = true;
+    let direct = t.new_import() && t.runner.platform().is_none() && t.mode != ImportMode::Move;
     page.primary = if t.needs_entry() {
         "choose-entry"
+    } else if direct {
+        "confirm"
     } else {
         "art-next"
     }
@@ -590,6 +598,14 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
     page.push(action("back", "返回").cancel());
     let next = if t.needs_entry() {
         action("choose-entry", "选择启动入口").off(t.pending_meta.is_some())
+    } else if direct {
+        action("confirm", "确认导入").off(
+            t.name.trim().is_empty()
+                || t.entry.is_none()
+                || t.prepared.is_none()
+                || t.step == Step::Creating
+                || blocked(t),
+        )
     } else {
         action(
             "art-next",
@@ -599,7 +615,7 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
                 "核对修改"
             },
         )
-        .off(t.editing_during_prepare() || t.name.trim().is_empty() || blocked(t))
+        .off(t.step == Step::Creating || t.name.trim().is_empty() || blocked(t))
     };
     page.push(next.footer(Nav::Y, Emphasis::Primary));
     page
@@ -1361,6 +1377,9 @@ impl Workflow {
             original(&task.art.logo),
             task.art.icon.clone(),
         ];
+        if task.new_import() {
+            return self.submit(db, key, selected);
+        }
         if let Some(cache) = task
             .editor
             .cache
@@ -1383,9 +1402,6 @@ impl Workflow {
                 })?;
             self.metadata_workers.insert(key.into(), token);
             let t = self.task(key)?;
-            if t.new_import() {
-                t.clear_issue();
-            }
             t.editor.frozen = true;
             t.bump();
             return Ok(Vec::new());

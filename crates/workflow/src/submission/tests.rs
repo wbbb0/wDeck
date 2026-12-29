@@ -1,0 +1,500 @@
+use super::*;
+use std::{fs, time::Duration};
+use wdeck_storage::{SourceKind, WorkOptions};
+
+// Hold the file lane at a real Pending row. The test can deliver the immutable
+// storage result on either side of the asynchronous selection receipt.
+struct Import {
+    _tmp: tempfile::TempDir,
+    db: Connection,
+    w: Workflow,
+    key: String,
+    job: Job,
+}
+
+impl Import {
+    fn new() -> Result<Self> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("Games");
+        let source = tmp.path().join("source");
+        fs::create_dir(&root)?;
+        fs::create_dir(&source)?;
+        fs::write(source.join("one.exe"), b"one")?;
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE registered(id TEXT PRIMARY KEY, data TEXT)")?;
+        let mut w = Workflow::open(&db, root.clone(), tmp.path().join("art"))?;
+        w.set_local_backend(None);
+        let mut t = Task::new(root);
+        t.mode = ImportMode::Copy;
+        t.source = Some(source);
+        t.source_directory = Some(true);
+        t.step = Step::Preparing;
+        t.entry = Some("one.exe".into());
+        t.name = "保留标题".into();
+        t.maker = "保留作者".into();
+        t.details.aliases.push("别名".into());
+        t.query = "private query".into();
+        t.category = "RPG".into();
+        t.sync_folder();
+        let key = task_key(t.id);
+        let creation = storage::prepare_job_creation_with_source_kind(
+            initial_plan(&t)?,
+            None,
+            Some(SourceKind::Directory),
+        )?;
+        let job = storage::create_prepared_idempotent(&db, t.id, creation)?;
+        t.prepared = Some(Arc::new(job.clone()));
+        save(&db, &key, &t)?;
+        w.tasks.insert(key.clone(), t);
+        w.active = Some(Active::new(
+            key.clone(),
+            &Work::Prepare(job.clone(), vec![]),
+            w.protection_epoch,
+        ));
+        Ok(Self {
+            _tmp: tmp,
+            db,
+            w,
+            key,
+            job,
+        })
+    }
+
+    fn field(&mut self, action: &str) -> Result<Vec<Outcome>> {
+        let page = self.w.page(&self.key).unwrap();
+        assert!(
+            page.accepts(page.revision, action, ""),
+            "{action}: {page:?}"
+        );
+        self.w.field(
+            &self.db,
+            &self.key,
+            page.revision,
+            action,
+            String::new(),
+            register,
+        )
+    }
+
+    fn complete(&mut self, files: Result<storage::Prepared>) -> Result<Vec<Outcome>> {
+        self.w.handle(
+            &self.db,
+            WorkerEvent {
+                key: self.key.clone(),
+                completion: Completion::Prepare(
+                    Box::new(self.job.clone()),
+                    vec![],
+                    files.map(Box::new),
+                ),
+            },
+            register,
+        )
+    }
+
+    fn event(&mut self) -> Result<Vec<Outcome>> {
+        let event = self.w.events().recv_timeout(Duration::from_secs(5))?;
+        self.w.handle(&self.db, event, register)
+    }
+
+    fn submit(&mut self) -> Result<Vec<Outcome>> {
+        let mut result = self.field("confirm")?;
+        if self.w.submitting(&self.key) {
+            result.extend(self.event()?);
+        }
+        assert!(self.w.submitted(&self.key));
+        let data: String = self.db.query_row(
+            "SELECT data FROM workflow_tasks WHERE task_key=?",
+            [&self.key],
+            |r| r.get(0),
+        )?;
+        assert!(
+            data.contains("保留标题")
+                && data.contains("别名")
+                && !data.contains("private query")
+                && !data.contains("/dev/shm/")
+        );
+        Ok(result)
+    }
+
+    fn prepared(&self) -> Result<storage::Prepared> {
+        storage::prepare(&self.job, &WorkOptions::default(), &Cancellation::default())
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        self.w = Workflow::open(&self.db, self.w.root.clone(), self.w.art_dir.clone())?;
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Result<Vec<Outcome>> {
+        let mut out = vec![];
+        while self.w.busy() {
+            out.extend(self.event()?);
+        }
+        Ok(out)
+    }
+
+    fn count(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("SELECT count(*) FROM registered", [], |r| r.get(0))?)
+    }
+}
+
+fn register(
+    db: &Transaction<'_>,
+    install: &Installation,
+    before: Option<&Installation>,
+) -> Result<()> {
+    assert!(before.is_none());
+    assert_eq!(install.name, "保留标题");
+    assert_eq!(install.developer, "保留作者");
+    assert_eq!(install.details.aliases, ["别名"]);
+    assert_eq!(install.category, "RPG");
+    db.execute(
+        "INSERT INTO registered VALUES (?,?)",
+        params![install.id.to_string(), serde_json::to_string(install)?],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn both_orders_including_transfer_during_save_publish_and_notify_once() -> Result<()> {
+    for order in ["files", "submission", "simultaneous"] {
+        let mut f = Import::new()?;
+        let files = f.prepared()?;
+        let stale = f.w.page(&f.key).unwrap().revision;
+        let mut out = vec![];
+        match order {
+            "files" => {
+                out.extend(f.complete(Ok(files))?);
+                assert!(!f.w.submitted(&f.key));
+                out.extend(f.submit()?);
+            }
+            "submission" => {
+                out.extend(f.submit()?);
+                assert!(!f.w.page(&f.key).unwrap().tabs);
+                out.extend(f.complete(Ok(files))?);
+            }
+            _ => {
+                out.extend(f.field("confirm")?);
+                assert!(f.w.submitting(&f.key));
+                out.extend(f.complete(Ok(files))?);
+                assert!(!f.w.submitted(&f.key));
+                out.extend(f.event()?);
+            }
+        }
+        assert!(f
+            .w
+            .field(&f.db, &f.key, stale, "confirm", String::new(), register)?
+            .is_empty());
+        assert!(f.w.resume_submissions(&f.db)?.is_empty());
+        out.extend(f.drain()?);
+        assert_eq!(
+            out.iter()
+                .filter(|e| matches!(e, Outcome::Submitted(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            out.iter()
+                .filter(|e| matches!(e, Outcome::Published(_)))
+                .count(),
+            1
+        );
+        assert_eq!(out.iter().filter(|e| matches!(e, Outcome::Notify(t) if t.id == f.key && t.title.contains("保留标题"))).count(),1);
+        assert_eq!(f.count()?, 1);
+        assert!(!f.w.has_card(&f.key));
+        assert!(f.job.plan.source.join("one.exe").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn cold_start_waits_for_activation_and_requires_a_durable_submission() -> Result<()> {
+    for stage in ["draft", "pending", "ready"] {
+        let mut f = Import::new()?;
+        if stage != "draft" {
+            f.submit()?;
+        }
+        if stage == "ready" {
+            storage::record_prepared(&f.db, f.job.id, &f.prepared()?)?;
+        }
+        f.restart()?;
+        if stage != "draft" {
+            assert!(!f.w.busy());
+        }
+        f.w.resume_submissions(&f.db)?;
+        assert!(f.w.resume_submissions(&f.db)?.is_empty());
+        f.drain()?;
+        assert_eq!(f.count()?, i64::from(stage != "draft"));
+        if stage == "draft" {
+            assert!(!f.w.submitted(&f.key));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn changed_entry_never_selects_the_only_remaining_program_even_after_restart() -> Result<()> {
+    for replacement in ["other.exe", "one.exe"] {
+        let mut f = Import::new()?;
+        f.submit()?;
+        fs::remove_file(f.job.plan.source.join("one.exe"))?;
+        fs::write(f.job.plan.source.join(replacement), b"another executable")?;
+        f.complete(f.prepared())?;
+        assert_eq!(f.w.tasks[&f.key].step, Step::Entry);
+        f.restart()?;
+        f.w.resume_submissions(&f.db)?;
+        assert_eq!(f.count()?, 0);
+        let t = &f.w.tasks[&f.key];
+        assert_eq!(t.step, Step::Entry);
+        assert_eq!(t.name, "保留标题");
+        assert!(t.entry.is_none());
+        f.field("entry-file-0")?;
+        f.submit()?;
+        f.drain()?;
+        assert_eq!(f.count()?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn transfer_error_during_save_stays_actionable_and_retry_reuses_confirmation() -> Result<()> {
+    let mut f = Import::new()?;
+    f.field("confirm")?;
+    f.complete(Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into()))?;
+    f.event()?;
+    assert!(f.w.submitted(&f.key));
+    assert_eq!(f.count()?, 0);
+    f.restart()?;
+    f.w.resume_submissions(&f.db)?;
+    for _ in 0..2 {
+        f.w.open_details(&f.key);
+        assert!(f.w.page(&f.key).unwrap().field("failure-dismiss").is_some());
+        assert!(matches!(
+            f.field("failure-dismiss")?.as_slice(),
+            [Outcome::Dismiss(_)]
+        ));
+    }
+    assert!(matches!(
+        f.field("retry")?.as_slice(),
+        [Outcome::Resumed(_)]
+    ));
+    f.drain()?;
+    assert_eq!(f.count()?, 1);
+    Ok(())
+}
+
+#[test]
+fn cancel_before_authorization_discards_late_verification() -> Result<()> {
+    let mut f = Import::new()?;
+    f.submit()?;
+    f.complete(f.prepared())?;
+    assert_eq!(f.w.tasks[&f.key].step, Step::Publishing);
+    f.field("cancel-import")?;
+    f.field("confirm-cancel")?;
+    f.drain()?;
+    assert_eq!(f.count()?, 0);
+    assert_eq!(
+        storage::load(&f.db, f.job.id)?.unwrap().state,
+        JobState::Cancelled
+    );
+    assert!(!f.w.has_card(&f.key));
+    Ok(())
+}
+
+#[test]
+fn simultaneous_maker_binding_requires_manual_review() -> Result<()> {
+    let mut f = Import::new()?;
+    f.submit()?;
+    makers::save(&f.db, "保留作者", &mut Default::default())?;
+    f.complete(f.prepared())?;
+    assert_eq!(f.count()?, 0);
+    assert_eq!(f.w.tasks[&f.key].step, Step::Confirm);
+    f.restart()?;
+    f.w.resume_submissions(&f.db)?;
+    assert!(!f.w.busy());
+    f.submit()?;
+    f.drain()?;
+    assert_eq!(f.count()?, 1);
+    Ok(())
+}
+
+#[test]
+fn selected_art_survives_restart_and_a_failed_save_stays_in_the_editor() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Import::new()?;
+    let art = f.w.art_dir.clone();
+    fs::create_dir(&art)?;
+    // Simulate an unusable artwork destination before the first attempt.
+    fs::set_permissions(&art, fs::Permissions::from_mode(0o755))?;
+    let t = f.w.task(&f.key)?;
+    t.cache_path()?;
+    let cache = t.editor.cache.as_ref().unwrap();
+    let kept = local_worker::tests::sample(cache, b"kept")?;
+    let ignored = local_worker::tests::sample(cache, b"preview only")?;
+    t.art.cover = t.remember_image(&kept);
+    t.art.icon.clone_from(&t.art.cover);
+    t.switch(2);
+    let before = f.w.page(&f.key).unwrap().id;
+    f.field("confirm")?;
+    f.complete(f.prepared())?;
+    assert!(matches!(f.event()?.as_slice(), [Outcome::Inform(_)]));
+    assert_eq!(f.w.page(&f.key).unwrap().id, before);
+    assert!(!f.w.submitted(&f.key) && kept.original.exists());
+    fs::set_permissions(&art, fs::Permissions::from_mode(0o700))?;
+    f.db.execute_batch(
+        "CREATE TRIGGER reject_submission BEFORE UPDATE ON workflow_tasks
+       WHEN json_type(NEW.data,'$.submission')='object' BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+    )?;
+    f.field("confirm")?;
+    assert!(matches!(f.event()?.as_slice(), [Outcome::Inform(_)]));
+    assert!(!f.w.submitted(&f.key) && kept.original.is_file());
+    assert!(f.db.query_row("SELECT json_type(data,'$.submission') IS NOT 'object' FROM workflow_tasks WHERE task_key=?", [&f.key], |row| row.get::<_,bool>(0))?);
+    f.db.execute_batch("DROP TRIGGER reject_submission")?;
+    f.submit()?;
+    let installed_art = f.w.tasks[&f.key].art.clone();
+    assert_eq!(fs::read(&installed_art.cover)?, b"kept");
+    assert_eq!(fs::read(&installed_art.icon)?, b"kept");
+    assert!(!ignored.original.exists());
+    assert!(!art.join(ignored.original.file_name().unwrap()).exists());
+    // A ready job with no operation intent resumes verification on activation.
+    // Drain progress first. Drop the actual verification receipt without
+    // authorizing it, so no live test worker can race the simulated restart.
+    loop {
+        let event = f.w.events().recv_timeout(Duration::from_secs(5))?;
+        if matches!(event.completion, Completion::Publication(Ok(_))) {
+            break;
+        }
+        assert!(matches!(event.completion, Completion::Progress(..)));
+    }
+    f.restart()?;
+    assert_eq!(f.w.tasks[&f.key].art, installed_art);
+    f.w.resume_submissions(&f.db)?;
+    f.drain()?;
+    assert_eq!(f.count()?, 1);
+    assert_eq!(fs::read(&installed_art.cover)?, b"kept");
+    Ok(())
+}
+
+#[test]
+fn package_review_requires_the_same_platform_and_base() -> Result<()> {
+    for replaced in [false, true] {
+        let mut f = Import::new()?;
+        fs::write(f.job.plan.source.join("base.nup"), b"package")?;
+        let (send, recv) = unbounded();
+        let files = storage::prepare(
+            &f.job,
+            &WorkOptions {
+                on_entry: Some(Arc::new(move |preview| {
+                    if preview.candidate.kind == storage::EntryKind::Nup {
+                        send.send(preview).unwrap();
+                    }
+                })),
+                ..Default::default()
+            },
+            &Cancellation::default(),
+        )?;
+        let task = f.w.task(&f.key)?;
+        let preview = recv.try_recv()?;
+        task.select_entry(preview.candidate.path.clone(), Some(preview.candidate.kind));
+        task.copied.push(Arc::new(preview));
+        task.probe = entry::Probe::Ready;
+        assert!(
+            f.w.page(&f.key)
+                .unwrap()
+                .field("art-next")
+                .unwrap()
+                .disabled
+        );
+        let t = f.w.task(&f.key)?;
+        t.native_id = Some(42);
+        t.nup = Some(wdeck_metadata::NupEvidence {
+            native_id: 42,
+            title: None,
+            aliases: vec![],
+            publisher: None,
+            icon: None,
+        });
+        f.field("art-next")?;
+        let review = f.w.page(&f.key).unwrap();
+        assert!(!review.accepts(review.revision, "confirm", ""));
+        assert_eq!(f.w.pending_identity(&f.key).unwrap().1, 42);
+        f.w.field(
+            &f.db,
+            &f.key,
+            review.revision,
+            "platform-confirm",
+            "true".into(),
+            register,
+        )?;
+        f.submit()?;
+        if replaced {
+            let job = storage::record_prepared(&f.db, f.job.id, &files)?;
+            let file = storage::open_preview(&job, Path::new("base.nup"))?;
+            let path = fs::read_link(format!(
+                "/proc/self/fd/{}",
+                std::os::fd::AsRawFd::as_raw_fd(&file)
+            ))?;
+            assert!(path.starts_with(f._tmp.path()));
+            fs::write(path, b"changed")?;
+            f.restart()?;
+            f.w.resume_submissions(&f.db)?;
+        } else {
+            f.complete(Ok(files))?;
+        }
+        f.drain()?;
+        assert_eq!(f.count()?, i64::from(!replaced));
+        if replaced {
+            assert_eq!(f.w.tasks[&f.key].step, Step::Entry);
+            assert_eq!(f.w.tasks[&f.key].native_id, None);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_submitted_picture_stops_publication_and_keeps_editor_accessible() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Import::new()?;
+    fs::create_dir(&f.w.art_dir)?;
+    fs::set_permissions(&f.w.art_dir, fs::Permissions::from_mode(0o700))?;
+    let t = f.w.task(&f.key)?;
+    t.cache_path()?;
+    let kept = local_worker::tests::sample(t.editor.cache.as_ref().unwrap(), b"cover")?;
+    t.art.cover = t.remember_image(&kept);
+    f.submit()?;
+    fs::remove_file(&f.w.tasks[&f.key].art.cover)?;
+    storage::record_prepared(&f.db, f.job.id, &f.prepared()?)?;
+    f.restart()?;
+    f.w.resume_submissions(&f.db)?;
+    f.drain()?;
+    assert_eq!(f.count()?, 0);
+    f.field("edit-submission")?;
+    let t = f.w.task(&f.key)?;
+    assert!(t.in_editor());
+    t.art.cover.clear();
+    f.submit()?;
+    f.drain()?;
+    assert_eq!(f.count()?, 1);
+    Ok(())
+}
+
+#[test]
+fn restarting_with_incomplete_protection_cannot_publish_verified_bytes() -> Result<()> {
+    let mut f = Import::new()?;
+    f.submit()?;
+    storage::record_prepared(&f.db, f.job.id, &f.prepared()?)?;
+    f.restart()?;
+    f.w.set_source_protection_complete(false);
+    f.w.resume_submissions(&f.db)?;
+    assert_eq!(f.count()?, 0);
+    assert!(!f.w.busy() && f.w.tasks[&f.key].step == Step::Confirm);
+    f.w.set_source_protection_complete(true);
+    f.w.resume_submissions(&f.db)?;
+    assert!(!f.w.busy());
+    f.submit()?;
+    f.drain()?;
+    assert_eq!(f.count()?, 1);
+    Ok(())
+}

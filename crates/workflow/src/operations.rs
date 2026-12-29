@@ -289,6 +289,14 @@ impl Workflow {
                 "retirement source overlaps an installation or task"
             );
         } else {
+            if task.submitted() {
+                self.check_submission(db, key, job)?;
+                ensure!(
+                    job.plan.mode == ImportMode::Reference
+                        || job.plan.destination.as_ref() == Some(&pages::destination(task)?),
+                    "已确认的目标已变化"
+                );
+            }
             self.check_reservation(key, &job.plan)?;
         }
         ensure!(
@@ -401,6 +409,12 @@ impl Workflow {
                 "job changed during publication"
             );
             self.check_reservation(key, &job.plan)?;
+            if let Some(approval) = &task.submission {
+                ensure!(
+                    task.approved_selection() && approval.matches_makers(tx, task)?,
+                    "已确认的资料或制作组关联已变化"
+                );
+            }
             register(
                 tx,
                 &task.installation(Some(published))?,
@@ -451,6 +465,9 @@ impl Workflow {
                         Step::Confirm
                     };
                     task.prepared = job.map(std::sync::Arc::new);
+                    if interrupted {
+                        task.require_review(issue.unwrap_or(Issue::Review));
+                    }
                     task.replacement = None;
                     task.clear_issue();
                     task.issue = if task.step == Step::Done {

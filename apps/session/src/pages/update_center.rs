@@ -40,7 +40,7 @@ fn with_size(field: Field, size: Option<u64>) -> Field {
     }
 }
 
-fn when(time: Option<i64>) -> String {
+pub(crate) fn when(time: Option<i64>) -> String {
     let Some(at) = time else {
         return "未检查".into();
     };

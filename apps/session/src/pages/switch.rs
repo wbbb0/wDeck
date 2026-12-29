@@ -358,6 +358,7 @@ impl Core {
             || self.patch_picker_ticket(Role::Files).is_some()
             || self.patch_picker_ticket(GAME).is_some()
             || self.network.blocks_switch()
+            || self.sync.busy()
         {
             return Some("请先处理文件选择、文件操作或网络请求");
         }

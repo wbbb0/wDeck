@@ -788,6 +788,7 @@ impl Core {
         }
         let offset = suspend_offset();
         if self.control.idle.resumed(offset) {
+            self.sync.wake();
             self.monitor.hud_sampling.retire();
             self.stop_layout_observation()?;
         }
@@ -868,7 +869,8 @@ impl Core {
                     || self.files_tasks.busy()
                     || self.patch_jobs.has_work()
                     || self.transfers.busy()
-                    || self.network.writing(),
+                    || self.network.writing()
+                    || self.sync.busy(),
             )
             .with(20, self.control.startup.writing())
             .with(

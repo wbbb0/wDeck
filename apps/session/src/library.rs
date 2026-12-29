@@ -195,6 +195,7 @@ impl Core {
     pub(super) fn library_game(&self, record: &db::Record) -> Game {
         let id = record.id();
         let mut game = record.game(self.tasks.present(&id));
+        game.task = self.save_badge(record);
         if game.state.running {
             game.state = self.home_run(&id);
         }
@@ -205,10 +206,6 @@ impl Core {
         }
         game
     }
-
-    // The save coordinator owns freshness, concurrency and all I/O. A
-    // selection can only hint at a read, never commit a launch.
-    pub(super) fn prefetch_game(&mut self, _install: uuid::Uuid) {}
 
     pub(super) fn apply_maker_aliases(&self, game: &mut Game) {
         for maker in &mut game.makers {
@@ -351,6 +348,7 @@ impl Core {
                 != games.iter().find(|game| game.install.id == id)
         });
         self.maker_aliases = wdeck_workflow::makers::aliases(&self.db)?;
+        self.game_sync_reload(&games);
         self.games = games;
         if self
             .monitor
@@ -1199,6 +1197,9 @@ impl Core {
                     if first {
                         return self.plan_launch(launch, Step::Layout);
                     }
+                    if launch.step != Some(Step::Sync) && self.sync_enabled(r.install.id) {
+                        return self.plan_launch(launch, Step::Sync);
+                    }
                     let ticket = self.runner_ticket(&r)?;
                     self.launch(
                         id,
@@ -1875,6 +1876,9 @@ impl Core {
                     .player_settled(&task, run, result.is_err());
                 self.pending_player.remove(&task);
                 if let Ok(install) = uuid::Uuid::parse_str(&task) {
+                    if result.is_ok() {
+                        self.sync_exit(install)?;
+                    }
                     let changed = self.archives.after_play(install);
                     self.save_result(changed)?;
                     self.refresh_save_summary(install)?;

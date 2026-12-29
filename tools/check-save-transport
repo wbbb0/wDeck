@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Run the ignored Session transport test with real disposable loopback servers.
+
+Usage (Linux, root, Samba, OpenSSL, bubblewrap and private mount namespaces):
+  python3 -IB tools/check-save-transport SESSION_TEST NETWORK_TRANSFER SAVE_REMOTE_SMOKE
+
+Pass the session test harness from cargo test --no-run, wdeck-network-transfer
+and the save_remote_smoke example from wdeck-remote, all from the same build.
+Set WD_RELAY_WORK to an ext4 directory for the private player data (default /var/tmp).
+"""
+import importlib.util
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+import tempfile
+
+TEST = "save_sync::worker::transport_tests::relay_over_smb_and_webdav"
+
+
+def mount_binary(source, target):
+    sp.run(["mount", "--bind", source, target], check=True)
+
+
+def run_inside_fixture():
+    # The upstream fixture already invoked unshare --mount with private
+    # propagation and installed its CA only there. Never mount on build paths.
+    binary_dir = Path(__file__).resolve().parent
+    root = binary_dir.parent
+    if not (binary_dir.name == "bin" and
+            root / "cancel" == Path(os.environ["WD_SAVE_STOP"]) and
+            (root / "trust.pem").samefile("/etc/ssl/certs/ca-certificates.crt")):
+        raise RuntimeError("not in the isolated loopback fixture")
+    config = sys.stdin.buffer.read()
+    reader = binary_dir / "reader"
+    harness = binary_dir / "relay-test"
+    reader.touch(exist_ok=False)
+    harness.touch(exist_ok=False)
+    mount_binary(os.environ["WD_SAVE_EXAMPLE"], reader)
+    mount_binary(os.environ["WD_SAVE_HARNESS"], harness)
+    # Run the existing smoke checks, including its four MOVE races, before
+    # creating the sync-v1 namespace in the same fresh SMB and WebDAV shares.
+    sp.run([reader], input=config, check=True, timeout=18)
+    with sp.Popen([harness, "--ignored", "--exact", TEST, "--nocapture"],
+                  env=dict(os.environ, WD_SAVE_TRANSPORT="loopback",
+                           TMPDIR=os.environ["WD_SAVE_PLAYERS"]),
+                  stdin=sp.PIPE, umask=0o077) as child:
+        # SMB starts current_exe --network-reader. The libtest binary has no
+        # such subcommand. It is already running and blocked on stdin, so only
+        # the provider children see the example's real reader_main entry.
+        try:
+            mount_binary(reader, harness)
+            child.communicate(config, timeout=38)
+        except BaseException:
+            child.kill()
+            raise
+        if child.returncode:
+            raise sp.CalledProcessError(child.returncode, child.args)
+
+
+def main():
+    if len(sys.argv) != 4 or os.geteuid() != 0:
+        raise SystemExit(__doc__)
+    harness, transfer, example = [Path(p).resolve(strict=True) for p in sys.argv[1:]]
+    listing = sp.check_output([harness, "--list", "--ignored", "--exact", TEST], text=True)
+    if f"{TEST}: test" not in listing.splitlines():
+        raise RuntimeError("session test binary does not contain the relay test")
+    source = Path(__file__).resolve().parents[1] / "crates/remote/tests/save_remote_smoke.py"
+    spec = importlib.util.spec_from_file_location("save_remote_smoke", source)
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    # Avoid delayed ACKs on the many small loopback PROPFIND responses.
+    fixture.Dav.disable_nagle_algorithm = True
+    os.environ.update(WD_SAVE_HARNESS=str(harness), WD_SAVE_EXAMPLE=str(example))
+    work = Path(os.environ.get("WD_RELAY_WORK") or "/var/tmp").resolve(strict=True)
+    if sp.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", work], text=True).strip() != "ext4":
+        raise RuntimeError("WD_RELAY_WORK must be on ext4")
+    with tempfile.TemporaryDirectory(prefix="save-players-", dir=work) as players, \
+            tempfile.TemporaryDirectory(prefix="save-relay-") as folder:
+        os.environ["WD_SAVE_PLAYERS"] = players
+        root = Path(folder)
+        driver = root / "driver"
+        driver.write_bytes(Path(__file__).read_bytes())
+        driver.chmod(0o700)
+        # The temporary Samba share is read by the unprivileged guest.
+        previous = os.umask(0o022)
+        try:
+            fixture.main(root, driver, transfer)
+        finally:
+            os.umask(previous)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1 and "WD_SAVE_STOP" in os.environ:
+        run_inside_fixture()
+    else:
+        main()

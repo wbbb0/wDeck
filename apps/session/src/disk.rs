@@ -300,7 +300,8 @@ impl Core {
     }
 
     pub(super) fn archive_write_ready(&self, id: &str) -> bool {
-        !self.tasks.present(id)
+        !Uuid::parse_str(id).is_ok_and(|game| self.sync.locks_player(game))
+            && !self.tasks.present(id)
             && !self.pending_launch.contains_key(id)
             && !self.dispatched.contains(id)
             && !self.pending_player.contains_key(id)

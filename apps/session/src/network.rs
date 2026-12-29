@@ -263,6 +263,16 @@ impl State {
             .map(|(&(epoch, browser), step)| (epoch, browser, step.revision))
     }
 
+    pub(crate) fn sync_remote(
+        &self,
+        path: &RemotePath,
+    ) -> wdeck_remote::Result<wdeck_remote::SaveRemote> {
+        let info = self.available(path)?;
+        if !crate::save_settings::destination(info, path) {
+            return Err(NetworkError::Changed);
+        }
+        self.pool.access(info).save_remote(&path.parts)
+    }
     pub(super) fn blocks_switch(&self) -> bool {
         !self.pending.is_empty() || !self.pickers.is_empty()
     }

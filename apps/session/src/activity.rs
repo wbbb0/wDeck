@@ -345,12 +345,16 @@ impl Core {
     pub(super) fn openable_task(&self, id: &str) -> bool {
         updater::Destination::component(id, self.updater.armada_supported()).is_some()
             || self.transfer_notice(id).is_some()
+            || self.sync_notice_game(id).is_some()
             || self.switchable_task(id)
             || self.tasks.present(id)
             || self.pending_player.contains_key(id)
             || self.activity.failure(id).is_some()
     }
     pub(super) fn visit_task(&mut self, id: &str) -> Result<()> {
+        if let Some(game) = self.sync_notice_game(id) {
+            return self.open_saves(&game);
+        }
         if let Some(install) = self.transfer_notice(id) {
             self.begin_transfer(install)?;
             return self.go("home");

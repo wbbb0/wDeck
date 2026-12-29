@@ -462,6 +462,7 @@ impl Core {
             || !self.pending_launch.is_empty()
             || self.workflow.busy()
             || self.network.writing()
+            || self.sync.busy()
             || self.files_tasks.busy()
             || self.patch_jobs.has_work()
             || self.transfers.busy()

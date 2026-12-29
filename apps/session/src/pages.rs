@@ -32,6 +32,7 @@ pub(crate) mod switch;
 mod system;
 mod tool_navigation;
 mod update_center;
+pub(crate) use update_center::when as local_time;
 #[cfg(test)]
 mod update_tests;
 mod updates;
@@ -210,6 +211,7 @@ pub(super) enum View {
     },
     SteamList,
     Saves(String),
+    LaunchSync(uuid::Uuid),
     Layout(Option<String>),
     Sensitivity,
     LaunchLayout {
@@ -239,7 +241,7 @@ impl View {
 
     fn accepts_data_host(&self, role: Role) -> bool {
         match self {
-            View::Hidden | View::GameMenu(_) => role == Role::Home,
+            View::Hidden | View::LaunchSync(_) | View::GameMenu(_) => role == Role::Home,
             View::Game(..) | View::MoveGame(_) => role == GAME,
             View::Patch(..) => role == GAME,
             View::Saves(_) => role == SAVES,
@@ -770,6 +772,11 @@ impl Core {
     }
 
     pub(super) fn present(&mut self, r: Role, view: View, mut page: Page) {
+        if let View::Saves(ref id) = view {
+            if let Ok(install) = self.saves_install(r, id) {
+                self.sync_fields(install, &mut page)
+            }
+        }
         if r == Role::Import {
             self.pages.stacks.insert(r, vec![view.clone()]);
             if let View::Import(key) = &view {
@@ -908,6 +915,7 @@ impl Core {
             View::LibraryTransfer(id) => self.release_transfer(id),
             View::Saves(id) => {
                 if let Ok(install) = uuid::Uuid::parse_str(&id) {
+                    self.sync_dismiss_confirmation(&install.to_string());
                     self.archives.close_view(install);
                     if self
                         .pages
@@ -1135,6 +1143,7 @@ impl Core {
             return self.pop_back(role);
         }
         match self.pages.view(role) {
+            Some(View::LaunchSync(id)) if role == Role::Home => self.sync_back(role, id),
             Some(View::Updates(updater::Screen::SwitchCore)) if role == UPDATES => {
                 self.dismiss_core_switch()
             }
@@ -1155,6 +1164,9 @@ impl Core {
                 self.layout_result(effect)
             }
             Some(View::Saves(id)) => {
+                if self.sync_dismiss_confirmation(&id) {
+                    return self.render_page(role);
+                }
                 if self.saves_install(role, &id).is_err() {
                     return Ok(());
                 }
@@ -1289,6 +1301,7 @@ impl Core {
             return Ok(());
         }
         let p = match &view {
+            View::LaunchSync(id) => self.sync_dialog(*id),
             View::SettingsTarget { .. } => anyhow::bail!("unresolved settings destination"),
             View::UpdateTarget(_) => anyhow::bail!("unresolved update destination"),
             View::System(category) => self.system_page(*category)?,
@@ -1804,6 +1817,7 @@ impl Core {
             }
         }
         match &view {
+            View::LaunchSync(id) => self.sync_field(r, *id, key, &value),
             View::Disk(screen) => self.disk_field(screen, key, &value),
             View::Runtime(review) => self.review_action(r, review, key),
             View::Runtimes(n) => self.runtime_list_action(r, *n, key),
@@ -1953,6 +1967,12 @@ impl Core {
                 }) else {
                     return Ok(());
                 };
+                if key.starts_with("sync.")
+                    && self.archive_available(id)?
+                    && self.archive_binding_matches(id)?
+                {
+                    return self.sync_field(r, owner.install, key, &value);
+                }
                 if !self.archive_available(id)? || !self.archive_binding_matches(id)? {
                     self.inform("游戏或存档配置已变化，请重新核对");
                     return self.render_page(r);

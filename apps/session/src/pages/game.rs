@@ -574,7 +574,11 @@ impl Core {
         p.push(self.monitor.playtime.field(&self.db, i.id));
         p.push(Field::new("metadata", "编辑游戏资料").glyph("edit"));
         if g.steam.is_none() {
-            p.push(Field::new("saves", "存档管理").glyph("folder"));
+            p.push(
+                Field::new("saves", "存档管理")
+                    .glyph("folder")
+                    .note(self.sync_description(g.install.id)),
+            );
         }
     }
 

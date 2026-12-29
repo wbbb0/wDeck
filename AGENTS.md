@@ -29,9 +29,9 @@
 | `crates/platform`、`platform/armada` | 前者处理 X11、Gamescope、截图与焦点验证，后者处理发行版会话、设备识别、硬件按键与恢复。机型差异集中到设备描述和适配层。 |
 | `crates/device`、`crates/performance`、`crates/proxy` | 系统与无线设备能力、游戏性能与画面策略、代理配置。设置页和侧栏复用同一状态、操作队列和结果。 |
 | `crates/launcher`、`crates/browse` | 运行器、Proton 前缀、Steam、进程与作用域归属，以及本地目录和桌面应用发现。会话决定何时启动、切换或关闭。 |
-| `crates/remote` | 远程路径、连接、认证、凭据与读取。协议实现放适配层，连接管理和发现由会话协调。浏览与导入共享连接生命周期。 |
+| `crates/remote` | 远程路径、连接、认证、凭据与读取。协议实现放适配层，连接管理和发现由会话协调。存档同步写入仅限选定目录下的专用空间，普通浏览和导入维持只读。浏览与导入共享连接生命周期。 |
 | `crates/workflow`、`crates/storage`、`crates/metadata` | 导入步骤和任务状态、文件事务与 RAR 处理、元数据及素材。获取文件、识别游戏、选择资料与发布可独立组合。 |
-| `crates/saves`、`crates/archive-ui` | 存档快照和恢复，以及相应的设置和操作页面。`archive-ui` 管理存档，RAR 解包在 `storage`。 |
+| `crates/saves`、`crates/archive-ui` | 按安装分离非 Steam 玩家数据、整套增量同步、事务恢复及相应的操作页面。`archive-ui` 管理存档，RAR 解包在 `storage`。 |
 
 ## 通用实现与边界
 

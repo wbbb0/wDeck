@@ -9,6 +9,7 @@ pub(crate) enum Step {
     Runtime,
     Layout,
     Home,
+    Sync,
 }
 
 impl Step {
@@ -16,7 +17,7 @@ impl Step {
         match self {
             Self::Runtime => pages::GAME,
             Self::Layout => pages::LAYOUTS,
-            Self::Home => Role::Home,
+            Self::Home | Self::Sync => Role::Home,
         }
     }
 }
@@ -124,6 +125,7 @@ impl LaunchIntent {
 
 impl Core {
     pub(crate) fn cancel_launch_intent(&mut self) {
+        self.cancel_sync_launch();
         if let Some(launch) = self
             .monitor
             .launch_intent
@@ -322,8 +324,21 @@ impl Core {
         // discovery during the first scan. Preserve it for all later steps.
         launch.steam_root = self.launch_root(&launch.game).cloned();
         launch.plan(step);
+        if step == Step::Sync {
+            let Some(home) = self.focus.active().filter(|t| t.role == Some(Role::Home)) else {
+                return Ok(());
+            };
+            launch.game = self.game(&install.to_string())?;
+            if !launch.register(Role::Home, &home.task) || !launch.activate(&home, self.focus.epoch)
+            {
+                return Ok(());
+            }
+            self.monitor.launch_intent = Some(launch);
+            return self.sync_launch(install, id);
+        }
         self.monitor.launch_intent = Some(launch);
         let result = match step {
+            Step::Sync => unreachable!(),
             Step::Runtime => self.review_before_play(install, id),
             Step::Layout => self.open_launch_layout(install, id),
             Step::Home => self.go("home"),
@@ -384,7 +399,7 @@ impl Core {
         self.continue_play(launch)
     }
 
-    fn continue_play(&mut self, launch: LaunchIntent) -> Result<()> {
+    pub(crate) fn continue_play(&mut self, launch: LaunchIntent) -> Result<()> {
         let id = launch.game.id();
         if self.game(&id).is_ok_and(|game| launch.applies(&game)) {
             self.game_action_inner(&id, GameAction::Play, Some(launch))?;

@@ -43,7 +43,16 @@ fn protocol_filter_and_connection_relative_roots_are_enforced() {
     folder.parts.push("存档".into());
     assert!(destination(&web, &folder));
     assert!(location(&web, &folder).ends_with("/限定/存档"));
-    for part in ["..", "/escape", "a/b", ".", "a\\b", ""] {
+    for part in [
+        "..",
+        "/escape",
+        "a/b",
+        ".",
+        "a\\b",
+        "",
+        "wdeck-saves-v1",
+        "WDECK-SAVES-V1",
+    ] {
         folder.parts[0] = part.into();
         assert!(!destination(&web, &folder));
     }

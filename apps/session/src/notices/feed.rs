@@ -484,6 +484,7 @@ impl Notice {
                     "home" => "查看游戏库",
                     "files" => "打开文件管理",
                     id if id.starts_with("import:") => "查看导入任务",
+                    id if id.starts_with("save-sync:") => "存档管理",
                     _ => "查看任务",
                 };
                 page.push(Field::new("notices.task", label).action());

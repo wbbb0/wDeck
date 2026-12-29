@@ -55,7 +55,7 @@ impl Directory {
         page.push(
             Field::new("choose", "使用当前目录")
                 .action()
-                .unavailable_if(!destination(info, &self.path), "请先选择共享"),
+                .unavailable_if(!destination(info, &self.path), "请选择可用的共享目录"),
         );
         if !self.path.parts.is_empty() {
             page.push(Field::new("up", "上一级").glyph("folder"));
@@ -105,7 +105,13 @@ impl Picker {
                 folders: list
                     .items
                     .into_iter()
-                    .filter(|item| item.directory)
+                    .filter(|item| {
+                        item.directory
+                            && !item
+                                .name
+                                .trim_end_matches([' ', '.'])
+                                .eq_ignore_ascii_case("wdeck-saves-v1")
+                    })
                     .map(|item| item.name)
                     .collect(),
             }),

@@ -44,6 +44,7 @@ mod repair;
 mod resources;
 mod run;
 mod save_settings;
+mod save_sync;
 mod scene;
 mod showcase;
 mod startup;
@@ -450,6 +451,7 @@ struct Core {
     imports: imports::Views,
     network: network::State,
     save_config: save_settings::Config,
+    sync: save_sync::State,
     repair: repair::State,
     archives: wdeck_archive_ui::Archives,
     files_tasks: file_tasks::FileTasks,
@@ -610,6 +612,7 @@ impl Core {
         updater.frontend.gate_startup();
         let mut core = Self {
             save_config: save_settings::load(&db)?,
+            sync: save_sync::State::open(&db)?,
             patch_jobs: patch_jobs::Jobs::open(&db)?,
             steam_list: steam_list::State::new(&paths.data, paths.home.clone()),
             paths,
@@ -767,6 +770,7 @@ impl Core {
         self.write_game_visits();
         self.pause_tick()?;
         self.network_tick();
+        self.sync_tick()?;
         self.refresh_warnings()?;
         self.update_tick()?;
         self.switch_tick()?;
@@ -923,6 +927,7 @@ impl Core {
         let ticker = crossbeam_channel::tick(Duration::from_millis(350));
         let jobs = self.workflow.events().clone();
         let network = self.network.rx.clone();
+        let sync_events = self.sync.rx.clone();
         let repairs = self.repair.receive.clone();
         let saves = self.archives.events().clone();
         let file_actions = self.files_tasks.reports.clone();
@@ -1001,6 +1006,7 @@ impl Core {
                 recv(self.workers.rx)->ev=>self.work(ev?)?,
                 recv(repairs)->ev=>self.repair_complete(ev?)?,
                 recv(network)->ev=>self.network_result(ev?),
+                recv(sync_events)->ev=>self.sync_message(ev?)?,
                 recv(jobs)->ev=>{
                     match self.workflow.handle(&self.db,ev?,db::register_workflow){
                         Ok(out)=>self.import_result(out,false)?,

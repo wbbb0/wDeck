@@ -1,6 +1,6 @@
 //! Persist only the identity and connection-relative destination. Credentials
 //! and endpoint configuration remain owned by the network catalog.
-use crate::{db, Core};
+use crate::db;
 use anyhow::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ pub(crate) fn destination(info: &ConnectionInfo, path: &RemotePath) -> bool {
         && info.key == path.key
         && info.revision == path.revision
         && (!info.endpoint.server_root() || !path.parts.is_empty())
-        && wdeck_remote::check_parts(&path.parts).is_ok()
+        && wdeck_remote::valid_save_root(info, &path.parts)
 }
 
 fn default_name(device: Uuid) -> String {
@@ -62,25 +62,6 @@ pub(crate) fn load(db: &Connection) -> Result<Config> {
 impl Config {
     pub(crate) fn store(&self, db: &Connection) -> Result<()> {
         db::set(db, KEY, self)
-    }
-}
-
-// Replaced by the synchronization runtime when integrating the settings page.
-impl Core {
-    pub(crate) fn sync_config_changed(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    pub(crate) fn sync_all(&mut self, _test: bool) -> Result<()> {
-        self.refresh_save_settings()
-    }
-
-    pub(crate) fn sync_summary(&self) -> String {
-        String::new()
-    }
-
-    pub(crate) fn sync_devices(&self) -> Vec<(Uuid, String)> {
-        Vec::new()
     }
 }
 

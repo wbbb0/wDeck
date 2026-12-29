@@ -1,6 +1,7 @@
 """Local coordination for one wDeck Git common directory. No external actions."""
 import argparse
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -32,6 +33,26 @@ CREATE TABLE pin (name TEXT PRIMARY KEY, rev TEXT NOT NULL, updated INTEGER NOT 
 PRAGMA user_version=1;
 """
 CLOSED = "state IN ('done','cancelled')"
+QUEUE_LIMIT = 64
+# Optional extension of v1. Old worktrees can still reconcile existing jobs.
+REQUEST_SCHEMA = """
+CREATE TABLE request (
+    seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, rev TEXT NOT NULL,
+    updated INTEGER NOT NULL, priority INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued','claimed','running','blocked','done','cancelled')),
+    original TEXT NOT NULL, scope TEXT NOT NULL, changes TEXT NOT NULL DEFAULT '',
+    receipt TEXT NOT NULL DEFAULT '', closed_order INTEGER UNIQUE,
+    CHECK ((closed_order IS NOT NULL) = (state IN ('done','cancelled')))
+)"""
+PRODUCT = {"submit", "priority", "withdraw", "change"}
+REQUEST_WRITES = PRODUCT | {"report", "park", "bind"}
+READ_ONLY = {"list", "get", "read", "roles", "queue", "request"}
+NEXT = {
+    "queued": {"claimed"},
+    "claimed": {"running", "blocked", "cancelled"},
+    "running": {"running", "blocked", "done", "cancelled"},
+    "blocked": {"blocked", "running", "cancelled"},
+}
 
 
 def require(ok, reason):
@@ -84,9 +105,124 @@ def fetch(db, key, now):
     return result
 
 
-def execute(db, a, now):
+def roles(db):
+    row = db.execute("SELECT rev,body FROM pin WHERE name='roles'").fetchone()
+    return dict(json.loads(row["body"]), rev=row["rev"]) if row else {"rev": "new"}
+
+
+def save_roles(db, now, product, executor, parked):
+    require(identity(product) != identity(executor), "roles must be distinct")
+    data = dict(product=product, executor=executor, parked=parked)
+    db.execute("INSERT OR REPLACE INTO pin VALUES('roles',?,?,?)",
+               (uuid.uuid4().hex, now, json.dumps(data)))
+    return roles(db)
+
+
+def request(db, key):
+    row = db.execute("SELECT * FROM request WHERE id=?", (identity(key),)).fetchone()
+    require(row, "unknown or expired request")
+    return dict(row)
+
+
+def queue_command(db, a, now, rev, routing, actor):
+    cmd = a.cmd
+    if cmd == "bind":
+        require(a.rev == routing["rev"], "stale binding")
+        if a.rev == "new":
+            db.execute(REQUEST_SCHEMA)
+        else:
+            require(actor != routing["product"] and actor in (routing["executor"], a.executor),
+                    "only the current or incoming executor can rebind")
+            db.execute("SELECT id FROM request LIMIT 0")
+        parked = a.executor != routing.get("executor") or routing["parked"]
+        return save_roles(db, now, a.product, a.executor, parked)
+    require(routing["rev"] != "new", "no roles bound")
+    if cmd == "request":
+        return request(db, a.id)
+    if cmd == "queue":
+        require(0 <= a.page <= 1000000, "invalid page")
+        order = "closed_order DESC" if a.history else "(changes!='') DESC,priority DESC,seq"
+        rows = db.execute(f"""SELECT id,rev,updated,state,priority,substr(scope,1,100) AS summary,
+            changes!='' AS pending_change FROM request
+            WHERE closed_order IS {'NOT' if a.history else ''} NULL
+            ORDER BY {order} LIMIT 17 OFFSET ?""", (a.page * 16,)).fetchall()
+        return {"roles": routing, "requests": [dict(r) for r in rows[:16]], "has_more": len(rows) > 16}
+
+    require(actor == routing["product" if cmd in PRODUCT else "executor"], "wrong thread role")
+    if cmd == "park":
+        # Serialized with submit/change: either see the work or tell the producer to wake us.
+        busy = db.execute("""SELECT 1 FROM request WHERE closed_order IS NULL
+            AND (state!='blocked' OR changes!='') LIMIT 1""").fetchone()
+        require(not busy, "recheck queue before stopping")
+        return save_roles(db, now, routing["product"], actor, True)
+    key = identity(a.id)
+    if cmd == "submit":
+        count = db.execute("SELECT count(*) FROM request WHERE closed_order IS NULL").fetchone()[0]
+        require(count < QUEUE_LIMIT, "queue full, reconcile open requests")
+        scope = bounded(a.text, 4096)
+        db.execute("""INSERT INTO request(id,rev,updated,priority,state,original,scope)
+            VALUES(?,?,?,?,'queued',?,?)""", (key, rev, now, a.priority, scope, scope))
+    else:
+        item = request(db, key)
+        state = item["state"]
+        require(item["rev"] == a.rev and state in NEXT, "stale or closed request")
+        fields = dict(rev=rev, updated=now)
+        if cmd in ("priority", "withdraw"):
+            require(state == "queued", "already claimed, send change")
+            if cmd == "priority":
+                fields.update(priority=a.priority)
+            else:
+                fields.update(state="cancelled", receipt=bounded(a.text))
+        elif cmd == "change":
+            require(state != "queued", "withdraw and replace unclaimed work")
+            fields.update(changes=bounded(item["changes"] + "\n" + bounded(a.text), 4096))
+        elif cmd == "report":
+            require(a.state in NEXT[state], "invalid request transition")
+            require(bool(item["changes"]) == (a.ack is not None), "acknowledge pending changes only")
+            if a.ack is not None:
+                fields.update(scope=bounded(a.ack, 4096), changes="")
+            fields.update(state=a.state, receipt=bounded(a.text))
+            if routing["parked"]:
+                save_roles(db, now, routing["product"], actor, False)
+        if fields.get("state") in ("done", "cancelled"):
+            fields["closed_order"] = db.execute(
+                "SELECT coalesce(max(closed_order),0)+1 FROM request").fetchone()[0]
+        assignments = ",".join(field + "=?" for field in fields)
+        db.execute(f"UPDATE request SET {assignments} WHERE id=?", (*fields.values(), key))
+    db.execute("""DELETE FROM request WHERE seq IN (
+        SELECT seq FROM request WHERE closed_order IS NOT NULL AND
+        (updated < ? OR seq NOT IN (SELECT seq FROM request WHERE closed_order IS NOT NULL
+        ORDER BY closed_order DESC LIMIT ?)) ORDER BY closed_order LIMIT ?)""",
+               (now - 30 * DAY, KEEP, BATCH))
+    result = request(db, key)
+    if cmd in ("submit", "change"):
+        result["wake"] = routing["parked"]
+    return result
+
+
+def execution_write(a):
+    return (a.cmd not in READ_ONLY | REQUEST_WRITES
+            and not (a.cmd == "gc" and not a.apply)
+            and not (a.cmd == "pin" and a.name == "product"))
+
+
+def execute(db, a, now, actor):
     command = a.cmd
     rev = uuid.uuid4().hex
+    routing = roles(db)
+    if command == "roles":
+        return routing
+    if command in REQUEST_WRITES or command in ("queue", "request"):
+        return queue_command(db, a, now, rev, routing, actor)
+    product_pin = command == "pin" and a.name == "product"
+    if product_pin:
+        require(actor and actor == routing.get("product"), "wrong product thread")
+    elif routing["rev"] != "new" and execution_write(a):
+        require(actor and actor != routing["product"], "expected execution thread")
+        if command in ("pin", "gc"):
+            require(actor == routing["executor"], "expected bound executor")
+        else:
+            require(actor == (a.new_owner if command == "adopt" else a.owner), "wrong job writer")
     if command == "gc":
         return collect(db, now, a.apply)
     if command == "list":
@@ -104,7 +240,7 @@ def execute(db, a, now):
         row = db.execute("SELECT * FROM pin WHERE name=?", (a.name,)).fetchone()
         return dict(row) if row else {"name": a.name, "rev": "new"}
     if command == "pin":
-        require(a.name in SLOTS, "invalid pin name")
+        require(product_pin or a.name in SLOTS, "invalid pin name")
         body = bounded(a.body, 4096)
         if a.rev == "new":
             db.execute("INSERT INTO pin VALUES(?,?,?,?)", (a.name, rev, now, body))
@@ -162,9 +298,9 @@ def execute(db, a, now):
     return fetch(db, key, now)
 
 
-def run(path, args, now=None):
+def run(path, args, now=None, *, actor=None):
     cmd = args.cmd
-    write = cmd not in ("list", "get", "read") and (cmd != "gc" or args.apply)
+    write = cmd not in READ_ONLY and (cmd != "gc" or args.apply)
     if cmd == "init":
         path.touch(exist_ok=False)
     else:
@@ -180,8 +316,8 @@ def run(path, args, now=None):
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         require(db.execute("PRAGMA user_version").fetchone()[0] == 1, "unexpected ledger version")
         now = int(time.time()) if now is None else now
-        result = execute(db, args, now)
-        if write and cmd != "gc":
+        result = execute(db, args, now, actor)
+        if cmd != "gc" and execution_write(args):
             removed = collect(db, now, True)
             result["pruned"] = len(removed["jobs"]) + len(removed["sessions"])
         db.commit()
@@ -194,9 +330,30 @@ def parse(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="cmd", required=True)
     commands.add_parser("init")
-    ls = commands.add_parser("list")
-    ls.add_argument("--history", action="store_true")
-    ls.add_argument("--page", type=int, default=0)
+    commands.add_parser("roles")
+    commands.add_parser("park")
+    bind = commands.add_parser("bind")
+    for name in ("rev", "product", "executor"):
+        bind.add_argument(name)
+    for name in ("list", "queue"):
+        ls = commands.add_parser(name)
+        ls.add_argument("--history", action="store_true")
+        ls.add_argument("--page", type=int, default=0)
+    commands.add_parser("request").add_argument("id")
+    for name in ("submit", "priority", "withdraw", "change", "report"):
+        sub = commands.add_parser(name)
+        sub.add_argument("id")
+        if name != "submit":
+            sub.add_argument("rev")
+        if name == "report":
+            sub.add_argument("state", choices=["claimed", "running", "blocked", "done", "cancelled"])
+            sub.add_argument("--ack", help="full agreed scope after handling pending changes")
+        if name == "priority":
+            sub.add_argument("priority", type=int, choices=range(1, 6))
+        else:
+            sub.add_argument("text")
+        if name == "submit":
+            sub.add_argument("--priority", type=int, choices=range(1, 6), default=3)
     commands.add_parser("gc").add_argument("--apply", action="store_true")
     commands.add_parser("read").add_argument("name")
     pin = commands.add_parser("pin")
@@ -222,6 +379,6 @@ def parse(argv=None):
 if __name__ == "__main__":
     try:
         # Windows pipes may use a different code page than the PowerShell reader.
-        print(json.dumps(run(location(), parse()), ensure_ascii=True))
+        print(json.dumps(run(location(), parse(), actor=os.environ.get("CODEX_THREAD_ID")), ensure_ascii=True))
     except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as error:
         sys.exit(f"ledger stopped: {ascii(str(error))}")

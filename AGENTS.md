@@ -4,7 +4,8 @@
 
 ## 并行会话
 
-- 主会话接管、跨会话分工、集成与设备调度使用项目技能 [wdeck-coordinator](.agents/skills/wdeck-coordinator/SKILL.md)。由主会话登记分派与资源占用，专项会话遵守任务单的交付边界。单独执行的会话在使用共享设备或集成主线前也要核对已有占用，未登记的在途工作仍需向原执行者核实。
+- 交互主会话使用 [wdeck-product](.agents/skills/wdeck-product/SKILL.md) 讨论设计、汇总进度和提交已确认的需求，复杂设计按需独立讨论。执行主会话使用 [wdeck-coordinator](.agents/skills/wdeck-coordinator/SKILL.md) 领取需求，统一负责派工、资源占用、接管、集成和设备调度。按[需求队列](.agents/skills/wdeck-coordinator/references/queue.md)核实角色。只有执行主会话调度交付，交互主会话通过队列交办即履行本角色的实现交接，不能把入队报成已交付。
+- 专项会话遵守任务单的交付边界。单独执行的会话在使用共享设备或集成主线前也要核对已有占用，未登记的在途工作仍需向原执行者核实。
 
 - 开始时确认 `git rev-parse --show-toplevel`、当前分支和提交，查看 `git status --short --branch`、暂存及未暂存差异、未跟踪文件和 `git worktree list`。区分自己的改动、其他会话正在写的内容和已经交付的功能。按需要读 [README](README.md)、[架构](docs/architecture.md)、相关模块及其测试。计划文档可能先于实现，判断现状要看调用链和运行结果。
 - 每个任务先明确负责的模块、要改的共享接口、验证范围和是否占用实机。并行功能优先用独立分支和仓库外的同级 worktree。新 worktree 只含选定提交，依赖未提交功能时先核对基线。共用一个工作树时按文件或代码段分工，提交前再看差异，只暂存本任务的改动。保留其他会话的编辑和索引，不全量重置、清理、暂存或覆盖别人的格式化结果。

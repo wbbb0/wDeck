@@ -1,0 +1,4 @@
+interface:
+  display_name: "wDeck 交互主会话"
+  short_description: "讨论 wDeck 设计、整理确认的需求、协调优先级并查询交付进度"
+  default_prompt: "使用 $wdeck-product 讨论 wDeck 需求并追踪已确认任务的交付进度。"

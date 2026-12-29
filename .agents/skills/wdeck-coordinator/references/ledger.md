@@ -1,5 +1,7 @@
 # 共享账本
 
+交互与执行角色的绑定、需求领取、变更回执和空闲交接见[需求队列](queue.md)。`roles` 由绑定及空闲操作维护，`product` 仅交互主会话可写。下文描述执行任务。
+
 在 ComputeServer 的 wDeck Git 工作树中运行。使用 Python 3 标准库。PowerShell 示例中先设：
 
 ```powershell

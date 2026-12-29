@@ -308,6 +308,146 @@ fn changed_entry_never_selects_the_only_remaining_program_even_after_restart() -
 }
 
 #[test]
+fn reopen_transfers_confirmed_art_without_publication_authority() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for action in ["keep", "replace", "cancel"] {
+        let mut f = Import::new()?;
+        fs::create_dir(&f.w.art_dir)?;
+        fs::set_permissions(&f.w.art_dir, fs::Permissions::from_mode(0o700))?;
+        let t = f.w.task(&f.key)?;
+        t.cache_path()?;
+        let selected = local_worker::tests::sample(t.editor.cache.as_ref().unwrap(), b"selected")?;
+        t.art.cover = t.remember_image(&selected);
+        t.art.icon.clone_from(&t.art.cover);
+        f.field("confirm")?;
+        f.event()?;
+        assert!(f.w.submitted(&f.key));
+        let original = PathBuf::from(&f.w.tasks[&f.key].art.cover);
+        let thumb = original.with_file_name(selected.thumbnail.file_name().unwrap());
+        let batch = local_worker::stage_id(&f.w.art_dir, &original)
+            .unwrap()
+            .to_string();
+        fs::write(f.job.plan.source.join("one.exe"), b"changed")?;
+        f.complete(f.prepared())?;
+        assert_eq!(f.w.tasks[&f.key].step, Step::Entry);
+        let t = f.w.task(&f.key)?;
+        t.name = "未确认".into();
+        t.art = Artwork::default();
+        let old = f.key.clone();
+        // Reject retirement after the new row and ownership update. Neither
+        // may escape, and the old selection must remain recoverable.
+        f.db.execute_batch(
+            "CREATE TRIGGER reject_retirement BEFORE UPDATE ON storage_jobs BEGIN
+             SELECT RAISE(ABORT, 'fixture'); END;",
+        )?;
+        assert!(f.field("reopen-plan").is_err());
+        assert_eq!(
+            f.db.query_row("SELECT count(*) FROM workflow_tasks", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        assert!(stored_task(&f.db, &old)?.submitted());
+        assert_eq!(
+            f.db.query_row(
+                "SELECT owner FROM workflow_art_stages WHERE id=?",
+                [&batch],
+                |r| r.get::<_, String>(0)
+            )?,
+            old
+        );
+        f.db.execute_batch("DROP TRIGGER reject_retirement")?;
+        let out = f.field("reopen-plan")?;
+        let [Outcome::Dismiss(_), Outcome::Show(key)] = out.as_slice() else {
+            panic!("expected to reopen the source picker");
+        };
+        f.key = key.clone();
+        assert_ne!(old, f.key);
+        assert!(!f.w.submitted(&f.key));
+        assert!(!stored_task(&f.db, &old)?.submitted());
+        assert!(stored_task(&f.db, &old)?.art.cover.is_empty());
+        assert_eq!(f.w.tasks[&f.key].name, "保留标题");
+        assert_eq!(
+            f.db.query_row(
+                "SELECT owner FROM workflow_art_stages WHERE id=?",
+                [&batch],
+                |row| row.get::<_, String>(0)
+            )?,
+            f.key
+        );
+        f.drain()?;
+        assert!(!f.w.tasks.contains_key(&old));
+        f.restart()?;
+        let other = f._tmp.path().join("replacement");
+        fs::create_dir(&other)?;
+        fs::write(other.join("two.exe"), b"two")?;
+        f.field("pick-source")?;
+        f.w.select(
+            &f.db,
+            &f.key,
+            Pick::Source,
+            PickedPath {
+                path: other,
+                directory: true,
+                entry_hint: None,
+            },
+        )?;
+        f.restart()?;
+        f.field("start")?;
+        f.drain()?;
+        f.restart()?;
+        f.w.resume_submissions(&f.db)?;
+        f.drain()?;
+        assert_eq!(f.count()?, 0);
+        let t = &f.w.tasks[&f.key];
+        assert!(!t.submitted());
+        assert_eq!(t.name, "保留标题");
+        assert_eq!(t.maker, "保留作者");
+        assert_eq!(t.details.aliases, ["别名"]);
+        assert_eq!(t.category, "RPG");
+        assert_eq!(t.art.cover, original.to_string_lossy());
+        assert_eq!(t.art.icon, thumb.to_string_lossy());
+        assert_eq!(fs::read(&original)?, b"selected");
+        assert_eq!(fs::read(&thumb)?, b"selected");
+        if t.step == Step::Entry {
+            f.field("entry-file-0")?;
+        }
+        let t = f.w.task(&f.key)?;
+        if action != "keep" {
+            t.art = Artwork::default();
+        }
+        if action == "cancel" {
+            f.w.cancel(&f.db, &f.key)?;
+        } else {
+            if action == "replace" {
+                t.cache_path()?;
+                let other =
+                    local_worker::tests::sample(t.editor.cache.as_ref().unwrap(), b"replacement")?;
+                t.art.cover = t.remember_image(&other);
+            }
+            t.switch(2);
+            f.field("confirm")?;
+        }
+        f.drain()?;
+        f.wait_for_reap()?;
+        assert_eq!(f.count()?, i64::from(action != "cancel"));
+        assert!(!original.exists() && !thumb.exists());
+        if action != "cancel" {
+            let data: String =
+                f.db.query_row("SELECT data FROM registered", [], |row| row.get(0))?;
+            let game: Installation = serde_json::from_str(&data)?;
+            if action == "keep" {
+                assert_eq!(fs::read(game.art.cover)?, b"selected");
+                assert_eq!(fs::read(game.art.icon)?, b"selected");
+            } else {
+                assert_eq!(fs::read(game.art.cover)?, b"replacement");
+            }
+            assert_eq!(game.entry, PathBuf::from("two.exe"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn transfer_error_during_save_stays_actionable_and_retry_reuses_confirmation() -> Result<()> {
     let mut f = Import::new()?;
     f.field("confirm")?;

@@ -10,6 +10,17 @@ pub use store::{
 };
 pub use ui::{LayoutEffect, LayoutSummary, Layouts};
 
+/// Shared selection for the editor and input worker. No hardware detection in either.
+pub fn system_keys(device: wdeck_protocol::DeviceKind) -> wdeck_input::SystemKeys {
+    use wdeck_input::SystemKeys;
+    use wdeck_protocol::DeviceKind;
+    match device {
+        DeviceKind::PocketDs => SystemKeys::PocketDs,
+        DeviceKind::Odin3 => SystemKeys::Odin3,
+        DeviceKind::Ally | DeviceKind::Generic => SystemKeys::Generic,
+    }
+}
+
 /// A session shortcut, independent of the default, per-install and run patches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinLayout {

@@ -204,6 +204,7 @@ fn run() -> Result<()> {
     }
 
     let input = wdeck_input::spawn(InputOptions {
+        system_keys: Default::default(),
         display: Some(main_display),
         devices: Vec::new(),
     })?;

@@ -1,3 +1,4 @@
+mod gestures;
 mod mapped;
 mod routing;
 use self::routing::Routing;
@@ -14,8 +15,6 @@ const NAV_REPEAT_INTERVAL: Duration = Duration::from_millis(70);
 const KEYBOARD_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 const SYSTEM_REPEAT_INTERVAL: Duration = Duration::from_millis(150);
 const DPAD_POINTER_SPEED: f32 = 1000.0;
-const DOUBLE: Duration = Duration::from_millis(230);
-const HOLD: Duration = Duration::from_millis(400);
 
 pub(crate) enum Effect {
     Event(InputEvent),
@@ -139,8 +138,8 @@ impl Buttons {
         self.0 == 0
     }
 
-    fn has_reserved(self) -> bool {
-        self.contains(Button::Home) || self.contains(Button::QuickAccess)
+    fn takes_over(self, quick_hold: bool) -> bool {
+        self.contains(Button::Home) || !quick_hold && self.contains(Button::QuickAccess)
     }
 }
 
@@ -156,7 +155,9 @@ impl FromIterator<Button> for Buttons {
 
 struct Device {
     controller: Controller,
-    quick_press: Option<SidebarPress>,
+    keyboard: bool,
+    lease: std::sync::Arc<()>,
+    quick_press: Option<gestures::QuickPress>,
     held: Buttons,
     blocked: Buttons,
     axes: [f32; 6],
@@ -253,7 +254,8 @@ pub(crate) struct Engine {
     gamepad: Option<u64>,
     gamepad_axes: [f32; 6],
     sidebar: Option<Box<SidebarTimeline>>,
-    sidebar_serial: u64,
+    pub(crate) keys: SystemKeys,
+    quick_stamp: Option<Duration>,
     source_time: Option<Instant>,
     double: bool,
     home: Option<HomePress>,
@@ -293,7 +295,8 @@ impl Default for Engine {
             gamepad: None,
             gamepad_axes: [0.0; 6],
             sidebar: None,
-            sidebar_serial: 0,
+            keys: SystemKeys::Generic,
+            quick_stamp: None,
             source_time: None,
             double: true,
             home: None,
@@ -507,12 +510,18 @@ impl Engine {
             && self.keyboard_pending_until.is_none()
             && !self.devices.iter().any(|(&id, device)| {
                 if self.mapped_mode() {
-                    self.mapped.includes(id) && (self.observing(id) || device.held.has_reserved())
+                    self.mapped.includes(id)
+                        && (self.observing(id)
+                            || device
+                                .held
+                                .takes_over(device.keyboard && self.keys.quick_hold()))
                 } else {
                     device.controller == Controller::InputPlumber
                         && (self.observing(id)
                             || device.fn_active
-                            || device.held.has_reserved()
+                            || device
+                                .held
+                                .takes_over(device.keyboard && self.keys.quick_hold())
                             || self.modifier().is_some_and(|b| device.held.contains(b)))
                 }
             })
@@ -1051,12 +1060,14 @@ impl Engine {
         );
         let was_moving = control_edge && self.continuous_game_output();
         match event {
+            PhysicalEvent::ReadBefore { device, stamp } => self.settle_quick(device, stamp, now),
             PhysicalEvent::QuickEdge {
                 device,
                 at,
                 pressed,
-                ..
+                stamp,
             } => {
+                self.quick_stamp = Some(stamp);
                 self.physical(
                     PhysicalEvent::Timed {
                         device,
@@ -1068,6 +1079,7 @@ impl Engine {
                     },
                     now,
                 );
+                self.quick_stamp = None;
             }
             PhysicalEvent::Timed { device, at, sample } => {
                 self.source_time = (at <= now).then_some(at);
@@ -1130,6 +1142,8 @@ impl Engine {
                 }
                 let mut device = Device {
                     controller,
+                    keyboard: info.path == "inputplumber:keyboard",
+                    lease: std::sync::Arc::new(()),
                     quick_press: None,
                     held: held.into_iter().collect(),
                     blocked: Buttons::default(),
@@ -1169,6 +1183,7 @@ impl Engine {
                         .filter(|d| d.controller == controller)
                     {
                         peer.quick_press = None;
+                        peer.lease = std::sync::Arc::new(());
                         if peer.held.contains(Button::QuickAccess) {
                             peer.blocked.insert(Button::QuickAccess);
                         }
@@ -1272,10 +1287,9 @@ impl Engine {
         self.motion.discard(|id, _| sources.contains(&id));
         self.scroll.discard(|id, _| sources.contains(&id));
         for id in sources {
-            block_device(
-                self.devices.get_mut(&id).expect("existing device"),
-                &self.preset,
-            );
+            let device = self.devices.get_mut(&id).expect("existing device");
+            device.lease = std::sync::Arc::new(());
+            block_device(device, &self.preset);
         }
     }
 
@@ -1420,26 +1434,11 @@ impl Engine {
         if button == Button::Home {
             self.home_button(id, pressed, now);
         } else if button == Button::QuickAccess {
-            if pressed {
-                let press = self.sidebar_press(SidebarSource::QuickAccess { device: id });
-                self.devices.get_mut(&id).expect("connected").quick_press = press;
-            } else {
-                let fn_held = self.can_route_gamepad() && self.private_fn_held();
-                if let Some(press) = self
-                    .devices
-                    .get_mut(&id)
-                    .expect("connected")
-                    .quick_press
-                    .take()
-                {
-                    self.event(InputEvent::SidebarGesture { press, fn_held });
-                } else if self.sidebar.is_none() {
-                    self.event(InputEvent::QuickAccess {
-                        generation: self.generation,
-                        fn_held,
-                    });
-                }
-            }
+            self.quick_button(id, pressed);
+        } else if pressed && button == Button::Extra && self.chassis_extra(id, owner, fn_layer) {
+            // A chassis press owns the key through release, including after a
+            // layer change. Never release a game modifier that did not start.
+            self.devices.get_mut(&id).unwrap().blocked.insert(button);
         } else if self.modifier() == Some(button)
             && owner
                 .is_some_and(|o| matches!(o.layer, InputLayer::Foreground | InputLayer::Keyboard))
@@ -1501,20 +1500,14 @@ impl Engine {
         }
     }
 
-    fn sidebar_press(&mut self, source: SidebarSource) -> Option<SidebarPress> {
+    fn sidebar_press(&self, source: SidebarSource) -> Option<SidebarPress> {
         let timeline = self.sidebar.as_ref()?;
-        self.sidebar_serial = self.sidebar_serial.checked_add(1)?;
-        Some(timeline.capture(
-            self.generation,
-            self.sidebar_serial,
-            source,
-            self.source_time,
-        ))
+        Some(timeline.capture(self.generation, 0, source, self.source_time))
     }
 
     fn modifier(&self) -> Option<Button> {
         if matches!(self.target, Target::Ui { .. }) {
-            Some(Button::BackLeft)
+            Some(SystemKeys::UI_MODIFIER)
         } else if self.native() && !self.keyboard_shortcut(Button::Up, true) {
             None
         } else {
@@ -1534,7 +1527,7 @@ impl Engine {
 
     fn keyboard_shortcut(&self, button: Button, fn_layer: bool) -> bool {
         match self.target {
-            Target::Ui { .. } => fn_layer && button == Button::Up,
+            Target::Ui { .. } => fn_layer && button == SystemKeys::KEYBOARD,
             Target::Game { .. } => matches!(
                 fn_layer
                     .then(|| self.preset.fn_bindings.get(&button))
@@ -1572,7 +1565,9 @@ impl Engine {
                 } else if matches!(self.target, Target::Game { .. })
                     && self.preset.mode.game_mappings()
                 {
-                    if action == SystemAction::Sidebar && self.sidebar.is_some() {
+                    if action == SystemAction::Screenshot {
+                        self.mapped_screenshot(source);
+                    } else if action == SystemAction::Sidebar && self.sidebar.is_some() {
                         let (Source::Pad(device, _) | Source::StickDirection(device, ..)) = source
                         else {
                             return;
@@ -1649,7 +1644,7 @@ impl Engine {
             if let Some(press) = self.home.as_mut() {
                 if press.device == id && press.phase == HomePhase::Between {
                     press.phase = HomePhase::Second;
-                    press.due = now + HOLD;
+                    press.due = now + SystemKeys::HOLD;
                 } else if let Some(device) = self.devices.get_mut(&id) {
                     device.blocked.insert(Button::Home);
                 }
@@ -1658,7 +1653,7 @@ impl Engine {
             self.home = Some(HomePress {
                 device: id,
                 phase: HomePhase::First,
-                due: now + HOLD,
+                due: now + SystemKeys::HOLD,
             });
         } else if let Some(press) = self.home.as_mut().filter(|press| press.device == id) {
             if press.phase == HomePhase::Second {
@@ -1667,7 +1662,7 @@ impl Engine {
                 self.finish_home(HomeAction::ShowHome);
             } else {
                 press.phase = HomePhase::Between;
-                press.due = now + DOUBLE;
+                press.due = now + SystemKeys::DOUBLE;
             }
         }
     }
@@ -1980,6 +1975,7 @@ impl Engine {
 
     pub fn next_tick(&self, now: Instant) -> Duration {
         let deadlines = [
+            self.quick_wake(),
             self.keyboard_pending_until,
             self.home.as_ref().map(|press| press.due),
             self.repeat.map(|(_, due)| due),

@@ -238,6 +238,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         raw
     });
     let w = spawn(InputOptions {
+        system_keys: Default::default(),
         display: Some(std::env::var("DISPLAY").unwrap()),
         devices: s[..2].to_vec(),
     })

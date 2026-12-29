@@ -259,7 +259,7 @@ mod tests {
             Some(ImportDownload::PendingCheck { durable: 2048 })
         );
         assert_eq!((h.done, h.speed), (None, None));
-        assert!(crate::pages::failure(&t, false)
+        assert!(crate::pages::failure(&t, false, false)
             .field("download-retained")
             .is_some());
         t.issue = None;

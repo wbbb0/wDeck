@@ -286,6 +286,29 @@ fn transfer_error_during_save_stays_actionable_and_retry_reuses_confirmation() -
 }
 
 #[test]
+fn failed_submission_can_be_reopened_and_cancelled_without_retrying() -> Result<()> {
+    let mut f = Import::new()?;
+    f.submit()?;
+    f.complete(Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into()))?;
+    f.w.open_details(&f.key);
+    f.field("failure-dismiss")?;
+    f.w.open_details(&f.key);
+    let page = f.w.page(&f.key).unwrap();
+    assert!(page.field("retry").is_some());
+    assert!(page.field("confirm-cancel").is_none());
+    f.field("cancel-import")?;
+    f.field("continue-import")?;
+    assert_eq!(f.count()?, 0);
+    f.field("cancel-import")?;
+    f.field("confirm-cancel")?;
+    f.drain()?;
+    assert!(!f.w.has_card(&f.key));
+    assert_eq!(f.count()?, 0);
+    assert_eq!(fs::read(f.job.plan.source.join("one.exe"))?, b"one");
+    Ok(())
+}
+
+#[test]
 fn cancel_before_authorization_discards_late_verification() -> Result<()> {
     let mut f = Import::new()?;
     f.submit()?;

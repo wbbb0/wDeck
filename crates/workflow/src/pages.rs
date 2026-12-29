@@ -295,7 +295,7 @@ fn retained_text(task: &Task) -> Option<String> {
         .map(|value| format!("已保留 {}，重试时核对", byte_label(Some(value.durable))))
 }
 
-pub(crate) fn failure(task: &Task, can_sample: bool) -> Page {
+pub(crate) fn failure(task: &Task, can_sample: bool, in_operation: bool) -> Page {
     let issue = task.issue.expect("a failure dialog requires an issue");
     let mut page = Page::new(format!("import-failure/{}", task.id), failure_title(task))
         .style(Style::Dialog)
@@ -343,6 +343,9 @@ pub(crate) fn failure(task: &Task, can_sample: bool) -> Page {
     }
     let retry = match task.step {
         Step::Creating => Some(create_retry(task)),
+        Step::Publishing if !in_operation && task.submitted() => {
+            Some(button("reconcile", "重新核对入库"))
+        }
         Step::Preparing => match password_field(task) {
             Some(field) => {
                 if field.key == "password" {
@@ -366,6 +369,11 @@ pub(crate) fn failure(task: &Task, can_sample: bool) -> Page {
     }
     if let Some(field) = can_sample.then(|| sample_retry(task)).flatten() {
         page.push(field);
+    }
+    // A submitted task opens directly here. Closing it returns to the
+    // library, so cancellation must be reachable without a wizard behind it.
+    if !in_operation && task.submitted() && task.can_cancel_import() {
+        page.push(button("cancel-import", "取消导入"));
     }
     page.push(Field::new("failure-dismiss", "关闭").cancel());
     page
@@ -1186,7 +1194,7 @@ mod tests {
         task.step = Step::Preparing;
         task.issue = Some(Issue::BadPassword);
         task.failure_detail = Some("压缩包密码未能解锁档案".into());
-        let dialog = failure(&task, false);
+        let dialog = failure(&task, false, false);
         assert_eq!(dialog.title, "导入需要密码");
         assert_eq!(dialog.cursor, "password");
         assert!(matches!(

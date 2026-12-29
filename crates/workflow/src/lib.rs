@@ -607,7 +607,11 @@ impl Workflow {
         if let Some(task) = task.filter(|task| {
             task.import_failed() && task.failure_presentation == FailurePresentation::Open
         }) {
-            return Some(pages::failure(task, self.can_sample(task)));
+            return Some(pages::failure(
+                task,
+                self.can_sample(task),
+                self.operations.contains_key(task_key),
+            ));
         }
         if let Some(view) = self.operations.get(task_key) {
             let mut page = view.page(task_key);

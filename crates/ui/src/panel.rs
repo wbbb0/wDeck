@@ -1093,7 +1093,7 @@ fn image_line(f: &Field, cache: &mut Cache, image_size: Size) -> Line {
             "image"
         }
         Control::Color(n) => {
-            out.shade = (*n).min(7) as i32;
+            out.shade = wdeck_protocol::Theme::display_accent(*n).into();
             out.on = f.value == "selected";
             out.value = "".into();
             "color"

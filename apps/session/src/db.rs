@@ -809,6 +809,27 @@ mod tests {
         assert!(theme(&db).unwrap().quiet);
     }
     #[test]
+    fn rollback_preserves_unrecognized_accent_on_unrelated_edits() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db).unwrap();
+        for id in 0..=u8::MAX {
+            set(&db, "theme", &serde_json::json!({"accent": id})).unwrap();
+            let mut saved = theme(&db).unwrap();
+            let expected = if (id as usize) < Theme::ACCENTS.len() {
+                id
+            } else {
+                Theme::default().accent
+            };
+            assert_eq!(Theme::display_accent(saved.accent), expected);
+            saved.light = true;
+            saved.quiet = true;
+            saved.reduced = true;
+            set(&db, "theme", &saved).unwrap();
+            assert_eq!(theme(&db).unwrap().accent, id);
+        }
+    }
+
+    #[test]
     fn trial_and_regular_move_sources_do_not_overlap() {
         let home = Path::new("/var/home/player");
         let trial = move_roots(home, true);

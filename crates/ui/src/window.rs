@@ -573,7 +573,7 @@ impl ShellRegions {
 pub(crate) fn theme(w: &Deck, t: &Theme) {
     let p = w.global::<Palette>();
     p.set_light(t.light);
-    p.set_tint(t.accent.min(7).into());
+    p.set_tint(Theme::display_accent(t.accent).into());
     p.set_reduced(t.reduced);
     w.set_quiet(t.quiet);
 }

@@ -341,15 +341,11 @@ impl Core {
 
     pub(super) fn theme_page(&self) -> Page {
         let mut p = Page::new("appearance", "主题").style(Style::Appearance);
-        for (n, label) in [
-            "青柠", "薄荷", "天蓝", "蓝色", "紫色", "玫红", "珊瑚", "琥珀",
-        ]
-        .iter()
-        .enumerate()
-        {
+        let selected = Theme::display_accent(self.theme.accent);
+        for (n, label) in Theme::ACCENTS.iter().enumerate() {
             let mut f = Field::new(format!("tint:{n}"), *label);
             f.control = Control::Color(n as u8);
-            if self.theme.accent == n as u8 {
+            if selected == n as u8 {
                 f.value = "selected".into();
             }
             p.push(f);
@@ -1022,7 +1018,11 @@ impl Core {
             "quiet" => theme.quiet = value.parse()?,
             "reduced" => theme.reduced = value.parse()?,
             "light" | "dark" => theme.light = key == "light",
-            _ if key.starts_with("tint:") => theme.accent = key[5..].parse::<u8>()?.min(7),
+            _ if key.starts_with("tint:") => {
+                let id = key[5..].parse::<u8>()?;
+                anyhow::ensure!((id as usize) < Theme::ACCENTS.len(), "无效的主题色");
+                theme.accent = id;
+            }
             _ => return Ok(()),
         }
         self.apply_theme(theme)

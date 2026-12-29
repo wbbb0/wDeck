@@ -158,6 +158,21 @@ pub struct Theme {
     pub reduced: bool,
     pub quiet: bool,
 }
+impl Theme {
+    // Positions are persisted IDs. Append new choices without renumbering old ones.
+    pub const ACCENTS: &[&str] = &[
+        "青柠", "薄荷", "天蓝", "蓝色", "紫色", "玫红", "珊瑚", "琥珀",
+    ];
+
+    /// Older releases display the default but keep the saved ID across rollbacks.
+    pub fn display_accent(id: u8) -> u8 {
+        if (id as usize) < Self::ACCENTS.len() {
+            id
+        } else {
+            Self::default().accent
+        }
+    }
+}
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Status {

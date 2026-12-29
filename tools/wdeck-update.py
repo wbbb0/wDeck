@@ -759,16 +759,14 @@ class Journal:
         if doc["serial"] == high:
             require(self.data["seen"] == stamp or
                     (self.data["seen"] is None and item == self.data["current"]), "older")
-        # A renewal of a registered tree advances replay protection only.
-        # An original signed release can still be reselected after rollback.
-        renewed = False
+        # Only the running tree can be renewed without installation. After
+        # rollback, a freshly signed version of the old tree is an upgrade.
+        active = self.data["active"]
+        renewed = item != active and item["tree"] == active["tree"]
         for name in ("current", "active", "previous", "pending", "prepared"):
             record = self.data[name]
-            same_tree = record is not None and record["tree"] == item["tree"]
             require(compatible_record(record, item) or
-                    same_tree and doc["serial"] > record["serial"], "changed")
-            if same_tree and item != record and name in ("current", "active", "previous"):
-                renewed = True
+                    renewed and record == active and item["serial"] > active["serial"], "changed")
         if self.data["seen"] != stamp:
             self.data.update(high=doc["serial"], seen=stamp)
             save(self.file, self.data)

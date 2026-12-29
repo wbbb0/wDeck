@@ -840,6 +840,49 @@ class Frontend(unittest.TestCase):
         (self.feed / "release.sig").write_bytes(previous_signature)
         self.call("check", running=active, error="older")
 
+    def test_rolled_back_tree_renewed_after_rollback_is_an_upgrade(self):
+        self.check_rolled_back_renewal(False)
+
+    def test_renewal_seen_before_rollback_is_an_upgrade_after_rollback(self):
+        self.check_rolled_back_renewal(True)
+
+    def test_renewal_cannot_rebind_an_unactivated_tag(self):
+        offer = self.call("check")
+        self.call("install", offer["install"], permission=False, error="cancelled")
+        before = self.state.read_bytes()
+        self.resign(serial=13)
+        self.call("check", error="changed")
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertEqual(self.current.resolve(), self.old)
+
+    def check_rolled_back_renewal(self, seen_before):
+        self.call("install", self.call("check")["install"])
+        original = self.releases / self.new.name
+        self.call("activate", running=original)
+        saved = {name: (self.feed / name).read_bytes() for name in ("release.json", "release.sig")}
+        renewed = self.releases / "fixture-renewal"
+        archive = self.bundle.rename(self.feed / (renewed.name + ".tar.xz"))
+        self.resign(tag=renewed.name, serial=13)
+        if seen_before:
+            self.assertNotIn("candidate", self.call("check", running=original))
+        self.call("rollback", self.call(running=original)["rollback"], running=original)
+        self.call("activate")
+        offer = self.call("check")
+        self.assertEqual(offer.get("candidate"), renewed.name)
+        self.assertEqual(json.loads(self.state.read_bytes())["high"], 13)
+        selected = self.call("install", offer["install"])
+        self.assertEqual((selected["active"], selected["selected"]), (self.old.name, renewed.name))
+        self.call("check", error="changed")
+        self.call("rollback", selected["rollback"])
+        archive.unlink()
+        self.call("install", self.call("check")["install"])
+        active = self.call("activate", running=renewed)
+        self.assertEqual((active["active"], active["previous"]), (renewed.name, self.old.name))
+        self.assertEqual(sha(original / "SHA256SUMS"), sha(renewed / "SHA256SUMS"))
+        for name, data in saved.items():
+            (self.feed / name).write_bytes(data)
+        self.call("check", running=renewed, error="older")
+
     def test_direct_uses_the_same_history_and_cannot_reenroll(self):
         offer = self.call("check")
         local = self.feed.with_name("direct")

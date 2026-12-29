@@ -232,7 +232,7 @@ impl Core {
                 "Proton 与运行环境",
                 available(self.control.runtime.recommended().is_some()).to_owned(),
             ),
-            ("failures", "启动与自动备份异常", format!("{failures} 次")),
+            ("failures", "启动与存档检查异常", format!("{failures} 次")),
             (
                 "home",
                 "近期主页重启",
@@ -434,7 +434,7 @@ impl Core {
         if review.before.is_some() && wdeck_launcher::gamescope_x86() {
             page.push(
                 Field::new("compatdata", "继续使用此游戏的兼容环境")
-                    .note("切换版本可能改变兼容前缀，建议先确认可用存档备份")
+                    .note("切换版本可能改变兼容前缀，建议先在存档管理中核对进度")
                     .readonly(),
             );
         }

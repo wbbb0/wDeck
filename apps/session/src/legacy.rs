@@ -11,7 +11,7 @@ const LIMIT: usize = 8192;
 #[derive(Default)]
 struct Folders {
     prefix: bool,
-    snapshots: bool,
+    player: bool,
 }
 #[derive(Default)]
 pub(super) struct Inventory {
@@ -51,7 +51,7 @@ impl Inventory {
                     result.partial = true;
                     continue;
                 };
-                let child = if prefix { "pfx" } else { "snapshots" };
+                let child = if prefix { "pfx" } else { "player" };
                 match root.child(OsStr::new(child)) {
                     Ok(dir) => {
                         if !prefix {
@@ -68,7 +68,7 @@ impl Inventory {
                         if prefix {
                             f.prefix = true
                         } else {
-                            f.snapshots = true
+                            f.player = true
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -97,7 +97,7 @@ impl LegacyView {
     fn page(&self, games: &[db::Record]) -> Page {
         let mut page = Page::new("legacy", "未关联的本地数据");
         if self.pending {
-            return page.note("正在检查前缀与快照目录…");
+            return page.note("正在检查前缀与存档目录…");
         }
         page.push(Field::new("refresh", "重新检查").action());
         let Some(data) = &self.data else {
@@ -115,17 +115,17 @@ impl LegacyView {
             .min(count.saturating_sub(1) / PER_PAGE * PER_PAGE);
         page.note = match (count, data.partial) {
             (_, true) => format!("检查不完整 · 已找到 {count} 项，只列出目录"),
-            (0, _) => "没有找到未关联的前缀或快照目录".into(),
+            (0, _) => "没有找到未关联的前缀或存档目录".into(),
             _ => format!("{count} 项 · 仅供核对，未验证内容，不会自动关联"),
         };
         if offset > 0 {
             page.push(Field::new("previous", "上一页").action());
         }
         for (id, folders) in rows.into_iter().skip(offset).take(PER_PAGE) {
-            let label = match (folders.prefix, folders.snapshots) {
-                (true, true) => "前缀与快照目录",
+            let label = match (folders.prefix, folders.player) {
+                (true, true) => "前缀与存档目录",
                 (true, _) => "前缀目录",
-                _ => "快照目录",
+                _ => "存档目录",
             };
             page.push(
                 Field::new(format!("folder-{id}"), label)
@@ -186,11 +186,11 @@ mod tests {
         let saves = root.path().join("saves");
         let id = Uuid::new_v4().to_string();
         let other = Uuid::new_v4().to_string();
-        let snap = saves.join(&id).join("snapshots");
+        let snap = saves.join(&id).join("player");
         fs::create_dir_all(&snap)?;
         fs::write(snap.join("unknown"), "leave me")?;
         fs::create_dir_all(prefixes.join(&id).join("pfx"))?;
-        fs::create_dir_all(saves.join(&other).join("snapshots"))?;
+        fs::create_dir_all(saves.join(&other).join("player"))?;
         std::os::unix::fs::symlink(prefixes.join(&id), prefixes.join(&other))?;
         let data = Inventory::scan(&prefixes, &saves);
         assert_eq!(data.entries.len(), 1);
@@ -203,7 +203,7 @@ mod tests {
         assert!(p
             .fields
             .iter()
-            .any(|f| f.detail == id && f.disabled && f.label.contains("前缀与快照")));
+            .any(|f| f.detail == id && f.disabled && f.label.contains("前缀与存档")));
         assert_eq!(fs::read_to_string(snap.join("unknown"))?, "leave me");
         Ok(())
     }

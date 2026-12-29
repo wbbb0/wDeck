@@ -49,8 +49,6 @@ impl Pages {
             .is_some()
     }
 
-    // Steam list and archive editors use the same public text control.
-    // Keep their field contracts as narrow as the originating page builders.
     fn public_editor_permit(&self, grant: &Grant) -> Option<&Permit> {
         let p = self.permits.get(&grant.role)?;
         if p.wire.revision != grant.revision || self.view(grant.role).as_ref() != Some(&p.view) {
@@ -65,11 +63,6 @@ impl Pages {
             return None;
         };
         let allowed = match (grant.role, &p.view) {
-            (Role::App(ManagementKind::Saves), View::Saves(id)) => {
-                p.wire.id.strip_prefix("saves:") == Some(id.as_str())
-                    && grant.key == "manual-path"
-                    && limit == 1024
-            }
             (Role::App(ManagementKind::SteamList), View::SteamList) => matches!(
                 (p.wire.id.as_str(), grant.key.as_str(), limit),
                 ("steam-list-games", "list-query", 120)
@@ -106,14 +99,6 @@ impl Core {
                         .permits
                         .get(&grant.role)
                         .is_some_and(|p| self.layout_target_live(&p.view))
-            }
-            Role::App(ManagementKind::Saves) => {
-                self.pages.public_editor_permit(grant).is_some_and(|p| {
-                    self.pages.archive.is_some_and(|owner| {
-                        self.archive_visible(owner)
-                            && self.archives.current_revision(owner, p.original)
-                    })
-                })
             }
             Role::App(ManagementKind::SteamList) => {
                 self.pages.public_editor_permit(grant).is_some()
@@ -273,21 +258,13 @@ mod tests {
     }
 
     #[test]
-    fn list_and_save_editors_are_bound_to_their_page_field_and_privacy_contract() {
+    fn list_editors_are_bound_to_their_page_field_and_privacy_contract() {
         let mut pages = Pages::default();
-        let saves = Role::App(ManagementKind::Saves);
         for (role, view, id, key, limit) in [
             (LIST, View::SteamList, "steam-list-games", "list-query", 120),
             (LIST, View::SteamList, "steam-list-draft", "list-text", 60),
             (LIST, View::SteamList, "steam-list-draft", "list-text", 540),
             (LIST, View::SteamList, "steam-list-draft", "list-title", 120),
-            (
-                saves,
-                View::Saves("install".into()),
-                "saves:install",
-                "manual-path",
-                1024,
-            ),
         ] {
             pages.stacks.insert(role, vec![view.clone()]);
             let mut grant = Grant {

@@ -10,7 +10,6 @@ use std::{
     path::{Component, Path},
 };
 use uuid::Uuid;
-use wdeck_archive_ui::Policy;
 use wdeck_saves::{InstallGuard, SaveStore};
 use wdeck_storage::{
     fs::{Dir, Stamp},
@@ -112,7 +111,6 @@ fn normal_relative(path: &Path) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Scope {
     protected: Vec<PathBuf>,
-    policy: Policy,
     directory_install: bool,
 }
 
@@ -280,12 +278,6 @@ fn verify(
     let guard = store
         .lock_for(install.id, &next.roots(paths), Some(origin))
         .context("游戏或存档目录正在使用，或位置已变化")?;
-    ensure!(
-        !store
-            .needs_recovery(&guard)
-            .context("无法核对未完成的存档恢复")?,
-        "请先在存档页处理未完成的恢复"
-    );
     let mut targets = vec![change.root.clone()];
     if change.root != install.root {
         targets.push(install.root.clone());
@@ -352,10 +344,6 @@ fn commit(
     let tx = db.unchecked_transaction()?;
     let mut current = db::get(&tx, &original.id())?.context("原安装记录已移除")?;
     ensure!(&current == original, "原安装记录已变化，请返回游戏详情");
-    ensure!(
-        wdeck_archive_ui::policy(&tx, original.install.id)? == scope.policy,
-        "存档策略已变化，请重新核对"
-    );
     ensure!(
         !scope.directory_install || directory_install(&tx, original)?,
         "安装范围已变化，请重新核对"
@@ -565,21 +553,12 @@ impl Draft {
                         })
                         .readonly(),
                 );
-                let policy = &preview.scope.policy;
-                let retained = match installation.runner {
-                    Runner::Proton => "现有快照和独立前缀",
-                    Runner::Emulated(_) => "现有快照和独立模拟器存档",
-                    _ => "现有快照",
-                };
                 page.push(
                     Field::new("saves", "存档范围")
-                        .note(format!(
-                            "保留 {} 条已选路径和{retained}",
-                            policy.selected.len()
-                        ))
+                        .note("保留此安装的本机存档和运行环境")
                         .readonly(),
                 );
-                if policy.discover_portable && installation.runner.platform().is_none() {
+                if installation.runner.platform().is_none() {
                     page.path("discovery", "便携存档探测 · 入口目录", new_dir);
                 }
                 page.push(Field::new("apply", "确认修复").confirm(Emphasis::Primary));
@@ -660,9 +639,9 @@ impl Core {
             "请先退出游戏"
         );
         ensure!(
-            !self.pending_backups.contains(&id)
+            !self.pending_player.contains_key(&id)
                 && !self.archives.busy_for_repair(original.install.id),
-            "请先完成此游戏的存档检查、备份或恢复"
+            "请先完成此游戏的存档操作"
         );
         ensure!(
             !self.workflow.editing(&original.install.id)
@@ -674,7 +653,6 @@ impl Core {
         protected.dedup();
         Ok(Scope {
             protected,
-            policy: wdeck_archive_ui::policy(&self.db, original.install.id)?,
             directory_install: check_entry_scope && directory_install(&self.db, original)?,
         })
     }

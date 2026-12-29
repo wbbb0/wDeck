@@ -374,10 +374,6 @@ impl Core {
                 .glyph("steam")
                 .note(self.monitor.catalog.status())
                 .off(self.monitor.catalog.busy()),
-            Field::new("backup", "打开存档备份文件夹")
-                .section("本地数据")
-                .note(self.paths.saves.to_string_lossy().as_ref())
-                .glyph("folder"),
             Field::new("prefixes", "打开 Proton 前缀文件夹")
                 .note(self.paths.prefixes.to_string_lossy().as_ref())
                 .glyph("folder"),
@@ -447,12 +443,12 @@ impl Core {
         self.switching.exclusive()
             || self.control.power_exit.is_some()
             || !self.tasks.groups.is_empty()
-            || !self.pending_backups.is_empty()
+            || !self.pending_player.is_empty()
             || self.update_conflict()
     }
 
     // Stable running applications do not contend with installing a signed tree.
-    // The switch executor owns its own shutdown and backup receipts.
+    // The switch executor owns its own shutdown and save receipts.
     pub(crate) fn update_conflict(&self) -> bool {
         self.disk.busy()
             || self.updater.active()
@@ -501,7 +497,7 @@ impl Core {
 
     pub(super) fn power_blocked(&self, key: &str) -> bool {
         if matches!(key, "off" | "restart") {
-            return self.power_blocker().is_some() || !self.pending_backups.is_empty();
+            return self.power_blocker().is_some() || !self.pending_player.is_empty();
         }
         self.switching.exclusive()
             || self.updater.frontend.writing()
@@ -511,7 +507,7 @@ impl Core {
         let blocked = self.power_blocked(key);
         let message = if matches!(key, "off" | "restart") {
             if blocked {
-                self.power_blocker().unwrap_or("请等待存档备份完成").into()
+                self.power_blocker().unwrap_or("请等待存档检查完成").into()
             } else {
                 "将先请求应用正常退出。若有应用无法退出或有未保存的内容，会再次询问。".into()
             }
@@ -915,9 +911,6 @@ impl Core {
             (View::Storage, "prefixes") => {
                 return self.open(r, Route::Files(Some(self.paths.prefixes.clone())))
             }
-            (View::Storage, "backup") => {
-                return self.open(r, Route::Files(Some(self.paths.saves.clone())))
-            }
             (View::Storage, "scan") => {
                 if !self
                     .monitor
@@ -1275,12 +1268,13 @@ mod tests {
         core.check_controls();
         assert!(!core.done && !core.monitor.controller_notified);
         core.monitor.controller_missing = Some(Instant::now() - Duration::from_secs(16));
-        core.pending_backups.insert("fixture".into());
+        core.pending_player
+            .insert("fixture".into(), uuid::Uuid::new_v4());
         core.check_controls();
         assert!(!core.done && core.monitor.controller_notified && !core.frontend_available());
         core.execute(Role::Home, "return")?;
         assert!(!core.done && core.control.leaving.is_none());
-        core.pending_backups.clear();
+        core.pending_player.clear();
         core.check_controls();
         assert!(core.done, "no controller confirmation is possible");
         Ok(())
@@ -1383,7 +1377,8 @@ mod tests {
             if lose_seat {
                 core.monitor.seat = crate::scene::SeatEvidence::new(true);
             } else {
-                core.pending_backups.insert("fixture".into());
+                core.pending_player
+                    .insert("fixture".into(), uuid::Uuid::new_v4());
             }
             core.work(workers::Update::System {
                 result: Ok(()),
@@ -1393,7 +1388,7 @@ mod tests {
             assert!(
                 !core.done && core.control.leaving.is_none() && core.control.transition.is_none()
             );
-            core.pending_backups.clear();
+            core.pending_player.clear();
             core.monitor.seat = crate::scene::SeatEvidence::new(false);
         }
         assert!(core.frontend_available() && core.admit_task());

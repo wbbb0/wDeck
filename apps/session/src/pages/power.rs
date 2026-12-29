@@ -229,7 +229,7 @@ impl Core {
         seat: PowerSeat,
     ) -> Result<()> {
         if self.control.power_exit.is_some()
-            || !self.pending_backups.is_empty()
+            || !self.pending_player.is_empty()
             || self.power_blocker().is_some()
         {
             return Ok(());
@@ -397,7 +397,7 @@ impl Core {
                 && exit.batch.ready()
                 && exit.live(self)
                 && self.power_blocker().is_none()
-                && self.pending_backups.is_empty()
+                && self.pending_player.is_empty()
                 && exit.drafts == self.power_drafts()
                 && exit.batch.current(self)
         })
@@ -408,9 +408,9 @@ impl Core {
             exit.batch.local_exited(id, run);
         }
     }
-    pub(crate) fn power_backup(&mut self, id: &str, run: uuid::Uuid, failed: bool) {
+    pub(crate) fn power_player_settled(&mut self, id: &str, run: uuid::Uuid, failed: bool) {
         if let Some(exit) = self.control.power_exit.as_mut() {
-            exit.batch.backup(id, run, failed);
+            exit.batch.player_settled(id, run, failed);
         }
     }
     pub(crate) fn power_delivery(

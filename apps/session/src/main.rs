@@ -475,7 +475,7 @@ struct Core {
     pending_launch: HashMap<String, Instant>,
     move_guards: HashMap<uuid::Uuid, wdeck_saves::InstallGuard>,
     dispatched: HashSet<String>,
-    pending_backups: HashSet<String>,
+    pending_player: HashMap<String, uuid::Uuid>,
     activity: activity::History,
     steam_roots: Vec<PathBuf>,
     file_requests: file_requests::Requests,
@@ -501,7 +501,7 @@ impl Core {
         let theme = db::theme(&db)?;
         let quick_layout = pages::QuickLayout::load(&db)?;
         let hud = pages::hud::load(&db)?;
-        let (device_kind, device_name) = handheld::detect()?;
+        let (device_kind, _device_name) = handheld::detect()?;
         let keyboard = osk::Keyboard::load(&db, device_kind)?;
         let (clock, weekday) = clock_and_weekday();
         let status = Status {
@@ -594,8 +594,7 @@ impl Core {
         )?;
         let network =
             network::State::open(&db, &mut workflow, paths.data.join("network-credentials"))?;
-        let archives = wdeck_archive_ui::Archives::open(paths.saves.clone())?
-            .with_exchange_device(&device_name);
+        let archives = wdeck_archive_ui::Archives::open(paths.saves.clone())?;
         let run = run::Runtime::spawn(paths.clone(), ui.resources.groups.clone());
         let workers = workers::Workers::new(&paths, seat);
         workers.queue(Work::Scan);
@@ -670,7 +669,7 @@ impl Core {
             move_guards: HashMap::new(),
             dispatched: HashSet::new(),
             steam_roots,
-            pending_backups: HashSet::new(),
+            pending_player: HashMap::new(),
             activity: Default::default(),
             file_requests: Default::default(),
             local_sources: Default::default(),
@@ -763,8 +762,6 @@ impl Core {
         self.monitor.playtime.checkpoint(&self.db, Instant::now());
         self.write_game_visits();
         self.pause_tick()?;
-        let saves = self.archives.exchange_tick();
-        self.save_result(saves)?;
         self.network_tick();
         self.refresh_warnings()?;
         self.update_tick()?;
@@ -1010,7 +1007,7 @@ impl Core {
                     }
                 },
                 recv(saves)->ev=>match self.archives.handle(&self.db,ev?){
-                    Ok(out)=>self.save_result(out)?,Err(_)=>self.inform("存档操作未完成，请检查备份位置"),
+                    Ok(out)=>self.save_result(out)?,Err(_)=>self.inform("存档操作未完成，请检查存档位置"),
                 },
                 recv(file_actions)->ev=>self.file_report(ev?)?,
                 recv(picker_reports)->ev=>self.patch_query_result(ev?)?,

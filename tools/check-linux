@@ -79,8 +79,8 @@ fi
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/motion" --motion-only
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/preferences" --preferences-only
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/updates" --updates-only
-WD_SAVE_EXCHANGE_FIXTURE="$scratch/out/save-fixture" cargo test --locked -p wdeck-archive-ui exchange_picker_rejects_stale_tickets
-"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/test-save-picker.py "$bin/wdeck-home" "$bin/wdeck-files" "$scratch/out/save-fixture"
+WD_PLAYER_FIXTURE="$scratch/out/save-fixture" cargo test --locked -p wdeck-archive-ui player_picker_rejects_stale_tickets
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/test-save-picker.py "$bin/wdeck-home" "$scratch/out/save-fixture"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/ui-smoke.py "$bin/wdeck-home" "$scratch/out/home"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/controls-smoke.py "$bin/wdeck-import" "$bin/wdeck-shell"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/test-nested-sidebar.py "$bin/wdeck-switcher"

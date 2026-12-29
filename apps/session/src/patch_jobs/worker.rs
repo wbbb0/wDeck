@@ -303,8 +303,7 @@ impl Worker {
             prefix: None,
             emulator: None,
         };
-        let lock = store.lock_for(install, &roots, Some(plan.target.origin()))?;
-        ensure!(!store.needs_recovery(&lock)?, "请先完成存档恢复");
+        let _lock = store.lock_for(install, &roots, Some(plan.target.origin()))?;
         let (folder, parent, ids) = plan.selection(approval.selection.as_ref())?;
         let prepared =
             folder.prepare(parent, ids, plan.destination(), &approved, cancel, || {

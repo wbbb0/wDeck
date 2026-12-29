@@ -334,6 +334,11 @@ impl Core {
 
     pub(crate) fn patch_picker_ticket(&self, role: Role) -> Option<PatchTicket> {
         match role {
+            crate::pages::SAVES => self
+                .pages
+                .archive
+                .filter(|&owner| self.archive_visible(owner))
+                .and_then(|owner| self.archives.picker_ticket(owner)),
             Role::Files => self.patches.files.as_ref().map(|g| g.ticket),
             GAME => {
                 let d = self.patches.drafts.get(&self.management_install(GAME)?)?;

@@ -234,6 +234,25 @@ impl Core {
                         return Ok(());
                     }
                 }
+                if role == crate::pages::SAVES {
+                    let Some(owner) = self.pages.archive.filter(|&o| self.archive_visible(o))
+                    else {
+                        return Ok(());
+                    };
+                    let id = owner.install.to_string();
+                    if !matches!(action, PatchAction::Back | PatchAction::Cancel)
+                        && (!self.archive_available(&id)?
+                            || !self.archive_binding_matches(&id)?
+                            || !self.archive_write_ready(&id)
+                            || !self.admit_task())
+                    {
+                        self.inform("游戏或文件操作状态已变化，请重新核对");
+                        let out = self.archives.back(owner);
+                        return self.save_result(out);
+                    }
+                    let out = self.archives.pick(owner, ticket, action);
+                    return self.save_result(out);
+                }
                 self.patch_action(ticket, action)
             }
             _ => Ok(()),

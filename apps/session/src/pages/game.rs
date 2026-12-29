@@ -388,7 +388,7 @@ impl Core {
                 f.effect = EffectTime::NextLaunch;
             }
         }
-        p.push(Field::new("saves", "存档与备份").glyph("folder"));
+        p.push(Field::new("saves", "存档管理").glyph("folder"));
         Ok(p)
     }
     pub(super) fn details(&mut self, g: &Record) -> Page {
@@ -482,14 +482,7 @@ impl Core {
         }
         p.push(Field::new("settings", "游戏设置"));
         if g.steam.is_none() {
-            p.push(Field::new("saves", "存档与备份").glyph("folder"));
-            if self
-                .archives
-                .details(&self.db, g.install.id, &mut p)
-                .is_err()
-            {
-                p.push(Field::new("save-unavailable", "无法读取备份摘要").readonly());
-            }
+            p.push(Field::new("saves", "存档管理").glyph("folder"));
         }
         p
     }
@@ -626,7 +619,7 @@ impl Core {
                     return Ok(());
                 }
                 let _guard = if g.steam.is_none() {
-                    if self.pending_backups.contains(id)
+                    if self.pending_player.contains_key(id)
                         || self.archives.busy_for_repair(g.install.id)
                     {
                         self.inform("请等待此游戏的存档操作完成");

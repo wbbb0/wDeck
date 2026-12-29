@@ -138,7 +138,7 @@ fn hidden_rows_stay_inert_until_the_home_frame_commits() {
 #[test]
 fn save_field_grants_are_exclusive_to_the_bound_form_and_revision() {
     let mut pages = Pages::default();
-    let path = "manual-path";
+    let path = "add";
     let mut old = Vec::new();
     for (role, id) in [
         (HOME, "a"),
@@ -149,31 +149,27 @@ fn save_field_grants_are_exclusive_to_the_bound_form_and_revision() {
     ] {
         let view = View::Saves(id.into());
         pages.stacks.insert(role, vec![view.clone()]);
-        let form = Page::new(format!("saves:{id}"), "存档")
-            .fields([Field::new(path, "路径").edit(1024).keep_edit()]);
+        let form =
+            Page::new(format!("saves:{id}"), "存档").fields([Field::new(path, "添加").action()]);
         let fresh = pages.grant(role, view.clone(), form);
         assert_eq!(
-            pages
-                .authorize(role, fresh.revision, path, "save")
-                .is_some(),
+            pages.authorize(role, fresh.revision, path, "").is_some(),
             role == SAVES
         );
         assert!(pages
             .authorize(role, fresh.revision, path, &"a".repeat(1025))
             .is_none());
         for revision in &old {
-            assert!(pages.authorize(role, *revision, path, "old").is_none());
+            assert!(pages.authorize(role, *revision, path, "").is_none());
         }
         old.push(fresh.revision);
         for field in [
-            Field::new(path, "路径").edit(1024).off(true),
+            Field::new(path, "添加").action().off(true),
             Field::new(path, "路径").readonly(),
         ] {
             let page = Page::new("disabled", "存档").fields([field]);
             let grant = pages.grant(role, view.clone(), page);
-            assert!(pages
-                .authorize(role, grant.revision, path, "save")
-                .is_none());
+            assert!(pages.authorize(role, grant.revision, path, "").is_none());
         }
     }
 }
@@ -218,11 +214,11 @@ fn storage_actor_archive_replies_follow_the_install_and_generation() -> Result<(
     let first = publish(&mut core)?;
     let second = publish_named(&mut core, "Second")?;
     fs::create_dir(first.install.root.join("save"))?;
-    fs::write(first.install.root.join("save/slot"), b"fixture save")?;
+    fs::write(first.install.root.join("save/slot.sav"), b"fixture save")?;
     let a = enter_saves(&mut core, &first)?;
     finish_archive(&mut core)?;
     let revision = save_page(&core).revision;
-    core.field(HOME, revision, "manual-path", "wrong".into())?;
+    core.field(HOME, revision, "add", String::new())?;
     assert_eq!(save_page(&core).revision, revision);
     assert!(core.push(HOME, View::Saves(first.id())).is_err());
     assert!(core.push(SAVES, View::Saves(second.id())).is_err());
@@ -234,132 +230,43 @@ fn storage_actor_archive_replies_follow_the_install_and_generation() -> Result<(
         core.pages.permits.get(&SAVES).map(|p| p.wire.revision),
         Some(revision)
     );
-    core.field(SAVES, revision, "manual-path", "save".into())?;
-    assert_eq!(save_page(&core).field("manual-path").unwrap().value, "save");
-    save_press(&mut core, "manual-add")?;
-    save_press(&mut core, "exchange-open")?;
-    save_press(&mut core, "exchange-export")?;
+    save_press(&mut core, "add")?;
+    finish_archive(&mut core)?;
     let ticket = core
-        .file_requests
-        .last_pick()
-        .context("missing archive ticket")?;
-    let first_owner = core.archives.view_ref(first.install.id).unwrap();
+        .patch_picker_ticket(SAVES)
+        .context("missing save picker")?;
+    let first_owner = core.pages.archive.unwrap();
     let b = enter_saves(&mut core, &second)?;
     assert_ne!(a, b);
     finish_archive(&mut core)?;
-    let before = save_page(&core).revision;
-    let epoch = core.focus.epoch;
-    core.field(SAVES, revision, "manual-path", "wrong".into())?;
-    core.archive_selection(ticket, None)?;
-    assert_eq!(core.focus.epoch, epoch);
-    assert_eq!(save_page(&core).revision, before);
-    assert_eq!(core.pages.view(SAVES), Some(View::Saves(second.id())));
-    assert!(core.archives.picker_owner(ticket).is_none());
+    assert!(core.patch_picker_ticket(SAVES).is_none());
+    core.patch_command(
+        SAVES,
+        0,
+        wdeck_protocol::PatchCommand::Act {
+            ticket,
+            action: wdeck_protocol::PatchAction::Current,
+        },
+    )?;
+    assert!(core.archives.picker_ticket(first_owner).is_some());
     assert_eq!(enter_saves(&mut core, &first)?, a);
-    assert_eq!(core.archives.view_ref(first.install.id), Some(first_owner));
-    assert!(save_page(&core).field("exchange-export").is_some());
+    core.patch_command(
+        SAVES,
+        0,
+        wdeck_protocol::PatchCommand::Act {
+            ticket,
+            action: wdeck_protocol::PatchAction::Cancel,
+        },
+    )?;
+    assert!(core.patch_picker_ticket(SAVES).is_none());
+    save_press(&mut core, "clear")?;
+    assert_eq!(save_page(&core).fields[0].key, "cancel");
     core.back(SAVES)?;
-    let close = core.archives.back(first_owner);
-    core.close_management(&a)?;
-    let reopened = enter_saves(&mut core, &first)?;
-    assert_ne!(reopened, a);
-    assert_ne!(core.archives.view_ref(first.install.id), Some(first_owner));
-    core.save_result(close)?;
-    core.archive_selection(ticket, None)?;
-    assert_eq!(core.pages.view(SAVES), Some(View::Saves(first.id())));
-    finish_archive(&mut core)?;
-    save_press(&mut core, "clear-saves")?;
-    finish_archive(&mut core)?;
-    assert!(core.archives.busy_for_repair(first.install.id));
-    let approval = save_page(&core).revision;
-    assert_eq!(enter_saves(&mut core, &second)?, b);
-    assert!(!core.archives.busy_for_repair(second.install.id));
-    assert!(core.archives.busy_for_repair(first.install.id));
-    core.field(SAVES, approval, "change-confirm", String::new())?;
-    assert_eq!(enter_saves(&mut core, &first)?, reopened);
-    assert!(save_page(&core).field("change-confirm").is_some());
-    core.field(SAVES, approval, "change-confirm", String::new())?;
-    assert!(!core.archives.busy());
-    core.close_management(&b)?;
-    assert!(core.archives.view_ref(second.install.id).is_none());
-    assert!(core.archives.busy_for_repair(first.install.id));
-    core.lost_management(SAVES)?;
-    assert!(!core.archives.busy_for_repair(first.install.id));
-    assert!(first.install.root.join("save/slot").is_file());
-    Ok(())
-}
-
-#[test]
-#[ignore = "needs isolated Xvfb, network namespace and built Home"]
-fn storage_actor_save_file_requests_are_bound_to_the_requesting_instance() -> Result<()> {
-    ensure!(enabled("WD_ISOLATED"), "isolated check only");
-    let temp = tempfile::tempdir()?;
-    let (tx, _signals) = crossbeam_channel::unbounded();
-    let (updates, _clients) = crossbeam_channel::unbounded();
-    let mut core = Core::create(actor_paths(&temp)?, false, tx, updates)?;
-    let first = publish(&mut core)?;
-    let second = publish_named(&mut core, "Second")?;
-    let mut offers = Vec::new();
-    let mut owners = Vec::new();
-    for (game, browser, key) in [
-        (&first, 8, "exchange-export"),
-        (&second, 9, "exchange-import"),
-    ] {
-        owners.push(enter_saves(&mut core, game)?);
-        finish_archive(&mut core)?;
-        save_press(&mut core, "exchange-open")?;
-        save_press(&mut core, key)?;
-        let events = core.file_requests.offer(70);
-        let [Event::FileRequest {
-            request,
-            purpose: FilePurpose::Pick(pick),
-            ..
-        }] = events.as_slice()
-        else {
-            anyhow::bail!("missing Saves request");
-        };
-        let owner = core.archives.view_ref(game.install.id).unwrap();
-        assert_eq!(core.archives.picker_owner(*pick), Some(owner));
-        offers.push((*request, *pick, owner));
-        core.file_tab_lifecycle(
-            70,
-            FileTabCommand::Opened {
-                request: *request,
-                browser,
-            },
-        )?;
-    }
-    let (a, first_pick, first_owner) = offers[0];
-    let (b, second_pick, second_owner) = offers[1];
-    assert!(matches!(first_pick, Pick::LocalDirectory(_)));
-    assert!(matches!(second_pick, Pick::LocalFile(_)));
-    core.finish_file_request(70, 0, a, 9, 0, None)?;
-    core.finish_file_request(69, 0, b, 9, 0, None)?;
-    assert_eq!(core.archives.picker_owner(first_pick), Some(first_owner));
-    assert_eq!(core.archives.picker_owner(second_pick), Some(second_owner));
-    core.finish_file_request(70, 0, b, 9, 0, None)?;
-    assert!(core.archives.picker_owner(second_pick).is_none());
-    assert_eq!(core.archives.picker_owner(first_pick), Some(first_owner));
-    assert!(save_page(&core).field("exchange-import").is_some());
-    assert_eq!(core.waiting.as_ref().map(|w| &w.1), Some(&owners[1]));
-    let revision = save_page(&core).revision;
-    core.file_tab_lifecycle(70, FileTabCommand::Current { browser: Some(8) })?;
-    core.finish_file_request(70, 0, b, 9, 0, None)?;
-    core.finish_file_request(70, 0, a, 8, 0, None)?;
-    assert!(core.archives.picker_owner(first_pick).is_none());
-    assert_eq!(save_page(&core).revision, revision);
-    assert!(core
-        .archives
-        .page(first.install.id)
-        .unwrap()
-        .field("exchange-export")
-        .is_some());
-    assert_eq!(core.waiting.as_ref().map(|w| &w.1), Some(&owners[0]));
-    assert_eq!(core.pages.management_task(SAVES), Some(owners[1].as_str()));
-    present_actor(&mut core, SAVES)?;
-    assert_eq!(core.pages.management_task(SAVES), Some(owners[0].as_str()));
-    assert_eq!(core.pages.archive, Some(first_owner));
-    assert!(save_page(&core).field("exchange-export").is_some());
+    assert!(save_page(&core).field("usage").is_some());
+    assert_eq!(
+        fs::read(first.install.root.join("save/slot.sav"))?,
+        b"fixture save"
+    );
     Ok(())
 }
 
@@ -899,18 +806,7 @@ fn storage_actor_uninstall_and_reassociate() -> Result<()> {
     let id = game.install.id;
     let root = &game.install.root;
     fs::create_dir(root.join("save"))?;
-    fs::write(root.join("save/slot"), b"fixture save")?;
-    let policy = wdeck_archive_ui::Policy {
-        selected: vec![wdeck_archive_ui::SaveSelection {
-            base: wdeck_archive_ui::SaveBase::Game,
-            relative: "save".into(),
-        }],
-        ..Default::default()
-    };
-    core.db.execute(
-        "INSERT INTO archive_policy VALUES(?1,?2)",
-        [game.id(), serde_json::to_string(&policy)?],
-    )?;
+    fs::write(root.join("save/slot.sav"), b"fixture save")?;
     core.open(HOME, Route::Disk)?;
     assert!(!core.disk.active && core.pages.view(HOME).is_none());
     let storage = present_actor(&mut core, STORAGE)?;
@@ -951,12 +847,7 @@ fn storage_actor_uninstall_and_reassociate() -> Result<()> {
     assert!(!root.exists(), "{}", storage_page(&core).error);
     assert!(db::get(&core.db, &game.id())?.is_none());
     let store = wdeck_saves::SaveStore::open(&core.paths.saves)?;
-    let snapshots = store.list(&store.lock(id)?)?;
-    assert_eq!(snapshots.len(), 1);
-    assert_eq!(
-        snapshots[0].kind,
-        wdeck_saves::SnapshotKind::BeforeUninstall
-    );
+    assert!(core.paths.saves.join(game.id()).join("player").is_dir());
     while storage_page(&core).id != "disk" {
         storage_press(&mut core, "back")?;
     }
@@ -977,18 +868,6 @@ fn storage_actor_uninstall_and_reassociate() -> Result<()> {
     let choose = format!("attach:{}", new.install.id);
     storage_press(&mut core, &choose)?;
     assert!(storage_page(&core).field("entry-0").is_some());
-    // Returning to Storage does not complete the detached archive inspection.
-    // The pending read must prevent association even without a prefix.
-    assert!(core.archives.busy_for_repair(id));
-    storage_press(&mut core, "yes")?;
-    assert!(!core.disk.busy() && core.game(&new.id()).is_ok());
-    let candidates = storage_page(&core).revision;
-    finish_archive(&mut core)?;
-    assert!(!core.archives.busy_for_repair(id));
-    assert_eq!(storage_page(&core).revision, candidates);
-
-    // Now exercise the worker's independent prefix check and a fresh retry.
-    storage_press(&mut core, &choose)?;
     let prefix = core.paths.prefixes.join(new.id());
     fs::create_dir(&prefix)?;
     storage_press(&mut core, "yes")?;
@@ -1012,7 +891,15 @@ fn storage_actor_uninstall_and_reassociate() -> Result<()> {
     assert!(root.join("launch").exists());
     assert!(!root.join("save").exists());
     assert!(db::detached(&core.db)?.is_empty());
-    assert_eq!(store.list(&store.lock(id)?)?, snapshots);
+    let roots = restored.roots(&core.paths);
+    let guard = store.lock_for(id, &roots, restored.install.origin.as_ref())?;
+    let data = store
+        .player(&guard, &roots)?
+        .prepare_launch(true, &Default::default())?;
+    assert!(data
+        .binds
+        .iter()
+        .any(|b| fs::read(b.source.join("slot.sav")).ok().as_deref() == Some(b"fixture save")));
     assert!(!core.disk.blocks(id));
     Ok(())
 }

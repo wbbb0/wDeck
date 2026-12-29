@@ -866,7 +866,10 @@ impl Context {
             return;
         }
         self.cancel_order();
-        if self.role == Role::App(ManagementKind::Game) {
+        if matches!(
+            self.role,
+            Role::App(ManagementKind::Game | ManagementKind::Saves)
+        ) {
             self.set_picker(p.as_mut().and_then(|page| page.patch.take()));
         }
         if self.role == Role::Import {

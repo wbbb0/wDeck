@@ -310,6 +310,88 @@ mod tests {
     }
 
     #[test]
+    fn reattach_accepts_an_untouched_seed_and_keeps_the_original_players_progress() -> Result<()> {
+        use super::super::actions::{prepare, verify_attachment};
+        use std::os::unix::fs::PermissionsExt;
+        use wdeck_saves::SaveStore;
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        let paths = db::Paths {
+            home: home.into(),
+            data: home.join("data"),
+            prefixes: home.join("prefixes"),
+            saves: home.join("saves"),
+            art: home.join("art"),
+            runtime: home.join("runtime"),
+            bin: home.join("bin"),
+            platform: home.join("platform"),
+        };
+        fs::create_dir(&paths.prefixes)?;
+        let library = home.join("Games");
+        let db = open(&home.join("library.sqlite"))?;
+        let setup = |contents: &[u8]| -> Result<Record> {
+            let mut r = install(&library, "VN", "Game")?;
+            r.install.runner = Runner::Native;
+            let exe = r.install.root.join("bin/play.exe");
+            fs::write(&exe, b"#!/bin/sh\nexit 0\n")?;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+            fs::create_dir(r.install.root.join("save"))?;
+            fs::write(r.install.root.join("save/slot.sav"), contents)?;
+            Ok(r)
+        };
+        let old = setup(b"progress")?;
+        db::save(&db, &old)?;
+        let op = Uninstall::new(&old)?;
+        let (proof, guard) = prepare(&paths, &op, &[])?;
+        op.begin(&db)?;
+        op.commit(&db, op.isolate(proof)?)?;
+        op.recover(true)?;
+        op.finish(&db, true)?;
+        drop(guard);
+        let old = db::detached_get(&db, &old.id())?.unwrap();
+        let new = setup(b"imported")?;
+        let tx = db.unchecked_transaction()?;
+        db::register_workflow(&tx, &new.install, None)?;
+        tx.commit()?;
+        let new = db::get(&db, &new.id())?.unwrap();
+        publication(&db, &new)?;
+        let store = SaveStore::open(&paths.saves)?;
+        let roots = new.roots(&paths);
+        let lock = store.lock_for(new.install.id, &roots, new.install.origin.as_ref())?;
+        let seed = store.player(&lock, &roots)?.prepare(&Default::default())?;
+        let fresh = seed.binds[0].source.join("slot.sav");
+        assert!(verify_attachment(&paths, &old, &new, &[]).is_err());
+        drop(lock);
+        fs::write(&fresh, b"new progress")?;
+        assert!(verify_attachment(&paths, &old, &new, &[]).is_err());
+        assert_eq!(fs::read(&fresh)?, b"new progress");
+        fs::write(&fresh, b"imported")?;
+        let proof = verify_attachment(&paths, &old, &new, &[])?;
+        assert!(store.lock(old.install.id).is_err() && store.lock(new.install.id).is_err());
+        let restored = db::reattach(&db, &old, &new, || Ok(()))?;
+        drop(proof);
+        let roots = restored.roots(&paths);
+        let lock = store.lock_for(old.install.id, &roots, restored.install.origin.as_ref())?;
+        let player = store.player(&lock, &roots)?;
+        let data = player.prepare_launch(true, &Default::default())?;
+        assert_eq!(data.conflicts.len(), 1);
+        assert_eq!(
+            fs::read(data.binds[0].source.join("slot.sav"))?,
+            b"progress"
+        );
+        assert_eq!(
+            fs::read(data.binds[0].target.join("slot.sav"))?,
+            b"imported"
+        );
+        assert_eq!(fs::read(fresh)?, b"imported");
+        drop(lock);
+        let op = Uninstall::new(&restored)?;
+        assert!(prepare(&paths, &op, &[]).is_err());
+        assert!(restored.install.root.exists());
+        Ok(())
+    }
+
+    #[test]
     fn explicit_reattachment_preserves_identity_and_retires_candidate_approvals() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let db = open(&tmp.path().join("library.sqlite"))?;

@@ -2,7 +2,6 @@ use super::*;
 use rusqlite::Connection;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use tempfile::TempDir;
-use wdeck_archive_ui::{SaveBase, SaveSelection};
 use wdeck_storage::{ImportMode, ImportPlan, WorkOptions};
 use wdeck_workflow::Installation;
 
@@ -134,22 +133,8 @@ impl Fixture {
         let prefix = record.roots(&paths).prefix.unwrap();
         fs::create_dir_all(&prefix)?;
         fs::write(prefix.join("settings"), b"prefix settings")?;
-        wdeck_archive_ui::policy(&db, job.id)?;
-        let policy = Policy {
-            automatic: false,
-            selected: vec![SaveSelection {
-                base: SaveBase::Game,
-                relative: "save".into(),
-            }],
-            ..Default::default()
-        };
-        db.execute(
-            "INSERT INTO archive_policy VALUES (?1, ?2)",
-            rusqlite::params![record.id(), serde_json::to_string(&policy)?,],
-        )?;
         let scope = Scope {
             protected: vec![paths.data.clone()],
-            policy,
             directory_install: directory_install(&db, &record)?,
         };
         assert_eq!(scope.directory_install, directory);
@@ -290,10 +275,6 @@ fn replacement_entry_requires_directory_scope_and_preserves_record_options() -> 
         db::get(&reopened, &expected.id())?.as_ref(),
         Some(&expected)
     );
-    assert_eq!(
-        wdeck_archive_ui::policy(&reopened, expected.install.id)?,
-        fixture.scope.policy
-    );
     let prefix = expected.roots(&fixture.paths).prefix.unwrap();
     assert_eq!(fs::read(prefix.join("settings"))?, b"prefix settings");
     assert_eq!(
@@ -402,7 +383,7 @@ fn same_name_copy_and_occupied_old_location_do_not_rebind() -> Result<()> {
 }
 
 #[test]
-fn conflicts_busy_store_and_pending_restore_reject_repair() -> Result<()> {
+fn conflicts_and_busy_store_reject_repair() -> Result<()> {
     let mut fixture = Fixture::new(true)?;
     let change = fixture.change(
         Kind::Entry,
@@ -418,14 +399,6 @@ fn conflicts_busy_store_and_pending_restore_reject_repair() -> Result<()> {
     let lock = store.lock(fixture.record.install.id)?;
     assert!(fixture.verify(&change).is_err());
     drop(lock);
-    let journal = fixture
-        .paths
-        .saves
-        .join(fixture.record.id())
-        .join("restore-active");
-    fs::create_dir(&journal)?;
-    assert!(fixture.verify(&change).is_err());
-    assert!(journal.exists());
     fixture.remains()
 }
 

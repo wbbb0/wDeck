@@ -227,7 +227,7 @@ fn stop_actor_power_keeps_dialogs_and_rejects_changed_targets() -> Result<()> {
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
-fn stop_actor_power_only_stops_confirmed_games_and_waits_for_backup() -> Result<()> {
+fn stop_actor_power_only_stops_confirmed_games_and_waits_for_player_settled() -> Result<()> {
     for failed in [false, true] {
         let mut rig = Rig::new()?;
         let (task, run) = rig.game()?;
@@ -255,22 +255,22 @@ fn stop_actor_power_only_stops_confirmed_games_and_waits_for_backup() -> Result<
             deadline,
             result: Ok(wdeck_launcher::EndDelivery::Complete),
         })?;
-        rig.core.power_backup(&task, run, false);
+        rig.core.power_player_settled(&task, run, false);
         rig.core.runtime(Update::LocalExited {
             task: task.clone(),
             run,
         })?;
         rig.core.runtime(Update::Finished(task.clone()))?;
-        rig.core.power_backup(&task, Uuid::new_v4(), false);
+        rig.core.power_player_settled(&task, Uuid::new_v4(), false);
         rig.core.power_tick()?;
         assert!(rig.runtime.is_empty() && rig.system.is_empty());
         if failed {
-            rig.core.power_backup(&task, run, true);
+            rig.core.power_player_settled(&task, run, true);
         }
-        rig.core.runtime(Update::Backup {
+        rig.core.runtime(Update::PlayerSettled {
             task,
             run,
-            status: serde_json::from_value(serde_json::json!({"at":1,"result":"Disabled"}))?,
+            result: Ok(()),
         })?;
         rig.core.power_tick()?;
         if failed {

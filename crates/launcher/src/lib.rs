@@ -40,9 +40,10 @@ pub use catalogue::{
     SteamInstallState, SteamInstallation, SteamLibrary,
 };
 pub use game::{
-    launch, launch_checked, launch_nested, resolve_runtime, resolve_runtime_choice,
-    runtime_diagnostic, windows_executable, EndDelivery, LaunchSpec, LaunchedGame, Runner,
-    RuntimeCandidate, RuntimeChoice, RuntimeDiagnostic, RuntimeFingerprint, RuntimeProblem,
+    launch, launch_checked, launch_nested, launch_with_saves, resolve_runtime,
+    resolve_runtime_choice, runtime_diagnostic, windows_executable, EndDelivery, LaunchSpec,
+    LaunchedGame, Runner, RuntimeCandidate, RuntimeChoice, RuntimeDiagnostic, RuntimeFingerprint,
+    RuntimeProblem, SaveMount,
 };
 pub use nested::{nested_capabilities, NestedWindows};
 #[cfg(target_os = "linux")]

@@ -123,7 +123,7 @@ fn stop_actor_authorizes_only_the_current_run_and_waits_for_thaw() -> Result<()>
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
-fn stop_actor_switch_withdraws_queued_permission_and_requires_backup() -> Result<()> {
+fn stop_actor_switch_withdraws_queued_permission_and_requires_player_settled() -> Result<()> {
     use crate::{
         run::Update,
         switch_tasks::{Permit, Progress},
@@ -246,15 +246,20 @@ fn stop_actor_switch_withdraws_queued_permission_and_requires_backup() -> Result
     assert!(matches!(
         advance(&mut core)?,
         Progress::Working {
-            stage: "正在等待存档备份",
+            stage: "正在等待存档检查",
             ..
         }
     ));
-    let status = serde_json::from_value(serde_json::json!({"at": 1, "result": "Disabled"}))?;
-    core.runtime(Update::Backup {
+    core.runtime(Update::PlayerSettled {
+        task: game.clone(),
+        run: Uuid::new_v4(),
+        result: Ok(()),
+    })?;
+    assert_eq!(core.pending_player.get(&game), Some(&run));
+    core.runtime(Update::PlayerSettled {
         task: game,
         run,
-        status,
+        result: Ok(()),
     })?;
     assert!(
         matches!(advance(&mut core)?, Progress::Complete { completed } if completed.len() == 1)

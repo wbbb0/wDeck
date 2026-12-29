@@ -6,18 +6,18 @@ use crate::pages::View;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Failure {
     Launch(&'static str),
-    Backup(&'static str),
+    Player(&'static str),
 }
 impl Failure {
     fn label(self) -> &'static str {
         match self {
             Self::Launch(_) => "启动未完成",
-            Self::Backup(_) => "备份未完成",
+            Self::Player(_) => "存档检查未完成",
         }
     }
     fn message(self) -> &'static str {
         match self {
-            Self::Launch(reason) | Self::Backup(reason) => reason,
+            Self::Launch(reason) | Self::Player(reason) => reason,
         }
     }
 }
@@ -29,7 +29,7 @@ enum Stage {
     Running,
     Closing,
     Ending,
-    Backup,
+    Player,
     Failed(Failure),
     Finished,
 }
@@ -41,7 +41,7 @@ impl Stage {
             Self::Running => "运行中",
             Self::Closing => "已请求退出",
             Self::Ending => "正在结束",
-            Self::Backup => "检查并备份存档",
+            Self::Player => "检查存档位置",
             Self::Failed(reason) => reason.label(),
             Self::Finished => "任务已结束",
         }
@@ -53,7 +53,7 @@ impl Stage {
             Self::Running => "窗口已就绪",
             Self::Ending => "正在等待游戏进程结束",
             Self::Closing => "应用尚未退出。如有保存提示，请切回应用处理。",
-            Self::Backup => "完成后可以再次启动",
+            Self::Player => "完成后可以再次启动",
             Self::Failed(reason) => reason.message(),
             Self::Finished => "可以返回主页",
         }
@@ -187,7 +187,7 @@ impl History {
         self.closing.retain(|_, request| request.deadline > now);
         self.closing.len() != n
     }
-    fn stage(&self, id: &str, present: bool, preparing: bool, window: bool, backup: bool) -> Stage {
+    fn stage(&self, id: &str, present: bool, preparing: bool, window: bool, player: bool) -> Stage {
         if present {
             if self.ending(id) {
                 Stage::Ending
@@ -200,8 +200,8 @@ impl History {
             } else {
                 Stage::Waiting
             }
-        } else if backup {
-            Stage::Backup
+        } else if player {
+            Stage::Player
         } else if let Some(reason) = self.failure(id) {
             Stage::Failed(reason)
         } else {
@@ -228,7 +228,7 @@ impl Core {
             present,
             preparing,
             present && self.tasks.owned_window(id).is_some(),
-            self.pending_backups.contains(id),
+            self.pending_player.contains_key(id),
         )
     }
     pub(super) fn task_identity(&self, id: &str) -> (String, String) {
@@ -332,13 +332,13 @@ impl Core {
         });
         self.refresh_activity()
     }
-    pub(super) fn backup_complete(
+    pub(super) fn player_complete(
         &mut self,
         id: &str,
-        status: &wdeck_archive_ui::BackupReport,
+        result: Result<(), &'static str>,
     ) -> Result<()> {
-        if status.failed() {
-            self.record_failure(id, Failure::Backup(status.message()))?;
+        if let Err(reason) = result {
+            self.record_failure(id, Failure::Player(reason))?;
         }
         self.update_notices()
     }
@@ -347,7 +347,7 @@ impl Core {
             || self.transfer_notice(id).is_some()
             || self.switchable_task(id)
             || self.tasks.present(id)
-            || self.pending_backups.contains(id)
+            || self.pending_player.contains_key(id)
             || self.activity.failure(id).is_some()
     }
     pub(super) fn visit_task(&mut self, id: &str) -> Result<()> {
@@ -404,8 +404,8 @@ impl Core {
                 page.push(Field::new("retry", "重新启动").action());
             }
             if let Some(game) = game {
-                if matches!(failure, Failure::Backup(_)) && game.steam.is_none() {
-                    page.push(Field::new("saves", "查看存档与备份").action());
+                if matches!(failure, Failure::Player(_)) && game.steam.is_none() {
+                    page.push(Field::new("saves", "查看存档管理").action());
                 }
                 page.push(
                     Field::new(
@@ -474,7 +474,7 @@ mod tests {
     fn live_work_precedes_failures_and_retry_clears_history() {
         let mut h = History::default();
         h.record("a", Failure::Launch("缺少文件"));
-        assert_eq!(h.stage("a", false, false, false, true), Stage::Backup);
+        assert_eq!(h.stage("a", false, false, false, true), Stage::Player);
         assert_eq!(h.stage("a", true, true, false, false), Stage::Preparing);
         assert_eq!(
             h.stage("a", false, false, false, false),
@@ -537,7 +537,7 @@ mod tests {
     fn activity_only_decorates_live_cards_and_never_creates_history_entries() {
         let mut h = History::default();
         h.record("failed", Failure::Launch("未能启动"));
-        h.record("backup", Failure::Backup("备份未完成"));
+        h.record("player", Failure::Player("存档检查未完成"));
         h.requested_exit("missing");
         let mut cards = [Card {
             id: "running".into(),
@@ -558,10 +558,10 @@ mod tests {
         for i in 0..40 {
             h.record(&i.to_string(), Failure::Launch("无窗口"));
         }
-        h.record("39", Failure::Backup("不可用"));
+        h.record("39", Failure::Player("不可用"));
         assert!(h.failure("0").is_none());
         assert_eq!(h.issues.len(), 16);
-        assert_eq!(h.failure("39"), Some(Failure::Backup("不可用")));
+        assert_eq!(h.failure("39"), Some(Failure::Player("不可用")));
         assert!(h.dismiss("39"));
         assert!(!h.dismiss("39"));
         assert_eq!(h.len(), 41);

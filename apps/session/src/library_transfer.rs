@@ -16,7 +16,6 @@ use std::{
 };
 use std::{ffi::OsStr, os::fd::AsRawFd, path::Path};
 use uuid::Uuid;
-use wdeck_archive_ui::Policy;
 use wdeck_saves::InstallGuard;
 use wdeck_storage::file_actions::{
     self as files,
@@ -40,7 +39,6 @@ pub(super) struct Transfer {
     source_scope: wdeck_storage::MoveSourceScope,
     working_setting: String,
     working: PathBuf,
-    policy: Policy,
     target: ManagedRoot,
     target_mount: PathBuf,
     available: u64,
@@ -206,7 +204,7 @@ pub(super) enum Report {
     Journal(Uuid, ControlRequest, Box<Intent>, Sender<bool>),
     Switch(Uuid, ControlRequest, Box<PublishedMove>, Sender<bool>),
     Finished(Uuid, Box<Intent>, Result<()>),
-    OldCopy(Uuid, Box<Transfer>, Box<Policy>, Result<Box<OldCopy>>),
+    OldCopy(Uuid, Box<Transfer>, Result<Box<OldCopy>>),
 }
 
 pub(super) struct Transfers {
@@ -503,10 +501,6 @@ fn switch(
     let tx = Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
     let mut record = db::get(&tx, &task.id().to_string())?.context("游戏已移除")?;
     task.assert_record(&record)?;
-    ensure!(
-        wdeck_archive_ui::policy(&tx, task.id())? == task.policy,
-        "存档配置已变化"
-    );
     ensure!(task.intent.has_published_copy(), "游戏还未发布到目标库");
     verification.recheck()?;
     let root = task.intent.destination().context("缺少目标目录")?;
@@ -544,7 +538,6 @@ fn switch(
             serde_json::to_string(&verification.origin)?
         ],
     )?;
-    wdeck_archive_ui::revoke_uninstall_review(&tx, task.id())?;
     let mut committed = task.clone();
     committed.after = Some(verification.origin.clone());
     committed.switched = true;
@@ -580,7 +573,7 @@ impl Core {
                 && !self.preparing_game(install.id)
                 && !self.pending_launch.contains_key(&id)
                 && !self.dispatched.contains(&id)
-                && !self.pending_backups.contains(&id)
+                && !self.pending_player.contains_key(&id)
                 && !self.archives.busy_for_repair(install.id)
                 && !self.updater.prevent_sleep()
                 && !self.patch_jobs.busy()
@@ -1217,7 +1210,6 @@ impl Core {
         }
         let approval = approval.filter(|_| create_category);
         draft.error = "";
-        let policy = wdeck_archive_ui::policy(&self.db, id)?;
         let before = game.install;
         let source_scope = self.workflow.cross_volume_source(&before)?;
         let work = repair::working_path(&game.options.working_dir, before.relative_entry()?)?;
@@ -1258,7 +1250,6 @@ impl Core {
                     source_scope,
                     working_setting: game.options.working_dir,
                     working: work,
-                    policy,
                     target: ManagedRoot {
                         root: library,
                         origin: reviewed.library,
@@ -1287,10 +1278,6 @@ impl Core {
         let active = self.game(&id.to_string())?;
         self.transfer_ready(&active, !matches!(job, Job::Execute))?;
         task.assert_record(&active)?;
-        let current_policy = wdeck_archive_ui::policy(&self.db, id)?;
-        if !task.switched {
-            ensure!(task.policy == current_policy, "存档配置已变化，请重新审阅");
-        }
         let guard = self.archives.removal_guard(id)?;
         let operation = task.intent.id();
         let token = Uuid::new_v4();
@@ -1339,7 +1326,6 @@ impl Core {
         let game = self.game(&id.to_string())?;
         self.transfer_ready(&game, true)?;
         task.assert_record(&game)?;
-        let policy = wdeck_archive_ui::policy(&self.db, id)?;
         let guard = self.archives.removal_guard(id)?;
         let protected = self.transfer_protected(&game.install, task.intent.id());
         let token = Uuid::new_v4();
@@ -1370,12 +1356,7 @@ impl Core {
                 crate::catalog::recheck_steam_scope(&protected, task.intent.claims())?;
                 Ok(Box::new(verified))
             })();
-            let _ = worker.send(Report::OldCopy(
-                token,
-                Box::new(task),
-                Box::new(policy),
-                result,
-            ));
+            let _ = worker.send(Report::OldCopy(token, Box::new(task), result));
         });
         self.render_page(STORAGE)
     }
@@ -1531,7 +1512,7 @@ impl Core {
                 }
                 Ok(())
             }
-            Report::OldCopy(token, task, policy, verify) => {
+            Report::OldCopy(token, task, verify) => {
                 if self
                     .transfers
                     .running
@@ -1547,7 +1528,7 @@ impl Core {
                         self.steam_mutations_allowed(),
                         crate::catalog::SteamProtectionIncomplete
                     );
-                    restore_binding(&self.db, &task, &policy, &proof)
+                    restore_binding(&self.db, &task, &proof)
                 });
                 self.update_file_claims()?;
                 let message = if result.is_ok() {
@@ -1642,12 +1623,7 @@ fn missing_current(task: &Transfer) -> Result<bool> {
     Ok(origin.open_verified(target).is_err())
 }
 
-fn restore_binding(
-    db: &rusqlite::Connection,
-    task: &Transfer,
-    policy: &Policy,
-    verified: &OldCopy,
-) -> Result<()> {
+fn restore_binding(db: &rusqlite::Connection, task: &Transfer, verified: &OldCopy) -> Result<()> {
     let tx = Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
     let mut current = db::get(&tx, &task.id().to_string())?.context("游戏已移除")?;
     task.assert_record(&current)?;
@@ -1656,10 +1632,6 @@ fn restore_binding(
             && missing_current(task)?
             && task.before.origin.as_ref() == Some(&verified.origin),
         "游戏目录身份或目标可用性已变化"
-    );
-    ensure!(
-        wdeck_archive_ui::policy(&tx, task.id())? == *policy,
-        "存档配置已变化"
     );
     task.verify_source()?;
     if let Some(library) = task.before.managed.as_ref() {
@@ -1685,7 +1657,6 @@ fn restore_binding(
         ],
     )?;
     ensure!(tx.changes() == 1, "迁移目录证明已变化");
-    wdeck_archive_ui::revoke_uninstall_review(&tx, task.id())?;
     verified.recheck()?;
     ensure!(missing_current(task)?, "新游戏位置已连接，请重新核对");
     tx.commit()?;
@@ -2018,7 +1989,6 @@ mod tests {
             source_scope: source_scope.clone(),
             working_setting: "bin".into(),
             working: working.clone(),
-            policy: wdeck_archive_ui::policy(&db, id)?,
             target: ManagedRoot {
                 root: target.path().into(),
                 origin: reviewed.library,
@@ -2187,8 +2157,7 @@ mod tests {
         let proof = receipt
             .intent
             .verify_old_copy(&entry, &receipt.working, &[], &cancel)?;
-        restore_binding(&db, receipt, &wdeck_archive_ui::policy(&db, id)?, &proof)
-            .context("rebind the verified old copy")?;
+        restore_binding(&db, receipt, &proof).context("rebind the verified old copy")?;
         let mut reverted =
             db::get(&db, &id.to_string())?.context("missing original installation")?;
         assert_eq!(reverted.install.position_version, 5);

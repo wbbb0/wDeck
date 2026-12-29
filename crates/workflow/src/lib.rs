@@ -2367,6 +2367,12 @@ impl Workflow {
                     return Ok(vec![]);
                 };
                 let path = path.to_owned();
+                if let Some(prior) = &mut task.submission {
+                    // A deliberate choice can accept new bytes at the same path.
+                    // It never authorizes publication without a new confirmation.
+                    prior.review = Some(Issue::Review);
+                    prior.executable = None;
+                }
                 task.select_entry(path, kind);
                 task.check_icon_size();
                 if task.step == Step::Entry {

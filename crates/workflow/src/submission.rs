@@ -18,7 +18,7 @@ pub(crate) struct Submission {
     archive_entry: Option<Stamp>,
     package_entry: Option<Stamp>,
     #[serde(default)]
-    executable: Option<wdeck_metadata::PeBinding>,
+    pub(super) executable: Option<wdeck_metadata::PeBinding>,
     images: Vec<Stamp>,
     generation: u64,
     pub(super) remote_plan: Option<[u8; 32]>,
@@ -326,7 +326,13 @@ impl Workflow {
             package_entry: None,
             // The preview may still refer to an early read when the files
             // finish. Never rely on the name alone to carry it across.
-            executable: task.pe.as_ref().map(|pe| pe.evidence.binding.clone()),
+            // A second confirmation (for example after a maker change) has
+            // no live editor. Keep the evidence until an explicit entry pick.
+            executable: task
+                .submission
+                .as_ref()
+                .and_then(|prior| prior.executable.clone())
+                .or_else(|| task.pe.as_ref().map(|pe| pe.evidence.binding.clone())),
             images: vec![],
             generation: job.generation,
             remote_plan: task.transfer_plan,

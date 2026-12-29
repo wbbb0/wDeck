@@ -26,11 +26,23 @@ impl Feedback {
         true
     }
 
+    // Hidden tasks may receive a remote sheet without running a render pass.
+    pub(super) fn discard_notice(&mut self, c: &Context) {
+        if let Some(ExeFeedback::Available(token)) = c
+            .remote
+            .as_ref()
+            .and_then(|panel| panel.page.exe_feedback.as_deref())
+        {
+            self.notice = self.notice.max(*token);
+            c.w.invoke_expire_message();
+        }
+    }
+
     pub(super) fn render(&mut self, c: &mut Context) {
         let feedback = c
             .remote
             .as_ref()
-            .filter(|panel| panel.page.metadata_editor)
+            .filter(|panel| panel.page.metadata_editor && !panel.page.dialog())
             .and_then(|panel| panel.page.exe_feedback.as_deref());
         if c.local
             .as_ref()
@@ -41,6 +53,7 @@ impl Feedback {
             self.visible = None;
         }
         if !c.active
+            || !c.w.get_scene_visible()
             || c.w.get_motion_busy()
             || c.local.is_some()
             || c.w.get_editing()

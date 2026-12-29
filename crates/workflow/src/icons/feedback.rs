@@ -27,7 +27,7 @@ fn explain(limit: PeLimit) -> String {
 
 impl Task {
     pub(crate) fn retry_icon(&self) -> bool {
-        !self.icons.terminal
+        self.icons.terminal.is_none()
             && self.icons.limit.is_none()
             && (self.icons.waiting.is_some()
                 || matches!(self.probe, Probe::Failed(_))
@@ -98,7 +98,19 @@ impl Task {
         let mut hash = Sha256::new();
         hash.update(self.id.as_bytes());
         hash.update(entry.as_os_str().as_encoded_bytes());
-        if let Some(job) = &self.prepared {
+        // The formal copy can have a different job generation from the
+        // pre-read. Bind PE limits to inspected bytes, not to that transition.
+        if let Some(binding) = self
+            .icons
+            .terminal
+            .as_ref()
+            .map(|old| &old.binding)
+            .or_else(|| self.pe.as_ref().map(|pe| &pe.evidence.binding))
+        {
+            let (length, digest) = binding.version();
+            hash.update(length.to_le_bytes());
+            hash.update(digest);
+        } else if let Some(job) = &self.prepared {
             hash.update(job.generation.to_le_bytes());
         }
         hash.update(message.as_bytes());

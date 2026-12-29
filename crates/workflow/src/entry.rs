@@ -72,19 +72,9 @@ impl Task {
     }
 
     pub(crate) fn reset_probe(&mut self) {
+        self.clear_icon_frames();
         self.icons.leave(self.entry.as_deref(), self.pe.take());
-        if self
-            .pending_meta
-            .as_ref()
-            .and_then(|p| p.artwork.as_ref())
-            .is_some_and(|a| matches!(a.source, ImageSource::PeIcon { .. }))
-        {
-            self.pending_meta = None;
-            self.editor.loading = None;
-        }
         self.probe = Probe::Idle;
-        self.editor.images.retain(|id, _| !id.starts_with("exe|"));
-        self.editor.failed.retain(|id| !id.starts_with("exe|"));
         if let Some(old) = self.nup.take() {
             if self
                 .details
@@ -128,6 +118,7 @@ impl Task {
     }
 
     pub(crate) fn select_entry(&mut self, path: PathBuf, kind: Option<EntryKind>) {
+        self.icons.review = false;
         let runner = kind.map(runner_for).unwrap_or(self.runner);
         if self.entry.as_ref() != Some(&path) || self.runner != runner {
             self.reset_probe();
@@ -221,6 +212,9 @@ impl Task {
     }
 
     pub(crate) fn entry_status(&self) -> &'static str {
+        if self.entry_needs_review() {
+            return "启动文件已变化，请重新选择";
+        }
         match self.probe {
             Probe::Reading(_) => "正在读取启动文件",
             Probe::Failed(why) => why,
@@ -259,7 +253,7 @@ impl Workflow {
         }
         let complete = EntrySource::for_entry(task, package);
         let rebind = complete.is_some() && task.icons.early.is_some();
-        if task.probe != Probe::Idle && (!rebind || task.icons.terminal) {
+        if task.probe != Probe::Idle && !rebind {
             return None;
         }
         let source = if let Some(source) = complete {
@@ -309,8 +303,11 @@ impl Workflow {
                 task.icons.early = Some(early.clone());
             } else {
                 task.icons.rebind = task.icons.early.is_some();
-                task.icons.followup = task.icons.waiting.take().is_some();
-                task.icons.limit = None;
+                task.icons.followup =
+                    task.icons.waiting.take().is_some() || task.icons.terminal.is_some();
+                if task.icons.terminal.is_none() {
+                    task.icons.limit = None;
+                }
             }
             let cancel = Cancellation::default();
             task.icons.cancel = Some(cancel.clone());
@@ -318,7 +315,7 @@ impl Workflow {
                 .pe
                 .clone()
                 .or_else(|| task.icons.previous(task.entry.as_deref()));
-            Action::Pe(source, previous, cancel)
+            Action::Pe(source, previous, task.icons.terminal.clone(), cancel)
         };
         self.token = self.token.saturating_add(1);
         let token = self.token;
@@ -327,6 +324,10 @@ impl Workflow {
             self.inspection = Some(token);
             task.probe = Probe::Reading(token);
         } else {
+            if task.icons.rebind {
+                task.icons.review |= task.pe.is_some();
+                task.reset_probe();
+            }
             task.probe = Probe::Failed("无法启动本地资料读取");
         }
     }
@@ -355,7 +356,25 @@ impl Workflow {
         if task.icons.rebind {
             task.icons.early = None;
             task.icons.rebind = false;
+            // Only a live selection can demand review. A memo from a previous
+            // entry is merely an optimization. Matching bytes reuse that Arc.
+            if task.pe.as_ref().is_some_and(|old| {
+                !matches!(&result, Ok(Metadata::Pe(new)) if Arc::ptr_eq(&old.evidence, &new.evidence))
+            }) {
+                task.icons.review = true;
+                task.clear_icon_frames();
+            }
         }
+        task.icons.terminal = None;
+        task.icons.limit = None;
+        let result = match result {
+            Ok(Metadata::Rejected(rejection)) => {
+                let error = rejection.error.clone();
+                task.icons.terminal = Some(rejection);
+                Err(error.into())
+            }
+            other => other,
+        };
         task.probe = Probe::Ready;
         match result {
             Ok(Metadata::Pe(pe)) if task.can_inspect_pe() => {
@@ -379,9 +398,19 @@ impl Workflow {
                     .err()
                     .and_then(|e| e.downcast_ref::<MetadataError>());
                 task.pe = None;
+                // Whole-file limits are returned before launching a decoder.
+                // Unbound rejections must be rechecked on the formal input.
+                if let Some(error @ (MetadataError::InvalidPe | MetadataError::PeLimit(_))) = error
+                {
+                    task.icons.terminal.get_or_insert_with(|| {
+                        Arc::new(icons::Rejection {
+                            error: error.clone(),
+                            binding: Default::default(),
+                        })
+                    });
+                }
                 if let Some(MetadataError::PeLimit(limit)) = error {
                     task.icons.limit = Some(icons::Limit::Pe(*limit));
-                    task.icons.terminal = true;
                     task.probe = Probe::Failed("EXE 超出解析上限");
                 } else if task.icons.early.is_some()
                     && !matches!(error, Some(MetadataError::InvalidPe))
@@ -402,7 +431,6 @@ impl Workflow {
                     task.icons.waiting = Some(reason);
                     task.probe = Probe::Idle;
                 } else {
-                    task.icons.terminal = matches!(error, Some(MetadataError::InvalidPe));
                     task.probe = Probe::Failed(match error {
                         Some(MetadataError::InvalidPe) => "无法读取该程序的 Windows 资源",
                         Some(MetadataError::MissingNupBase) => "只有更新或附加内容，请选择游戏本体",

@@ -15,8 +15,8 @@ pub use artwork::{
 };
 pub use nup::{inspect_nup_file, nup_title_id, NupEvidence};
 pub use pe::{
-    cache_pe_icon, cache_pe_icon_file, inspect_pe, inspect_pe_file, IconFrame, IconGroup,
-    PeBinding, PeEvidence, PeLimit, VersionEvidence, PE_INPUT_MAX,
+    cache_pe_icon, cache_pe_icon_file, inspect_pe, inspect_pe_bound, inspect_pe_file, IconFrame,
+    IconGroup, PeBinding, PeEvidence, PeLimit, VersionEvidence, PE_INPUT_MAX,
 };
 pub use providers::Provider;
 pub use query::{

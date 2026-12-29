@@ -1,3 +1,4 @@
+use crate::icons::Rejection;
 use crate::local_worker::{self, LocalBackend, ReadKind};
 use crate::model::{PeInspection, Slot, Task};
 use anyhow::{anyhow, ensure, Result};
@@ -106,9 +107,14 @@ pub(crate) enum Action {
     Releases(String, u16),
     Local(Slot, PathBuf, PathBuf),
     Vndb(Slot, ImageCandidate, bool, PathBuf),
-    Pe(EntrySource, Option<PeInspection>, Cancellation),
+    Pe(
+        EntrySource,
+        Option<PeInspection>,
+        Option<Arc<Rejection>>,
+        Cancellation,
+    ),
     Nup(EntrySource, Option<PathBuf>),
-    Icon(EntrySource, Stamp, String, u16, u16, PathBuf),
+    Icon(EntrySource, Stamp, String, u16, u16, PathBuf, Cancellation),
 }
 
 #[derive(Clone)]
@@ -169,16 +175,25 @@ impl EntrySource {
         backend: Option<&LocalBackend>,
         kind: ReadKind,
         cache: Option<&Path>,
-        expected: Option<Stamp>,
+        expected: Option<(Stamp, &Cancellation)>,
     ) -> Result<(WorkerResponse, Stamp)> {
+        if let Some((_, cancel)) = expected {
+            cancel.check()?;
+        }
         let file = self.open()?;
         let stamp = Stamp::of(&file.metadata()?);
         ensure!(
-            expected.is_none_or(|expected| stamp == expected),
+            expected.is_none_or(|(expected, _)| stamp == expected),
             MetadataError::LocalFileUnavailable
         );
         let check = file.try_clone()?;
-        let response = local_worker::read(backend, file, kind, cache)?;
+        let response = local_worker::read_cancellable(
+            backend,
+            file,
+            kind,
+            cache,
+            expected.map(|(_, cancel)| cancel),
+        )?;
         ensure!(
             Stamp::of(&check.metadata()?) == stamp && Stamp::of(&self.open()?.metadata()?) == stamp,
             MetadataError::LocalFileUnavailable
@@ -193,6 +208,7 @@ pub(crate) enum Metadata {
     Releases(u16, ReleasePage),
     Artwork(Slot, CachedImage),
     Pe(PeInspection),
+    Rejected(Arc<Rejection>),
     Nup(wdeck_metadata::NupEvidence),
 }
 
@@ -596,35 +612,55 @@ fn metadata(action: Action, backend: Option<&LocalBackend>) -> Result<Metadata> 
                 _ => return Err(anyhow!("unexpected local metadata response")),
             }
         }
-        Action::Pe(source, previous, cancel) => {
+        Action::Pe(source, previous, rejected, cancel) => {
             cancel.check()?;
             let file = source.open()?;
             cancel.check()?;
             let stamp = Stamp::of(&file.metadata()?);
-            let evidence =
-                if let Some(old) = previous.filter(|old| old.evidence.matches_file(&file)) {
-                    old.evidence
-                } else {
-                    match local_worker::read_cancellable(
-                        backend,
-                        file.try_clone()?,
-                        ReadKind::Pe,
-                        None,
-                        Some(&cancel),
-                    )? {
-                        WorkerResponse::Pe { evidence } => Arc::new(evidence),
-                        WorkerResponse::Error { error } => return Err(error.into()),
-                        _ => return Err(anyhow!("unexpected local metadata response")),
+            let result = if let Some(old) = rejected.filter(|r| r.binding.matches_file(&file)) {
+                Metadata::Rejected(old)
+            } else if let Some(old) = previous.filter(|old| old.evidence.matches_file(&file)) {
+                Metadata::Pe(PeInspection {
+                    evidence: old.evidence,
+                    stamp,
+                })
+            } else {
+                cancel.check()?;
+                let response = local_worker::read_cancellable(
+                    backend,
+                    file.try_clone()?,
+                    ReadKind::Pe,
+                    None,
+                    Some(&cancel),
+                );
+                match response {
+                    Ok(WorkerResponse::Pe { evidence }) => Metadata::Pe(PeInspection {
+                        evidence: Arc::new(evidence),
+                        stamp,
+                    }),
+                    Ok(WorkerResponse::PeRejected { error, binding })
+                        if matches!(
+                            error,
+                            MetadataError::InvalidPe | MetadataError::PeLimit(_)
+                        ) =>
+                    {
+                        Metadata::Rejected(Arc::new(Rejection { error, binding }))
                     }
-                };
+                    Ok(
+                        WorkerResponse::Error { error } | WorkerResponse::PeRejected { error, .. },
+                    ) => return Err(error.into()),
+                    Err(error) => return Err(error),
+                    _ => return Err(anyhow!("unexpected local metadata response")),
+                }
+            };
             ensure!(
                 Stamp::of(&file.metadata()?) == stamp
                     && Stamp::of(&source.open()?.metadata()?) == stamp,
                 MetadataError::LocalFileUnavailable
             );
-            Metadata::Pe(PeInspection { evidence, stamp })
+            result
         }
-        Action::Icon(source, stamp, group, language, frame, cache) => image(
+        Action::Icon(source, stamp, group, language, frame, cache, cancel) => image(
             Slot::Icon,
             source
                 .read(
@@ -635,7 +671,7 @@ fn metadata(action: Action, backend: Option<&LocalBackend>) -> Result<Metadata> 
                         frame,
                     },
                     Some(&cache),
-                    Some(stamp),
+                    Some((stamp, &cancel)),
                 )?
                 .0,
         )?,

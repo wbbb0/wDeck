@@ -39,12 +39,28 @@ pub enum WorkerRequest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkerResponse {
-    Lookup { works: Vec<WorkCandidate> },
-    Releases { page: ReleasePage },
-    Image { image: CachedImage },
-    Pe { evidence: PeEvidence },
-    Nup { evidence: crate::NupEvidence },
-    Error { error: MetadataError },
+    Lookup {
+        works: Vec<WorkCandidate>,
+    },
+    Releases {
+        page: ReleasePage,
+    },
+    Image {
+        image: CachedImage,
+    },
+    Pe {
+        evidence: PeEvidence,
+    },
+    PeRejected {
+        error: MetadataError,
+        binding: crate::PeBinding,
+    },
+    Nup {
+        evidence: crate::NupEvidence,
+    },
+    Error {
+        error: MetadataError,
+    },
 }
 
 pub fn handle_request(client: &VndbClient, request: WorkerRequest) -> WorkerResponse {

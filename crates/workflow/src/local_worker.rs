@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use wdeck_metadata::{
-    cache_local_image, cache_pe_icon_file, cache_vndb_image, inspect_pe_file, ImageCandidate,
+    cache_local_image, cache_pe_icon_file, cache_vndb_image, inspect_pe_bound, ImageCandidate,
     MetadataError, VndbClient, WorkerResponse,
 };
 use wdeck_proxy::Route;
@@ -338,6 +338,9 @@ fn run(
             Ok(())
         });
     }
+    if let Some(token) = cancel {
+        token.check()?;
+    }
     let mut child = command.spawn()?;
     if let Some(request) = request {
         if let Some(mut channel) = child.stdin.take() {
@@ -380,6 +383,9 @@ fn run(
         output.len() as u64 <= OUTPUT_MAX,
         "metadata output too large"
     );
+    if let Some(token) = cancel {
+        token.check()?;
+    }
     let mut response: WorkerResponse = serde_json::from_slice(&output)?;
     let image = match &mut response {
         WorkerResponse::Image { image } => Some(image),
@@ -413,8 +419,9 @@ fn parse() -> wdeck_metadata::Result<WorkerResponse> {
         [kind] if kind == OsStr::new("nup") => Ok(WorkerResponse::Nup {
             evidence: wdeck_metadata::inspect_nup_file(file()?, cache.is_dir().then_some(cache))?,
         }),
-        [kind] if kind == OsStr::new("pe") => Ok(WorkerResponse::Pe {
-            evidence: inspect_pe_file(file()?)?,
+        [kind] if kind == OsStr::new("pe") => Ok(match inspect_pe_bound(file()?) {
+            Ok(evidence) => WorkerResponse::Pe { evidence },
+            Err((error, binding)) => WorkerResponse::PeRejected { error, binding },
         }),
         [kind] if kind == OsStr::new("image") => Ok(WorkerResponse::Image {
             image: cache_local_image(input, cache)?,

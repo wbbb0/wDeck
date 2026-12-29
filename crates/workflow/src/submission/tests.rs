@@ -92,8 +92,14 @@ impl Import {
     }
 
     fn event(&mut self) -> Result<Vec<Outcome>> {
-        let event = self.w.events().recv_timeout(Duration::from_secs(5))?;
-        self.w.handle(&self.db, event, register)
+        loop {
+            let event = self.w.events().recv_timeout(Duration::from_secs(5))?;
+            let cleanup = matches!(event.completion, Completion::DiscardedArt(_));
+            let result = self.w.handle(&self.db, event, register)?;
+            if !cleanup {
+                return Ok(result);
+            }
+        }
     }
 
     fn submit(&mut self) -> Result<Vec<Outcome>> {
@@ -131,6 +137,21 @@ impl Import {
             out.extend(self.event()?);
         }
         Ok(out)
+    }
+
+    fn wait_for_reap(&mut self) -> Result<()> {
+        while self
+            .db
+            .query_row("SELECT count(*) FROM workflow_art_stages", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            > 0
+        {
+            let event = self.w.events().recv_timeout(Duration::from_secs(5))?;
+            assert!(matches!(event.completion, Completion::DiscardedArt(_)));
+            self.w.handle(&self.db, event, register)?;
+        }
+        Ok(())
     }
 
     fn count(&self) -> Result<i64> {
@@ -321,6 +342,63 @@ fn simultaneous_maker_binding_requires_manual_review() -> Result<()> {
 }
 
 #[test]
+fn authorized_operation_reserves_bare_names_and_recovers_a_changed_binding() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mut f = Import::new()?;
+    f.submit()?;
+    f.complete(f.prepared())?;
+    let report = loop {
+        let event = f.w.events().recv_timeout(Duration::from_secs(5))?;
+        if matches!(event.completion, Completion::Operation(_)) {
+            break event;
+        }
+        f.w.handle(&f.db, event, register)?;
+    };
+    let path = f.w.root.join("RPG/保留标题/one.exe");
+    let ino = fs::metadata(&path)?.ino();
+    let mut other = Task::new(f.w.root.clone());
+    other.maker = " 保留作者 ".into();
+    f.w.tasks.insert("other".into(), other);
+    let reserved = !f.w.check_makers(&f.db, "other")?;
+    // Simulate a writer which passed the old check between rename and handle.
+    makers::save(&f.db, "保留作者", &mut Default::default())?;
+    f.w.handle(&f.db, report, register)?;
+    assert_eq!(f.count()?, 0);
+    f.restart()?;
+    f.drain()?;
+    let page = f.w.page(&f.key).unwrap();
+    assert!(
+        page.accepts(page.revision, "operation-accept-makers", ""),
+        "{page:?}"
+    );
+    assert!(reserved);
+    f.field("operation-accept-makers")?;
+    // Another change before the fresh inspection arrives revokes this grant.
+    f.db.execute("DELETE FROM library_makers", [])?;
+    makers::save(&f.db, "保留作者", &mut Default::default())?;
+    f.drain()?;
+    assert_eq!(f.count()?, 0);
+    assert!(f
+        .w
+        .field(
+            &f.db,
+            &f.key,
+            page.revision,
+            "operation-accept-makers",
+            String::new(),
+            register
+        )?
+        .is_empty());
+    assert!(!f.w.busy());
+    f.field("operation-accept-makers")?;
+    f.drain()?;
+    assert_eq!(f.count()?, 1);
+    assert_eq!(fs::metadata(path)?.ino(), ino);
+    assert!(storage::pending_operations(&f.db)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn selected_art_survives_restart_and_a_failed_save_stays_in_the_editor() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut f = Import::new()?;
@@ -351,6 +429,9 @@ fn selected_art_survives_restart_and_a_failed_save_stays_in_the_editor() -> Resu
     assert!(matches!(f.event()?.as_slice(), [Outcome::Inform(_)]));
     assert!(!f.w.submitted(&f.key) && kept.original.is_file());
     assert!(f.db.query_row("SELECT json_type(data,'$.submission') IS NOT 'object' FROM workflow_tasks WHERE task_key=?", [&f.key], |row| row.get::<_,bool>(0))?);
+    f.wait_for_reap()?;
+    assert_eq!(fs::read_dir(art.join(".import-staging"))?.count(), 0);
+    assert!(!art.join(kept.original.file_name().unwrap()).exists());
     f.db.execute_batch("DROP TRIGGER reject_submission")?;
     f.submit()?;
     let installed_art = f.w.tasks[&f.key].art.clone();
@@ -358,22 +439,82 @@ fn selected_art_survives_restart_and_a_failed_save_stays_in_the_editor() -> Resu
     assert_eq!(fs::read(&installed_art.icon)?, b"kept");
     assert!(!ignored.original.exists());
     assert!(!art.join(ignored.original.file_name().unwrap()).exists());
-    // A ready job with no operation intent resumes verification on activation.
-    // Drain progress first. Drop the actual verification receipt without
-    // authorizing it, so no live test worker can race the simulated restart.
+    // Lose the cache promotion receipt. Recovery must validate and reuse
+    // both the durable selection and the shared copies without overwriting.
     loop {
         let event = f.w.events().recv_timeout(Duration::from_secs(5))?;
-        if matches!(event.completion, Completion::Publication(Ok(_))) {
+        if matches!(event.completion, Completion::Promoted(_, _, Ok(_))) {
             break;
         }
-        assert!(matches!(event.completion, Completion::Progress(..)));
+        assert!(matches!(event.completion, Completion::DiscardedArt(_)));
+        f.w.handle(&f.db, event, register)?;
     }
     f.restart()?;
     assert_eq!(f.w.tasks[&f.key].art, installed_art);
     f.w.resume_submissions(&f.db)?;
     f.drain()?;
     assert_eq!(f.count()?, 1);
-    assert_eq!(fs::read(&installed_art.cover)?, b"kept");
+    let data: String =
+        f.db.query_row("SELECT data FROM registered", [], |r| r.get(0))?;
+    let game: Installation = serde_json::from_str(&data)?;
+    assert_eq!(Path::new(&game.art.cover).parent(), Some(art.as_path()));
+    assert_eq!(fs::read(&game.art.cover)?, b"kept");
+    f.wait_for_reap()?;
+    assert!(!Path::new(&installed_art.cover).exists());
+    Ok(())
+}
+
+#[test]
+fn crash_or_cancel_cleans_only_private_selected_pairs_and_preserves_shared_files() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for case in ["lost", "replaced", "cancel", "edited"] {
+        let mut f = Import::new()?;
+        f.complete(f.prepared())?;
+        let art = f.w.art_dir.clone();
+        fs::create_dir(&art)?;
+        fs::set_permissions(&art, fs::Permissions::from_mode(0o700))?;
+        let task = f.w.task(&f.key)?;
+        task.cache_path()?;
+        let cache = task.editor.cache.clone().unwrap();
+        let sample = local_worker::tests::sample(&cache, b"same digest")?;
+        let shared = cache.publish(&art, &[sample.original.to_string_lossy().into_owned()])?;
+        task.art.cover = task.remember_image(&sample);
+        f.field("confirm")?;
+        let event = f.w.events().recv_timeout(Duration::from_secs(5))?;
+        let Completion::Submission(_, Ok(saved)) = &event.completion else {
+            panic!("missing selected artwork")
+        };
+        let private = PathBuf::from(&saved.art.cover);
+        assert!(private.exists() && private != Path::new(&shared[0]));
+        if case == "cancel" || case == "edited" {
+            f.w.set_source_protection_complete(false);
+            f.w.handle(&f.db, event, register)?;
+            assert!(f.w.submitted(&f.key));
+            if case == "edited" {
+                f.field("edit-submission")?;
+                f.w.task(&f.key)?.art.cover.clear();
+                f.w.set_source_protection_complete(true);
+                f.submit()?;
+            } else {
+                f.w.cancel(&f.db, &f.key)?;
+            }
+            f.drain()?;
+        } else {
+            if case == "replaced" {
+                fs::remove_file(&private)?;
+                fs::write(&private, b"other owner")?;
+            }
+            drop(event);
+            f.restart()?;
+        }
+        f.wait_for_reap()?;
+        assert_eq!(fs::read(&shared[0])?, b"same digest");
+        if case == "replaced" {
+            assert_eq!(fs::read(&private)?, b"other owner");
+        } else {
+            assert!(!private.parent().unwrap().exists(), "{case}");
+        }
+    }
     Ok(())
 }
 

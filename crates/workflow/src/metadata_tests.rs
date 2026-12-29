@@ -138,7 +138,7 @@ fn stale_metadata_cannot_complete_a_pending_import_save() -> Result<()> {
     let mut f = Fixture::new()?;
     let task = f.workflow.task(&f.key)?;
     task.editor.frozen = true;
-    f.workflow.saving.insert(f.key.clone(), 4);
+    f.workflow.saving.insert(f.key.clone(), (4, None));
     f.workflow.metadata_workers.insert(f.key.clone(), 3);
     let private_error = || anyhow!("private data from an image helper");
     for completion in [

@@ -437,13 +437,9 @@ export component Deck inherits Window {
     forward-focus:focus;
     changed editing=>{if !root.editing {focus.focus();}}
     focus:=FocusScope {
-        property <bool> launch-escape;
         key-pressed(e)=>{
             if e.text==Key.Escape {
-                if !e.repeat {self.launch-escape=root.launch-visible || root.progress-open;}
-                if !e.repeat || (!self.launch-escape && !root.launch-visible && !root.progress-open) {
-                    root.action(root.launch-visible ? "LaunchBack" : "B");
-                }
+                if !e.repeat {root.action(root.launch-visible ? "LaunchBack" : "B");}
                 return accept;
             }
             if root.editing {return reject;}

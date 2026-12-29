@@ -2,7 +2,7 @@ use super::*;
 use crate::Palette;
 use slint::platform::{
     software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
-    Platform, PointerEventButton, WindowAdapter, WindowEvent,
+    Key, Platform, PointerEventButton, WindowAdapter, WindowEvent,
 };
 use slint::{LogicalPosition, Model, Rgb8Pixel};
 use std::{cell::RefCell, rc::Rc};
@@ -181,7 +181,25 @@ fn swatch_focus_hover_and_mode_candidates_only_recolor_the_sample() {
     assert_eq!(menu.field().unwrap().key, "light");
     w.set_dropdown_data(menu.render(&mut cache, &w, false, true, 1));
     paint(0, true);
-    w.set_dropdown(false);
+    // The popup is already gone by the time the backend repeats Escape.
+    // Only a fresh press may go back through the settings history.
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let received = actions.clone();
+    w.on_action(move |action| received.borrow_mut().push(action.to_string()));
+    let hold = |key: Key| {
+        w.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        w.set_dropdown(false);
+        w.window()
+            .dispatch_event(WindowEvent::KeyPressRepeated { text: key.into() });
+        w.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+    };
+    hold(Key::Escape);
+    assert_eq!(*actions.borrow(), ["B"]);
+    hold(Key::Escape);
+    hold(Key::DownArrow);
+    assert_eq!(*actions.borrow(), ["B", "B", "Down", "Down"]);
     paint(0, false);
     assert!(!palette.get_light());
     let button = PointerEventButton::Left;

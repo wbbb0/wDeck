@@ -28,6 +28,12 @@ impl From<&Binding> for Action {
     }
 }
 
+impl Action {
+    pub(super) fn button(preset: &Preset, button: Button, layer: bool) -> Self {
+        Self::from(preset.resolved_binding(button, layer).as_ref())
+    }
+}
+
 pub(super) struct Rules {
     buttons: [[Action; Button::ALL.len()]; 2],
     directions: [[[Action; 4]; 2]; 2],
@@ -37,9 +43,7 @@ impl Rules {
     pub fn compile(preset: &Preset) -> Self {
         Self {
             buttons: [false, true].map(|layer| {
-                std::array::from_fn(|index| {
-                    Action::from(&preset.binding_for_layer(Button::ALL[index], layer))
-                })
+                std::array::from_fn(|index| Action::button(preset, Button::ALL[index], layer))
             }),
             directions: [false, true].map(|layer| {
                 [0, 1].map(|stick| {
@@ -144,6 +148,10 @@ impl Engine {
         self.effects.retain(|effect| match effect {
             Effect::Output(OutputEvent::Button(_, false) | OutputEvent::RawAxis(_, 0)) => true,
             Effect::Output(_) => false,
+            Effect::Event(InputEvent::Screenshot(ScreenshotPress {
+                source: ScreenshotSource::Mapped { .. },
+                ..
+            })) => false,
             Effect::Event(InputEvent::SidebarGesture {
                 press:
                     SidebarPress {
@@ -178,7 +186,15 @@ impl Engine {
         events: &mut Vec<PhysicalEvent>,
         now: Instant,
     ) {
-        let modifier = self.modifier().filter(|_| self.mapped.includes(device));
+        let modifier = self.modifier().filter(|button| {
+            self.mapped.includes(device)
+                && !(*button == Button::Extra
+                    && self.keys == SystemKeys::PocketDs
+                    && (self.keyboard_captured()
+                        || self
+                            .source_owner(Source::Pad(device, *button))
+                            .is_some_and(|owner| owner.layer != InputLayer::Foreground)))
+        });
         if let Some(modifier) = modifier {
             let mut edge = None;
             for event in events.iter().filter(|event| modifier_edge(event, modifier)) {

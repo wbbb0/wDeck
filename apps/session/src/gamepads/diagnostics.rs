@@ -7,6 +7,10 @@ use wdeck_input::{OutputMode, PadState};
 
 impl Route {
     pub(crate) fn quick_edge(&mut self, fn_held: bool) {
+        // A modifier snapshot is not a backend suspension receipt.
+        if self.active {
+            return;
+        }
         if self.desired.is_some() && fn_held {
             self.last = Some(PadState::FunctionLayer);
         } else if self.last == Some(PadState::FunctionLayer) {
@@ -212,6 +216,13 @@ mod tests {
         assert_eq!(route.last, None);
         assert!(route.receipt(request, PadState::WaitingRelease));
         assert_eq!(route.last, Some(PadState::WaitingRelease));
+        assert!(route.receipt(request, PadState::Forwarding));
+        route.quick_edge(true);
+        assert!(route.active);
+        assert_eq!(route.last, Some(PadState::Forwarding));
+        assert!(route.receipt(request, PadState::MappedFunctionLayer));
+        route.quick_edge(true);
+        assert_eq!(route.last, Some(PadState::MappedFunctionLayer));
         assert!(route.receipt(request, PadState::Forwarding));
         assert!(route.receipt(request, PadState::Neutral));
         assert_eq!(route.last, Some(PadState::Forwarding));

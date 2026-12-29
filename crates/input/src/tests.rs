@@ -4,6 +4,8 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
+pub(crate) mod gestures;
+
 #[cfg(target_os = "linux")]
 pub(crate) mod x11 {
     use std::{
@@ -775,6 +777,129 @@ fn digital_stick_directions_use_independent_hysteresis_and_share_output_holds() 
 }
 
 #[test]
+fn fn_changes_only_the_live_direction_and_waits_for_its_own_deadzone() {
+    for mut preset in [Preset::desktop(), Preset::mapped_xbox()] {
+        let now = Instant::now();
+        let mut engine = Engine::default();
+        preset.left_stick = StickConfig::for_mode(StickMode::Directions);
+        let dz = preset.left_stick.deadzone;
+        let edge = dz + preset.left_stick.hysteresis;
+        preset.stick_directions[0][0] = Binding::Key { key: Key::W };
+        preset.stick_directions[0][1] = Binding::Key { key: Key::D };
+        let mut layer = preset.stick_directions[0].clone();
+        layer[1] = Binding::Key { key: Key::F };
+        layer[2] = Binding::Key { key: Key::S };
+        preset.fn_stick_directions[0] = Some(layer);
+        preset.fn_stick_direction_inherit[0][0] = true;
+        preset.validate().unwrap();
+        attach_at(&mut engine, 1, "inputplumber:xb360", vec![], [0.; 6], now);
+        attach_at(
+            &mut engine,
+            2,
+            "inputplumber:keyboard",
+            vec![],
+            [0.; 6],
+            now,
+        );
+        focus(&mut engine, GAME, preset);
+        engine.set_mapped_sources(Some([1, 2]));
+        engine.set_mapped_active(true);
+        take(&mut engine);
+        axis(&mut engine, 1, Axis::LeftY, -edge, now);
+        button(&mut engine, 2, Button::BackLeft, true, now);
+        button(&mut engine, 2, Button::BackLeft, false, now);
+        assert_eq!(take(&mut engine).1, [key(Key::W, true)]);
+        axis(&mut engine, 1, Axis::LeftX, edge, now);
+        button(&mut engine, 2, Button::BackLeft, true, now);
+        assert_eq!(take(&mut engine).1, [key(Key::D, true), key(Key::D, false)]);
+        axis(&mut engine, 1, Axis::LeftX, dz + 0.01, now);
+        button(&mut engine, 2, Button::BackLeft, false, now);
+        axis(&mut engine, 1, Axis::LeftY, -0.9, now);
+        button(&mut engine, 2, Button::BackLeft, true, now);
+        axis(&mut engine, 1, Axis::LeftX, 0.9, now);
+        assert!(take(&mut engine).1.is_empty());
+        axis(&mut engine, 1, Axis::LeftX, dz, now);
+        axis(&mut engine, 1, Axis::LeftX, edge, now);
+        assert_eq!(take(&mut engine).1, [key(Key::F, true)]);
+        button(&mut engine, 2, Button::BackLeft, false, now);
+        axis(&mut engine, 1, Axis::LeftY, edge, now);
+        assert_eq!(
+            take(&mut engine).1,
+            [key(Key::F, false), key(Key::W, false)]
+        );
+        // Down was already active but disabled. It needs its own release too.
+        button(&mut engine, 2, Button::BackLeft, true, now);
+        axis(&mut engine, 1, Axis::LeftX, 0.0, now);
+        assert!(take(&mut engine).1.is_empty());
+        axis(&mut engine, 1, Axis::LeftY, dz, now);
+        axis(&mut engine, 1, Axis::LeftY, edge, now);
+        engine.physical(PhysicalEvent::Disconnect { device: 2 }, now);
+        assert_eq!(take(&mut engine).1, [key(Key::S, true), key(Key::S, false)]);
+    }
+}
+
+#[test]
+fn fn_keeps_shared_chord_keys_and_the_original_direction_repeat_deadline() {
+    for mut preset in [Preset::desktop(), Preset::mapped_xbox()] {
+        let mut engine = Engine::default();
+        let now = Instant::now();
+        preset.left_stick = StickConfig::for_mode(StickMode::Directions);
+        preset.stick_directions[0] = [
+            Binding::Chord {
+                keys: vec![Key::Control, Key::W],
+            },
+            Binding::Chord {
+                keys: vec![Key::Control, Key::D],
+            },
+            Binding::System {
+                action: SystemAction::VolumeUp,
+            },
+            Binding::Disabled,
+        ];
+        let mut layer = preset.stick_directions[0].clone();
+        layer[1] = Binding::Disabled;
+        preset.fn_stick_directions[0] = Some(layer);
+        preset.validate().unwrap();
+        attach(&mut engine, 1, vec![], [0.; 6], now);
+        focus(&mut engine, GAME, preset);
+        engine.set_mapped_sources(Some([1, 2]));
+        engine.private_route.request = Some(3);
+        engine.set_mapped_active(true);
+        take(&mut engine);
+        axis(&mut engine, 1, Axis::LeftY, -1., now);
+        axis(&mut engine, 1, Axis::LeftX, 1., now);
+        button(&mut engine, 1, Button::BackLeft, true, now);
+        assert_eq!(
+            take(&mut engine).1,
+            [
+                key(Key::Control, true),
+                key(Key::W, true),
+                key(Key::D, true),
+                key(Key::D, false)
+            ]
+        );
+        axis(&mut engine, 1, Axis::LeftY, 1., now);
+        let (press, released) = take(&mut engine);
+        assert_eq!(released, [key(Key::W, false), key(Key::Control, false)]);
+        assert!(matches!(
+            &press[..],
+            [InputEvent::System {
+                action: SystemAction::VolumeUp,
+                ..
+            } | InputEvent::MappedSystem {
+                action: SystemAction::VolumeUp,
+                ..
+            }]
+        ));
+        button(&mut engine, 1, Button::BackLeft, false, at(now, 300));
+        engine.tick(at(now, 359));
+        assert!(take(&mut engine).0.is_empty());
+        engine.tick(at(now, 360));
+        assert_eq!(take(&mut engine).0, press);
+    }
+}
+
+#[test]
 fn changed_fn_direction_table_releases_and_blocks_only_its_controller_and_stick() {
     let now = Instant::now();
     let mut engine = Engine::default();
@@ -1057,7 +1182,8 @@ fn reserves_safety_keys_and_only_consumes_one_home_terminal_action() {
             vec![InputEvent::SidebarGesture {
                 press: SidebarPress {
                     generation: 1,
-                    gesture: 1,
+                    gesture: 0, // numbered only when the worker actually delivers it
+                    lease: None,
                     pressed_at: None,
                     source: SidebarSource::QuickAccess { device: 1 },
                     banner: SidebarBanner::Unknown
@@ -1309,6 +1435,64 @@ fn one_virtual_gamepad_owner_and_disconnect_releases() {
             OutputEvent::Button(east, true)
         ]
     );
+}
+
+#[test]
+fn button_chords_keep_shared_keys_and_release_in_reverse_across_layers() {
+    let now = Instant::now();
+    for mapped in [false, true] {
+        let mut preset = if mapped {
+            Preset::mapped_xbox()
+        } else {
+            Preset::desktop()
+        };
+        let keys = [
+            Key::Control,
+            Key::Shift,
+            Key::Alt,
+            Key::A,
+            Key::B,
+            Key::C,
+            Key::D,
+            Key::S,
+        ];
+        assert_eq!(keys.len(), Preset::MAX_CHORD_KEYS);
+        preset.bindings.insert(
+            Button::West,
+            Binding::Chord {
+                keys: vec![Key::Control, Key::W],
+            },
+        );
+        preset.fn_bindings.insert(
+            Button::East,
+            Binding::Chord {
+                keys: keys.to_vec(),
+            },
+        );
+        preset.fn_bindings.insert(Button::West, Binding::Disabled);
+        preset.validate().unwrap();
+        let mut engine = Engine::default();
+        attach(&mut engine, 1, vec![], [0.; 6], now);
+        focus(&mut engine, GAME, preset);
+        if mapped {
+            engine.set_mapped_sources(Some([1, 2]));
+            engine.private_route.request = Some(1);
+            engine.set_mapped_active(true);
+        }
+        take(&mut engine);
+        button(&mut engine, 1, Button::West, true, now);
+        button(&mut engine, 1, Button::BackLeft, true, now);
+        button(&mut engine, 1, Button::East, true, now);
+        button(&mut engine, 1, Button::East, true, now);
+        button(&mut engine, 1, Button::West, false, now);
+        button(&mut engine, 1, Button::BackLeft, false, now);
+        button(&mut engine, 1, Button::East, false, now);
+        let mut expected = vec![key(Key::Control, true), key(Key::W, true)];
+        expected.extend(keys[1..].iter().map(|&k| key(k, true)));
+        expected.push(key(Key::W, false));
+        expected.extend(keys.into_iter().rev().map(|k| key(k, false)));
+        assert_eq!(take(&mut engine).1, expected);
+    }
 }
 
 #[test]
@@ -1660,6 +1844,71 @@ fn native_pad_never_translates_to_mouse_or_keys_and_preserves_reserved_buttons()
     assert!(matches!(
         &take(&mut e).0[..],
         [InputEvent::QuickAccess { .. }]
+    ));
+}
+
+#[test]
+fn paired_loss_retires_unsettled_shortcuts_but_keeps_external_edges() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach_at(&mut engine, 1, "inputplumber:xb360", vec![], [0.; 6], now);
+    attach_at(
+        &mut engine,
+        2,
+        "inputplumber:keyboard",
+        vec![],
+        [0.; 6],
+        now,
+    );
+    attach(&mut engine, 3, vec![], [0.; 6], now);
+    focus(&mut engine, GAME, Preset::native());
+    engine.set_mapped_sources(Some([1, 2]));
+    take(&mut engine);
+    button(&mut engine, 2, Button::BackLeft, true, now);
+    button(&mut engine, 1, Button::Up, true, now);
+    button(&mut engine, 2, Button::QuickAccess, true, now);
+    let mut batch = vec![
+        Ok(PhysicalEvent::Button {
+            device: 3,
+            button: Button::QuickAccess,
+            pressed: true,
+        }),
+        Ok(PhysicalEvent::Resynchronized {
+            device: 2,
+            held: vec![Button::BackLeft, Button::QuickAccess],
+            axes: [0.; 6],
+        }),
+        Ok(PhysicalEvent::Button {
+            device: 3,
+            button: Button::QuickAccess,
+            pressed: false,
+        }),
+    ];
+    assert!(engine.recover_managed_pair(2, &mut batch));
+    for event in batch {
+        engine.physical(event.unwrap(), now);
+    }
+    button(&mut engine, 2, Button::QuickAccess, false, now);
+    assert!(matches!(
+        &take(&mut engine).0[..],
+        [InputEvent::QuickAccess { .. }]
+    ));
+    assert!(!engine.wants_private_gamepad());
+    button(&mut engine, 2, Button::BackLeft, false, now);
+    assert!(engine.wants_private_gamepad());
+    assert!(!engine.private_gamepad_released());
+    button(&mut engine, 1, Button::Up, false, now);
+    assert!(engine.private_gamepad_released());
+    assert!(take(&mut engine).0.is_empty());
+    button(&mut engine, 3, Button::BackLeft, true, now);
+    button(&mut engine, 3, Button::Up, true, now);
+    engine.recover_managed_pair(2, &mut vec![]);
+    assert!(matches!(
+        &take(&mut engine).0[..],
+        [InputEvent::System {
+            action: SystemAction::ToggleKeyboard,
+            ..
+        }]
     ));
 }
 
@@ -2084,4 +2333,6 @@ fn shortcut_pauses_controller_output_until_capture_or_a_bounded_timeout() {
 
 #[cfg(target_os = "linux")]
 mod native;
+#[cfg(target_os = "linux")]
+mod replay;
 mod routing;

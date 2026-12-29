@@ -1,3 +1,4 @@
+mod gestures;
 mod mapped;
 mod routing;
 use self::routing::Routing;
@@ -14,8 +15,6 @@ const NAV_REPEAT_INTERVAL: Duration = Duration::from_millis(70);
 const KEYBOARD_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 const SYSTEM_REPEAT_INTERVAL: Duration = Duration::from_millis(150);
 const DPAD_POINTER_SPEED: f32 = 1000.0;
-const DOUBLE: Duration = Duration::from_millis(230);
-const HOLD: Duration = Duration::from_millis(400);
 
 pub(crate) enum Effect {
     Event(InputEvent),
@@ -139,8 +138,8 @@ impl Buttons {
         self.0 == 0
     }
 
-    fn has_reserved(self) -> bool {
-        self.contains(Button::Home) || self.contains(Button::QuickAccess)
+    fn takes_over(self, quick_hold: bool) -> bool {
+        self.contains(Button::Home) || !quick_hold && self.contains(Button::QuickAccess)
     }
 }
 
@@ -156,7 +155,9 @@ impl FromIterator<Button> for Buttons {
 
 struct Device {
     controller: Controller,
-    quick_press: Option<SidebarPress>,
+    keyboard: bool,
+    lease: std::sync::Arc<()>,
+    quick_press: Option<gestures::QuickPress>,
     held: Buttons,
     blocked: Buttons,
     axes: [f32; 6],
@@ -244,7 +245,7 @@ pub(crate) struct Engine {
     repeat: Option<(Destination, Instant)>,
     routing: Routing,
     keyboard_token: Option<u64>,
-    keyboard_pending_until: Option<Instant>,
+    keyboard_pending_until: Option<(Instant, Controller)>,
     latest_keyboard_token: u64,
     keyboard_repeats: [Option<(Destination, Instant)>; 3],
     pub(crate) private_route: crate::worker::GamepadRoute,
@@ -253,7 +254,8 @@ pub(crate) struct Engine {
     gamepad: Option<u64>,
     gamepad_axes: [f32; 6],
     sidebar: Option<Box<SidebarTimeline>>,
-    sidebar_serial: u64,
+    pub(crate) keys: SystemKeys,
+    quick_stamp: Option<Duration>,
     source_time: Option<Instant>,
     double: bool,
     home: Option<HomePress>,
@@ -293,7 +295,8 @@ impl Default for Engine {
             gamepad: None,
             gamepad_axes: [0.0; 6],
             sidebar: None,
-            sidebar_serial: 0,
+            keys: SystemKeys::Generic,
+            quick_stamp: None,
             source_time: None,
             double: true,
             home: None,
@@ -373,13 +376,16 @@ impl Engine {
         }
     }
 
-    fn toggle_keyboard(&mut self, now: Instant) {
+    fn toggle_keyboard(&mut self, device: u64, now: Instant) {
         if self.mapped_mode() && self.keyboard_pending_until.is_some() {
             return;
         }
         if !self.keyboard_intercepting() && self.keyboard_pending_until.is_none() {
             self.reset_pad_gate();
-            self.keyboard_pending_until = Some(now + KEYBOARD_REQUEST_TIMEOUT);
+            self.keyboard_pending_until = Some((
+                now + KEYBOARD_REQUEST_TIMEOUT,
+                self.devices[&device].controller,
+            ));
         }
         self.emit_system(SystemAction::ToggleKeyboard);
     }
@@ -507,14 +513,43 @@ impl Engine {
             && self.keyboard_pending_until.is_none()
             && !self.devices.iter().any(|(&id, device)| {
                 if self.mapped_mode() {
-                    self.mapped.includes(id) && (self.observing(id) || device.held.has_reserved())
+                    self.mapped.includes(id)
+                        && (self.observing(id)
+                            || device
+                                .held
+                                .takes_over(device.keyboard && self.keys.quick_hold()))
                 } else {
                     device.controller == Controller::InputPlumber
                         && (self.observing(id)
-                            || device.fn_active
-                            || device.held.has_reserved()
-                            || self.modifier().is_some_and(|b| device.held.contains(b)))
+                            || device
+                                .held
+                                .takes_over(device.keyboard && self.keys.quick_hold())
+                            || (device.fn_active
+                                || self.modifier().is_some_and(|b| device.held.contains(b)))
+                                && !self.native_fn_continues(id))
                 }
+            })
+    }
+
+    // The verified keyboard is not an Xbox control. Its live modifier can
+    // preserve an existing lease, never authorize or resume one.
+    fn native_fn_continues(&self, id: u64) -> bool {
+        let Some([xbox, keyboard]) = self.mapped.sources else {
+            return false;
+        };
+        self.private_route.forwarding()
+            && (id == xbox || id == keyboard)
+            && self.modifier() == Some(Button::BackLeft)
+            && self.devices.get(&keyboard).is_some_and(|d| {
+                d.controller == Controller::InputPlumber
+                    && d.fn_active
+                    && d.held.contains(Button::BackLeft)
+                    && !d.blocked.contains(Button::BackLeft)
+            })
+            && self.devices.get(&xbox).is_some_and(|d| {
+                d.controller == Controller::InputPlumber
+                    && d.fn_active
+                    && !d.held.contains(Button::BackLeft)
             })
     }
 
@@ -534,8 +569,8 @@ impl Engine {
     }
 
     pub(crate) fn hold_keyboard_request(&mut self, now: Instant) {
-        if self.keyboard_pending_until.is_some() {
-            self.keyboard_pending_until = Some(now + KEYBOARD_REQUEST_TIMEOUT);
+        if let Some((until, _)) = &mut self.keyboard_pending_until {
+            *until = now + KEYBOARD_REQUEST_TIMEOUT;
         }
     }
 
@@ -1051,6 +1086,27 @@ impl Engine {
         );
         let was_moving = control_edge && self.continuous_game_output();
         match event {
+            PhysicalEvent::ReadBefore { device, stamp } => self.settle_quick(device, stamp, now),
+            PhysicalEvent::QuickEdge {
+                device,
+                at,
+                pressed,
+                stamp,
+            } => {
+                self.quick_stamp = Some(stamp);
+                self.physical(
+                    PhysicalEvent::Timed {
+                        device,
+                        at,
+                        sample: DeviceSample::Button {
+                            button: Button::QuickAccess,
+                            pressed,
+                        },
+                    },
+                    now,
+                );
+                self.quick_stamp = None;
+            }
             PhysicalEvent::Timed { device, at, sample } => {
                 self.source_time = (at <= now).then_some(at);
                 self.physical(
@@ -1112,6 +1168,8 @@ impl Engine {
                 }
                 let mut device = Device {
                     controller,
+                    keyboard: info.path == "inputplumber:keyboard",
+                    lease: std::sync::Arc::new(()),
                     quick_press: None,
                     held: held.into_iter().collect(),
                     blocked: Buttons::default(),
@@ -1142,6 +1200,21 @@ impl Engine {
                 held,
                 mut axes,
             } => {
+                // A paired resync also invalidates the other node's pending
+                // shortcut. Its eventual physical release cannot start a new one.
+                if let Some(controller) = self.devices.get(&id).map(|d| d.controller) {
+                    for peer in self
+                        .devices
+                        .values_mut()
+                        .filter(|d| d.controller == controller)
+                    {
+                        peer.quick_press = None;
+                        peer.lease = std::sync::Arc::new(());
+                        if peer.held.contains(Button::QuickAccess) {
+                            peer.blocked.insert(Button::QuickAccess);
+                        }
+                    }
+                }
                 self.cancel(|source| source.belongs(id));
                 self.cancel_contacts(|c, _| c.device == id);
                 if self.observing(id) {
@@ -1218,6 +1291,92 @@ impl Engine {
             .is_some_and(|observed| self.shares_controller(observed.device, id))
     }
 
+    pub(crate) fn managed_controller(&self, id: u64) -> bool {
+        self.devices
+            .get(&id)
+            .is_some_and(|d| d.controller == Controller::InputPlumber)
+    }
+
+    // A recovered level on one node has no ordering relative to edges on
+    // the other. Reconcile held buttons before resetting the pair, without
+    // converting those levels to fresh shortcut presses. Keep raw reports
+    // for the backend's independent release and centering barrier.
+    pub(crate) fn recover_managed_pair(
+        &mut self,
+        id: u64,
+        batch: &mut Vec<Result<PhysicalEvent, String>>,
+    ) -> bool {
+        let modifier = self.modifier();
+        let mut suspend = !self.native() || !self.mapped.includes(id) || self.private_fn_held();
+        batch.retain(|event| {
+            match event {
+                Ok(PhysicalEvent::Disconnect { device }) if self.shares_controller(id, *device) => {
+                    suspend = true;
+                }
+                Ok(PhysicalEvent::Resynchronized { device, held, .. })
+                    if self.shares_controller(id, *device) =>
+                {
+                    suspend |= modifier.is_some_and(|button| held.contains(&button));
+                }
+                Ok(event) => {
+                    // Recover the sidebar level without replaying its gesture.
+                    let (device, button, pressed) = match event {
+                        PhysicalEvent::Button {
+                            device,
+                            button,
+                            pressed,
+                        }
+                        | PhysicalEvent::Timed {
+                            device,
+                            sample: DeviceSample::Button { button, pressed },
+                            ..
+                        } => (*device, *button, *pressed),
+                        PhysicalEvent::QuickEdge {
+                            device, pressed, ..
+                        } => (*device, Button::QuickAccess, *pressed),
+                        _ => return true,
+                    };
+                    if !self.shares_controller(id, device) {
+                        return true;
+                    }
+                    suspend |= Some(button) == modifier;
+                    let peer = self.devices.get_mut(&device).expect("connected pair");
+                    if pressed {
+                        peer.held.insert(button);
+                    } else {
+                        peer.held.remove(button);
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+            true
+        });
+        self.stop_controller(id);
+        // A previous shortcut may still be waiting for rumble teardown.
+        if matches!(
+            self.keyboard_pending_until,
+            Some((_, Controller::InputPlumber))
+        ) {
+            self.keyboard_pending_until = None;
+            self.effects.retain(|effect| {
+                !matches!(
+                    effect,
+                    Effect::Event(
+                        InputEvent::System {
+                            action: SystemAction::ToggleKeyboard,
+                            ..
+                        } | InputEvent::MappedSystem {
+                            action: SystemAction::ToggleKeyboard,
+                            ..
+                        }
+                    )
+                )
+            });
+        }
+        suspend
+    }
+
     fn stop_controller(&mut self, id: u64) {
         let sources: Vec<_> = self
             .devices
@@ -1240,10 +1399,9 @@ impl Engine {
         self.motion.discard(|id, _| sources.contains(&id));
         self.scroll.discard(|id, _| sources.contains(&id));
         for id in sources {
-            block_device(
-                self.devices.get_mut(&id).expect("existing device"),
-                &self.preset,
-            );
+            let device = self.devices.get_mut(&id).expect("existing device");
+            device.lease = std::sync::Arc::new(());
+            block_device(device, &self.preset);
         }
     }
 
@@ -1296,15 +1454,24 @@ impl Engine {
                 }
                 let before = self.preset.stick_for_layer(index, was_active);
                 let after = self.preset.stick_for_layer(index, active);
-                let same_output = if before.mode == StickMode::Directions
+                if before.mode == StickMode::Directions
                     && after.mode == StickMode::Directions
+                    && before.deadzone == after.deadzone
+                    && before.hysteresis == after.hysteresis
+                    && before.invert_y == after.invert_y
                 {
-                    before.deadzone == after.deadzone
-                        && before.hysteresis == after.hysteresis
-                        && before.invert_y == after.invert_y
-                        && self.preset.directions_for_layer(index, was_active)
-                            == self.preset.directions_for_layer(index, active)
-                } else if mapped
+                    let old = self.preset.directions_for_layer(index, was_active);
+                    let new = self.preset.directions_for_layer(index, active);
+                    // Keep the physical hysteresis bits set even for disabled
+                    // directions. Only a fresh crossing can press the new action.
+                    for (dir, held) in device.stick_directions[index].iter().enumerate() {
+                        if *held && old[dir] != new[dir] {
+                            changed_sticks.push(Source::StickDirection(id, index, dir));
+                        }
+                    }
+                    continue;
+                }
+                let same_output = if mapped
                     && before.mode == StickMode::Gamepad
                     && after.mode == StickMode::Gamepad
                 {
@@ -1318,11 +1485,15 @@ impl Engine {
                 if same_output {
                     continue;
                 }
+                for (dir, held) in device.stick_directions[index].iter().enumerate() {
+                    if *held {
+                        changed_sticks.push(Source::StickDirection(id, index, dir));
+                    }
+                }
                 block_stick(device, index, before.deadzone.min(after.deadzone));
                 if mapped {
                     device.raw_axes[index * 2..index * 2 + 2].fill(0);
                 }
-                changed_sticks.push((id, index));
                 self.motion
                     .discard(|source, kind| source == id && kind == RelativeSource::Stick(index));
                 self.scroll
@@ -1330,9 +1501,7 @@ impl Engine {
             }
         }
         if !changed_sticks.is_empty() {
-            self.release(|source| {
-                matches!(source, Source::StickDirection(id, index, _) if changed_sticks.contains(&(id, index)))
-            });
+            self.release(|source| changed_sticks.contains(&source));
         }
     }
 
@@ -1388,26 +1557,11 @@ impl Engine {
         if button == Button::Home {
             self.home_button(id, pressed, now);
         } else if button == Button::QuickAccess {
-            if pressed {
-                let press = self.sidebar_press(SidebarSource::QuickAccess { device: id });
-                self.devices.get_mut(&id).expect("connected").quick_press = press;
-            } else {
-                let fn_held = self.can_route_gamepad() && self.private_fn_held();
-                if let Some(press) = self
-                    .devices
-                    .get_mut(&id)
-                    .expect("connected")
-                    .quick_press
-                    .take()
-                {
-                    self.event(InputEvent::SidebarGesture { press, fn_held });
-                } else if self.sidebar.is_none() {
-                    self.event(InputEvent::QuickAccess {
-                        generation: self.generation,
-                        fn_held,
-                    });
-                }
-            }
+            self.quick_button(id, pressed);
+        } else if pressed && button == Button::Extra && self.chassis_extra(id, owner, fn_layer) {
+            // A chassis press owns the key through release, including after a
+            // layer change. Never release a game modifier that did not start.
+            self.devices.get_mut(&id).unwrap().blocked.insert(button);
         } else if self.modifier() == Some(button)
             && owner
                 .is_some_and(|o| matches!(o.layer, InputLayer::Foreground | InputLayer::Keyboard))
@@ -1423,7 +1577,7 @@ impl Engine {
                     || self.mapped_input(id)
                     || keyboard && self.mapped.includes(id))
             {
-                self.toggle_keyboard(now);
+                self.toggle_keyboard(id, now);
             } else if owner.is_some_and(|o| o.layer != InputLayer::Foreground) {
                 // A handoff fences the modifier along with the old pad. While
                 // it remains physically down, another shortcut edge must not
@@ -1457,11 +1611,11 @@ impl Engine {
                     }
                 }
             } else if !self.native() {
-                let binding = self.preset.binding_for_layer(button, fn_layer);
-                if binding != Binding::Disabled
+                let action = BindingAction::button(&self.preset, button, fn_layer);
+                if !matches!(action, BindingAction::Disabled)
                     && (self.preset.mode != OutputMode::Gamepad || self.claim_gamepad(id))
                 {
-                    self.bind(source, binding, now);
+                    self.bind_action(source, action, now);
                 }
             }
         } else {
@@ -1469,20 +1623,14 @@ impl Engine {
         }
     }
 
-    fn sidebar_press(&mut self, source: SidebarSource) -> Option<SidebarPress> {
+    fn sidebar_press(&self, source: SidebarSource) -> Option<SidebarPress> {
         let timeline = self.sidebar.as_ref()?;
-        self.sidebar_serial = self.sidebar_serial.checked_add(1)?;
-        Some(timeline.capture(
-            self.generation,
-            self.sidebar_serial,
-            source,
-            self.source_time,
-        ))
+        Some(timeline.capture(self.generation, 0, source, self.source_time))
     }
 
     fn modifier(&self) -> Option<Button> {
         if matches!(self.target, Target::Ui { .. }) {
-            Some(Button::BackLeft)
+            Some(SystemKeys::UI_MODIFIER)
         } else if self.native() && !self.keyboard_shortcut(Button::Up, true) {
             None
         } else {
@@ -1502,7 +1650,7 @@ impl Engine {
 
     fn keyboard_shortcut(&self, button: Button, fn_layer: bool) -> bool {
         match self.target {
-            Target::Ui { .. } => fn_layer && button == Button::Up,
+            Target::Ui { .. } => fn_layer && button == SystemKeys::KEYBOARD,
             Target::Game { .. } => matches!(
                 fn_layer
                     .then(|| self.preset.fn_bindings.get(&button))
@@ -1514,10 +1662,6 @@ impl Engine {
             ),
             Target::Disabled => false,
         }
-    }
-
-    fn bind(&mut self, source: Source, binding: Binding, now: Instant) {
-        self.bind_action(source, BindingAction::from(&binding), now);
     }
 
     fn bind_action(&mut self, source: Source, action: BindingAction, now: Instant) {
@@ -1535,16 +1679,17 @@ impl Engine {
                 return;
             }
             BindingAction::System(action) => {
+                let (Source::Pad(device, _) | Source::StickDirection(device, ..)) = source else {
+                    return;
+                };
                 if action == SystemAction::ToggleKeyboard {
-                    self.toggle_keyboard(now);
+                    self.toggle_keyboard(device, now);
                 } else if matches!(self.target, Target::Game { .. })
                     && self.preset.mode.game_mappings()
                 {
-                    if action == SystemAction::Sidebar && self.sidebar.is_some() {
-                        let (Source::Pad(device, _) | Source::StickDirection(device, ..)) = source
-                        else {
-                            return;
-                        };
+                    if action == SystemAction::Screenshot {
+                        self.mapped_screenshot(source);
+                    } else if action == SystemAction::Sidebar && self.sidebar.is_some() {
                         let request = if self.mapped_mode() {
                             let Some(request) = self
                                 .private_route
@@ -1617,7 +1762,7 @@ impl Engine {
             if let Some(press) = self.home.as_mut() {
                 if press.device == id && press.phase == HomePhase::Between {
                     press.phase = HomePhase::Second;
-                    press.due = now + HOLD;
+                    press.due = now + SystemKeys::HOLD;
                 } else if let Some(device) = self.devices.get_mut(&id) {
                     device.blocked.insert(Button::Home);
                 }
@@ -1626,7 +1771,7 @@ impl Engine {
             self.home = Some(HomePress {
                 device: id,
                 phase: HomePhase::First,
-                due: now + HOLD,
+                due: now + SystemKeys::HOLD,
             });
         } else if let Some(press) = self.home.as_mut().filter(|press| press.device == id) {
             if press.phase == HomePhase::Second {
@@ -1635,7 +1780,7 @@ impl Engine {
                 self.finish_home(HomeAction::ShowHome);
             } else {
                 press.phase = HomePhase::Between;
-                press.due = now + DOUBLE;
+                press.due = now + SystemKeys::DOUBLE;
             }
         }
     }
@@ -1832,17 +1977,14 @@ impl Engine {
             for direction in 0..4 {
                 if digital[direction] && !previous[direction] {
                     let source = Source::StickDirection(id, index, direction);
-                    if mapped {
-                        self.bind_action(
-                            source,
-                            self.mapped.direction(index, direction, fn_layer),
-                            now,
-                        );
+                    let action = if mapped {
+                        self.mapped.direction(index, direction, fn_layer)
                     } else {
-                        let binding =
-                            self.preset.directions_for_layer(index, fn_layer)[direction].clone();
-                        self.bind(source, binding, now);
-                    }
+                        BindingAction::from(
+                            &self.preset.directions_for_layer(index, fn_layer)[direction],
+                        )
+                    };
+                    self.bind_action(source, action, now);
                     if self.keyboard_pending_until.is_some() {
                         break;
                     }
@@ -1904,7 +2046,10 @@ impl Engine {
     }
 
     pub fn tick_timeouts(&mut self, now: Instant) {
-        if self.keyboard_pending_until.is_some_and(|due| due <= now) {
+        if self
+            .keyboard_pending_until
+            .is_some_and(|(due, _)| due <= now)
+        {
             self.end_keyboard_request();
         }
         if self
@@ -1948,7 +2093,8 @@ impl Engine {
 
     pub fn next_tick(&self, now: Instant) -> Duration {
         let deadlines = [
-            self.keyboard_pending_until,
+            self.quick_wake(),
+            self.keyboard_pending_until.map(|(until, _)| until),
             self.home.as_ref().map(|press| press.due),
             self.repeat.map(|(_, due)| due),
             self.bottom.deadline(),

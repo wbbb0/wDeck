@@ -7,6 +7,7 @@ mod linux;
 mod preset;
 mod routing;
 mod sidebar;
+mod system_keys;
 #[cfg(test)]
 mod tests;
 #[cfg(target_os = "linux")]
@@ -19,7 +20,8 @@ pub use preset::*;
 pub use routing::*;
 use serde::{Deserialize, Serialize};
 pub use sidebar::*;
-pub use worker::{spawn, spawn_simulated, InputCommands, InputWorker};
+pub use system_keys::*;
+pub use worker::{spawn, spawn_simulated, spawn_simulated_with_keys, InputCommands, InputWorker};
 
 #[cfg(not(target_os = "linux"))]
 #[derive(Debug)]
@@ -138,6 +140,7 @@ pub struct DeviceSelector {
 
 #[derive(Clone, Debug, Default)]
 pub struct InputOptions {
+    pub system_keys: SystemKeys,
     pub devices: Vec<DeviceSelector>,
     /// Supply the main session Xwayland display explicitly. Retains its original value.
     pub display: Option<String>,
@@ -522,6 +525,7 @@ pub enum InputEvent {
         generation: u64,
         action: HomeAction,
     },
+    Screenshot(ScreenshotPress),
     SidebarGesture {
         press: SidebarPress,
         fn_held: bool,
@@ -566,6 +570,22 @@ pub enum PhysicalEvent {
         device: u64,
         at: std::time::Instant,
         sample: DeviceSample,
+    },
+    /// The calibrated Instant is for focus/banner evidence. Only subtract
+    /// raw monotonic evdev stamps to classify a chassis hold.
+    #[doc(hidden)]
+    QuickEdge {
+        device: u64,
+        at: std::time::Instant,
+        stamp: std::time::Duration,
+        pressed: bool,
+    },
+    /// Synthetic reports can supply the same exclusive keyboard read bound
+    /// as the Linux backend. This is not the time at the end of a backend wait.
+    #[doc(hidden)]
+    ReadBefore {
+        device: u64,
+        stamp: std::time::Duration,
     },
     #[doc(hidden)]
     MappedFrameStart {

@@ -8,7 +8,7 @@ pub(crate) use seat::ticket_active;
 
 use crate::{
     wake::{readable, wait, Wake},
-    worker::Backend,
+    worker::{Backend, Batch},
     *,
 };
 pub use gamepad::Gamepad;
@@ -53,6 +53,7 @@ pub(crate) struct LinuxBackend {
     seat: Option<seat::Seat>,
     observe_activity: bool,
     output: output::Output,
+    output_seat: Option<u64>,
     output_fault: Option<OutputLoss>,
     activity: Option<activity::Monitor>,
     wake: Option<Arc<Wake>>,
@@ -81,6 +82,7 @@ impl LinuxBackend {
             seat: seat::Seat::managed()?,
             observe_activity: false,
             output: output::Output::new(options.display),
+            output_seat: None,
             output_fault: None,
             activity: None,
             wake: None,
@@ -196,9 +198,9 @@ impl Backend for LinuxBackend {
         if retiring.is_some() {
             self.retiring = retiring;
         }
-        self.output.stop_native_watch();
+        let watch = self.output.stop_native_watch();
         self.record_cleanup(&result);
-        result
+        result.and(watch)
     }
 
     fn gamepad_quiet(&self) -> bool {
@@ -302,6 +304,12 @@ impl Backend for LinuxBackend {
         Ok(())
     }
 
+    fn keyboard_read_before(&self) -> Option<(u64, Duration)> {
+        self.devices.keyboard_read_before()
+    }
+    fn retire_reports(&mut self) {
+        self.devices.retire_reports();
+    }
     fn idle_tracking(&mut self, enabled: bool) {
         self.observe_activity = enabled;
         let enabled = enabled && self.authorized();
@@ -310,9 +318,9 @@ impl Backend for LinuxBackend {
         }
         self.activity = enabled.then(|| activity::Monitor::start(self.wake.clone()));
     }
-    fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>> {
+    fn poll(&mut self, now: Instant, batch: &mut Batch) {
         if !self.authorized() {
-            return Vec::new();
+            return;
         }
         let preceding_fault = self.output_fault.take();
         // Fn and other temporary captures suspend forwarding, not ownership.
@@ -323,7 +331,7 @@ impl Backend for LinuxBackend {
             .as_ref()
             .filter(|route| route.mapped.is_none())
             .map(|route| route.source.xbox);
-        let mut batch = self.devices.poll(now, native_xbox);
+        self.devices.poll(now, native_xbox, batch);
         if let Some(activity) = &self.activity {
             batch.extend(activity.events.try_iter().map(Ok));
         }
@@ -352,11 +360,16 @@ impl Backend for LinuxBackend {
         if preceding_fault.is_some() {
             self.output_fault = preceding_fault;
         }
-        batch
     }
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss> {
         self.mapped = matches!(target, Target::Game { .. }) && mode == OutputMode::MappedXbox;
-        self.output.prepare(target, mode)
+        let expected = self.active_seat_sequence();
+        self.output.prepare(target, mode)?;
+        if expected.is_some() && self.seat.as_mut().is_some_and(|s| !s.can_inject(expected)) {
+            return Err(OutputLoss::SeatUnavailable);
+        }
+        self.output_seat = expected;
+        Ok(())
     }
     fn output(&mut self, event: OutputEvent) -> Result<(), OutputLoss> {
         match event {
@@ -386,7 +399,9 @@ impl Backend for LinuxBackend {
         self.output.write_keyboard(key, pressed)
     }
     fn flush(&mut self) -> Result<(), OutputLoss> {
-        self.output.flush()?;
+        let expected = self.output_seat;
+        self.output
+            .flush_if(|| self.seat.as_mut().is_none_or(|s| s.can_inject(expected)))?;
         if let Some(route) = self.private.as_mut().filter(|route| route.active) {
             if let Some(report) = &mut route.mapped {
                 report
@@ -399,8 +414,20 @@ impl Backend for LinuxBackend {
     fn verify_focus(&self) -> Result<(), OutputLoss> {
         self.output.verify_focus()
     }
+    fn begin_output_batch(&self) {
+        self.output.begin_batch();
+    }
+    fn output_ready(&self) -> Result<(), OutputLoss> {
+        self.output.ready()
+    }
+    fn fence_owns_releases(&self) -> bool {
+        true
+    }
     fn fence(&mut self) -> Result<(), OutputLoss> {
-        let result = self.output.fence();
+        let expected = self.output_seat;
+        let result = self
+            .output
+            .retire(|| self.seat.as_mut().is_none_or(|s| s.owns_output(expected)));
         self.record_cleanup(&result);
         result
     }

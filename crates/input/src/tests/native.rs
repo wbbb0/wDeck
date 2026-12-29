@@ -90,6 +90,25 @@ fn expect(w: &InputWorker, f: impl Fn(&InputEvent) -> bool) -> InputEvent {
         }
     }
 }
+
+// Read the event stream, since a momentary release and re-press can be
+// invisible in the final EVIOCGKEY/EVIOCGABS snapshot.
+fn expect_change(monitor: &mut RawDevice, kind: u16, code: u16, value: i32) {
+    use std::os::fd::AsRawFd;
+    let mut fds = [crate::wake::readable(monitor.as_raw_fd())];
+    crate::wake::wait(&mut fds, Some(Duration::from_secs(2))).unwrap();
+    assert_ne!(
+        fds[0].revents, 0,
+        "missing Xbox change {kind}/{code}={value}"
+    );
+    let events = monitor
+        .fetch_events()
+        .unwrap()
+        .map(|event| (event.event_type().0, event.code(), event.value()))
+        .collect::<Vec<_>>();
+    assert_eq!(events, [(kind, code, value), (0, 0, 0)]);
+}
+
 #[test]
 #[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
 fn kernel_xbox_handoffs() {
@@ -238,6 +257,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         raw
     });
     let w = spawn(InputOptions {
+        system_keys: Default::default(),
         display: Some(std::env::var("DISPLAY").unwrap()),
         devices: s[..2].to_vec(),
     })
@@ -426,44 +446,103 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
                 assert!(!held(1 - i));
             }
         }
-        kb.emit(&[E::new(1, 185, 1)]).unwrap();
-        if mapped {
+        if g <= 2 {
+            let mut monitor = RawDevice::open(p[i].node()).unwrap();
+            let mut change = |xb: &mut VirtualDevice, event: E| {
+                xb.emit(&[event]).unwrap();
+                expect_change(
+                    &mut monitor,
+                    event.event_type().0,
+                    event.code(),
+                    event.value(),
+                );
+            };
+            let mut function = |down: bool| {
+                kb.emit(&[E::new(1, 185, i32::from(down))]).unwrap();
+                if mapped {
+                    let expected = if down {
+                        PadState::MappedFunctionLayer
+                    } else {
+                        PadState::Forwarding
+                    };
+                    expect(
+                        &w,
+                        |e| matches!(e, InputEvent::GamepadState { state, .. } if *state == expected),
+                    );
+                }
+            };
+            change(&mut xb, key(1));
+            change(&mut xb, E::new(3, 0, 18200));
+            change(&mut xb, E::new(3, 2, 195));
+            function(true);
+            change(&mut xb, E::new(3, 0, 19700));
+            assert!(held(i));
+            assert_eq!(read[i].get_abs_state().unwrap()[2].value, 195);
+            if g == 1 {
+                function(false);
+            }
+            change(&mut xb, key(0));
+            change(&mut xb, E::new(3, 2, 0));
+            if g == 2 {
+                function(false);
+            }
+            change(&mut xb, E::new(3, 0, 0));
+            // In this custom layout only new Fn+A presses are disabled.
+            function(true);
+            if mapped {
+                for _ in 0..48 {
+                    xb.emit(&[key(1), key(0)]).unwrap();
+                }
+                change(&mut xb, E::new(3, 0, 2000));
+            } else {
+                change(&mut xb, key(1));
+                change(&mut xb, key(0));
+            }
+            function(false);
+            change(&mut xb, E::new(3, 0, 1000));
+            change(&mut xb, E::new(3, 0, 0));
+            // Clear residual Y from the level restoration above. Suspending
+            // an off-center report legitimately emits its neutral value.
+            change(&mut xb, E::new(3, 1, 3900));
+            change(&mut xb, E::new(3, 1, 0));
+            // A held Up is never reclaimed by Fn. Its next fresh press
+            // belongs to the keyboard and must not emit a transient HAT.
+            change(&mut xb, E::new(3, 17, -1));
+            function(true);
+            change(&mut xb, E::new(3, 0, 5300));
+            change(&mut xb, E::new(3, 17, 0));
+            xb.emit(&[E::new(3, 17, -1)]).unwrap();
             expect(&w, |e| {
                 matches!(
                     e,
-                    InputEvent::GamepadState {
-                        state: PadState::MappedFunctionLayer,
+                    InputEvent::System {
+                        action: SystemAction::ToggleKeyboard,
+                        ..
+                    } | InputEvent::MappedSystem {
+                        action: SystemAction::ToggleKeyboard,
                         ..
                     }
                 )
             });
-        } else {
-            active(false);
+            expect_change(&mut monitor, 3, 0, 0);
+            send(Cmd::KeyboardCapture {
+                generation: g,
+                token: 0,
+            });
+            kb.emit(&[E::new(1, 185, 0)]).unwrap();
+            xb.emit(&[E::new(3, 17, 0), E::new(3, 0, 0)]).unwrap();
+            active(true);
+            xb.emit(&[key(1)]).unwrap();
+            expect_change(&mut monitor, 1, 304, 1);
+            xb.emit(&[key(0)]).unwrap();
+            expect_change(&mut monitor, 1, 304, 0);
         }
-        for _ in 0..48 {
-            xb.emit(&[key(1), key(0)]).unwrap();
-        }
-        xb.emit(&[key(1)]).unwrap();
-        thread::sleep(Duration::from_millis(10));
-        assert!(!held(i));
-        xb.emit(&[key(0)]).unwrap();
-        kb.emit(&[E::new(1, 185, 0)]).unwrap();
-        active(true);
         if !mapped && g == 1 {
-            // Overflow while Fn has suspended the route. Releasing Fn
+            // Overflow while Fn is held. Releasing Fn
             // must wait for the physical controls without replaying them,
             // even transiently, to the still-focused game.
             use std::os::fd::AsRawFd;
             kb.emit(&[E::new(1, 185, 1)]).unwrap();
-            expect(&w, |event| {
-                matches!(
-                    event,
-                    InputEvent::GamepadState {
-                        state: PadState::FunctionLayer,
-                        ..
-                    }
-                )
-            });
             let monitor = RawDevice::open(p[i].node()).unwrap();
             overflow(&mut xb, 1, 23111, -1);
             kb.emit(&[E::new(1, 185, 0)]).unwrap();
@@ -506,7 +585,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             xb.emit(&[mouse(0)]).unwrap();
         }
         if g == 1 && std::env::var_os("WDECK_XBOX_MEASURE").is_some() {
-            measure(|value| xb.emit(&[E::new(3, 0, value)]).unwrap());
+            super::replay::load::gamepad(&mut xb, &read[i], p[i].node());
         }
         for t in 1..=50 {
             let now = Instant::now();
@@ -726,6 +805,9 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
     expect(&w, |ev| matches!(ev, InputEvent::DeviceAdded(_)));
     focus(11, 1);
     active(true);
+    if std::env::var_os("WDECK_XBOX_MEASURE").is_some() {
+        super::replay::load::resources("after-source-replacement");
+    }
     replacement.emit(&[key(1)]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(1);
     while !held(1) {
@@ -854,61 +936,4 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         "10 handoffs, Fn, 500 axis events us mapped={mapped} p50={} p95={} p99={} max={}",
         elapsed[249], elapsed[474], elapsed[494], elapsed[499]
     );
-}
-
-// Used by the identical baseline and candidate fixtures. Linux reports
-// thread CPU runtime in nanoseconds and process CPU in clock ticks.
-fn counters() -> (u64, u64, u64) {
-    let process = fs::read_to_string("/proc/self/stat").unwrap();
-    let process: Vec<_> = process
-        .rsplit_once(')')
-        .unwrap()
-        .1
-        .split_whitespace()
-        .collect();
-    let cpu = process[11].parse::<u64>().unwrap() + process[12].parse::<u64>().unwrap();
-    let task = fs::read_dir("/proc/self/task")
-        .unwrap()
-        .flatten()
-        .find(|entry| {
-            fs::read_to_string(entry.path().join("comm"))
-                .is_ok_and(|name| name.trim() == "wdeck-input")
-        })
-        .unwrap()
-        .path();
-    let sched = fs::read_to_string(task.join("schedstat")).unwrap();
-    let runtime = sched.split_whitespace().next().unwrap().parse().unwrap();
-    let stat = fs::read_to_string(task.join("status")).unwrap();
-    let wakes = stat
-        .lines()
-        .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    (cpu, runtime, wakes)
-}
-
-fn measure(mut emit: impl FnMut(i32)) {
-    let report = |phase, start: (u64, u64, u64), end: (u64, u64, u64), elapsed: Duration| {
-        println!(
-            "input cpu phase={phase} elapsed_ms={} proc_cpu_ticks={} worker_cpu_us={} worker_voluntary={}",
-            elapsed.as_millis(), end.0 - start.0, (end.1 - start.1) / 1000, end.2 - start.2,
-        );
-    };
-    thread::sleep(Duration::from_millis(250));
-    let before = counters();
-    let started = Instant::now();
-    thread::sleep(Duration::from_secs(5));
-    report("idle", before, counters(), started.elapsed());
-    let before = counters();
-    let started = Instant::now();
-    for n in 1..=1250 {
-        emit(7000 + n % 300);
-        thread::sleep(
-            (started + Duration::from_millis(n as u64 * 4))
-                .saturating_duration_since(Instant::now()),
-        );
-    }
-    report("axis", before, counters(), started.elapsed());
 }

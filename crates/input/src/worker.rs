@@ -4,8 +4,11 @@ use crate::{
 };
 use std::{
     io,
-    sync::mpsc::{self, Receiver, Sender},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -25,6 +28,7 @@ pub struct InputWorker {
 #[derive(Clone)]
 pub struct InputCommands {
     channel: Sender<InputCommand>,
+    stopping: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     wake: Arc<crate::wake::Wake>,
 }
@@ -35,7 +39,12 @@ impl InputCommands {
         reason = "returns the original unsent command"
     )]
     pub fn send(&self, command: InputCommand) -> Result<(), mpsc::SendError<InputCommand>> {
+        let shutdown = matches!(command, InputCommand::Shutdown);
         self.channel.send(command)?;
+        if shutdown {
+            // An exit is a cancellation barrier, not another queued route.
+            self.stopping.store(true, Ordering::Release);
+        }
         #[cfg(target_os = "linux")]
         self.wake.notify();
         Ok(())
@@ -55,7 +64,8 @@ impl InputWorker {
 pub fn spawn(options: InputOptions) -> io::Result<InputWorker> {
     #[cfg(target_os = "linux")]
     {
-        start(crate::linux::LinuxBackend::new(options)?)
+        let keys = options.system_keys;
+        start_with_keys(crate::linux::LinuxBackend::new(options)?, keys)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -69,13 +79,35 @@ pub fn spawn(options: InputOptions) -> io::Result<InputWorker> {
 
 pub fn spawn_simulated() -> io::Result<(InputWorker, Sender<PhysicalEvent>, Receiver<OutputEvent>)>
 {
+    spawn_simulated_with_keys(SystemKeys::Generic)
+}
+
+pub fn spawn_simulated_with_keys(
+    keys: SystemKeys,
+) -> io::Result<(InputWorker, Sender<PhysicalEvent>, Receiver<OutputEvent>)> {
     let (physical_tx, physical_rx) = mpsc::channel();
     let (output_tx, output_rx) = mpsc::channel();
-    let worker = start(FakeBackend {
-        physical: physical_rx,
-        output: output_tx,
-    })?;
+    let worker = start_with_keys(
+        FakeBackend {
+            physical: physical_rx,
+            output: output_tx,
+        },
+        keys,
+    )?;
     Ok((worker, physical_tx, output_rx))
+}
+
+pub(crate) type Batch = Vec<Result<PhysicalEvent, String>>;
+
+// Retain at most one simulated poll's worth of scratch space between reads.
+// This is a storage limit only. Never shorten a live batch or pending report.
+const RETAINED_EVENTS: usize = 512;
+
+fn release_peak<T>(buffer: &mut Vec<T>) {
+    debug_assert!(buffer.is_empty());
+    if buffer.capacity() > RETAINED_EVENTS {
+        *buffer = Vec::new();
+    }
 }
 
 pub(crate) trait Backend: Send + 'static {
@@ -138,8 +170,13 @@ pub(crate) trait Backend: Send + 'static {
     ) -> Result<(), OutputLoss> {
         Ok(())
     }
+    fn keyboard_read_before(&self) -> Option<(u64, Duration)> {
+        None
+    }
+    fn retire_reports(&mut self) {}
     fn idle_tracking(&mut self, _enabled: bool) {}
-    fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>>;
+    /// Append to an empty worker-owned batch. Partial reports stay in the backend.
+    fn poll(&mut self, now: Instant, batch: &mut Batch);
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss>;
     fn output(&mut self, event: OutputEvent) -> Result<(), OutputLoss>;
     fn keyboard_output(&mut self, key: Key, pressed: bool) -> Result<(), OutputLoss> {
@@ -150,6 +187,14 @@ pub(crate) trait Backend: Send + 'static {
     }
     fn verify_focus(&self) -> Result<(), OutputLoss> {
         Ok(())
+    }
+    fn begin_output_batch(&self) {}
+    fn output_ready(&self) -> Result<(), OutputLoss> {
+        Ok(())
+    }
+    // Linux remembers the actual injected codes, including uncertain presses.
+    fn fence_owns_releases(&self) -> bool {
+        false
     }
     fn fence(&mut self) -> Result<(), OutputLoss> {
         Ok(())
@@ -179,8 +224,8 @@ struct FakeBackend {
 }
 
 impl Backend for FakeBackend {
-    fn poll(&mut self, _: Instant) -> Vec<Result<PhysicalEvent, String>> {
-        self.physical.try_iter().take(512).map(Ok).collect()
+    fn poll(&mut self, _: Instant, batch: &mut Batch) {
+        batch.extend(self.physical.try_iter().take(512).map(Ok));
     }
     fn prepare(&mut self, _: Target, _: OutputMode) -> Result<(), OutputLoss> {
         Ok(())
@@ -192,14 +237,21 @@ impl Backend for FakeBackend {
     }
 }
 
-fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
+#[cfg(test)]
+pub(crate) fn start(backend: impl Backend) -> io::Result<InputWorker> {
+    start_with_keys(backend, SystemKeys::Generic)
+}
+
+fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<InputWorker> {
     let (channel, command_rx) = mpsc::channel();
+    let stopping = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "linux")]
     let wake = Arc::new(crate::wake::Wake::new()?);
     #[cfg(target_os = "linux")]
     backend.set_wake(wake.clone());
     let commands = InputCommands {
         channel,
+        stopping: stopping.clone(),
         #[cfg(target_os = "linux")]
         wake: wake.clone(),
     };
@@ -208,24 +260,28 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
         .name("wdeck-input".into())
         .spawn(move || {
             let mut engine = Engine::default();
+            engine.keys = keys;
             let mut next_command = None;
             let mut mapped_frame = Vec::new();
+            let mut batch = Batch::new();
             let mut next_keyboard_focus_check = Instant::now();
-            'input: loop {
+            'input: while !stopping.load(Ordering::Acquire) {
                 #[cfg(target_os = "linux")]
                 wake.clear();
                 let now = Instant::now();
+                backend.begin_output_batch();
                 refresh_seat(&mut engine, &mut backend, &event_tx, now);
                 let mut command_count = 0;
-                let mut stop = false;
                 for _ in 0..128 {
+                    if stopping.load(Ordering::Acquire) {
+                        break 'input;
+                    }
                     let command = match next_command
                         .take()
                         .map_or_else(|| command_rx.try_recv(), Ok)
                     {
                         Ok(InputCommand::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
-                            stop = true;
-                            break;
+                            break 'input;
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Ok(command) => command,
@@ -234,15 +290,18 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                     handle(&mut engine, &mut backend, &event_tx, command, now);
                     command_count += 1;
                 }
-                if stop {
+                if stopping.load(Ordering::Acquire) {
                     break;
                 }
-                let batch = backend.poll(now);
+                backend.begin_output_batch();
+                let read_started = Instant::now();
+                backend.poll(now, &mut batch);
                 // A device edge can arrive during poll. Validate against the
                 // end of this read, never against the preceding wakeup.
                 let now = Instant::now();
                 if refresh_seat(&mut engine, &mut backend, &event_tx, now) {
                     // Discard the entire old batch, including partial mapped reports.
+                    batch.clear();
                     mapped_frame.clear();
                     continue;
                 }
@@ -255,16 +314,34 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         output_fault = Some(cleanup);
                     }
                 }
-                let retired: std::collections::BTreeSet<_> = batch
-                    .iter()
-                    .filter_map(|event| {
-                        if let Ok(PhysicalEvent::Disconnect { device }) = event {
-                            Some(*device)
-                        } else {
-                            None
+                let mut retired = std::collections::BTreeSet::new();
+                let mut lost_pair = None;
+                for event in &batch {
+                    let device = match event {
+                        Ok(PhysicalEvent::Disconnect { device }) => {
+                            retired.insert(*device);
+                            *device
                         }
-                    })
-                    .collect();
+                        Ok(PhysicalEvent::Resynchronized { device, .. }) => *device,
+                        _ => continue,
+                    };
+                    if engine.managed_controller(device) {
+                        lost_pair = Some(device);
+                    }
+                }
+                if let Some(device) = lost_pair {
+                    if engine.recover_managed_pair(device, &mut batch)
+                        && engine.private_route.wanted
+                        && output_fault.is_none()
+                    {
+                        // Suspend before the first recovered raw level. Only
+                        // the end of the batch may authorize a fresh start.
+                        engine.set_mapped_active(false);
+                        if let Err(error) = backend.update_gamepad(false, false, now) {
+                            output_fault = Some(error);
+                        }
+                    }
+                }
                 for &device in &retired {
                     engine.physical(PhysicalEvent::Disconnect { device }, now);
                 }
@@ -275,7 +352,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                 }
                 engine.tick_timeouts(now);
                 let mut frame_device = None;
-                for event in batch {
+                for event in batch.drain(..) {
                     // A large burst can span a login transition. Each mapped
                     // report is atomic, and native reports can emit directly.
                     if matches!(
@@ -293,6 +370,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                             if retired.contains(&info.id) => {}
                         Ok(
                             PhysicalEvent::Timed { device, .. }
+                            | PhysicalEvent::QuickEdge { device, .. }
                             | PhysicalEvent::Button { device, .. }
                             | PhysicalEvent::Axis { device, .. }
                             | PhysicalEvent::NativeControl { device, .. }
@@ -324,6 +402,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         }
                         Ok(
                             event @ (PhysicalEvent::Timed { .. }
+                            | PhysicalEvent::QuickEdge { .. }
                             | PhysicalEvent::Button { .. }
                             | PhysicalEvent::Axis { .. }),
                         ) if frame_device.is_some() => {
@@ -361,9 +440,14 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         }
                     }
                 }
+                release_peak(&mut batch);
+                mapped_frame.clear();
+                release_peak(&mut mapped_frame);
                 if refresh_seat(&mut engine, &mut backend, &event_tx, now) {
-                    mapped_frame.clear();
                     continue;
+                }
+                if let Some((id, before)) = backend.keyboard_read_before() {
+                    engine.settle_quick(id, before, read_started);
                 }
                 engine.tick_game_output(now);
                 engine.repeat_navigation(now);
@@ -394,10 +478,15 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            engine.close_gate();
-            let _ = backend.close_gamepad();
-            let _ = drain(&mut engine, &mut backend, &event_tx);
-            let _ = backend.fence();
+            backend.begin_output_batch();
+            if let Err(reason) = retire_output(&mut engine, &mut backend, &event_tx) {
+                // The session may already have stopped consuming events.
+                eprintln!("wDeck input: output neutralization incomplete at shutdown");
+                let _ = event_tx.send(InputEvent::OutputLost {
+                    generation: engine.generation,
+                    reason,
+                });
+            }
         })?;
     Ok(InputWorker {
         commands,
@@ -412,6 +501,12 @@ pub(crate) struct GamepadRoute {
     pub(crate) request: Option<u64>,
     wanted: bool,
     acknowledged: Option<PadState>,
+}
+
+impl GamepadRoute {
+    pub(crate) fn forwarding(&self) -> bool {
+        self.wanted && self.acknowledged.is_some_and(PadState::forwarding)
+    }
 }
 
 fn sync_gamepad(
@@ -560,6 +655,7 @@ fn handle(
     command: InputCommand,
     now: Instant,
 ) {
+    backend.begin_output_batch();
     let result = match command {
         InputCommand::RoutedKey { .. }
         | InputCommand::Contact { .. }
@@ -622,6 +718,7 @@ fn handle(
             keyboard_capture,
             ..
         } if engine.pending && generation == engine.generation => {
+            backend.retire_reports();
             let confirmed = preset
                 .validate()
                 .map_err(|error| error.to_string().into())
@@ -651,6 +748,7 @@ fn handle(
                 return;
             }
             let target = engine.target;
+            backend.retire_reports();
             engine.close_gate();
             sync_gamepad(engine, backend, now, false)
                 .and_then(|()| drain(engine, backend, events))
@@ -723,6 +821,14 @@ fn handle(
             Ok(())
         }
         other => {
+            if matches!(
+                other,
+                InputCommand::SetMainAwake(_)
+                    | InputCommand::StartObservation { .. }
+                    | InputCommand::StopObservation(_)
+            ) {
+                backend.retire_reports();
+            }
             engine.configure(other, now);
             Ok(())
         }
@@ -771,10 +877,30 @@ fn drain(
             Effect::Output(_) | Effect::KeyboardOutput { .. } => (),
         }
     }
+    release_peak(&mut engine.effects);
     if wrote && result.is_ok() {
         result = backend.flush();
     }
-    outgoing.retain(|event| {
+    if result.is_ok()
+        && outgoing.iter().any(|e| {
+            matches!(
+                e,
+                InputEvent::Stopped { .. }
+                    | InputEvent::FocusReady { .. }
+                    | InputEvent::RoutesReady { .. }
+                    | InputEvent::KeyboardCaptureReady { .. }
+            )
+        })
+    {
+        result = backend.output_ready();
+    }
+    outgoing.retain_mut(|event| {
+        if let InputEvent::SidebarGesture { press, .. } = event {
+            return engine.sidebar_current(press) && backend.seat_active();
+        }
+        if let InputEvent::Screenshot(press) = event {
+            return engine.screenshot_current(press) && backend.seat_active();
+        }
         let generation = match event {
             InputEvent::Stopped { generation }
             | InputEvent::RoutesReady { generation, .. }
@@ -826,6 +952,7 @@ fn drain(
                     | InputEvent::BottomEditorContact { .. }
                     | InputEvent::BottomEditorKey { .. }
                     | InputEvent::System { .. }
+                    | InputEvent::Screenshot(_)
                     | InputEvent::SidebarGesture {
                         press: SidebarPress {
                             source: SidebarSource::Mapping { .. },
@@ -870,6 +997,24 @@ fn drain(
                     | InputEvent::MainGate { .. }
             )
         {
+            if let Some(gesture) = match &mut event {
+                InputEvent::SidebarGesture { press, .. } => Some(&mut press.gesture),
+                InputEvent::Screenshot(press) => Some(&mut press.gesture),
+                _ => None,
+            } {
+                // One sequence for worker terminals, independent of X. Issued
+                // after verification in actual send order, never on key down.
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                if *gesture == 0 {
+                    let Ok(serial) =
+                        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    else {
+                        continue;
+                    };
+                    *gesture = serial;
+                }
+            }
             let _ = events.send(event);
         }
     }
@@ -882,6 +1027,20 @@ fn fault(
     events: &Sender<InputEvent>,
     reason: OutputLoss,
 ) -> bool {
+    let cleanup = retire_output(engine, backend, events);
+    let clean = cleanup.is_ok();
+    let _ = events.send(InputEvent::OutputLost {
+        generation: engine.generation,
+        reason: cleanup.err().unwrap_or(reason),
+    });
+    clean
+}
+
+fn retire_output(
+    engine: &mut Engine,
+    backend: &mut impl Backend,
+    events: &Sender<InputEvent>,
+) -> Result<(), OutputLoss> {
     engine.close_gate();
     engine.pending = false;
     // These actions may have been queued before the route failed.
@@ -903,6 +1062,7 @@ fn fault(
                 | InputEvent::Home { .. }
                 | InputEvent::QuickAccess { .. }
                 | InputEvent::SidebarGesture { .. }
+                | InputEvent::Screenshot(_)
                 | InputEvent::BottomEditorContact { .. }
                 | InputEvent::BottomEditorKey { .. }
                 | InputEvent::System { .. }
@@ -914,6 +1074,7 @@ fn fault(
                 | InputEvent::Stopped { .. }
                 | InputEvent::FocusReady { .. }
         ),
+        Effect::Output(_) | Effect::KeyboardOutput { .. } if backend.fence_owns_releases() => false,
         Effect::Output(OutputEvent::Button(_, false)) => true,
         Effect::Output(OutputEvent::Axis(_, center)) => *center == 0.0,
         Effect::Output(OutputEvent::RawAxis(_, center)) => *center == 0,
@@ -924,25 +1085,215 @@ fn fault(
     // Try to neutralize the previously owned output before closing the lease.
     let neutralize = drain(engine, backend, events);
     let fence = backend.fence();
-    let neutralized = neutralize
-        .as_ref()
-        .err()
-        .is_none_or(|error| error.target_invalid());
-    let clean = gamepad.is_ok() && fence.is_ok() && neutralized;
-    let reason = [gamepad, fence, neutralize]
-        .into_iter()
-        .find_map(|result| result.err().filter(|error| !error.target_invalid()))
-        .unwrap_or(reason);
-    let _ = events.send(InputEvent::OutputLost {
-        generation: engine.generation,
-        reason,
-    });
-    clean
+    // A stale target is harmless only after the actual fence succeeded.
+    gamepad.and(fence).and(match neutralize {
+        Err(error) if error.target_invalid() => Ok(()),
+        other => other,
+    })
 }
 
 #[cfg(test)]
 mod fault_tests {
     use super::*;
+
+    #[test]
+    fn terminal_order_follows_completion_and_replay_keeps_the_number() {
+        use crate::tests::gestures::*;
+        let now = Instant::now();
+        for us in [399_999, 400_000] {
+            let mut engine = handheld(now, Target::Ui { window: 1 }, Preset::desktop());
+            engine.keys = SystemKeys::PocketDs;
+            let (tx, rx) = mpsc::channel();
+            let mut backend = FailingOutput::default();
+            quick(&mut engine, true, 0, now, now);
+            timed(&mut engine, 2, Button::Extra, true, now);
+            timed(&mut engine, 2, Button::Extra, false, now);
+            drain(&mut engine, &mut backend, &tx).unwrap();
+            let first = rx.try_recv().unwrap();
+            let InputEvent::Screenshot(first_press) = &first else {
+                panic!()
+            };
+            assert_eq!(
+                first_press.control,
+                ScreenshotControl::Button(Button::Extra)
+            );
+            let released = now + Duration::from_micros(us);
+            quick(&mut engine, false, us, released, released);
+            engine.event(first.clone());
+            drain(&mut engine, &mut backend, &tx).unwrap();
+            let second = rx.try_recv().unwrap();
+            let second_id = match second {
+                InputEvent::Screenshot(press) if us == 400_000 => press.gesture,
+                InputEvent::SidebarGesture { press, .. } if us < 400_000 => press.gesture,
+                other => panic!("{other:?}"),
+            };
+            assert!(first_press.gesture > 0 && second_id > first_press.gesture);
+            assert_eq!(rx.try_recv().unwrap(), first);
+            assert!(rx.try_recv().is_err());
+            engine.physical(PhysicalEvent::Disconnect { device: 1 }, now);
+            assert!(!first_press.current());
+        }
+    }
+
+    #[test]
+    fn screenshot_delivery_checks_focus_and_never_replays_failed_reports() {
+        use crate::tests::gestures::*;
+        for mapped in [false, true] {
+            for first_delivered in [false, true] {
+                let mut preset = if mapped {
+                    Preset::mapped_xbox()
+                } else {
+                    Preset::desktop()
+                };
+                preset.bindings.insert(
+                    Button::South,
+                    Binding::System {
+                        action: SystemAction::Screenshot,
+                    },
+                );
+                let now = Instant::now();
+                let mut engine = handheld(now, Target::Game { window: 2 }, preset);
+                engine.set_mapped_sources(Some([1, 2]));
+                engine.private_route.request = Some(7);
+                engine.set_mapped_active(true);
+                let (tx, rx) = mpsc::channel();
+                let mut backend = FailingOutput::default();
+                for succeed in [first_delivered, false] {
+                    timed(&mut engine, 1, Button::South, true, now);
+                    timed(&mut engine, 1, Button::South, false, now);
+                    backend.reject_verify = !succeed;
+                    let result = drain(&mut engine, &mut backend, &tx);
+                    if !succeed {
+                        fault(&mut engine, &mut backend, &tx, result.unwrap_err());
+                        break;
+                    }
+                    result.unwrap();
+                }
+                let shots: Vec<_> = rx
+                    .try_iter()
+                    .filter_map(|event| match event {
+                        InputEvent::Screenshot(press) => Some(press.source),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(shots.len(), usize::from(first_delivered));
+                if first_delivered {
+                    assert_eq!(
+                        shots[0],
+                        if mapped {
+                            ScreenshotSource::Mapped { request: 7 }
+                        } else {
+                            ScreenshotSource::Layout
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mapped_keyboard_revoke_discards_mappings_but_not_chassis_terminals() {
+        use crate::tests::gestures::*;
+        let now = Instant::now();
+        let mut preset = Preset::mapped_xbox();
+        preset.bindings.insert(
+            Button::South,
+            Binding::System {
+                action: SystemAction::Screenshot,
+            },
+        );
+        preset.bindings.insert(
+            Button::East,
+            Binding::System {
+                action: SystemAction::ToggleKeyboard,
+            },
+        );
+        let mut engine = handheld(now, Target::Game { window: 2 }, preset);
+        engine.keys = SystemKeys::PocketDs;
+        engine.set_mapped_sources(Some([1, 2]));
+        engine.private_route.request = Some(5);
+        engine.private_route.wanted = true;
+        engine.private_route.acknowledged = Some(PadState::Forwarding);
+        engine.set_mapped_active(true);
+        timed(&mut engine, 2, Button::Extra, true, now);
+        timed(&mut engine, 1, Button::South, true, now);
+        timed(&mut engine, 1, Button::East, true, now);
+        engine.revoke_mapped(true);
+        let (tx, rx) = mpsc::channel();
+        drain(&mut engine, &mut FailingOutput::default(), &tx).unwrap();
+        assert!(matches!(
+            rx.try_iter().collect::<Vec<_>>().as_slice(),
+            [
+                InputEvent::Screenshot(ScreenshotPress {
+                    source: ScreenshotSource::Chassis,
+                    ..
+                }),
+                InputEvent::MappedSystem {
+                    action: SystemAction::ToggleKeyboard,
+                    ..
+                }
+            ]
+        ));
+    }
+
+    #[test]
+    fn reused_batch_discards_revoked_events_and_releases_peak_storage() {
+        struct Polls {
+            round: usize,
+            revoke: bool,
+        }
+        impl Backend for Polls {
+            fn seat_revoked(&mut self, _: Instant) -> bool {
+                std::mem::take(&mut self.revoke)
+            }
+            fn poll(&mut self, _: Instant, batch: &mut Batch) {
+                assert!(batch.is_empty());
+                self.round += 1;
+                match self.round {
+                    1 => {
+                        batch.push(Err("retired".into()));
+                        self.revoke = true;
+                    }
+                    2 => {
+                        assert!(batch.capacity() > 0);
+                        batch.extend((0..=RETAINED_EVENTS).map(|i| Err(i.to_string())));
+                    }
+                    3 => {
+                        assert!(batch.capacity() <= RETAINED_EVENTS);
+                        batch.push(Err("done".into()));
+                    }
+                    _ => (),
+                }
+            }
+            fn prepare(&mut self, _: Target, _: OutputMode) -> Result<(), OutputLoss> {
+                unreachable!()
+            }
+            fn output(&mut self, _: OutputEvent) -> Result<(), OutputLoss> {
+                unreachable!()
+            }
+        }
+        let w = start(Polls {
+            round: 0,
+            revoke: false,
+        })
+        .unwrap();
+        let read = || w.events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(read(), InputEvent::OutputLost { .. }));
+        for message in (0..=RETAINED_EVENTS)
+            .map(|i| i.to_string())
+            .chain(["done".into()])
+        {
+            assert_eq!(
+                read(),
+                InputEvent::Error {
+                    kind: InputErrorKind::Device,
+                    message
+                }
+            );
+        }
+        w.send(InputCommand::Shutdown).unwrap();
+        w.thread.join().unwrap();
+    }
 
     #[test]
     fn losing_output_discards_queued_shortcuts() {
@@ -1110,9 +1461,7 @@ mod fault_tests {
     }
 
     impl Backend for FailingOutput {
-        fn poll(&mut self, _: Instant) -> Vec<Result<PhysicalEvent, String>> {
-            Vec::new()
-        }
+        fn poll(&mut self, _: Instant, _: &mut Batch) {}
 
         fn seat_authorized(&self) -> bool {
             !self.seat_blocked

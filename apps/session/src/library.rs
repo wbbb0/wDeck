@@ -241,6 +241,18 @@ impl Core {
                 .map(|game| (game.id.clone(), game.state)),
         );
         self.sync_game_menu_run(menu_running);
+        let (apps, blurred_apps) = self.home_applications();
+        self.ui.emit(
+            Role::Home,
+            Event::Library {
+                games,
+                apps,
+                blurred_apps,
+            },
+        );
+    }
+
+    fn home_applications(&self) -> (Vec<Application>, Vec<String>) {
         let mut apps: Vec<_> = self
             .apps
             .iter()
@@ -256,15 +268,23 @@ impl Core {
         apps.sort_by_key(|a| !a.pinned);
         let mut blurred_apps: Vec<_> = self.blurred_apps.iter().cloned().collect();
         blurred_apps.sort_unstable();
-        self.ui.emit(
-            Role::Home,
-            Event::Library {
-                games,
-                apps,
-                blurred_apps,
-            },
-        );
+        (apps, blurred_apps)
     }
+
+    pub(super) fn emit_applications(&self) {
+        let (apps, blurred_apps) = self.home_applications();
+        self.ui
+            .emit(Role::Home, Event::Applications { apps, blurred_apps });
+    }
+
+    fn refresh_non_game_run(&mut self, id: &str) {
+        if id.starts_with("app:") {
+            self.emit_applications();
+        } else {
+            self.library();
+        }
+    }
+
     fn home_run(&self, id: &str) -> GameState {
         let starting = self.monitor.game_launches.contains_key(id);
         GameState {
@@ -333,7 +353,7 @@ impl Core {
         }
         db::set(&self.db, "blurred_apps", &next)?;
         self.blurred_apps = next;
-        self.library();
+        self.emit_applications();
         self.cards();
         Ok(())
     }
@@ -874,7 +894,7 @@ impl Core {
         let shown = if self.monitor.game_launches.contains_key(id) {
             self.wait_for_game(id)?
         } else {
-            self.library();
+            self.refresh_non_game_run(id);
             self.show_launch_card(id, None)
         };
         self.cards();
@@ -960,7 +980,7 @@ impl Core {
                 self.pins.insert(id.into());
             }
             db::set(&self.db, "pins", &self.pins)?;
-            self.library();
+            self.emit_applications();
             Ok(())
         } else {
             self.launch(
@@ -1583,15 +1603,20 @@ impl Core {
         }
         self.base_closed(id)?;
         if self.tasks.install(id).is_none() {
-            self.library();
+            self.refresh_non_game_run(id);
         }
         self.cards();
         Ok(())
     }
-    fn register_desktop_run(&mut self, task: String, run: crate::switch_tasks::DesktopRun) {
+    fn register_desktop_run(&mut self, task: String, run: crate::switch_tasks::DesktopRun) -> bool {
         self.tasks.bind(&task, None);
-        self.tasks.groups.insert(task.clone(), run.members.clone());
+        let started = self
+            .tasks
+            .groups
+            .insert(task.clone(), run.members.clone())
+            .is_none();
         self.tasks.desktop_runs.insert(task, run);
+        started
     }
 
     pub(super) fn runtime(&mut self, event: Update) -> Result<()> {
@@ -1768,7 +1793,9 @@ impl Core {
             }
             Update::DesktopRun { task, run } => {
                 if let Some(run) = run {
-                    self.register_desktop_run(task, run);
+                    if self.register_desktop_run(task, run) {
+                        self.emit_applications();
+                    }
                 } else {
                     self.tasks.desktop_runs.remove(&task);
                     if let Some(group) = self.tasks.groups.get_mut(&task) {
@@ -1779,8 +1806,12 @@ impl Core {
                 self.cards();
             }
             Update::DesktopsRestored(apps) => {
+                let mut started = false;
                 for run in apps {
-                    self.register_desktop_run(format!("app:{}", run.desktop_id), run);
+                    started |= self.register_desktop_run(format!("app:{}", run.desktop_id), run);
+                }
+                if started {
+                    self.emit_applications();
                 }
                 self.mark_switch_desktops_restored()?;
                 self.cards();
@@ -2116,6 +2147,69 @@ impl Core {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn frame_actor_desktop_changes_do_not_rebuild_the_game_library() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (signals, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(pages::fixture_paths(temp.path())?, false, signals, updates)?;
+        pages::present_actor(&mut core, Role::Home)?;
+        // Capture the request without starting a desktop program.
+        let (tx, requests) = bounded(8);
+        core.run.requests = tx;
+        let start = core.ui.content(Role::Home).unwrap();
+        // A full rebuild would replace this synthetic import projection.
+        core.monitor
+            .home_imports
+            .insert("pending".into(), Game::default());
+        let entries = ["first", "second"].map(|id| wdeck_browse::DesktopApp {
+            id: id.into(),
+            title: id.into(),
+            icon: String::new(),
+            comment: String::new(),
+            path: Default::default(),
+        });
+        core.work(workers::Update::Applications(entries.into()))?;
+        core.application("second", true)?;
+        core.set_preview_blur("second", true)?;
+        let (apps, blurred) = core.home_applications();
+        assert_eq!(apps[0].id, "second");
+        assert!(apps[0].pinned && !apps[0].running && !apps[1].pinned);
+        assert_eq!(blurred, ["second"]);
+        assert_eq!(core.ui.content(Role::Home), Some(start + 3));
+
+        core.application("second", false)?;
+        assert!(matches!(requests.try_recv(), Ok(Start::Desktop(app, _)) if app.id == "second"));
+        assert!(core.home_applications().0[0].running);
+        let launched = core.ui.content(Role::Home).unwrap();
+        assert_eq!(launched, start + 4);
+        let run = crate::switch_tasks::DesktopRun {
+            desktop_id: "second".into(),
+            token: uuid::Uuid::new_v4(),
+            members: vec![],
+        };
+        core.runtime(Update::DesktopRun {
+            task: "app:second".into(),
+            run: Some(run.clone()),
+        })?;
+        assert_eq!(core.ui.content(Role::Home), Some(launched));
+        core.launch_focused("app:second");
+        core.runtime(Update::Finished("app:second".into()))?;
+        assert!(!core.home_applications().0[0].running);
+        assert_eq!(core.ui.content(Role::Home), Some(launched + 1));
+        core.runtime(Update::DesktopsRestored(vec![run]))?;
+        assert!(core.home_applications().0[0].running);
+        assert_eq!(core.ui.content(Role::Home), Some(launched + 2));
+        assert!(core.monitor.home_imports.contains_key("pending"));
+        core.library();
+        assert!(!core.monitor.home_imports.contains_key("pending"));
+        assert_eq!(core.ui.content(Role::Home), Some(launched + 3));
+        Ok(())
+    }
+
     fn target(window: u32) -> focus::Target {
         focus::Target {
             task: "sample".into(),

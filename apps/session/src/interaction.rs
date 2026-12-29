@@ -675,7 +675,7 @@ impl Core {
             }
             Update::Applications(apps) => {
                 self.apps = apps;
-                self.library();
+                self.emit_applications();
             }
             Update::Local(status) => {
                 if self.monitor.entered_low_battery(&status.power) {

@@ -132,6 +132,7 @@ impl Fixture {
         db::save(&db, &record)?;
         let prefix = record.roots(&paths).prefix.unwrap();
         fs::create_dir_all(&prefix)?;
+        fs::set_permissions(prefix.parent().unwrap(), fs::Permissions::from_mode(0o700))?;
         fs::write(prefix.join("settings"), b"prefix settings")?;
         let scope = Scope {
             protected: vec![paths.data.clone()],
@@ -257,6 +258,66 @@ fn covering_a_confirmation_revokes_it_even_if_the_user_returns_before_completion
     assert!(state.worker.is_none());
     assert!(!state.blocks(f.record.install.id));
     f.remains()
+}
+
+#[test]
+fn changing_entry_cannot_invalidate_a_registered_save_directory() -> Result<()> {
+    let fixture = Fixture::new(true)?;
+    let record = &fixture.record;
+    let roots = record.roots(&fixture.paths);
+    fs::write(roots.game.join("save/slot.sav"), b"progress")?;
+    let store = SaveStore::open(&fixture.paths.saves)?;
+    let lock = store.lock_for(record.install.id, &roots, record.install.origin.as_ref())?;
+    let data = store
+        .player(&lock, &roots)?
+        .prepare(&Cancellation::default())?;
+    let slot = data
+        .binds
+        .iter()
+        .find(|b| b.target == roots.game.join("save"))
+        .unwrap()
+        .source
+        .join("slot.sav");
+    drop(lock);
+    let exe = roots.game.join("save/play.exe");
+    fs::write(&exe, pe(0x8664, 2))?;
+    let change = fixture.change(Kind::Entry, exe)?;
+    assert_eq!(
+        fixture.verify(&change).err().unwrap().to_string(),
+        INVALID_SAVES
+    );
+    fixture.remains()?;
+    assert_eq!(fs::read(slot)?, b"progress");
+    Ok(())
+}
+
+#[test]
+fn relocation_and_entry_check_loose_siblings_before_commit() -> Result<()> {
+    let fixture = Fixture::new(true)?;
+    let game = &fixture.record.install.root;
+    fs::write(game.join("Save01.dat"), b"progress")?;
+    let change = fixture.change(Kind::Entry, game.join("bin/game.exe"))?;
+    let proof = fixture.verify(&change)?;
+    std::os::unix::fs::symlink("bin/game.exe", game.join("later"))?;
+    assert!(fixture.commit(&change, proof.evidence, proof).is_err());
+    fixture.remains()?;
+    assert_eq!(
+        fixture.verify(&change).err().unwrap().to_string(),
+        INVALID_PROJECTION
+    );
+    let relocated = fixture.paths.home.join("moved");
+    fs::rename(game, &relocated)?;
+    let change = fixture.change(Kind::Relocate, relocated.clone())?;
+    assert_eq!(
+        fixture.verify(&change).err().unwrap().to_string(),
+        INVALID_PROJECTION
+    );
+    fixture.remains()?;
+    fs::remove_file(relocated.join("later"))?;
+    let proof = fixture.verify(&change)?;
+    fixture.commit(&change, proof.evidence, proof)?;
+    assert_eq!(fs::read(relocated.join("Save01.dat"))?, b"progress");
+    Ok(())
 }
 
 #[test]

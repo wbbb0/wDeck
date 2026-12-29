@@ -3,7 +3,7 @@ mod migration;
 use anyhow::{ensure, Context, Result};
 pub(super) use detached::{
     detached, detached_get, directory_registration, fresh_imports, pristine, reattach,
-    verify_exclusive,
+    reattached_record, verify_exclusive,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};

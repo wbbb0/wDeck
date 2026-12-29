@@ -100,41 +100,27 @@ pub(super) fn verify_attachment(
             .is_seed_only(&Default::default())?,
         "新安装已有独立存档或自定义位置"
     );
-    let mut prospective = old.clone();
-    prospective.install.root = i.root.clone();
-    prospective.install.entry = i.entry.clone();
+    let prospective = db::reattached_record(old, new)?;
     let retained = prospective.roots(paths);
     let original =
         store.lock_for_attachment(old.install.id, &retained, origin, &mut replacement)?;
-    let preview = store
-        .player(&original, &retained)?
-        .preview_attachment(&Default::default())?;
     let prefix = paths.prefixes.join(new.id());
     let archive = paths.saves.join(new.id());
     let entry = i.root.join(i.relative_entry()?);
     let cwd = repair::working_path(&old.options.working_dir, i.relative_entry()?)?;
-    let working = if cwd.as_os_str().is_empty() {
-        i.root.clone()
-    } else {
-        i.root.join(&cwd)
-    };
     let player = archive.join("player");
 
-    let mut watched: Vec<&std::path::Path> = vec![&entry, &working, &prefix, &player];
+    let mut watched: Vec<&std::path::Path> = vec![&prefix, &player];
     if let Some(private) = &roots.emulator {
         watched.push(private);
     }
-    for bind in &preview.binds {
-        ensure!(
-            !entry.starts_with(&bind.target) && !working.starts_with(&bind.target),
-            "存档位置覆盖新安装的启动目录"
-        );
-        watched.push(&bind.target);
-        if bind.source.exists() {
-            watched.push(&bind.source);
-        }
-    }
-    let watch = PathWatch::new(&watched)?;
+    let watch = repair::installation_watch(
+        &store.player(&original, &retained)?,
+        &prospective,
+        &retained,
+        &watched,
+        &Default::default(),
+    )?;
     if let Some(private) = &roots.emulator {
         ensure!(
             Dir::open(private)?.entries(1)?.is_empty(),
@@ -359,8 +345,11 @@ impl Core {
                 "卸载事务尚未完成，请检查存储卷并在存储管理中重试。".into()
             } else if err.is::<crate::catalog::SteamProtectionIncomplete>() {
                 crate::catalog::STEAM_PROTECTION_INCOMPLETE.into()
-            } else if err.to_string() == UNINSTALL_REVIEW_REQUIRED {
-                UNINSTALL_REVIEW_REQUIRED.into()
+            } else if matches!(
+                err.to_string().as_str(),
+                UNINSTALL_REVIEW_REQUIRED | repair::INVALID_SAVES | repair::INVALID_PROJECTION
+            ) {
+                err.to_string()
             } else {
                 "操作未完成，请核对安装目录、存档、前缀及运行状态。".into()
             };

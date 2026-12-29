@@ -512,6 +512,7 @@ impl Changes {
 pub struct PathWatch {
     changes: Changes,
     names: HashMap<i32, HashSet<OsString>>,
+    contents: HashSet<i32>,
 }
 
 impl PathWatch {
@@ -519,6 +520,7 @@ impl PathWatch {
         let mut watch = Self {
             changes: Changes::new()?,
             names: HashMap::new(),
+            contents: HashSet::new(),
         };
         for path in paths {
             crate::names::absolute_path(path)?;
@@ -541,6 +543,16 @@ impl PathWatch {
         Ok(watch)
     }
 
+    /// Also invalidate on any immediate child change, including names
+    /// that did not exist when the proof was built.
+    pub fn watch_children(&mut self, path: &Path) -> Result<()> {
+        crate::names::absolute_path(path)?;
+        let directory = RootIdentity::open_local_dir(path)?;
+        let id = self.changes.watch_id(&directory.descriptor_location())?;
+        self.contents.insert(id);
+        Ok(())
+    }
+
     /// Nonblocking. A full queue or a lost watch also invalidates the proof.
     pub fn check(&self) -> Result<()> {
         let changed = || problem(Issue::SourceChanged, "a verified path changed");
@@ -559,6 +571,9 @@ impl PathWatch {
                 let id = i32::from_ne_bytes(header[..4].try_into()?);
                 let length = u32::from_ne_bytes(header[12..16].try_into()?) as usize;
                 let (name, tail) = events[16..].split_at_checked(length).ok_or_else(changed)?;
+                if self.contents.contains(&id) {
+                    return Err(changed());
+                }
                 let names = self.names.get(&id).ok_or_else(changed)?;
                 let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
                 if name.is_empty() || names.contains(OsStr::from_bytes(name)) {

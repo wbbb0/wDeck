@@ -16,8 +16,23 @@ pub(super) struct Mount {
     target: PathBuf,
 }
 
-// Keep ample room below the common 1024 descriptor limit for the launcher.
-const LIMIT: usize = 512;
+// Bound the work even on machines with very high limits. Leave headroom
+// for concurrent session activity and for the remaining exec arguments.
+const MAX_MOUNTS: usize = 4096;
+fn budget() -> Result<(usize, usize)> {
+    let open = std::fs::read_dir("/proc/self/fd")
+        .map_err(|_| LauncherError::InvalidInstall)?
+        .count();
+    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let bytes = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+    Ok((
+        (limit.max(0) as usize)
+            .saturating_sub(open + 64)
+            .min(MAX_MOUNTS),
+        bytes.max(0) as usize / 2,
+    ))
+}
+
 fn pin(parent: Option<&File>, path: &Path) -> Result<File> {
     let name =
         CString::new(path.as_os_str().as_bytes()).map_err(|_| LauncherError::InvalidInstall)?;
@@ -47,14 +62,44 @@ fn pin(parent: Option<&File>, path: &Path) -> Result<File> {
     Ok(file)
 }
 pub(super) fn plan(id: Uuid, root: &Path, mounts: &[SaveMount<'_>]) -> Result<Vec<Mount>> {
+    build(id, root, mounts, false)?
+        .into_iter()
+        .map(|(target, source)| {
+            Ok(Mount {
+                target,
+                source: source.ok_or(LauncherError::InvalidInstall)?,
+            })
+        })
+        .collect()
+}
+
+// A preview can precede publication of newly discovered private slots and
+// creation of owned mount points. Still count them, and pin every real sibling.
+pub(super) fn build(
+    id: Uuid,
+    root: &Path,
+    mounts: &[SaveMount<'_>],
+    preview: bool,
+) -> Result<BTreeMap<PathBuf, Option<File>>> {
     const BAD: LauncherError = LauncherError::InvalidInstall;
+    if mounts.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let (limit, bytes) = budget()?;
+    let private = |path: &Path| -> Result<Option<File>> {
+        if preview && !path.try_exists().map_err(|_| BAD)? {
+            Ok(None)
+        } else {
+            pin(None, path).map(Some)
+        }
+    };
     let mut sources = BTreeMap::new();
     let mut parents = BTreeMap::new();
     let mut enabled = BTreeSet::new();
     for item in mounts {
         enabled.insert(item.target);
         if item.directory {
-            sources.insert(item.target.to_owned(), pin(None, item.source)?);
+            sources.insert(item.target.to_owned(), private(item.source)?);
             continue;
         }
         let relative = item.target.strip_prefix(root).map_err(|_| BAD)?;
@@ -72,8 +117,11 @@ pub(super) fn plan(id: Uuid, root: &Path, mounts: &[SaveMount<'_>]) -> Result<Ve
         }
     }
     for (&target, &source) in &parents {
+        sources.insert(target.to_owned(), private(source)?);
+        if preview && !target.try_exists().map_err(|_| BAD)? {
+            continue;
+        }
         let dir = pin(None, target)?;
-        let private = pin(None, source)?;
         let entries =
             std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|_| BAD)?;
         for entry in entries {
@@ -82,7 +130,7 @@ pub(super) fn plan(id: Uuid, root: &Path, mounts: &[SaveMount<'_>]) -> Result<Ve
             if enabled.contains(dest.as_path()) || parents.contains_key(dest.as_path()) {
                 continue;
             }
-            if sources.len() >= LIMIT {
+            if sources.len() >= limit {
                 return Err(BAD);
             }
             let sibling = pin(Some(&dir), Path::new(&name))?;
@@ -99,18 +147,21 @@ pub(super) fn plan(id: Uuid, root: &Path, mounts: &[SaveMount<'_>]) -> Result<Ve
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(BAD),
                 _ => {}
             }
-            sources.insert(dest, sibling);
+            sources.insert(dest, Some(sibling));
         }
-        sources.insert(target.to_owned(), private);
     }
-    if sources.len() > LIMIT {
+    // Each bind needs three argv pointers, its switch, descriptor and path.
+    if sources.len() > limit
+        || sources
+            .keys()
+            .map(|p| p.as_os_str().len() + 48)
+            .sum::<usize>()
+            > bytes
+    {
         return Err(BAD);
     }
-    // Path component order ensures that a parent is mounted before its children.
-    Ok(sources
-        .into_iter()
-        .map(|(target, source)| Mount { source, target })
-        .collect())
+    // Path component order puts parents before children.
+    Ok(sources)
 }
 
 pub(super) fn apply(command: &mut Command, mounts: Vec<Mount>) {
@@ -183,6 +234,47 @@ mod tests {
             plan(self.id, &self.game, &mounts)
         }
     }
+    #[test]
+    fn preview_and_launch_reject_an_oversized_view_without_touching_saves() -> std::io::Result<()> {
+        let f = Fixture::new()?;
+        let slot = f.private.join("progress.sav");
+        let target = f.game.join("progress.sav");
+        let mounts = [SaveMount {
+            source: &slot,
+            target: &target,
+            directory: false,
+        }];
+        for i in 0..MAX_MOUNTS {
+            File::create(f.game.join(format!("resource-{i}")))?;
+        }
+        assert!(super::super::preview_save_mounts(f.id, &f.game, None, &mounts, true).is_err());
+        assert!(plan(f.id, &f.game, &mounts).is_err());
+        assert_eq!(fs::read(slot)?, b"local");
+        assert_eq!(fs::read(target)?, b"seed");
+        Ok(())
+    }
+
+    #[test]
+    fn preview_only_allows_new_targets_on_owned_storage() -> std::io::Result<()> {
+        let f = Fixture::new()?;
+        let slot = f.private.join("absent/progress.sav");
+        let target = f.game.join("absent/progress.sav");
+        let mounts = [SaveMount {
+            source: &slot,
+            target: &target,
+            directory: false,
+        }];
+        let preview =
+            |owned| super::super::preview_save_mounts(f.id, &f.game, None, &mounts, owned);
+        assert!(preview(true).is_ok());
+        assert!(preview(false).is_err());
+        assert!(!slot.exists() && !target.exists());
+        assert!(plan(f.id, &f.game, &mounts).is_err());
+        symlink("missing", f.game.join("absent"))?;
+        assert!(preview(true).is_err());
+        Ok(())
+    }
+
     #[test]
     fn loose_view_pins_original_siblings_and_never_binds_the_slot() -> std::io::Result<()> {
         let f = Fixture::new()?;

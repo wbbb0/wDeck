@@ -1873,6 +1873,14 @@ impl Core {
                     self.library();
                 }
             }
+            Update::ProjectionUnavailable { task, run } => {
+                if self.pending_player.get(&task) == Some(&run) {
+                    self.player_complete(
+                        &task,
+                        Err(run::reason(wdeck_launcher::LauncherError::SaveIsolation)),
+                    )?;
+                }
+            }
             Update::PlayerSettled { task, run, result } => {
                 if self.pending_player.get(&task) != Some(&run) {
                     return Ok(());

@@ -120,6 +120,10 @@ pub enum Update {
         unassigned_steam: Vec<Process>,
         isolated: Vec<launch::SteamRun>,
     },
+    ProjectionUnavailable {
+        task: String,
+        run: Uuid,
+    },
     PlayerSettled {
         task: String,
         run: Uuid,
@@ -168,6 +172,7 @@ struct Native {
     handle: launch::LaunchedGame,
     _ticket: Option<Ticket>,
     imported_conflict: bool,
+    owned: bool,
     guard: wdeck_saves::InstallGuard,
     roots: wdeck_saves::SaveRoots,
     empty: Option<Instant>,
@@ -403,7 +408,7 @@ pub(super) fn deliver_inner_close() -> anyhow::Result<()> {
 pub(crate) fn reason(e: launch::LauncherError) -> &'static str {
     use launch::LauncherError::*;
     match e {
-        SaveIsolation => "无法安全映射存档，请检查目录中的链接、特殊文件或同级文件数量",
+        SaveIsolation => ISOLATION_FAILED,
         ControllerIsolation => "无法建立独立手柄环境，请检查 Bubblewrap",
         RuntimeUnavailable if launch::gamescope_x86() => {
             "未找到完整的 Proton 和 Steam Linux Runtime，请在运行器检查中查看"
@@ -443,6 +448,42 @@ impl From<&'static str> for GameOpenError {
     }
 }
 
+const ISOLATION_FAILED: &str =
+    "无法安全映射存档。请检查同目录的链接、特殊文件和文件数量，或在存档管理中排除该组。";
+
+pub(crate) fn owned_game(g: &wdeck_workflow::Installation) -> bool {
+    g.managed_location()
+        && g.managed
+            .as_ref()
+            .is_some_and(|library| library.origin.open_verified(&library.root).is_ok())
+}
+
+fn save_mounts(data: &wdeck_saves::player::Report) -> Vec<launch::SaveMount<'_>> {
+    data.binds
+        .iter()
+        .map(|b| launch::SaveMount {
+            source: &b.source,
+            target: &b.target,
+            directory: b.directory,
+        })
+        .collect()
+}
+
+pub(crate) fn preview_projection(
+    id: Uuid,
+    roots: &wdeck_saves::SaveRoots,
+    data: &wdeck_saves::player::Report,
+    owned: bool,
+) -> launch::Result<()> {
+    launch::preview_save_mounts(
+        id,
+        &roots.game,
+        roots.prefix.as_deref(),
+        &save_mounts(data),
+        owned,
+    )
+}
+
 fn start_game(
     paths: &Paths,
     r: &Record,
@@ -465,23 +506,12 @@ fn start_game(
     let guard = store
         .lock_for(g.id, &roots, g.origin.as_ref())
         .map_err(|_| "存档占用或目录已变化")?;
-    let owned = g.managed_location()
-        && g.managed
-            .as_ref()
-            .is_some_and(|library| library.origin.open_verified(&library.root).is_ok());
+    let owned = owned_game(g);
     let data = store
         .player(&guard, &roots)
         .and_then(|player| player.prepare_launch(owned, &Default::default()))
         .map_err(|_| "无法安全分离存档，请检查存档管理")?;
-    let mounts: Vec<_> = data
-        .binds
-        .iter()
-        .map(|b| launch::SaveMount {
-            source: &b.source,
-            target: &b.target,
-            directory: b.directory,
-        })
-        .collect();
+    let mounts = save_mounts(&data);
     let runner = match g.runner {
         Runner::Proton => launch::Runner::proton_for_current_session(
             launch::default_steam_root().ok_or_else(|| {
@@ -559,6 +589,7 @@ fn start_game(
         handle,
         _ticket: ticket,
         imported_conflict: !data.conflicts.is_empty(),
+        owned,
         guard,
         roots,
         empty: None,
@@ -1215,15 +1246,33 @@ impl Runtime {
         thread::spawn(move || {
             for (task, run, game) in exited {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let store = wdeck_saves::SaveStore::open(&root)?;
-                    store
-                        .player(&game.guard, &game.roots)?
-                        .prepare(&Default::default())
-                        .map(|_| ())
+                    let failure = "存档检查未完成，请打开存档管理重试";
+                    let store = wdeck_saves::SaveStore::open(&root).map_err(|_| failure)?;
+                    let data = store
+                        .player(&game.guard, &game.roots)
+                        .and_then(|p| p.prepare(&Default::default()))
+                        .map_err(|_| failure)?;
+                    // A first run can create loose slots beside hundreds of
+                    // resources. Warn while the new layout is still in hand.
+                    if data.binds.iter().any(|b| !b.directory)
+                        && preview_projection(
+                            game.handle.identity().install_id,
+                            &game.roots,
+                            &data,
+                            game.owned,
+                        )
+                        .is_err()
+                    {
+                        // The player copy was committed. A future launch
+                        // warning must not reject shutdown or skip sync.
+                        let _ = report.send(Update::ProjectionUnavailable {
+                            task: task.clone(),
+                            run,
+                        });
+                    }
+                    Ok(())
                 }))
-                .ok()
-                .and_then(Result::ok)
-                .ok_or("存档检查未完成，请打开存档管理重试");
+                .unwrap_or(Err("存档检查未完成，请打开存档管理重试"));
                 drop(game);
                 let _ = report.send(Update::PlayerSettled { task, run, result });
             }
@@ -1854,6 +1903,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ExitFixture {
         Normal,
+        UnsafeSibling,
         DetachedWriter,
         Stopped,
     }
@@ -1861,6 +1911,11 @@ mod tests {
     #[test]
     fn discovery_waits_for_the_detached_writer() -> anyhow::Result<()> {
         exercise_game_exit(ExitFixture::DetachedWriter)
+    }
+
+    #[test]
+    fn unsafe_sibling_warns_without_failing_first_play_data_commit() -> anyhow::Result<()> {
+        exercise_game_exit(ExitFixture::UnsafeSibling)
     }
 
     #[test]
@@ -1983,15 +2038,24 @@ mod tests {
         let paths = fixture_paths(&base);
         let game = base.join("game");
         fs::create_dir_all(game.join("入口"))?;
+        if exit == ExitFixture::UnsafeSibling {
+            std::os::unix::fs::symlink("入口/start", game.join("unsupported-link"))?;
+        }
+        if exit == ExitFixture::Normal {
+            for i in 0..513 {
+                fs::write(game.join(format!("asset-{i}")), b"content")?;
+            }
+        }
         let entry = game.join("入口/start");
         // Have a separate process install the script. Descriptors held by a
         // concurrent fork in this test binary can otherwise cause ETXTBSY.
         let wrapper = match exit {
-            ExitFixture::Normal => {
+            ExitFixture::Normal | ExitFixture::UnsafeSibling => {
                 r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 2
 mkdir -p save
 printf late > save/slot.sav
+printf first > ../Save01.dat
 exec /bin/sleep 2
 "#
             }
@@ -2083,6 +2147,7 @@ exit 0
             .requests
             .send(Start::Game(Box::new(record), deadline, None))
             .unwrap();
+        let mut warning = None;
         let mut saw_writer = false;
         let mut finished = false;
         loop {
@@ -2108,7 +2173,8 @@ exit 0
                     saw_writer = true;
                 }
                 Update::Processes { members, .. }
-                    if exit == ExitFixture::Normal && !members.is_empty() =>
+                    if matches!(exit, ExitFixture::Normal | ExitFixture::UnsafeSibling)
+                        && !members.is_empty() =>
                 {
                     saw_writer = true;
                 }
@@ -2128,7 +2194,12 @@ exit 0
                     assert_eq!(fs::read(game.join("入口/save/slot.sav"))?, b"late");
                     finished = true;
                 }
-                Update::PlayerSettled { task, result, .. } => {
+                Update::ProjectionUnavailable { task, run } => {
+                    assert_eq!(task, id.to_string());
+                    assert!(warning.replace(run).is_none());
+                }
+                Update::PlayerSettled { task, result, run } => {
+                    assert_eq!(warning, (exit == ExitFixture::UnsafeSibling).then_some(run));
                     assert_eq!(task, id.to_string());
                     assert!(finished);
                     assert_eq!(result, Ok(()));
@@ -2140,6 +2211,10 @@ exit 0
         }
         let lock = store.lock_for(id, &roots, None)?;
         let report = store.player(&lock, &roots)?.prepare(&Default::default())?;
+        if matches!(exit, ExitFixture::Normal | ExitFixture::UnsafeSibling) {
+            let slot = report.binds.iter().find(|b| !b.directory).unwrap();
+            assert_eq!(fs::read(&slot.source)?, b"first");
+        }
         assert!(report
             .binds
             .iter()

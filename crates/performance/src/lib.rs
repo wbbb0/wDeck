@@ -1,5 +1,7 @@
 //! Session-owned device profiles and frame limits for the verified foreground game.
 
+#[cfg(target_os = "linux")]
+pub mod fan;
 mod graphics;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -154,6 +156,8 @@ pub struct FrameSample {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
+    #[cfg(target_os = "linux")]
+    Fan(fan::Request),
     Probe,
     CpuAcceleration(CpuAcceleration),
     Apply {
@@ -173,6 +177,8 @@ pub enum Command {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
+    #[cfg(target_os = "linux")]
+    Fan(fan::Reply),
     Capabilities(Capabilities),
     CpuAcceleration(Option<CpuAcceleration>),
     Applied {

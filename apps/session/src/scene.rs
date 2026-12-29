@@ -1062,6 +1062,7 @@ impl Core {
         self.waiting = None;
         self.ui.resources.focus(&scene);
         let generation = self.focus.request(scene);
+        self.cancel_fan_preview();
         self.patch_focus_changed()?;
         self.pause_target();
         self.monitor
@@ -1901,6 +1902,9 @@ impl Core {
         self.network.forget_ui(role);
         self.last_scene.remove(&role);
         self.remove_after.remove(&role);
+        if role == pages::SETTINGS {
+            self.cancel_fan_preview();
+        }
         self.pages.forget_client(role);
         self.ui.retire(role);
     }

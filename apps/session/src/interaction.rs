@@ -421,6 +421,15 @@ impl Core {
             Command::Details { revision, key } if r == Role::Shell => {
                 self.quick_details(r, revision, &key)?
             }
+            Command::Preview {
+                revision,
+                serial,
+                key,
+                value,
+                phase,
+            } if r == pages::SETTINGS => {
+                self.fan_preview(revision, serial, &key, &value, phase);
+            }
             Command::Field {
                 revision,
                 key,
@@ -957,6 +966,7 @@ impl Core {
     }
     pub(super) fn power(&mut self, event: perf::Event) -> Result<()> {
         match event {
+            perf::Event::Fan(reply) => self.fan_reply(reply)?,
             perf::Event::Capabilities(c) => {
                 self.control.capabilities = c;
                 self.update_performance()?;

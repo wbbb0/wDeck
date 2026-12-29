@@ -121,17 +121,8 @@ impl Layouts {
             let note = if modifier {
                 "更改或取消 Fn 修饰键".into()
             } else {
-                difference(overridden, || {
-                    part.value(
-                        self,
-                        if draft.fn_layer {
-                            &preset
-                        } else {
-                            &draft.lower
-                        },
-                        false,
-                    )
-                })
+                let inherited = part.inherited(draft, &preset)?;
+                difference(overridden, || part.map_value(self, &inherited, false))
             };
             model.add(
                 Field::new(&key, label)
@@ -260,9 +251,7 @@ impl Layouts {
         if !part.overridden(draft, &current) {
             return Err(LayoutError::Changed);
         }
-        let mut patch = draft.patch.clone();
-        part.reset(&mut patch, &draft.lower, draft.fn_layer);
-        let mut restored = draft.lower.clone().apply(&patch)?.value;
+        let mut restored = part.restored(draft)?;
         if let Some(speed) = self.editor_speed(db, draft)? {
             speed.apply(&mut current);
             speed.apply(&mut restored);
@@ -352,18 +341,21 @@ impl Layouts {
             layer_name(draft.fn_layer),
             binding_name(&current),
         );
-        let inherited = source.binding(
-            self,
-            if draft.fn_layer {
+        let inherited = if let Some(button) = source.button() {
+            let part = MapPart::Button(button);
+            let base = part.inherited(draft, &preset)?;
+            part.map_value(self, &base, false)
+        } else {
+            let base = if draft.fn_layer {
                 &preset
             } else {
                 &draft.lower
-            },
-            false,
-        );
+            };
+            binding_name(&source.binding(self, base, false))
+        };
         model.button(
             "layout.binding.inherit",
-            format!("继承 {}", binding_name(&inherited)),
+            format!("继承 {inherited}"),
             Action::Binding(source, None),
         );
         add_target(
@@ -675,6 +667,29 @@ fn changed_stick_value(
 }
 
 impl MapPart {
+    fn restored(self, draft: &Draft) -> Result<Preset> {
+        let mut patch = draft.patch.clone();
+        self.reset(&mut patch, &draft.lower, draft.fn_layer);
+        Ok(draft.lower.clone().apply(&patch)?.value)
+    }
+
+    fn inherited<'a>(
+        self,
+        draft: &'a Draft,
+        current: &'a Preset,
+    ) -> Result<std::borrow::Cow<'a, Preset>> {
+        use std::borrow::Cow;
+        if draft.fn_layer {
+            Ok(Cow::Borrowed(current))
+        } else if self.is_fn_source(&draft.lower) {
+            // The parent may consume this key as Fn. Reset only this binding
+            // and retain the child's modifier, just like reset confirmation.
+            Ok(Cow::Owned(self.restored(draft)?))
+        } else {
+            Ok(Cow::Borrowed(&draft.lower))
+        }
+    }
+
     fn is_fn_source(self, preset: &Preset) -> bool {
         matches!(self, Self::Button(button) if preset.fn_button == Some(button))
     }

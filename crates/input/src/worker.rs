@@ -295,7 +295,7 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                 }
                 backend.begin_output_batch();
                 let read_started = Instant::now();
-                backend.poll(now, &mut batch);
+                backend.poll(read_started, &mut batch);
                 // A device edge can arrive during poll. Validate against the
                 // end of this read, never against the preceding wakeup.
                 let now = Instant::now();
@@ -370,6 +370,7 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                             if retired.contains(&info.id) => {}
                         Ok(
                             PhysicalEvent::Timed { device, .. }
+                            | PhysicalEvent::Buffered { device, .. }
                             | PhysicalEvent::QuickEdge { device, .. }
                             | PhysicalEvent::Button { device, .. }
                             | PhysicalEvent::Axis { device, .. }
@@ -402,6 +403,7 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                         }
                         Ok(
                             event @ (PhysicalEvent::Timed { .. }
+                            | PhysicalEvent::Buffered { .. }
                             | PhysicalEvent::QuickEdge { .. }
                             | PhysicalEvent::Button { .. }
                             | PhysicalEvent::Axis { .. }),
@@ -500,12 +502,15 @@ pub(crate) struct GamepadRoute {
     generation: u64,
     pub(crate) request: Option<u64>,
     wanted: bool,
+    // The last public state can still be Forwarding while rumble stops.
+    // Only a positive backend result authorizes new private-pad actions.
+    output_active: bool,
     acknowledged: Option<PadState>,
 }
 
 impl GamepadRoute {
     pub(crate) fn forwarding(&self) -> bool {
-        self.wanted && self.acknowledged.is_some_and(PadState::forwarding)
+        self.wanted && self.output_active
     }
 }
 
@@ -526,6 +531,7 @@ fn sync_gamepad(
     let wanted = engine.private_route.wanted && engine.wants_private_gamepad();
     let released = can_arm && engine.private_gamepad_released();
     let state = backend.update_gamepad(wanted, released, now)?;
+    engine.private_route.output_active = wanted && state == Some(true);
     engine.set_mapped_active(state == Some(true));
     if let (Some(request), Some(active)) = (engine.private_route.request, state) {
         // Intermediate events cannot arm the route. Do not alternate between
@@ -595,6 +601,7 @@ fn route_gamepad(
         generation,
         request: Some(request),
         wanted: pad.is_some(),
+        output_active: false,
         acknowledged: None,
     };
     if let Some(pad) = pad {
@@ -759,7 +766,11 @@ fn handle(
         }
         InputCommand::SetRoutes { generation, routes } => {
             let previous = engine.foreground_instance();
-            engine.configure(InputCommand::SetRoutes { generation, routes }, now);
+            // Other commands in this batch may have waited for the output fence.
+            engine.configure(
+                InputCommand::SetRoutes { generation, routes },
+                Instant::now(),
+            );
             if engine.private_route.wanted && engine.foreground_instance() != previous {
                 // A private pad names a particular application, even if the XID is shared.
                 engine.private_route.wanted = false;
@@ -894,7 +905,7 @@ fn drain(
     {
         result = backend.output_ready();
     }
-    outgoing.retain_mut(|event| {
+    outgoing.retain(|event| {
         if let InputEvent::SidebarGesture { press, .. } = event {
             return engine.sidebar_current(press) && backend.seat_active();
         }
@@ -1097,6 +1108,201 @@ mod fault_tests {
     use super::*;
 
     #[test]
+    fn chassis_extra_uses_live_forwarding_not_the_last_ack_during_rumble_stop() {
+        use crate::tests::gestures::*;
+        for preset in [Preset::native(), Preset::mapped_xbox()] {
+            let now = Instant::now();
+            let mut engine = handheld(now, Target::Game { window: 2 }, preset);
+            engine.keys = SystemKeys::PocketDs;
+            engine.set_mapped_sources(Some([1, 2]));
+            engine.private_route.generation = engine.generation;
+            engine.private_route.request = Some(5);
+            engine.private_route.wanted = true;
+            let mut backend = FailingOutput {
+                gamepad_open: true,
+                ..Default::default()
+            };
+            let (tx, rx) = mpsc::channel();
+            sync_gamepad(&mut engine, &mut backend, now, true).unwrap();
+            assert_eq!(
+                engine.private_route.acknowledged,
+                Some(PadState::Forwarding)
+            );
+            let tap = |engine: &mut Engine| {
+                timed(engine, 2, Button::Extra, true, now);
+                timed(engine, 2, Button::Extra, false, now);
+            };
+            tap(&mut engine);
+            drain(&mut engine, &mut backend, &tx).unwrap();
+            assert_eq!(
+                rx.try_iter()
+                    .filter(|event| matches!(event, InputEvent::Screenshot(_)))
+                    .count(),
+                1
+            );
+            tap(&mut engine);
+            backend.gamepad_active = false;
+            backend.gamepad_stopping = true;
+            sync_gamepad(&mut engine, &mut backend, now, false).unwrap();
+            tap(&mut engine);
+            drain(&mut engine, &mut backend, &tx).unwrap();
+            assert!(!rx
+                .try_iter()
+                .any(|event| matches!(event, InputEvent::Screenshot(_))));
+            // Restoring output before the next drain cannot bless a key
+            // pressed while the backend was still retiring its old route.
+            tap(&mut engine);
+            backend.gamepad_stopping = false;
+            sync_gamepad(&mut engine, &mut backend, now, true).unwrap();
+            drain(&mut engine, &mut backend, &tx).unwrap();
+            assert!(!rx
+                .try_iter()
+                .any(|event| matches!(event, InputEvent::Screenshot(_))));
+        }
+    }
+
+    #[test]
+    fn local_keyboard_handoff_keeps_only_still_owned_button_and_stick_actions() {
+        use crate::tests::gestures::*;
+        for mapped in [false, true] {
+            for action in [SystemAction::Sidebar, SystemAction::Screenshot] {
+                let now = Instant::now();
+                let mut preset = if mapped {
+                    Preset::mapped_xbox()
+                } else {
+                    Preset::desktop()
+                };
+                preset
+                    .bindings
+                    .insert(Button::South, Binding::System { action });
+                preset.left_stick = StickConfig::for_mode(StickMode::Directions);
+                preset.stick_directions[0][0] = Binding::System { action };
+                let mut engine = handheld(now, Target::Game { window: 2 }, preset);
+                engine.set_mapped_sources(Some([1, 2]));
+                engine.private_route.request = Some(5);
+                engine.set_mapped_active(true);
+                let (tx, rx) = mpsc::channel();
+                let mut backend = FailingOutput::default();
+                let keyboard = InputOwner {
+                    layer: InputLayer::Keyboard,
+                    instance: 3,
+                };
+                let mut table = InputRoutes::new(1);
+                table
+                    .set(
+                        InputOwner {
+                            layer: InputLayer::Foreground,
+                            instance: 1,
+                        },
+                        &[InputRule::receive(InputMask::ALL)],
+                    )
+                    .unwrap();
+                table
+                    .set(
+                        keyboard,
+                        &[InputRule::receive(InputMask::button(Button::LeftShoulder))],
+                    )
+                    .unwrap();
+                let install = |engine: &mut Engine, table: InputRoutes| {
+                    engine.configure(
+                        InputCommand::SetRoutes {
+                            generation: 1,
+                            routes: Box::new(table),
+                        },
+                        now,
+                    )
+                };
+                install(&mut engine, table.clone());
+                let trigger = |engine: &mut Engine| {
+                    for pressed in [true, false] {
+                        timed(engine, 1, Button::South, pressed, now);
+                        engine.physical(
+                            PhysicalEvent::Timed {
+                                device: 1,
+                                at: now,
+                                sample: DeviceSample::Axis {
+                                    axis: Axis::LeftY,
+                                    raw: if pressed { -32768 } else { 0 },
+                                    normalized: if pressed { -1. } else { 0. },
+                                },
+                            },
+                            now,
+                        );
+                    }
+                };
+                let count = || {
+                    rx.try_iter()
+                        .filter(|e| {
+                            matches!(
+                                e,
+                                InputEvent::SidebarGesture { .. } | InputEvent::Screenshot(_)
+                            )
+                        })
+                        .count()
+                };
+                trigger(&mut engine);
+                drain(&mut engine, &mut backend, &tx).unwrap();
+                assert_eq!(count(), 2);
+                trigger(&mut engine);
+                table.revision = 2;
+                table
+                    .set(keyboard, &[InputRule::receive(InputMask::LEFT_STICK)])
+                    .unwrap();
+                install(&mut engine, table);
+                drain(&mut engine, &mut backend, &tx).unwrap();
+                assert_eq!(count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_before_drain_cannot_borrow_a_reused_device_id() {
+        use crate::tests::gestures::*;
+        for mapped in [true, false] {
+            let now = Instant::now();
+            let mut preset = Preset::desktop();
+            preset.bindings.insert(
+                Button::South,
+                Binding::System {
+                    action: SystemAction::Sidebar,
+                },
+            );
+            let mut engine = handheld(now, Target::Game { window: 2 }, preset);
+            let (tx, rx) = mpsc::channel();
+            let button = if mapped {
+                Button::South
+            } else {
+                Button::QuickAccess
+            };
+            timed(&mut engine, 2, button, true, now);
+            timed(&mut engine, 2, button, false, now);
+            assert!(engine
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::Event(InputEvent::SidebarGesture { .. }))));
+            engine.physical(PhysicalEvent::Disconnect { device: 2 }, now);
+            engine.physical(
+                PhysicalEvent::Connect {
+                    info: DeviceInfo {
+                        id: 2,
+                        path: "inputplumber:keyboard".into(),
+                        name: "new".into(),
+                        buttons: vec![button],
+                        axes: vec![],
+                    },
+                    held: vec![],
+                    axes: [0.; 6],
+                },
+                now,
+            );
+            drain(&mut engine, &mut FailingOutput::default(), &tx).unwrap();
+            assert!(!rx
+                .try_iter()
+                .any(|event| matches!(event, InputEvent::SidebarGesture { .. })));
+        }
+    }
+
+    #[test]
     fn terminal_order_follows_completion_and_replay_keeps_the_number() {
         use crate::tests::gestures::*;
         let now = Instant::now();
@@ -1113,10 +1319,7 @@ mod fault_tests {
             let InputEvent::Screenshot(first_press) = &first else {
                 panic!()
             };
-            assert_eq!(
-                first_press.control,
-                ScreenshotControl::Button(Button::Extra)
-            );
+            assert_eq!(first_press.control, SystemControl::Button(Button::Extra));
             let released = now + Duration::from_micros(us);
             quick(&mut engine, false, us, released, released);
             engine.event(first.clone());
@@ -1214,6 +1417,7 @@ mod fault_tests {
         engine.private_route.request = Some(5);
         engine.private_route.wanted = true;
         engine.private_route.acknowledged = Some(PadState::Forwarding);
+        engine.private_route.output_active = true;
         engine.set_mapped_active(true);
         timed(&mut engine, 2, Button::Extra, true, now);
         timed(&mut engine, 1, Button::South, true, now);

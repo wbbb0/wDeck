@@ -72,6 +72,183 @@ fn install(engine: &mut Engine, routes: InputRoutes, now: Instant) {
 }
 
 #[test]
+fn buffered_press_cannot_migrate_to_a_new_owner_or_cancel_an_unchanged_direction() {
+    let now = Instant::now();
+    let mut engine = super::gestures::handheld(now, UI, Preset::desktop());
+    install(&mut engine, routes(1), now);
+    button(&mut engine, 1, Button::Down, true, now);
+    take(&mut engine);
+    let mut table = routes(2);
+    table
+        .set(
+            owner(InputLayer::Sidebar, 4),
+            &[InputRule::receive(InputMask::ABXY)],
+        )
+        .unwrap();
+    install(&mut engine, table.clone(), at(now, 10));
+    table.revision = 3;
+    install(&mut engine, table, at(now, 20));
+    take(&mut engine);
+    let delayed = |button, pressed, ms| PhysicalEvent::Timed {
+        device: 1,
+        at: at(now, ms),
+        sample: DeviceSample::Button { button, pressed },
+    };
+    engine.physical(delayed(Button::South, true, 5), at(now, 30));
+    engine.physical(delayed(Button::South, true, 11), at(now, 30));
+    engine.physical(delayed(Button::South, false, 12), at(now, 30));
+    assert_eq!(take(&mut engine), (vec![], vec![]));
+    engine.repeat_navigation(at(now, 361));
+    assert!(matches!(
+        take(&mut engine).0.as_slice(),
+        [InputEvent::Routed {
+            owner: InputOwner {
+                layer: InputLayer::Foreground,
+                ..
+            },
+            action: RoutedAction::Navigation(Navigation::Down),
+            phase: InputPhase::Repeat,
+            ..
+        }]
+    ));
+    // A new revision with an unchanged owner must not retire this press.
+    engine.physical(delayed(Button::South, true, 15), at(now, 362));
+    assert!(matches!(
+        take(&mut engine).0.as_slice(),
+        [InputEvent::Routed {
+            owner: InputOwner {
+                layer: InputLayer::Sidebar,
+                ..
+            },
+            phase: InputPhase::Press,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn buffered_axes_rearm_only_after_center_and_the_other_stick_stays_live() {
+    let now = Instant::now();
+    let mut engine = super::gestures::handheld(now, GAME, Preset::mapped_xbox());
+    install(&mut engine, routes(1), now);
+    engine.set_mapped_sources(Some([1, 2]));
+    engine.private_route.request = Some(1);
+    engine.set_mapped_active(true);
+    let mut table = routes(2);
+    let sidebar = owner(InputLayer::Sidebar, 1);
+    table
+        .set(
+            sidebar,
+            &[InputRule::receive(
+                InputMask::LEFT_STICK | InputMask::axis(Axis::LeftTrigger),
+            )],
+        )
+        .unwrap();
+    install(&mut engine, table.clone(), at(now, 10));
+    table.revision = 3;
+    table.disable(sidebar).unwrap();
+    install(&mut engine, table, at(now, 20));
+    take(&mut engine);
+    let frame = |engine: &mut Engine, ms, raw| {
+        let mut events = [Axis::LeftY, Axis::RightX, Axis::LeftTrigger]
+            .map(|axis| PhysicalEvent::Timed {
+                device: 1,
+                at: at(now, ms),
+                sample: DeviceSample::Axis {
+                    axis,
+                    raw,
+                    normalized: if raw == 0 { 0. } else { 1. },
+                },
+            })
+            .to_vec();
+        engine.mapped_frame(1, &mut events, at(now, 100));
+        take(engine)
+    };
+    assert_eq!(
+        frame(&mut engine, 5, 255),
+        (vec![], vec![OutputEvent::RawAxis(Axis::RightX, 255)])
+    );
+    assert_eq!(
+        frame(&mut engine, 30, 254),
+        (vec![], vec![OutputEvent::RawAxis(Axis::RightX, 254)])
+    );
+    frame(&mut engine, 40, 0);
+    assert_eq!(frame(&mut engine, 50, 255).1.len(), 3);
+}
+
+#[test]
+fn buffered_unclocked_modifier_is_not_applied_before_the_mapped_frame() {
+    let now = Instant::now();
+    let mut preset = Preset::mapped_xbox();
+    preset.fn_button = Some(Button::BackLeft);
+    preset.fn_bindings.insert(Button::South, Binding::Disabled);
+    let mut engine = super::gestures::handheld(now, GAME, preset);
+    install(&mut engine, routes(1), now);
+    engine.set_mapped_sources(Some([1, 2]));
+    engine.private_route.request = Some(1);
+    engine.set_mapped_active(true);
+    let mut table = routes(2);
+    let sidebar = owner(InputLayer::Sidebar, 1);
+    table
+        .set(sidebar, &[InputRule::receive(InputMask::BACK_BUTTONS)])
+        .unwrap();
+    install(&mut engine, table.clone(), at(now, 10));
+    table.revision = 3;
+    table.disable(sidebar).unwrap();
+    install(&mut engine, table, at(now, 20));
+    take(&mut engine);
+    let mut buffered = vec![PhysicalEvent::Buffered {
+        device: 2,
+        at: at(now, 5),
+        sample: DeviceSample::Button {
+            button: Button::BackLeft,
+            pressed: true,
+        },
+    }];
+    engine.mapped_frame(2, &mut buffered, at(now, 30));
+    button(&mut engine, 1, Button::South, true, at(now, 31));
+    assert_eq!(
+        take(&mut engine),
+        (
+            vec![],
+            vec![OutputEvent::Button(
+                OutputButton::Gamepad(Button::South),
+                true
+            )]
+        )
+    );
+}
+
+#[test]
+fn buffered_keyboard_capture_neither_imports_nor_exports_old_presses() {
+    let now = Instant::now();
+    let mut engine = super::gestures::handheld(now, GAME, Preset::desktop());
+    for token in [4, 5, 0] {
+        let pressed_at = Instant::now() - Duration::from_millis(1);
+        assert!(engine.keyboard_capture(1, token));
+        take(&mut engine);
+        for pressed in [true, false] {
+            engine.physical(
+                PhysicalEvent::Timed {
+                    device: 1,
+                    at: pressed_at,
+                    sample: DeviceSample::Button {
+                        button: Button::South,
+                        pressed,
+                    },
+                },
+                Instant::now(),
+            );
+        }
+        assert_eq!(take(&mut engine), (vec![], vec![]));
+        button(&mut engine, 1, Button::South, true, now);
+        button(&mut engine, 1, Button::South, false, now);
+        let (events, outputs) = take(&mut engine);
+        assert_eq!(events.len() + outputs.len(), 2);
+    }
+}
+
+#[test]
 fn repeated_up_with_the_original_fn_held_does_not_move_the_keyboard() {
     let now = Instant::now();
     for (target, preset) in [

@@ -61,6 +61,9 @@ impl Pad {
 pub(super) struct Routing {
     pub(super) routes: Option<Box<InputRoutes>>,
     pad: Pad,
+    // One start time per capability. A revision alone is not a lease change.
+    button_since: [Option<Instant>; Button::ALL.len()],
+    axis_since: [Option<Instant>; Axis::ALL.len()],
     contacts: [Option<(Contact, InputOwner)>; CONTACTS],
     last_press: u64,
 }
@@ -70,13 +73,112 @@ impl Default for Routing {
         Self {
             routes: None,
             pad: Pad::compile(None),
+            button_since: [None; Button::ALL.len()],
+            axis_since: [None; Axis::ALL.len()],
             contacts: [None; CONTACTS],
             last_press: 0,
         }
     }
 }
 
+impl Routing {
+    pub(super) fn capture_changed(&mut self, now: Instant) {
+        self.button_since.fill(Some(now));
+        self.axis_since.fill(Some(now));
+    }
+
+    fn changed(&mut self, next: &Pad, now: Instant) {
+        for &button in Button::ALL {
+            let i = button as usize;
+            if self.pad.buttons[i] != next.buttons[i] {
+                self.button_since[i] = Some(now);
+            }
+        }
+        for &axis in Axis::ALL {
+            let i = axis.index();
+            if self.pad.axes[i] != next.axes[i] {
+                self.axis_since[i] = Some(now);
+            }
+        }
+    }
+
+    fn predates_owner(&self, sample: DeviceSample, at: Instant) -> bool {
+        match sample {
+            DeviceSample::Button { button, .. } if button.reserved() => None,
+            DeviceSample::Button { button, .. } => self.button_since[button as usize],
+            DeviceSample::Axis { axis, .. } => self.axis_since[axis.index()],
+        }
+        .is_some_and(|since| at < since)
+    }
+}
+
+fn retire_stick(device: &mut Device, index: usize, preset: &Preset) {
+    let zone = preset
+        .stick_for_layer(index, device.fn_active)
+        .deadzone
+        .min(StickConfig::for_mode(StickMode::Directions).deadzone);
+    block_stick(device, index, zone);
+    device.nav[index] = None;
+    device.raw_axes[index * 2..index * 2 + 2].fill(0);
+}
+
 impl Engine {
+    // A complete report may have waited for the other node, or an edge for
+    // the rest of its report. Adopt old levels without creating new actions.
+    // This runs before the mapped frame's modifier pass as well.
+    pub(super) fn consume_old_sample(&mut self, event: &PhysicalEvent) -> bool {
+        let (device, at, sample) = match *event {
+            PhysicalEvent::Timed { device, at, sample }
+            | PhysicalEvent::Buffered { device, at, sample } => (device, at, sample),
+            _ => return false,
+        };
+        if !self.routing.predates_owner(sample, at) {
+            return false;
+        }
+        let Some(device) = self.devices.get_mut(&device) else {
+            return true;
+        };
+        let (button, pressed) = match sample {
+            DeviceSample::Button { button, pressed } => (button, pressed),
+            DeviceSample::Axis {
+                axis,
+                raw,
+                normalized,
+            } => {
+                let normalized = sanitize_axis(axis, normalized);
+                device.axes[axis.index()] = normalized;
+                if !axis.trigger() {
+                    let index = axis.index() / 2;
+                    retire_stick(device, index, &self.preset);
+                    return true;
+                }
+                device.raw_axes[axis.index()] = raw;
+                let index = usize::from(axis == Axis::RightTrigger);
+                let button = trigger_button(axis);
+                device.trigger_blocked[index] = normalized > self.preset.triggers.release;
+                device.trigger_center[index] =
+                    trigger_needs_center(device, self.preset.mode, axis.index());
+                let down = sample_trigger(
+                    device,
+                    axis,
+                    self.preset.mode,
+                    normalized,
+                    self.preset.triggers,
+                    device.held.contains(button),
+                );
+                (button, down)
+            }
+        };
+        if pressed {
+            device.held.insert(button);
+            device.blocked.insert(button);
+        } else {
+            device.held.remove(button);
+            device.blocked.remove(button);
+        }
+        true
+    }
+
     pub(super) fn routed(&mut self, owner: InputOwner, action: RoutedAction, phase: InputPhase) {
         self.event(InputEvent::Routed {
             generation: self.generation,
@@ -159,6 +261,7 @@ impl Engine {
         // The edge already fenced the old pad. Do not replay or reset unrelated sources.
         self.keyboard_pending_until = None;
         let next = Pad::compile(Some(&routes));
+        self.routing.changed(&next, now);
         let old = self.routing.pad;
         let changed =
             |device: &Device, source| old.owner(device, source) != next.owner(device, source);
@@ -180,14 +283,7 @@ impl Engine {
             }
             for index in 0..2 {
                 if changed(device, Source::Stick(id, index)) {
-                    let zone = self
-                        .preset
-                        .stick_for_layer(index, device.fn_active)
-                        .deadzone
-                        .min(StickConfig::for_mode(StickMode::Directions).deadzone);
-                    block_stick(device, index, zone);
-                    device.nav[index] = None;
-                    device.raw_axes[index * 2..index * 2 + 2].fill(0);
+                    retire_stick(device, index, &self.preset);
                     self.motion
                         .discard(|src, kind| src == id && kind == RelativeSource::Stick(index));
                     self.scroll

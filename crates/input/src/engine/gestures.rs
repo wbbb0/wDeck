@@ -13,34 +13,80 @@ struct Hold {
     observing: bool,
 }
 
+impl Source {
+    pub(super) fn system_control(self) -> Option<(u64, SystemControl)> {
+        match self {
+            Source::Pad(id, button) => Some((id, SystemControl::Button(button))),
+            Source::StickDirection(id, stick, dir) => Some((
+                id,
+                SystemControl::Stick {
+                    side: StickSide::from_right(stick == 1),
+                    direction: [
+                        Navigation::Up,
+                        Navigation::Right,
+                        Navigation::Down,
+                        Navigation::Left,
+                    ][dir],
+                },
+            )),
+            _ => None,
+        }
+    }
+}
+
 impl Engine {
-    pub(crate) fn sidebar_current(&self, press: &mut SidebarPress) -> bool {
-        let id = match press.source {
-            SidebarSource::QuickAccess { device } => device,
-            SidebarSource::Mapping { device, request } => {
-                if self.keyboard_pending_until.is_some()
-                    || self.keyboard_intercepting()
-                    || request.is_some_and(|r| {
-                        self.private_route.request != Some(r) || !self.mapped_input(device)
-                    })
-                {
-                    return false;
+    pub(super) fn sidebar_press(
+        &self,
+        source: SidebarSource,
+        control: SystemControl,
+    ) -> Option<SidebarPress> {
+        let device = match source {
+            SidebarSource::QuickAccess { device } | SidebarSource::Mapping { device, .. } => device,
+            SidebarSource::XShortcut { .. } => return None,
+        };
+        let mut press =
+            self.sidebar
+                .as_ref()?
+                .capture(self.generation, 0, source, self.source_time);
+        press.lease = Some(SourceLease(Arc::downgrade(
+            &self.devices.get(&device)?.lease,
+        )));
+        press.control = Some(control);
+        Some(press)
+    }
+
+    fn mapping_current(&self, device: u64, control: SystemControl, request: Option<u64>) -> bool {
+        let source = match control {
+            SystemControl::Button(button) => Source::Pad(device, button),
+            SystemControl::Stick { side, .. } => Source::Stick(device, side.index()),
+        };
+        matches!(self.target, Target::Game { .. })
+            && !self.keyboard_captured()
+            && self.keyboard_pending_until.is_none()
+            && self
+                .source_owner(source)
+                .is_some_and(|owner| owner.layer == InputLayer::Foreground)
+            && match request {
+                None => self.preset.mode == OutputMode::KeyboardMouse,
+                Some(request) => {
+                    self.private_route.request == Some(request) && self.mapped_input(device)
                 }
-                device
             }
-            SidebarSource::XShortcut { .. } => return false,
-        };
-        let Some(node) = self.devices.get(&id) else {
-            return false;
-        };
-        press
-            .lease
-            .get_or_insert_with(|| SourceLease(Arc::downgrade(&node.lease)));
+    }
+
+    pub(crate) fn sidebar_current(&self, press: &SidebarPress) -> bool {
         press.generation == self.generation
-            && press.current()
+            && press.lease.as_ref().is_some_and(SourceLease::current)
             && self.main_awake
             && !self.pending
             && (self.suspended || self.target != Target::Disabled)
+            && match press.source {
+                SidebarSource::QuickAccess { .. } => true,
+                SidebarSource::Mapping { device, request } => press
+                    .control
+                    .is_some_and(|control| self.mapping_current(device, control, request)),
+                SidebarSource::XShortcut { .. } => false,
+            }
     }
 
     fn chassis(&self, id: u64) -> bool {
@@ -70,7 +116,10 @@ impl Engine {
             } else {
                 None
             };
-            let short = self.sidebar_press(SidebarSource::QuickAccess { device: id });
+            let short = self.sidebar_press(
+                SidebarSource::QuickAccess { device: id },
+                SystemControl::Button(Button::QuickAccess),
+            );
             self.devices.get_mut(&id).unwrap().quick_press = Some(QuickPress { short, held });
             return;
         }
@@ -133,11 +182,25 @@ impl Engine {
         if !hold.observing && !self.observing(id) && self.long_quick(id) {
             self.screenshot(
                 id,
-                ScreenshotControl::Button(Button::QuickAccess),
+                SystemControl::Button(Button::QuickAccess),
                 ScreenshotSource::Chassis,
                 hold.at,
             );
         }
+    }
+
+    fn extra_in_game(&self, owner: InputOwner) -> bool {
+        matches!(self.target, Target::Game { .. })
+            && !self.keyboard_captured()
+            && owner.layer == InputLayer::Foreground
+    }
+
+    fn extra_allowed(&self, id: u64, owner: Option<InputOwner>) -> bool {
+        owner.is_some_and(|owner| {
+            !self.extra_in_game(owner)
+                || !self.preset.mode.private_gamepad()
+                || self.private_route.forwarding() && self.mapped.includes(id)
+        })
     }
 
     // Called only after the gate, observation and source-owner checks. UI
@@ -151,9 +214,7 @@ impl Engine {
         if !self.chassis(id) {
             return false;
         }
-        let game = matches!(self.target, Target::Game { .. })
-            && self.keyboard_token.is_none()
-            && owner.is_some_and(|owner| owner.layer == InputLayer::Foreground);
+        let game = owner.is_some_and(|owner| self.extra_in_game(owner));
         if self
             .keys
             .default_action(Button::Extra, game.then_some((&self.preset, layer)))
@@ -161,15 +222,11 @@ impl Engine {
         {
             return false;
         }
-        if self.keyboard_pending_until.is_none()
-            && (!game
-                || !self.preset.mode.private_gamepad()
-                || self.private_route.forwarding() && self.mapped.includes(id))
-        {
+        if self.keyboard_pending_until.is_none() && self.extra_allowed(id, owner) {
             if let Some(at) = self.source_time {
                 self.screenshot(
                     id,
-                    ScreenshotControl::Button(Button::Extra),
+                    SystemControl::Button(Button::Extra),
                     ScreenshotSource::Chassis,
                     at,
                 );
@@ -182,21 +239,8 @@ impl Engine {
         let Some(at) = self.source_time else {
             return;
         };
-        let (id, control) = match source {
-            Source::Pad(id, button) => (id, ScreenshotControl::Button(button)),
-            Source::StickDirection(id, stick, dir) => (
-                id,
-                ScreenshotControl::Stick {
-                    side: StickSide::from_right(stick == 1),
-                    direction: [
-                        Navigation::Up,
-                        Navigation::Right,
-                        Navigation::Down,
-                        Navigation::Left,
-                    ][dir],
-                },
-            ),
-            _ => return,
+        let Some((id, control)) = source.system_control() else {
+            return;
         };
         let origin = if self.mapped_mode() {
             let Some(request) = self.private_route.request.filter(|_| self.mapped_input(id)) else {
@@ -212,7 +256,7 @@ impl Engine {
     fn screenshot(
         &mut self,
         device: u64,
-        control: ScreenshotControl,
+        control: SystemControl,
         source: ScreenshotSource,
         pressed_at: Instant,
     ) {
@@ -240,18 +284,28 @@ impl Engine {
         {
             return false;
         }
-        if press.source == ScreenshotSource::Chassis {
-            return self.chassis(press.device);
-        }
-        matches!(self.target, Target::Game { .. })
-            && !self.keyboard_intercepting()
-            && self.keyboard_pending_until.is_none()
-            && match press.source {
-                ScreenshotSource::Layout => self.preset.mode == OutputMode::KeyboardMouse,
-                ScreenshotSource::Mapped { request } => {
-                    self.private_route.request == Some(request) && self.mapped_input(press.device)
-                }
-                ScreenshotSource::Chassis => unreachable!(),
+        match press.source {
+            ScreenshotSource::Layout => self.mapping_current(press.device, press.control, None),
+            ScreenshotSource::Mapped { request } => {
+                self.mapping_current(press.device, press.control, Some(request))
             }
+            ScreenshotSource::Chassis => {
+                // A queued chassis edge survives a keyboard handoff, including
+                // a toggle in this report. It cannot borrow a retired gamepad.
+                self.chassis(press.device)
+                    && match press.control {
+                        SystemControl::Button(Button::QuickAccess) => self.keys.quick_hold(),
+                        SystemControl::Button(Button::Extra) => {
+                            self.keys == SystemKeys::PocketDs
+                                && (self.keyboard_pending_until.is_some()
+                                    || self.extra_allowed(
+                                        press.device,
+                                        self.source_owner(Source::Pad(press.device, Button::Extra)),
+                                    ))
+                        }
+                        _ => false,
+                    }
+            }
+        }
     }
 }

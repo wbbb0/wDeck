@@ -94,20 +94,14 @@ impl Runtime {
     }
 }
 
-pub(super) fn modifier_edge(event: &PhysicalEvent, modifier: Button) -> bool {
-    match event {
-        PhysicalEvent::Button { button, .. }
-        | PhysicalEvent::Timed {
-            sample: DeviceSample::Button { button, .. },
-            ..
-        } => *button == modifier,
-        PhysicalEvent::Axis { axis, .. }
-        | PhysicalEvent::Timed {
-            sample: DeviceSample::Axis { axis, .. },
-            ..
-        } if axis.trigger() => trigger_button(*axis) == modifier,
-        _ => false,
-    }
+fn modifier_sample(event: &PhysicalEvent, modifier: Button) -> Option<DeviceSample> {
+    let (_, sample) = event.sample()?;
+    let button = match sample {
+        DeviceSample::Button { button, .. } => button,
+        DeviceSample::Axis { axis, .. } if axis.trigger() => trigger_button(axis),
+        _ => return None,
+    };
+    (button == modifier).then_some(sample)
 }
 
 impl Engine {
@@ -197,27 +191,19 @@ impl Engine {
         });
         if let Some(modifier) = modifier {
             let mut edge = None;
-            for event in events.iter().filter(|event| modifier_edge(event, modifier)) {
-                match *event {
-                    PhysicalEvent::Button { pressed, .. }
-                    | PhysicalEvent::Timed {
-                        sample: DeviceSample::Button { pressed, .. },
-                        ..
-                    } => edge = Some(pressed),
-                    PhysicalEvent::Axis {
+            for event in events.iter() {
+                let Some(sample) = modifier_sample(event, modifier) else {
+                    continue;
+                };
+                if self.consume_old_sample(event) {
+                    continue;
+                }
+                match sample {
+                    DeviceSample::Button { pressed, .. } => edge = Some(pressed),
+                    DeviceSample::Axis {
                         axis,
                         raw,
                         normalized,
-                        ..
-                    }
-                    | PhysicalEvent::Timed {
-                        sample:
-                            DeviceSample::Axis {
-                                axis,
-                                raw,
-                                normalized,
-                            },
-                        ..
                     } => {
                         if let Some(value) = self.sample_axis(device, axis, raw, normalized, now) {
                             let state = self.devices.get_mut(&device).expect("sampled modifier");
@@ -232,7 +218,6 @@ impl Engine {
                             ));
                         }
                     }
-                    _ => {}
                 }
             }
             if let Some(pressed) = edge {
@@ -240,7 +225,7 @@ impl Engine {
             }
         }
         for event in events.drain(..) {
-            if !modifier.is_some_and(|modifier| modifier_edge(&event, modifier)) {
+            if !modifier.is_some_and(|modifier| modifier_sample(&event, modifier).is_some()) {
                 self.physical(event, now);
             }
         }

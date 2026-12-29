@@ -39,6 +39,7 @@ pub struct SidebarPress {
     pub pressed_at: Option<Instant>,
     pub banner: SidebarBanner,
     pub(crate) lease: Option<crate::SourceLease>,
+    pub(crate) control: Option<crate::SystemControl>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,6 +151,7 @@ impl SidebarTimeline {
             pressed_at,
             banner,
             lease: None,
+            control: None,
         }
     }
 }

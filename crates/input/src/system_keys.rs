@@ -55,7 +55,7 @@ pub enum ScreenshotSource {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ScreenshotControl {
+pub enum SystemControl {
     Button(Button),
     Stick {
         side: StickSide,
@@ -70,7 +70,7 @@ pub struct ScreenshotPress {
     pub gesture: u64,
     pub device: u64,
     pub pressed_at: Instant,
-    pub control: ScreenshotControl,
+    pub control: SystemControl,
     pub source: ScreenshotSource,
     pub(crate) lease: SourceLease,
 }

@@ -1,6 +1,6 @@
 //! Recognition ends here. There is no client command, capture or storage path.
 use super::*;
-use wdeck_input::{Button, ScreenshotControl, ScreenshotPress, ScreenshotSource, SystemAction};
+use wdeck_input::{Button, ScreenshotPress, ScreenshotSource, SystemAction, SystemControl};
 
 impl Core {
     fn accepts_screenshot_source(&self, press: &ScreenshotPress) -> bool {
@@ -19,8 +19,8 @@ impl Core {
                     && self.monitor.controller_nodes.get("inputplumber:keyboard")
                         == Some(&press.device)
                     && match press.control {
-                        ScreenshotControl::Button(Button::QuickAccess) => keys.quick_hold(),
-                        ScreenshotControl::Button(Button::Extra) => {
+                        SystemControl::Button(Button::QuickAccess) => keys.quick_hold(),
+                        SystemControl::Button(Button::Extra) => {
                             keys.default_action(Button::Extra, None)
                                 == Some(SystemAction::Screenshot)
                         }
@@ -78,7 +78,7 @@ mod tests {
     use wdeck_input::{DeviceInfo, DeviceSample, InputCommand, PhysicalEvent, SystemKeys};
 
     #[test]
-    #[ignore = "requires isolated X11 and built Home"]
+    #[ignore = "requires isolated X11 and built Home, Shell and Switcher"]
     fn frame_actor_screenshot_terminals_do_not_replace_a_banner_or_replay_rejections() -> Result<()>
     {
         ensure!(enabled("WD_ISOLATED"));
@@ -252,6 +252,73 @@ mod tests {
         assert_eq!(core.overlays.received_screenshots.len(), 3);
         assert_eq!(core.overlays.live(), Some(&original));
         assert!(core.overlays.screenshot_hint.is_none());
+
+        // A verified external window can use chassis keys, never a game's
+        // mapping. A second-screen keyboard leaves that primary owner intact.
+        core.focus.current.as_mut().unwrap().base.task = Tasks::foreign_id(&window);
+        core.theme.quiet = true;
+        core.control.keyboard =
+            crate::osk::Keyboard::load(&core.db, wdeck_protocol::DeviceKind::PocketDs)?;
+        core.keyboard_hint(Some((generation, crate::osk::Hint::Show)))?;
+        assert!(core.bottom_keyboard_active());
+        let mut foreign = extra();
+        foreign.source = ScreenshotSource::Layout;
+        core.input(InputEvent::Screenshot(foreign))?;
+        core.input(InputEvent::Screenshot(extra()))?;
+        assert_eq!(core.overlays.received_screenshots.len(), 4);
+        core.bottom_keyboard_disconnected()?;
+        assert!(core.overlays.screenshot_hint.is_none());
+
+        let settings = Role::App(wdeck_protocol::ManagementKind::Settings);
+        for role in [settings, Role::Shell, Role::Switcher] {
+            core.ui
+                .start(&core.paths.bin, role, &core.theme, &core.status)?;
+            let process = core.ui.fixture_window(role, role.app_id());
+            core.tasks.windows.push(WindowInfo {
+                window: role.app_id(),
+                app_id: role.app_id(),
+                pid: process.pid,
+                start_time: Some(process.start_ticks),
+                ..tasks::tests::window()
+            });
+        }
+        let base = Target::ui(settings, settings.app_id(), settings.task().into());
+        let grid = Scene {
+            base: base.clone(),
+            layer: Some(Layer::new(Role::Switcher, Role::Switcher.app_id(), false)),
+        };
+        for scene in [
+            Scene {
+                base: base.clone(),
+                layer: None,
+            },
+            Scene {
+                base: base.clone(),
+                layer: Some(Layer::keyboard(Role::Shell.app_id())),
+            },
+            Scene {
+                base,
+                layer: Some(Layer::new(Role::Shell, Role::Shell.app_id(), false)),
+            },
+            grid.clone(),
+            grid.with_sidebar(true).unwrap(),
+        ] {
+            core.focus.current = Some(scene.clone());
+            let press = extra();
+            core.input(InputEvent::Screenshot(press.clone()))?;
+            assert_eq!(core.overlays.received_screenshots.last(), Some(&press));
+            assert_eq!(core.focus.current.as_ref(), Some(&scene));
+        }
+        assert_eq!(core.overlays.live(), Some(&original));
+        assert!(core.overlays.screenshot_hint.is_none());
+        core.hide_toast()?;
+        let count = core.overlays.received_screenshots.len();
+        core.input(InputEvent::Screenshot(extra()))?;
+        let hint = core.overlays.screenshot_hint.expect("built-in message");
+        core.input(InputEvent::Screenshot(extra()))?;
+        assert_eq!(core.overlays.screenshot_hint, Some(hint));
+        assert_eq!(core.overlays.received_screenshots.len(), count + 2);
+        assert!(core.overlays.live().is_none());
         let stale_device = extra();
         physical
             .send(PhysicalEvent::Disconnect { device: 1 })

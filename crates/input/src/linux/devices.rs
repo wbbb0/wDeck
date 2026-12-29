@@ -211,26 +211,8 @@ fn timed(event: PhysicalEvent, timestamp: SystemTime, clock: Option<EventClock>)
     }) else {
         return event;
     };
-    let (device, sample) = match event {
-        PhysicalEvent::Button {
-            device,
-            button,
-            pressed,
-        } => (device, DeviceSample::Button { button, pressed }),
-        PhysicalEvent::Axis {
-            device,
-            axis,
-            raw,
-            normalized,
-        } => (
-            device,
-            DeviceSample::Axis {
-                axis,
-                raw,
-                normalized,
-            },
-        ),
-        other => return other,
+    let Some((device, sample)) = event.sample() else {
+        return event;
     };
     PhysicalEvent::Timed { device, at, sample }
 }
@@ -584,6 +566,7 @@ fn decode_managed(
     ordered: &mut Vec<(SystemTime, bool, PhysicalEvent)>,
 ) {
     let stamp = input.timestamp();
+    let first_read = device.partial_since;
     device.decode(input.destructure(), |event| {
         let event = match timed(event, stamp, clock) {
             PhysicalEvent::Timed {
@@ -602,6 +585,15 @@ fn decode_managed(
                     .expect("verified stamp"),
                 pressed,
             },
+            event @ PhysicalEvent::Button { button, .. } if button.reserved() => event,
+            event @ (PhysicalEvent::Button { .. } | PhysicalEvent::Axis { .. }) => {
+                let (device, sample) = event.sample().expect("decoded control");
+                PhysicalEvent::Buffered {
+                    device,
+                    at: first_read.expect("report in progress"),
+                    sample,
+                }
+            }
             event => event,
         };
         ordered.push((time, xbox, event))
@@ -1071,7 +1063,6 @@ impl Devices {
                         device.frame.push(event);
                         continue;
                     }
-                    device.partial_since = None;
                     if device.frame.is_empty() {
                         continue;
                     }
@@ -1095,6 +1086,7 @@ impl Devices {
                         );
                     }
                     device.frame = frame;
+                    device.partial_since = None;
                     if mapped {
                         self.order.pending.push((
                             at,
@@ -1175,17 +1167,14 @@ impl Devices {
         if !paired_clock {
             lost |= self.order.pending.iter().any(|(_, _, event)| {
                 matches!(
-                    event,
-                    PhysicalEvent::Button {
-                        button: Button::Up | Button::BackLeft,
-                        ..
-                    } | PhysicalEvent::Timed {
-                        sample: DeviceSample::Button {
+                    event.sample(),
+                    Some((
+                        _,
+                        DeviceSample::Button {
                             button: Button::Up | Button::BackLeft,
                             ..
-                        },
-                        ..
-                    }
+                        }
+                    ))
                 )
             });
         }

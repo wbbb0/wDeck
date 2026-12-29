@@ -89,7 +89,7 @@ impl SteamPatchTarget {
         let location = Location {
             steam: libraries[0].root.clone(),
             library: library.root.clone(),
-            volume: mounts.locate(&install)?,
+            volume: mounts.locate(&install, &directory)?,
             install,
         };
         drop(mounts);
@@ -187,7 +187,7 @@ impl Library {
     fn open(path: &Path, mounts: &Mounts) -> Result<Self> {
         let directory = open(None, path, libc::O_DIRECTORY).map_err(|_| UNKNOWN)?;
         let root = identity(path, &directory)?;
-        let volume = mounts.locate(&root)?;
+        let volume = mounts.locate(&root, &directory)?;
         Ok(Self {
             root,
             directory,

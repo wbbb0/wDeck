@@ -1,13 +1,16 @@
 //! Namespace paths can hide physical containment across bind mounts. As in
 //! storage's local_mount_path, resolve only the record of the open descriptor.
-use super::{Result, SteamRoot, UNKNOWN};
+use super::{LauncherError, Result, SteamRoot};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
+    fs::File,
     ops::Range,
-    os::unix::ffi::OsStringExt,
+    os::{fd::AsRawFd, unix::ffi::OsStringExt},
     path::{Component, Path, PathBuf},
 };
+
+const UNKNOWN: LauncherError = LauncherError::SteamMountUnavailable;
 
 pub(super) struct Mounts {
     bytes: Vec<u8>,
@@ -16,7 +19,7 @@ pub(super) struct Mounts {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct VolumePath {
-    device: u64,
+    device: (u32, u32),
     path: PathBuf,
 }
 
@@ -64,27 +67,54 @@ impl Mounts {
         Ok(Self { bytes, records })
     }
 
-    pub(super) fn locate(&self, root: &SteamRoot) -> Result<VolumePath> {
+    pub(super) fn locate(&self, root: &SteamRoot, directory: &File) -> Result<VolumePath> {
         let (mount, device) = root.mount_device().ok_or(UNKNOWN)?;
+        self.resolve(mount, device, root.path(), || {
+            let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            // SAFETY: fstatfs initializes stats on success. This is the same
+            // descriptor from which SteamRoot captured mnt_id and st_dev.
+            unsafe {
+                libc::fstatfs(directory.as_raw_fd(), stats.as_mut_ptr()) == 0
+                    && stats.assume_init().f_type == libc::BTRFS_SUPER_MAGIC
+            }
+        })
+    }
+
+    fn resolve(
+        &self,
+        mount: u64,
+        device: u64,
+        path: &Path,
+        btrfs: impl FnOnce() -> bool,
+    ) -> Result<VolumePath> {
         let record = self.records.get(&mount).ok_or(UNKNOWN)?;
         let mut fields = self.bytes[record.clone()].split(|&b| b == b' ');
-        let expected = format!("{}:{}", libc::major(device), libc::minor(device));
-        if fields.nth(1) != Some(expected.as_bytes()) {
-            return Err(UNKNOWN);
-        }
+        let (major, minor) = std::str::from_utf8(fields.nth(1).ok_or(UNKNOWN)?)
+            .ok()
+            .and_then(|s| s.split_once(':'))
+            .ok_or(UNKNOWN)?;
+        let volume = (
+            major.parse().map_err(|_| UNKNOWN)?,
+            minor.parse().map_err(|_| UNKNOWN)?,
+        );
         let base = decode(fields.next().ok_or(UNKNOWN)?)?;
         let point = decode(fields.next().ok_or(UNKNOWN)?)?;
         fields.find(|&field| field == b"-").ok_or(UNKNOWN)?;
         // Match storage's local filesystems. Remote or unknown mounts cannot
         // establish a unique local relationship between two installations.
         match fields.next().ok_or(UNKNOWN)? {
-            b"ext2" | b"ext3" | b"ext4" | b"btrfs" | b"f2fs" | b"xfs" | b"zfs" | b"bcachefs"
-            | b"vfat" | b"msdos" | b"exfat" | b"ntfs3" | b"ntfs" | b"tmpfs" | b"overlay" => {}
+            // Btrfs reports st_dev per subvolume. A NO_XDEV descent may
+            // cross subvolumes, but stays in the mount's physical tree.
+            // Keep st_dev paired with inode in SteamRoot for revalidation.
+            b"btrfs" if btrfs() => {}
+            b"ext2" | b"ext3" | b"ext4" | b"f2fs" | b"xfs" | b"zfs" | b"bcachefs" | b"vfat"
+            | b"msdos" | b"exfat" | b"ntfs3" | b"ntfs" | b"tmpfs" | b"overlay"
+                if volume == (libc::major(device), libc::minor(device)) => {}
             _ => return Err(UNKNOWN),
         }
-        let relative = root.path().strip_prefix(point).map_err(|_| UNKNOWN)?;
+        let relative = path.strip_prefix(point).map_err(|_| UNKNOWN)?;
         Ok(VolumePath {
-            device,
+            device: volume,
             path: base.join(relative),
         })
     }
@@ -140,6 +170,30 @@ mod tests {
     }
 
     #[test]
+    fn btrfs_uses_the_mount_tree_across_subvolumes_and_aliases() {
+        let table = b"10 1 0:31 /home /home rw - btrfs source rw\n\
+                      11 1 0:31 /home/Steam/steamapps /alias rw - btrfs source rw\n\
+                      12 1 0:32 /home/Steam/steamapps /other rw - btrfs source rw\n\
+                      13 1 0:xx / /broken rw - btrfs source rw\n";
+        let mounts = Mounts::parse(table.to_vec(), &|| false).unwrap();
+        let resolve = |id, dev, path: &str| {
+            mounts.resolve(id, libc::makedev(0, dev), Path::new(path), || true)
+        };
+        let library = resolve(10, 41, "/home/Steam").unwrap();
+        let game = resolve(10, 42, "/home/Steam/steamapps/common/Game").unwrap();
+        assert_eq!(game, library.child(Path::new("steamapps/common/Game")));
+        assert!(library.contains(&game));
+        assert_eq!(game, resolve(11, 42, "/alias/common/Game").unwrap());
+        assert!(game.contains(&resolve(11, 43, "/alias/common/Game/Nested").unwrap()));
+        assert!(!library.contains(&resolve(12, 44, "/other/common/Game").unwrap()));
+        assert!(resolve(13, 42, "/broken").is_err());
+        assert!(resolve(99, 42, "/home/Steam").is_err());
+        assert!(mounts
+            .resolve(10, 41, Path::new("/home/Steam"), || false)
+            .is_err());
+    }
+
+    #[test]
     fn trusts_only_the_open_mount_device_and_local_path() {
         let temp = tempfile::tempdir().unwrap();
         let root = SteamRoot::capture(temp.path()).unwrap();
@@ -149,7 +203,7 @@ mod tests {
             let line = format!("{id} 1 {device} /nested\\040root {point} rw - {kind} source rw\n");
             Mounts::parse(line.into_bytes(), &|| false)
                 .unwrap()
-                .locate(&root)
+                .locate(&root, &File::open(root.path()).unwrap())
         };
         assert!(locate("0:0", "/", "ext4").is_err());
         assert!(locate(&dev, "/", "fuse.example").is_err());

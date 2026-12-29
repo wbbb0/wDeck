@@ -394,14 +394,13 @@ fn volume_contract(page: &Page, key: &str) -> Option<Field> {
 }
 
 fn range_contract(field: &Field) -> Option<Field> {
-    if field.disabled {
+    if field.disabled || !matches!(&field.control, Control::Range { .. }) {
         return None;
     }
     let mut field = field.clone();
-    let Control::Range { value, .. } = &mut field.control else {
-        return None;
-    };
-    *value = 0;
+    if let Control::Range { value, .. } = &mut field.control {
+        *value = 0;
+    }
     field.control_generation = 0;
     field.default_value = None;
     field.default_label.clear();
@@ -2366,6 +2365,8 @@ mod tests {
         );
         let key = "mouse.left";
         let generation = wire.field(key).unwrap().control_generation;
+        assert_ne!(generation, 0);
+        assert!(!wire.field(key).unwrap().live_range);
         for value in ["1050", "1100", "1000", "950"] {
             let old = wire.revision;
             let (_, rev) = pages.authorize(role, old, key, value).unwrap();
@@ -2497,14 +2498,30 @@ mod tests {
         assert!(pages
             .authorize(Role::Shell, initial.revision, "brightness", "0")
             .is_none());
-        let mut disabled = slider(65);
-        disabled.fields[0].disabled = true;
-        let revoked = pages.grant(Role::Shell, view.clone(), disabled);
-        assert_ne!(revoked.revision, initial.revision);
-        assert!(pages
-            .authorize(Role::Shell, initial.revision, "brightness", "65")
-            .is_none());
-        let fresh = pages.grant(Role::Shell, view.clone(), slider(65));
+        let mut fresh = renewed;
+        for disabled in [false, true] {
+            let previous = fresh.fields[0].control_generation;
+            assert!(fresh.fields[0].live_range && previous != 0);
+            // A reused row can still carry both markers from the old slider.
+            let mut next = slider(65);
+            next.fields[0].clone_from(&fresh.fields[0]);
+            if disabled {
+                next.fields[0].disabled = true;
+            } else {
+                next.fields[0].control = Control::Action;
+            }
+            let revoked = pages.grant(Role::Shell, view.clone(), next);
+            assert!(!revoked.fields[0].live_range);
+            assert_eq!(revoked.fields[0].control_generation, 0);
+            assert_ne!(revoked.revision, fresh.revision);
+            assert!(pages
+                .authorize(Role::Shell, fresh.revision, "brightness", "65")
+                .is_none());
+            fresh = pages.grant(Role::Shell, view.clone(), slider(65));
+            assert!(fresh.fields[0].live_range);
+            assert_ne!(fresh.fields[0].control_generation, 0);
+            assert_ne!(fresh.fields[0].control_generation, previous);
+        }
         let mut changed = slider(66);
         changed.fields[1].control = Control::Toggle(true);
         assert_ne!(
@@ -2568,6 +2585,14 @@ mod tests {
             },
         );
         let current = pages.grant(role, view, page(10, true));
+        assert_ne!(
+            third.field(output).unwrap().control_generation,
+            current.field(output).unwrap().control_generation
+        );
+        assert_eq!(
+            third.field(input).unwrap().control_generation,
+            current.field(input).unwrap().control_generation
+        );
         assert!(pages
             .authorize(role, third.revision, output, "16")
             .is_none());

@@ -636,7 +636,7 @@ impl Network {
         &mut self,
         serial: u64,
         path: RemotePath,
-        list: &[RemoteItem],
+        list: &mut Vec<RemoteItem>,
         omitted: usize,
         picker: bool,
     ) {
@@ -651,7 +651,9 @@ impl Network {
         self.path = Some(path);
         self.issue = None;
         self.snapshot = serial;
-        self.entries = list.to_vec();
+        // Both a listing and a successful login can yield an empty directory.
+        // The caller has checked the pending serial and path or login revision.
+        self.entries = std::mem::take(list);
         self.omitted = omitted;
         self.refresh_matches();
         self.page = self.page.min(self.match_count().saturating_sub(1) / PAGE);
@@ -670,7 +672,13 @@ impl Network {
             self.panel.index = 0;
         }
     }
-    pub fn receive(&mut self, c: &mut Context, event: &NetworkEvent, picker: bool, visible: bool) {
+    pub fn receive(
+        &mut self,
+        c: &mut Context,
+        event: &mut NetworkEvent,
+        picker: bool,
+        visible: bool,
+    ) {
         match event {
             NetworkEvent::Catalog(items) => {
                 if self.catalog.as_ref() == Some(items) {
@@ -1352,7 +1360,7 @@ fn abandoned_discovery_only_resets_the_matching_delegation() {
 fn partial_results_do_not_create_selectable_rows_or_leak_into_the_next_listing() {
     let mut browser = Network::default();
     let path = RemotePath::default();
-    browser.listed(1, path.clone(), &[], 2, false);
+    browser.listed(1, path.clone(), &mut Vec::new(), 2, false);
     assert!(browser.panel.page.note.contains("已略过 2"));
     assert!(browser.panel.page.fields[0].label.contains("没有可浏览"));
     assert!(browser.chosen().is_none());
@@ -1362,10 +1370,10 @@ fn partial_results_do_not_create_selectable_rows_or_leak_into_the_next_listing()
         size: None,
         modified: None,
     };
-    browser.listed(2, path.clone(), &[item], 1, true);
+    browser.listed(2, path.clone(), &mut vec![item], 1, true);
     assert_eq!(browser.panel.page.fields.len(), 1);
     assert!(browser.panel.page.note.contains("已略过 1"));
-    browser.listed(3, path, &[], 0, false);
+    browser.listed(3, path, &mut Vec::new(), 0, false);
     assert!(!browser.panel.page.note.contains("已略过"));
     assert!(browser.panel.page.fields[0].label.contains("目录为空"));
 }
@@ -1390,27 +1398,61 @@ fn fixture_entries(count: usize) -> Vec<RemoteItem> {
 }
 
 #[test]
+fn accepted_directory_takes_the_reply_buffer_including_empty_results() {
+    let mut browser = Network::default();
+    let path = RemotePath::default();
+    let mut rows = fixture_entries(32_768);
+    let buffer = rows.as_ptr();
+    let last_name = rows.last().unwrap().name.as_ptr();
+    browser.listed(41, path.clone(), &mut rows, 3, false);
+    assert_eq!(browser.entries.as_ptr(), buffer);
+    assert_eq!(browser.entries.last().unwrap().name.as_ptr(), last_name);
+    assert_eq!(rows.capacity(), 0);
+    assert_eq!((browser.snapshot, browser.omitted), (41, 3));
+
+    browser.set_filter("game".into());
+    browser.page = 63;
+    browser.rebuild(false);
+    assert!(browser.panel.locate("entry.32766"));
+    let mut refreshed = fixture_entries(32_768);
+    browser.listed(42, path.clone(), &mut refreshed, 1, true);
+    assert_eq!(browser.page, 63);
+    assert_eq!(browser.match_count(), 16_384);
+    assert_eq!(browser.chosen().unwrap().location.parts, ["32766-Game"]);
+    assert_eq!((browser.snapshot, browser.omitted), (42, 1));
+
+    // An empty directory is still an authoritative snapshot.
+    let mut empty = Vec::with_capacity(4);
+    let allocated = empty.as_ptr();
+    browser.listed(43, path, &mut empty, 0, true);
+    assert_eq!(browser.entries.as_ptr(), allocated);
+    assert_eq!((browser.snapshot, browser.omitted), (43, 0));
+    assert!(browser.entries.is_empty() && browser.chosen().is_none());
+    assert_eq!(browser.page, 0);
+}
+
+#[test]
 fn identical_remote_rows_keep_motion_but_not_the_old_selection_grant() {
     let mut tab = Browser::default();
     tab.net.active = true;
     let path = RemotePath::default();
     let mut rows = fixture_entries(60);
-    tab.net.listed(7, path.clone(), &rows, 0, false);
+    tab.net.listed(7, path.clone(), &mut rows.clone(), 0, false);
     assert!(tab.net.panel.locate("entry.6"));
     tab.net.panel.restore_anchor(23.5);
     let first = tab.target();
     let anchor = tab.net.panel.anchor();
     assert_eq!(anchor, Some(23.5));
-    tab.net.listed(8, path.clone(), &rows, 0, false);
+    tab.net.listed(8, path.clone(), &mut rows.clone(), 0, false);
     assert_ne!(first, tab.target());
     assert!(first.keeps_scroll(tab.target()));
     assert_eq!(anchor, tab.net.panel.anchor());
     rows[0].name = "another".into();
-    tab.net.listed(9, path.clone(), &rows, 0, false);
+    tab.net.listed(9, path.clone(), &mut rows.clone(), 0, false);
     assert!(!first.keeps_scroll(tab.target()));
     let changed = tab.target();
     rows[0].directory = true;
-    tab.net.listed(10, path, &rows, 0, false);
+    tab.net.listed(10, path, &mut rows, 0, false);
     assert!(!changed.keeps_scroll(tab.target()));
 }
 
@@ -1418,8 +1460,7 @@ fn identical_remote_rows_keep_motion_but_not_the_old_selection_grant() {
 fn directory_matching_preserves_entry_indices_on_page_turn_and_query_change() {
     let mut browser = Network::default();
     let path = RemotePath::default();
-    let entries = fixture_entries(1024);
-    browser.listed(1, path.clone(), &entries, 0, false);
+    browser.listed(1, path.clone(), &mut fixture_entries(1024), 0, false);
     assert!(browser.matches.is_none());
 
     browser.set_filter("GAME".into());
@@ -1434,7 +1475,7 @@ fn directory_matching_preserves_entry_indices_on_page_turn_and_query_change() {
     browser.set_filter("Guide".into());
     assert_eq!(browser.match_count(), 512);
     assert_eq!(browser.visible_indices().next(), Some(513));
-    browser.listed(2, path, &entries[..4], 0, false);
+    browser.listed(2, path, &mut fixture_entries(4), 0, false);
     assert_eq!(browser.page, 0);
     assert_eq!(browser.visible_indices().collect::<Vec<_>>(), [1, 3]);
     browser.clear_entries();

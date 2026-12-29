@@ -82,12 +82,14 @@ impl Browser {
         }
     }
 
-    pub fn network_event(&mut self, c: &mut Context, event: &NetworkEvent, visible: bool) {
+    /// Dispatch in the original tab order. Only the owner of a validated
+    /// directory reply moves its entries. Broadcasts remain intact for all tabs.
+    pub fn network_event(&mut self, c: &mut Context, event: &mut NetworkEvent, visible: bool) {
         if !matches!(self.picker, None | Some(Pick::Source)) {
             return;
         }
         self.net.browser = self.id;
-        let locations = match event {
+        let locations = match &*event {
             NetworkEvent::Catalog(items)
                 if self.path.as_os_str().is_empty()
                     && self.filter.is_empty()

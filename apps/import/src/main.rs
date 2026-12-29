@@ -140,7 +140,7 @@ impl wdeck_ui::Application for Importer {
                 }
             }
             Action::Receive(Event::Network(
-                event @ (NetworkEvent::Catalog(_)
+                mut event @ (NetworkEvent::Catalog(_)
                 | NetworkEvent::Result { .. }
                 | NetworkEvent::Saved { .. }
                 | NetworkEvent::AddFinished { .. }
@@ -150,7 +150,7 @@ impl wdeck_ui::Application for Importer {
                 | NetworkEvent::DiscoveryReset),
             )) => {
                 for (current, browser) in self.browsers() {
-                    browser.network_event(c, &event, current && c.active);
+                    browser.network_event(c, &mut event, current && c.active);
                 }
             }
             Action::Receive(Event::Page(Some(page))) if self.browser().is_some() => {
@@ -194,9 +194,9 @@ impl Wizard {
             {
                 self.dismiss(c)
             }
-            Action::Receive(Event::Network(event)) => {
+            Action::Receive(Event::Network(mut event)) => {
                 if let Some(browser) = self.browser.as_mut() {
-                    browser.network_event(c, &event, true)
+                    browser.network_event(c, &mut event, true)
                 }
             }
             Action::Receive(Event::Pick { purpose, path }) => {

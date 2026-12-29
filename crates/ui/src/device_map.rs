@@ -147,16 +147,16 @@ impl Context {
         true
     }
 
-    pub(super) fn map_hints(&self) {
+    pub(super) fn map_hints(&self) -> Vec<Hint> {
         let Some(panel) = self.remote.as_ref() else {
-            return;
+            return Vec::new();
         };
         let mut rows = Vec::new();
         rows.push(hint(Nav::Lt, "布局选项", Emphasis::Normal, false));
         if let Some((f, tone)) = panel.footer(Nav::Y) {
             rows.push(hint(Nav::Y, &f.label, tone, f.disabled));
         }
-        render_hints(&self.w, rows);
+        rows
     }
 
     pub(super) fn render_device_map(&mut self) -> bool {

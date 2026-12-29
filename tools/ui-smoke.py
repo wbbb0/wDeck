@@ -2014,6 +2014,61 @@ def exercise_warning_status(home, out, tmp):
     print("Global warnings in Home, Files, Import, Sidebar and nested Sidebar passed")
 
 
+def exercise_footer_hints(app, tmp):
+    # The regular tab advertises tab actions. Both triggers still navigate.
+    with client(app.with_name("wdeck-files"), "files", tmp) as (link, _):
+        root = read(link)["command"]["Browse"]
+        rows = [dict(path=f"/item{i}", name=f"item{i}", directory=True,
+                     size=None, detail="", icon="") for i in range(30)]
+        browse_reply(link, root, rows)
+        browse_applied(link)
+        send(link, {"Navigate": "rt"})
+        send(link, {"Navigate": "a"})
+        child = read(link)["command"]["Browse"]
+        assert child["path"] in {row["path"] for row in rows[1:]}, child
+        entries = [dict(row, path=child["path"] + row["path"]) for row in rows]
+        browse_reply(link, child, entries)
+        browse_applied(link)
+        for button in ("down", "lt", "a"):
+            send(link, {"Navigate": button})
+        assert read(link)["command"]["Browse"]["path"] == entries[0]["path"]
+
+    # An unchanged row need not be rewritten, but the old press must expire.
+    with client(app, "shell", tmp) as (link, win):
+        link.settimeout(3)
+        page = quick_page(1, 60, 40, 0, "rail.quick", "wifi")["Page"]
+        wifi = page["fields"][2]
+        action = dict(wifi, key="old", label="查看", control="Action",
+                      footer=dict(nav="x", emphasis="Normal"))
+
+        def show(revision, *actions):
+            send(link, {"Page": dict(page, revision=revision, fields=[wifi, *actions])})
+            browse_applied(link)
+
+        show(1, action)
+        time.sleep(.3)
+        width, height = map(int, xd("getdisplaygeometry").split())
+        unit = min(width / 960, height / 536)
+        x, y = width - round(310 * unit), height - round(26 * unit)
+        xd("mousemove", "--window", win, x, y, "mousedown", 1, "sleep", .08)
+        action = dict(action, key="new")
+        show(2, action)
+        xd("mouseup", 1, "sleep", .05)
+        browse_applied(link)
+        xd("click", 1)
+        expect_page_field(link, 2, "new")
+        # Force More even when the sidebar sits on a wide display.
+        other = dict(action, key="other", label="查看此项目的更多详细信息和所有可用操作及历史记录",
+                     footer=dict(nav="y", emphasis="Normal"))
+        show(3, action, other)
+        time.sleep(.1)
+        xd("mousemove", x, y, "click", 1, "sleep", .15)
+        browse_applied(link)
+        xd("mousemove", x, y - round(93 * unit), "click", 1)
+        expect_page_field(link, 3, "new")
+    print("File triggers, replaced sidebar targets and overflow actions passed")
+
+
 def exercise_sidebar_focus(app, out, tmp):
     with client(app, "shell", tmp) as (link, win):
         link.settimeout(3)
@@ -4649,6 +4704,7 @@ if __name__=="__main__":
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_patch_pickers(home, args.out, Path(path))
             exercise_file_actions(home.with_name("wdeck-files"), Path(path))
+            exercise_footer_hints(home.with_name("wdeck-shell"), Path(path))
             exercise_network(home.with_name("wdeck-files"), args.out, Path(path))
             exercise_network_protocols(home.with_name("wdeck-files"), args.out, Path(path))
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)

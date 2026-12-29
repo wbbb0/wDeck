@@ -1,7 +1,7 @@
 //! The same directory navigation and embedded picker are used by Files and Import.
 mod connection;
 mod network;
-use crate::{hints, Action, Context, Panel};
+use crate::{Action, Context, Panel};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -768,22 +768,27 @@ impl Browser {
         c.w.set_page(true);
         let content = c.render_panel(&mut self.panel, true);
         c.w.set_data(content);
-        let picker = self.picker.is_some();
         let up = if self.path.as_os_str().is_empty() {
             "返回"
         } else {
             "上一级"
         };
-        hints(
-            &c.w,
-            &[
+        if self.picker.is_some() {
+            c.set_base_hints(&[
                 (Nav::B, up),
-                (Nav::X, if picker { "菜单" } else { "新建标签" }),
-                (Nav::Y, if picker { "选择" } else { "菜单" }),
+                (Nav::X, "菜单"),
+                (Nav::Y, "选择"),
                 (Nav::Lt, "回到顶部"),
                 (Nav::Rt, "下翻"),
-            ],
-        );
+            ]);
+        } else {
+            c.set_base_hints(&[
+                (Nav::X, "新建标签"),
+                (Nav::Close, "关标签"),
+                (Nav::Y, "菜单"),
+                (Nav::B, up),
+            ]);
+        }
     }
 }
 pub(crate) fn entry_field(key: String, name: &str, directory: bool, detail: String) -> Field {

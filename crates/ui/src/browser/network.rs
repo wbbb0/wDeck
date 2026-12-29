@@ -1238,45 +1238,36 @@ impl Network {
         let content = c.render_panel(&mut self.panel, true);
         c.w.set_data(content);
         if self.edit.is_some() {
-            hints(
-                &c.w,
-                &[
-                    (
-                        Nav::B,
-                        if self.add.is_some() {
-                            "返回"
-                        } else {
-                            "取消"
-                        },
-                    ),
-                    (Nav::X, "测试"),
-                    (Nav::Y, "保存"),
-                ],
-            )
+            c.set_base_hints(&[
+                (
+                    Nav::B,
+                    if self.add.is_some() {
+                        "返回"
+                    } else {
+                        "取消"
+                    },
+                ),
+                (Nav::X, "测试"),
+                (Nav::Y, "保存"),
+            ])
         } else if self.add.is_some() {
-            hints(&c.w, &[(Nav::B, "返回"), (Nav::X, "重新扫描")])
+            c.set_base_hints(&[(Nav::B, "返回"), (Nav::X, "重新扫描")])
         } else if picker {
             if self.at_server() {
-                hints(&c.w, &[(Nav::B, "返回"), (Nav::X, "菜单")])
+                c.set_base_hints(&[(Nav::B, "返回"), (Nav::X, "菜单")])
             } else if self.path.is_some() {
-                hints(
-                    &c.w,
-                    &[(Nav::B, "返回"), (Nav::X, "菜单"), (Nav::Y, "选择")],
-                )
+                c.set_base_hints(&[(Nav::B, "返回"), (Nav::X, "菜单"), (Nav::Y, "选择")])
             } else if self
                 .panel
                 .field()
                 .is_some_and(|field| field.key.starts_with("net."))
             {
-                hints(&c.w, &[(Nav::B, "返回"), (Nav::Y, "管理连接")])
+                c.set_base_hints(&[(Nav::B, "返回"), (Nav::Y, "管理连接")])
             } else {
-                hints(&c.w, &[(Nav::B, "返回")])
+                c.set_base_hints(&[(Nav::B, "返回")])
             }
         } else {
-            hints(
-                &c.w,
-                &[(Nav::B, "返回"), (Nav::X, "新建标签"), (Nav::Y, "菜单")],
-            )
+            c.set_base_hints(&[(Nav::B, "返回"), (Nav::X, "新建标签"), (Nav::Y, "菜单")])
         }
     }
 }

@@ -6,7 +6,6 @@ mod preview;
 mod sidebar;
 use wdeck_protocol::*;
 use wdeck_ui::{
-    hints,
     scroll::{Axis, Surface},
     slint::Image,
     sync_rows, Action, Context, Line, OperationHint, SheetData,
@@ -565,7 +564,7 @@ impl wdeck_ui::Application for Switcher {
         if self.presented == Presentation::Sidebar {
             self.sidebar.render(c);
         } else {
-            hints(&c.w, &self.footer_hints());
+            c.set_base_hints(&self.footer_hints());
         }
     }
 }

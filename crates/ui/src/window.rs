@@ -372,6 +372,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     }
     link.listen();
     let c = Context {
+        base_hints: None,
         input_epoch: 0,
         frame: Default::default(),
         hud: Default::default(),

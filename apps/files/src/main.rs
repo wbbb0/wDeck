@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use wdeck_protocol::*;
 use wdeck_ui::{
     browser::{Browser, Operation, SourceScope},
-    hints,
     scroll::Surface,
     Action, Context,
 };
@@ -573,26 +572,7 @@ impl wdeck_ui::Application for Files {
         }
         c.w.set_tab(self.index as i32);
         c.tabs(&names);
-        let tab = &mut self.tabs[self.index];
-        tab.render(c);
-        if tab.picker.is_none() && !tab.network_active() {
-            hints(
-                &c.w,
-                &[
-                    (Nav::X, "新建标签"),
-                    (Nav::Close, "关标签"),
-                    (Nav::Y, "菜单"),
-                    (
-                        Nav::B,
-                        if tab.path.as_os_str().is_empty() {
-                            "返回"
-                        } else {
-                            "上一级"
-                        },
-                    ),
-                ],
-            );
-        }
+        self.tabs[self.index].render(c);
     }
 }
 

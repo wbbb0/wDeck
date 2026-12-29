@@ -301,7 +301,7 @@ fn stick_screenshot_uses_the_crossing_and_never_repeats() {
         }
         assert!(
             matches!(&take(&mut engine).0[..],[InputEvent::Screenshot(press)] if press.pressed_at == now
-            && press.control == ScreenshotControl::Stick {side:StickSide::Left,direction:Navigation::Up})
+            && press.control == SystemControl::Stick {side:StickSide::Left,direction:Navigation::Up})
         );
     }
 }

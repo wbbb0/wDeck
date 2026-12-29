@@ -1509,11 +1509,6 @@ impl Engine {
         }
     }
 
-    fn sidebar_press(&self, source: SidebarSource) -> Option<SidebarPress> {
-        let timeline = self.sidebar.as_ref()?;
-        Some(timeline.capture(self.generation, 0, source, self.source_time))
-    }
-
     fn modifier(&self) -> Option<Button> {
         if matches!(self.target, Target::Ui { .. }) {
             Some(SystemKeys::UI_MODIFIER)
@@ -1577,8 +1572,7 @@ impl Engine {
                     if action == SystemAction::Screenshot {
                         self.mapped_screenshot(source);
                     } else if action == SystemAction::Sidebar && self.sidebar.is_some() {
-                        let (Source::Pad(device, _) | Source::StickDirection(device, ..)) = source
-                        else {
+                        let Some((device, control)) = source.system_control() else {
                             return;
                         };
                         let request = if self.mapped_mode() {
@@ -1594,7 +1588,7 @@ impl Engine {
                             None
                         };
                         if let Some(press) =
-                            self.sidebar_press(SidebarSource::Mapping { device, request })
+                            self.sidebar_press(SidebarSource::Mapping { device, request }, control)
                         {
                             self.event(InputEvent::SidebarGesture {
                                 press,

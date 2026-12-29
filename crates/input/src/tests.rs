@@ -1053,23 +1053,23 @@ fn reserves_safety_keys_and_only_consumes_one_home_terminal_action() {
     assert_eq!(home(&mut engine), [HomeAction::ToggleSwitcher]);
     button(&mut engine, 1, Button::QuickAccess, true, at(base, 1200));
     button(&mut engine, 1, Button::QuickAccess, false, at(base, 1210));
-    assert_eq!(
-        take(&mut engine),
-        (
-            vec![InputEvent::SidebarGesture {
+    let (events, output) = take(&mut engine);
+    assert!(output.is_empty());
+    assert!(matches!(
+        events.as_slice(),
+            [InputEvent::SidebarGesture {
                 press: SidebarPress {
                     generation: 1,
                     gesture: 0, // numbered only when the worker actually delivers it
-                    lease: None,
+                    lease: Some(lease),
+                    control: Some(SystemControl::Button(Button::QuickAccess)),
                     pressed_at: None,
                     source: SidebarSource::QuickAccess { device: 1 },
                     banner: SidebarBanner::Unknown
                 },
                 fn_held: false
-            }],
-            vec![]
-        )
-    );
+            }] if lease.current()
+    ));
 }
 
 #[test]

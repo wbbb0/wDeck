@@ -963,13 +963,27 @@ def exercise_browser_scroll(app, role, tmp):
     if files:
         # Identical row numbers in two tabs are not the same click target.
         with client(app, role, tmp) as (link, win):
+            root = read(link)["command"]["Browse"]
+            browse_reply(link, root, [dict(rows[0], path="/other")])
+            send(link, {"Navigate": "a"})
             other = read(link)["command"]["Browse"]
-            browse_reply(link, other, [dict(rows[0], path="/other/0")])
+            assert other["path"] == "/other"
+            browse_reply(link, other, [dict(row, name=f"Other {i:03}", path=f"/other/{i}")
+                                       for i, row in enumerate(rows)])
             send(link, {"OpenPath": "/live"})
             live = read(link)["command"]["Browse"]
             browse_reply(link, live, rows)
             browse_applied(link)
-            time.sleep(.2)
+            # Compare only row labels, excluding the tab strip and path.
+            xd("mousemove", 1, 1)
+            labels = (130, 185, 660, 570)
+            original = settled_content(labels)
+            send(link, {"Navigate": "lb"})
+            browse_applied(link)
+            assert settled_content(labels) != original
+            send(link, {"Navigate": "rb"})
+            browse_applied(link)
+            assert settled_content(labels) == original
             with browser_press(link, win, 340, 202):
                 send(link, {"Navigate": "lb"})
             browse_applied(link)

@@ -1,6 +1,7 @@
 //! The same directory navigation and embedded picker are used by Files and Import.
 mod connection;
 mod network;
+pub(crate) mod rows;
 use crate::{Action, Context, Panel};
 use std::{
     collections::HashMap,
@@ -40,7 +41,7 @@ pub struct Browser {
     pub path: PathBuf,
     pub entries: Vec<Item>,
     patch_rows: Vec<usize>,
-    pub panel: Panel,
+    panel: Panel,
     pub hidden: bool,
     pub loading: bool,
     refresh_required: bool,
@@ -815,6 +816,27 @@ impl Browser {
         Operation::None
     }
     pub fn render(&mut self, c: &mut Context) {
+        self.render_listing(c, false);
+    }
+
+    /// Only the Files host knows whether an unfiltered tab is delegated.
+    pub fn render_ordinary(&mut self, c: &mut Context) {
+        self.render_listing(c, true);
+    }
+
+    fn reusable_listing(&self, role: Role, ordinary: bool) -> Option<Target> {
+        (ordinary
+            && role == Role::Files
+            && self.ready
+            && self.id != 0
+            && self.picker.is_none()
+            && !self.path.as_os_str().is_empty()
+            && self.filter.is_empty()
+            && !self.entries.is_empty())
+        .then(|| self.target())
+    }
+
+    fn render_listing(&mut self, c: &mut Context, ordinary: bool) {
         if self.net.active {
             return self.net.render(c, self.picker.is_some());
         }
@@ -822,7 +844,18 @@ impl Browser {
             self.refresh(c);
         }
         c.w.set_page(true);
-        let content = c.render_panel(&mut self.panel, true);
+        let content = if let Some(source) = self.reusable_listing(c.role, ordinary) {
+            self.panel.render_pane(
+                &mut c.art,
+                &c.w,
+                false,
+                true,
+                c.input_epoch,
+                crate::panel::Pane::Files(source),
+            )
+        } else {
+            c.render_panel(&mut self.panel, true)
+        };
         c.w.set_data(content);
         let up = if self.path.as_os_str().is_empty() {
             "返回"

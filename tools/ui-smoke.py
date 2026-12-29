@@ -2801,8 +2801,41 @@ def exercise_preview(app, tmp):
     print("XComposite preview, rounded corners, pause retention and private surface revocation passed")
 
 
+@contextmanager
+def motion_scanline():
+    """Read just the measured row. Full desktop copies miss short motion phases."""
+    import ctypes as c
+    import runpy
+    if os.environ.get("WD_ISOLATED") != "1":
+        raise RuntimeError("motion test requires the private Xvfb display")
+    fixture = runpy.run_path(str(Path(__file__).parent / "fixtures/x11_window.py"))
+    x = fixture["Display"]()
+    ptr, xid, integer = c.c_void_p, c.c_ulong, c.c_int
+    try:
+        screen = x.bind("DefaultScreen", integer, ptr)(x.display)
+        width = x.bind("DisplayWidth", integer, ptr, integer)(x.display, screen)
+        height = x.bind("DisplayHeight", integer, ptr, integer)(x.display, screen)
+        assert x.bind("DefaultDepth", integer, ptr, integer)(x.display, screen) == 24
+        capture = x.bind("GetImage", ptr, ptr, xid, integer, integer, c.c_uint, c.c_uint, xid, integer)
+        pixel = x.bind("GetPixel", xid, ptr, integer, integer)
+        release = x.bind("DestroyImage", integer, ptr)
+
+        def red(fraction):
+            image = capture(x.display, x.root, 0, int(height*fraction), width, 1, xid(-1), 2)
+            assert image
+            try:
+                # Xvfb RGB24, independent of the native image byte order.
+                return bytes((pixel(image, i, 0) >> 16) & 255 for i in range(width))
+            finally:
+                release(image)
+
+        yield red
+    finally:
+        x.bind("CloseDisplay", integer, ptr)(x.display)
+
+
 def exercise_motion(app, tmp):
-    with client(app, "switcher", tmp, standby=True) as (link, _):
+    with motion_scanline() as red, client(app, "switcher", tmp, standby=True) as (link, _):
         cards = [dict(id=name, title=name, subtitle="", art="",
                       foreground=i == 0, attention=False)
                  for i, name in enumerate(["fixture-game", "files"])]
@@ -2811,11 +2844,9 @@ def exercise_motion(app, tmp):
             end = time.monotonic() + duration
             widths, gaps = [], []
             while time.monotonic() < end:
-                frame = ImageGrab.grab().convert("RGB")
-                w, h = frame.size
                 # Sample the solid area above the centred title fallback.
-                y = int(h * row_fraction)
-                row = frame.crop((0, y, w, y+1)).getchannel("R").tobytes()
+                row = red(row_fraction)
+                w = len(row)
                 # As the unanchored image fades its colour approaches the black X root.
                 widths.append((w - row.count(0) if fading else row.count(37)) / w)
                 if widths[-1] > .95:

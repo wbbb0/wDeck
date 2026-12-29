@@ -100,12 +100,14 @@ pub fn strings(items: impl IntoIterator<Item = impl AsRef<str>>) -> ModelRc<Shar
     model(items.into_iter().map(|s| s.as_ref().into()).collect())
 }
 pub fn hints(w: &Deck, items: &[(Nav, &str)]) {
-    operation_hints(
-        w,
-        items
-            .iter()
-            .map(|&(nav, text)| OperationHint::new(nav, text)),
-    );
+    render_hints(w, hint_rows(items));
+}
+
+fn hint_rows(items: &[(Nav, &str)]) -> Vec<Hint> {
+    items
+        .iter()
+        .filter_map(|&(nav, text)| OperationHint::new(nav, text).render())
+        .collect()
 }
 
 pub struct OperationHint<'a> {
@@ -286,6 +288,7 @@ impl Bookmark {
 
 pub struct Context {
     pub w: Deck,
+    base_hints: Option<Vec<Hint>>,
     pub role: Role,
     pub active: bool,
     adjusting: Option<input::Adjustment>,
@@ -331,6 +334,12 @@ pub struct Context {
     pub status: Status,
 }
 impl Context {
+    /// Supply this render's main footer before panel actions and overlays
+    /// take precedence. Picker and switcher underlays own independent models.
+    pub fn set_base_hints(&mut self, items: &[(Nav, &str)]) {
+        self.base_hints = Some(hint_rows(items));
+    }
+
     pub fn sidebar(&self) -> bool {
         self.role == Role::Shell || self.w.get_nested_sidebar()
     }
@@ -1968,9 +1977,12 @@ impl Runtime {
         let map_visible = c.render_device_map();
         self.app.render_underlay(c);
         let compact = sidebar && !editor;
-        if !full || compact {
+        let mut footer = if !full || compact {
             self.app.render(c);
-        }
+            c.base_hints.take()
+        } else {
+            None
+        };
         let dropdown = c.local.as_ref().is_some_and(|p| p.choice.is_some());
         if c.w.get_dropdown() != dropdown {
             c.cancel_scroll(Surface::Sheet);
@@ -2033,15 +2045,15 @@ impl Runtime {
             }
         }
         if c.edit.is_some() {
-            hints(&c.w, &[]);
+            footer = Some(Vec::new());
         } else if dropdown {
-            if compact && !dialog {
-                hints(&c.w, &[]);
+            footer = Some(if compact && !dialog {
+                Vec::new()
             } else {
-                hints(&c.w, &[(Nav::B, "取消"), (Nav::A, "选择")]);
-            }
+                hint_rows(&[(Nav::B, "取消"), (Nav::A, "选择")])
+            });
         } else if map_visible && !dialog {
-            c.map_hints();
+            footer = Some(c.map_hints());
         } else if let Some((p, order)) = c.panel().and_then(|p| p.order.as_ref().map(|o| (p, o))) {
             let holding = order.holding();
             let mut rows = vec![hint(
@@ -2071,14 +2083,14 @@ impl Runtime {
                     false,
                 ));
             }
-            render_hints(&c.w, rows);
+            footer = Some(rows);
         } else if let Some(p) = c.panel() {
             let menu = p
                 .field()
                 .is_some_and(|f| !f.disabled && matches!(f.control, Control::Menu));
             if !compact || dialog || !c.w.get_on_rail() || p.page.style == Style::Feed {
                 let mut rows = if compact && !dialog {
-                    c.w.get_hints().iter().collect::<Vec<_>>()
+                    footer.take().unwrap_or_default()
                 } else if c.adjustable_control().is_some() {
                     vec![hint(
                         Nav::A,
@@ -2210,11 +2222,14 @@ impl Runtime {
                     rows.retain(|old| old.key != reset.key);
                     rows.push(reset);
                 }
-                render_hints(&c.w, rows);
+                footer = Some(rows);
             }
         }
-        if dialog && !dropdown {
-            c.w.set_dialog_footer(c.w.get_hints().row_count() > 0);
+        if let Some(rows) = footer {
+            if dialog && !dropdown {
+                c.w.set_dialog_footer(!rows.is_empty());
+            }
+            render_hints(&c.w, rows);
         }
         let dialog_id = if dialog {
             let local = c.local.as_ref().and_then(|panel| match &panel.choice {

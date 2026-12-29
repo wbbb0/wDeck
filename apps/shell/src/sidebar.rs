@@ -1,5 +1,5 @@
 use wdeck_protocol::*;
-use wdeck_ui::{hints, model, Action, Context, ShelfItem, SidebarFocus};
+use wdeck_ui::{model, Action, Context, ShelfItem, SidebarFocus};
 
 #[derive(Default)]
 pub(crate) struct Sidebar {
@@ -134,7 +134,7 @@ impl wdeck_ui::Application for Sidebar {
         // A card can have two independent actions. Keep the same footer
         // height when crossing grid cells or moving to its inner list.
         if c.w.get_floating_reader() {
-            hints(&c.w, &[(Nav::B, "收起")]);
+            c.set_base_hints(&[(Nav::B, "收起")]);
         } else if let Some(panel) = c
             .remote
             .as_ref()
@@ -157,9 +157,9 @@ impl wdeck_ui::Application for Sidebar {
                 Some(f) if matches!(f.control, Control::Toggle(_)) => &[(Nav::A, "切换")],
                 _ => &[],
             };
-            hints(&c.w, actions);
+            c.set_base_hints(actions);
         } else {
-            hints(&c.w, &[]);
+            c.set_base_hints(&[]);
         }
     }
 }

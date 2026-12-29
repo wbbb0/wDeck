@@ -898,6 +898,29 @@ def exercise_patch_pickers(home, out, tmp):
         nav("y", "y")
         expect_page_field(link, 5, "patch.install")
         browse_applied(link)
+        # There is no selectable body row on the result page. Escape, the
+        # pointer and controller must use the same current footer grant.
+        back = dict(preview["fields"][0], key="back", label="返回",
+                    footer=dict(nav="b", emphasis="Normal"))
+        result = dict(preview, id="patch.result", title="补丁安装结果", revision=6,
+                      fields=[back], error="游戏安装已变化")
+        send(link, {"Page": result})
+        browse_applied(link)
+        nav("b")
+        expect_page_field(link, 6, "back")
+        key("Escape")
+        expect_page_field(link, 6, "back")
+        width, height = map(int, xd("getdisplaygeometry").split())
+        unit = min(width / 960, height / 536)
+        xd("mousemove", "--window", win, round(48 * unit), height - round(26 * unit),
+           "mousedown", 1, "sleep", .08)
+        send(link, {"Page": dict(result, revision=7)})
+        browse_applied(link)
+        xd("mouseup", 1)
+        browse_applied(link)
+        xd("click", 1)
+        expect_page_field(link, 7, "back")
+        browse_applied(link)
     print("Patch picker ownership, row choices, locked selections and preview guard passed")
 
 

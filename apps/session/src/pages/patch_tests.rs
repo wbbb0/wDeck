@@ -98,16 +98,21 @@ fn patch_actor_orphan_receipt_is_reviewable_without_touching_files() -> Result<(
 #[test]
 #[ignore = "requires isolated Xvfb and built management client"]
 fn patch_actor_from_game_to_confirmed_files() -> Result<()> {
+    isolated("pages::patch_tests::isolated_game_wizard")
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home, Files and Shell"]
+fn patch_actor_result_returns_through_the_committed_client() -> Result<()> {
+    isolated("pages::patch_tests::isolated_patch_returns")
+}
+
+fn isolated(test: &str) -> Result<()> {
     ensure!(crate::enabled("WD_ISOLATED"), "isolated only");
     let home = tempfile::tempdir()?;
     let xdg = tempfile::tempdir()?;
     let status = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "--ignored",
-            "--exact",
-            "pages::patch_tests::isolated_game_wizard",
-            "--nocapture",
-        ])
+        .args(["--ignored", "--exact", test, "--nocapture"])
         .env("HOME", home.path())
         .env("WD_PATCH_TEST_HOME", home.path())
         .env("XDG_CONFIG_HOME", xdg.path().join("config"))
@@ -123,9 +128,7 @@ fn patch_actor_from_game_to_confirmed_files() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "launched by the patch actor with its own home"]
-fn isolated_game_wizard() -> Result<()> {
+fn isolated_home() -> Result<PathBuf> {
     let home =
         PathBuf::from(std::env::var_os("WD_PATCH_TEST_HOME").context("missing disposable home")?);
     ensure!(
@@ -133,6 +136,142 @@ fn isolated_game_wizard() -> Result<()> {
             && Some(home.as_os_str()) == std::env::var_os("HOME").as_deref(),
         "isolated only"
     );
+    Ok(home)
+}
+
+fn load_fixture_catalog(core: &mut Core) -> Result<uuid::Uuid> {
+    let discovered = wdeck_launcher::steam_root_discovery();
+    let steam = discovered.state.ready().context("fixture steam root")?;
+    let catalogue = wdeck_launcher::discover_steam(steam.path())?;
+    core.apply_catalog(
+        crate::catalog::CatalogScan::read(Some(catalogue)),
+        &discovered,
+        false,
+    )?;
+    Ok(db::steam_id("42").unwrap())
+}
+
+#[test]
+#[ignore = "launched by the patch actor with its own home"]
+fn isolated_patch_returns() -> Result<()> {
+    let home = isolated_home()?;
+    let (game, _) = crate::patch_jobs::patch_fixture(&home)?;
+    let (tx, signals) = crossbeam_channel::unbounded();
+    let (updates, requests) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(&home)?, false, tx, updates)?;
+    core.theme.reduced = true;
+    let pump = crate::frame::frame_pump(signals, requests.clone());
+    pump(&mut core, false)?;
+    let install = load_fixture_catalog(&mut core)?;
+    let id = install.to_string();
+    // The catalogue still admits the menu. The worker must reject this
+    // missing directory, independently of the host's filesystem layout.
+    fs::rename(&game, game.with_file_name("Moved"))?;
+
+    let back = |core: &mut Core| -> Result<u64> {
+        settle(core)?;
+        assert!(core.focus.valid(core.focus.epoch, GAME));
+        let page = shown(core);
+        assert_eq!(page.id, "patch.result");
+        assert!(!page.error.is_empty());
+        let revision = page.revision;
+        core.ui.emit(GAME, Event::Navigate(Nav::B));
+        core.ui.emit(GAME, Event::Ping(revision));
+        let mut got_back = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match requests.recv_deadline(deadline)? {
+                clients::Update::Request(role, epoch, msg) => {
+                    let barrier =
+                        role == GAME && matches!(msg.command, Command::Pong(n) if n == revision);
+                    if let Command::Field {
+                        key,
+                        revision: rev,
+                        value,
+                    } = &msg.command
+                    {
+                        assert_eq!(role, GAME);
+                        assert!(!got_back && key == "back" && *rev == revision && value.is_empty());
+                        got_back = true;
+                    }
+                    core.request(role, epoch, msg)?;
+                    if barrier {
+                        break;
+                    }
+                }
+                clients::Update::Lost(role, epoch) => assert_ne!(core.ui.epoch(role), Some(epoch)),
+            }
+        }
+        assert!(
+            got_back,
+            "the live Game client ignored B on the result page"
+        );
+        pump(core, false)?;
+        assert!(!core.patches.has_draft(install));
+        Ok(revision)
+    };
+
+    core.game_action(&id, GameAction::Menu)?;
+    let menu = &core.pages.permits[&Role::Home].wire;
+    assert!(menu.accepts(menu.revision, "patch", ""));
+    core.field(Role::Home, menu.revision, "patch", String::new())?;
+    pump(&mut core, false)?;
+    let first = back(&mut core)?;
+    assert!(core.focus.valid(core.focus.epoch, Role::Home));
+    assert!(core.management.by_install(GAME, install).is_none());
+
+    core.game_action(&id, GameAction::Details)?;
+    pump(&mut core, false)?;
+    let owner = core.owner_task().context("missing Game task")?;
+    let details = View::Game(id.clone(), GameTab::Install);
+    assert_eq!(core.pages.view(GAME), Some(details.clone()));
+    click(&mut core, "patch")?;
+    settle(&mut core)?;
+    core.field(GAME, first, "back", String::new())?;
+    assert!(core.patches.has_draft(install));
+    let covered = shown(&core).revision;
+    core.layer(Role::Shell, false)?;
+    pump(&mut core, false)?;
+    assert!(core.focus.valid(core.focus.epoch, Role::Shell));
+    core.return_from_layer()?;
+    pump(&mut core, false)?;
+    assert_ne!(shown(&core).revision, covered);
+    core.field(GAME, covered, "back", String::new())?;
+    assert!(core.patches.has_draft(install));
+    back(&mut core)?;
+    assert_eq!(core.owner_task().as_ref(), Some(&owner));
+    assert_eq!(core.pages.view(GAME), Some(details.clone()));
+
+    core.open(GAME, Route::Files(None))?;
+    pump(&mut core, false)?;
+    let ticket = crate::patches::file_ticket(&mut core, install)?;
+    core.patch_action(ticket, PatchAction::Select(98))?;
+    pump(&mut core, false)?;
+    back(&mut core)?;
+    assert!(core.focus.valid(core.focus.epoch, Role::Files));
+    assert!(core.pages.tool_top(GAME, &owner, &details));
+    // The reverse handoff also publishes content (RestoreFileTab). Check
+    // that Files is accepting input, without actually opening the switcher.
+    core.ui.emit(Role::Files, Event::Navigate(Nav::Home));
+    core.ui.emit(Role::Files, Event::Ping(1));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let clients::Update::Request(Role::Files, _, msg) = requests.recv_deadline(deadline)? {
+            match msg.command {
+                Command::Home if msg.generation == core.focus.epoch => break,
+                Command::Pong(1) => anyhow::bail!("Files ignored input after tab restore"),
+                _ => {}
+            }
+        }
+    }
+    fs::write(home.join("verified"), [])?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "launched by the patch actor with its own home"]
+fn isolated_game_wizard() -> Result<()> {
+    let home = isolated_home()?;
     let (game, source) = crate::patch_jobs::patch_fixture(&home)?;
     let target = game.join("Content");
     fs::create_dir(&target)?;
@@ -144,15 +283,7 @@ fn isolated_game_wizard() -> Result<()> {
     let (signals, _events) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
     let mut core = Core::create(paths, false, signals, updates)?;
-    let discovered = wdeck_launcher::steam_root_discovery();
-    let steam = discovered.state.ready().context("fixture steam root")?;
-    let catalogue = wdeck_launcher::discover_steam(steam.path())?;
-    core.apply_catalog(
-        crate::catalog::CatalogScan::read(Some(catalogue)),
-        &discovered,
-        false,
-    )?;
-    let id = db::steam_id("42").unwrap().to_string();
+    let id = load_fixture_catalog(&mut core)?.to_string();
     let record = core.game(&id)?;
     core.check_patch_candidate(&record)?;
     let menu = core.game_menu(&record);

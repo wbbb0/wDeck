@@ -43,6 +43,10 @@ fn files(core: &mut Core, install: Uuid) -> Result<PatchTicket> {
     core.ui
         .start(&core.paths.bin, Role::Files, &core.theme, &core.status)?;
     activate(core, Role::Files, Role::Files.task())?;
+    file_ticket(core, install)
+}
+
+pub(crate) fn file_ticket(core: &mut Core, install: Uuid) -> Result<PatchTicket> {
     let epoch = core.ui.epoch(Role::Files).unwrap();
     let path = core.paths.home.join("sources");
     fs::create_dir_all(path.join("Source"))?;
@@ -175,6 +179,57 @@ fn storage_actor_patch_handoff_retries_preserve_the_entry_and_existing_game_stac
         core.management.by_install(GAME, install),
         Some(owner.as_str())
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated Xvfb and built Home and Files"]
+fn storage_actor_patch_background_results_return_after_the_caller_is_gone() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    for cancelled in [true, false] {
+        let tmp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(pages::fixture_paths(tmp.path())?, false, tx, updates)?;
+        let install = game(&mut core)?;
+        let ticket = files(&mut core, install)?;
+        core.patch_action(ticket, PatchAction::Select(98))?;
+        let task = present_actor(&mut core, GAME)?;
+        let job = Uuid::new_v4();
+        core.with_patch(install, |_, draft| {
+            draft.step(Screen::Installing(job));
+            Ok(Next::Show)
+        })?;
+        let old = core.game_permit_for_test().revision;
+        core.retire_client(Role::Files);
+        core.focus.retire_input();
+        activate(&mut core, Role::Home, Role::Home.task())?;
+        let cancel = wdeck_storage::Cancellation::default();
+        if cancelled {
+            cancel.cancel();
+        }
+        core.patch_job_event(JobEvent::Finished(
+            job,
+            crate::patch_jobs::Outcome {
+                install,
+                done: Some(Default::default()),
+                result: cancel.check(),
+                review: false,
+            },
+        ))?;
+        assert_eq!(core.owner_task().as_deref(), Some(Role::Home.task()));
+        activate(&mut core, GAME, &task)?;
+        let page = core.game_permit_for_test();
+        assert_eq!(page.id, "patch.result");
+        assert_eq!(page.error.contains("已取消"), cancelled);
+        let current = page.revision;
+        core.field(GAME, old, "back", String::new())?;
+        assert!(core.waiting.is_none());
+        core.field(GAME, current, "back", String::new())?;
+        present_actor(&mut core, Role::Home)?;
+        assert!(!core.patches.has_draft(install));
+        assert!(core.management.by_install(GAME, install).is_none());
+    }
     Ok(())
 }
 

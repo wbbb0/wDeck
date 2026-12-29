@@ -7,6 +7,8 @@ mod preview;
 mod screens;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::file_ticket;
 
 use super::*;
 use crate::{

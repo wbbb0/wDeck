@@ -342,9 +342,6 @@ impl Core {
                 .commit(&scene.base.task, same_task.then_some(&scene.base.task));
         }
         self.finish_hidden_frame(generation, true);
-        if scene.layer.is_none() {
-            self.finish_app_return(&scene.base.task)?;
-        }
         self.pages.finish_tool_frame(generation, true);
         self.trace("active");
         if let Some(plan) = self.monitor.frame.take() {
@@ -370,11 +367,17 @@ impl Core {
                     content,
                 }),
             );
-            if plan.host == Role::Files {
-                self.commit_files_preview();
-            }
             self.monitor.motion.arm(self.focus.epoch);
             self.trace("input-ready");
+        }
+        // Returning can publish a new Page or restore a Files tab. Commit
+        // the verified content first, or the client rejects the old proof
+        // and keeps input gated for the rest of this activation.
+        if scene.layer.is_none() {
+            self.finish_app_return(&scene.base.task)?;
+        }
+        if scene.active_host() == Some(Role::Files) {
+            self.commit_files_preview();
         }
         self.activated(scene)
     }
@@ -477,10 +480,13 @@ impl Core {
 }
 
 #[cfg(test)]
+pub(crate) use tests::frame_pump;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn frame_pump(
+    pub(crate) fn frame_pump(
         signals: Receiver<Signal>,
         requests: Receiver<clients::Update>,
     ) -> impl Fn(&mut Core, bool) -> Result<Option<(Role, u64, Request)>> {

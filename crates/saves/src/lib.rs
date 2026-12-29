@@ -7,6 +7,7 @@ mod emulator;
 pub mod exchange;
 #[cfg(test)]
 mod lock_tests;
+pub mod player;
 mod restore;
 mod snapshot;
 
@@ -281,6 +282,7 @@ impl Default for SaveLimits {
 }
 
 pub struct SaveStore {
+    path: PathBuf,
     root: Dir,
     limits: SaveLimits,
 }
@@ -326,7 +328,11 @@ impl SaveStore {
             Err(error) => return Err(error.into()),
         };
         dir.check_private()?;
-        Ok(Self { root: dir, limits })
+        Ok(Self {
+            root: dir,
+            limits,
+            path: root.to_owned(),
+        })
     }
 
     pub fn lock(&self, install: Uuid) -> Result<InstallGuard> {
@@ -598,6 +604,7 @@ impl SaveStore {
         };
         directory.check_private()?;
         let store = Self {
+            path: root.to_path_buf(),
             root: directory,
             limits: SaveLimits::default(),
         };

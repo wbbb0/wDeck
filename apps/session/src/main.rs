@@ -43,6 +43,7 @@ mod previews;
 mod repair;
 mod resources;
 mod run;
+mod save_settings;
 mod scene;
 mod showcase;
 mod startup;
@@ -448,6 +449,7 @@ struct Core {
     workflow: wdeck_workflow::Workflow,
     imports: imports::Views,
     network: network::State,
+    save_config: save_settings::Config,
     repair: repair::State,
     archives: wdeck_archive_ui::Archives,
     files_tasks: file_tasks::FileTasks,
@@ -608,6 +610,7 @@ impl Core {
         updater.attach_frontend(&paths);
         updater.frontend.gate_startup();
         let mut core = Self {
+            save_config: save_settings::load(&db)?,
             patch_jobs: patch_jobs::Jobs::open(&db)?,
             steam_list: steam_list::State::new(&paths.data, paths.home.clone()),
             paths,

@@ -267,6 +267,7 @@ impl Core {
                     .section("游戏库")
                     .note("安装位置、Steam 扫描、存档目录"),
                 Field::new("hidden", "已隐藏的游戏").glyph("hidden"),
+                Field::new("save-sync", "存档同步").glyph("folder"),
             ],
             Appearance => vec![
                 Field::new("theme", "主题")
@@ -864,6 +865,10 @@ impl Core {
                 return self.hud_field(key, &value)
             }
             (View::System(_), "proxy") => return self.push(r, View::Proxy),
+            (View::System(SettingsCategory::Storage), "save-sync") if r == SETTINGS => {
+                return self.push(r, View::SaveSync)
+            }
+            (View::SaveSync, _) if r == SETTINGS => return self.save_settings_field(key, value),
             (View::System(_), "idle") => {
                 return self.push(r, View::Idle);
             }

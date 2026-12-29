@@ -8,7 +8,7 @@ pub(crate) use seat::ticket_active;
 
 use crate::{
     wake::{readable, wait, Wake},
-    worker::Backend,
+    worker::{Backend, Batch},
     *,
 };
 pub use gamepad::Gamepad;
@@ -318,9 +318,9 @@ impl Backend for LinuxBackend {
         }
         self.activity = enabled.then(|| activity::Monitor::start(self.wake.clone()));
     }
-    fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>> {
+    fn poll(&mut self, now: Instant, batch: &mut Batch) {
         if !self.authorized() {
-            return Vec::new();
+            return;
         }
         let preceding_fault = self.output_fault.take();
         // Fn and other temporary captures suspend forwarding, not ownership.
@@ -331,7 +331,7 @@ impl Backend for LinuxBackend {
             .as_ref()
             .filter(|route| route.mapped.is_none())
             .map(|route| route.source.xbox);
-        let mut batch = self.devices.poll(now, native_xbox);
+        self.devices.poll(now, native_xbox, batch);
         if let Some(activity) = &self.activity {
             batch.extend(activity.events.try_iter().map(Ok));
         }
@@ -360,7 +360,6 @@ impl Backend for LinuxBackend {
         if preceding_fault.is_some() {
             self.output_fault = preceding_fault;
         }
-        batch
     }
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss> {
         self.mapped = matches!(target, Target::Game { .. }) && mode == OutputMode::MappedXbox;

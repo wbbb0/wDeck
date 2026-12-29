@@ -1602,11 +1602,11 @@ impl Engine {
                     }
                 }
             } else if !self.native() {
-                let binding = self.preset.binding_for_layer(button, fn_layer);
-                if binding != Binding::Disabled
+                let action = BindingAction::button(&self.preset, button, fn_layer);
+                if !matches!(action, BindingAction::Disabled)
                     && (self.preset.mode != OutputMode::Gamepad || self.claim_gamepad(id))
                 {
-                    self.bind(source, binding, now);
+                    self.bind_action(source, action, now);
                 }
             }
         } else {
@@ -1653,10 +1653,6 @@ impl Engine {
             ),
             Target::Disabled => false,
         }
-    }
-
-    fn bind(&mut self, source: Source, binding: Binding, now: Instant) {
-        self.bind_action(source, BindingAction::from(&binding), now);
     }
 
     fn bind_action(&mut self, source: Source, action: BindingAction, now: Instant) {
@@ -1972,17 +1968,14 @@ impl Engine {
             for direction in 0..4 {
                 if digital[direction] && !previous[direction] {
                     let source = Source::StickDirection(id, index, direction);
-                    if mapped {
-                        self.bind_action(
-                            source,
-                            self.mapped.direction(index, direction, fn_layer),
-                            now,
-                        );
+                    let action = if mapped {
+                        self.mapped.direction(index, direction, fn_layer)
                     } else {
-                        let binding =
-                            self.preset.directions_for_layer(index, fn_layer)[direction].clone();
-                        self.bind(source, binding, now);
-                    }
+                        BindingAction::from(
+                            &self.preset.directions_for_layer(index, fn_layer)[direction],
+                        )
+                    };
+                    self.bind_action(source, action, now);
                     if self.keyboard_pending_until.is_some() {
                         break;
                     }

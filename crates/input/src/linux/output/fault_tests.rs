@@ -298,6 +298,7 @@ fn a_stalled_worker_shutdown_reports_unconfirmed_releases() {
     let mut backend = crate::linux::LinuxBackend::new(InputOptions {
         display: Some(display),
         devices: vec![],
+        system_keys: Default::default(),
     })
     .unwrap();
     backend
@@ -332,6 +333,7 @@ fn failed_fence_blocks_stopped_and_focus_ready_even_on_a_new_generation() {
     let mut backend = crate::linux::LinuxBackend::new(InputOptions {
         display: Some(display),
         devices: vec![],
+        system_keys: Default::default(),
     })
     .unwrap();
     backend

@@ -28,6 +28,12 @@ impl From<&Binding> for Action {
     }
 }
 
+impl Action {
+    pub(super) fn button(preset: &Preset, button: Button, layer: bool) -> Self {
+        Self::from(preset.resolved_binding(button, layer).as_ref())
+    }
+}
+
 pub(super) struct Rules {
     buttons: [[Action; Button::ALL.len()]; 2],
     directions: [[[Action; 4]; 2]; 2],
@@ -37,9 +43,7 @@ impl Rules {
     pub fn compile(preset: &Preset) -> Self {
         Self {
             buttons: [false, true].map(|layer| {
-                std::array::from_fn(|index| {
-                    Action::from(&preset.binding_for_layer(Button::ALL[index], layer))
-                })
+                std::array::from_fn(|index| Action::button(preset, Button::ALL[index], layer))
             }),
             directions: [false, true].map(|layer| {
                 [0, 1].map(|stick| {

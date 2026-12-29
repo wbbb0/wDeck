@@ -282,7 +282,7 @@ fn renew_does_not_extend_user_activity_and_profile_epoch_resets_preview() {
 fn accepted_is_not_applied_and_feedback_tracks_the_actual_profile() {
     let mut fan = fixture();
     let mut editor = Editor::new(&fan).unwrap();
-    editor.saved = Some(Balanced);
+    editor.saved = Some((Balanced, 0));
     fan.status.as_mut().unwrap().applied = None;
     assert!(fan.feedback(&editor, 1, false).text.contains("等待应用"));
     fan.status = Some(status());
@@ -290,6 +290,9 @@ fn accepted_is_not_applied_and_feedback_tracks_the_actual_profile() {
         .feedback(&editor, 1, false)
         .text
         .contains("已保存并应用"));
+    editor.saved = Some((Balanced, 42));
+    assert!(!fan.feedback(&editor, 1, false).text.contains("已保存"));
+    editor.saved = Some((Balanced, 0));
     fan.status.as_mut().unwrap().profile = Some(Performance);
     assert!(fan
         .feedback(&editor, 1, false)
@@ -403,6 +406,49 @@ fn sidebar_actor_fan_page_rejects_old_edits_and_revokes_before_apply() -> Result
         ticket: apply_req.ticket,
         state: None,
     })?;
+    // The new helper rejects the previous override. Its default rev 0
+    // acknowledgement cannot confirm the user's saved rev 1.
+    let disk = db::preference::<Saved>(&core.db, KEY)?.unwrap();
+    assert_eq!(
+        core.pages.fan.as_ref().unwrap().saved,
+        Some((Performance, 1))
+    );
+    core.retry_fan();
+    let perf::Command::Fan(hello) = commands.try_recv()? else {
+        panic!()
+    };
+    assert_eq!(hello.action, Action::Hello);
+    let mut caps = core.control.fan.caps.clone().unwrap();
+    caps.guards[Performance][0] = (77, 104);
+    caps.defaults[Performance].points[2] = (77, 41);
+    let mut reply = ack(hello.ticket, 28, 1);
+    let state = reply.state.as_mut().unwrap();
+    state.caps = Some(caps);
+    state.status.profile = Some(Performance);
+    state.status.preview = None;
+    state.status.accepted = None;
+    state.status.applied = None;
+    core.fan_reply(reply)?;
+    let perf::Command::Fan(defaults) = commands.try_recv()? else {
+        panic!()
+    };
+    assert!(matches!(defaults.action, Action::Apply { rev: 0, .. }));
+    let mut applied = ack(defaults.ticket, 28, 2);
+    let state = applied.state.as_mut().unwrap();
+    state.status.profile = Some(Performance);
+    state.status.preview = None;
+    state.status.reason = Reason::Normal;
+    core.fan_reply(applied)?;
+    let editor = core.pages.fan.as_ref().unwrap();
+    assert!(core.control.fan.incompatible);
+    assert_eq!(editor.saved, None);
+    assert!(!core
+        .control
+        .fan
+        .feedback(editor, rev(&core), false)
+        .text
+        .contains("已保存"));
+    assert_eq!(db::preference::<Saved>(&core.db, KEY)?.unwrap(), disk);
     core.back(SETTINGS)?;
     assert_eq!(core.pages.permits[&SETTINGS].wire.id, "fan.leave");
     apply(&mut core, "cancel", "")?;
@@ -523,14 +569,108 @@ fn sidebar_actor_fan_revocation_discards_delayed_input_and_recovers_back() -> Re
     core.suspend_fan();
     assert!(!core.pages.permits.contains_key(&SETTINGS));
     assert!(core.fan_has_edits());
-    core.restore_settings_device_view()?;
+    core.resume_settings_page()?;
     assert_ne!(rev(&core), prior);
     assert_eq!(core.pages.fan.as_ref().unwrap().serial, 0);
     core.field(SETTINGS, prior, "up", "2".into())?;
     assert_eq!(core.pages.fan.as_ref().unwrap().drafts[Eco].up, 1);
+    // A deep link must not bypass the suspended draft's new grant.
+    for (generation, target) in [
+        (21, View::System(SettingsCategory::Network)),
+        (22, View::System(SettingsCategory::Display)),
+        (23, View::Proxy),
+    ] {
+        let previous = rev(&core);
+        core.suspend_fan();
+        core.pages.begin_settings_frame(generation);
+        core.enter_management_page(SETTINGS, target)?;
+        assert!(core.pages.settings_projection_ready(generation));
+        assert_eq!(core.pages.view(SETTINGS), Some(View::FanCurve));
+        assert_ne!(rev(&core), previous);
+        core.field(SETTINGS, previous, "up", "2".into())?;
+        assert_eq!(core.pages.fan.as_ref().unwrap().drafts[Eco].up, 1);
+        assert!(!core.pages.fan.as_ref().unwrap().drafts[Eco].stop);
+        core.pages.finish_settings_frame(generation, true);
+    }
+    assert!(commands.try_recv().is_err());
     core.fan_closed(27)?;
     assert!(!core.control.fan.connected());
     assert!(core.control.fan.retry.is_some());
     assert!(core.fan_has_edits());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn sidebar_actor_fan_simulation_tracks_availability_without_losing_drafts() -> Result<()> {
+    use crate::focus::{Scene, Target};
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+    let (power, commands) = mpsc::channel();
+    core.services.power = power;
+    core.focus.current = Some(Scene {
+        base: Target::ui(SETTINGS, 1, SETTINGS.task().into()),
+        layer: None,
+    });
+    core.focus.confirmed = true;
+    core.control.fan = fixture();
+    core.navigate_settings(View::System(SettingsCategory::Power), SettingsMove::Open)?;
+    core.open_fan()?;
+    let rev = |core: &Core| core.pages.permits[&SETTINGS].wire.revision;
+    let answer = |core: &mut Core, reason: Reason| -> Result<()> {
+        let perf::Command::Fan(read) = commands.try_recv()? else {
+            panic!()
+        };
+        assert_eq!(read.action, Action::Status);
+        let mut response = ack(read.ticket, 27, 2);
+        let status = &mut response.state.as_mut().unwrap().status;
+        status.preview = None;
+        status.reason = reason;
+        core.fan_reply(response)
+    };
+    answer(&mut core, Reason::Normal)?;
+    let normal = rev(&core);
+    core.control.fan.poll = 0;
+    core.fan_tick();
+    answer(&mut core, Reason::Sensor)?;
+    assert_ne!(rev(&core), normal);
+    assert!(
+        core.pages.permits[&SETTINGS]
+            .wire
+            .field("preview_input")
+            .unwrap()
+            .disabled
+    );
+    core.field(SETTINGS, rev(&core), "up", "2".into())?;
+    assert!(core.fan_has_edits());
+    let blocked = rev(&core);
+    for reason in [Reason::Sensor, Reason::Power, Reason::Sleep, Reason::Fault] {
+        core.control.fan.poll = 0;
+        core.fan_tick();
+        answer(&mut core, reason)?;
+        assert_eq!(rev(&core), blocked);
+        core.fan_preview(blocked, 1, "preview_input", "17", PreviewPhase::End);
+        assert!(core.control.fan.audition.is_none());
+        assert!(commands.try_recv().is_err());
+    }
+    core.control.fan.poll = 0;
+    core.fan_tick();
+    answer(&mut core, Reason::Normal)?;
+    assert_ne!(rev(&core), blocked);
+    assert!(core.pages.permits[&SETTINGS]
+        .wire
+        .field("preview_input")
+        .unwrap()
+        .preview_checked("17"));
+    assert_eq!(core.pages.fan.as_ref().unwrap().drafts[Balanced].up, 2);
+    core.fan_preview(blocked, 2, "preview_input", "17", PreviewPhase::End);
+    core.field(SETTINGS, rev(&core), "down", "0".into())?;
+    let perf::Command::Fan(listen) = commands.try_recv()? else {
+        panic!()
+    };
+    assert!(matches!(listen.action, Action::Preview { step: 0, .. }));
     Ok(())
 }

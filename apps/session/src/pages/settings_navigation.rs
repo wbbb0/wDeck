@@ -257,8 +257,7 @@ impl Core {
         if old == Some(View::Proxy) && view != View::Proxy {
             if self.pages.proxy.exclusive() && movement == SettingsMove::Open {
                 self.inform("请先完成当前代理确认");
-                self.replay(SETTINGS);
-                return Ok(());
+                return self.resume_settings_page();
             }
             if movement == SettingsMove::Back {
                 self.pages.proxy.release();
@@ -270,8 +269,7 @@ impl Core {
         if old == Some(View::FanCurve) && view != View::FanCurve {
             if movement != SettingsMove::Back && self.fan_has_edits() {
                 self.inform("请先处理风扇曲线的更改");
-                self.replay(SETTINGS);
-                return Ok(());
+                return self.resume_settings_page();
             }
             self.cancel_fan_preview();
         }
@@ -357,7 +355,9 @@ impl Core {
         }
     }
 
-    pub(crate) fn restore_settings_device_view(&mut self) -> Result<()> {
+    // A blocked deep link resumes the same draft as an ordinary activation.
+    // Suspension may have retired the previous permit while keeping the view.
+    pub(crate) fn resume_settings_page(&mut self) -> Result<()> {
         if self.pages.projects_shared_settings()
             || (self.pages.view(SETTINGS).is_some()
                 && !self.pages.permits.contains_key(&SETTINGS)
@@ -367,6 +367,7 @@ impl Core {
         } else if self.pages.pending_settings.is_none() {
             self.refresh_display(SETTINGS);
         }
+        self.replay(SETTINGS);
         Ok(())
     }
 }

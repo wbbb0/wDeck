@@ -407,7 +407,7 @@ impl wdeck_ui::Application for Files {
             {
                 self.active_browser(c);
             }
-            Action::Receive(Event::Network(event)) => {
+            Action::Receive(Event::Network(mut event)) => {
                 let active = c.active && !c.picker_active();
                 if let NetworkEvent::Add { request, browser } = &event {
                     if self
@@ -417,14 +417,14 @@ impl wdeck_ui::Application for Files {
                         if let Some(index) = self.find_tab(*browser) {
                             self.tabs[index].network_event(
                                 c,
-                                &event,
+                                &mut event,
                                 active && index == self.index,
                             );
                         }
                     }
                 } else {
                     for (index, tab) in self.tabs.iter_mut().enumerate() {
-                        tab.network_event(c, &event, active && index == self.index);
+                        tab.network_event(c, &mut event, active && index == self.index);
                     }
                 }
             }

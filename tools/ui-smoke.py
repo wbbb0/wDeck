@@ -1234,6 +1234,44 @@ def exercise_network(app, out, tmp):
         browse_applied(link)
     folder=dict(name="Game",directory=True)
     exe=dict(name="Start.exe",directory=False)
+    # A Result carries only a serial. Deliver both replies in reverse order
+    # while the ordinary tab / original wizard is in the background.
+    for role in ("files", "import"):
+        files = role == "files"
+        task = "files" if files else "import:original"
+        with client(app.with_name("wdeck-" + role), role, tmp, task=task) as (link, _):
+            if not files:
+                send(link, {"Pick": dict(purpose="Source", path="")})
+            first = root(catalog)
+            nav("down", "a")
+            old = network_operation(link, "Query", first)
+            if files:
+                request = file_request(link, 1, "Source", "")
+                second = request["browser"]
+                send(link, catalog)
+                browse_reply(link, request)
+                browse_applied(link)
+            else:
+                activate_client(link, "import:second", 2)
+                send(link, {"Pick": dict(purpose="Source", path="")})
+                second = root(catalog)
+            nav("down", "a")
+            fresh = network_operation(link, "Query", second)
+            assert first != second and old["serial"] < fresh["serial"]
+            for query, name in ((fresh, "Second"), (old, "Original"), (fresh, "Duplicate")):
+                result = dict(serial=query["serial"], result={"Ok": [dict(folder, name=name)]})
+                send(link, {"Network": {"Result": result}})
+            browse_applied(link)
+            nav("a")
+            assert network_operation(link, "Query", second)["query"]["List"]["parts"] == ["Second"]
+            if files:
+                nav("lb")
+                assert read(link)["command"] == {"FileTab": {"Current": dict(browser=first)}}
+            else:
+                page = quick_page(7, 42, 40, 0, task, "")["Page"]
+                activate_client(link, task, 3, page=dict(page, style="List"))
+            nav("a")
+            assert network_operation(link, "Query", first)["query"]["List"]["parts"] == ["Original"]
     with client(app, "files", tmp) as (link, win):
         original = root(catalog)
         nav("down", "a")
@@ -1484,6 +1522,14 @@ def exercise_network(app, out, tmp):
         close_private_editor(link, token)
         q = network_operation(link, "Query", original)
         assert not q["query"]["Authenticate"]["remember"] and q["password"]=="temporary"
+        # Replacing this connection retires a pending login, even though its
+        # serial still matches. Its directory must not replace the catalog.
+        changed = dict(login, info=dict(login["info"], revision=2))
+        send(link, {"Network": {"Catalog": [changed]}})
+        answer(q, [folder])
+        nav("a")
+        retry = network_operation(link, "Query", original)
+        assert retry["query"] == {"List": dict(key="c1", revision=2, parts=[])}
     with client(app.with_name("wdeck-import"),"import",tmp) as (link,_):
         link.settimeout(3)
         send(link,{"Pick":dict(purpose="Source",path="")})

@@ -17,6 +17,9 @@ use std::{
 };
 
 pub(super) const VIRTUAL_NAME: &str = "wDeck Virtual Gamepad";
+mod reports;
+use reports::{ReportOrder, HALF_FRAME_TIMEOUT};
+
 const SCAN_INTERVAL: Duration = Duration::from_millis(750);
 const HAT_X: u16 = 0x10;
 const HAT_Y: u16 = 0x11;
@@ -244,6 +247,8 @@ struct Device {
     selector: usize,
     frame: Vec<InputEvent>,
     frame_retired: bool,
+    partial_since: Option<Instant>,
+    last_stamp: Option<SystemTime>,
 }
 
 impl Device {
@@ -383,6 +388,8 @@ impl Device {
             selector: selector_index,
             frame: Vec::new(),
             frame_retired: false,
+            partial_since: None,
+            last_stamp: None,
         };
         device.raw.grab()?;
         Ok(device)
@@ -562,7 +569,26 @@ fn decode_managed(
 ) {
     let stamp = input.timestamp();
     device.decode(input.destructure(), |event| {
-        ordered.push((time, xbox, timed(event, stamp, clock)))
+        let event = match timed(event, stamp, clock) {
+            PhysicalEvent::Timed {
+                device,
+                at,
+                sample:
+                    DeviceSample::Button {
+                        button: Button::QuickAccess,
+                        pressed,
+                    },
+            } if !xbox => PhysicalEvent::QuickEdge {
+                device,
+                at,
+                stamp: stamp
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .expect("verified stamp"),
+                pressed,
+            },
+            event => event,
+        };
+        ordered.push((time, xbox, event))
     });
     let (kind, code, value) = (input.event_type().0, input.code(), input.value());
     if capture_private && xbox && gamepad::Controls::accepts(kind, code, value) {
@@ -590,6 +616,8 @@ fn resynchronize(
     }));
     device.frame.clear();
     device.frame_retired = false;
+    device.partial_since = None;
+    device.last_stamp = None;
     *generation += 1;
     device.info.id = *generation;
     match device.snapshot() {
@@ -614,7 +642,7 @@ pub(super) struct Devices {
     generation: u64,
     capture_private: bool,
     mapped_sources: Option<[u64; 2]>,
-    ordered: Vec<(SystemTime, bool, PhysicalEvent)>,
+    order: ReportOrder,
     raw_events: Vec<InputEvent>,
 }
 
@@ -629,7 +657,7 @@ impl Devices {
             generation: 0,
             capture_private: false,
             mapped_sources: None,
-            ordered: Vec::new(),
+            order: ReportOrder::default(),
             raw_events: Vec::new(),
         }
     }
@@ -643,6 +671,7 @@ impl Devices {
     pub fn detach(&mut self) -> Vec<PhysicalEvent> {
         self.next_scan = None;
         self.failed.clear();
+        self.order.clear();
         std::mem::take(&mut self.opened)
             .into_values()
             .map(|device| PhysicalEvent::Disconnect {
@@ -656,16 +685,26 @@ impl Devices {
     }
 
     pub fn capture_private(&mut self, enabled: bool, mapped: Option<[u64; 2]>) {
+        self.retire_reports();
         self.capture_private = enabled;
         self.mapped_sources = mapped;
+    }
+
+    pub fn retire_reports(&mut self) {
+        let pending = !self.order.pending.is_empty();
+        self.order.clear();
         for device in self.opened.values_mut() {
-            device.frame_retired |= !device.frame.is_empty();
+            if managed_kind(&self.selectors[device.selector]).is_some() {
+                device.frame_retired |= pending || !device.frame.is_empty();
+            }
         }
     }
 
     pub fn scan_wait(&self, now: Instant) -> Duration {
-        self.next_scan
-            .map_or(Duration::ZERO, |next| next.saturating_duration_since(now))
+        let scan = self
+            .next_scan
+            .map_or(Duration::ZERO, |next| next.saturating_duration_since(now));
+        self.order.wait(now).map_or(scan, |wait| scan.min(wait))
     }
 
     pub fn pair_ready(&self) -> bool {
@@ -779,7 +818,8 @@ impl Devices {
         });
         crate::wake::wait(&mut fds, Some(Duration::ZERO))
             .map_err(|error| OutputLoss::Device(format!("check Xbox event backlog: {error}")))?;
-        Ok(fds.iter().all(|fd| fd.fd >= 0 && fd.revents == 0)
+        Ok(self.order.pending.is_empty()
+            && fds.iter().all(|fd| fd.fd >= 0 && fd.revents == 0)
             && self
                 .opened
                 .values()
@@ -826,6 +866,7 @@ impl Devices {
         self.selectors[device.selector]
             .calibration
             .insert(axis, calibration);
+        self.retire_reports();
         // A calibration update does not change the device ID used by the editor.
         Ok(vec![PhysicalEvent::Disconnect { device: id }, snapshot])
     }
@@ -843,12 +884,35 @@ impl Devices {
                 self.scan(&mut out);
             }
         }
+        self.order.begin();
+        let mut lost = false;
+        let mut overrun = false;
+        let buffered = !self.order.pending.is_empty();
+        let mut paired_clock = true;
+        for device in self
+            .opened
+            .values()
+            .filter(|d| managed_kind(&self.selectors[d.selector]).is_some())
+        {
+            paired_clock &= device.monotonic;
+            if device
+                .partial_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= HALF_FRAME_TIMEOUT)
+            {
+                lost = true;
+            }
+        }
         self.opened.retain(|path, device| {
             self.raw_events.clear();
+            let managed = managed_kind(&self.selectors[device.selector]);
+            let before = managed
+                .and_then(|_| super::seat::monotonic_ns())
+                .map(|ns| SystemTime::UNIX_EPOCH + Duration::from_micros(ns / 1000));
             match device.raw.fetch_events() {
                 Ok(events) => self.raw_events.extend(events),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
                 Err(error) => {
+                    lost |= managed.is_some();
                     out.push(Ok(PhysicalEvent::Disconnect {
                         device: device.info.id,
                     }));
@@ -870,6 +934,12 @@ impl Devices {
                     EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _)
                 )
             }) {
+                if managed.is_some() {
+                    overrun = true;
+                    lost |= buffered || !device.frame.is_empty();
+                    device.partial_since = None;
+                    device.last_stamp = None;
+                }
                 // Only the native route consumes levels. Do not reconstruct
                 // edges for keyboard shortcuts or mapped inputs.
                 if native && drain_overrun(&mut device.raw, &self.raw_events) {
@@ -886,72 +956,125 @@ impl Devices {
                 }
                 return resynchronize(device, path, &mut self.generation, &mut out);
             }
-            if device.frame_retired
-                || self
+            if let Some(kind) = managed {
+                let xbox = kind == "xb360";
+                let mapped = self
                     .mapped_sources
-                    .is_some_and(|ids| ids.contains(&device.info.id))
-            {
-                let xbox = managed_kind(&self.selectors[device.selector]) == Some("xb360");
+                    .is_some_and(|ids| ids.contains(&device.info.id));
+                let id = device.info.id;
+                let read = !self.raw_events.is_empty();
+                if device.frame_retired {
+                    // Do not migrate a buffered edge to a new lease. Read
+                    // levels once the report is complete, without new presses.
+                    device.frame.clear();
+                    device.partial_since = None;
+                    device.frame_retired = false;
+                    if read && !drain_overrun(&mut device.raw, &self.raw_events) {
+                        lost = true;
+                        return true;
+                    }
+                    return match device.read_state(native.then_some(&mut recovered)) {
+                        Ok((held, axes)) => {
+                            out.push(Ok(PhysicalEvent::Resynchronized {
+                                device: id,
+                                held,
+                                axes,
+                            }));
+                            true
+                        }
+                        Err(_) => resynchronize(device, path, &mut self.generation, &mut out),
+                    };
+                }
                 for event in self.raw_events.drain(..) {
-                    if matches!(
+                    let at = event.timestamp();
+                    if device.monotonic
+                        && (device.last_stamp.is_some_and(|last| last > at)
+                            || at.duration_since(SystemTime::UNIX_EPOCH).is_err()
+                            || clock
+                                .is_some_and(|sample| at > SystemTime::UNIX_EPOCH + sample.stamp))
+                    {
+                        lost = true;
+                        break;
+                    }
+                    device.last_stamp = Some(at);
+                    if !matches!(
                         event.destructure(),
                         EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _)
                     ) {
-                        if device.frame_retired {
-                            device.frame.clear();
-                            device.frame_retired = false;
-                            return match device.read_state(native.then_some(&mut recovered)) {
-                                Ok((held, axes)) => {
-                                    out.push(Ok(PhysicalEvent::Resynchronized {
-                                        device: device.info.id,
-                                        held,
-                                        axes,
-                                    }));
-                                    true
-                                }
-                                Err(_) => {
-                                    resynchronize(device, path, &mut self.generation, &mut out)
-                                }
-                            };
+                        if device.frame.len() == MAX_MAPPED_REPORT {
+                            lost = true;
+                            break;
                         }
-                        if device.frame.is_empty() {
-                            continue;
-                        }
-                        let at = event.timestamp();
-                        let id = device.info.id;
-                        self.ordered.push((
+                        device.partial_since.get_or_insert(now);
+                        device.frame.push(event);
+                        continue;
+                    }
+                    device.partial_since = None;
+                    if device.frame.is_empty() {
+                        continue;
+                    }
+                    if mapped {
+                        self.order.pending.push((
                             at,
                             xbox,
                             PhysicalEvent::MappedFrameStart { device: id },
                         ));
-                        let mut frame = std::mem::take(&mut device.frame);
-                        for input in frame.drain(..) {
-                            decode_managed(device, input, at, clock, xbox, true, &mut self.ordered);
-                        }
-                        device.frame = frame;
-                        self.ordered
-                            .push((at, xbox, PhysicalEvent::MappedFrameEnd { device: id }));
-                    } else if device.frame.len() == MAX_MAPPED_REPORT {
-                        return resynchronize(device, path, &mut self.generation, &mut out);
-                    } else {
-                        device.frame.push(event);
+                    }
+                    let mut frame = std::mem::take(&mut device.frame);
+                    for input in frame.drain(..) {
+                        decode_managed(
+                            device,
+                            input,
+                            at,
+                            clock,
+                            xbox,
+                            self.capture_private,
+                            &mut self.order.pending,
+                        );
+                    }
+                    device.frame = frame;
+                    if mapped {
+                        self.order.pending.push((
+                            at,
+                            xbox,
+                            PhysicalEvent::MappedFrameEnd { device: id },
+                        ));
+                    } else if native {
+                        // The raw SYN_REPORT completes the same native report.
+                        decode_managed(
+                            device,
+                            event,
+                            at,
+                            clock,
+                            xbox,
+                            self.capture_private,
+                            &mut self.order.pending,
+                        );
                     }
                 }
-                return true;
-            }
-            let managed = managed_kind(&self.selectors[device.selector]);
-            for event in self.raw_events.drain(..) {
-                if managed.is_some() {
-                    decode_managed(
-                        device,
-                        event,
-                        event.timestamp(),
-                        clock,
-                        managed == Some("xb360"),
-                        self.capture_private,
-                        &mut self.ordered,
-                    );
-                } else {
+                if paired_clock {
+                    let mut fd = [crate::wake::readable(device.raw.as_raw_fd())];
+                    let drained = !read
+                        || crate::wake::wait(&mut fd, Some(Duration::ZERO)).is_ok()
+                            && fd[0].revents == 0;
+                    if let Some(before) = before {
+                        self.order.observe(
+                            before,
+                            device.last_stamp,
+                            drained,
+                            device
+                                .frame
+                                .first()
+                                .zip(device.partial_since)
+                                .map(|(event, since)| (event.timestamp(), since)),
+                            (!xbox).then_some(id),
+                        );
+                    } else {
+                        lost = true;
+                    }
+                }
+            } else {
+                for event in self.raw_events.drain(..) {
                     let stamp = event.timestamp();
                     device.decode(event.destructure(), |event| {
                         out.push(Ok(timed(event, stamp, clock)))
@@ -964,7 +1087,7 @@ impl Devices {
         // keyboard shortcut) while the other half cannot be grabbed. Carry
         // only disconnects/errors across this boundary and retry at scan cadence.
         if !self.pair_ready() {
-            self.ordered.clear();
+            self.order.clear();
             out.retain(|ev| matches!(ev, Err(_) | Ok(PhysicalEvent::Disconnect { .. })));
             for (_, device) in std::mem::take(&mut self.opened) {
                 out.push(Ok(PhysicalEvent::Disconnect {
@@ -973,11 +1096,47 @@ impl Devices {
             }
             return out;
         }
-        // The two InputPlumber nodes can report different keys in the same poll.
-        // Deliver a modifier edge before a later control edge regardless of fd order.
-        self.ordered
-            .sort_by_key(|(timestamp, xbox, _)| (*timestamp, *xbox));
-        out.extend(self.ordered.drain(..).map(|(_, _, event)| Ok(event)));
+        if overrun {
+            // A recovered native report contains levels only. A simultaneous
+            // keyboard transition has no safe position relative to that snapshot.
+            lost |=
+                !self.order.pending.is_empty() || self.opened.values().any(|d| !d.frame.is_empty());
+        }
+        // Do not order a shortcut by comparing stamps from different clocks.
+        // Keep ordinary levels available on older kernels without EVIOCSCLOCKID.
+        if !paired_clock {
+            lost |= self.order.pending.iter().any(|(_, _, event)| {
+                matches!(
+                    event,
+                    PhysicalEvent::Button {
+                        button: Button::Up | Button::BackLeft,
+                        ..
+                    } | PhysicalEvent::Timed {
+                        sample: DeviceSample::Button {
+                            button: Button::Up | Button::BackLeft,
+                            ..
+                        },
+                        ..
+                    }
+                )
+            });
+        }
+        if lost || !self.order.publish(&mut out) {
+            self.order.clear();
+            // Discard both halves together. Reopening reads levels, with all
+            // held controls blocked. No raw HAT can escape ahead of its Fn.
+            self.opened.retain(|_, device| {
+                if managed_kind(&self.selectors[device.selector]).is_none() {
+                    return true;
+                }
+                out.push(Ok(PhysicalEvent::Disconnect {
+                    device: device.info.id,
+                }));
+                false
+            });
+            self.next_scan = None;
+            return out;
+        }
         // A simultaneous shortcut on the paired keyboard must suspend the pad
         // before any level is forwarded. NativeControl still checks the route.
         out.extend(recovered.into_iter().map(Ok));
@@ -1008,6 +1167,9 @@ impl Devices {
                 && fs::metadata(path).is_ok_and(|meta| NodeId::from(meta) == device.identity)
                 && selector_path(path, &selectors[device.selector], targets, sys);
             if !same {
+                if managed_kind(&selectors[device.selector]).is_some() {
+                    self.order.clear();
+                }
                 out.push(Ok(PhysicalEvent::Disconnect {
                     device: device.info.id,
                 }));

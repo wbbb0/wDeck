@@ -1077,6 +1077,24 @@ impl Engine {
         );
         let was_moving = control_edge && self.continuous_game_output();
         match event {
+            PhysicalEvent::QuickEdge {
+                device,
+                at,
+                pressed,
+                ..
+            } => {
+                self.physical(
+                    PhysicalEvent::Timed {
+                        device,
+                        at,
+                        sample: DeviceSample::Button {
+                            button: Button::QuickAccess,
+                            pressed,
+                        },
+                    },
+                    now,
+                );
+            }
             PhysicalEvent::Timed { device, at, sample } => {
                 self.source_time = (at <= now).then_some(at);
                 self.physical(
@@ -1168,6 +1186,20 @@ impl Engine {
                 held,
                 mut axes,
             } => {
+                // A paired resync also invalidates the other node's pending
+                // shortcut. Its eventual physical release cannot start a new one.
+                if let Some(controller) = self.devices.get(&id).map(|d| d.controller) {
+                    for peer in self
+                        .devices
+                        .values_mut()
+                        .filter(|d| d.controller == controller)
+                    {
+                        peer.quick_press = None;
+                        if peer.held.contains(Button::QuickAccess) {
+                            peer.blocked.insert(Button::QuickAccess);
+                        }
+                    }
+                }
                 self.cancel(|source| source.belongs(id));
                 self.cancel_contacts(|c, _| c.device == id);
                 if self.observing(id) {

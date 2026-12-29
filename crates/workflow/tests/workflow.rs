@@ -737,6 +737,35 @@ fn queued_cancel_creates_no_job_and_preparing_cancel_cleans_up_quietly() -> Resu
 }
 
 #[test]
+fn reopen_before_confirmation_does_not_create_a_metadata_snapshot() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.source.join("other.exe"), b"another executable")?;
+    let mut wizard = fixture.open()?;
+    let old = start_copy(&mut wizard, &fixture)?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    assert!(!wizard.submitted(&old));
+    let key = shown(field(&mut wizard, &fixture, &old, "reopen-plan", "")?);
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    let data: String = fixture.db.query_row(
+        "SELECT data FROM workflow_tasks WHERE task_key=?",
+        [&key],
+        |r| r.get(0),
+    )?;
+    let draft: serde_json::Value = serde_json::from_str(&data)?;
+    assert!(draft.get("submission").is_none() && draft.get("retained_metadata").is_none());
+    let mut wizard = fixture.open()?;
+    assert!(!wizard.submitted(&key));
+    wizard.cancel(&fixture.db, &key)?;
+    assert!(fixture.open()?.page(&key).is_none());
+    assert_eq!(fixture.count()?, 0);
+    Ok(())
+}
+
+#[test]
 fn reopen_failed_file_handling_preserves_metadata_and_respects_an_existing_draft() -> Result<()> {
     let fixture = Fixture::new()?;
     fs::write(fixture.source.join("other.exe"), b"another old executable")?;

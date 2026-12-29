@@ -190,6 +190,7 @@ impl Workflow {
                     previous.entry = entry.to_path_buf();
                 }
             }
+            task.restore_metadata();
             if task.is_draft() && task.mode == ImportMode::Move {
                 task.mode = ImportMode::Reference;
                 task.message = "重启后请重新选择文件处理方式。".into();
@@ -222,9 +223,10 @@ impl Workflow {
                     .platform()
                     .is_none()
                     .then_some(wdeck_metadata::Provider::Vndb);
-                task.editor.auto_title = task.source.as_ref().is_some_and(|s| {
-                    task.name == source_title(s, task.source_directory == Some(true))
-                });
+                task.editor.auto_title = task.retained_metadata.is_none()
+                    && task.source.as_ref().is_some_and(|s| {
+                        task.name == source_title(s, task.source_directory == Some(true))
+                    });
                 task.init_folder();
             }
             task.bump();
@@ -1148,16 +1150,25 @@ impl Workflow {
             return Ok(vec![Outcome::Dismiss(key.into())]);
         }
         let tx = db.unchecked_transaction()?;
-        let job = storage::request_cancel(&tx, task.id)?;
-        let mut next = task.clone();
+        let (next, job) = Self::record_cancel(&tx, key, task.clone())?;
+        tx.commit()?;
+        self.queue_cancel(key, next, job);
+        Ok(vec![Outcome::Dismiss(key.into())])
+    }
+
+    fn record_cancel(tx: &Transaction<'_>, key: &str, mut next: Task) -> Result<(Task, Job)> {
+        let job = storage::request_cancel(tx, next.id)?;
         apply_step(&mut next, Step::Cancelling);
         next.hidden = false;
         next.prepared = Some(std::sync::Arc::new(job.clone()));
         next.clear_issue();
         next.progress = None;
         next.bump();
-        save(&tx, key, &next)?;
-        tx.commit()?;
+        save(tx, key, &next)?;
+        Ok((next, job))
+    }
+
+    fn queue_cancel(&mut self, key: &str, next: Task, job: Job) {
         self.tasks.insert(key.into(), next);
         self.cancel_icon(key);
         self.pickers.remove(key);
@@ -1178,7 +1189,6 @@ impl Workflow {
         if !wait_for_worker {
             self.queue(key, Work::Cleanup(job));
         }
-        Ok(vec![Outcome::Dismiss(key.into())])
     }
 
     pub fn handle<F>(
@@ -1516,19 +1526,23 @@ impl Workflow {
     fn erase(&mut self, db: &Connection, key: &str) -> Result<()> {
         let previous = self.previous_art(db, key);
         db.execute("DELETE FROM workflow_tasks WHERE task_key = ?1", [key])?;
+        self.forget_task(key);
+        if let Some(art) = previous {
+            self.release_art(db, &art);
+        }
+        Ok(())
+    }
+
+    fn forget_task(&mut self, key: &str) {
         self.stop_discovery(key);
         self.cancel_icon(key);
         if let Some(task) = self.tasks.remove(key) {
             self.approved_moves.remove(&task.id);
         }
-        if let Some(art) = previous {
-            self.release_art(db, &art);
-        }
         self.network.credentials.remove(key);
         self.previews.invalidate(key);
         self.pickers.remove(key);
         self.parked.remove(key);
-        Ok(())
     }
 
     fn picker(&mut self, key: &str, purpose: Pick) -> Result<Vec<Outcome>> {
@@ -1604,6 +1618,9 @@ impl Workflow {
         draft.source_directory = old.source_directory;
         draft.mode = old.mode;
         draft.mode_explicit = true;
+        if old.submitted() || old.retained_metadata.is_some() {
+            return self.reopen_confirmed(db, key, draft);
+        }
         draft.category = old.category.clone();
         draft.details = old.details.clone();
         draft.editor = old.editor.clone();
@@ -1630,6 +1647,59 @@ impl Workflow {
         let mut outcomes = self.cancel(db, key)?;
         outcomes.push(Outcome::Show(draft_key));
         Ok(outcomes)
+    }
+
+    fn reopen_confirmed(
+        &mut self,
+        db: &Connection,
+        key: &str,
+        mut draft: Task,
+    ) -> Result<Vec<Outcome>> {
+        let old = &self.tasks[key];
+        ensure!(!old.editor.frozen && !self.submitting(key), "task is busy");
+        // Read the confirmed row, even when the editor has since replaced
+        // a slot with a temporary preview or changed the title.
+        let tx = db.unchecked_transaction()?;
+        let prior = stored_task(&tx, key)?;
+        ensure!(
+            prior.id == old.id && (prior.submitted() || prior.retained_metadata.is_some()),
+            "missing confirmed metadata"
+        );
+        if old.entry == prior.entry && old.runner == prior.runner {
+            draft.entry.clone_from(&old.entry);
+            draft.runner = old.runner;
+        }
+        draft.inherit_metadata(prior);
+        draft.query.clone_from(&draft.name);
+        let draft_key = task_key(draft.id);
+        save(&tx, &draft_key, &draft)?;
+        self.transfer_art(&tx, key, &draft_key, &draft.art)?;
+        // Both the job journal and the old publication grant must retire
+        // in the same transaction as the new owner, before cleanup runs.
+        let cleanup = if old.step == Step::Creating {
+            tx.execute("DELETE FROM workflow_tasks WHERE task_key=?", [key])?;
+            None
+        } else {
+            let mut retired = old.clone();
+            retired.submission = None;
+            retired.retained_metadata = None;
+            retired.art = Default::default();
+            let (next, job) = Self::record_cancel(&tx, key, retired)?;
+            ensure!(
+                job.state == JobState::CancelPending,
+                "task cannot be cancelled"
+            );
+            Some((next, job))
+        };
+        tx.commit()?;
+        self.tasks.insert(draft_key.clone(), draft);
+        self.network.sampled.remove(key);
+        if let Some((next, job)) = cleanup {
+            self.queue_cancel(key, next, job);
+        } else {
+            self.forget_task(key);
+        }
+        Ok(vec![Outcome::Dismiss(key.into()), Outcome::Show(draft_key)])
     }
 
     fn queue_creation(&mut self, key: &str) -> Result<Vec<Outcome>> {
@@ -2011,11 +2081,7 @@ impl Workflow {
                     task.native_id = None;
                     task.message = "来源或启动文件已变化，请重新选择并确认".into();
                 }
-                if let Ok(base) = storage::game_folder(&task.name) {
-                    if base != task.destination_name {
-                        task.editor.numbered_from = Some(base);
-                    }
-                }
+                task.restore_numbered_folder();
                 if task.runner.platform().is_some() && task.step == Step::Confirm {
                     task.step = Step::Metadata;
                     task.issue = None;
@@ -3490,7 +3556,7 @@ fn choose_source(
         .as_deref()
         .map(|source| source_title(source, task.source_directory == Some(true)));
     let title = source_title(&path, directory);
-    if task.name.is_empty() || previous == Some(&task.name) {
+    if task.name.is_empty() || task.retained_metadata.is_none() && previous == Some(&task.name) {
         task.name = title.into();
         task.editor.auto_title = true;
         task.destination_name = storage::game_folder(title).unwrap_or_default();
@@ -3543,6 +3609,15 @@ fn runner_for(kind: storage::EntryKind) -> Runner {
     }
 }
 
+fn stored_task(db: &Connection, key: &str) -> Result<Task> {
+    let data: String = db.query_row(
+        "SELECT data FROM workflow_tasks WHERE task_key=?",
+        [key],
+        |row| row.get(0),
+    )?;
+    Ok(serde_json::from_str(&data)?)
+}
+
 fn save(db: &Connection, key: &str, task: &Task) -> Result<()> {
     // Only a committed selection may accompany a resumable file operation.
     // Never replace that selection with transient edits or tmpfs artwork.
@@ -3556,12 +3631,7 @@ fn save(db: &Connection, key: &str, task: &Task) -> Result<()> {
         } else {
             // Keep the last committed metadata while selecting a new entry or
             // changing a folder. A restart must return to manual review.
-            let previous: String = db.query_row(
-                "SELECT data FROM workflow_tasks WHERE task_key=?",
-                [key],
-                |row| row.get(0),
-            )?;
-            let mut prior: Task = serde_json::from_str(&previous)?;
+            let mut prior = stored_task(db, key)?;
             prior.require_review(Issue::Review);
             prior.step = match task.step {
                 Step::Cancelling => Step::Cancelling,

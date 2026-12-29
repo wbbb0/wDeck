@@ -503,6 +503,7 @@ impl Workflow {
             saved.approval.remote_plan = Some(observed);
         }
         next.submission = Some(saved.approval);
+        next.retained_metadata = None;
         next.art = saved.art;
         next.step = Step::Preparing;
         next.confirm_cancel = false;

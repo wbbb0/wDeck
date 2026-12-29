@@ -167,12 +167,26 @@ pub(crate) struct PeInspection {
     pub stamp: wdeck_storage::fs::Stamp,
 }
 
+/// Source-independent values from the last confirmation. Keep this snapshot
+/// separate from editable fields, which are scrubbed on every draft save.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct RetainedMetadata {
+    name: String,
+    maker: String,
+    destination_name: String,
+    category: String,
+    details: wdeck_protocol::GameDetails,
+    pub art: Artwork,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Task {
     pub id: Uuid,
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission: Option<crate::submission::Submission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_metadata: Option<Box<RetainedMetadata>>,
     #[serde(skip)]
     pub recovering: bool,
     #[serde(skip)]
@@ -300,6 +314,7 @@ impl Task {
             id: Uuid::new_v4(),
             revision: 1,
             submission: None,
+            retained_metadata: None,
             recovering: false,
             transfer_plan: None,
             step: Step::Source,
@@ -464,6 +479,42 @@ impl Task {
                 self.release.as_ref().map(|release| release.id.clone()),
             )
         })
+    }
+
+    pub fn restore_numbered_folder(&mut self) {
+        if let Ok(base) = wdeck_storage::game_folder(&self.name) {
+            if base != self.destination_name {
+                self.editor.numbered_from = Some(base);
+            }
+        }
+    }
+
+    pub fn inherit_metadata(&mut self, prior: Self) {
+        self.retained_metadata = prior.retained_metadata.or_else(|| {
+            Some(Box::new(RetainedMetadata {
+                name: prior.name,
+                maker: prior.maker,
+                destination_name: prior.destination_name,
+                category: prior.category,
+                details: prior.details,
+                art: prior.art,
+            }))
+        });
+        self.restore_metadata();
+    }
+
+    pub fn restore_metadata(&mut self) {
+        let Some(confirmed) = &self.retained_metadata else {
+            return;
+        };
+        self.name.clone_from(&confirmed.name);
+        self.maker.clone_from(&confirmed.maker);
+        self.destination_name
+            .clone_from(&confirmed.destination_name);
+        self.category.clone_from(&confirmed.category);
+        self.details.clone_from(&confirmed.details);
+        self.art.clone_from(&confirmed.art);
+        self.restore_numbered_folder();
     }
 
     pub fn clear_lookup(&mut self) {

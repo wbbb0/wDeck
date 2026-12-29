@@ -54,10 +54,32 @@ impl Promotion {
 }
 
 impl Workflow {
+    pub(crate) fn transfer_art(
+        &self,
+        tx: &Transaction<'_>,
+        from: &str,
+        to: &str,
+        art: &Artwork,
+    ) -> Result<()> {
+        for id in staged(&self.art_dir, art).collect::<BTreeSet<_>>() {
+            ensure!(
+                tx.execute(
+                    "UPDATE workflow_art_stages SET owner=? WHERE id=? AND owner=?",
+                    params![to, id.to_string(), from],
+                )? == 1,
+                "图片暂存归属已变化"
+            );
+        }
+        Ok(())
+    }
+
     // An edited draft may already have removed a slot from its in-memory
     // selection. Use the committed row to decide which old batches to retire.
     pub(crate) fn previous_art(&self, db: &Connection, key: &str) -> Option<Artwork> {
         let t = self.tasks.get(key)?;
+        if let Some(confirmed) = &t.retained_metadata {
+            return Some(confirmed.art.clone());
+        }
         if t.submitted() && !t.approved_selection() {
             let stored: String = db
                 .query_row(

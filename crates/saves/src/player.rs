@@ -182,9 +182,20 @@ struct Row {
     // A removed loose file needs an empty bind to mask its installed copy.
     // A subsequent game write makes the slot exportable again.
     masked: bool,
+    // A newly created save directory in a loose-file projection has no
+    // mount point of its own in an in-place registration.
+    #[serde(default)]
+    projected_directory: bool,
 }
 
 impl Row {
+    fn projection(&self) -> Option<&Path> {
+        if self.selection.base == SaveBase::Game && (!self.directory || self.projected_directory) {
+            self.selection.relative.parent()
+        } else {
+            None
+        }
+    }
     fn validate(&self, emulator: bool, entry: Option<&Path>) -> Result<()> {
         let sel = &self.selection;
         sel.validate()?;
@@ -251,7 +262,7 @@ impl State {
                 && s.live
                     .entries
                     .iter()
-                    .any(|(name, content)| content.is_some() && rules::sync_allowed(name))
+                    .any(|(name, content)| content.is_some() && rules::sync_allowed(name, false))
         })
     }
     fn rows(&self) -> Vec<Row> {
@@ -281,10 +292,22 @@ impl State {
         let mut files = self.private.entries.len();
         self.check_memory(limits)?;
         let mut keys = Vec::new();
+        let mut groups = std::collections::BTreeMap::new();
         for slot in &self.slots {
             slot.row
                 .validate(self.emulator, roots.entry_dir.as_deref())?;
+            if let Some(parent) = slot.row.projection() {
+                if groups
+                    .insert(parent, slot.row.disabled)
+                    .is_some_and(|prior| prior != slot.row.disabled)
+                {
+                    return Err(changed());
+                }
+            }
             let path = slot.path();
+            if !slot.row.disabled {
+                self.private.check_destination(&path, slot.row.directory)?;
+            }
             let key = PathBuf::from(wdeck_storage::portable_path_key(&path, limits.max_depth)?);
             if keys.iter().any(|other: &PathBuf| overlaps(other, &key)) {
                 return Err(unsafe_path());
@@ -313,6 +336,21 @@ impl State {
             .iter_mut()
             .find(|s| s.row.selection == *sel)
             .ok_or_else(changed)
+    }
+    fn set_disabled(&mut self, selection: &SaveSelection, disabled: bool) -> Result<()> {
+        let row = &self.find(selection)?.row;
+        if selection.base != SaveBase::Game || row.disabled == disabled {
+            return Err(changed());
+        }
+        let group = row.projection().map(Path::to_owned);
+        for slot in &mut self.slots {
+            if slot.row.selection == *selection
+                || group.is_some() && group.as_deref() == slot.row.projection()
+            {
+                slot.row.disabled = disabled;
+            }
+        }
+        Ok(())
     }
     fn revision(&self) -> Result<Digest32> {
         let mut h = Sha256::new();
@@ -426,6 +464,7 @@ impl Player<'_> {
             seed: fingerprint,
             disabled: false,
             masked: false,
+            projected_directory: false,
         };
         Ok(Slot {
             row,
@@ -473,6 +512,7 @@ impl Player<'_> {
                     seed: None,
                     disabled: false,
                     masked: false,
+                    projected_directory: false,
                 });
             }
             (Some(emu), rows)
@@ -500,8 +540,7 @@ impl Player<'_> {
                     row.validate(false, self.roots.entry_dir.as_deref())?;
                 }
                 let prior = rows.len();
-                state.private =
-                    tree::check_locations(dir, &mut rows, self.roots, self.store.limits, cancel)?;
+                state.private = tree::check_locations(dir, &mut rows, self.store.limits, cancel)?;
                 state.dirty = rows.len() != prior;
             }
         }
@@ -587,7 +626,14 @@ impl Player<'_> {
             } else {
                 Source::Automatic
             };
-            state.slots.push(self.fresh(selection, source, cancel)?);
+            let mut new = self.fresh(selection, source, cancel)?;
+            if let Some(parent) = new.row.projection() {
+                new.row.disabled = state
+                    .slots
+                    .iter()
+                    .any(|s| s.row.disabled && s.row.projection() == Some(parent));
+            }
+            state.slots.push(new);
             state.check_memory(self.store.limits)?;
             state.dirty = true;
         }
@@ -610,9 +656,8 @@ impl Player<'_> {
                     if !slot.row.disabled || !slot.row.directory {
                         return Err(unsafe_path());
                     }
-                    slot.row.disabled = false;
                     slot.row.source = Source::Manual;
-                    self.review_seed(slot, cancel)?;
+                    state.set_disabled(&sel, false)?;
                 } else {
                     if state.overlaps(&sel) {
                         return Err(unsafe_path());
@@ -621,26 +666,15 @@ impl Player<'_> {
                 }
             }
             Edit::Remove(path) => {
-                let slot = state.find(&rules::portable(path))?;
+                let selection = rules::portable(path);
+                let slot = state.find(&selection)?;
                 if slot.row.source != Source::Manual || slot.row.disabled {
                     return Err(unsafe_path());
                 }
-                slot.row.disabled = true;
+                state.set_disabled(&selection, true)?;
             }
-            Edit::Exclude(path) => {
-                let slot = state.find(&rules::portable(path))?;
-                if slot.row.disabled {
-                    return Err(changed());
-                }
-                slot.row.disabled = true;
-            }
-            Edit::Include(sel) => {
-                let slot = state.find(&sel)?;
-                if !slot.row.disabled || sel.base != SaveBase::Game {
-                    return Err(changed());
-                }
-                slot.row.disabled = false;
-            }
+            Edit::Exclude(path) => state.set_disabled(&rules::portable(path), true)?,
+            Edit::Include(sel) => state.set_disabled(&sel, false)?,
             Edit::Rediscover => self.discover(state, cancel)?,
             Edit::KeepLocal(sel) => {
                 let slot = state.find(&sel)?;
@@ -823,7 +857,7 @@ impl Player<'_> {
     }
 }
 
-// A game may create another slot in a projected parent. It is already
+// A game may create a slot or directory in a projected parent. It is already
 // visible through an existing loose-file mapping and requires no new bind.
 // A download cannot create an in-place destination this way.
 fn projected_slots<'a>(
@@ -844,7 +878,7 @@ fn projected_slots<'a>(
             if !directory {
                 parents.insert(sel.relative.parent().ok_or_else(unsafe_path)?);
             }
-        } else if known && !directory {
+        } else if known {
             projected.push(sel.relative.clone());
         } else {
             return Err(unavailable());

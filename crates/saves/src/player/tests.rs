@@ -664,8 +664,11 @@ fn excluded_loose_progress_is_guarded_and_never_auto_enabled() -> Result<()> {
         .clone();
     fs::write(&first, b"mine")?;
     let disabled = p.edit(Edit::Exclude(sel.relative.clone()), &c)?;
-    assert_eq!(disabled.excluded, std::slice::from_ref(&sel));
-    assert_eq!(disabled.binds.len(), 1);
+    assert_eq!(
+        disabled.excluded,
+        [sel.clone(), rules::portable("Save02.dat".into())]
+    );
+    assert!(disabled.binds.is_empty());
     assert!(!disabled.unprotected);
     assert!(
         !first.exists(),
@@ -673,7 +676,7 @@ fn excluded_loose_progress_is_guarded_and_never_auto_enabled() -> Result<()> {
     );
     fs::write(&a, b"other")?;
     let changed = p.edit(Edit::Rediscover, &c)?;
-    assert_eq!(changed.excluded, std::slice::from_ref(&sel));
+    assert_eq!(changed.excluded, disabled.excluded);
     assert!(changed.unprotected);
     assert!(changed.conflicts.is_empty());
     assert!(p
@@ -857,12 +860,9 @@ fn private_namespace_loose_parent_supports_rename_and_excluded_siblings() -> Res
         .iter()
         .find(|b| b.target.ends_with("Save02.dat"))
         .unwrap();
-    fs::write(&second.source, b"private")?;
-    p.edit(Edit::Exclude("Save02.dat".into()), &c)?;
     let report = p.prepare_launch(false, &c)?;
-    assert_eq!(report.binds.len(), 1);
+    assert_eq!(report.binds.len(), 2);
     let view = report.binds[0].source.parent().unwrap();
-    assert!(!view.join("Save02.dat").exists());
     // Mount in a subprocess so even a failed assertion tears down every bind.
     let status = Command::new("unshare")
         .args([
@@ -875,16 +875,17 @@ fn private_namespace_loose_parent_supports_rename_and_excluded_siblings() -> Res
             r#"
         mount --bind "$GAME" "$PINNED"
         mount --bind "$VIEW" "$GAME"
-        for n in game.exe Save02.dat; do
-            touch "$GAME/$n"
-            mount --bind "$PINNED/$n" "$GAME/$n"
-        done
+        touch "$GAME/game.exe"
+        mount --bind "$PINNED/game.exe" "$GAME/game.exe"
         cd "$GAME"
         test "$(cat game.exe)" = binary
         test "$(cat Save02.dat)" = two
         printf played > slot.tmp
         mv slot.tmp Save01.dat
-        printf other > Save02.dat
+        printf private > slot.tmp
+        mv slot.tmp Save02.dat
+        mkdir save
+        printf nested > save/slot.sav
         printf local > unknown.bin
     "#,
         ])
@@ -894,15 +895,25 @@ fn private_namespace_loose_parent_supports_rename_and_excluded_siblings() -> Res
         .status()?;
     assert!(status.success());
     assert_eq!(fs::read(game.join("Save01.dat"))?, b"one");
-    assert_eq!(fs::read(game.join("Save02.dat"))?, b"other");
+    assert_eq!(fs::read(game.join("Save02.dat"))?, b"two");
     assert_eq!(fs::read(game.join("game.exe"))?, b"binary");
-    let checked = p.prepare(&c)?;
-    assert!(checked.unprotected);
+    let checked = p.prepare_launch(false, &c)?;
+    assert_eq!(checked.locations.len(), 3);
+    assert_eq!(checked.binds.len(), 2);
     let stage = f.stage("export")?;
     let rev = p.export(&stage, &c)?;
-    assert_eq!(fs::read_dir(stage.join("game"))?.count(), 1);
+    assert_eq!(fs::read_dir(stage.join("game"))?.count(), 3);
     assert_eq!(fs::read(stage.join("game/Save01.dat"))?, b"played");
+    assert_eq!(fs::read(stage.join("game/save/slot.sav"))?, b"nested");
     p.apply_checked(&stage, rev, false, &c)?;
+    p.edit(Edit::Exclude("Save02.dat".into()), &c)?;
+    let paused = p.prepare_launch(false, &c)?;
+    assert!(paused.binds.is_empty());
+    assert_eq!(paused.excluded.len(), 3);
+    assert!(!view.join("Save02.dat").exists());
+    fs::write(game.join("slot.tmp"), b"other")?;
+    fs::rename(game.join("slot.tmp"), game.join("Save02.dat"))?;
+    assert!(p.prepare_launch(false, &c)?.unprotected);
     let restored = p.edit(Edit::Include(rules::portable("Save02.dat".into())), &c)?;
     assert_eq!(restored.conflicts.len(), 1);
     assert_eq!(fs::read(&second.source)?, b"private");
@@ -938,5 +949,176 @@ fn removed_manual_directory_guards_external_progress_and_keeps_the_user_choice()
     assert_eq!(fs::read(&old)?, b"private");
     assert_eq!(fs::read(source.join("slot.sav"))?, b"external");
     assert!(p.prepare(&c)?.conflicts.is_empty());
+    Ok(())
+}
+
+#[test]
+fn excluding_either_original_or_projected_slot_never_strands_its_siblings() -> Result<()> {
+    for choice in ["Save01.dat", "Save02.dat"] {
+        let f = Fixture::new()?;
+        let c = Cancellation::default();
+        let game = &f.roots.game;
+        write(&game.join("Save01.dat"), b"one")?;
+        write(&game.join("Data/Save03.dat"), b"other directory")?;
+        write(&game.join("SaveData/slot.sav"), b"independent")?;
+        let g = f.lock()?;
+        let p = f.player(&g)?;
+        p.prepare_launch(false, &c)?;
+        let private = p.root().join("game/Save02.dat");
+        write(&private, b"latest")?;
+        let fresh = p.prepare_launch(false, &c)?;
+        assert_eq!(fresh.locations.len(), 4);
+        assert_eq!(fresh.binds.len(), 3);
+        assert!(!game.join("Save02.dat").exists());
+        let off = p.edit_checked(Edit::Exclude(choice.into()), fresh.revision, &c)?;
+        assert_eq!(off.excluded.len(), 2);
+        assert_eq!(p.prepare_launch(false, &c)?.binds.len(), 2);
+        assert!(!private.exists());
+        let remote = f.stage("incoming")?;
+        write(&remote.join("game/Save04.dat"), b"peer")?;
+        assert!(p.apply_checked(&remote, off.revision, true, &c).is_err());
+        write(&game.join("slot.tmp"), b"external")?;
+        fs::rename(game.join("slot.tmp"), game.join("Save02.dat"))?;
+        write(&game.join("Save04.dat"), b"new")?;
+        let changed = p.prepare_launch(false, &c)?;
+        assert_eq!(changed.excluded.len(), 3);
+        assert!(changed.unprotected);
+        let exported = f.stage("out")?;
+        p.export(&exported, &c)?;
+        for name in ["Save01.dat", "Save02.dat", "Save04.dat"] {
+            assert!(!exported.join("game").join(name).exists());
+        }
+        let restored = p.edit_checked(
+            Edit::Include(rules::portable(choice.into())),
+            changed.revision,
+            &c,
+        )?;
+        assert!(restored.excluded.is_empty());
+        assert_eq!(restored.conflicts, [rules::portable("Save02.dat".into())]);
+        assert_eq!(fs::read(&private)?, b"latest");
+        assert_eq!(fs::read(game.join("Save02.dat"))?, b"external");
+        assert_eq!(p.prepare_launch(false, &c)?.binds.len(), 5);
+    }
+    Ok(())
+}
+
+#[test]
+fn projected_directory_survives_reinstall_and_keeps_unknown_neighbors_private() -> Result<()> {
+    let f = Fixture::new()?;
+    let c = Cancellation::default();
+    let game = &f.roots.game;
+    write(&game.join("Save01.dat"), b"seed")?;
+    let g = f.lock()?;
+    let p = f.player(&g)?;
+    p.prepare_launch(false, &c)?;
+    let view = p.root().join("game");
+    write(&view.join("save/Profile1/slot.sav"), b"mine")?;
+    write(&view.join("unknown/hidden.dat"), b"local")?;
+    private(&view.join("SaveData"))?;
+    let initial = p.prepare_launch(false, &c)?;
+    assert_eq!(initial.binds.len(), 1);
+    assert_eq!(initial.locations.len(), 2);
+    assert!(!game.join("save").exists());
+    let stage = f.stage("stage")?;
+    p.export(&stage, &c)?;
+    assert_eq!(
+        fs::read(stage.join("game/save/Profile1/slot.sav"))?,
+        b"mine"
+    );
+    assert!(!stage.join("game/unknown").exists());
+    assert!(!stage.join("game/SaveData").exists());
+    drop(g);
+    fs::rename(game, f.home.path().join("old"))?;
+    write(&game.join("Save01.dat"), b"seed")?;
+    private(&game.join("save"))?;
+    let g = f.lock()?;
+    let p = f.player(&g)?;
+    let reinstall = p.prepare_launch(false, &c)?;
+    assert!(reinstall.conflicts.is_empty());
+    assert_eq!(reinstall.binds.len(), 2);
+    assert_eq!(fs::read(view.join("save/Profile1/slot.sav"))?, b"mine");
+    write(&game.join("save/Profile1/slot.sav"), b"new seed")?;
+    assert_eq!(p.prepare(&c)?.conflicts, [rules::portable("save".into())]);
+    Ok(())
+}
+
+#[test]
+fn user_profile_is_progress_but_identity_and_browser_stores_are_local_only() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let user = f.proton()?;
+    let c = Cancellation::default();
+    let account = "Save/User/user.json";
+    write(&f.roots.game.join("Save/User/slot.sav"), b"slot")?;
+    write(&f.roots.game.join(account), b"identity")?;
+    let app = user.join("AppData/Local/Studio");
+    let private = [
+        "WebView2/EBWebView/Default/Web Data",
+        "WebView2/EBWebView/Default/History",
+        "EBWebView/Local State",
+        "Studio.exe.WebView2/Default/Network/config.dat",
+        "Default/Web Data",
+        "Default/Web Data-journal",
+        "Local State",
+        "Local Storage/leveldb/state",
+        "user.json",
+    ];
+    for name in private {
+        write(&app.join(name), b"keep")?;
+    }
+    write(&app.join("User/slot.sav"), b"play")?;
+    write(&app.join("LocalState/slot.sav"), b"saved")?;
+    let g = f.lock()?;
+    let p = f.player(&g)?;
+    let report = p.prepare(&c)?;
+    let stage = f.stage("stage")?;
+    let rev = p.export(&stage, &c)?;
+    assert_eq!(rev, report.revision);
+    let base = "prefix/drive_c/users/steamuser/AppData/Local/Studio";
+    assert_eq!(fs::read(stage.join("game/Save/User/slot.sav"))?, b"slot");
+    assert!(!stage.join("game").join(account).exists());
+    assert_eq!(fs::read(stage.join(base).join("User/slot.sav"))?, b"play");
+    assert_eq!(
+        fs::read(stage.join(base).join("LocalState/slot.sav"))?,
+        b"saved"
+    );
+    for name in private {
+        assert!(!stage.join(base).join(name).exists(), "{name}");
+    }
+    let injected = stage.join(base).join("Local State");
+    write(&injected, b"foreign")?;
+    assert!(p.apply(&stage, rev, &c).is_err());
+    fs::remove_file(injected)?;
+    let roundtrip = p.apply(&stage, rev, &c)?;
+    let clear = p.edit(Edit::Clear(roundtrip.revision), &c)?;
+    assert!(clear.local_clear);
+    assert!(!p.root().join("game/Save/User/slot.sav").exists());
+    assert!(!p.root().join(base).join("User/slot.sav").exists());
+    assert_eq!(fs::read(p.root().join("game").join(account))?, b"identity");
+    for name in private {
+        assert_eq!(fs::read(p.root().join(base).join(name))?, b"keep");
+    }
+    Ok(())
+}
+
+#[test]
+fn new_attachment_candidate_cannot_displace_unknown_files_in_a_projection() -> Result<()> {
+    let f = Fixture::new()?;
+    let c = Cancellation::default();
+    let game = &f.roots.game;
+    write(&game.join("Save01.dat"), b"seed")?;
+    let g = f.lock()?;
+    let p = f.player(&g)?;
+    p.prepare(&c)?;
+    let unknown = p.root().join("game/save/unknown.bin");
+    write(&unknown, b"unclassified")?;
+    assert_eq!(p.prepare(&c)?.locations.len(), 1);
+    private(&game.join("save"))?;
+    let mut state = p.read(&c)?;
+    assert_eq!(
+        crate::issue(&p.discover(&mut state, &c).unwrap_err()),
+        SaveIssue::Changed
+    );
+    assert_eq!(fs::read(unknown)?, b"unclassified");
+    assert!(fs::read_dir(game.join("save"))?.next().is_none());
     Ok(())
 }

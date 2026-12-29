@@ -52,7 +52,7 @@ impl Player<'_> {
                 continue;
             }
             for (path, content) in &slot.live.entries {
-                if !rules::sync_allowed(path) {
+                if !rules::sync_allowed(path, content.is_none()) {
                     continue;
                 }
                 let source = state.dir.as_ref().ok_or_else(changed)?;
@@ -138,6 +138,7 @@ impl Player<'_> {
             seed: None,
             disabled: false,
             masked: false,
+            projected_directory: false,
         };
         row.validate(state.emulator, self.roots.entry_dir.as_deref())?;
         state.slots.push(Slot {
@@ -165,7 +166,7 @@ impl Player<'_> {
             .collect();
         let mut unique = BTreeSet::new();
         for (path, content) in &incoming.entries {
-            if !rules::sync_allowed(path)
+            if !rules::sync_allowed(path, content.is_none())
                 || !unique.insert(wdeck_storage::portable_path_key(
                     path,
                     self.store.limits.max_depth,
@@ -274,7 +275,7 @@ impl Player<'_> {
                         );
                     }
                     for (name, content) in &slot.live.entries {
-                        if slot.active(self.roots) && rules::sync_allowed(name) {
+                        if slot.active(self.roots) && rules::sync_allowed(name, content.is_none()) {
                             continue;
                         }
                         // A peer may not turn a directory containing local-only

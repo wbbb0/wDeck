@@ -1318,24 +1318,33 @@ impl Engine {
                 {
                     suspend |= modifier.is_some_and(|button| held.contains(&button));
                 }
-                Ok(
-                    PhysicalEvent::Button {
-                        device,
-                        button,
-                        pressed,
+                Ok(event) => {
+                    // Recover the sidebar level without replaying its gesture.
+                    let (device, button, pressed) = match event {
+                        PhysicalEvent::Button {
+                            device,
+                            button,
+                            pressed,
+                        }
+                        | PhysicalEvent::Timed {
+                            device,
+                            sample: DeviceSample::Button { button, pressed },
+                            ..
+                        } => (*device, *button, *pressed),
+                        PhysicalEvent::QuickEdge {
+                            device, pressed, ..
+                        } => (*device, Button::QuickAccess, *pressed),
+                        _ => return true,
+                    };
+                    if !self.shares_controller(id, device) {
+                        return true;
                     }
-                    | PhysicalEvent::Timed {
-                        device,
-                        sample: DeviceSample::Button { button, pressed },
-                        ..
-                    },
-                ) if self.shares_controller(id, *device) => {
-                    suspend |= Some(*button) == modifier;
-                    let peer = self.devices.get_mut(device).expect("connected pair");
-                    if *pressed {
-                        peer.held.insert(*button);
+                    suspend |= Some(button) == modifier;
+                    let peer = self.devices.get_mut(&device).expect("connected pair");
+                    if pressed {
+                        peer.held.insert(button);
                     } else {
-                        peer.held.remove(*button);
+                        peer.held.remove(&button);
                     }
                     return false;
                 }

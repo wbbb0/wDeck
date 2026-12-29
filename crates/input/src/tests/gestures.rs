@@ -304,3 +304,39 @@ fn stick_screenshot_uses_the_crossing_and_never_repeats() {
         );
     }
 }
+
+#[test]
+fn recovery_batch_never_rearms_a_paired_sidebar_edge() {
+    let now = Instant::now();
+    for pressed in [true, false] {
+        let mut engine = handheld(now, UI, Preset::desktop());
+        engine.keys = SystemKeys::Odin3;
+        if !pressed {
+            quick(&mut engine, true, 1, now, now);
+        }
+        let mut batch = vec![
+            Ok(PhysicalEvent::Resynchronized {
+                device: 1,
+                held: vec![],
+                axes: [0.; 6],
+            }),
+            Ok(PhysicalEvent::QuickEdge {
+                device: 2,
+                at: at(now, 1),
+                stamp: Duration::from_micros(1001),
+                pressed,
+            }),
+        ];
+        engine.recover_managed_pair(1, &mut batch);
+        for event in batch {
+            engine.physical(event.unwrap(), at(now, 1));
+        }
+        if pressed {
+            quick(&mut engine, false, 2001, at(now, 2), at(now, 2));
+        }
+        assert!(take(&mut engine).0.is_empty());
+        quick(&mut engine, true, 3001, at(now, 3), at(now, 3));
+        quick(&mut engine, false, 4001, at(now, 4), at(now, 4));
+        assert_eq!(take(&mut engine).0.len(), 1);
+    }
+}

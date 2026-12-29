@@ -1,0 +1,512 @@
+use super::*;
+use perf::fan::{now_ms, Action, Reason, Reply, Request, Status};
+use serde::{Deserialize, Serialize};
+
+#[cfg(test)]
+mod tests;
+
+const KEY: &str = "fan.ayn,odin3";
+const LIMIT: u64 = i64::MAX as u64;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eco: Option<Curve>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balanced: Option<Curve>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    performance: Option<Curve>,
+}
+impl Overrides {
+    fn get(&mut self, p: Profile) -> &mut Option<Curve> {
+        match p {
+            Profile::Eco => &mut self.eco,
+            Profile::Balanced => &mut self.balanced,
+            Profile::Performance => &mut self.performance,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    version: u8,
+    revision: u64,
+    profiles: Overrides,
+}
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            revision: 0,
+            profiles: Overrides::default(),
+        }
+    }
+}
+
+impl Saved {
+    fn resolve(&self, c: &Capabilities) -> Option<Profiles<Curve>> {
+        if self.version != 1 || self.revision > LIMIT {
+            return None;
+        }
+        let mut profiles = c.defaults;
+        let mut overrides = self.profiles.clone();
+        for &p in Profile::ALL {
+            if let Some(curve) = *overrides.get(p) {
+                if !c.allows(p, &curve) {
+                    return None;
+                }
+                profiles[p] = curve;
+            }
+        }
+        Some(profiles)
+    }
+    fn commit(
+        &mut self,
+        db: &rusqlite::Connection,
+        p: Profile,
+        curve: Option<Curve>,
+        c: &Capabilities,
+    ) -> Result<()> {
+        let mut next = self.clone();
+        ensure!(next.revision < LIMIT);
+        next.revision += 1;
+        *next.profiles.get(p) = curve;
+        ensure!(next.resolve(c).is_some());
+        let transaction = db.unchecked_transaction()?;
+        ensure!(
+            db::preference::<Self>(&transaction, KEY)?.unwrap_or_default() == *self,
+            "风扇配置已更改"
+        );
+        db::set(&transaction, KEY, &next)?;
+        transaction.commit()?;
+        *self = next;
+        Ok(())
+    }
+}
+
+struct Audition {
+    profile: Profile,
+    curve: Curve,
+    step: u8,
+    at_ms: u64,
+    pending: bool,
+    renew: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Controller {
+    enabled: bool,
+    pub(super) caps: Option<Box<Capabilities>>,
+    saved: Saved,
+    pub(super) incompatible: bool,
+    lease: u64,
+    status: Option<Status>,
+    ticket: u64,
+    waiting: Option<Request>,
+    hello: bool,
+    apply: bool,
+    cancel: bool,
+    audition: Option<Audition>,
+    poll: u64,
+    retry: Option<u64>,
+}
+
+impl Controller {
+    pub(in crate::pages) fn entry(&self) -> Option<Field> {
+        self.enabled.then(|| {
+            Field::new("fan.curve", "风扇曲线")
+                .glyph("power")
+                .unavailable_if(
+                    !self.connected(),
+                    if self.hello || self.waiting.is_some() {
+                        "正在连接电源助手"
+                    } else {
+                        "请更新电源助手"
+                    },
+                )
+        })
+    }
+
+    pub(super) fn connected(&self) -> bool {
+        self.lease != 0
+    }
+    pub(super) fn active(&self) -> Option<Profile> {
+        self.status?.profile
+    }
+    pub(super) fn baseline(&self) -> Option<Profiles<Curve>> {
+        let caps = self.caps.as_ref()?;
+        Some(self.saved.resolve(caps).unwrap_or(caps.defaults))
+    }
+    pub(super) fn save(
+        &mut self,
+        db: &rusqlite::Connection,
+        p: Profile,
+        curve: Option<Curve>,
+    ) -> Result<()> {
+        ensure!(self.connected() && !self.incompatible);
+        self.saved
+            .commit(db, p, curve, self.caps.as_ref().context("控制器未连接")?)?;
+        self.apply = true;
+        Ok(())
+    }
+    fn applied(&self) -> bool {
+        self.status.is_some_and(|s| {
+            s.profile.is_some() && s.applied == Some(self.saved.revision) && s.accepted == s.applied
+        })
+    }
+    pub(super) fn saving(&self) -> bool {
+        self.apply
+            || self
+                .waiting
+                .is_some_and(|r| matches!(r.action, Action::Apply { .. }))
+    }
+    pub(super) fn listen(&mut self, profile: Profile, curve: Curve, step: Option<u8>) {
+        if !self.connected()
+            || self.saving()
+            || self.cancel
+            || self.waiting.is_some_and(|r| r.action == Action::Cancel)
+            || !self.status.is_some_and(|s| {
+                s.accepted == Some(self.saved.revision)
+                    && !matches!(
+                        s.reason,
+                        Reason::Sleep | Reason::Sensor | Reason::Fault | Reason::Power
+                    )
+            })
+        {
+            return;
+        }
+        let Some(at_ms) = now_ms() else { return };
+        let step = step
+            .or_else(|| self.audition.as_ref().map(|a| a.step))
+            .unwrap_or(0);
+        if self
+            .audition
+            .as_ref()
+            .is_some_and(|a| a.at_ms >= at_ms && !a.pending)
+        {
+            return;
+        }
+        self.audition = Some(Audition {
+            profile,
+            curve,
+            step,
+            at_ms,
+            pending: true,
+            renew: 0,
+        });
+    }
+    pub(super) fn finish_edit(&mut self, profile: Profile, curve: Curve) {
+        // Curve and deferred sliders send End immediately before Field.
+        // Reuse that request; a plain toggle/choice still starts an audition.
+        if !self
+            .audition
+            .as_ref()
+            .is_some_and(|a| a.profile == profile && a.curve == curve)
+        {
+            self.listen(profile, curve, None);
+        }
+    }
+    fn revoke(&mut self) -> bool {
+        if self.audition.take().is_none() {
+            return false;
+        }
+        self.cancel = self.connected();
+        true
+    }
+
+    // A single worker slot. Cancellation takes precedence, replacements
+    // collapse to the latest human gesture, renewals never move its timestamp.
+    fn next(&mut self, now: u64, visible: bool) -> Option<Request> {
+        if self.waiting.is_some() {
+            return None;
+        }
+        let action = if std::mem::take(&mut self.hello) || self.retry.is_some_and(|due| now >= due)
+        {
+            self.retry = None;
+            Action::Hello
+        } else if !self.connected() {
+            return None;
+        } else if std::mem::take(&mut self.cancel) {
+            Action::Cancel
+        } else if std::mem::take(&mut self.apply) {
+            Action::Apply {
+                rev: self.saved.revision,
+                profiles: self.baseline()?,
+            }
+        } else if let Some(a) = self
+            .audition
+            .as_mut()
+            .filter(|a| a.pending || now >= a.renew)
+        {
+            let epoch = self.status?.epoch;
+            a.renew = now + 700;
+            if std::mem::take(&mut a.pending) {
+                Action::Preview {
+                    epoch,
+                    rev: self.saved.revision,
+                    profile: a.profile,
+                    curve: a.curve,
+                    step: a.step,
+                    at_ms: a.at_ms,
+                }
+            } else {
+                Action::Renew { epoch }
+            }
+        } else if now >= self.poll && (visible || !self.applied()) {
+            Action::Status
+        } else {
+            return None;
+        };
+        self.ticket += 1;
+        let request = Request {
+            ticket: self.ticket,
+            lease: self.lease,
+            action,
+        };
+        self.waiting = Some(request);
+        Some(request)
+    }
+
+    fn disconnect(&mut self, retry: bool) {
+        self.lease = 0;
+        self.status = None;
+        self.audition = None;
+        self.apply = false;
+        self.cancel = false;
+        self.retry = if retry {
+            now_ms().map(|n| n + 1000)
+        } else {
+            None
+        };
+    }
+
+    fn receive(&mut self, reply: Reply) -> bool {
+        let Some(request) = self.waiting.take_if(|r| r.ticket == reply.ticket) else {
+            return false;
+        };
+        let Some(mut state) = reply.state else {
+            self.disconnect(request.action != Action::Hello);
+            return true;
+        };
+        if let Some(caps) = state.caps.take() {
+            self.lease = state.lease;
+            if self.saved.resolve(&caps).is_none() {
+                // Keep the original record untouched, including unknown versions
+                // and revisions the v1 helper cannot represent.
+                self.incompatible = true;
+                self.saved = Saved::default();
+            }
+            self.caps = Some(caps);
+            self.apply = true;
+        } else if state.lease != self.lease
+            || !self.apply && state.status.accepted != Some(self.saved.revision)
+        {
+            self.disconnect(true);
+            return true;
+        }
+        let previous = self.status.replace(state.status);
+        if self.audition.is_some()
+            && previous
+                .is_some_and(|s| s.epoch != state.status.epoch || s.profile != state.status.profile)
+        {
+            self.revoke();
+        }
+        self.poll = now_ms().unwrap_or_default() + 1000;
+        true
+    }
+
+    pub(super) fn feedback(&self, editor: &Editor, revision: u64, reset: bool) -> PreviewState {
+        let mut state = PreviewState {
+            revision,
+            serial: editor.serial,
+            reset,
+            ..Default::default()
+        };
+        let Some(s) = self.status else {
+            state.text = if editor.saved.is_some() {
+                "控制器已断开 · 已保存，等待应用"
+            } else {
+                "控制器已断开"
+            }
+            .into();
+            return state;
+        };
+        state.active = s.profile.map(|p| p as usize);
+        let percent = |v: u8| (i32::from(v) * 100 + 127) / 255;
+        let temp = s.temp_mc.map(|mc| (f64::from(mc) / 1000.).round() as i32);
+        let real = temp.map_or_else(|| "—".to_owned(), |v| format!("{v}°C"));
+        let output = s
+            .pwm
+            .map_or_else(|| "—".to_owned(), |v| format!("{}%", percent(v)));
+        let mut labels = vec![format!("{real} · 实际 {output}")];
+        if let Some(a) = self
+            .audition
+            .as_ref()
+            .filter(|a| s.preview == Some(a.profile))
+        {
+            let x = if a.step == 0 {
+                temp
+            } else {
+                Some(15 + 5 * i32::from(a.step))
+            };
+            state.marker = x.zip(s.target.map(percent));
+            labels.push(format!("试听 · {}", profile_label(a.profile)));
+            if let Some(target) = s.target {
+                labels.push(format!("目标 {}%", percent(target)));
+            }
+        } else {
+            state.marker = temp.zip(s.pwm.map(percent));
+        }
+        match s.reason {
+            Reason::Demand => labels.push("当前散热需要".into()),
+            Reason::Hot => labels.push("高温保护".into()),
+            Reason::Charging => labels.push("充电保护".into()),
+            Reason::Sleep => labels.push("休眠".into()),
+            Reason::Sensor => labels.push("温度异常".into()),
+            Reason::Power => labels.push("供电状态异常".into()),
+            Reason::Fault => labels.push("系统保护".into()),
+            _ => {}
+        }
+        if s.profile.is_none() {
+            labels.push("档位待确认".into());
+        }
+        if editor.saved == Some(editor.profile) && !editor.dirty(self, editor.profile) {
+            labels.push(if self.saving() {
+                "正在保存".into()
+            } else if s.accepted != Some(self.saved.revision) || s.profile.is_none() {
+                "已保存，等待应用".into()
+            } else if s.profile != Some(editor.profile) {
+                format!("已保存，切到{}时生效", profile_label(editor.profile))
+            } else if self.applied() {
+                "已保存并应用".into()
+            } else {
+                "已保存，等待应用".into()
+            });
+        }
+        state.text = labels.join(" · ");
+        state
+    }
+}
+
+impl Core {
+    pub(crate) fn start_fan(&mut self) {
+        let fan = &mut self.control.fan;
+        fan.enabled = true;
+        match db::preference::<Saved>(&self.db, KEY) {
+            Ok(saved) => fan.saved = saved.unwrap_or_default(),
+            Err(_) => fan.incompatible = true,
+        }
+        self.retry_fan();
+    }
+    pub(in crate::pages) fn retry_fan(&mut self) {
+        let fan = &mut self.control.fan;
+        if fan.enabled && fan.waiting.is_none() {
+            // Refresh once on entering Power before choosing the editing tab.
+            fan.hello = !fan.connected();
+            self.dispatch_fan(true);
+        }
+    }
+    pub(crate) fn cancel_fan_preview(&mut self) {
+        if self.control.fan.revoke() {
+            self.send_fan_feedback(true);
+            self.fan_tick();
+        }
+    }
+    pub(crate) fn fan_tick(&mut self) {
+        if !self.control.fan.enabled {
+            return;
+        }
+        let visible = self.fan_visible();
+        let Some(now) = now_ms() else {
+            return;
+        };
+        let fan = &mut self.control.fan;
+        if fan.audition.as_ref().is_some_and(|a| {
+            !visible || now.saturating_sub(a.at_ms) >= if a.pending { 1000 } else { 30_000 }
+        }) {
+            fan.revoke();
+            self.send_fan_feedback(true);
+        }
+        self.dispatch_fan(visible);
+    }
+
+    fn dispatch_fan(&mut self, poll: bool) {
+        let Some(now) = now_ms() else {
+            return;
+        };
+        if let Some(request) = self.control.fan.next(now, poll) {
+            if self
+                .services
+                .power
+                .send(perf::Command::Fan(request))
+                .is_err()
+            {
+                self.control.fan.waiting = None;
+                self.control.fan.disconnect(false);
+            }
+        }
+    }
+
+    pub(crate) fn fan_reply(&mut self, reply: Reply) -> Result<()> {
+        let fan = &mut self.control.fan;
+        let active = fan.audition.is_some();
+        let previous = reply
+            .state
+            .as_ref()
+            .filter(|s| s.caps.is_some())
+            .and_then(|_| fan.baseline());
+        let old = (
+            fan.connected(),
+            fan.saving(),
+            fan.waiting.is_some_and(|r| r.action == Action::Hello),
+        );
+        if !fan.receive(reply) {
+            return Ok(());
+        }
+        let reset = active && fan.audition.is_none();
+        let transition = old.0 != fan.connected() || old.1 != fan.saving() || old.2;
+        if transition
+            && self.pages.settings_back.is_none()
+            && matches!(
+                self.pages.view_ref(SETTINGS),
+                Some(View::System(SettingsCategory::Power) | View::FanCurve)
+            )
+        {
+            if let Some(editor) = self.pages.fan.as_mut() {
+                editor.dialog = None;
+                // A renewed lease can advertise different defaults and bounds.
+                // Keep compatible edits, never issue an unusable curve permit.
+                if let (Some(before), Some(after), Some(caps)) =
+                    (previous, fan.baseline(), fan.caps.as_ref())
+                {
+                    let mut lost = false;
+                    for &p in Profile::ALL {
+                        if editor.drafts[p] == before[p] {
+                            editor.drafts[p] = after[p];
+                        } else if !caps.allows(p, &editor.drafts[p]) {
+                            editor.drafts[p] = after[p];
+                            lost = true;
+                        }
+                    }
+                    if lost {
+                        self.inform("控制器能力已变化，已重置不兼容的草稿");
+                    }
+                }
+            }
+            self.render_page(SETTINGS)?;
+        }
+        if !self
+            .control
+            .fan
+            .audition
+            .as_ref()
+            .is_some_and(|a| a.pending)
+        {
+            self.send_fan_feedback(reset || !self.control.fan.connected());
+        }
+        self.fan_tick();
+        Ok(())
+    }
+}

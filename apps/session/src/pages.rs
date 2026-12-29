@@ -3,6 +3,7 @@
 mod control_center;
 #[cfg(test)]
 mod disk_tests;
+pub(crate) mod fan;
 mod game;
 pub(super) use game::GameTab;
 pub(super) mod hud;
@@ -174,6 +175,7 @@ pub(super) enum View {
     Idle,
     Proxy,
     SaveSync,
+    FanCurve,
     Theme,
     QuickLayout,
     Hud,
@@ -245,7 +247,7 @@ impl View {
             View::Game(..) | View::MoveGame(_) => role == GAME,
             View::Patch(..) => role == GAME,
             View::Saves(_) => role == SAVES,
-            View::SaveSync => role == SETTINGS,
+            View::SaveSync | View::FanCurve => role == SETTINGS,
             View::SteamList => role == STEAM_LIST,
             View::Storage
             | View::Disk(_)
@@ -443,6 +445,7 @@ pub(super) enum Reader {
 
 #[derive(Default)]
 pub(super) struct Pages {
+    fan: Option<fan::Editor>,
     stacks: HashMap<Role, Vec<View>>,
     tools: tool_navigation::Projections,
     permits: HashMap<Role, Permit>,
@@ -613,6 +616,7 @@ impl Pages {
             self.settings_candidate = None;
             self.retained_settings_device = false;
             self.proxy.release();
+            self.fan = None;
             self.save_picker = Default::default();
         }
     }
@@ -930,6 +934,9 @@ impl Core {
     }
 
     pub(super) fn forget_page_client(&mut self, role: Role) -> Result<()> {
+        if role == SETTINGS {
+            self.cancel_fan_preview();
+        }
         self.withdraw_file_client(role);
         if role == Role::Shell {
             self.revoke_notice_feed();
@@ -1307,6 +1314,7 @@ impl Core {
             View::Idle => self.idle_page(),
             View::Proxy => self.pages.proxy.page(),
             View::SaveSync => self.save_settings_page(),
+            View::FanCurve => self.fan_page(),
             View::Runtime(review) => self.review_page(review),
             View::Runtimes(n) => self.runtime_list(*n),
             View::Diagnostics => self.diagnostics(),
@@ -1816,6 +1824,7 @@ impl Core {
             }
         }
         match &view {
+            View::FanCurve => self.fan_field(key, &value),
             View::LaunchSync(id) => self.sync_field(r, *id, key, &value),
             View::Disk(screen) => self.disk_field(screen, key, &value),
             View::Runtime(review) => self.review_action(r, review, key),
@@ -2138,6 +2147,7 @@ impl Core {
             .pages
             .permits
             .get(&role)
+            .filter(|permit| permit.view != View::FanCurve)
             .and_then(|permit| permit.wire.field(key))
             .is_some_and(|field| {
                 generation != 0

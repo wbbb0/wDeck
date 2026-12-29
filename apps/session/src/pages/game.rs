@@ -14,15 +14,18 @@ impl GameTab {
     const LABELS: [&'static str; 3] = ["游戏信息", "运行设置", "安装管理"];
 
     fn select(self, key: &str) -> Option<Self> {
-        let count = Self::ALL.len();
-        let current = self as usize;
-        let target = match key {
-            "tab-prev" => (current + count - 1) % count,
-            "tab-next" => (current + 1) % count,
-            _ => key.strip_prefix("step-")?.parse::<usize>().ok()?,
-        };
-        Self::ALL.get(target).copied().filter(|tab| *tab != self)
+        let target = tab_index(self as usize, Self::ALL.len(), key)?;
+        Self::ALL.get(target).copied()
     }
+}
+
+pub(super) fn tab_index(current: usize, count: usize, key: &str) -> Option<usize> {
+    let target = match key {
+        "tab-prev" => (current + count - 1) % count,
+        "tab-next" => (current + 1) % count,
+        _ => key.strip_prefix("step-")?.parse::<usize>().ok()?,
+    };
+    (target < count && target != current).then_some(target)
 }
 
 fn describe_catalog(page: &mut Page, game: &wdeck_protocol::Game, released: &str) {
@@ -91,7 +94,7 @@ pub(super) fn selected<T: Copy>(items: &[T], s: &str) -> Result<Option<T>> {
     }
 }
 
-fn profile_label(profile: Profile) -> &'static str {
+pub(super) fn profile_label(profile: Profile) -> &'static str {
     match profile {
         Profile::Eco => "节能",
         Profile::Balanced => "均衡",

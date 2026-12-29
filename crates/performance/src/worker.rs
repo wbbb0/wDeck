@@ -364,8 +364,12 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
             let mut current: Option<(u64, Option<GameTarget>)> = None;
             let sampling = Arc::new(AtomicBool::new(false));
             let mut cpu = None;
+            let mut fan = None;
             for command in command_rx {
                 let event = match command {
+                    Command::Fan(request) => {
+                        Event::Fan(fan::handle(&mut fan, request, controller.is_some()))
+                    }
                     Command::Probe => {
                         let mut capabilities = controller
                             .as_mut()

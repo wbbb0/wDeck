@@ -40,6 +40,7 @@ fn settings_route(view: &View) -> Option<SettingsRoute> {
         View::HudEditor => SettingsRoute::HudEditor,
         View::Proxy => SettingsRoute::Proxy,
         View::SaveSync => SettingsRoute::SaveSync,
+        View::FanCurve => SettingsRoute::FanCurve,
         _ => return None,
     })
 }
@@ -61,6 +62,7 @@ fn settings_view(route: SettingsRoute) -> View {
         SettingsRoute::HudEditor => View::HudEditor,
         SettingsRoute::Proxy => View::Proxy,
         SettingsRoute::SaveSync => View::SaveSync,
+        SettingsRoute::FanCurve => View::FanCurve,
     }
 }
 
@@ -265,6 +267,17 @@ impl Core {
         if old == Some(View::SaveSync) && view != View::SaveSync {
             self.close_save_picker();
         }
+        if old == Some(View::FanCurve) && view != View::FanCurve {
+            if movement != SettingsMove::Back && self.fan_has_edits() {
+                self.inform("请先处理风扇曲线的更改");
+                self.replay(SETTINGS);
+                return Ok(());
+            }
+            self.cancel_fan_preview();
+        }
+        if view == View::FanCurve && self.pages.fan.is_none() {
+            return Ok(());
+        }
         let origin = match self.pages.pending_settings.take() {
             Some(previous) => previous.origin,
             None => old,
@@ -284,10 +297,14 @@ impl Core {
         }
         if view == View::System(SettingsCategory::Power) {
             self.read_startup();
+            self.retry_fan();
         }
         if let Err(error) = self.render_page(SETTINGS) {
             self.cancel_settings_target();
             return Err(error);
+        }
+        if view != View::FanCurve {
+            self.pages.fan = None;
         }
         Ok(())
     }
@@ -304,6 +321,13 @@ impl Core {
     }
 
     pub(super) fn request_settings_back(&mut self) -> Result<()> {
+        if self.pages.view_ref(SETTINGS) == Some(&View::FanCurve) && self.fan_back()? {
+            return Ok(());
+        }
+        self.send_settings_back()
+    }
+
+    pub(super) fn send_settings_back(&mut self) -> Result<()> {
         if self.pages.pending_settings.is_some() {
             self.cancel_settings_target();
             return Ok(());
@@ -425,6 +449,7 @@ mod tests {
                 SettingsRoute::HudEditor,
                 SettingsRoute::Proxy,
                 SettingsRoute::SaveSync,
+                SettingsRoute::FanCurve,
             ])
         {
             assert_eq!(settings_route(&settings_view(route)), Some(route));

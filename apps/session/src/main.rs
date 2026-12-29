@@ -405,6 +405,7 @@ mod monitoring_tests {
 }
 #[derive(Default)]
 struct Controls {
+    fan: pages::fan::Controller,
     keyboard: osk::Keyboard,
     double_home: bool,
     power_menu: bool,
@@ -705,6 +706,9 @@ impl Core {
             core.resume_uninstalls()?;
         }
         core.library();
+        if managed && device_kind == DeviceKind::Odin3 {
+            core.start_fan();
+        }
         core.go("home")?;
         Ok(core)
     }
@@ -774,6 +778,7 @@ impl Core {
         }
     }
     fn tick(&mut self) -> Result<()> {
+        self.fan_tick();
         self.monitor.playtime.checkpoint(&self.db, Instant::now());
         self.write_game_visits();
         self.pause_tick()?;

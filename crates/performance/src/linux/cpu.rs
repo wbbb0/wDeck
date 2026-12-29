@@ -17,40 +17,45 @@ pub(crate) struct Lease {
     pub mode: CpuAcceleration,
 }
 
+pub(crate) fn lease_socket(channel: &str) -> io::Result<UnixStream> {
+    // Nonblocking connect also bounds a full listen backlog. The leading
+    // NUL denotes a Linux abstract address, with no filesystem residue.
+    let name = format!("\0wdeck-{channel}-v1-{}", unsafe { libc::getppid() });
+    if name.len() > 107 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // sockaddr_un contains only integers and a fixed-size byte array.
+    let mut address: libc::sockaddr_un = unsafe { mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as _;
+    for (out, byte) in address.sun_path.iter_mut().zip(name.bytes()) {
+        *out = byte as _;
+    }
+    let length = mem::offset_of!(libc::sockaddr_un, sun_path) + name.len();
+    // The new descriptor is owned exclusively by socket on success.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let socket = unsafe { UnixStream::from_raw_fd(fd) };
+    if unsafe { libc::connect(socket.as_raw_fd(), (&raw const address).cast(), length as _) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if !matches!(socket_peer(&socket), Ok((0, _))) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    socket.set_nonblocking(false)?;
+    Ok(socket)
+}
+
 impl Lease {
     pub fn connect() -> io::Result<Self> {
-        // Nonblocking connect also bounds a full listen backlog. The leading
-        // NUL denotes a Linux abstract address, with no filesystem residue.
-        let name = format!("\0wdeck-power-v1-{}", unsafe { libc::getppid() });
-        // sockaddr_un contains only integers and a fixed-size byte array.
-        let mut address: libc::sockaddr_un = unsafe { mem::zeroed() };
-        address.sun_family = libc::AF_UNIX as _;
-        for (out, byte) in address.sun_path.iter_mut().zip(name.bytes()) {
-            *out = byte as _;
-        }
-        let length = mem::offset_of!(libc::sockaddr_un, sun_path) + name.len();
-        // The new descriptor is owned exclusively by socket on success.
-        let fd = unsafe {
-            libc::socket(
-                libc::AF_UNIX,
-                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let socket = unsafe { UnixStream::from_raw_fd(fd) };
-        if unsafe { libc::connect(socket.as_raw_fd(), (&raw const address).cast(), length as _) }
-            != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if !matches!(socket_peer(&socket), Ok((0, _))) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        socket.set_nonblocking(false)?;
-        Self::handshake(socket)
+        Self::handshake(lease_socket("power")?)
     }
 
     fn handshake(socket: UnixStream) -> io::Result<Self> {

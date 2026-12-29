@@ -1,0 +1,411 @@
+//! The Settings instance owns one draft per profile. Only the current
+//! page permit can edit a draft; a preview grants no persistence rights.
+use super::*;
+use game::{profile_label, tab_index};
+use perf::{
+    fan::{Capabilities, Curve, Profiles},
+    Profile,
+};
+
+mod controller;
+pub(crate) use controller::Controller;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Dialog {
+    Reset,
+    Discard,
+}
+
+pub(super) struct Editor {
+    profile: Profile,
+    drafts: Profiles<Curve>,
+    serial: u64,
+    dialog: Option<Dialog>,
+    saved: Option<Profile>,
+}
+
+impl Editor {
+    fn new(fan: &Controller) -> Option<Self> {
+        Some(Self {
+            profile: fan.active().unwrap_or(Profile::Balanced),
+            drafts: fan.baseline()?,
+            serial: 0,
+            dialog: None,
+            saved: None,
+        })
+    }
+
+    fn dirty(&self, fan: &Controller, p: Profile) -> bool {
+        fan.baseline()
+            .is_none_or(|profiles| self.drafts[p] != profiles[p])
+    }
+
+    fn changed(&self, field: &Field, value: &str, caps: &Capabilities) -> Option<Curve> {
+        let mut c = self.drafts[self.profile];
+        match field.key.as_str() {
+            "curve" => {
+                let Control::Curve(model) = &field.control else {
+                    return None;
+                };
+                let (i, x, y) = model.edit(value)?;
+                *c.points.get_mut(i)? = (x.try_into().ok()?, y.try_into().ok()?);
+            }
+            "stop" => c.stop = value.parse().ok()?,
+            "gap" => c.h = value.parse().ok()?,
+            "up" => c.up = value.parse().ok()?,
+            "down" => c.down = value.parse().ok()?,
+            "preview_input" => {}
+            _ => return None,
+        }
+        caps.allows(self.profile, &c).then_some(c)
+    }
+
+    fn page(&self, fan: &Controller, caps: &Capabilities) -> Page {
+        let p = self.profile;
+        let label = profile_label(p);
+        match self.dialog {
+            Some(Dialog::Reset) => {
+                return Page::new("fan.reset", format!("恢复{label}档的默认设置？"))
+                    .note("曲线、低温停转和响应参数将恢复默认。")
+                    .confirmation(
+                        Field::new("cancel", "取消"),
+                        Field::new("fan.restore", "恢复默认"),
+                        Emphasis::Warning,
+                    )
+            }
+            Some(Dialog::Discard) => {
+                let labels = Profile::ALL
+                    .iter()
+                    .copied()
+                    .filter(|&q| self.dirty(fan, q))
+                    .map(profile_label)
+                    .collect::<Vec<_>>()
+                    .join("、");
+                return Page::new("fan.leave", "放弃未保存的更改？")
+                    .note(format!("尚未保存：{labels}"))
+                    .confirmation(
+                        Field::new("cancel", "继续编辑"),
+                        Field::new("fan.discard", "放弃并退出"),
+                        Emphasis::Warning,
+                    );
+            }
+            None => {}
+        }
+        let c = self.drafts[p];
+        let (t, y) = c.points[0];
+        let mut labels = vec!["实时".to_string()];
+        labels.extend((20..=100).step_by(5).map(|x| format!("{x}°C")));
+        let response = ["缓慢", "标准", "快速"];
+        let saving = fan.saving();
+        let ready = fan.connected() && !saving && !fan.incompatible;
+        let mut page = Page::new("fan.curve", "风扇曲线")
+            .fields([
+                Field::new("curve", "风扇输出").curve(model(c, caps, p)),
+                Field::new("preview_input", "模拟温度")
+                    .range(0, 17, 1, 0)
+                    .preview_ticks(labels)
+                    .unavailable_if(!fan.connected(), "控制器已断开"),
+                Field::new("stop", "低温停转")
+                    .toggle(c.stop)
+                    .note(if c.stop {
+                        format!("低于 {t}°C 停转，{}°C 起转", t + c.h)
+                    } else {
+                        format!("低温维持 {y}%")
+                    })
+                    .unavailable_if(!caps.stop, "尚未验证可靠复起"),
+                Field::new("gap", "滞回区间 (°C)")
+                    .range(
+                        0,
+                        5.min(i32::from(caps.max_restart) - i32::from(t)),
+                        1,
+                        c.h.into(),
+                    )
+                    .deferred()
+                    .unavailable_if(!c.stop, "低温停转已关闭"),
+                Field::new("up", "升速响应").choice(response, c.up.into()),
+                Field::new("down", "降速响应").choice(response, c.down.into()),
+                Field::new("fan.reset", "恢复默认")
+                    .action()
+                    .footer(Nav::X, Emphasis::Normal)
+                    .unavailable_if(!ready, "暂时无法恢复"),
+                Field::new(
+                    "fan.save",
+                    if saving {
+                        "正在保存"
+                    } else {
+                        "保存当前"
+                    },
+                )
+                .action()
+                .footer(Nav::Y, Emphasis::Normal)
+                .unavailable_if(!ready || !self.dirty(fan, p), "暂时无法保存"),
+                Field::new("back", "返回").cancel(),
+            ])
+            .primary_fields(&["curve", "preview_input"]);
+        if !fan.connected() {
+            page.push(
+                Field::new("fan.retry", "重试连接")
+                    .action()
+                    .note(if self.saved.is_some() {
+                        "已保存，等待应用"
+                    } else {
+                        "控制器已断开"
+                    }),
+            );
+        } else if fan.incompatible {
+            page.note = "配置不兼容，已使用安全默认值".into();
+        }
+        let tabs = Profile::ALL
+            .iter()
+            .map(|&q| {
+                format!(
+                    "{}{}",
+                    profile_label(q),
+                    if self.dirty(fan, q) { " *" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>();
+        page.tab_bar(
+            &tabs.iter().map(String::as_str).collect::<Vec<_>>(),
+            p as usize,
+        );
+        if saving {
+            for field in &mut page.fields {
+                if field.key != "back" {
+                    field.disabled = true;
+                }
+            }
+        }
+        page
+    }
+}
+
+fn model(c: Curve, caps: &Capabilities, p: Profile) -> wdeck_protocol::Curve {
+    let guard = &caps.guards[p];
+    let last = guard.last().unwrap().0;
+    let mut limits = vec![(30, i32::from(last)); 4];
+    limits[0].1 = i32::from(48.min(caps.max_restart.saturating_sub(c.h)));
+    wdeck_protocol::Curve {
+        x: CurveAxis {
+            min: 20,
+            max: 100,
+            step: 1,
+            unit: "°C".into(),
+        },
+        y: CurveAxis {
+            min: 0,
+            max: 100,
+            step: 1,
+            unit: "%".into(),
+        },
+        points: c
+            .points
+            .into_iter()
+            .map(|(x, y)| (i32::from(x), i32::from(y)))
+            .collect(),
+        minimum: caps.minimum().into(),
+        limits,
+        gap: 3,
+        monotone: true,
+        baseline: c.stop,
+        band: if c.stop { c.h.into() } else { 0 },
+        lower_bound: (guard[0].0..=last)
+            .map(|x| (i32::from(x), i32::from(caps.floor(p, x))))
+            .collect(),
+    }
+}
+
+impl Core {
+    pub(super) fn open_fan(&mut self) -> Result<()> {
+        if !self.control.fan.connected() {
+            return Ok(());
+        }
+        self.pages.fan = Editor::new(&self.control.fan);
+        self.push(SETTINGS, View::FanCurve)?;
+        self.send_fan_feedback(true);
+        self.fan_tick();
+        Ok(())
+    }
+
+    pub(super) fn fan_page(&self) -> Page {
+        if let (Some(editor), Some(caps)) = (&self.pages.fan, &self.control.fan.caps) {
+            return editor.page(&self.control.fan, caps);
+        }
+        Page::new("fan.offline", "控制器已断开").fields([Field::new("back", "返回").cancel()])
+    }
+
+    fn fan_visible(&self) -> bool {
+        self.pages.settings_current(SETTINGS, &View::FanCurve)
+            && self.pages.settings_back.is_none()
+            && self.pages.fan.as_ref().is_some_and(|e| e.dialog.is_none())
+            && self.focus.confirmed
+            && self.accepts_page_reply(SETTINGS, self.focus.epoch)
+    }
+
+    fn send_fan_feedback(&self, reset: bool) {
+        if let (Some(editor), Some(permit)) = (&self.pages.fan, self.pages.permits.get(&SETTINGS)) {
+            if permit.view == View::FanCurve && editor.dialog.is_none() {
+                self.emit_page(
+                    SETTINGS,
+                    Event::Preview(
+                        self.control
+                            .fan
+                            .feedback(editor, permit.wire.revision, reset),
+                    ),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn fan_preview(
+        &mut self,
+        revision: u64,
+        serial: u64,
+        key: &str,
+        value: &str,
+        phase: PreviewPhase,
+    ) {
+        if !self.fan_visible() {
+            return;
+        }
+        let Some(permit) = self
+            .pages
+            .permits
+            .get(&SETTINGS)
+            .filter(|p| p.wire.revision == revision)
+        else {
+            return;
+        };
+        let Some(field) = permit
+            .wire
+            .field(key)
+            .filter(|f| !f.disabled && matches!(key, "curve" | "gap" | "preview_input"))
+        else {
+            return;
+        };
+        let Some(editor) = self.pages.fan.as_mut().filter(|e| serial > e.serial) else {
+            return;
+        };
+        if phase == PreviewPhase::Cancel && value.is_empty() {
+            editor.serial = serial;
+            self.cancel_fan_preview();
+            return;
+        }
+        if phase == PreviewPhase::Cancel || !field.preview_checked(value) {
+            return;
+        }
+        let fan = &mut self.control.fan;
+        let Some(curve) = fan
+            .caps
+            .as_ref()
+            .and_then(|c| editor.changed(field, value, c))
+        else {
+            return;
+        };
+        editor.serial = serial;
+        let step = if key == "preview_input" {
+            value.parse().ok()
+        } else {
+            None
+        };
+        fan.listen(editor.profile, curve, step);
+        self.fan_tick();
+    }
+
+    pub(super) fn fan_has_edits(&self) -> bool {
+        self.pages
+            .fan
+            .as_ref()
+            .is_some_and(|e| Profile::ALL.iter().any(|&p| e.dirty(&self.control.fan, p)))
+    }
+
+    pub(super) fn fan_back(&mut self) -> Result<bool> {
+        self.cancel_fan_preview();
+        let dirty = self.fan_has_edits();
+        let Some(editor) = self.pages.fan.as_mut() else {
+            return Ok(false);
+        };
+        if editor.dialog.take().is_none() {
+            if !dirty {
+                return Ok(false);
+            }
+            editor.dialog = Some(Dialog::Discard);
+        }
+        self.refresh_fan(true)?;
+        Ok(true)
+    }
+
+    fn refresh_fan(&mut self, reset: bool) -> Result<()> {
+        self.pages.permits.remove(&SETTINGS);
+        self.render_page(SETTINGS)?;
+        self.send_fan_feedback(reset);
+        self.fan_tick();
+        Ok(())
+    }
+
+    pub(super) fn fan_field(&mut self, key: &str, value: &str) -> Result<()> {
+        if self.pages.settings_back.is_some() {
+            return Ok(());
+        }
+        if key == "back" || key == "cancel" {
+            return self.request_settings_back();
+        }
+        if !self.focus.confirmed || !self.accepts_page_reply(SETTINGS, self.focus.epoch) {
+            return Ok(());
+        }
+        let Some(editor) = self.pages.fan.as_ref() else {
+            return Ok(());
+        };
+        let p = editor.profile;
+        if editor.dialog == Some(Dialog::Discard) && key == "fan.discard" {
+            return self.send_settings_back();
+        }
+        if self.control.fan.saving() {
+            return Ok(());
+        }
+        if let Some(i) = tab_index(p as usize, Profile::ALL.len(), key) {
+            self.cancel_fan_preview();
+            self.pages.fan.as_mut().unwrap().profile = Profile::ALL[i];
+        } else if key == "fan.reset" {
+            self.cancel_fan_preview();
+            self.pages.fan.as_mut().unwrap().dialog = Some(Dialog::Reset);
+        } else if key == "fan.retry" {
+            self.retry_fan();
+        } else if matches!(key, "fan.save" | "fan.restore") {
+            let restore = key == "fan.restore";
+            if restore != (editor.dialog == Some(Dialog::Reset)) {
+                return Ok(());
+            }
+            let next = (!restore).then_some(editor.drafts[p]);
+            self.cancel_fan_preview();
+            let result = self.control.fan.save(&self.db, p, next);
+            let editor = self.pages.fan.as_mut().unwrap();
+            editor.dialog = None;
+            if result.is_ok() {
+                editor.drafts[p] = self.control.fan.baseline().unwrap()[p];
+                editor.saved = Some(p);
+            } else {
+                self.inform("未能保存风扇曲线，草稿已保留");
+            }
+        } else {
+            let Some(field) = self.pages.permits[&SETTINGS].wire.field(key) else {
+                return Ok(());
+            };
+            let fan = &mut self.control.fan;
+            if let Some(c) = fan
+                .caps
+                .as_ref()
+                .and_then(|caps| editor.changed(field, value, caps))
+            {
+                let editor = self.pages.fan.as_mut().unwrap();
+                editor.drafts[p] = c;
+                editor.saved = None;
+                fan.finish_edit(p, c);
+            } else {
+                self.inform("曲线参数已失效");
+            }
+            return self.refresh_fan(false);
+        }
+        self.refresh_fan(true)
+    }
+}

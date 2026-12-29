@@ -253,6 +253,9 @@ impl Core {
                     )
                     .glyph("power"),
                 ];
+                if let Some(entry) = self.control.fan.entry() {
+                    power.push(entry);
+                }
                 if self.startup_supported() {
                     let pending = self.frontend_pending().is_some();
                     power.push(self.control.startup.field(pending));
@@ -836,6 +839,9 @@ impl Core {
                 return self.push(r, View::QuickLayout)
             }
             (View::QuickLayout, _) => return self.quick_layout_field(r, key, &value),
+            (View::System(SettingsCategory::Power), "fan.curve") if r == SETTINGS => {
+                return self.open_fan()
+            }
             (View::System(SettingsCategory::Power), "startup.default") if r == SETTINGS => {
                 return self.set_startup(r, &value);
             }

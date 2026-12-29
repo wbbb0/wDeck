@@ -506,7 +506,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             xb.emit(&[mouse(0)]).unwrap();
         }
         if g == 1 && std::env::var_os("WDECK_XBOX_MEASURE").is_some() {
-            measure(|value| xb.emit(&[E::new(3, 0, value)]).unwrap());
+            super::replay::load::gamepad(&mut xb, &read[i], p[i].node());
         }
         for t in 1..=50 {
             let now = Instant::now();
@@ -726,6 +726,9 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
     expect(&w, |ev| matches!(ev, InputEvent::DeviceAdded(_)));
     focus(11, 1);
     active(true);
+    if std::env::var_os("WDECK_XBOX_MEASURE").is_some() {
+        super::replay::load::resources("after-source-replacement");
+    }
     replacement.emit(&[key(1)]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(1);
     while !held(1) {
@@ -854,61 +857,4 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         "10 handoffs, Fn, 500 axis events us mapped={mapped} p50={} p95={} p99={} max={}",
         elapsed[249], elapsed[474], elapsed[494], elapsed[499]
     );
-}
-
-// Used by the identical baseline and candidate fixtures. Linux reports
-// thread CPU runtime in nanoseconds and process CPU in clock ticks.
-fn counters() -> (u64, u64, u64) {
-    let process = fs::read_to_string("/proc/self/stat").unwrap();
-    let process: Vec<_> = process
-        .rsplit_once(')')
-        .unwrap()
-        .1
-        .split_whitespace()
-        .collect();
-    let cpu = process[11].parse::<u64>().unwrap() + process[12].parse::<u64>().unwrap();
-    let task = fs::read_dir("/proc/self/task")
-        .unwrap()
-        .flatten()
-        .find(|entry| {
-            fs::read_to_string(entry.path().join("comm"))
-                .is_ok_and(|name| name.trim() == "wdeck-input")
-        })
-        .unwrap()
-        .path();
-    let sched = fs::read_to_string(task.join("schedstat")).unwrap();
-    let runtime = sched.split_whitespace().next().unwrap().parse().unwrap();
-    let stat = fs::read_to_string(task.join("status")).unwrap();
-    let wakes = stat
-        .lines()
-        .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    (cpu, runtime, wakes)
-}
-
-fn measure(mut emit: impl FnMut(i32)) {
-    let report = |phase, start: (u64, u64, u64), end: (u64, u64, u64), elapsed: Duration| {
-        println!(
-            "input cpu phase={phase} elapsed_ms={} proc_cpu_ticks={} worker_cpu_us={} worker_voluntary={}",
-            elapsed.as_millis(), end.0 - start.0, (end.1 - start.1) / 1000, end.2 - start.2,
-        );
-    };
-    thread::sleep(Duration::from_millis(250));
-    let before = counters();
-    let started = Instant::now();
-    thread::sleep(Duration::from_secs(5));
-    report("idle", before, counters(), started.elapsed());
-    let before = counters();
-    let started = Instant::now();
-    for n in 1..=1250 {
-        emit(7000 + n % 300);
-        thread::sleep(
-            (started + Duration::from_millis(n as u64 * 4))
-                .saturating_duration_since(Instant::now()),
-        );
-    }
-    report("axis", before, counters(), started.elapsed());
 }

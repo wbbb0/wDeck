@@ -2084,4 +2084,6 @@ fn shortcut_pauses_controller_output_until_capture_or_a_bounded_timeout() {
 
 #[cfg(target_os = "linux")]
 mod native;
+#[cfg(target_os = "linux")]
+mod replay;
 mod routing;

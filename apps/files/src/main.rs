@@ -385,6 +385,10 @@ impl wdeck_ui::Application for Files {
         }
     }
 
+    fn browser(&self) -> Option<&Browser> {
+        self.tabs.get(self.index)
+    }
+
     fn scroll(&mut self, surface: Surface, dy: f32) -> bool {
         surface == Surface::Sheet
             && self
@@ -405,7 +409,7 @@ impl wdeck_ui::Application for Files {
                 self.active_browser(c);
             }
             Action::Receive(Event::Network(event)) => {
-                let active = c.active;
+                let active = c.active && !c.picker_active();
                 if let NetworkEvent::Add { request, browser } = &event {
                     if self
                         .link(*browser)

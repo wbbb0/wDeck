@@ -66,7 +66,12 @@ impl Importer {
     fn browsers(&mut self) -> impl Iterator<Item = (bool, &mut Browser)> {
         std::iter::once((true, &mut self.current))
             .chain(self.others.values_mut().map(|w| (false, w)))
-            .filter_map(|(current, wizard)| Some((current, wizard.browser.as_mut()?)))
+            .filter_map(|(current, wizard)| {
+                Some((
+                    current && wizard.suspended.is_none(),
+                    wizard.browser.as_mut()?,
+                ))
+            })
     }
 }
 
@@ -75,6 +80,13 @@ impl wdeck_ui::Application for Importer {
         for (_, tab) in self.browsers() {
             tab.discard_setup(command);
         }
+    }
+
+    fn browser(&self) -> Option<&Browser> {
+        self.current
+            .browser
+            .as_ref()
+            .filter(|_| self.current.suspended.is_none())
     }
 
     fn scroll(&mut self, surface: Surface, dy: f32) -> bool {
@@ -140,6 +152,9 @@ impl wdeck_ui::Application for Importer {
                 for (current, browser) in self.browsers() {
                     browser.network_event(c, &event, current && c.active);
                 }
+            }
+            Action::Receive(Event::Page(Some(page))) if self.browser().is_some() => {
+                self.current.page = Some(*page);
             }
             Action::Receive(Event::Page(page)) => {
                 match page {

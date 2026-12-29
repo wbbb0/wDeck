@@ -208,6 +208,7 @@ impl Context {
                 }
                 self.contacts.revoke();
                 self.cancel_order();
+                self.cancel_tune();
                 self.keyboard.cancel_touch();
                 self.w
                     .global::<ScrollInput>()

@@ -47,12 +47,12 @@ impl Context {
             })
     }
 
-    pub fn management_can_return(&self, revision: u64) -> bool {
+    pub fn prepare_management_return(&mut self, revision: u64) -> bool {
         self.management_current(revision)
+            && self.finish_tune_for_return()
             && self.local.is_none()
             && self.edit.is_none()
             && self.adjusting.is_none()
-            && !self.remote.as_ref().is_some_and(Panel::tune_busy)
             && !self.settings_waiting()
     }
 

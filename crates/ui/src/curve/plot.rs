@@ -1,7 +1,7 @@
 use super::{Editor, Value};
 use crate::{layout::Metrics, strings, sync_rows, CurveView, PlotPoint};
 use std::fmt::Write as _;
-use wdeck_protocol::{Control, Curve, CurveAxis, Page};
+use wdeck_protocol::{Control, Curve, CurveAxis, Page, RangeEdit};
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Plot {
@@ -17,12 +17,13 @@ impl Plot {
             (self.bottom - y) / (self.bottom - self.top),
         )
     }
-    pub(super) fn point(self, c: &Curve, x: i32, y: i32) -> PlotPoint {
-        let fraction =
-            |a: &CurveAxis, v: i32| (v.clamp(a.min, a.max) - a.min) as f32 / (a.max - a.min) as f32;
+    pub(super) fn point(self, c: &Curve, x: impl Into<f64>, y: impl Into<f64>) -> PlotPoint {
+        let fraction = |a: &CurveAxis, v: f64| {
+            ((v - f64::from(a.min)) / f64::from(a.max - a.min)).clamp(0., 1.) as f32
+        };
         PlotPoint {
-            x: self.left + fraction(&c.x, x) * (self.right - self.left),
-            y: self.bottom - fraction(&c.y, y) * (self.bottom - self.top),
+            x: self.left + fraction(&c.x, x.into()) * (self.right - self.left),
+            y: self.bottom - fraction(&c.y, y.into()) * (self.bottom - self.top),
         }
     }
     pub(super) fn hit(self, c: &Curve, x: f32, y: f32, selected: usize) -> Option<usize> {
@@ -39,6 +40,49 @@ impl Plot {
                     .then((a.0 != selected).cmp(&(b.0 != selected)))
             })
             .map(|p| p.0)
+    }
+}
+
+// Left and right limits differ at a discontinuous start. Between successive
+// knots both lines are affine, so there can be at most one interior crossing.
+fn limits(line: &[(i32, i32)], x: i32, before: i32) -> (f64, f64) {
+    let count = line.partition_point(|p| p.0 <= x);
+    if count == 0 {
+        return (before.into(), before.into());
+    }
+    let (a, v) = line[count - 1];
+    if count == 1 && a == x {
+        return (before.into(), v.into());
+    }
+    let y = line.get(count).map_or(f64::from(v), |&(b, w)| {
+        f64::from(v) + f64::from(x - a) * f64::from(w - v) / f64::from(b - a)
+    });
+    (y, y)
+}
+
+pub(super) fn envelope(c: &Curve, points: &[(i32, i32)], mut emit: impl FnMut(f64, f64)) {
+    let mut knots = Vec::with_capacity(points.len() + c.lower_bound.len() + 2);
+    knots.extend([c.x.min, c.x.max]);
+    knots.extend(points.iter().chain(&c.lower_bound).map(|p| p.0));
+    knots.sort_unstable();
+    knots.dedup();
+    let start = if c.baseline { c.y.min } else { points[0].1 };
+    let mut previous: Option<(f64, f64, f64)> = None;
+    for x in knots {
+        let (a, b) = limits(points, x, start);
+        let (f, g) = limits(&c.lower_bound, x, c.y.min);
+        let x = f64::from(x);
+        if let Some((old, u, v)) = previous {
+            if (u - v) * (a - f) < 0. {
+                let t = (u - v) / ((u - v) - (a - f));
+                emit(old + t * (x - old), u + t * (a - u));
+            }
+        }
+        emit(x, a.max(f));
+        if b.max(g) != a.max(f) {
+            emit(x, b.max(g));
+        }
+        previous = Some((x, b, g));
     }
 }
 
@@ -86,45 +130,33 @@ impl Editor {
             points[i] = (x, y);
         }
         let (x, y) = points[self.point];
-        let (first, low) = points[0];
+        let band = if c.baseline {
+            page.fields
+                .iter()
+                .enumerate()
+                .find_map(|(i, f)| {
+                    if matches!(f.range_edit, Some(RangeEdit::Band)) {
+                        self.range(i, f)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(c.band)
+                .clamp(0, c.x.max - points[0].0)
+        } else {
+            0
+        };
         let mut path = String::new();
         let mut floor = String::new();
-        let add = |dst: &mut String, x, y| {
+        let add = |dst: &mut String, x: f64, y: f64| {
             let op = if dst.is_empty() { "M" } else { "L" };
             let p = plot.point(c, x, y);
             let _ = write!(dst, "{op}{:.2} {:.2}", p.x, p.y);
         };
-        add(&mut path, c.x.min, if c.baseline { c.y.min } else { low });
-        if c.baseline {
-            add(&mut path, first, c.y.min);
-        }
-        // Draw the effective lower envelope even beyond the last handle.
-        // The field limits keep the handles themselves attainable.
-        let mut bounds = c.lower_bound.iter().copied().peekable();
-        for (i, &(a, b)) in points.iter().enumerate() {
-            if i > 0 {
-                let (prev, v) = points[i - 1];
-                while let Some((u, f)) = bounds.next_if(|&(u, _)| u < a) {
-                    if u > prev {
-                        let t = f64::from(u - prev) / f64::from(a - prev);
-                        let line = f64::from(v) + t * f64::from(b - v);
-                        if f64::from(f) > line {
-                            add(&mut path, u, f);
-                        }
-                    }
-                }
-            }
-            add(&mut path, a, b);
-        }
-        let (last, mut high) = points[points.len() - 1];
+        envelope(c, &points, |x, y| add(&mut path, x, y));
         for &(a, b) in &c.lower_bound {
-            add(&mut floor, a, b);
-            if a > last {
-                high = high.max(b);
-                add(&mut path, a, high);
-            }
+            add(&mut floor, a.into(), b.into());
         }
-        add(&mut path, c.x.max, high);
         let mut handles = old.points;
         sync_rows(
             handles.clone(),
@@ -139,7 +171,7 @@ impl Editor {
             right: plot.right,
             top: plot.top,
             bottom: plot.bottom,
-            band: (plot.right - plot.left) * c.band as f32 / (c.x.max - c.x.min) as f32,
+            band: (plot.right - plot.left) * band as f32 / (c.x.max - c.x.min) as f32,
             baseline: c.baseline,
             x_ticks: strings(ticks(&c.x, if width > 400. { 4 } else { 2 })),
             y_ticks: strings(ticks(&c.y, 4)),

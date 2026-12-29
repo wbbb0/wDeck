@@ -41,10 +41,8 @@ pub(super) fn down(c: &RustConnection, root: u32, kind: u8, code: u8) -> Result<
         .map_err(xerror)?
         .reply()
         .map_err(xerror)?;
-    Ok(pointer
-        .buttons
-        .first()
-        .is_some_and(|mask| mask & (1 << code) != 0))
+    let mask = pointer.buttons.first().ok_or("missing XI2 button state")?;
+    Ok(mask & (1 << code) != 0)
 }
 
 pub(super) struct Rescue {
@@ -142,7 +140,8 @@ impl Rescue {
         timer: &Timer,
         end: Instant,
         held: &mut BTreeSet<(u8, u8)>,
-        authorized: &impl Fn() -> bool,
+        releasing: Option<(u8, u8)>,
+        authorized: &mut impl FnMut() -> bool,
     ) -> Result<(), OutputLoss> {
         let guard = timer.arm(&self.socket, end)?;
         guard.finish((|| {
@@ -164,12 +163,25 @@ impl Rescue {
                 .map_err(xerror)?
                 .check()
                 .map_err(xerror)?;
-            while let Some(&(kind, code)) = held.last() {
+            // If our release ran before disconnect, another client may
+            // already have pressed the same code. A global down bit cannot
+            // resolve that ambiguity. Never retry it, even on this server.
+            if let Some((kind, code)) = releasing {
+                if !down(&self.connection, self.root, kind, code)? {
+                    held.remove(&(kind, code));
+                }
+            }
+            while let Some(&(kind, code)) = held.iter().rfind(|&&key| Some(key) != releasing) {
                 if down(&self.connection, self.root, kind, code)? {
-                    release_one(&self.connection, kind, code, authorized)?;
+                    if !authorized() {
+                        return Err(OutputLoss::SeatUnavailable);
+                    }
+                    release_one(&self.connection, kind, code)?;
                 }
                 held.remove(&(kind, code));
             }
+            #[cfg(test)]
+            super::fault_tests::pause(&self.connection, super::fault_tests::At::RescueUngrab);
             self.connection
                 .ungrab_server()
                 .map_err(xerror)?
@@ -180,26 +192,22 @@ impl Rescue {
 }
 
 pub(super) fn release(
-    c: &RustConnection,
-    held: &mut BTreeSet<(u8, u8)>,
-    authorized: &impl Fn() -> bool,
+    x: &mut X11,
+    authorized: &mut impl FnMut() -> bool,
 ) -> Result<(), OutputLoss> {
-    while let Some(&(kind, code)) = held.last() {
-        release_one(c, kind, code, authorized)?;
-        held.remove(&(kind, code));
+    while let Some(&(kind, code)) = x.held.last() {
+        if !authorized() {
+            return Err(OutputLoss::SeatUnavailable);
+        }
+        x.releasing = Some((kind, code));
+        release_one(&x.connection, kind, code)?;
+        x.releasing = None;
+        x.held.remove(&(kind, code));
     }
     Ok(())
 }
 
-fn release_one(
-    c: &RustConnection,
-    kind: u8,
-    code: u8,
-    authorized: &impl Fn() -> bool,
-) -> Result<(), OutputLoss> {
-    if !authorized() {
-        return Err("Xwayland release lost its original seat".into());
-    }
+fn release_one(c: &RustConnection, kind: u8, code: u8) -> Result<(), OutputLoss> {
     let cookie = c
         .xtest_fake_input(kind + 1, code, 0, 0, 0, 0, 0)
         .map_err(xerror)?;

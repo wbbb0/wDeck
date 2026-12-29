@@ -69,6 +69,7 @@ pub(super) enum At {
     BeforeFlush,
     Release,
     Fence,
+    RescueUngrab,
 }
 thread_local! { static PAUSE:Cell<Option<At>>=const { Cell::new(None) }; }
 
@@ -162,7 +163,7 @@ fn interrupted_grab_chord_drag_release_and_flush_are_fenced() {
         );
         assert!(start.elapsed() < Duration::from_millis(400));
         c = check_levels(c, codes, false);
-        assert!(output.pending.is_empty() && output.unresolved.is_empty());
+        assert!(output.pending.is_empty() && output.unresolved.is_none());
     }
 }
 
@@ -183,7 +184,10 @@ fn unavailable_server_never_reports_clean_or_replays_across_generations() {
     assert!(start.elapsed() < Duration::from_millis(400));
     c.ungrab_server().unwrap().check().unwrap();
     assert!(output.fence().is_err());
-    assert!(!output.unresolved.is_empty());
+    assert!(output
+        .unresolved
+        .as_ref()
+        .is_some_and(|held| !held.is_empty()));
     output.begin_batch();
     assert!(prepare(&mut output).is_err());
     assert!(output.write(OutputEvent::Button(CHORD[0], true)).is_err());
@@ -418,4 +422,190 @@ fn recovery_uses_only_the_original_server_and_never_replays_a_pending_press() {
     out.flush().unwrap();
     let b = out.x11.as_ref().unwrap().keys[&Key::B];
     assert!(!recovery::down(&other, new_window, xproto::KEY_PRESS_EVENT, b).unwrap());
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn lost_release_reply_does_not_authorize_releasing_a_new_press() {
+    let (_server, display) = crate::tests::x11::start();
+    let (other, window) = focused(&display);
+    for button in [CHORD[0], CHORD[2]] {
+        let mut output = Output::new(Some(display.clone()));
+        output
+            .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+            .unwrap();
+        let x = output.x11.as_ref().unwrap();
+        let (kind, code) = match button {
+            OutputButton::Key(key) => (xproto::KEY_PRESS_EVENT, x.keys[&key]),
+            OutputButton::Mouse(mouse) => (xproto::BUTTON_PRESS_EVENT, mouse_code(mouse)),
+            _ => unreachable!(),
+        };
+        let other_code = x.keys[&Key::A];
+        output.write(OutputEvent::Button(CHORD[1], true)).unwrap();
+        output.write(OutputEvent::Button(button, true)).unwrap();
+        output.flush().unwrap();
+        output.begin_batch();
+        PAUSE.set(Some(At::Release));
+        output.write(OutputEvent::Button(button, false)).unwrap();
+        assert!(output.flush().is_err());
+        assert!(!recovery::down(&other, window, kind, code).unwrap());
+        other
+            .xtest_fake_input(kind, code, 0, 0, 0, 0, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        let result = output.fence();
+        assert!(
+            recovery::down(&other, window, kind, code).unwrap(),
+            "foreign press released"
+        );
+        assert!(result.is_err());
+        assert!(output.ready().is_err());
+        assert!(!recovery::down(&other, window, xproto::KEY_PRESS_EVENT, other_code).unwrap());
+        assert_eq!(output.unresolved, Some(BTreeSet::from([(kind, code)])));
+        other
+            .xtest_fake_input(kind + 1, code, 0, 0, 0, 0, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn failed_rescue_barrier_stays_closed_even_after_levels_settle() {
+    let (_server, display) = crate::tests::x11::start();
+    let (other, window) = focused(&display);
+    let mut output = Output::new(Some(display));
+    output
+        .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+        .unwrap();
+    press(&mut output);
+    let x = output.x11.as_ref().unwrap();
+    let codes = [x.keys[&Key::Control], x.keys[&Key::A]];
+    output.begin_batch();
+    PAUSE.set(Some(At::BeforeUngrab));
+    output.write(OutputEvent::Move(1, 0)).unwrap();
+    assert!(output.flush().is_err());
+    PAUSE.set(Some(At::RescueUngrab));
+    assert!(output.fence().is_err());
+    assert_eq!(PAUSE.get(), None);
+    let _other = check_levels(other, codes, false);
+    output.begin_batch();
+    assert!(output.fence().is_err());
+    assert!(output
+        .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+        .is_err());
+}
+
+fn with_seat(display: String, window: u32) -> (tempfile::TempDir, crate::linux::LinuxBackend) {
+    use crate::{linux::seat, worker::Backend};
+    let (root, seat) = seat::tests::active_fixture().unwrap();
+    let mut backend = crate::linux::LinuxBackend::new(InputOptions {
+        display: Some(display),
+        devices: vec![],
+    })
+    .unwrap();
+    backend.seat = Some(seat);
+    backend
+        .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+        .unwrap();
+    (root, backend)
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn heartbeat_cannot_revoke_an_authorized_fence() {
+    use crate::worker::Backend;
+    let (_server, display) = crate::tests::x11::start();
+    let (other, window) = focused(&display);
+    let (root, mut backend) = with_seat(display, window);
+    press(&mut backend.output);
+    let x = backend.output.x11.as_ref().unwrap();
+    let codes = [x.keys[&Key::Control], x.keys[&Key::A]];
+    std::fs::write(root.path().join("heartbeat.part"), "1 2\n").unwrap();
+    std::fs::rename(
+        root.path().join("heartbeat.part"),
+        root.path().join("heartbeat"),
+    )
+    .unwrap();
+    backend.fence().unwrap();
+    let _other = check_levels(other, codes, false);
+    assert!(!backend.seat_revoked(Instant::now()));
+    assert!(backend.seat_authorized());
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn revocation_during_grab_wait_prevents_injection() {
+    use crate::worker::Backend;
+    let (_server, display) = crate::tests::x11::start();
+    let (other, window) = focused(&display);
+    let (root, mut backend) = with_seat(display, window);
+    press(&mut backend.output);
+    for button in CHORD {
+        backend.output(OutputEvent::Button(button, false)).unwrap();
+    }
+    backend.flush().unwrap();
+    let x = backend.output.x11.as_ref().unwrap();
+    let codes = [x.keys[&Key::Control], x.keys[&Key::A]];
+    other.grab_server().unwrap().check().unwrap();
+    let path = root.path().join("controller-seat");
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::remove_file(path).unwrap();
+        other.ungrab_server().unwrap().check().unwrap();
+        other
+    });
+    backend.begin_output_batch();
+    for button in CHORD {
+        backend.output(OutputEvent::Button(button, true)).unwrap();
+    }
+    let result = backend.flush();
+    let _other = check_levels(other.join().unwrap(), codes, false);
+    assert!(result.is_err());
+    assert!(backend.seat_revoked(Instant::now()));
+    assert!(!backend.seat_authorized());
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn shutdown_preempts_queued_reconnects() {
+    let (_server, display) = crate::tests::x11::start();
+    let (other, window) = focused(&display);
+    let backend = crate::linux::LinuxBackend::new(InputOptions {
+        display: Some(display),
+        devices: vec![],
+    })
+    .unwrap();
+    other.grab_server().unwrap().check().unwrap();
+    let worker = crate::worker::start(backend).unwrap();
+    for generation in 1..=8 {
+        worker
+            .send(InputCommand::BeginFocus {
+                generation,
+                seat_sequence: None,
+            })
+            .unwrap();
+        worker
+            .send(InputCommand::ConfirmFocus {
+                generation,
+                seat_sequence: None,
+                target: Target::Game { window },
+                preset: Preset::desktop(),
+                keyboard_capture: None,
+            })
+            .unwrap();
+    }
+    let start = Instant::now();
+    worker.send(InputCommand::Shutdown).unwrap();
+    while !worker.thread.is_finished() {
+        assert!(
+            start.elapsed() < Duration::from_millis(600),
+            "shutdown blocked by queued reconnects"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    other.ungrab_server().unwrap().check().unwrap();
+    worker.thread.join().unwrap();
 }

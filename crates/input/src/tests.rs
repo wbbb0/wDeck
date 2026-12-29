@@ -1314,6 +1314,64 @@ fn one_virtual_gamepad_owner_and_disconnect_releases() {
 }
 
 #[test]
+fn button_chords_keep_shared_keys_and_release_in_reverse_across_layers() {
+    let now = Instant::now();
+    for mapped in [false, true] {
+        let mut preset = if mapped {
+            Preset::mapped_xbox()
+        } else {
+            Preset::desktop()
+        };
+        let keys = [
+            Key::Control,
+            Key::Shift,
+            Key::Alt,
+            Key::A,
+            Key::B,
+            Key::C,
+            Key::D,
+            Key::S,
+        ];
+        assert_eq!(keys.len(), Preset::MAX_CHORD_KEYS);
+        preset.bindings.insert(
+            Button::West,
+            Binding::Chord {
+                keys: vec![Key::Control, Key::W],
+            },
+        );
+        preset.fn_bindings.insert(
+            Button::East,
+            Binding::Chord {
+                keys: keys.to_vec(),
+            },
+        );
+        preset.fn_bindings.insert(Button::West, Binding::Disabled);
+        preset.validate().unwrap();
+        let mut engine = Engine::default();
+        attach(&mut engine, 1, vec![], [0.; 6], now);
+        focus(&mut engine, GAME, preset);
+        if mapped {
+            engine.set_mapped_sources(Some([1, 2]));
+            engine.private_route.request = Some(1);
+            engine.set_mapped_active(true);
+        }
+        take(&mut engine);
+        button(&mut engine, 1, Button::West, true, now);
+        button(&mut engine, 1, Button::BackLeft, true, now);
+        button(&mut engine, 1, Button::East, true, now);
+        button(&mut engine, 1, Button::East, true, now);
+        button(&mut engine, 1, Button::West, false, now);
+        button(&mut engine, 1, Button::BackLeft, false, now);
+        button(&mut engine, 1, Button::East, false, now);
+        let mut expected = vec![key(Key::Control, true), key(Key::W, true)];
+        expected.extend(keys[1..].iter().map(|&k| key(k, true)));
+        expected.push(key(Key::W, false));
+        expected.extend(keys.into_iter().rev().map(|k| key(k, false)));
+        assert_eq!(take(&mut engine).1, expected);
+    }
+}
+
+#[test]
 fn reconnect_snapshot_requires_release_and_chord_releases_in_reverse_order() {
     let base = Instant::now();
     let mut engine = Engine::default();

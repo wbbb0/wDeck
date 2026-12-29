@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, error::Error, fmt};
+use std::{borrow::Cow, collections::BTreeMap, error::Error, fmt};
 
 macro_rules! choices {
     ($name:ident { $($variant:ident),+ $(,)? }) => {
@@ -475,12 +475,32 @@ impl Preset {
     }
 
     pub fn binding(&self, button: Button) -> Binding {
+        self.binding_for_layer(button, false)
+    }
+
+    /// Resolves an editor layer regardless of whether it has a runtime modifier source.
+    pub fn binding_for_layer(&self, button: Button, fn_layer: bool) -> Binding {
+        self.resolved_binding(button, fn_layer).into_owned()
+    }
+
+    // The engine copies keys into its fixed-size action directly from the preset.
+    // Only implicit defaults need a temporary value.
+    pub(crate) fn resolved_binding(&self, button: Button, fn_layer: bool) -> Cow<'_, Binding> {
         if button.reserved() {
-            return Binding::Disabled;
+            return Cow::Borrowed(&Binding::Disabled);
+        }
+        if fn_layer {
+            if let Some(binding) = self.fn_bindings.get(&button) {
+                return Cow::Borrowed(binding);
+            }
         }
         if let Some(binding) = self.bindings.get(&button) {
-            return binding.clone();
+            return Cow::Borrowed(binding);
         }
+        Cow::Owned(self.default_binding(button))
+    }
+
+    fn default_binding(&self, button: Button) -> Binding {
         if self.mode != OutputMode::KeyboardMouse {
             let available = if self.mode == OutputMode::MappedXbox {
                 button.xbox_target().is_some()
@@ -513,16 +533,6 @@ impl Preset {
             Button::Right => Binding::Key { key: Key::Right },
             _ => Binding::Disabled,
         }
-    }
-
-    /// Resolves an editor layer regardless of whether it has a runtime modifier source.
-    pub fn binding_for_layer(&self, button: Button, fn_layer: bool) -> Binding {
-        if fn_layer && !button.reserved() {
-            if let Some(binding) = self.fn_bindings.get(&button) {
-                return binding.clone();
-            }
-        }
-        self.binding(button)
     }
 
     pub fn stick_for_layer(&self, index: usize, fn_layer: bool) -> StickConfig {

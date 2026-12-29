@@ -96,6 +96,39 @@ fn roots(game: &std::path::Path) -> SaveRoots {
 }
 
 #[test]
+fn loose_saves_explain_group_exclusion_before_confirmation() -> Result<()> {
+    let mut f = Fixture::new()?;
+    for slot in ["Save01.dat", "Save02.dat"] {
+        fs::write(f.game.join(slot), b"progress")?;
+    }
+    f.press("retry")?;
+    f.finish()?;
+    let page = f.page();
+    let slot = page
+        .fields
+        .iter()
+        .find(|v| v.label == "Save01.dat")
+        .unwrap();
+    let key = slot.key.replace("open-", "exclude-");
+    assert!(page.field(&key).unwrap().detail.contains("一起排除或恢复"));
+    f.press(&key)?;
+    assert_eq!(f.page().cursor, "cancel");
+    assert!(f.page().note.contains("同目录的其他单文件存档"));
+    f.press("cancel")?;
+    assert!(f.page().field(&key).is_some());
+    f.press(&key)?;
+    f.press("confirm")?;
+    f.finish()?;
+    assert!(f
+        .page()
+        .field("include-0")
+        .unwrap()
+        .detail
+        .contains("一起恢复"));
+    Ok(())
+}
+
+#[test]
 fn player_picker_rejects_stale_tickets() -> Result<()> {
     let mut f = Fixture::new()?;
     assert!(f.page().field("usage").unwrap().detail.contains("4 字节"));

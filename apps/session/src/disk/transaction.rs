@@ -340,6 +340,7 @@ mod tests {
             Ok(r)
         };
         let old = setup(b"progress")?;
+        fs::write(old.install.root.join("Save01.dat"), b"loose")?;
         db::save(&db, &old)?;
         let op = Uninstall::new(&old)?;
         let (proof, guard) = prepare(&paths, &op, &[])?;
@@ -350,6 +351,9 @@ mod tests {
         drop(guard);
         let old = db::detached_get(&db, &old.id())?.unwrap();
         let new = setup(b"imported")?;
+        for i in 0..513 {
+            fs::write(new.install.root.join(format!("asset-{i}")), b"game")?;
+        }
         let tx = db.unchecked_transaction()?;
         db::register_workflow(&tx, &new.install, None)?;
         tx.commit()?;
@@ -380,6 +384,18 @@ mod tests {
         assert!(verify_attachment(&paths, &old, &new, &[]).is_err());
         assert_eq!(fs::read(&fresh)?, b"new progress");
         fs::write(&fresh, b"imported")?;
+        let link = roots.game.join("link");
+        std::os::unix::fs::symlink("bin/play.exe", &link)?;
+        assert_eq!(
+            verify_attachment(&paths, &old, &new, &[])
+                .err()
+                .unwrap()
+                .to_string(),
+            crate::repair::INVALID_PROJECTION
+        );
+        assert!(db::get(&db, &new.id())?.is_some() && db::detached_get(&db, &old.id())?.is_some());
+        fs::remove_file(link)?;
+        assert!(!roots.game.join("Save01.dat").exists());
         let proof = verify_attachment(&paths, &old, &new, &[])?;
         assert!(store.lock(old.install.id).is_err() && store.lock(new.install.id).is_err());
         let restored = db::reattach(&db, &old, &new, || Ok(()))?;
@@ -389,14 +405,12 @@ mod tests {
         let player = store.player(&lock, &roots)?;
         let data = player.prepare_launch(true, &Default::default())?;
         assert_eq!(data.conflicts.len(), 1);
-        assert_eq!(
-            fs::read(data.binds[0].source.join("slot.sav"))?,
-            b"progress"
-        );
-        assert_eq!(
-            fs::read(data.binds[0].target.join("slot.sav"))?,
-            b"imported"
-        );
+        crate::run::preview_projection(old.install.id, &roots, &data, true)?;
+        let folder = data.binds.iter().find(|b| b.directory).unwrap();
+        let loose = data.binds.iter().find(|b| !b.directory).unwrap();
+        assert_eq!(fs::read(&loose.source)?, b"loose");
+        assert_eq!(fs::read(folder.source.join("slot.sav"))?, b"progress");
+        assert_eq!(fs::read(folder.target.join("slot.sav"))?, b"imported");
         assert_eq!(fs::read(fresh)?, b"imported");
         drop(lock);
         let op = Uninstall::new(&restored)?;

@@ -183,7 +183,11 @@ impl View {
                 } else {
                     "排除此位置"
                 };
-                p.push(Field::new(format!("exclude-{i}"), label).action());
+                let mut field = Field::new(format!("exclude-{i}"), label).action();
+                if !loc.directory {
+                    field = field.note("同目录的单文件存档和关联目录会一起排除或恢复。");
+                }
+                p.push(field);
             }
         }
         for (i, sel) in data.excluded.iter().enumerate() {
@@ -191,7 +195,10 @@ impl View {
                 p.push(
                     Field::new(format!("include-{i}"), "恢复管理")
                         .section("已排除")
-                        .note(sel.relative.display().to_string())
+                        .note(format!(
+                            "{} · 单文件存档按同目录一起恢复",
+                            sel.relative.display()
+                        ))
                         .action(),
                 );
             }
@@ -580,10 +587,17 @@ impl Archives {
                             return Ok(vec![Outcome::Open(owner, path)]);
                         }
                         "exclude" => {
-                            let label = format!(
-                                "停止管理 {}，保留独立数据。下次启动会使用游戏目录中的文件。",
-                                sel.relative.display()
-                            );
+                            let mut label = format!("停止管理 {}？", sel.relative.display());
+                            if !loc.directory {
+                                label.push_str("同目录的其他单文件存档和关联目录会一起排除。");
+                            } else if data.locations.iter().any(|v| {
+                                !v.directory
+                                    && v.selection.base == sel.base
+                                    && v.selection.relative.parent() == sel.relative.parent()
+                            }) {
+                                label.push_str("若此目录属于单文件存档组，会同时排除整组。");
+                            }
+                            label.push_str("独立进度会保留，下次启动会使用游戏目录中的文件。");
                             let edit = if loc.source == Source::Manual {
                                 Edit::Remove(sel.relative)
                             } else {

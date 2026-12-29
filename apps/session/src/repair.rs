@@ -80,6 +80,26 @@ impl Change {
         Ok(change)
     }
 
+    fn apply(&self, current: &mut Record) -> Result<()> {
+        if current.install.root != self.root {
+            // A manually re-located tree is not an authorization to manage its
+            // new parent, even when the path looks like a category directory.
+            current.install.managed = None;
+        }
+        // A prepared pack and its approval are bound to this exact entry, even
+        // when both files live in one directory and report the same platform ID.
+        if current.install.root != self.root || current.install.runner.platform().is_some() {
+            current.install.position_version = current
+                .install
+                .position_version
+                .checked_add(1)
+                .context("位置版本已失效")?;
+        }
+        current.install.root = self.root.clone();
+        current.install.entry = self.relative()?.to_path_buf();
+        Ok(())
+    }
+
     fn relative(&self) -> Result<&Path> {
         let relative = self
             .entry
@@ -235,6 +255,62 @@ fn old_location_clear(path: &Path) -> Result<()> {
     }
 }
 
+pub(crate) const INVALID_SAVES: &str =
+    "存档位置与新安装不兼容。请检查存档目录，选择位于存档目录外的启动程序。";
+pub(crate) const INVALID_PROJECTION: &str =
+    "无法安全映射存档。请检查游戏目录中的链接、特殊文件和同级文件数量，或选择其他安装。";
+
+/// Shared by reattachment, relocation and executable replacement. Keep the
+/// installation lock and the resulting watch alive through the SQLite commit.
+pub(crate) fn installation_watch(
+    player: &wdeck_saves::player::Player<'_>,
+    candidate: &Record,
+    roots: &wdeck_saves::SaveRoots,
+    extra: &[&Path],
+    cancel: &Cancellation,
+) -> Result<PathWatch> {
+    let install = &candidate.install;
+    let relative = install.relative_entry()?;
+    let entry = install.root.join(relative);
+    let cwd = working_path(&candidate.options.working_dir, relative)?;
+    let working = if cwd.as_os_str().is_empty() {
+        install.root.clone()
+    } else {
+        install.root.join(cwd)
+    };
+    let preview = player.preview_attachment(cancel).context(INVALID_SAVES)?;
+    let mut watched = extra.to_vec();
+    watched.extend([entry.as_path(), working.as_path()]);
+    let mut parents = std::collections::BTreeSet::from([
+        install.root.as_path(),
+        entry.parent().context(INVALID_SAVES)?,
+    ]);
+    for bind in &preview.binds {
+        ensure!(
+            !entry.starts_with(&bind.target) && !working.starts_with(&bind.target),
+            INVALID_SAVES
+        );
+        watched.extend([bind.target.as_path(), bind.source.as_path()]);
+        if !bind.directory {
+            parents.extend([
+                bind.source.parent().context(INVALID_SAVES)?,
+                bind.target.parent().context(INVALID_SAVES)?,
+            ]);
+        }
+    }
+    let mut watch = PathWatch::new(&watched).context(INVALID_PROJECTION)?;
+    for parent in parents {
+        if parent.try_exists().context(INVALID_PROJECTION)? {
+            watch.watch_children(parent).context(INVALID_PROJECTION)?;
+        }
+    }
+    cancel.check()?;
+    crate::run::preview_projection(install.id, roots, &preview, crate::run::owned_game(install))
+        .context(INVALID_PROJECTION)?;
+    cancel.check()?;
+    Ok(watch)
+}
+
 fn verify(
     paths: &Paths,
     original: &Record,
@@ -272,11 +348,11 @@ fn verify(
     let cwd = working_dir(&directory, &relative_cwd)?;
 
     let mut next = original.clone();
-    next.install.root = change.root.clone();
-    next.install.entry = change.relative()?.to_path_buf();
+    change.apply(&mut next)?;
+    let roots = next.roots(paths);
     let store = SaveStore::open(&paths.saves).context("无法打开存档库")?;
     let guard = store
-        .lock_for(install.id, &next.roots(paths), Some(origin))
+        .lock_for(install.id, &roots, Some(origin))
         .context("游戏或存档目录正在使用，或位置已变化")?;
     let mut targets = vec![change.root.clone()];
     if change.root != install.root {
@@ -290,13 +366,13 @@ fn verify(
         entry: entry_stamp,
         cwd: Stamp::of(&cwd.metadata()?),
     };
-    let cwd_path = if relative_cwd.as_os_str().is_empty() {
-        change.root.clone()
-    } else {
-        change.root.join(&relative_cwd)
-    };
-    let watch = PathWatch::new(&[&change.root, &change.entry, &cwd_path, &install.root])
-        .context("无法监视游戏目录或启动路径变化")?;
+    let watch = installation_watch(
+        &store.player(&guard, &roots)?,
+        &next,
+        &roots,
+        &[&change.root, &install.root],
+        cancel,
+    )?;
     // Slow protection and archive checks may have outlived the candidate.
     let root_now = origin
         .open_verified(&change.root)
@@ -359,22 +435,7 @@ fn commit(
             "另一项安装已占用所选目录"
         );
     }
-    if current.install.root != change.root {
-        // A manually re-located tree is not an authorization to manage its
-        // new parent, even when the path looks like a category directory.
-        current.install.managed = None;
-    }
-    // A prepared pack and its approval are bound to this exact entry, even
-    // when both files live in one directory and report the same platform ID.
-    if current.install.root != change.root || current.install.runner.platform().is_some() {
-        current.install.position_version = current
-            .install
-            .position_version
-            .checked_add(1)
-            .context("位置版本已失效")?;
-    }
-    current.install.root = change.root.clone();
-    current.install.entry = change.relative()?.to_path_buf();
+    change.apply(&mut current)?;
     db::save(&tx, &current)?;
     ensure!(
         verified.at.elapsed() < Duration::from_secs(2),

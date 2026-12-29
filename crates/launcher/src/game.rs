@@ -420,6 +420,34 @@ pub struct SaveMount<'a> {
 }
 
 fn validate_mounts(root: &Path, prefix: Option<&Path>, mounts: &[SaveMount<'_>]) -> Result<()> {
+    check_mounts(root, prefix, mounts, None)
+}
+
+/// Check a prospective installation without creating a private copy, a
+/// Proton prefix or mount points in the game tree.
+pub fn preview_save_mounts(
+    id: Uuid,
+    root: &Path,
+    prefix: Option<&Path>,
+    mounts: &[SaveMount<'_>],
+    owned_game: bool,
+) -> Result<()> {
+    check_mounts(root, prefix, mounts, Some(owned_game))?;
+    #[cfg(target_os = "linux")]
+    projection::build(id, root, mounts, true)?;
+    #[cfg(not(target_os = "linux"))]
+    if !mounts.is_empty() {
+        return Err(LauncherError::SaveIsolation);
+    }
+    Ok(())
+}
+
+fn check_mounts(
+    root: &Path,
+    prefix: Option<&Path>,
+    mounts: &[SaveMount<'_>],
+    preview: Option<bool>,
+) -> Result<()> {
     let mut targets = std::collections::BTreeSet::new();
     for mount in mounts {
         let under = |base: &Path| mount.target != base && mount.target.starts_with(base);
@@ -432,8 +460,41 @@ fn validate_mounts(root: &Path, prefix: Option<&Path>, mounts: &[SaveMount<'_>])
             return Err(LauncherError::InvalidInstall);
         }
         for path in [mount.source, mount.target] {
-            if !path.is_absolute()
-                || path.canonicalize().ok().as_deref() != Some(path)
+            if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+                return Err(LauncherError::InvalidInstall);
+            }
+            if let Some(owned) = preview {
+                if !path
+                    .try_exists()
+                    .map_err(|_| LauncherError::InvalidInstall)?
+                {
+                    // Only a missing suffix is allowed. An existing ancestor
+                    // must be a real directory, never a dangling redirect.
+                    let mut ancestor = path;
+                    while matches!(fs::symlink_metadata(ancestor), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        ancestor = ancestor.parent().ok_or(LauncherError::InvalidInstall)?;
+                    }
+                    if !ancestor.is_dir()
+                        || ancestor.canonicalize().ok().as_deref() != Some(ancestor)
+                    {
+                        return Err(LauncherError::InvalidInstall);
+                    }
+                    // In-place registrations may already have a private-only
+                    // slot or directory visible under a projected loose parent.
+                    if path == mount.target
+                        && under(root)
+                        && !owned
+                        && !mounts.iter().any(|m| {
+                            !m.directory && m.target.parent() == path.parent() && m.target.is_file()
+                        })
+                    {
+                        return Err(LauncherError::InvalidInstall);
+                    }
+                    continue;
+                }
+            }
+            if path.canonicalize().ok().as_deref() != Some(path)
                 || !(if mount.directory {
                     path.is_dir()
                 } else {
@@ -1016,6 +1077,9 @@ mod tests {
         fs::create_dir_all(&player)?;
         fs::write(&loose, b"local")?;
         fs::write(&original, b"seed")?;
+        for i in 0..513 {
+            fs::write(root.join(format!("asset-{i}")), b"game")?;
+        }
         fs::write(root.join("resource"), b"asset")?;
         fs::write(root.join("excluded.sav"), b"untouched")?;
         fs::write(dest.join("slot"), b"seed")?;
@@ -1027,6 +1091,7 @@ mod tests {
 set -e
 cd "$(dirname "$0")"
 test "$(cat resource)" = asset
+test "$(cat asset-512)" = game
 test "$(cat excluded.sav)" = untouched
 test "$(cat Save01.dat)" = "$1"
 printf '%s' "$2" > save.tmp
@@ -1064,6 +1129,7 @@ mv new slot
                     directory: true,
                 },
             ];
+            preview_save_mounts(id, &spec.install_root, None, &mounts, true).unwrap();
             let mut child = launch_with(&spec, None, &mounts, || Ok(())).unwrap();
             assert!(child.wait().unwrap().success());
             assert_eq!(fs::read_to_string(player.join("slot"))?, after);

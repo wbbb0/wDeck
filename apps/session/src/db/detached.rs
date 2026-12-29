@@ -132,6 +132,24 @@ pub(crate) fn pristine(db: &Connection, record: &Record) -> Result<bool> {
     Ok(unconfigured && wdeck_storage::directory_registration(db, install.id, origin)?)
 }
 
+pub(crate) fn reattached_record(detached: &Record, replacement: &Record) -> Result<Record> {
+    let mut restored = detached.clone();
+    let install = &mut restored.install;
+    let next = &replacement.install;
+    install.root.clone_from(&next.root);
+    install.entry = next.relative_entry()?.to_owned();
+    install.origin.clone_from(&next.origin);
+    install.managed.clone_from(&next.managed);
+    install.category.clone_from(&next.category);
+    install.position_version = install
+        .position_version
+        .checked_add(1)
+        .context("位置版本已失效")?;
+    restored.available = true;
+
+    Ok(restored)
+}
+
 pub(crate) fn reattach(
     db: &Connection,
     detached: &Record,
@@ -160,20 +178,7 @@ pub(crate) fn reattach(
     ensure!(!pending, "原卸载事务正在恢复，请稍后重试");
     verify_exclusive(&tx, replacement)?;
 
-    let mut restored = detached.clone();
-    let install = &mut restored.install;
-    let next = &replacement.install;
-    install.root.clone_from(&next.root);
-    install.entry = next.relative_entry()?.to_owned();
-    install.origin.clone_from(&next.origin);
-    install.managed.clone_from(&next.managed);
-    install.category.clone_from(&next.category);
-    install.position_version = install
-        .position_version
-        .checked_add(1)
-        .context("位置版本已失效")?;
-    restored.available = true;
-
+    let restored = reattached_record(detached, replacement)?;
     tx.execute(
         "DELETE FROM current_directory_proofs WHERE installation=?1 OR installation=?2",
         params![id, job],

@@ -174,8 +174,18 @@ impl Core {
             self.sync.initial = false;
             self.enqueue_library(Kind::Prefetch);
             // A failed upload survives restarts even for games outside the recent row.
-            for (&id, t) in &self.sync.tracks {
-                if t.target == self.save_config.target && t.pair.pending && !t.disabled {
+            for game in &self.games {
+                let id = game.install.id;
+                if !game.hidden
+                    && game.available
+                    && game.steam.is_none()
+                    && self.sync_enabled(id)
+                    && self
+                        .sync
+                        .tracks
+                        .get(&id)
+                        .is_some_and(|t| t.target == self.save_config.target && t.pair.pending)
+                {
                     self.sync.details.entry(id).or_default().retry = Some(now);
                 }
             }

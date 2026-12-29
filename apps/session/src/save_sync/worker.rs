@@ -446,11 +446,7 @@ impl Job {
             if result.status == SyncStatus::Deleted && !output.exists() {
                 private_dir(&output)?;
             }
-            let g = &record.install;
-            let owned = g.managed_location()
-                && g.managed
-                    .as_ref()
-                    .is_some_and(|library| library.origin.open_verified(&library.root).is_ok());
+            let owned = crate::run::owned_game(&record.install);
             player.apply_checked(&output, revision, owned, stop)?;
         }
         let peers = if matches!(self.kind, Kind::Prefetch | Kind::Manual | Kind::Batch) {

@@ -8,6 +8,7 @@ Linux x86_64 另提供 [ROG Ally 系列试用入口](docs/install-ally.md)，支
 
 ## 开始使用
 
+- 第一次安装请看[正式版安装、登记与恢复](docs/public-releases.md#首次安装)。登记后从 **系统 → 更新 → wDeck** 获取新版。
 - 在独立 KDE 桌面保存工作，关闭游戏和 Steam，选择 **进入 wDeck**。桌面会注销。嵌套桌面中先返回宿主。
 - 在原版 Steam 游戏模式，等游戏、下载、云同步和系统更新结束，在掌机终端或已连接的 SSH 会话运行 `~/.local/share/wdeck/current/platform/armada/enter`。加 `--check` 只检查条件。会话脚本请求 Steam 正常退出。
 - 主页没有可返回的上级时按 **B / Esc**，或从 **系统 → 系统设置 → 电源 → 电源菜单** 打开电源菜单。选择 **返回原版 Steam** 或 **进入桌面** 并确认。先结束游戏、退出客户端、完成或取消作业。本次开机内再次进入游戏模式仍使用 Steam。

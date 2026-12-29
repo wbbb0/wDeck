@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Reserve a release serial and build verified public assets without uploading them."""
+"""Prepare, verify or install an Armada release from a trusted checkout."""
 import argparse
 import fcntl
 import hashlib
@@ -19,6 +19,7 @@ API = SIGN["api"]
 INSTALL = API["INSTALL"]
 SERIAL_LIMIT = API["MAX_SERIAL"]
 ARM = "armada-aarch64"
+REQUIRED = (INSTALL["required_files"](ARM) | INSTALL["ARM_HANDOFF"]) - {"SHA256SUMS"}
 
 
 def issuer_path(path):
@@ -84,7 +85,7 @@ def prepare(issuer, revision, signing_key, days):
         archive = assets / name
         shutil.copyfile(bundle / name, archive)
         package, files = SIGN["inspect_package"](archive)
-        if package["target"] != ARM or not INSTALL["ARM_HANDOFF"] <= files.keys():
+        if package["target"] != ARM or files.keys() != REQUIRED:
             raise SystemExit("Expected a complete Armada handoff-capable release")
         subprocess.run(["/usr/bin/python3", "-IB", TOOLS / "sign-update.py", archive, "--signing-key", key,
                         "--channel", "stable", "--serial", str(serial), "--days", str(days)], check=True)
@@ -93,8 +94,7 @@ def prepare(issuer, revision, signing_key, days):
     print(f"{tag} {commit} {dest / 'assets'}")
 
 
-def verify(directory, public):
-    key = API["key_bytes"](API["read_regular"](public, 1024))
+def verified_assets(directory, key):
     with tempfile.TemporaryDirectory() as tmp:
         document, _ = API["manifest"]({"key": key, "channel": "stable"}, Path(tmp),
                                       str(directory), expected_target=ARM)
@@ -110,9 +110,66 @@ def verify(directory, public):
         if hashlib.file_digest(payload, "sha256").hexdigest() != document["sha256"]:
             raise SystemExit("Package does not match the signed release")
     release, files = SIGN["inspect_package"](package)
-    if any(document[key] != value for key, value in release.items()) or not INSTALL["ARM_HANDOFF"] <= files.keys():
+    if any(document[k] != value for k, value in release.items()) or files.keys() != REQUIRED:
         raise SystemExit("Package does not match the signed release")
+    return document, files
+
+
+def verify(directory, public, resident_from=None):
+    key = API["key_bytes"](API["read_regular"](public, 1024))
+    document, files = verified_assets(directory, key)
+    tag = document["tag"]
+    if resident_from is not None:
+        before, old = verified_assets(resident_from, key)
+        if before["serial"] >= document["serial"] or before["tree"] == document["tree"]:
+            raise SystemExit("Expected a newer serial and a different release tree")
+        guard = "platform/armada/core-handoff.py"
+        if API["digest"]((REPO / guard).read_bytes()) != old[guard]:
+            raise SystemExit("Use the trusted checkout matching the original handoff guard")
+        resident = runpy.run_path(str(REPO / guard))["RESIDENT"]
+        changed = sorted(name for name in resident if name not in old or old[name] != files.get(name))
+        if changed:
+            raise SystemExit("Changed resident files: " + ", ".join(changed))
+        print(f"Matching {len(resident)} resident files from {before['tag']}")
     print(f"Verified {tag} serial {document['serial']} tree {document['tree']}")
+
+
+def onboard(action, directory, public):
+    if API["TARGET"] != ARM or not os.getuid() or os.getuid() != os.geteuid() or os.getenv("WDECK_TRIAL") == "1":
+        raise SystemExit("请使用 Armada 掌机的普通登录用户")
+    pem = API["read_regular"](public, 1024)
+    doc, files = verified_assets(directory, API["key_bytes"](pem))
+    tag = doc["tag"]
+    installer = TOOLS / "install-armada.py"
+    if API["digest"](installer.read_bytes()) != files["platform/armada/install-armada.py"]:
+        raise SystemExit("请使用本次发行对应的可信安装工具")
+    python = ["/usr/bin/python3", "-IB"]
+    if action == "install":
+        subprocess.run([*python, installer, tag, "--archive", directory / (tag + ".tar.xz"),
+                        "--sha256", doc["sha256"]], check=True)
+        print("请正常进入 wDeck，保持主页打开，再执行 enroll。")
+        return
+    # Check the program actually using the formal database. A selected
+    # directory alone may be waiting for the next login.
+    status = runpy.run_path(str(TOOLS / "device-status.py"))
+    release = Path.home().resolve() / ".local/share/wdeck/releases" / tag
+    snapshot = API["validated"](release, API["release"](doc))
+    try:
+        live = status["inspect"](None)
+    except status["Refused"] as error:
+        raise SystemExit(status["ERRORS"].get(str(error), "请先正常进入 wDeck")) from None
+    if (live["release"] != tag or not live["formal_library"] or live["schema"] != doc["schema"]
+            or API["evidence"](release) != snapshot):
+        raise SystemExit("运行版本、正式库或安装文件与发行记录不一致")
+    with tempfile.TemporaryDirectory() as tmp:
+        # Enroll the same public bytes used for verification, even if the
+        # external key file was replaced during the heartbeat check.
+        pinned = Path(tmp) / "public.pem"
+        pinned.write_bytes(pem)
+        subprocess.run([*python, release / "platform/armada/wdeck-update.py", "enroll",
+                        "--public", pinned, "--tree", doc["tree"], "--serial", str(doc["serial"]),
+                        "--channel", "stable", "--source", API["GITHUB_LATEST"]], check=True)
+    print("登记完成。之后请在更新中心检查更新。")
 
 
 def main():
@@ -126,17 +183,25 @@ def main():
     build.add_argument("revision")
     build.add_argument("--signing-key", required=True, type=Path)
     build.add_argument("--days", default=90, type=int)
-    check = commands.add_parser("verify", help="verify the three downloaded assets without executing them")
-    check.add_argument("directory", type=Path)
-    check.add_argument("--public", required=True, type=Path)
+    for name, description in (("verify", "verify the three downloaded assets without executing them"),
+                              ("install", "install a verified release before initial enrollment"),
+                              ("enroll", "enroll the running release for future stable updates")):
+        check = commands.add_parser(name, help=description)
+        check.add_argument("directory", type=Path)
+        check.add_argument("--public", required=True, type=Path, help="independently trusted public PEM")
+        if name == "verify":
+            check.add_argument("--resident-from", type=Path, help="prior signed assets for immediate switching")
     args = cli.parse_args()
     os.umask(0o077)
     if args.action == "init":
         initialize(issuer_path(args.issuer), args.last)
     elif args.action == "prepare":
         prepare(issuer_path(args.issuer), args.revision, args.signing_key, args.days)
+    elif args.action == "verify":
+        prior = args.resident_from.resolve(strict=True) if args.resident_from else None
+        verify(args.directory.resolve(strict=True), args.public, prior)
     else:
-        verify(args.directory.resolve(strict=True), args.public)
+        onboard(args.action, args.directory.resolve(strict=True), args.public)
 
 
 if __name__ == "__main__":

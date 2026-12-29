@@ -7,7 +7,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 DELIVERY = runpy.run_path(str(TOOLS / "package-delivery.py"))
@@ -44,12 +44,12 @@ class Delivery(unittest.TestCase):
                     continue
                 if base in ("install-armada.py", "wdeck-update.py"):
                     data = (TOOLS / base).read_bytes()
-                elif base in ("wdeck-login", "wdeck.desktop"):
+                elif base in ("wdeck-login", "wdeck.desktop", "core-handoff.py"):
                     data = (TOOLS.parent / name).read_bytes()
                 else:
                     data = elf if name.startswith("bin/") else layout.get(base, b"fixture")
                 if base == replace:
-                    data = b"different but correctly hashed"
+                    data += b"different but correctly hashed"
                 add(name, data)
                 hashes.append(f"{API['digest'](data)}  {name}\n")
             add("SHA256SUMS", "".join(hashes).encode())
@@ -130,14 +130,92 @@ class Delivery(unittest.TestCase):
                 DELIVERY["build"]("arm64", "safe", self.output)
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def keys(self):
+        private, public = self.root / "fixture.pem", self.root / "fixture.pub"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", private], check=True)
+        subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
+        return private, public
+
+    def signed(self, private, serial, **kwargs):
+        assets = self.root / f"assets {serial}"
+        assets.mkdir()
+        archive = assets / f"wd-{serial}-0123456789ab.tar.xz"
+        self.bundle("arm64", archive, handoff=True, **kwargs)
+        subprocess.run(["/usr/bin/python3", "-IB", TOOLS / "sign-update.py", archive,
+                        "--signing-key", private, "--serial", str(serial), "--channel", "stable"], check=True)
+        return assets
+
+    def test_resident_comparison_reuses_old_guard_and_includes_recovery_binary(self):
+        issue = runpy.run_path(str(TOOLS / "issue-release.py"))
+        private, public = self.keys()
+        before = self.signed(private, 1)
+        after = self.signed(private, 2, replace="wdeck-home")
+        issue["verify"](after, public, before)
+        for old, new in [(after, before), (before, self.signed(private, 3))]:
+            with self.assertRaisesRegex(SystemExit, "newer serial"):
+                issue["verify"](new, public, old)
+        with self.assertRaisesRegex(SystemExit, "bin/wdeck-performance-recover"):
+            issue["verify"](self.signed(private, 4, replace="wdeck-performance-recover"), public, before)
+        with self.assertRaisesRegex(SystemExit, "original handoff guard"):
+            issue["verify"](self.signed(private, 6), public, self.signed(private, 5, replace="core-handoff.py"))
+        with self.assertRaisesRegex(SystemExit, "does not match"):
+            issue["verify"](self.signed(private, 7, missing="armada-oled"), public)
+
+    def test_onboarding_pins_signed_values_and_requires_live_formal_release(self):
+        issue = runpy.run_path(str(TOOLS / "issue-release.py"))
+        private, public = self.keys()
+        assets = self.signed(private, 23)
+        document = API["decode"]((assets / "release.json").read_bytes())
+        tag = document["tag"]
+        release = self.root / ".local/share/wdeck/releases" / tag
+        pem = public.read_bytes()
+        real = subprocess.run
+        calls = []
+
+        def command(args, **opts):
+            if args[0] != "/usr/bin/python3":
+                return real(args, **opts)
+            self.assertTrue(opts["check"])
+            if "enroll" in args:
+                pinned = args[args.index("--public") + 1]
+                self.assertEqual(pinned.read_bytes(), pem)
+                self.assertNotEqual(pinned, public)
+            calls.append(args[2:])
+
+        live = dict(release=tag, formal_library=True, schema=document["schema"])
+        status = {"inspect": lambda _: live, "Refused": RuntimeError, "ERRORS": {"heartbeat": "heartbeat"}}
+        api = {"TARGET": issue["ARM"], "validated": lambda path, item: (path, item),
+               "evidence": lambda path: (path, API["release"](document))}
+        with (patch.dict(issue["API"], api), patch.object(os, "getuid", return_value=1000),
+              patch.object(os, "geteuid", return_value=1000), patch.object(Path, "home", return_value=self.root),
+              patch.object(runpy, "run_path", return_value=status), patch.object(subprocess, "run", command)):
+            issue["onboard"]("install", assets, public)
+            self.assertEqual(calls.pop(), [TOOLS / "install-armada.py", tag, "--archive",
+                                           assets / (tag + ".tar.xz"), "--sha256", document["sha256"]])
+            for wrong in (dict(release="older"), dict(formal_library=False), dict(schema=0)):
+                with patch.dict(live, wrong), self.assertRaises(SystemExit):
+                    issue["onboard"]("enroll", assets, public)
+            offline = Mock(side_effect=RuntimeError("heartbeat"))
+            with patch.dict(status, {"inspect": offline}), self.assertRaisesRegex(SystemExit, "heartbeat"):
+                issue["onboard"]("enroll", assets, public)
+            with patch.dict(issue["API"], {"evidence": lambda path: None}), self.assertRaises(SystemExit):
+                issue["onboard"]("enroll", assets, public)
+            self.assertFalse(calls)
+            issue["onboard"]("enroll", assets, public)
+            args = calls.pop()
+            self.assertEqual(args[:3], [release / "platform/armada/wdeck-update.py", "enroll", "--public"])
+            self.assertEqual(args[4:], ["--tree", document["tree"], "--serial", "23", "--channel", "stable",
+                                        "--source", API["GITHUB_LATEST"]])
+            (assets / "release.sig").write_bytes(bytes(64))
+            with self.assertRaisesRegex(issue["API"]["Failure"], "signature"):
+                issue["onboard"]("install", assets, public)
+            self.assertFalse(calls)
 
     def test_public_release_preparation_and_readback_verify_same_three_assets(self):
         issue = runpy.run_path(str(TOOLS / "issue-release.py"))
         issuer = self.root / "issuer"
         issue["initialize"](issuer, 103)
-        private, public = self.root / "fixture.pem", self.root / "fixture.pub"
-        subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", private], check=True)
-        subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
+        private, public = self.keys()
         commit = "0123456789abcdef0123456789abcdef01234567"
         real = subprocess.run
 

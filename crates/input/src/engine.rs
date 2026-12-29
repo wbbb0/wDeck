@@ -1336,18 +1336,12 @@ impl Engine {
                 Ok(PhysicalEvent::QuickEdge {
                     device, pressed, ..
                 }) => (*device, Button::QuickAccess, *pressed),
-                Ok(
-                    PhysicalEvent::Button {
-                        device,
-                        button,
-                        pressed,
+                Ok(event) => match event.sample() {
+                    Some((device, DeviceSample::Button { button, pressed })) => {
+                        (device, button, pressed)
                     }
-                    | PhysicalEvent::Timed {
-                        device,
-                        sample: DeviceSample::Button { button, pressed },
-                        ..
-                    },
-                ) => (*device, *button, *pressed),
+                    _ => return true,
+                },
                 _ => return true,
             };
             if !self.shares_controller(id, device) {

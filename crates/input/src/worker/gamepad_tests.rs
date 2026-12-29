@@ -335,7 +335,16 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
     };
     // Both an observed Fn tap and a lost keyboard report ending with Fn up
     // make the recovered HAT ambiguous. Neither may synthesize a shortcut.
+    let buffered = |pressed| PhysicalEvent::Buffered {
+        device: 1,
+        at: changed_at,
+        sample: DeviceSample::Button {
+            button: Button::BackLeft,
+            pressed,
+        },
+    };
     for keyboard in [
+        vec![buffered(true), buffered(false)],
         vec![
             timed(Button::BackLeft, true),
             timed(Button::BackLeft, false),
@@ -367,26 +376,27 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
         starts.recv_timeout(deadline).unwrap();
         assert!(reports.try_recv().is_err());
     }
-    for already_held in [true, false] {
+    for (already_held, untrusted_clock) in [(true, false), (false, false), (false, true)] {
+        let modifier = |pressed| {
+            if untrusted_clock {
+                buffered(pressed)
+            } else {
+                timed(Button::BackLeft, pressed)
+            }
+        };
         // A restored HAT and a modifier edge cannot be ordered. Neither
         // releasing Fn in this poll nor pressing it late may leak that HAT.
         if already_held {
-            physical
-                .send(vec![timed(Button::BackLeft, true), raw(0, 2187)])
-                .unwrap();
+            physical.send(vec![modifier(true), raw(0, 2187)]).unwrap();
             assert_eq!(reports.recv_timeout(deadline).unwrap(), (3, 0, 2187));
         }
         physical
-            .send(vec![
-                resync(),
-                timed(Button::BackLeft, !already_held),
-                raw(17, -1),
-            ])
+            .send(vec![resync(), modifier(!already_held), raw(17, -1)])
             .unwrap();
         if already_held {
             assert_eq!(reports.recv_timeout(deadline).unwrap(), (3, 0, 0));
         } else {
-            physical.send(vec![timed(Button::BackLeft, false)]).unwrap();
+            physical.send(vec![modifier(false)]).unwrap();
         }
         wait(state(6, PadState::WaitingRelease));
         assert!(reports.try_recv().is_err());

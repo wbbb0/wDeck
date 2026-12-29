@@ -529,15 +529,7 @@ fn switch(
     record.install.position_version = position;
     record.available = true;
     db::save(&tx, &record)?;
-    tx.execute(
-        "INSERT INTO current_directory_proofs(installation,position,data) VALUES (?1,?2,?3)
-        ON CONFLICT(installation) DO UPDATE SET position=excluded.position,data=excluded.data",
-        params![
-            task.id().to_string(),
-            i64::try_from(position)?,
-            serde_json::to_string(&verification.origin)?
-        ],
-    )?;
+    db::remember_directory(&tx, &record.install)?;
     let mut committed = task.clone();
     committed.after = Some(verification.origin.clone());
     committed.switched = true;

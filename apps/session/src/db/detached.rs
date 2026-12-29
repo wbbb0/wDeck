@@ -56,20 +56,11 @@ pub(crate) fn directory_registration(
     id: Uuid,
     origin: &RootIdentity,
 ) -> Result<bool> {
-    let current: Option<(i64, String)> = db
-        .query_row(
-            "SELECT position,data FROM current_directory_proofs WHERE installation=?1",
-            [id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if let Some((position, data)) = current {
-        let proof: RootIdentity = serde_json::from_str(&data)?;
+    if let Some((position, proof)) = wdeck_storage::current_directory_proof(db, id)? {
         return Ok(&proof == origin
             && get(db, &id.to_string())?.is_some_and(|record| {
                 record.install.origin.as_ref() == Some(origin)
-                    && u64::try_from(position)
-                        .is_ok_and(|position| record.install.position_version >= position)
+                    && record.install.position_version >= position
             }));
     }
     let adopted: Option<String> = db
@@ -129,7 +120,7 @@ pub(crate) fn pristine(db: &Connection, record: &Record) -> Result<bool> {
         [record.id()],
         |r| r.get(0),
     )?;
-    Ok(unconfigured && wdeck_storage::directory_registration(db, install.id, origin)?)
+    Ok(unconfigured && directory_registration(db, install.id, origin)?)
 }
 
 pub(crate) fn reattached_record(detached: &Record, replacement: &Record) -> Result<Record> {
@@ -180,8 +171,14 @@ pub(crate) fn reattach(
 
     let restored = reattached_record(detached, replacement)?;
     tx.execute(
-        "DELETE FROM current_directory_proofs WHERE installation=?1 OR installation=?2",
-        params![id, job],
+        "DELETE FROM current_directory_proofs WHERE installation=?1",
+        [&id],
+    )?;
+    // Transfer the candidate's verified proof before deleting its record
+    // triggers retirement. The original publication may use an older fsid.
+    tx.execute(
+        "UPDATE current_directory_proofs SET installation=?1,position=?2 WHERE installation=?3",
+        params![id, i64::try_from(restored.install.position_version)?, job],
     )?;
     tx.execute("DELETE FROM library WHERE id=?1", [&job])?;
     tx.execute("DELETE FROM detached_games WHERE id=?1", [&id])?;

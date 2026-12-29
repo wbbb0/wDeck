@@ -1,5 +1,6 @@
 mod detached;
 mod migration;
+pub(super) mod origins;
 use anyhow::{ensure, Context, Result};
 pub(super) use detached::{
     detached, detached_get, directory_registration, fresh_imports, pristine, reattach,
@@ -287,21 +288,25 @@ impl Paths {
         Ok(db)
     }
     pub fn lock(&self) -> Result<std::fs::File> {
-        use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
-        let f = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.runtime.join("core.lock"))?;
-        ensure!(
-            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "wDeck already running"
-        );
-        Ok(f)
+        core_lock(&self.runtime)
     }
+}
+
+fn core_lock(runtime: &Path) -> Result<std::fs::File> {
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(runtime.join("core.lock"))?;
+    ensure!(
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        "wDeck already running"
+    );
+    Ok(f)
 }
 pub(super) fn configure(db: &Connection) -> Result<()> {
     migration::configure(db)?;
@@ -383,6 +388,20 @@ pub fn list(db: &Connection) -> Result<Vec<Record>> {
         out.push(serde_json::from_str(&s?)?);
     }
     Ok(out)
+}
+
+pub(super) fn remember_directory(db: &Transaction<'_>, install: &Installation) -> Result<()> {
+    let origin = install.origin.as_ref().context("missing directory proof")?;
+    db.execute(
+        "INSERT INTO current_directory_proofs(installation,position,data) VALUES (?1,?2,?3)
+         ON CONFLICT(installation) DO UPDATE SET position=excluded.position,data=excluded.data",
+        params![
+            install.id.to_string(),
+            i64::try_from(install.position_version)?,
+            serde_json::to_string(origin)?
+        ],
+    )?;
+    Ok(())
 }
 pub fn get(db: &Connection, id: &str) -> Result<Option<Record>> {
     let s: Option<String> = db

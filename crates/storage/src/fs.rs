@@ -8,6 +8,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
+mod btrfs;
+pub(crate) use btrfs::filesystem_uuid;
+pub use btrfs::BtrfsVolume;
+
 const MUST_STAY_ON_MOUNT: u64 = 0x01;
 const NO_SYMLINKS: u64 = 0x04;
 const BENEATH: u64 = 0x08;
@@ -257,7 +261,7 @@ fn volume_uuid(device: (u32, u32)) -> io::Result<String> {
 
 /// Persistent identity of one directory on a supported local volume.
 ///
-/// The filesystem ID avoids transient block-device names and mount IDs.
+/// Never persist a transient device number or mount ID.
 /// Directory birth time supplements the inode when the filesystem exposes it.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RootIdentity {
@@ -278,6 +282,13 @@ impl RootIdentity {
     /// Birth time distinguishes an inode from a replacement that reused it.
     pub fn supports_relocation(&self) -> bool {
         self.birth_time.is_some()
+    }
+
+    /// Whether two historical registrations recorded the same volume.
+    pub fn same_volume(&self, other: &Self) -> bool {
+        self.filesystem_type == other.filesystem_type
+            && self.filesystem_id == other.filesystem_id
+            && self.volume_uuid == other.volume_uuid
     }
 
     pub fn open_verified(&self, path: &Path) -> io::Result<Dir> {
@@ -312,8 +323,8 @@ impl RootIdentity {
                 }
             }
             match mount.filesystem {
-                // These filesystems derive their kernel ID from on-disk identity.
-                // Temporary filesystems provide an identity for the mount's lifetime.
+                // Btrfs is normalized below. Others supply a kernel identity
+                // for the volume, or for the lifetime of a temporary mount.
                 "ext2" | "ext3" | "ext4" | "btrfs" | "zfs" | "tmpfs" | "overlay" => Ok(None),
                 _ => volume_uuid(mount.device).map(Some).map_err(|_| {
                     io::Error::new(
@@ -327,7 +338,9 @@ impl RootIdentity {
         let mut stats = MaybeUninit::<libc::statfs>::uninit();
         check(unsafe { libc::fstatfs(file.as_raw_fd(), stats.as_mut_ptr()) })?;
         let stats = unsafe { stats.assume_init() };
-        let filesystem_id = if volume_uuid.is_some() {
+        let filesystem_id = if stats.f_type as u32 == libc::BTRFS_SUPER_MAGIC as u32 {
+            btrfs::stable_id(file)?
+        } else if volume_uuid.is_some() {
             [0; 8]
         } else {
             unsafe { (&raw const stats.f_fsid).cast::<[u8; 8]>().read_unaligned() }

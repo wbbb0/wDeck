@@ -35,6 +35,12 @@ pub struct Report {
     pub bytes: u64,
     pub conflicts: Vec<SaveSelection>,
     pub revision: [u8; 32],
+    /// Locations disabled by an explicit user action, including loose files.
+    pub excluded: Vec<SaveSelection>,
+    /// Changes outside the independent copy must block disposal of the game.
+    pub unprotected: bool,
+    /// The user cleared this device. Do not publish it as a game deletion.
+    pub local_clear: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +48,7 @@ pub enum Edit {
     Add(PathBuf),
     Remove(PathBuf),
     Exclude(PathBuf),
+    Include(SaveSelection),
     Rediscover,
     KeepLocal(SaveSelection),
     UseImported(SaveSelection),
@@ -93,7 +100,19 @@ impl Player<'_> {
         expected: [u8; 32],
         cancel: &Cancellation,
     ) -> Result<Report> {
-        self.apply_files(incoming, expected, cancel)
+        self.apply_checked(incoming, expected, false, cancel)
+    }
+
+    /// The caller separately verifies ownership before allowing new portable
+    /// mount points to be introduced by a remote generation.
+    pub fn apply_checked(
+        &self,
+        incoming: &Path,
+        expected: [u8; 32],
+        owned_game: bool,
+        cancel: &Cancellation,
+    ) -> Result<Report> {
+        self.apply_files(incoming, expected, owned_game, cancel)
     }
 }
 
@@ -137,6 +156,14 @@ fn wire(selection: &SaveSelection) -> PathBuf {
         SaveBase::Emulator => "emulator",
     };
     Path::new(base).join(&selection.relative)
+}
+
+fn stored(path: &Path, disabled: bool) -> PathBuf {
+    if disabled {
+        Path::new("disabled").join(path)
+    } else {
+        path.to_owned()
+    }
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {
@@ -184,6 +211,8 @@ struct Slot {
     seed: Option<Tree>,
     install: bool,
     conflict: bool,
+    stored_disabled: bool,
+    missing: bool,
 }
 
 impl Slot {
@@ -198,6 +227,7 @@ impl Slot {
         self.row.seed = Some(seed.digest()?);
         self.live = seed;
         self.install = true;
+        self.missing = false;
         self.row.masked = false;
         self.conflict = false;
         Ok(())
@@ -209,15 +239,27 @@ struct State {
     slots: Vec<Slot>,
     emulator: bool,
     dirty: bool,
+    local_clear: bool,
+    private: Tree,
 }
 
 impl State {
+    fn has_progress(&self, roots: &SaveRoots) -> bool {
+        self.slots.iter().any(|s| {
+            s.active(roots)
+                && (!s.row.masked || s.live.bytes != 0)
+                && s.live
+                    .entries
+                    .iter()
+                    .any(|(name, content)| content.is_some() && rules::sync_allowed(name))
+        })
+    }
     fn rows(&self) -> Vec<Row> {
         self.slots.iter().map(|s| s.row.clone()).collect()
     }
     fn check_memory(&self, limits: crate::SaveLimits) -> Result<()> {
-        let mut count = 0;
-        let mut names = 0;
+        let mut count = self.private.entries.len();
+        let mut names = self.private.name_bytes;
         for tree in self
             .slots
             .iter()
@@ -235,8 +277,8 @@ impl State {
         if self.slots.len() > MAX_ROOTS {
             return Err(fail(SaveIssue::Limit, "too many save locations"));
         }
-        let mut total = 0;
-        let mut files = 0;
+        let mut total = self.private.bytes;
+        let mut files = self.private.entries.len();
         self.check_memory(limits)?;
         let mut keys = Vec::new();
         for slot in &self.slots {
@@ -274,6 +316,8 @@ impl State {
     }
     fn revision(&self) -> Result<Digest32> {
         let mut h = Sha256::new();
+        h.update([self.local_clear as u8]);
+        h.update(self.private.digest()?);
         for slot in &self.slots {
             h.update(serde_json::to_vec(&slot.row)?);
             h.update(slot.live.digest()?);
@@ -389,24 +433,35 @@ impl Player<'_> {
             seed: None,
             install: true,
             conflict: false,
+            stored_disabled: false,
+            missing: false,
         })
     }
 
     fn read(&self, cancel: &Cancellation) -> Result<State> {
         self.validate()?;
         check_cancel(cancel)?;
-        crate::restore::require_clean(self.lock)?;
+        if crate::restore::needs_recovery(self.lock)? {
+            self.store.recover(self.lock, self.roots)?;
+            self.validate()?;
+            crate::restore::require_clean(self.lock)?;
+        }
         let room = &self.lock.room;
         let emu = self.lock.check_emulator(self.roots)?;
         let emulator = emu.is_some();
         transaction::recover(room, emu.as_ref().unwrap_or(room), emulator)?;
-        self.read_locked(cancel)
+        let mut state = self.read_locked(cancel)?;
+        if state.local_clear && state.has_progress(self.roots) {
+            transaction::mark_clear(room, false)?;
+            state.local_clear = false;
+        }
+        Ok(state)
     }
     fn read_locked(&self, cancel: &Cancellation) -> Result<State> {
         let room = &self.lock.room;
         let emu = self.lock.check_emulator(self.roots)?;
         let emulator = emu.is_some();
-        let (dir, rows) = if let Some(emu) = emu {
+        let (dir, mut rows) = if let Some(emu) = emu {
             let mut rows = Vec::new();
             for item in
                 crate::emulator::discover(self.roots.emulator.as_ref().ok_or_else(unsafe_path)?)?
@@ -433,6 +488,8 @@ impl Player<'_> {
             slots: Vec::new(),
             emulator,
             dirty: false,
+            local_clear: room.has_name(transaction::LOCAL_CLEAR.as_ref())?,
+            private: Tree::default(),
         };
         if rows.len() > MAX_ROOTS {
             return Err(unsafe_path());
@@ -442,32 +499,53 @@ impl Player<'_> {
                 for row in &rows {
                     row.validate(false, self.roots.entry_dir.as_deref())?;
                 }
-                tree::check_locations(dir, &rows, cancel)?;
+                let prior = rows.len();
+                state.private =
+                    tree::check_locations(dir, &mut rows, self.roots, self.store.limits, cancel)?;
+                state.dirty = rows.len() != prior;
             }
         }
-        for row in rows {
+        for mut row in rows {
             row.validate(emulator, self.roots.entry_dir.as_deref())?;
             let path = wire(&row.selection);
             let relative = if emulator {
-                &row.selection.relative
+                row.selection.relative.clone()
             } else {
-                &path
+                stored(&path, row.disabled)
             };
             let root = state.dir.as_ref().ok_or_else(changed)?;
-            let file = root.read_path(relative)?;
-            if file.metadata()?.is_dir() != row.directory {
+            let file = optional(root.read_path(&relative))?;
+            let missing = file.is_none();
+            let mut live = Tree::default();
+            if let Some(file) = file {
+                if file.metadata()?.is_dir() != row.directory {
+                    return Err(changed());
+                }
+                live.scan(file, &path, self.store.limits, cancel)?;
+            } else if !row.disabled && !row.directory && row.selection.base == SaveBase::Game {
+                row.masked = true;
+                state.dirty = true;
+                live.add(
+                    &path,
+                    Some(snapshot::Content {
+                        bytes: 0,
+                        digest: Sha256::digest([]).into(),
+                    }),
+                    self.store.limits,
+                )?;
+            } else {
                 return Err(changed());
             }
-            let mut live = Tree::default();
-            live.scan(file, &path, self.store.limits, cancel)?;
             let mut slot = Slot {
+                stored_disabled: row.disabled,
                 row,
                 live,
                 seed: None,
                 install: false,
                 conflict: false,
+                missing,
             };
-            if !emulator && slot.active(self.roots) {
+            if !emulator && (slot.active(self.roots) || slot.row.disabled) {
                 self.review_seed(&mut slot, cancel)?;
             }
             state.slots.push(slot);
@@ -556,10 +634,17 @@ impl Player<'_> {
                 }
                 slot.row.disabled = true;
             }
+            Edit::Include(sel) => {
+                let slot = state.find(&sel)?;
+                if !slot.row.disabled || sel.base != SaveBase::Game {
+                    return Err(changed());
+                }
+                slot.row.disabled = false;
+            }
             Edit::Rediscover => self.discover(state, cancel)?,
             Edit::KeepLocal(sel) => {
                 let slot = state.find(&sel)?;
-                if !slot.conflict {
+                if slot.row.disabled || !slot.conflict {
                     return Err(changed());
                 }
                 slot.row.seed = Some(slot.seed.take().ok_or_else(changed)?.digest()?);
@@ -567,7 +652,7 @@ impl Player<'_> {
             }
             Edit::UseImported(sel) => {
                 let slot = state.find(&sel)?;
-                if !slot.conflict {
+                if slot.row.disabled || !slot.conflict {
                     return Err(changed());
                 }
                 slot.use_seed()?;
@@ -585,6 +670,14 @@ impl Player<'_> {
             bytes: 0,
             conflicts: vec![],
             revision: state.revision()?,
+            excluded: state
+                .slots
+                .iter()
+                .filter(|s| s.row.disabled)
+                .map(|s| s.row.selection.clone())
+                .collect(),
+            unprotected: state.slots.iter().any(|s| s.row.disabled && s.conflict),
+            local_clear: state.local_clear,
         };
         for slot in state.slots.iter().filter(|s| s.active(self.roots)) {
             let selection = slot.row.selection.clone();
@@ -640,24 +733,33 @@ impl Player<'_> {
             return Err(changed());
         }
         if let Some(Edit::Clear(revision)) = edit {
-            if original != revision || state.slots.iter().any(|s| s.conflict) {
+            if original != revision || state.slots.iter().any(|s| !s.row.disabled && s.conflict) {
                 return Err(changed());
             }
             return self.replace(state, None, original, cancel);
         }
+        let selected = matches!(
+            edit,
+            Some(Edit::Add(_) | Edit::Include(_) | Edit::UseImported(_))
+        );
         if let Some(edit) = edit {
             self.revise(&mut state, edit, cancel)?;
         } else {
             self.discover(&mut state, cancel)?;
         }
         if state.dirty {
+            if selected || state.has_progress(self.roots) {
+                state.local_clear = false;
+            }
             transaction::publish(
                 &self.lock.room,
                 &self.lock.room,
                 false,
+                Some(state.local_clear),
                 cancel,
                 |stage| {
                     let next = stage.mkdir(ACTIVE.as_ref(), 0o700)?;
+                    state.copy_private(&next, cancel)?;
                     for slot in &state.slots {
                         let seed = if slot.install {
                             self.source(slot.row.selection.base)?
@@ -665,19 +767,27 @@ impl Player<'_> {
                             None
                         };
                         for (path, content) in &slot.live.entries {
+                            let to = stored(path, slot.row.disabled);
+                            if slot.missing {
+                                let (dir, leaf) = next.path_parent(&to, true)?;
+                                dir.create_file(&leaf, 0o600)?.sync_all()?;
+                                dir.sync()?;
+                                continue;
+                            }
+                            let old = stored(path, slot.stored_disabled);
                             let (from, source) = if slot.install {
                                 let from = path
                                     .strip_prefix(path.iter().next().ok_or_else(unsafe_path)?)
                                     .map_err(|_| unsafe_path())?;
                                 (from, seed.as_ref())
                             } else {
-                                (path.as_path(), state.dir.as_ref())
+                                (old.as_path(), state.dir.as_ref())
                             };
                             tree::copy(
                                 source.unwrap_or(&next),
                                 from,
                                 &next,
-                                path,
+                                &to,
                                 *content,
                                 cancel,
                             )?;
@@ -698,6 +808,9 @@ impl Player<'_> {
                 || self.verify_revision(original, cancel),
             )?;
         }
+        if state.dirty && !state.private.entries.is_empty() {
+            return self.report(&self.read(&Cancellation::default())?);
+        }
         self.report(&state)
     }
 
@@ -710,18 +823,70 @@ impl Player<'_> {
     }
 }
 
+// A game may create another slot in a projected parent. It is already
+// visible through an existing loose-file mapping and requires no new bind.
+// A download cannot create an in-place destination this way.
+fn projected_slots<'a>(
+    game: &Dir,
+    positions: impl Iterator<Item = (&'a SaveSelection, bool, bool)>,
+) -> Result<Vec<PathBuf>> {
+    let mut parents = std::collections::BTreeSet::new();
+    let mut projected = Vec::new();
+    let unavailable = || fail(SaveIssue::Unavailable, "in-place save mount point missing");
+    for (sel, directory, known) in positions {
+        if sel.base != SaveBase::Game {
+            continue;
+        }
+        if let Some(file) = optional(game.read_path(&sel.relative))? {
+            if file.metadata()?.is_dir() != directory {
+                return Err(changed());
+            }
+            if !directory {
+                parents.insert(sel.relative.parent().ok_or_else(unsafe_path)?);
+            }
+        } else if known && !directory {
+            projected.push(sel.relative.clone());
+        } else {
+            return Err(unavailable());
+        }
+    }
+    if projected
+        .iter()
+        .any(|p| !p.parent().is_some_and(|parent| parents.contains(parent)))
+    {
+        return Err(unavailable());
+    }
+    Ok(projected)
+}
+
 impl Player<'_> {
     /// Materialize missing bind targets only after the caller verifies game
     /// ownership. In-place registrations and original import sources are
     /// never modified. A fresh private prefix may not exist until first use.
     pub fn prepare_launch(&self, owned_game: bool, cancel: &Cancellation) -> Result<Report> {
-        let report = self.prepare(cancel)?;
+        let mut report = self.prepare(cancel)?;
         if self.roots.emulator.is_some() {
             return Ok(report);
         }
         self.validate()?;
         let game = Dir::open(&self.roots.game)?;
         self.lock.check_game(&game)?;
+        let projected = if owned_game {
+            Vec::new()
+        } else {
+            projected_slots(
+                &game,
+                report
+                    .locations
+                    .iter()
+                    .map(|loc| (&loc.selection, loc.directory, true)),
+            )?
+        };
+        report.binds.retain(|b| {
+            !b.target
+                .strip_prefix(&self.roots.game)
+                .is_ok_and(|rel| projected.iter().any(|p| p == rel))
+        });
         let prefix = if let Some(path) = &self.roots.prefix {
             let home = Dir::open(path.ancestors().nth(2).ok_or_else(unsafe_path)?)?;
             home.check_private()?;
@@ -737,6 +902,9 @@ impl Player<'_> {
         for loc in &report.locations {
             check_cancel(cancel)?;
             let sel = &loc.selection;
+            if sel.base == SaveBase::Game && projected.contains(&sel.relative) {
+                continue;
+            }
             let root = match sel.base {
                 SaveBase::Game => &game,
                 SaveBase::Prefix => prefix.as_ref().ok_or_else(unsafe_path)?,
@@ -805,6 +973,9 @@ impl Player<'_> {
     /// The caller must separately check the prefix, emulator and install ID.
     pub fn is_seed_only(&self, cancel: &Cancellation) -> Result<bool> {
         let state = self.read(cancel)?;
+        if !state.private.entries.is_empty() || state.local_clear {
+            return Ok(false);
+        }
         if state.emulator {
             return Ok(state.slots.is_empty());
         }

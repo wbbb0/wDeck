@@ -3,6 +3,7 @@ use crate::snapshot::Content;
 use std::collections::BTreeSet;
 
 pub(super) struct Incoming {
+    owned_game: bool,
     directory: Dir,
     tree: Tree,
 }
@@ -43,7 +44,7 @@ impl Player<'_> {
         }
         let state = self.read(cancel)?;
         let revision = state.revision()?;
-        if state.slots.iter().any(|s| s.conflict) {
+        if state.slots.iter().any(|s| !s.row.disabled && s.conflict) {
             return Err(changed());
         }
         for slot in state.slots.iter().filter(|s| s.active(self.roots)) {
@@ -76,15 +77,27 @@ impl Player<'_> {
         &self,
         incoming: &Path,
         expected: Digest32,
+        owned_game: bool,
         cancel: &Cancellation,
     ) -> Result<Report> {
         let state = self.read(cancel)?;
-        if state.revision()? != expected || state.slots.iter().any(|s| s.conflict) {
+        if state.revision()? != expected
+            || state.slots.iter().any(|s| !s.row.disabled && s.conflict)
+        {
             return Err(changed());
         }
         let directory = self.staging(incoming, cancel)?;
         let tree = Tree::scan_incoming(&directory, self.store.limits, cancel)?;
-        self.replace(state, Some(Incoming { directory, tree }), expected, cancel)
+        self.replace(
+            state,
+            Some(Incoming {
+                directory,
+                tree,
+                owned_game,
+            }),
+            expected,
+            cancel,
+        )
     }
 
     // The remote manifest does not grant arbitrary new destinations. Accept
@@ -133,6 +146,8 @@ impl Player<'_> {
             seed: None,
             install: false,
             conflict: false,
+            stored_disabled: false,
+            missing: false,
         });
         Ok(())
     }
@@ -207,11 +222,34 @@ impl Player<'_> {
         let empty = Tree::default();
         let received = incoming.as_ref().map(|data| &data.tree).unwrap_or(&empty);
         self.validate_incoming(&mut state, received)?;
+        let preflight = || -> Result<()> {
+            if incoming.as_ref().is_some_and(|i| !i.owned_game) {
+                let game = Dir::open(&self.roots.game)?;
+                self.lock.check_game(&game)?;
+                projected_slots(
+                    &game,
+                    state
+                        .slots
+                        .iter()
+                        .filter(|s| s.active(self.roots))
+                        .map(|slot| {
+                            (
+                                &slot.row.selection,
+                                slot.row.directory,
+                                !slot.live.entries.is_empty(),
+                            )
+                        }),
+                )?;
+            }
+            Ok(())
+        };
+        preflight()?;
         let room = &self.lock.room;
         transaction::publish(
             room,
             state.host(room)?,
             state.emulator,
+            Some(incoming.is_none()),
             cancel,
             |stage| {
                 let mut names = Vec::new();
@@ -221,6 +259,7 @@ impl Player<'_> {
                     names.push(ACTIVE.to_string());
                     stage.mkdir(ACTIVE.as_ref(), 0o700)?
                 };
+                state.copy_private(&next, cancel)?;
                 let mut rows = state.rows();
                 let mut kept = Tree::default();
                 for (slot, row) in state.slots.iter().zip(&mut rows) {
@@ -246,7 +285,8 @@ impl Player<'_> {
                         {
                             return Err(unsafe_path());
                         }
-                        let rel = live_path(name, state.emulator)?;
+                        let on_disk = stored(name, row.disabled);
+                        let rel = live_path(&on_disk, state.emulator)?;
                         tree::copy(
                             state.dir.as_ref().ok_or_else(changed)?,
                             rel,
@@ -284,6 +324,12 @@ impl Player<'_> {
                     }
                 }
                 kept.extend(received, self.store.limits)?;
+                if kept.bytes + state.private.bytes > self.store.limits.max_bytes
+                    || kept.entries.len() + state.private.entries.len()
+                        > self.store.limits.max_files
+                {
+                    return Err(fail(SaveIssue::Limit, "player data budget exceeded"));
+                }
                 if let Some(input) = &incoming {
                     for (name, content) in &received.entries {
                         tree::copy(
@@ -306,7 +352,10 @@ impl Player<'_> {
                 }
                 Ok(names)
             },
-            || self.verify_revision(expected, cancel),
+            || {
+                self.verify_revision(expected, cancel)?;
+                preflight()
+            },
         )?;
         self.report(&self.read(&Cancellation::default())?)
     }

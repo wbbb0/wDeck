@@ -504,6 +504,7 @@ fn with_seat(display: String, window: u32) -> (tempfile::TempDir, crate::linux::
     let mut backend = crate::linux::LinuxBackend::new(InputOptions {
         display: Some(display),
         devices: vec![],
+        system_keys: Default::default(),
     })
     .unwrap();
     backend.seat = Some(seat);
@@ -576,6 +577,7 @@ fn shutdown_preempts_queued_reconnects() {
     let backend = crate::linux::LinuxBackend::new(InputOptions {
         display: Some(display),
         devices: vec![],
+        system_keys: Default::default(),
     })
     .unwrap();
     other.grab_server().unwrap().check().unwrap();

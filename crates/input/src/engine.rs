@@ -1344,7 +1344,7 @@ impl Engine {
                     if pressed {
                         peer.held.insert(button);
                     } else {
-                        peer.held.remove(&button);
+                        peer.held.remove(button);
                     }
                     return false;
                 }

@@ -298,6 +298,17 @@ fn recognized(
     Ok(evidence || (close && simple && !any))
 }
 
+// Empty directories here can be leftovers of a sibling bind. Require
+// actual save evidence before promoting a private directory.
+pub(super) fn projected_directory(
+    dir: &Dir,
+    name: &str,
+    budget: &mut usize,
+    cancel: &Cancellation,
+) -> Result<bool> {
+    Ok(!extra(name) && bucket(name) && recognized(dir, name, false, 0, budget, cancel)?)
+}
+
 struct Scan<'a> {
     cancel: &'a Cancellation,
     entry: Option<&'a Path>,
@@ -467,11 +478,21 @@ pub(super) fn valid_prefix(path: &Path) -> bool {
         })
 }
 
-pub(super) fn sync_allowed(path: &Path) -> bool {
-    for c in path {
+pub(super) fn sync_allowed(path: &Path, directory: bool) -> bool {
+    let mut components = path.iter().peekable();
+    while let Some(c) = components.next() {
         let Some(name) = c.to_str() else { return false };
         let n = name.to_ascii_lowercase();
         if n.starts_with('.') || n.starts_with('~') || n.ends_with('~') || extra(&n) || asset(&n) {
+            return false;
+        }
+        // Keep profile and package save directories distinct from the
+        // identity file and the browser's Local State file.
+        if matches!(n.as_str(), "user" | "localstate") && (directory || components.peek().is_some())
+        {
+            continue;
+        }
+        if n.ends_with(".webview2") {
             return false;
         }
         let (stem, ext) = n.rsplit_once('.').unwrap_or((&n, ""));
@@ -567,6 +588,17 @@ pub(super) fn sync_allowed(path: &Path) -> bool {
                 | "runtime"
                 | "redist"
                 | "webcache"
+                | "webview2"
+                | "ebwebview"
+                | "webdata"
+                | "webdatajournal"
+                | "webdatawal"
+                | "webdatashm"
+                | "localstate"
+                | "localstatejournal"
+                | "indexeddb"
+                | "sessionstorage"
+                | "serviceworker"
                 | "localstorage"
                 | "gpupreference"
                 | "settingsgraphics"

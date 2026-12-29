@@ -23,6 +23,29 @@ impl Tree {
         Ok(digest.finalize().into())
     }
 
+    // Only the empty mount point itself can be displaced. An attachment
+    // preview must reject the same private collisions as publication.
+    pub(super) fn check_destination(&self, path: &Path, directory: bool) -> Result<()> {
+        if self.entries.is_empty() {
+            return Ok(());
+        }
+        if path
+            .ancestors()
+            .skip(1)
+            .any(|p| self.entries.get(p).is_some_and(Option::is_some))
+            || self
+                .entries
+                .range(path.to_owned()..)
+                .take_while(|(p, _)| p.starts_with(path))
+                .any(|(p, c)| {
+                    p != path || c.is_none() != directory || c.is_some_and(|f| f.bytes != 0)
+                })
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
     pub fn files(&self) -> bool {
         self.entries.values().any(Option::is_some)
     }
@@ -152,7 +175,6 @@ pub(super) fn separate(path: &Path, other: &Path) -> Result<()> {
 pub(super) fn check_locations(
     root: &Dir,
     rows: &mut Vec<Row>,
-    roots: &SaveRoots,
     limits: SaveLimits,
     cancel: &Cancellation,
 ) -> Result<Tree> {
@@ -187,6 +209,7 @@ pub(super) fn check_locations(
         }
     }
     let mut private = Tree::default();
+    let mut budget = limits.max_files;
     for (path, names) in parents {
         check_cancel(cancel)?;
         let dir = if path.as_os_str().is_empty() {
@@ -211,21 +234,31 @@ pub(super) fn check_locations(
             let file = dir.read(&name)?;
             let metadata = file.metadata()?;
             let rel = logical.strip_prefix("game").map_err(|_| unsafe_path())?;
-            // A sibling bind may leave an empty mount point behind. It is
-            // not a new slot. Never promote a disabled or unrecognized file.
-            if !inactive.contains(&logical)
-                && metadata.is_file()
-                && metadata.len() > 0
-                && name.to_str().is_some_and(rules::loose)
-                && optional(Dir::open(&roots.game)?.read_path(rel))?.is_none()
-            {
+            // Empty placeholders left behind by sibling binds are not
+            // progress. A nonempty private save takes precedence even if a
+            // reinstall now ships the same location. review_seed checks it.
+            let text = name.to_str().ok_or_else(unsafe_path)?;
+            let candidate = if inactive.contains(&logical) {
+                false
+            } else if metadata.is_dir() {
+                rules::projected_directory(
+                    &Dir::from_file(file.try_clone()?)?,
+                    text,
+                    &mut budget,
+                    cancel,
+                )?
+            } else {
+                metadata.is_file() && metadata.len() > 0 && rules::loose(text)
+            };
+            if candidate {
                 if rows.len() >= MAX_ROOTS {
                     return Err(fail(SaveIssue::Limit, "too many loose saves"));
                 }
                 rows.push(Row {
                     selection: rules::portable(rel.to_owned()),
                     source: Source::Automatic,
-                    directory: false,
+                    directory: metadata.is_dir(),
+                    projected_directory: metadata.is_dir(),
                     seed: None,
                     disabled: false,
                     masked: false,
@@ -244,13 +277,9 @@ impl State {
             if self
                 .slots
                 .iter()
-                .any(|s| !s.row.disabled && path.starts_with(s.path()))
+                .any(|s| !s.row.disabled && path == &s.path())
             {
-                // Replacing an empty sibling mount point is safe, but an
-                // unrecognized nonempty file is never implicitly discarded.
-                if content.is_some_and(|c| c.bytes > 0) {
-                    return Err(changed());
-                }
+                // Already checked by State::validate.
                 continue;
             }
             copy(

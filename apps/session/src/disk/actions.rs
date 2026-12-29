@@ -3,31 +3,29 @@ use std::ffi::OsStr;
 use wdeck_saves::{InstallGuard, SaveStore};
 use wdeck_storage::{fs::Dir, uninstall::Verified, PathWatch};
 
+const UNINSTALL_REVIEW_REQUIRED: &str = "请先在存档管理中核对未保护的位置与导入进度";
 impl Intent {
     pub(super) fn page(&self) -> Page {
         let mut page = Page::new("disk.confirm", "");
         let button = match self {
-            Self::Remove(r, policy) => {
+            Self::Remove(r) => {
                 page.title = format!("卸载《{}》？", r.install.name);
-                page.note = format!(
-                    "先备份已选的 {} 处存档，再删除整个目录。未选文件也会删除。",
-                    policy.selected.len()
-                );
+                page.note="卸载会删除整个游戏目录，已识别的本机存档将保留。未识别的文件会随目录删除，请先在存档管理中核对。".into();
                 page.path("root", "将删除", &r.install.root);
                 let kept = if r.install.runner.platform().is_some() {
-                    "保留模拟器存档、备份、游戏资料和设置"
+                    "保留模拟器存档、游戏资料和设置"
                 } else {
-                    "保留备份、独立前缀、游戏资料和设置"
+                    "保留存档、独立前缀、游戏资料和设置"
                 };
                 page.push(Field::new("kept", kept).readonly());
-                "备份并卸载"
+                "确认卸载"
             }
             Self::Attach(old, new) => {
                 page.title = format!("重新关联《{}》？", old.install.name);
                 page.note = if old.install.runner.platform().is_some() {
                     "保留原游戏的存档、资料和设置。移除同平台、同本体 ID 的新条目。"
                 } else {
-                    "沿用原资料、前缀和设置。新条目将移除，存档需手动恢复。"
+                    "沿用原资料、前缀和设置。新条目将移除，沿用本机存档。"
                 }
                 .into();
                 page.push(
@@ -80,7 +78,7 @@ pub(crate) struct Attachment {
     verified: Instant,
 }
 
-fn verify_attachment(
+pub(super) fn verify_attachment(
     paths: &Paths,
     old: &Record,
     new: &Record,
@@ -94,13 +92,23 @@ fn verify_attachment(
         "安装类型不匹配"
     );
     let store = SaveStore::open(&paths.saves)?;
-    let original = store.lock(old.install.id)?;
     let roots = new.roots(paths);
-    let replacement = store.lock_for(i.id, &roots, Some(origin))?;
+    let mut replacement = store.lock_for(i.id, &roots, Some(origin))?;
     ensure!(
-        !store.needs_recovery(&original)? && !store.needs_recovery(&replacement)?,
-        "请先完成存档恢复"
+        store
+            .player(&replacement, &roots)?
+            .is_seed_only(&Default::default())?,
+        "新安装已有独立存档或自定义位置"
     );
+    let mut prospective = old.clone();
+    prospective.install.root = i.root.clone();
+    prospective.install.entry = i.entry.clone();
+    let retained = prospective.roots(paths);
+    let original =
+        store.lock_for_attachment(old.install.id, &retained, origin, &mut replacement)?;
+    let preview = store
+        .player(&original, &retained)?
+        .preview_attachment(&Default::default())?;
     let prefix = paths.prefixes.join(new.id());
     let archive = paths.saves.join(new.id());
     let entry = i.root.join(i.relative_entry()?);
@@ -110,11 +118,21 @@ fn verify_attachment(
     } else {
         i.root.join(&cwd)
     };
-    let snapshots = archive.join("snapshots");
-    let restore = archive.join("restore-active");
-    let mut watched: Vec<&std::path::Path> = vec![&entry, &working, &prefix, &snapshots, &restore];
+    let player = archive.join("player");
+
+    let mut watched: Vec<&std::path::Path> = vec![&entry, &working, &prefix, &player];
     if let Some(private) = &roots.emulator {
         watched.push(private);
+    }
+    for bind in &preview.binds {
+        ensure!(
+            !entry.starts_with(&bind.target) && !working.starts_with(&bind.target),
+            "存档位置覆盖新安装的启动目录"
+        );
+        watched.push(&bind.target);
+        if bind.source.exists() {
+            watched.push(&bind.source);
+        }
     }
     let watch = PathWatch::new(&watched)?;
     if let Some(private) = &roots.emulator {
@@ -129,11 +147,7 @@ fn verify_attachment(
     );
     let room = Dir::open(&archive)?;
     for name in room.entries(4)? {
-        ensure!(
-            name == "install-lock"
-                || (name == "snapshots" && room.child(&name)?.entries(1)?.is_empty()),
-            "新安装已有存档"
-        );
+        ensure!(name == "install-lock" || name == "player", "新安装已有存档");
     }
     library.origin.open_verified(&library.root)?;
     wdeck_storage::check_disjoint(
@@ -153,21 +167,22 @@ fn verify_attachment(
     }))
 }
 
-fn prepare(
+pub(super) fn prepare(
     paths: &Paths,
     op: &Uninstall,
     protected: &[PathBuf],
-    policy: &Policy,
 ) -> Result<(Verified, InstallGuard)> {
     let r = &op.record;
     let proof = op.target().prepare(protected)?;
-    let guard = wdeck_archive_ui::backup_for_uninstall(
-        &paths.saves,
-        r.install.id,
-        &r.roots(paths),
-        op.target().origin.clone(),
-        policy,
-    )?;
+    ensure!(r.steam.is_none(), "Steam 安装不可卸载");
+    let store = SaveStore::open(&paths.saves)?;
+    let roots = r.roots(paths);
+    let guard = store.lock_for(r.install.id, &roots, Some(op.target().origin))?;
+    let report = store.player(&guard, &roots)?.prepare(&Default::default())?;
+    ensure!(
+        !report.unprotected && report.conflicts.is_empty(),
+        UNINSTALL_REVIEW_REQUIRED
+    );
     Ok((proof, guard))
 }
 
@@ -193,7 +208,7 @@ impl Core {
             || self.monitor.game_launches.contains_key(&id)
             || self.dispatched.contains(&id)
             || self.launching.as_deref() == Some(&id)
-            || self.pending_backups.contains(&id)
+            || self.pending_player.contains_key(&id)
             || self.archives.busy_for_repair(r.install.id)
             || self.repairing(r.install.id)
             || self.workflow.editing(&r.install.id)
@@ -208,13 +223,7 @@ impl Core {
 
     fn action_scope(&self, intent: &Intent) -> Result<Vec<PathBuf>> {
         let record = match intent {
-            Intent::Remove(r, policy) => {
-                ensure!(
-                    wdeck_archive_ui::policy(&self.db, r.install.id)? == *policy,
-                    "存档策略已变化"
-                );
-                r
-            }
+            Intent::Remove(r) => r,
             Intent::Attach(old, new) => {
                 ensure!(
                     old.can_reattach(new)
@@ -261,13 +270,12 @@ impl Core {
         let paths = self.paths.clone();
         let managed = self.managed;
         match intent {
-            Intent::Remove(r, policy) => {
+            Intent::Remove(r) => {
                 ensure!(
                     !self.disk.blocks(r.install.id) && !self.transfers.blocks(r.install.id),
                     "此安装已有未完成的卸载或迁移"
                 );
                 let op = Box::new(Uninstall::new(r)?);
-                let policy = policy.clone();
                 let epoch = self.focus.epoch;
                 self.disk.spawn(move || {
                     let result = (|| {
@@ -275,7 +283,7 @@ impl Core {
                             update_guard::check()?;
                         }
                         let live = crate::catalog::live_steam_protection(protected.clone())?;
-                        prepare(&paths, &op, &live, &policy)
+                        prepare(&paths, &op, &live)
                     })();
                     Completion::Prepared(op, protected, result, epoch)
                 })?;
@@ -351,8 +359,8 @@ impl Core {
                 "卸载事务尚未完成，请检查存储卷并在存储管理中重试。".into()
             } else if err.is::<crate::catalog::SteamProtectionIncomplete>() {
                 crate::catalog::STEAM_PROTECTION_INCOMPLETE.into()
-            } else if err.to_string() == wdeck_archive_ui::UNINSTALL_REVIEW_REQUIRED {
-                wdeck_archive_ui::UNINSTALL_REVIEW_REQUIRED.into()
+            } else if err.to_string() == UNINSTALL_REVIEW_REQUIRED {
+                UNINSTALL_REVIEW_REQUIRED.into()
             } else {
                 "操作未完成，请核对安装目录、存档、前缀及运行状态。".into()
             };
@@ -365,7 +373,7 @@ impl Core {
         match event.context("工作线程已停止")? {
             Completion::Prepared(op, protected, result, epoch) => {
                 let (proof, guard) = match result {
-                    Err(e) if e.to_string() == wdeck_archive_ui::UNINSTALL_REVIEW_REQUIRED => {
+                    Err(e) if e.to_string() == UNINSTALL_REVIEW_REQUIRED => {
                         self.disk.running = None;
                         let id = op.record.install.id;
                         if self.accepts_page_reply(STORAGE, epoch)
@@ -454,7 +462,7 @@ impl Core {
                 self.disk.running = None;
                 self.reload()?;
                 self.invalidate_usage(restored.install.id)?;
-                self.inform("已关联原游戏，可在存档页选择要恢复的备份");
+                self.inform("已关联原游戏，可在存档管理中核对进度");
                 if matches!(
                     self.pages.view(STORAGE),
                     Some(View::Disk(Screen::Candidates(id, _))) if id == restored.install.id

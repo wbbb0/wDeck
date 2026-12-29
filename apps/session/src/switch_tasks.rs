@@ -23,7 +23,7 @@ use wdeck_protocol::TaskClose;
 const CHANGED: &str = "待关闭的应用或关闭权限已变化，请重新确认";
 const NO_SEAT: &str = "会话已失去座席或关闭许可";
 const BUSY: &str = "关闭任务队列繁忙";
-const TIMEOUT: &str = "应用未在限时内退出或完成备份";
+const TIMEOUT: &str = "应用未在限时内退出或完成存档检查";
 const THAW_TIMEOUT: &str = "游戏未能及时解除暂停";
 const SAVE_PROMPT: &str = "应用需要确认保存，请在该应用中处理";
 const WINDOW_FAILED: &str = "关闭窗口的请求未送达";
@@ -240,7 +240,7 @@ struct Operation {
     next_check: Instant,
     completed: Vec<String>,
     exited: HashSet<Uuid>,
-    backups: HashSet<Uuid>,
+    settled_runs: HashSet<Uuid>,
     rejected: Option<&'static str>,
 }
 
@@ -311,15 +311,15 @@ impl Execution {
         }
     }
 
-    pub(super) fn backup(&mut self, task: &str, run: Uuid, failed: bool) {
+    pub(super) fn player_settled(&mut self, task: &str, run: Uuid, failed: bool) {
         if let Some(active) = self.active.as_mut().filter(|a| a.owns_local(task, run)) {
             if active.exited.contains(&run) {
                 if failed {
                     // Any remaining game may exit on its own. Invalidate
                     // earlier queued work before the next actor turn.
-                    active.reject("存档备份失败");
+                    active.reject("存档检查失败");
                 } else {
-                    active.backups.insert(run);
+                    active.settled_runs.insert(run);
                 }
             }
         }
@@ -539,7 +539,7 @@ impl Core {
             plan.blockers.is_empty() && self.switch_plan() == plan,
             "{CHANGED}"
         );
-        ensure!(self.pending_backups.is_empty(), "等待其他存档备份完成");
+        ensure!(self.pending_player.is_empty(), "等待其他存档检查完成");
         let seat = self.monitor.seat.power_seat().context(NO_SEAT)?;
         let steam = Probe::from(&plan).steam;
         self.switch_close = Execution {
@@ -557,7 +557,7 @@ impl Core {
                 next_check: Instant::now(),
                 completed: vec![],
                 exited: HashSet::new(),
-                backups: HashSet::new(),
+                settled_runs: HashSet::new(),
                 rejected: None,
             }),
         };
@@ -650,7 +650,7 @@ impl Core {
             })
         {
             // An issued stop can cause the original window to vanish or expose
-            // a weaker action while its process and backup receipts are in flight.
+            // a weaker action while its process and save receipts are in flight.
             let current_entry = current.entries.iter().find(|c| c.task == entry.task);
             let weaker = matches!(active.stage, Stage::Sent(_))
                 && matches!(entry.action, TaskClose::EndGame { .. })
@@ -670,7 +670,7 @@ impl Core {
         }
         if let Proof::Local(run) = entry.proof {
             if active.exited.contains(&run) {
-                if !active.backups.contains(&run) {
+                if !active.settled_runs.contains(&run) {
                     return Ok(false);
                 }
                 active.next();
@@ -880,7 +880,7 @@ impl Core {
 fn label(active: &Operation) -> &'static str {
     let entry = active.entry();
     if matches!(entry.proof, Proof::Local(run) if active.exited.contains(&run)) {
-        "正在等待存档备份"
+        "正在等待存档检查"
     } else if matches!(active.stage, Stage::Thawing) {
         "正在解除暂停"
     } else if matches!(entry.action, TaskClose::Steam) {

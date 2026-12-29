@@ -823,8 +823,8 @@ impl Core {
                 return self.push(Role::Home, View::Activity(id.into()));
             }
         }
-        if self.pending_backups.contains(id) {
-            self.inform("正在备份存档，完成后即可再次启动");
+        if self.pending_player.contains_key(id) {
+            self.inform("正在检查存档，完成后即可再次启动");
             return Ok(());
         }
         if (self.steam_install_pending()
@@ -1061,7 +1061,7 @@ impl Core {
                     self.inform("仅支持库外的本地游戏");
                 } else if self.tasks.present(id)
                     || self.pending_launch.contains_key(id)
-                    || self.pending_backups.contains(id)
+                    || self.pending_player.contains_key(id)
                     || self.archives.busy_for_repair(r.install.id)
                 {
                     self.inform("请先退出游戏并结束存档操作");
@@ -1117,7 +1117,7 @@ impl Core {
                 if self.known_task(id) {
                     return self.open_task(id);
                 }
-                if self.tasks.present(id) || self.pending_backups.contains(id) {
+                if self.tasks.present(id) || self.pending_player.contains_key(id) {
                     return self.push(home, View::Activity(id.into()));
                 }
                 if self.pending_launch.contains_key(id) || self.dispatched.contains(id) {
@@ -1199,16 +1199,10 @@ impl Core {
                     if first {
                         return self.plan_launch(launch, Step::Layout);
                     }
-                    let policy = wdeck_archive_ui::policy(&self.db, r.install.id)?;
                     let ticket = self.runner_ticket(&r)?;
                     self.launch(
                         id,
-                        Start::Game(
-                            Box::new(r),
-                            policy,
-                            Instant::now() + run::LAUNCH_TIMEOUT,
-                            ticket,
-                        ),
+                        Start::Game(Box::new(r), Instant::now() + run::LAUNCH_TIMEOUT, ticket),
                         None,
                     )?;
                 }
@@ -1666,7 +1660,7 @@ impl Core {
                     return Ok(());
                 }
                 // Only retire the launch UI after a verified delivery. The game
-                // keeps its install lock until the process census and backup finish.
+                // keeps its install lock until the process census and save checks finish.
                 if result.is_ok() {
                     self.launch_focused(&task);
                 }
@@ -1753,6 +1747,15 @@ impl Core {
                 self.cards();
             }
             Update::LocalExited { task, run } => {
+                if self
+                    .tasks
+                    .local_runs
+                    .get(&task)
+                    .is_some_and(|current| *current != run)
+                {
+                    return Ok(());
+                }
+                self.pending_player.insert(task.clone(), run);
                 self.switch_close.local_exited(&task, run);
                 self.power_local_exited(&task, run);
             }
@@ -1805,8 +1808,6 @@ impl Core {
                         self.cards();
                         return Ok(());
                     }
-                } else if self.game(&id).is_ok_and(|r| r.steam.is_none()) {
-                    self.pending_backups.insert(id.clone());
                 }
                 self.forget_run(&id)?;
                 if id == "steam" {
@@ -1865,17 +1866,20 @@ impl Core {
                     self.library();
                 }
             }
-            Update::Backup { task, run, status } => {
-                self.power_backup(&task, run, status.failed());
-                self.switch_close.backup(&task, run, status.failed());
-                self.pending_backups.remove(&task);
+            Update::PlayerSettled { task, run, result } => {
+                if self.pending_player.get(&task) != Some(&run) {
+                    return Ok(());
+                }
+                self.power_player_settled(&task, run, result.is_err());
+                self.switch_close
+                    .player_settled(&task, run, result.is_err());
+                self.pending_player.remove(&task);
                 if let Ok(install) = uuid::Uuid::parse_str(&task) {
-                    if wdeck_archive_ui::record_backup(&self.db, install, &status).is_err() {
-                        self.inform("无法保存备份结果摘要");
-                    }
+                    let changed = self.archives.after_play(install);
+                    self.save_result(changed)?;
                     self.refresh_save_summary(install)?;
                 }
-                self.backup_complete(&task, &status)?;
+                self.player_complete(&task, result)?;
             }
             Update::RuntimeRejected(task, error) => {
                 let pending = self.pending_launch.contains_key(&task);
@@ -2060,7 +2064,7 @@ impl Core {
                     if self.archive_visible(owner)
                         && self.archives.current_revision(owner, page.revision)
                     {
-                        self.present(pages::SAVES, View::Saves(owner.install.to_string()), *page);
+                        self.render_page(pages::SAVES)?;
                     }
                 }
                 S::Close(owner) => {
@@ -2068,20 +2072,10 @@ impl Core {
                         self.back_from_app(pages::SAVES)?;
                     }
                 }
-                S::Notify(t) => self.banner(t),
                 S::SummaryChanged(install) => self.refresh_save_summary(install)?,
-                S::Pick(owner, purpose) => {
-                    if self.archive_visible(owner)
-                        && self.archives.picker_owner(purpose) == Some(owner)
-                    {
-                        self.request_file_pick(
-                            pages::SAVES,
-                            file_requests::Step::Archive {
-                                view: owner,
-                                purpose,
-                            },
-                            PathBuf::new(),
-                        )?;
+                S::Open(owner, path) => {
+                    if self.archive_visible(owner) {
+                        self.open_files(Some(path))?;
                     }
                 }
             }

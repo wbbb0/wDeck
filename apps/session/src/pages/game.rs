@@ -850,7 +850,7 @@ impl Core {
                     return Ok(());
                 }
                 let _guard = if g.steam.is_none() {
-                    if self.pending_backups.contains(id)
+                    if self.pending_player.contains_key(id)
                         || self.archives.busy_for_repair(g.install.id)
                     {
                         self.inform("请等待此游戏的存档操作完成");

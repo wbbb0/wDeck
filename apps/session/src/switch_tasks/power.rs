@@ -222,7 +222,7 @@ pub(crate) struct Batch {
     sent: BTreeMap<String, Delivery>,
     reasons: BTreeMap<String, &'static str>,
     exited: HashSet<Uuid>,
-    backups: HashSet<Uuid>,
+    settled_runs: HashSet<Uuid>,
     failed: Option<&'static str>,
     forced: bool,
     steam_attempted: bool,
@@ -250,7 +250,7 @@ impl Batch {
             sent: BTreeMap::new(),
             reasons: BTreeMap::new(),
             exited: HashSet::new(),
-            backups: HashSet::new(),
+            settled_runs: HashSet::new(),
             failed: None,
             forced: false,
             steam_attempted: false,
@@ -299,7 +299,7 @@ impl Batch {
         if !self.reviewing()
             || self.force_blocked()
             || !self.current(core)
-            || !core.pending_backups.is_empty()
+            || !core.pending_player.is_empty()
         {
             return Err(CHANGED);
         }
@@ -311,8 +311,8 @@ impl Batch {
         match self.phase {
             Phase::Check(..) => "正在核对应用和系统更新…",
             Phase::Thaw => "正在解除游戏暂停…",
-            Phase::Seat(_) | Phase::Waiting => "正在请求应用退出并等待存档备份…",
-            Phase::Stopping => "正在停止已确认的游戏并等待存档备份…",
+            Phase::Seat(_) | Phase::Waiting => "正在请求应用退出并等待存档检查…",
+            Phase::Stopping => "正在停止已确认的游戏并等待存档检查…",
             Phase::Steam(_) => "正在等待 Steam 退出…",
             Phase::Review => "以下应用尚未退出",
             Phase::Ready => "正在等待系统响应…",
@@ -322,7 +322,7 @@ impl Batch {
     pub(crate) fn unfinished(&self) -> impl Iterator<Item = (&str, &'static str)> {
         self.plan.apps.iter().map(|(id, app)| {
             let reason = if app.needs_manual_exit() {
-                "无法安全停止并完成备份，请在游戏内保存并退出后重试"
+                "无法安全停止并完成存档检查，请在游戏内保存并退出后重试"
             } else if app.dialog {
                 SAVE_PROMPT
             } else if let Some(&reason) = self.reasons.get(id) {
@@ -360,7 +360,7 @@ impl Batch {
         }
     }
 
-    pub(crate) fn backup(&mut self, task: &str, run: Uuid, failed: bool) {
+    pub(crate) fn player_settled(&mut self, task: &str, run: Uuid, failed: bool) {
         if self.exited.contains(&run)
             && self
                 .plan
@@ -369,9 +369,9 @@ impl Batch {
                 .is_some_and(|a| a.owner == Owner::Local(run))
         {
             if failed {
-                self.reject("存档备份失败，已取消电源操作");
+                self.reject("存档检查失败，已取消电源操作");
             } else {
-                self.backups.insert(run);
+                self.settled_runs.insert(run);
             }
         }
     }
@@ -396,8 +396,8 @@ impl Batch {
     }
 
     fn saving(&self, core: &Core, now: &Snapshot) -> bool {
-        !core.pending_backups.is_empty() || self.plan.apps.iter().any(|(id,app)|{
-            matches!(app.owner, Owner::Local(run) if !now.apps.contains_key(id) && !self.backups.contains(&run))
+        !core.pending_player.is_empty() || self.plan.apps.iter().any(|(id,app)|{
+            matches!(app.owner, Owner::Local(run) if !now.apps.contains_key(id) && !self.settled_runs.contains(&run))
         })
     }
 

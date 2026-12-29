@@ -17,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-use wdeck_archive_ui::ExitReason;
 use wdeck_launcher::{
     self as launch, ProcessIdentity as Process, ProcessMatch, SteamClient, SteamSettings,
     SteamShutdown, SteamStatus,
@@ -39,12 +38,7 @@ pub enum Start {
         steam: Option<String>,
         permit: Option<Permit>,
     },
-    Game(
-        Box<Record>,
-        wdeck_archive_ui::Policy,
-        Instant,
-        Option<Ticket>,
-    ),
+    Game(Box<Record>, Instant, Option<Ticket>),
     Desktop(wdeck_browse::DesktopApp, Instant),
     Client,
     SteamLibrary(Instant),
@@ -126,10 +120,10 @@ pub enum Update {
         unassigned_steam: Vec<Process>,
         isolated: Vec<launch::SteamRun>,
     },
-    Backup {
+    PlayerSettled {
         task: String,
         run: Uuid,
-        status: wdeck_archive_ui::BackupReport,
+        result: Result<(), &'static str>,
     },
 }
 pub struct Runtime {
@@ -172,14 +166,13 @@ impl WindowUpdates {
 }
 struct Native {
     handle: launch::LaunchedGame,
-    ticket: Option<Ticket>,
+    _ticket: Option<Ticket>,
+    imported_conflict: bool,
     guard: wdeck_saves::InstallGuard,
     roots: wdeck_saves::SaveRoots,
-    policy: wdeck_archive_ui::Policy,
     empty: Option<Instant>,
     last: Vec<Process>,
     controller_members: Vec<Process>,
-    exit: ExitEvidence,
     offer: Option<Uuid>,
     retry_offer: Option<(Instant, Duration)>,
 }
@@ -223,50 +216,6 @@ impl Native {
         if self.offer != next {
             self.offer = next;
             let _ = tx.send(Update::StopOffer(key.to_owned(), next));
-        }
-    }
-}
-/// The wrapper exit code says nothing about an application that outlived it.
-/// Keep polling/reaping the wrapper even after a requested termination.
-#[derive(Default)]
-struct ExitEvidence {
-    root_ok: Option<bool>,
-    uncertain: bool,
-    stopped: bool,
-    last_live_root_only: bool,
-    wrapped_child: Option<Process>,
-}
-impl ExitEvidence {
-    // With --dev-bind and no PID namespace Bubblewrap waits for exactly
-    // one direct child and mirrors its status. Count that child as the
-    // original launcher, never a grandchild, a replacement or a survivor.
-    fn observe_with_wrapper(&mut self, root: Process, members: &[Process], child: Option<Process>) {
-        self.observe(root, members);
-        if let Some(child) = child.filter(|_| members.contains(&root)) {
-            if *self.wrapped_child.get_or_insert(child) != child {
-                self.uncertain = true;
-            } else if members.len() == 2 && members.contains(&child) {
-                self.last_live_root_only = true;
-            }
-        }
-    }
-    fn observe(&mut self, root: Process, members: &[Process]) {
-        // An empty census does not tell us which process exited last. If
-        // wrapper and writer vanish together, preserve the prior normal slot.
-        if !members.is_empty() {
-            self.last_live_root_only = members == [root];
-        }
-        if !members.is_empty() && (self.root_ok.is_some() || !members.contains(&root)) {
-            self.uncertain = true;
-        }
-    }
-    fn reason(&self) -> ExitReason {
-        if self.stopped {
-            ExitReason::Stopped
-        } else if self.root_ok == Some(true) && self.last_live_root_only && !self.uncertain {
-            ExitReason::Normal
-        } else {
-            ExitReason::Uncertain
         }
     }
 }
@@ -403,7 +352,7 @@ struct Steam {
     verified: HashMap<Uuid, SteamBinding>,
 }
 
-// A wedged inner X server must not stall process tracking or backup. Run a
+// A wedged inner X server must not stall process tracking or save discovery. Run a
 // single, time-limited X11 query without any of the UI control sockets.
 fn request_inner_close(
     target: launch::NestedWindows,
@@ -454,6 +403,7 @@ pub(super) fn deliver_inner_close() -> anyhow::Result<()> {
 pub(crate) fn reason(e: launch::LauncherError) -> &'static str {
     use launch::LauncherError::*;
     match e {
+        SaveIsolation => "无法安全映射存档，请检查目录中的链接、特殊文件或同级文件数量",
         ControllerIsolation => "无法建立独立手柄环境，请检查 Bubblewrap",
         RuntimeUnavailable if launch::gamescope_x86() => {
             "未找到完整的 Proton 和 Steam Linux Runtime，请在运行器检查中查看"
@@ -496,7 +446,6 @@ impl From<&'static str> for GameOpenError {
 fn start_game(
     paths: &Paths,
     r: &Record,
-    policy: wdeck_archive_ui::Policy,
     deadline: Instant,
     ticket: Option<Ticket>,
 ) -> Result<Native, GameOpenError> {
@@ -509,9 +458,30 @@ fn start_game(
     }
     let prepared = ticket.as_ref().map(|t| t.runner(paths, r)).transpose()?;
     let roots = r.roots(paths);
-    let guard =
-        wdeck_archive_ui::before_launch_with_origin(&paths.saves, g.id, &roots, g.origin.as_ref())
-            .map_err(|_| "存档占用或上次恢复尚未完成")?;
+    if matches!(g.runner, Runner::Steam) || r.steam.is_some() {
+        return Err("Steam 安装需要官方客户端".into());
+    }
+    let store = wdeck_saves::SaveStore::open(&paths.saves).map_err(|_| "无法打开存档目录")?;
+    let guard = store
+        .lock_for(g.id, &roots, g.origin.as_ref())
+        .map_err(|_| "存档占用或目录已变化")?;
+    let owned = g.managed_location()
+        && g.managed
+            .as_ref()
+            .is_some_and(|library| library.origin.open_verified(&library.root).is_ok());
+    let data = store
+        .player(&guard, &roots)
+        .and_then(|player| player.prepare_launch(owned, &Default::default()))
+        .map_err(|_| "无法安全分离存档，请检查存档管理")?;
+    let mounts: Vec<_> = data
+        .binds
+        .iter()
+        .map(|b| launch::SaveMount {
+            source: &b.source,
+            target: &b.target,
+            directory: b.directory,
+        })
+        .collect();
     let runner = match g.runner {
         Runner::Proton => launch::Runner::proton_for_current_session(
             launch::default_steam_root().ok_or_else(|| {
@@ -557,7 +527,7 @@ fn start_game(
         expected_runtime: r.options.runtime.clone(),
         cgroup: None,
     };
-    let handle = launch::launch_checked(&s, &r.options.graphics, 1920, 1080, || {
+    let handle = launch::launch_with_saves(&s, &r.options.graphics, 1920, 1080, &mounts, || {
         if !g.verify_origin() {
             return Err(launch::LauncherError::InvalidInstall);
         }
@@ -587,14 +557,13 @@ fn start_game(
     })?;
     Ok(Native {
         handle,
-        ticket,
+        _ticket: ticket,
+        imported_conflict: !data.conflicts.is_empty(),
         guard,
         roots,
-        policy,
         empty: None,
         last: vec![],
         controller_members: vec![],
-        exit: ExitEvidence::default(),
         retry_offer: None,
         offer: None,
     })
@@ -1238,6 +1207,27 @@ impl Runtime {
                 probe_switch(job);
             }
         });
+        // Retain the physical lock until every writer has left. Serialize scans
+        // so a shutdown involving several games cannot start unbounded disk work.
+        let (settle, exited) = bounded::<(String, Uuid, Native)>(32);
+        let root = paths.saves.clone();
+        let report = tx.clone();
+        thread::spawn(move || {
+            for (task, run, game) in exited {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let store = wdeck_saves::SaveStore::open(&root)?;
+                    store
+                        .player(&game.guard, &game.roots)?
+                        .prepare(&Default::default())
+                        .map(|_| ())
+                }))
+                .ok()
+                .and_then(Result::ok)
+                .ok_or("存档检查未完成，请打开存档管理重试");
+                drop(game);
+                let _ = report.send(Update::PlayerSettled { task, run, result });
+            }
+        });
         thread::spawn(move || {
             let mut active = HashMap::<String, Native>::new();
             let mut desktop = HashMap::<String, Desktop>::new();
@@ -1323,7 +1313,6 @@ impl Runtime {
                                 let result = game.handle.terminate_owned_checked(deadline, || {
                                     permit.as_ref().is_none_or(Permit::active)
                                 });
-                                game.exit.stopped |= result.is_ok();
                                 if !matches!(result, Ok(launch::EndDelivery::Complete)) {
                                     game.refresh_offer(&task, true, &tx);
                                 }
@@ -1340,7 +1329,7 @@ impl Runtime {
                             force = true;
                         }
                         Start::Stop => break,
-                        Start::Game(record, policy, deadline, ticket) => {
+                        Start::Game(record, deadline, ticket) => {
                             let task = record.id();
                             if active.contains_key(&task) || !starting.insert(task.clone()) {
                                 continue;
@@ -1352,10 +1341,8 @@ impl Runtime {
                             }
                             let (result, paths) = (open_tx.clone(), paths.clone());
                             thread::spawn(move || {
-                                let _ = result.send((
-                                    task,
-                                    start_game(&paths, &record, policy, deadline, ticket),
-                                ));
+                                let _ = result
+                                    .send((task, start_game(&paths, &record, deadline, ticket)));
                             });
                         }
                         Start::Desktop(app, deadline) => {
@@ -1539,6 +1526,11 @@ impl Runtime {
                             if let Some(group) = game.handle.resources() {
                                 let _ = tx.send(Update::Resources(task.clone(), group));
                             }
+                            if game.imported_conflict {
+                                let _ = tx.send(Update::Warning(
+                                    "发现不同的导入存档，已沿用本机进度。可在存档管理中选择版本",
+                                ));
+                            }
                             let _ = tx.send(Update::GameStarted(task.clone()));
                             active.insert(task, game);
                             force = true;
@@ -1611,12 +1603,8 @@ impl Runtime {
                     continue;
                 }
                 for game in active.values_mut() {
-                    if game.exit.root_ok.is_none() {
-                        match game.handle.try_wait() {
-                            Ok(status) => game.exit.root_ok = status.map(|s| s.success()),
-                            Err(_) => game.exit.uncertain = true,
-                        }
-                    }
+                    // Reap the launcher, but retain its lock until the entire group is gone.
+                    let _ = game.handle.try_wait();
                 }
                 let Ok(snapshot) = launch::ProcessSnapshot::capture() else {
                     if !std::mem::replace(&mut local_census_lost, true) {
@@ -1637,15 +1625,6 @@ impl Runtime {
                 for (key, game) in &mut active {
                     let group = game.handle.processes_in(&snapshot);
                     let ids: Vec<_> = group.iter().map(|p| p.identity).collect();
-                    let root = game.handle.identity().root;
-                    let mut direct = group
-                        .iter()
-                        .filter(|p| p.parent_pid == root.pid)
-                        .map(|p| p.identity);
-                    let child = direct
-                        .next()
-                        .filter(|_| direct.next().is_none() && game.handle.has_input_wrapper());
-                    game.exit.observe_with_wrapper(root, &ids, child);
                     let members = game.handle.controller_members(&ids);
                     game.publish_controller(key, members, &tx);
                     let changed = ids != game.last;
@@ -1678,23 +1657,15 @@ impl Runtime {
                         run,
                     });
                     let _ = tx.send(Update::Finished(key.clone()));
-                    let root = paths.saves.clone();
-                    let report = tx.clone();
-                    thread::spawn(move || {
-                        let _ticket = game.ticket;
-                        let status = wdeck_archive_ui::report_after_exit(
-                            &root,
-                            game.guard,
-                            &game.roots,
-                            game.policy,
-                            game.exit.reason(),
-                        );
-                        let _ = report.send(Update::Backup {
-                            task: key,
+                    if let Err(full) = settle.try_send((key, run, game)) {
+                        let (task, run, game) = full.into_inner();
+                        drop(game);
+                        let _ = tx.send(Update::PlayerSettled {
+                            task,
                             run,
-                            status,
+                            result: Err("存档检查繁忙，请打开存档管理重试"),
                         });
-                    });
+                    }
                 }
             }
             drop((active, steam, desktop, groups));
@@ -1888,21 +1859,19 @@ mod tests {
     }
 
     #[test]
-    fn delayed_writer_after_wrapper_exit_is_archived_separately() -> anyhow::Result<()> {
-        exercise_game_exit(ExitFixture::DetachedWriter, true)
+    fn discovery_waits_for_the_detached_writer() -> anyhow::Result<()> {
+        exercise_game_exit(ExitFixture::DetachedWriter)
     }
 
     #[test]
-    fn a_normal_game_exit_replaces_the_previous_automatic_snapshot() -> anyhow::Result<()> {
-        exercise_game_exit(ExitFixture::Normal, true)
+    fn a_normal_game_exit_discovers_first_play_data() -> anyhow::Result<()> {
+        exercise_game_exit(ExitFixture::Normal)
     }
 
     #[test]
     #[ignore = "requires an isolated cgroup-v2 delegated unit and WDECK_MANAGED=1"]
-    fn ending_a_managed_game_reaps_before_backup_and_protects_the_last_clean_save(
-    ) -> anyhow::Result<()> {
-        exercise_game_exit(ExitFixture::Stopped, true)?;
-        exercise_game_exit(ExitFixture::Stopped, false)
+    fn ending_a_managed_game_reaps_before_player_discovery() -> anyhow::Result<()> {
+        exercise_game_exit(ExitFixture::Stopped)
     }
 
     fn fixture_paths(base: &std::path::Path) -> Paths {
@@ -2007,14 +1976,13 @@ mod tests {
         Ok(())
     }
 
-    fn exercise_game_exit(exit: ExitFixture, automatic: bool) -> anyhow::Result<()> {
-        use wdeck_saves::{RootIdentity, SaveStore, SnapshotKind};
+    fn exercise_game_exit(exit: ExitFixture) -> anyhow::Result<()> {
+        use wdeck_saves::{RootIdentity, SaveStore};
         let temp = tempfile::tempdir()?;
         let base = temp.path().canonicalize()?;
         let paths = fixture_paths(&base);
         let game = base.join("game");
-        fs::create_dir_all(game.join("入口/save"))?;
-        fs::write(game.join("入口/save/記録"), "before")?;
+        fs::create_dir_all(game.join("入口"))?;
         let entry = game.join("入口/start");
         // Have a separate process install the script. Descriptors held by a
         // concurrent fork in this test binary can otherwise cause ETXTBSY.
@@ -2022,25 +1990,28 @@ mod tests {
             ExitFixture::Normal => {
                 r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 2
-printf late > save/記録
+mkdir -p save
+printf late > save/slot.sav
 exec /bin/sleep 2
 "#
             }
             ExitFixture::Stopped => {
                 r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 2
+mkdir -p save
 trap '' TERM
-printf late > save/記録
+printf late > save/slot.sav
 exec /bin/sleep 18
 "#
             }
             ExitFixture::DetachedWriter => {
                 r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 2
+mkdir -p save
 /usr/bin/setsid /bin/sh -c '
   echo $$ > writer
   for n in $(seq 1 400); do
-    if test -f release; then printf late > save/記録; exit 7; fi
+    if test -f release; then printf late > save/slot.sav; exit 7; fi
     sleep 0.04
   done
   exit 9
@@ -2090,18 +2061,10 @@ exit 0
         };
         let roots = record.roots(&paths);
         let store = SaveStore::open(&paths.saves)?;
-        let policy = wdeck_archive_ui::Policy {
-            retain: 1,
-            ..Default::default()
-        };
-        let guard = store.lock_for(id, &roots, record.install.origin.as_ref())?;
-        let before =
-            wdeck_archive_ui::after_exit(&paths.saves, guard, &roots, policy.clone())?.unwrap();
-        if exit == ExitFixture::Stopped && automatic {
+        if exit == ExitFixture::Stopped {
             let mut game = start_game(
                 &paths,
                 &record,
-                policy.clone(),
                 Instant::now() + Duration::from_secs(6),
                 None,
             )
@@ -2118,15 +2081,7 @@ exit 0
         let deadline = Instant::now() + Duration::from_secs(12);
         runtime
             .requests
-            .send(Start::Game(
-                Box::new(record),
-                wdeck_archive_ui::Policy {
-                    automatic,
-                    ..policy
-                },
-                deadline,
-                None,
-            ))
+            .send(Start::Game(Box::new(record), deadline, None))
             .unwrap();
         let mut saw_writer = false;
         let mut finished = false;
@@ -2134,7 +2089,7 @@ exit 0
             match runtime.messages.recv_deadline(deadline)? {
                 Update::StopOffer(task, Some(run)) if exit == ExitFixture::Stopped => {
                     assert_eq!(task, id.to_string());
-                    assert_eq!(fs::read(game.join("入口/save/記録"))?, b"late");
+                    assert_eq!(fs::read(game.join("入口/save/slot.sav"))?, b"late");
                     assert!(store.lock(id).is_err());
                     runtime
                         .requests
@@ -2170,98 +2125,28 @@ exit 0
                 Update::Finished(task) => {
                     assert_eq!(task, id.to_string());
                     assert!(saw_writer);
-                    assert_eq!(fs::read(game.join("入口/save/記録"))?, b"late");
+                    assert_eq!(fs::read(game.join("入口/save/slot.sav"))?, b"late");
                     finished = true;
                 }
-                Update::Backup { task, status, .. } => {
+                Update::PlayerSettled { task, result, .. } => {
                     assert_eq!(task, id.to_string());
-                    assert!(finished && !status.failed());
-                    assert_eq!(status.message() == "已关闭自动备份", !automatic);
+                    assert!(finished);
+                    assert_eq!(result, Ok(()));
                     break;
                 }
                 Update::Error(_, why) => panic!("{why}"),
                 _ => {}
             }
         }
-        let list = store.list(&store.lock(id)?)?;
-        match (exit, automatic) {
-            (_, false) => assert_eq!(list, [before]),
-            (ExitFixture::Normal, true) => {
-                assert_eq!(list.len(), 1);
-                assert_eq!(list[0].kind, SnapshotKind::Automatic);
-                assert_eq!(list[0].bytes, 4);
-                assert_ne!(list[0].id, before.id);
-            }
-            (_, true) => {
-                assert_eq!(list.len(), 2);
-                assert!(list.contains(&before));
-                assert!(list
-                    .iter()
-                    .any(|s| s.kind == SnapshotKind::UncertainExit && s.bytes == 4));
-            }
-        }
+        let lock = store.lock_for(id, &roots, None)?;
+        let report = store.player(&lock, &roots)?.prepare(&Default::default())?;
+        assert!(report
+            .binds
+            .iter()
+            .any(|b| fs::read(b.source.join("slot.sav")).ok().as_deref() == Some(b"late")));
         Ok(())
     }
 
-    #[test]
-    fn bubblewrap_propagates_only_the_original_direct_child_status() {
-        let id = |pid| Process {
-            pid,
-            start_ticks: pid.into(),
-        };
-        let (root, child, writer) = (id(1), id(2), id(3));
-        for (last, expected) in [
-            (vec![root, child], true),
-            (vec![root, child, writer], false),
-            (vec![root, writer], false),
-            (vec![writer], false),
-        ] {
-            let mut proof = ExitEvidence::default();
-            proof.observe_with_wrapper(root, &[root, child], Some(child));
-            proof.observe_with_wrapper(root, &last, last.get(1).copied());
-            proof.root_ok = Some(true);
-            proof.observe_with_wrapper(root, &[], None);
-            assert_eq!(proof.reason() == ExitReason::Normal, expected);
-        }
-    }
-    #[test]
-    fn the_successful_wrapper_does_not_vouch_for_a_detached_child() {
-        let root = Process {
-            pid: 4,
-            start_ticks: 10,
-        };
-        let writer = Process {
-            pid: 6,
-            start_ticks: 11,
-        };
-        let mut exit = ExitEvidence::default();
-        exit.observe(root, &[root, writer]);
-        exit.root_ok = Some(true);
-        exit.observe(root, &[writer]);
-        exit.observe(root, &[]);
-        assert_eq!(exit.reason(), ExitReason::Uncertain);
-        let mut unseen = ExitEvidence {
-            root_ok: Some(true),
-            ..Default::default()
-        };
-        unseen.observe(root, &[]);
-        assert_eq!(unseen.reason(), ExitReason::Uncertain);
-        let mut simultaneous = ExitEvidence::default();
-        simultaneous.observe(root, &[root, writer]);
-        simultaneous.root_ok = Some(true);
-        simultaneous.observe(root, &[]);
-        assert_eq!(simultaneous.reason(), ExitReason::Uncertain);
-        let mut normal = ExitEvidence::default();
-        normal.observe(root, &[root, writer]);
-        normal.observe(root, &[root]);
-        normal.root_ok = Some(true);
-        normal.observe(root, &[]);
-        assert_eq!(normal.reason(), ExitReason::Normal);
-        normal.uncertain = true;
-        assert_eq!(normal.reason(), ExitReason::Uncertain);
-        normal.stopped = true;
-        assert_eq!(normal.reason(), ExitReason::Stopped);
-    }
     #[test]
     fn install_responses_never_impersonate_client_window_acknowledgements() {
         let request = SteamOpen {

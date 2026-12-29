@@ -306,7 +306,7 @@ impl Paths {
 pub(super) fn configure(db: &Connection) -> Result<()> {
     migration::configure(db)?;
     crate::playtime::install_schema(db)?;
-    wdeck_archive_ui::install_schema(db)
+    Ok(())
 }
 pub fn now() -> i64 {
     SystemTime::now()
@@ -946,7 +946,6 @@ mod tests {
         let db = Connection::open(&path)?;
         // The v5 startup path before local_playtime existed.
         migration::configure(&db)?;
-        wdeck_archive_ui::install_schema(&db)?;
         let mut r = get(&db, &id)?.unwrap();
         r.favorite = true;
         save(&db, &r)?;
@@ -1094,12 +1093,28 @@ mod tests {
             data: Default::default(),
             bin: Default::default(),
             prefixes: tmp.path().join("prefixes"),
-            saves: Default::default(),
+            saves: tmp.path().join("saves"),
             art: Default::default(),
             runtime: Default::default(),
             platform: Default::default(),
         };
         let old = get(&db, &game.id.to_string())?.unwrap();
+        let store = wdeck_saves::SaveStore::open(&paths.saves)?;
+        fs::write(path.join("bin/save/slot.sav"), b"seed")?;
+        let locate = |r: &Record| -> Result<PathBuf> {
+            let roots = r.roots(&paths);
+            let lock = store.lock_for(r.install.id, &roots, r.install.origin.as_ref())?;
+            let data = store.player(&lock, &roots)?.prepare(&Default::default())?;
+            Ok(data
+                .binds
+                .iter()
+                .find(|b| b.target == r.install.root.join("bin/save"))
+                .context("missing projection")?
+                .source
+                .join("slot.sav"))
+        };
+        let save = locate(&old)?;
+        fs::write(&save, b"progress")?;
         let mut prev = old.install.clone();
         for category in ["RPG", "SIM", "OTHER"] {
             let mut next = prev.clone();
@@ -1120,6 +1135,9 @@ mod tests {
             assert_eq!(persisted.roots(&paths).prefix, old.roots(&paths).prefix);
             assert_eq!(persisted.install.entry, game.entry);
             assert_eq!(persisted.install.root, next.root);
+            assert_eq!(locate(&persisted)?, save);
+            assert_eq!(fs::read(&save)?, b"progress");
+            assert_eq!(fs::read(next.root.join("bin/save/slot.sav"))?, b"seed");
             prev = persisted.install;
         }
         assert_eq!(prev.root, path);

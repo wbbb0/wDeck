@@ -40,9 +40,10 @@ pub use catalogue::{
     SteamInstallState, SteamInstallation, SteamLibrary,
 };
 pub use game::{
-    launch, launch_checked, launch_nested, resolve_runtime, resolve_runtime_choice,
-    runtime_diagnostic, windows_executable, EndDelivery, LaunchSpec, LaunchedGame, Runner,
-    RuntimeCandidate, RuntimeChoice, RuntimeDiagnostic, RuntimeFingerprint, RuntimeProblem,
+    launch, launch_checked, launch_nested, launch_with_saves, resolve_runtime,
+    resolve_runtime_choice, runtime_diagnostic, windows_executable, EndDelivery, LaunchSpec,
+    LaunchedGame, Runner, RuntimeCandidate, RuntimeChoice, RuntimeDiagnostic, RuntimeFingerprint,
+    RuntimeProblem, SaveMount,
 };
 pub use nested::{nested_capabilities, NestedWindows};
 #[cfg(target_os = "linux")]
@@ -84,6 +85,7 @@ pub enum LauncherError {
     PrefixUnavailable,
     InstallBusy,
     ControllerIsolation,
+    SaveIsolation,
     CgroupUnavailable,
     LaunchFailed,
     ProcessUnavailable,
@@ -122,6 +124,7 @@ impl fmt::Display for LauncherError {
                 "The installation's independent Proton prefix is unavailable"
             }
             Self::InstallBusy => "This installation is already using its Proton prefix",
+            Self::SaveIsolation => "The local save directory cannot be isolated safely",
             Self::ControllerIsolation => "The game controller isolation tool is unavailable",
             Self::CgroupUnavailable => "The requested game process scope is unavailable",
             Self::LaunchFailed => "The game launch process could not start",

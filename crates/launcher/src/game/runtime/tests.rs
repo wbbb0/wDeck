@@ -225,7 +225,7 @@ fn x86_proton_launch_uses_the_pinned_containers_and_private_prefix() {
     fs::rename(relocated, entry_path).unwrap();
 
     let original_root = home.path().join("moved-steam");
-    let result = super::super::launch_with(&spec, None, || {
+    let result = super::super::launch_with(&spec, None, &[], || {
         fs::rename(&steam, &original_root).unwrap();
         fs::create_dir(&steam).unwrap();
         fs::rename(original_root.join("steamapps"), steam.join("steamapps")).unwrap();

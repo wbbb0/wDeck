@@ -367,7 +367,7 @@ impl Core {
                         let mut p =
                             Page::new(format!("disk.body.{id}"), "游戏本体").note(&r.install.name);
                         if retained {
-                            p.note = "游戏已卸载，可返回管理备份或重新关联。".into();
+                            p.note = "游戏已卸载，可返回查看存档或重新关联。".into();
                         } else {
                             p.path("root", "安装目录", &r.install.root);
                             if r.steam.is_some() {
@@ -376,7 +376,7 @@ impl Core {
                                         .note("由 Steam 管理安装和卸载"),
                                 );
                             } else if r.install.managed_location() {
-                                p.push(Field::new("saves", "检查存档与备份"));
+                                p.push(Field::new("saves", "存档管理"));
                                 p.push(
                                     Field::new("uninstall", "卸载并保留数据")
                                         .action()
@@ -424,7 +424,7 @@ impl Core {
                 let mut p = Page::new("disk.detached", "未安装").note(if records.is_empty() {
                     "暂无卸载后保留的游戏"
                 } else {
-                    "可查看备份，或在重新导入后手动关联"
+                    "本机存档已保留，或在重新导入后手动关联"
                 });
                 let start = offset(*start, records.len());
                 for r in records.iter().skip(start).take(PAGE) {
@@ -589,10 +589,7 @@ impl Core {
             }
             (Screen::Body(id), "uninstall") => {
                 let r = self.game(&id.to_string())?;
-                Screen::Confirm(Box::new(Intent::Remove(
-                    Box::new(r),
-                    wdeck_archive_ui::policy(&self.db, *id)?,
-                )))
+                Screen::Confirm(Box::new(Intent::Remove(Box::new(r))))
             }
             (Screen::Candidates(id, _), k) => {
                 let (old, _) = self.record_for_disk(*id)?;

@@ -12,18 +12,8 @@ pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Step {
     Root,
-    Repair {
-        draft: Uuid,
-        purpose: Pick,
-    },
-    Transfer {
-        install: Uuid,
-        purpose: Pick,
-    },
-    Archive {
-        view: wdeck_archive_ui::ViewRef,
-        purpose: Pick,
-    },
+    Repair { draft: Uuid, purpose: Pick },
+    Transfer { install: Uuid, purpose: Pick },
     Steam(Pick),
     Network(u64),
 }
@@ -34,7 +24,6 @@ impl Step {
             Self::Root => FilePurpose::Pick(Pick::Root),
             Self::Repair { purpose, .. }
             | Self::Transfer { purpose, .. }
-            | Self::Archive { purpose, .. }
             | Self::Steam(purpose) => FilePurpose::Pick(purpose),
             Self::Network(request) => FilePurpose::Network(request),
         }
@@ -45,7 +34,6 @@ impl Step {
             Self::Root => View::Storage,
             Self::Repair { draft, .. } => View::Repair(*draft),
             Self::Transfer { install, .. } => View::LibraryTransfer(*install),
-            Self::Archive { view, .. } => View::Saves(view.install.to_string()),
             Self::Steam(_) => View::SteamList,
             Self::Network(_) => return None,
         })
@@ -484,9 +472,6 @@ impl Core {
                         .contains_view(owner.role, &View::LibraryTransfer(install))
                     && self.transfers.picker_matches(install, purpose)
             }
-            Step::Archive { view, purpose } => {
-                owner.role == pages::SAVES && self.archives.picker_owner(purpose) == Some(view)
-            }
             Step::Steam(purpose) => {
                 owner.role == crate::steam_list::ROLE
                     && self.pages.contains_view(owner.role, &View::SteamList)
@@ -921,7 +906,6 @@ impl Core {
             Step::Transfer { install, purpose } => {
                 self.transfer_selected(install, purpose, selection)?;
             }
-            Step::Archive { purpose, .. } => self.archive_selection(purpose, selection)?,
             Step::Steam(purpose) => self.steam_list_picked(purpose, selection)?,
             Step::Network(request) => self.network_tab_unavailable(request)?,
         }

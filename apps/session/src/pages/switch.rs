@@ -9,10 +9,10 @@ use crate::workers::SystemAction;
 use std::sync::Arc;
 
 const CHANGED: &str = "应用、会话或版本已变化，请重新核对";
-const CANCELLED: &str = "已中止切换。已发出的停止和备份会继续完成";
+const CANCELLED: &str = "已中止切换。已发出的停止和存档检查会继续完成";
 const REFUSED: &str = "未能核实当前安装、游戏库或常驻组件。下次进入 wDeck 生效";
 const LIMIT: &str = "关闭清单过长，请先手动处理部分应用";
-const WAIT: &str = "请等待正在进行的启动、备份和后台任务完成";
+const WAIT: &str = "请等待正在进行的启动、存档检查和后台任务完成";
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -345,7 +345,7 @@ impl Core {
             || !self.monitor.game_launches.is_empty()
             || !self.move_guards.is_empty()
             || (!closing
-                && (!self.pending_backups.is_empty() || self.control.close_after_focus.is_some()))
+                && (!self.pending_player.is_empty() || self.control.close_after_focus.is_some()))
         {
             return Some(WAIT);
         }

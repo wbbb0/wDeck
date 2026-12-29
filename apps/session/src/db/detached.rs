@@ -88,9 +88,7 @@ pub(crate) fn directory_registration(
 }
 
 const FRESH: &str = "SELECT f.id FROM fresh_managed_imports f
-    WHERE NOT EXISTS(SELECT 1 FROM archive_policy WHERE installation=f.id)
-      AND NOT EXISTS(SELECT 1 FROM archive_backup_status WHERE installation=f.id)
-      AND NOT EXISTS(SELECT 1 FROM wdeck_layout_owners WHERE owner=f.id)
+    WHERE NOT EXISTS(SELECT 1 FROM wdeck_layout_owners WHERE owner=f.id)
       AND NOT EXISTS(SELECT 1 FROM wdeck_layout_choices WHERE owner=f.id)
       AND NOT EXISTS(SELECT 1 FROM library_uninstalls WHERE id=f.id)";
 
@@ -191,7 +189,6 @@ pub(crate) fn reattach(
         params![job, id],
     )?;
     save(&tx, &restored)?;
-    wdeck_archive_ui::revoke_uninstall_review(&tx, detached.install.id)?;
     recheck()?;
     tx.commit()?;
     Ok(restored)

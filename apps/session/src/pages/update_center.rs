@@ -812,7 +812,7 @@ impl Core {
                     || self.tasks.groups.is_empty())
         }) else {
             self.inform(if proposal.action == updater::frontend::Action::Install {
-                "请等待启动、备份或系统任务完成"
+                "请等待启动、存档检查或系统任务完成"
             } else {
                 UPDATE_BUSY
             });

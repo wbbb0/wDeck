@@ -30,7 +30,7 @@ def exercise(home, out, tmp):
                     field("games", "游戏本体", "5 款游戏"),
                     field("other", "其他文件与系统", "含未归类空间"),
                     field("prefix", "Proton 前缀", "Windows 环境与用户数据"),
-                    field("saves", "存档备份", "6 份备份"),
+                    field("saves", "玩家存档", "6 处存档"),
                     field("scope", "切换范围", control="Action", footer={"nav": "x", "emphasis": "Normal"}),
                     field("back", "返回", control="Action", footer={"nav": "b", "emphasis": "Normal"}),
                 ],

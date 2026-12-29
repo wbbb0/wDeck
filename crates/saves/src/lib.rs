@@ -361,6 +361,29 @@ impl SaveStore {
         roots: &SaveRoots,
         origin: Option<&RootIdentity>,
     ) -> Result<InstallGuard> {
+        self.lock_for_root(install, roots, origin, None)
+    }
+
+    /// Hold both installation locks across a reattachment. Transfer the original
+    /// physical lease only after checking the new installation's seed data.
+    pub fn lock_for_attachment(
+        &self,
+        install: Uuid,
+        roots: &SaveRoots,
+        origin: &RootIdentity,
+        replacement: &mut InstallGuard,
+    ) -> Result<InstallGuard> {
+        self.check_guard(replacement)?;
+        self.lock_for_root(install, roots, Some(origin), Some(replacement))
+    }
+
+    fn lock_for_root(
+        &self,
+        install: Uuid,
+        roots: &SaveRoots,
+        origin: Option<&RootIdentity>,
+        replacement: Option<&mut InstallGuard>,
+    ) -> Result<InstallGuard> {
         let mut guard = self.lock(install)?;
         let game = Dir::open(&roots.game)?;
         check_origin(&game, origin)?;
@@ -378,7 +401,15 @@ impl SaveStore {
             }
             Ok((identity, lock))
         };
-        guard.game = Some(lock_dir(&game, &roots.game)?);
+        guard.game = Some(if let Some(candidate) = replacement {
+            candidate.check_game(&game)?;
+            candidate
+                .game
+                .take()
+                .ok_or_else(|| fail(SaveIssue::Busy, "candidate lacks a physical lease"))?
+        } else {
+            lock_dir(&game, &roots.game)?
+        });
         if let Some(path) = &roots.emulator {
             if roots.prefix.is_some() {
                 return Err(fail(

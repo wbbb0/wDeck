@@ -270,7 +270,7 @@ const REASONS: &[&str] = &[
     "seat-inactive",
     "playback-or-unavailable",
     "application-running",
-    "backup-write",
+    "player-check",
     "install",
     "launch",
     "import-write",
@@ -854,7 +854,7 @@ impl Core {
             .with(9, probe.is_some_and(|(_, p)| p.playing));
         let sleep_blocks = Blockers::default()
             .with(10, self.tasks.groups.keys().any(|k| k != "steam"))
-            .with(11, !self.pending_backups.is_empty())
+            .with(11, !self.pending_player.is_empty())
             .with(
                 12,
                 self.monitor.install_pending || self.steam_list.blocks_power(),

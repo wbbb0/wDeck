@@ -968,6 +968,17 @@ fn redirected(prefix: &Dir, selection: &SaveSelection) -> Result<bool> {
 }
 
 impl Player<'_> {
+    /// Validate a retained installation against its prospective root without
+    /// publishing discovered entries or creating any mount points.
+    pub fn preview_attachment(&self, cancel: &Cancellation) -> Result<Report> {
+        // A legacy journal belongs to the previous physical installation.
+        // Never replay its writes into the prospective game directory.
+        crate::restore::require_clean(self.lock)?;
+        let mut state = self.read(cancel)?;
+        self.discover(&mut state, cancel)?;
+        self.report(&state)
+    }
+
     /// A fresh install is eligible for reattachment only when discarding its
     /// mapping would lose neither progress nor an explicit user decision.
     /// The caller must separately check the prefix, emulator and install ID.

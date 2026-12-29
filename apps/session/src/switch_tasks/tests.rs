@@ -30,7 +30,7 @@ fn operation(entries: Vec<Entry>, stage: Stage) -> Operation {
         next_check: Instant::now(),
         completed: vec![],
         exited: HashSet::new(),
-        backups: HashSet::new(),
+        settled_runs: HashSet::new(),
         rejected: None,
     }
 }
@@ -57,7 +57,7 @@ fn local_process_freezer_nested_host_and_stop_offer_must_agree_on_the_run() {
 }
 
 #[test]
-fn stale_stop_and_backup_receipts_cannot_settle_the_current_request() {
+fn stale_stop_and_player_settled_receipts_cannot_settle_the_current_request() {
     use wdeck_launcher::EndDelivery;
     let run = Uuid::new_v4();
     let stale = Uuid::new_v4();
@@ -76,16 +76,16 @@ fn stale_stop_and_backup_receipts_cannot_settle_the_current_request() {
         &Ok(EndDelivery::Partial),
     );
     state.local_exited("game", stale);
-    state.backup("game", stale, false);
-    state.backup("game", run, false);
+    state.player_settled("game", stale, false);
+    state.player_settled("game", run, false);
     let active = state.active.as_ref().unwrap();
     assert!(active.rejected.is_none());
     assert!(active.exited.is_empty());
-    assert!(active.backups.is_empty());
+    assert!(active.settled_runs.is_empty());
 
     state.local_exited("game", run);
-    state.backup("game", run, false);
-    assert!(state.active.as_ref().unwrap().backups.contains(&run));
+    state.player_settled("game", run, false);
+    assert!(state.active.as_ref().unwrap().settled_runs.contains(&run));
 
     state.end_delivery("game", run, deadline, &Ok(EndDelivery::Partial));
     assert_eq!(
@@ -95,7 +95,7 @@ fn stale_stop_and_backup_receipts_cannot_settle_the_current_request() {
 }
 
 #[test]
-fn later_natural_exit_with_failed_backup_revokes_earlier_queued_work() {
+fn later_natural_exit_with_failed_player_settled_revokes_earlier_queued_work() {
     let first = Uuid::new_v4();
     let third = Uuid::new_v4();
     let deadline = Instant::now();
@@ -112,7 +112,7 @@ fn later_natural_exit_with_failed_backup_revokes_earlier_queued_work() {
     };
     let queued = state.active.as_ref().unwrap().permit.clone();
     state.local_exited("c", third);
-    state.backup("c", third, true);
+    state.player_settled("c", third, true);
     assert!(!queued.current());
     state.end_delivery(
         "a",
@@ -122,7 +122,7 @@ fn later_natural_exit_with_failed_backup_revokes_earlier_queued_work() {
     );
     assert_eq!(
         state.active.as_ref().unwrap().rejected,
-        Some("存档备份失败")
+        Some("存档检查失败")
     );
     assert_eq!(state.active.as_ref().unwrap().cursor, 0);
 }

@@ -842,7 +842,7 @@ impl Core {
             && !self.update_conflict()
             && self.control.power_exit.is_none()
             && !self.switching.exclusive()
-            && self.pending_backups.is_empty()
+            && self.pending_player.is_empty()
             && self.launching.is_none()
             && self.monitor.launch_intent.is_none()
             && self.control.leaving.is_none()

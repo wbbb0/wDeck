@@ -270,7 +270,7 @@ impl Core {
         {
             return Ok(());
         }
-        if matches!(r, Role::Files | pages::GAME) {
+        if matches!(r, Role::Files | pages::GAME | pages::SAVES) {
             if let Command::Patch(command) = msg.command {
                 if self.accepts_page_reply(r, generation) {
                     self.patch_command(r, epoch, command)?;

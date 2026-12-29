@@ -201,7 +201,7 @@ impl Core {
             && !self.workflow.reserves_install(&game.install)
             && !self.repairing(install)
             && !self.preparing_game(install)
-            && !self.pending_backups.contains(&id)
+            && !self.pending_player.contains_key(&id)
             && !self.archives.busy_for_repair(install)
             && !self.tasks.present(&id)
             && !self.dispatched.contains(&id)

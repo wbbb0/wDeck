@@ -69,7 +69,7 @@ impl Prepare {
 }
 
 /// Cloned before queueing Start::Game and retained through process tracking
-/// and the exit backup. Expiring a launch card never releases this lease.
+/// and post-exit save discovery. Expiring a launch card never releases this lease.
 pub(crate) struct Ticket {
     build: Box<Build>,
     ready: Arc<ReadyPack>,
@@ -454,7 +454,7 @@ impl Core {
             || self.workflow.reserves_install(g)
             || self.tasks.present(&r.id())
             || self.pending_launch.contains_key(&r.id())
-            || self.pending_backups.contains(&r.id())
+            || self.pending_player.contains_key(&r.id())
             || b.occupied()
         {
             return None;

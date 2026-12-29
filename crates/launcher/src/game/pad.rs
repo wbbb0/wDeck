@@ -12,10 +12,16 @@ pub(super) fn isolate(
     inner: Command,
     node: Option<&Path>,
     input: Option<(&File, &Path)>,
+    hide_input: bool,
+    mounts: Vec<super::projection::Mount>,
 ) -> Result<Command> {
-    let path =
-        executable(Path::new("/usr/bin/bwrap")).map_err(|_| LauncherError::ControllerIsolation)?;
-    Ok(wrap(&path, inner, node, input))
+    let program = Path::new("/usr/bin/bwrap").to_path_buf();
+    #[cfg(test)]
+    let program = std::env::var_os("WDECK_TEST_BWRAP")
+        .map(std::path::PathBuf::from)
+        .unwrap_or(program);
+    let path = executable(&program).map_err(|_| LauncherError::ControllerIsolation)?;
+    Ok(wrap(&path, inner, node, input, hide_input, mounts))
 }
 
 fn wrap(
@@ -23,9 +29,14 @@ fn wrap(
     inner: Command,
     node: Option<&Path>,
     input: Option<(&File, &Path)>,
+    hide_input: bool,
+    mounts: Vec<super::projection::Mount>,
 ) -> Command {
     let mut command = bwrap_command(path, &["--dev-bind", "/", "/"], input);
-    command.args(["--tmpfs", "/dev/input"]);
+    if hide_input {
+        command.args(["--tmpfs", "/dev/input"]);
+    }
+    super::projection::apply(&mut command, mounts);
     if let Some(device) = node {
         command.arg("--dev-bind").arg(device).arg(device);
     }
@@ -101,6 +112,8 @@ mod tests {
             inner,
             Some(Path::new("/dev/input/event99")),
             None,
+            true,
+            vec![],
         );
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),
@@ -126,7 +139,14 @@ mod tests {
         assert!(cmd
             .get_envs()
             .any(|(k, v)| k == "WAYLAND_DISPLAY" && v.is_none()));
-        let empty = wrap(Path::new("/bin/bwrap"), Command::new("/game"), None, None);
+        let empty = wrap(
+            Path::new("/bin/bwrap"),
+            Command::new("/game"),
+            None,
+            None,
+            true,
+            vec![],
+        );
         assert_eq!(
             empty.get_args().collect::<Vec<_>>(),
             [

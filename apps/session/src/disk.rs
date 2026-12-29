@@ -14,7 +14,6 @@ use index::{Report, Resource};
 use std::sync::Arc;
 use transaction::Uninstall;
 use uuid::Uuid;
-use wdeck_archive_ui::Policy;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Part {
@@ -35,7 +34,7 @@ impl Part {
         match self {
             Self::Body => "游戏本体",
             Self::Prefix => "Proton 前缀",
-            Self::Saves => "存档备份",
+            Self::Saves => "玩家存档",
         }
     }
     fn resource(self, id: Uuid) -> String {
@@ -62,7 +61,7 @@ pub(super) enum Screen {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Intent {
-    Remove(Box<Record>, Policy),
+    Remove(Box<Record>),
     Attach(Box<Record>, Box<Record>),
     Retry,
 }
@@ -126,7 +125,7 @@ impl State {
             .iter()
             .any(|(op, _)| op.record.install.id == id)
             || match self.running.as_deref() {
-                Some(Intent::Remove(r, _)) => r.install.id == id,
+                Some(Intent::Remove(r)) => r.install.id == id,
                 Some(Intent::Attach(old, new)) => old.install.id == id || new.install.id == id,
                 _ => false,
             }
@@ -166,7 +165,10 @@ fn resources(
                 return Ok(roots);
             }
             let path = match part {
-                Part::Saves if r.steam.is_none() => paths.saves.join(r.id()).join("snapshots"),
+                Part::Saves if r.steam.is_none() => r
+                    .roots(paths)
+                    .emulator
+                    .unwrap_or_else(|| paths.saves.join(r.id()).join("player")),
                 Part::Prefix if i.runner == Runner::Proton => paths.prefixes.join(r.id()),
                 Part::Body if r.available => {
                     // A single-file reference does not grant inventory of its parent.
@@ -276,26 +278,6 @@ impl Core {
         Ok(db::detached_get(&self.db, id)?.is_some())
     }
 
-    pub(super) fn clear_scope(&self, g: &Record) -> Result<Option<wdeck_archive_ui::Clearance>> {
-        let origin = g
-            .install
-            .origin
-            .as_ref()
-            .context("旧版条目缺少目录标识，请确认文件并重新添加")?;
-        if !g.install.managed_location()
-            && !db::directory_registration(&self.db, g.install.id, origin)?
-        {
-            return Ok(None);
-        }
-        let mut protected = self.workflow.repair_protected_paths(&g.install);
-        protected.sort_unstable();
-        protected.dedup();
-        Ok(Some(wdeck_archive_ui::Clearance {
-            protected,
-            entry: g.install.root.join(g.install.relative_entry()?),
-        }))
-    }
-
     pub(super) fn archive_visible(&self, owner: wdeck_archive_ui::ViewRef) -> bool {
         self.management_install(crate::pages::SAVES) == Some(owner.install)
             && self.pages.archive == Some(owner)
@@ -303,39 +285,9 @@ impl Core {
             && self.pages.view(crate::pages::SAVES) == Some(View::Saves(owner.install.to_string()))
     }
 
-    pub(super) fn archive_selection(
-        &mut self,
-        purpose: Pick,
-        selection: Option<PickedPath>,
-    ) -> Result<()> {
-        let Some(owner) = self.archives.picker_owner(purpose) else {
-            return Ok(());
-        };
-        let ready = selection.is_none()
-            || (self.exchange_ready(&owner.install.to_string())? && self.admit_task());
-        let outputs = self
-            .archives
-            .exchange_picked(purpose, selection.filter(|_| ready));
-        self.save_result(outputs)?;
-        if !ready {
-            self.inform("游戏或文件操作状态已变化，请重新选择");
-        }
-        Ok(())
-    }
-
-    fn exchange_protected(&self, g: &Record) -> Vec<PathBuf> {
-        let mut paths = self.workflow.repair_protected_paths(&g.install);
-        paths.push(g.install.root.clone());
-        paths.push(self.workflow.root().to_path_buf());
-        paths.sort_unstable();
-        paths.dedup();
-        paths
-    }
-
     pub(super) fn archive_binding_matches(&self, id: &str) -> Result<bool> {
-        if let Ok(game) = self.game(id) {
+        Ok(if let Ok(game) = self.game(id) {
             self.archives.binding_matches(
-                &self.db,
                 game.install.id,
                 Some(&game.roots(&self.paths)),
                 game.install.origin.as_ref(),
@@ -343,55 +295,28 @@ impl Core {
             )
         } else {
             self.archives
-                .binding_matches(&self.db, Uuid::parse_str(id)?, None, None, 0)
-        }
+                .binding_matches(Uuid::parse_str(id)?, None, None, 0)
+        })
     }
 
     pub(super) fn archive_write_ready(&self, id: &str) -> bool {
         !self.tasks.present(id)
             && !self.pending_launch.contains_key(id)
             && !self.dispatched.contains(id)
-            && !self.pending_backups.contains(id)
+            && !self.pending_player.contains_key(id)
             && !self.updater.prevent_sleep()
             && !self.workflow.busy()
     }
 
-    pub(super) fn exchange_ready(&self, id: &str) -> Result<bool> {
-        if !self.archive_available(id)?
-            || !self.archive_binding_matches(id)?
-            || !self.archive_write_ready(id)
-        {
-            return Ok(false);
-        }
-        let Ok(game) = self.game(id) else {
-            return Ok(false);
-        };
-        let scope = self.clear_scope(&game)?;
-        Ok(self.archives.exchange_scope_matches(
-            game.install.id,
-            scope.as_ref(),
-            &self.exchange_protected(&game),
-        ))
-    }
-
     pub(super) fn archive_page(&mut self, id: &str) -> Result<Page> {
-        if let Ok(g) = self.game(id) {
-            let clearance = self.clear_scope(&g)?;
-            let page = self.archives.view_with_clearance(
-                &self.db,
-                g.install.id,
-                g.roots(&self.paths),
-                g.install.origin.clone(),
-                clearance,
-                g.install.position_version,
-            )?;
-            let protected = self.exchange_protected(&g);
-            Ok(self
-                .archives
-                .exchange_context(g.install.id, g.install.name, protected)
-                .unwrap_or(page))
-        } else {
-            self.archives.detached_view(&self.db, Uuid::parse_str(id)?)
-        }
+        let ready = self.archive_write_ready(id);
+        let attached = self.game(id).ok().map(|game| {
+            (
+                game.roots(&self.paths),
+                game.install.origin.clone(),
+                game.install.position_version,
+            )
+        });
+        Ok(self.archives.view(Uuid::parse_str(id)?, attached, ready))
     }
 }

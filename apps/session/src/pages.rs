@@ -1856,7 +1856,7 @@ impl Core {
                             !super::library::same_published_root(game, publication)
                                 || self.tasks.present(&game_id)
                                 || self.pending_launch.contains_key(&game_id)
-                                || self.pending_backups.contains(&game_id)
+                                || self.pending_player.contains_key(&game_id)
                                 || self.archives.busy_for_repair(game.install.id)
                                 || self.transfers.blocks(game.install.id)
                                 || self.workflow.editing(&game.install.id)
@@ -1878,7 +1878,7 @@ impl Core {
                         .is_some_and(|r| !r.hidden && r.steam.is_none() && r.install == *original)
                         || self.tasks.present(&game_id)
                         || self.pending_launch.contains_key(&game_id)
-                        || self.pending_backups.contains(&game_id)
+                        || self.pending_player.contains_key(&game_id)
                         || self.archives.busy_for_repair(install_id)
                         || self.repairing(install_id)
                         || self.transfers.blocks(install_id)
@@ -1957,33 +1957,13 @@ impl Core {
                     self.inform("游戏或存档配置已变化，请重新核对");
                     return self.render_page(r);
                 }
-                if key.starts_with("exchange-")
-                    && !matches!(key, "exchange-back" | "exchange-next" | "exchange-previous")
-                    && !self.exchange_ready(id)?
+                if !matches!(key, "cancel" | "back")
+                    && (!self.archive_write_ready(id) || !self.admit_task())
                 {
-                    self.inform("请退出此游戏并完成相关文件操作，再重新核对存档");
-                    return self.render_page(r);
+                    self.inform("请先退出此游戏并完成相关文件操作");
+                    return Ok(());
                 }
-                if matches!(
-                    key,
-                    "change-confirm" | "restore-confirm" | "recover" | "snapshot"
-                ) {
-                    let scope = self
-                        .game(id)
-                        .ok()
-                        .map(|g| self.clear_scope(&g))
-                        .transpose()?
-                        .flatten();
-                    if !self
-                        .archives
-                        .clearance_matches(owner.install, scope.as_ref())
-                        || !self.archive_write_ready(id)
-                    {
-                        self.inform("游戏或文件操作状态已变化，请重新核对");
-                        return self.render_page(r);
-                    }
-                }
-                let outcome = self.archives.edit(&self.db, owner, inner, key, value)?;
+                let outcome = self.archives.edit(owner, inner, key, value)?;
                 self.save_result(outcome)
             }
             View::Device(section) => {

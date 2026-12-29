@@ -429,7 +429,7 @@ impl Core {
                 && !self.transfers.busy()
                 && !self.transfers.blocks(install)
                 && !self.repairing(install)
-                && !self.pending_backups.contains(&id)
+                && !self.pending_player.contains_key(&id)
                 && !self.archives.busy_for_repair(install)
                 && !self.workflow.editing(&install)
                 && !self.workflow.reserves_install(&row.install)

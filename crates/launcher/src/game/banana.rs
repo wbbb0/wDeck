@@ -455,10 +455,11 @@ echo ok
                     .args(command.get_args());
                 command = wrapper;
             }
-            let result = super::super::pad::isolate(command, None, Some((&file, &mount)))
-                .unwrap()
-                .output()
-                .unwrap();
+            let result =
+                super::super::pad::isolate(command, None, Some((&file, &mount)), true, vec![])
+                    .unwrap()
+                    .output()
+                    .unwrap();
             assert!(
                 result.status.success(),
                 "{}",

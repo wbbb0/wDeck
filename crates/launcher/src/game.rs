@@ -19,6 +19,8 @@ const SLR4: &str = "SteamLinuxRuntime_4-arm64";
 
 #[cfg(target_os = "linux")]
 pub mod banana;
+#[cfg(target_os = "linux")]
+mod projection;
 mod runtime;
 pub use runtime::{
     resolve_runtime_choice, runtime_diagnostic, RuntimeCandidate, RuntimeChoice, RuntimeDiagnostic,
@@ -381,7 +383,7 @@ fn tool_installation(manifest: &Manifest) -> Result<(PathBuf, String)> {
 }
 
 pub fn launch(spec: &LaunchSpec) -> Result<LaunchedGame> {
-    launch_with(spec, None, || Ok(()))
+    launch_with(spec, None, &[], || Ok(()))
 }
 
 pub fn launch_nested(
@@ -393,6 +395,7 @@ pub fn launch_nested(
     launch_with(
         spec,
         Some(crate::nested::Nested::probe(graphics, width, height)?),
+        &[],
         || Ok(()),
     )
 }
@@ -406,12 +409,64 @@ pub fn launch_checked(
     height: u32,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<LaunchedGame> {
+    launch_with_saves(spec, graphics, width, height, &[], check)
+}
+
+/// A projection produced by the installation-locked player store.
+pub struct SaveMount<'a> {
+    pub source: &'a Path,
+    pub target: &'a Path,
+    pub directory: bool,
+}
+
+fn validate_mounts(root: &Path, prefix: Option<&Path>, mounts: &[SaveMount<'_>]) -> Result<()> {
+    let mut targets = std::collections::BTreeSet::new();
+    for mount in mounts {
+        let under = |base: &Path| mount.target != base && mount.target.starts_with(base);
+        if !(under(root) || prefix.is_some_and(under))
+            || mount.source.starts_with(root)
+            || prefix.is_some_and(|p| mount.source.starts_with(p))
+            || mount.target.starts_with(mount.source)
+            || !targets.insert(mount.target)
+        {
+            return Err(LauncherError::InvalidInstall);
+        }
+        for path in [mount.source, mount.target] {
+            if !path.is_absolute()
+                || path.canonicalize().ok().as_deref() != Some(path)
+                || !(if mount.directory {
+                    path.is_dir()
+                } else {
+                    path.is_file()
+                })
+            {
+                return Err(LauncherError::InvalidInstall);
+            }
+        }
+    }
+    if targets
+        .iter()
+        .any(|path| path.ancestors().skip(1).any(|p| targets.contains(p)))
+    {
+        return Err(LauncherError::InvalidInstall);
+    }
+    Ok(())
+}
+
+pub fn launch_with_saves(
+    spec: &LaunchSpec,
+    graphics: &wdeck_performance::LaunchGraphics,
+    width: u32,
+    height: u32,
+    mounts: &[SaveMount<'_>],
+    check: impl FnOnce() -> Result<()>,
+) -> Result<LaunchedGame> {
     let nested = if *graphics == Default::default() {
         None
     } else {
         Some(crate::nested::Nested::probe(graphics, width, height)?)
     };
-    launch_with(spec, nested, check)
+    launch_with(spec, nested, mounts, check)
 }
 
 // Pin the file before entering a user namespace. A child inside the input
@@ -443,6 +498,7 @@ fn bwrap_command(path: &Path, mounts: &[&str], input: Option<(&File, &Path)>) ->
 fn launch_with(
     spec: &LaunchSpec,
     nested: Option<crate::nested::Nested>,
+    mounts: &[SaveMount<'_>],
     check: impl FnOnce() -> Result<()>,
 ) -> Result<LaunchedGame> {
     if spec.install_id.is_nil() || !spec.install_root.is_absolute() {
@@ -613,13 +669,21 @@ fn launch_with(
     } else {
         None
     };
+    let pfx = prefix.as_ref().map(|p| p.join("pfx"));
+    #[cfg(not(target_os = "linux"))]
+    if !mounts.is_empty() {
+        return Err(LauncherError::InvalidInstall);
+    }
     #[cfg(target_os = "linux")]
-    let gamepad = if input_wrapper {
-        let pad = pad::LocalPad::create();
+    let gamepad = if input_wrapper || !mounts.is_empty() {
+        let pad = input_wrapper.then(pad::LocalPad::create).flatten();
         command = pad::isolate(
             command,
             pad.as_ref().map(|p| p.device.node()),
             lock.as_ref().zip(input_mount.as_deref()),
+            input_wrapper,
+            projection::plan(spec.install_id, &root, mounts)
+                .map_err(|_| LauncherError::SaveIsolation)?,
         )?;
         pad
     } else {
@@ -670,6 +734,7 @@ fn launch_with(
             return Err(LauncherError::RuntimeChanged);
         }
     }
+    validate_mounts(&root, pfx.as_deref(), mounts).map_err(|_| LauncherError::SaveIsolation)?;
     let mut child = command.spawn().map_err(|_| LauncherError::LaunchFailed)?;
     drop(command);
     #[cfg(target_os = "linux")]
@@ -898,6 +963,117 @@ pub(crate) fn sanitize_environment(command: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn save_mounts_reject_links_wrong_types_and_overlapping_targets() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("game");
+        let dir = root.join("save");
+        let file = dir.join("one.sav");
+        let link = root.join("redirect");
+        let player = tmp.path().join("player");
+        fs::create_dir_all(&dir)?;
+        fs::create_dir(&player)?;
+        fs::write(&file, b"")?;
+        let single = player.join("single");
+        fs::write(&single, b"")?;
+        std::os::unix::fs::symlink(&dir, &link)?;
+        let folder = |target| SaveMount {
+            source: &player,
+            target,
+            directory: true,
+        };
+        let slot = || SaveMount {
+            source: &single,
+            target: &file,
+            directory: false,
+        };
+        validate_mounts(&root, None, &[folder(&dir)]).unwrap();
+        validate_mounts(&root, None, &[slot()]).unwrap();
+        for target in [&file, &root, &link, &player] {
+            assert!(validate_mounts(&root, None, &[folder(target)]).is_err());
+        }
+        assert!(validate_mounts(&root, None, &[slot(), folder(&dir)]).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires /usr/bin/bwrap and enabled unprivileged user namespaces"]
+    fn native_private_saves_survive_relaunch_without_changing_imported_files() -> std::io::Result<()>
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("game");
+        let id = Uuid::new_v4();
+        let player_root = tmp.path().join(id.to_string()).join("player/game");
+        let player = player_root.join("save data");
+        let loose = player_root.join("Save01.dat");
+        let original = root.join("Save01.dat");
+        let dest = root.join("save data");
+        fs::create_dir_all(&dest)?;
+        fs::create_dir_all(&player)?;
+        fs::write(&loose, b"local")?;
+        fs::write(&original, b"seed")?;
+        fs::write(root.join("resource"), b"asset")?;
+        fs::write(root.join("excluded.sav"), b"untouched")?;
+        fs::write(dest.join("slot"), b"seed")?;
+        fs::write(player.join("slot"), b"local")?;
+        let script = root.join("play");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -e
+cd "$(dirname "$0")"
+test "$(cat resource)" = asset
+test "$(cat excluded.sav)" = untouched
+test "$(cat Save01.dat)" = "$1"
+printf '%s' "$2" > save.tmp
+mv save.tmp Save01.dat
+cd "save data"
+test "$(cat slot)" = "$1"
+printf '%s' "$2" > new
+mv new slot
+"#,
+        )?;
+        fs::set_permissions(script, fs::Permissions::from_mode(0o700))?;
+        let mut spec = LaunchSpec {
+            install_id: id,
+            install_root: root,
+            working_dir: None,
+            entry: "play".into(),
+            args: vec![],
+            locale: None,
+            prefix_root: tmp.path().join("prefixes"),
+            runner: Runner::Native,
+            expected_runtime: None,
+            cgroup: None,
+        };
+        for (before, after) in [("local", "play1"), ("play1", "play2")] {
+            spec.args = vec![before.into(), after.into()];
+            let mounts = [
+                SaveMount {
+                    source: &loose,
+                    target: &original,
+                    directory: false,
+                },
+                SaveMount {
+                    source: &player,
+                    target: &dest,
+                    directory: true,
+                },
+            ];
+            let mut child = launch_with(&spec, None, &mounts, || Ok(())).unwrap();
+            assert!(child.wait().unwrap().success());
+            assert_eq!(fs::read_to_string(player.join("slot"))?, after);
+            assert_eq!(fs::read(dest.join("slot"))?, b"seed");
+            assert_eq!(fs::read_to_string(&loose)?, after);
+            assert_eq!(fs::read(&original)?, b"seed");
+            assert_eq!(fs::read(spec.install_root.join("resource"))?, b"asset");
+        }
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

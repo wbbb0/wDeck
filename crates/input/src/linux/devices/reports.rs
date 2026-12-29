@@ -16,6 +16,9 @@ pub(super) struct ReportOrder {
 impl ReportOrder {
     pub fn clear(&mut self) {
         self.pending.clear();
+        if self.pending.capacity() > MAX_PENDING {
+            self.pending = Vec::new();
+        }
         self.begin();
     }
 
@@ -161,5 +164,7 @@ mod tests {
             .pending
             .resize_with(MAX_PENDING + 1, || (t(10), true, key(1)));
         assert!(!order.publish(&mut out));
+        order.clear();
+        assert!(order.pending.is_empty() && order.pending.capacity() <= MAX_PENDING);
     }
 }

@@ -78,6 +78,19 @@ pub fn spawn_simulated() -> io::Result<(InputWorker, Sender<PhysicalEvent>, Rece
     Ok((worker, physical_tx, output_rx))
 }
 
+pub(crate) type Batch = Vec<Result<PhysicalEvent, String>>;
+
+// Retain at most one simulated poll's worth of scratch space between reads.
+// This is a storage limit only. Never shorten a live batch or pending report.
+const RETAINED_EVENTS: usize = 512;
+
+fn release_peak<T>(buffer: &mut Vec<T>) {
+    debug_assert!(buffer.is_empty());
+    if buffer.capacity() > RETAINED_EVENTS {
+        *buffer = Vec::new();
+    }
+}
+
 pub(crate) trait Backend: Send + 'static {
     fn seat_active(&self) -> bool {
         true
@@ -140,7 +153,8 @@ pub(crate) trait Backend: Send + 'static {
     }
     fn retire_reports(&mut self) {}
     fn idle_tracking(&mut self, _enabled: bool) {}
-    fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>>;
+    /// Append to an empty worker-owned batch. Partial reports stay in the backend.
+    fn poll(&mut self, now: Instant, batch: &mut Batch);
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss>;
     fn output(&mut self, event: OutputEvent) -> Result<(), OutputLoss>;
     fn keyboard_output(&mut self, key: Key, pressed: bool) -> Result<(), OutputLoss> {
@@ -180,8 +194,8 @@ struct FakeBackend {
 }
 
 impl Backend for FakeBackend {
-    fn poll(&mut self, _: Instant) -> Vec<Result<PhysicalEvent, String>> {
-        self.physical.try_iter().take(512).map(Ok).collect()
+    fn poll(&mut self, _: Instant, batch: &mut Batch) {
+        batch.extend(self.physical.try_iter().take(512).map(Ok));
     }
     fn prepare(&mut self, _: Target, _: OutputMode) -> Result<(), OutputLoss> {
         Ok(())
@@ -211,6 +225,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
             let mut engine = Engine::default();
             let mut next_command = None;
             let mut mapped_frame = Vec::new();
+            let mut batch = Batch::new();
             let mut next_keyboard_focus_check = Instant::now();
             'input: loop {
                 #[cfg(target_os = "linux")]
@@ -238,7 +253,10 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                 if stop {
                     break;
                 }
-                let batch = backend.poll(now);
+                backend.poll(now, &mut batch);
+                // Draining before seat validation drops even the unread suffix
+                // on revocation, output failure or a mid-report early return.
+                let events = batch.drain(..);
                 // A device edge can arrive during poll. Validate against the
                 // end of this read, never against the preceding wakeup.
                 let now = Instant::now();
@@ -256,7 +274,8 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         output_fault = Some(cleanup);
                     }
                 }
-                let retired: std::collections::BTreeSet<_> = batch
+                let retired: std::collections::BTreeSet<_> = events
+                    .as_slice()
                     .iter()
                     .filter_map(|event| {
                         if let Ok(PhysicalEvent::Disconnect { device }) = event {
@@ -276,7 +295,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                 }
                 engine.tick_timeouts(now);
                 let mut frame_device = None;
-                for event in batch {
+                for event in events {
                     // A large burst can span a login transition. Each mapped
                     // report is atomic, and native reports can emit directly.
                     if matches!(
@@ -364,8 +383,10 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         }
                     }
                 }
+                release_peak(&mut batch);
+                mapped_frame.clear();
+                release_peak(&mut mapped_frame);
                 if refresh_seat(&mut engine, &mut backend, &event_tx, now) {
-                    mapped_frame.clear();
                     continue;
                 }
                 engine.tick_game_output(now);
@@ -784,6 +805,7 @@ fn drain(
             Effect::Output(_) | Effect::KeyboardOutput { .. } => (),
         }
     }
+    release_peak(&mut engine.effects);
     if wrote && result.is_ok() {
         result = backend.flush();
     }
@@ -958,6 +980,65 @@ mod fault_tests {
     use super::*;
 
     #[test]
+    fn reused_batch_discards_revoked_events_and_releases_peak_storage() {
+        struct Polls {
+            round: usize,
+            revoke: bool,
+        }
+        impl Backend for Polls {
+            fn seat_revoked(&mut self, _: Instant) -> bool {
+                std::mem::take(&mut self.revoke)
+            }
+            fn poll(&mut self, _: Instant, batch: &mut Batch) {
+                assert!(batch.is_empty());
+                self.round += 1;
+                match self.round {
+                    1 => {
+                        batch.push(Err("retired".into()));
+                        self.revoke = true;
+                    }
+                    2 => {
+                        assert!(batch.capacity() > 0);
+                        batch.extend((0..=RETAINED_EVENTS).map(|i| Err(i.to_string())));
+                    }
+                    3 => {
+                        assert!(batch.capacity() <= RETAINED_EVENTS);
+                        batch.push(Err("done".into()));
+                    }
+                    _ => (),
+                }
+            }
+            fn prepare(&mut self, _: Target, _: OutputMode) -> Result<(), OutputLoss> {
+                unreachable!()
+            }
+            fn output(&mut self, _: OutputEvent) -> Result<(), OutputLoss> {
+                unreachable!()
+            }
+        }
+        let w = start(Polls {
+            round: 0,
+            revoke: false,
+        })
+        .unwrap();
+        let read = || w.events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(read(), InputEvent::OutputLost { .. }));
+        for message in (0..=RETAINED_EVENTS)
+            .map(|i| i.to_string())
+            .chain(["done".into()])
+        {
+            assert_eq!(
+                read(),
+                InputEvent::Error {
+                    kind: InputErrorKind::Device,
+                    message
+                }
+            );
+        }
+        w.send(InputCommand::Shutdown).unwrap();
+        w.thread.join().unwrap();
+    }
+
+    #[test]
     fn losing_output_discards_queued_shortcuts() {
         let (send, recv) = mpsc::channel();
         let mut engine = Engine::default();
@@ -1123,9 +1204,7 @@ mod fault_tests {
     }
 
     impl Backend for FailingOutput {
-        fn poll(&mut self, _: Instant) -> Vec<Result<PhysicalEvent, String>> {
-            Vec::new()
-        }
+        fn poll(&mut self, _: Instant, _: &mut Batch) {}
 
         fn seat_authorized(&self) -> bool {
             !self.seat_blocked

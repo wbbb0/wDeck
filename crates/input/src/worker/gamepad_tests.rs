@@ -25,13 +25,10 @@ impl NativeLease {
 }
 
 impl Backend for NativeLease {
-    fn poll(&mut self, _: Instant) -> Vec<Result<PhysicalEvent, String>> {
-        self.physical
-            .try_recv()
-            .unwrap_or_default()
-            .into_iter()
-            .map(Ok)
-            .collect()
+    fn poll(&mut self, _: Instant, batch: &mut Batch) {
+        if let Ok(events) = self.physical.try_recv() {
+            batch.extend(events.into_iter().map(Ok));
+        }
     }
 
     fn prepare(&mut self, _: Target, _: OutputMode) -> Result<(), OutputLoss> {

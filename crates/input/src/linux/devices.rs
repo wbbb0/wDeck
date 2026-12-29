@@ -871,17 +871,13 @@ impl Devices {
         Ok(vec![PhysicalEvent::Disconnect { device: id }, snapshot])
     }
 
-    pub fn poll(
-        &mut self,
-        now: Instant,
-        native_xbox: Option<u64>,
-    ) -> Vec<Result<PhysicalEvent, String>> {
-        let mut out = Vec::new();
+    pub fn poll(&mut self, now: Instant, native_xbox: Option<u64>, out: &mut worker::Batch) {
+        debug_assert!(out.is_empty());
         let mut recovered = Vec::new();
         if self.next_scan.is_none_or(|next| now >= next) {
             self.next_scan = Some(now + SCAN_INTERVAL);
             if !self.selectors.is_empty() {
-                self.scan(&mut out);
+                self.scan(out);
             }
         }
         self.order.begin();
@@ -954,7 +950,7 @@ impl Devices {
                         return true;
                     }
                 }
-                return resynchronize(device, path, &mut self.generation, &mut out);
+                return resynchronize(device, path, &mut self.generation, out);
             }
             if let Some(kind) = managed {
                 let xbox = kind == "xb360";
@@ -982,7 +978,7 @@ impl Devices {
                             }));
                             true
                         }
-                        Err(_) => resynchronize(device, path, &mut self.generation, &mut out),
+                        Err(_) => resynchronize(device, path, &mut self.generation, out),
                     };
                 }
                 for event in self.raw_events.drain(..) {
@@ -1094,7 +1090,7 @@ impl Devices {
                     device: device.info.id,
                 }));
             }
-            return out;
+            return;
         }
         if overrun {
             // A recovered native report contains levels only. A simultaneous
@@ -1121,7 +1117,7 @@ impl Devices {
                 )
             });
         }
-        if lost || !self.order.publish(&mut out) {
+        if lost || !self.order.publish(out) {
             self.order.clear();
             // Discard both halves together. Reopening reads levels, with all
             // held controls blocked. No raw HAT can escape ahead of its Fn.
@@ -1135,12 +1131,11 @@ impl Devices {
                 false
             });
             self.next_scan = None;
-            return out;
+            return;
         }
         // A simultaneous shortcut on the paired keyboard must suspend the pad
         // before any level is forwarded. NativeControl still checks the route.
         out.extend(recovered.into_iter().map(Ok));
-        out
     }
 
     fn scan(&mut self, out: &mut Vec<Result<PhysicalEvent, String>>) {
@@ -1386,6 +1381,34 @@ pub(super) fn default_axis(axis: Axis) -> u16 {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
+
+    #[test]
+    fn repeated_axis_reports_reuse_the_warmed_output_batch() {
+        let mut devices = Devices::new(Vec::new());
+        let mut out = worker::Batch::new();
+        let now = Instant::now();
+        for raw in 1..=32 {
+            let capacity = out.capacity();
+            devices.order.pending.push((
+                SystemTime::UNIX_EPOCH,
+                true,
+                PhysicalEvent::Axis {
+                    device: 1,
+                    axis: Axis::LeftX,
+                    raw,
+                    normalized: raw as f32 / 32767.,
+                },
+            ));
+            devices.poll(now, None, &mut out);
+            assert!(
+                matches!(out.as_slice(),[Ok(PhysicalEvent::Axis {raw:value,..})] if *value == raw)
+            );
+            if raw > 1 {
+                assert_eq!(out.capacity(), capacity);
+            }
+            out.clear();
+        }
+    }
 
     #[test]
     fn native_snapshot_restores_levels_without_synthesizing_shortcut_edges() {

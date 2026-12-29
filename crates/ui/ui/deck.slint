@@ -198,6 +198,9 @@ export component Deck inherits Window {
     in property <bool> dropdown;
     in property <bool> dropdown-in-dialog;
     in property <SheetData> dropdown-data;
+    private property <int> dropdown-hover:-1;
+    private property <bool> mode-picker:data.style=="appearance" && dropdown && !dropdown-in-dialog;
+    changed dropdown=>{root.dropdown-hover=-1;}
     in property <string> measure-title;
     in property <string> measure-body;
     in property <float> measure-width;
@@ -696,6 +699,9 @@ export component Deck inherits Window {
             x:parent.split ? root.category-width*Palette.u : 0px;
             width:parent.width - self.x - (root.show-detail ? root.detail-width*Palette.u : 0px);
             y:0px;height:parent.height;data:root.data;
+            preview-mode:root.mode-picker
+                ? root.dropdown-data.lines[max(0,root.dropdown-hover>=0 ? root.dropdown-hover
+                    : root.dropdown-data.focus - root.dropdown-data.offset)].id : "";
             hit(key)=>{root.action(key);}
             click(id)=>{root.click(id);} menu(id)=>{root.context(id);} amount(id,n)=>{root.amount(id,n);}
             outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
@@ -857,6 +863,8 @@ export component Deck inherits Window {
         }
         Sheet {
             dropdown:true;modal:true;data:root.dropdown-data;
+            preview-options:root.mode-picker;
+            preview-hover<=>root.dropdown-hover;
             interactive:root.active && !root.motion-busy;
             width:min(parent.width - 20*Palette.u,clamp(root.cell-pitch - root.source-sheet.gap*Palette.u,260*Palette.u,385*Palette.u));
             height:min(root.dropdown-h,root.dropdown-data.extent)*Palette.u;

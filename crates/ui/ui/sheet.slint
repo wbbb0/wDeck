@@ -1,6 +1,7 @@
 import { EditorTabs } from "editor-tabs.slint";
 import { SourceRail, SearchHeading, MetadataValue, ArtworkCard, PreviewGame, PreviewValue } from "metadata.slint";
-import {Curves, Palette,Label,Glyph,Line,SheetData,HintTone,Hint,ButtonPrompt,MeterFill} from "theme.slint";
+import {Palette,Label,Glyph,Line,SheetData,HintTone,Hint,ButtonPrompt,Toggle,RangeTrack} from "theme.slint";
+import {ThemePreview} from "theme-preview.slint";
 
 import {FocusRing} from "focus.slint";
 import {ScrollViewport, ScrollSurface, ScrollInput} from "scroll.slint";
@@ -53,17 +54,6 @@ component FeedEntry inherits Rectangle {
         tap=>{if !root.expanded {root.click(root.data.id);}}
         pan(phase,dy)=>{root.pan(phase,dy);}
         wheel(dx,dy)=>{root.wheel(dy);}
-    }
-}
-
-component Toggle inherits Rectangle {
-    in property <bool> checked;
-    width:42*Palette.u; height:23*Palette.u; border-radius:self.height/2;
-    background: checked ? Palette.accent : Palette.low;
-    Rectangle { x:root.checked ? root.width - self.width - 3*Palette.u : 3*Palette.u; y:3*Palette.u;
-        width:parent.height - 6*Palette.u;height:self.width;border-radius:self.width/2;
-        background:root.checked ? Palette.on-accent : Palette.paper;
-        animate x {duration:Palette.fast;easing:Curves.navigation;}
     }
 }
 
@@ -125,12 +115,15 @@ component ItemRow inherits Rectangle {
     in property <bool> dialog;
     in property <bool> tile;
     in property <bool> tile-color;
+    in property <bool> tracks-preview;
+    in property <bool> previewed;
+    callback hover(bool);
     in property <bool> marked;
     in property <bool> capacity-row;
     in property <bool> interactive;
     in property <int> input-context;
     in property <string> scroll-surface:"sheet";
-    in property <bool> highlighted: marked || selected || area.has-hover;
+    in property <bool> highlighted: marked || selected || (tracks-preview ? previewed : area.has-hover);
     in property <bool> image: data.pix.width > 0;
     in property <bool> icon: data.icon!="" || image;
     private property <bool> keycap: data.columns >= 5 && data.kind=="action" && !icon && data.note=="";
@@ -181,11 +174,21 @@ component ItemRow inherits Rectangle {
             width:parent.width; height:parent.height; font-size:(root.compact ? 11 : 12.5)*Palette.u; }
     }
     if root.tile-color : Rectangle {
-        Rectangle { width:30*Palette.u;height:self.width;border-radius:self.width/2; x:(parent.width - self.width)/2;
-            y:parent.height/2 - 30*Palette.u; background:Palette.accents[root.data.shade];
-            Label { text:root.data.on ? "✓" : "";color:Palette.on-accent;horizontal-alignment:center; font-weight:850; font-size:17*Palette.u; }
+        private property <length> size:clamp(parent.height - 35*Palette.u,24*Palette.u,34*Palette.u);
+        opacity:root.data.disabled ? 0.52 : 1;
+        swatch:=Rectangle {
+            x:(parent.width - self.width)/2;y:(parent.height - self.height - 22*Palette.u)/2;
+            width:parent.size;height:self.width;border-radius:self.width/2;
+            background:Palette.colors(root.data.shade,Palette.light).accent;
+            if root.data.on : Label {
+                text:"✓";color:Palette.on-accent;horizontal-alignment:center;font-weight:850;font-size:17*Palette.u;
+            }
         }
-        Label { text:root.data.title; horizontal-alignment:center;y:parent.height/2 + 3*Palette.u;height:27*Palette.u; }
+        Label {
+            text:root.data.title;horizontal-alignment:center;
+            y:swatch.y + swatch.height + 2*Palette.u;height:20*Palette.u;
+            font-size:13*Palette.u;font-weight:root.data.on ? 750 : 550;
+        }
     }
     private property <bool> forward:data.kind=="link" && !tile && (capacity-row || data.value=="");
     private property <bool> pickable:data.kind=="pick" || data.kind=="check";
@@ -205,19 +208,15 @@ component ItemRow inherits Rectangle {
         width:17*Palette.u;kind:root.data.kind=="menu" ? "more" : root.data.kind=="choice" ? "down" : "forward";ink:trailing.color;
     }
     if data.kind=="toggle" : Toggle {checked:root.data.on;x:parent.width - root.margin - self.width;y:(parent.height - self.height)/2;}
-    if meter : Rectangle {
-        x:root.margin;y:parent.height - 13*Palette.u;width:root.width - 2*self.x;height:4*Palette.u;
-        background:Palette.line;border-radius:self.height/2;
-        MeterFill {
-            width:parent.width;height:parent.height;border-radius:parent.border-radius;
-            fraction:root.fraction;indeterminate:root.indeterminate;moving:root.interactive;
-            ink:root.hot && !root.indeterminate ? Palette.on-accent : Palette.accent;
-        }
-        if root.data.kind=="range" : Rectangle {x:parent.width*root.fraction - self.width/2; y:(parent.height - self.height)/2;
-            width:13*Palette.u; height:self.width;border-radius:self.width/2; background:root.hot ? Palette.on-accent : Palette.accent;}
+    if meter : RangeTrack {
+        x:root.margin;y:parent.height - 13*Palette.u;width:root.width - 2*self.x;
+        fraction:root.fraction;indeterminate:root.indeterminate;moving:root.interactive;
+        ink:root.hot && !root.indeterminate ? Palette.on-accent : Palette.accent;
+        thumb:root.data.kind=="range";
     }
     area:=ScrollSurface {
         enabled:root.interactive;
+        changed has-hover=>{if root.tracks-preview {root.hover(self.has-hover);}}
         width:parent.width - (root.pickable ? 60*Palette.u : 0px);height:parent.height;
         // A live range already binds the press to its input epoch and target
         // through range-token. Its own readback can advance the page revision.
@@ -404,7 +403,7 @@ export component Sheet inherits Rectangle {
     in property <string> scroll-surface:"sheet";
     private property <bool> control-center:data.style=="controlcenter";
     in property <bool> modal: data.style=="dialog" || data.style=="menu" || data.style=="confirm";
-    in property <bool> tile: data.style=="tiles" || data.style=="appearance";
+    in property <bool> tile: data.style=="tiles";
     in property <bool> reader: data.style=="reader";
     in property <bool> feed: data.style=="feed";
     in property <float> notice-progress:1;
@@ -434,6 +433,17 @@ export component Sheet inherits Rectangle {
         return (removed - added)*(1 - root.reveal)*Palette.u;
     }
     in property <bool> appearance: data.style=="appearance";
+    in property <string> preview-mode;
+    in property <bool> preview-options;
+    in-out property <int> preview-hover:-1;
+    // A stationary pointer must not shadow a new focus or a recycled row.
+    private property <float> preview-scroll:appearance ? data.scroll : 0;
+    changed preview-scroll=>{root.preview-hover=-1;}
+    changed position=>{root.preview-hover=-1;}
+    changed interactive=>{root.preview-hover=-1;}
+    changed input-context=>{root.preview-hover=-1;}
+    private property <Line> candidate:preview-hover>=0 && preview-hover<data.lines.length
+        ? data.lines[preview-hover] : target;
     in property <bool> steps: data.steps.length>0;
     callback pan(string,float);
     property <bool> has-art: (data.image.width>0 || data.logo.width>0) && !compact && !modal;
@@ -499,6 +509,16 @@ export component Sheet inherits Rectangle {
             pan(phase,dy)=>{root.pan(phase,dy);}wheel(amount)=>{root.wheel(amount);}
             click(id)=>{root.click(id);}details(id)=>{root.details(id);}
         }
+        if root.appearance && (root.data.inset>0 || root.data.fixed>0) : ThemePreview {
+            x:root.pad;y:root.data.head*Palette.u;
+            width:root.data.inset>0 ? root.data.inset*Palette.u - 2*root.gap : parent.width - 2*self.x;
+            height:root.data.inset>0 ? min(viewport.height,root.extent) - self.y - root.gap - 4*Palette.u
+                : root.data.fixed*Palette.u - self.y;
+            tint:root.interactive && (root.pointing || root.preview-hover>=0)
+                && root.candidate.kind=="color" && !root.candidate.disabled
+                ? root.candidate.shade : Palette.tint;
+            light:root.preview-mode=="" ? Palette.light : root.preview-mode=="light";
+        }
         viewport:=Rectangle {
             x:root.data.rail.length>0 ? root.data.inset*Palette.u : 0px;
             y:(root.data.capacity.header + root.data.fixed)*Palette.u;width:parent.width - self.x;
@@ -547,7 +567,7 @@ export component Sheet inherits Rectangle {
                     }
                     list:=Rectangle {
                         x:root.data.capacity.visible ? (root.data.capacity.map-width + root.data.capacity.gutter)*Palette.u
-                            : root.data.preview.visible ? root.data.inset*Palette.u
+                            : root.data.preview.visible || root.appearance ? root.data.inset*Palette.u
                             : root.has-art ? canvas.width*0.31 + 24*Palette.u : 0px;
                         y:0px;width:parent.width - self.x;height:parent.height;
                         if root.data.mouse-width>0 : Rectangle {
@@ -649,6 +669,12 @@ export component Sheet inherits Rectangle {
                                 data:entry; selected:root.focus-active && i + root.data.offset==root.data.focus;
                                 adjusting:self.selected && root.data.editing;
                                 tile:root.tile;tile-color:root.appearance && entry.kind=="color";
+                                tracks-preview:root.preview-options || self.tile-color;
+                                previewed:root.interactive && root.preview-hover==i;
+                                hover(inside)=>{
+                                    if inside && root.interactive && !entry.disabled {root.preview-hover=i;}
+                                    else if root.preview-hover==i {root.preview-hover=-1;}
+                                }
                                 compact:root.compact; dialog:root.modal || root.compact;
                                 capacity-row:root.data.capacity.visible;
                                 marked:root.data.marked==entry.id;scroll-surface:root.scroll-surface;

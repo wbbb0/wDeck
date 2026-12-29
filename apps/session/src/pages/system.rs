@@ -183,6 +183,28 @@ fn power_label(key: &str) -> &'static str {
         _ => "取消",
     }
 }
+
+pub(super) fn theme_page(theme: &Theme) -> Page {
+    let mut page = Page::new("appearance", "主题")
+        .style(Style::Appearance)
+        .fields([Field::new("preview", "外观预览").readonly()])
+        .primary_fields(&["preview"]);
+    let selected = Theme::display_accent(theme.accent);
+    for (n, label) in Theme::ACCENTS.iter().enumerate() {
+        let mut swatch = Field::new(format!("tint:{n}"), *label);
+        swatch.control = Control::Color(n as u8);
+        if selected == n as u8 {
+            swatch.value = "selected".into();
+        }
+        page.push(swatch);
+    }
+    page.push(Field::new("mode", "外观").choice_with_values(
+        [("dark", "深色"), ("light", "浅色")],
+        usize::from(theme.light),
+    ));
+    page
+}
+
 impl Core {
     // Device categories are populated only from their own scoped reply.
     // Instant previews never need to enumerate hardware or mint permissions.
@@ -339,26 +361,6 @@ impl Core {
         }
     }
 
-    pub(super) fn theme_page(&self) -> Page {
-        let mut p = Page::new("appearance", "主题").style(Style::Appearance);
-        let selected = Theme::display_accent(self.theme.accent);
-        for (n, label) in Theme::ACCENTS.iter().enumerate() {
-            let mut f = Field::new(format!("tint:{n}"), *label);
-            f.control = Control::Color(n as u8);
-            if selected == n as u8 {
-                f.value = "selected".into();
-            }
-            p.push(f);
-        }
-        for (light, label) in [(false, "深色"), (true, "浅色")] {
-            p.push(
-                Field::new(if light { "light" } else { "dark" }, label)
-                    .value(if self.theme.light == light { "✓" } else { "" })
-                    .action(),
-            );
-        }
-        p
-    }
     pub(super) fn storage_page(&self) -> Result<Page> {
         let root = db::library_root(&self.db, &self.paths)?;
         let mut page = Page::new("storage", "游戏库管理").fields([
@@ -645,10 +647,8 @@ impl Core {
             }
             Setting::AutoKeyboard => self.set_keyboard_preference(control.setting.key(), value),
             Setting::DebugDark => self.debug_dark_field(value),
-            Setting::Light if !on => self.set_appearance("dark", value),
-            Setting::Quiet | Setting::Reduced | Setting::Light => {
-                self.set_appearance(control.setting.key(), value)
-            }
+            Setting::Light => self.set_appearance("mode", if on { "light" } else { "dark" }),
+            Setting::Quiet | Setting::Reduced => self.set_appearance(control.setting.key(), value),
             Setting::Wifi | Setting::Bluetooth if !on => {
                 let adapter = self.control.snapshot.bluetooth_switch.clone();
                 self.push(role, View::QuickDisconnect { control, adapter })
@@ -895,8 +895,7 @@ impl Core {
                 self.send_input(Input::SetDoubleClick(on))?;
             }
             (View::System(SettingsCategory::Appearance), "quiet" | "reduced")
-            | (View::Theme, "light" | "dark") => return self.set_appearance(key, &value),
-            (View::Theme, tint) if tint.starts_with("tint:") => {
+            | (View::Theme, _) => {
                 return self.set_appearance(key, &value);
             }
             (View::Storage, "root") => {
@@ -1017,7 +1016,13 @@ impl Core {
         match key {
             "quiet" => theme.quiet = value.parse()?,
             "reduced" => theme.reduced = value.parse()?,
-            "light" | "dark" => theme.light = key == "light",
+            "mode" => {
+                theme.light = match value {
+                    "dark" => false,
+                    "light" => true,
+                    _ => anyhow::bail!("无效的外观模式"),
+                };
+            }
             _ if key.starts_with("tint:") => {
                 let id = key[5..].parse::<u8>()?;
                 anyhow::ensure!((id as usize) < Theme::ACCENTS.len(), "无效的主题色");
@@ -1052,6 +1057,9 @@ impl Core {
     }
 
     pub(crate) fn apply_theme(&mut self, theme: Theme) -> Result<()> {
+        if self.theme == theme {
+            return Ok(());
+        }
         db::set(&self.db, "theme", &theme)?;
         self.theme = theme;
         self.ui.broadcast(Event::Theme(self.theme.clone()));
@@ -1149,6 +1157,117 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_grants_only_the_displayed_swatches_and_stable_mode_values() {
+        let mut pages = Pages::default();
+        pages.stacks.insert(SETTINGS, vec![View::Theme]);
+        for accent in (0..16).chain([16, u8::MAX]) {
+            for light in [false, true] {
+                let theme = Theme {
+                    accent,
+                    light,
+                    ..Theme::default()
+                };
+                let page = pages.grant(SETTINGS, View::Theme, theme_page(&theme));
+                let rev = page.revision;
+                let accepts = |key, value| pages.authorize(SETTINGS, rev, key, value).is_some();
+                assert_eq!(page.style, Style::Appearance);
+                assert_eq!(page.primary_fields, ["preview"]);
+                assert_eq!(page.fields.len(), 18);
+                assert_eq!(page.fields[0].key, "preview");
+                assert_eq!(page.fields[0].control, Control::Read);
+                let shown = if accent < 16 { accent } else { 0 };
+                for id in 0..16 {
+                    let swatch = &page.fields[1 + usize::from(id)];
+                    assert_eq!(swatch.key, format!("tint:{id}"));
+                    assert_eq!(swatch.control, Control::Color(id));
+                    assert_eq!(swatch.value == "selected", shown == id);
+                    assert!(accepts(&swatch.key, ""));
+                }
+                let mode = page.fields.last().unwrap();
+                assert_eq!(mode.key, "mode");
+                assert_eq!(mode.choice_index("dark"), Some(0));
+                assert_eq!(mode.choice_index("light"), Some(1));
+                assert!(
+                    matches!(mode.control, Control::Choice { index, .. } if index == usize::from(light))
+                );
+                assert!(accepts("mode", "dark") && accepts("mode", "light"));
+                for (key, value) in [
+                    ("preview", ""),
+                    ("light", ""),
+                    ("dark", ""),
+                    ("quiet", "true"),
+                    ("reduced", "false"),
+                    ("quick.light", "true"),
+                    ("tint:16", ""),
+                    ("tint:255", ""),
+                    ("tint:01", ""),
+                    ("tint:0", "1"),
+                    ("mode", "1"),
+                    ("mode", ""),
+                ] {
+                    assert!(!accepts(key, value));
+                }
+                assert!(pages.authorize(SETTINGS, rev - 1, "tint:1", "").is_none());
+                assert!(pages.authorize(Role::Shell, rev, "mode", "dark").is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn sidebar_actor_theme_writes_once_and_preserves_unrelated_preferences() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+        let mut expected = Theme {
+            quiet: true,
+            reduced: true,
+            accent: u8::MAX,
+            light: false,
+        };
+        core.apply_theme(expected.clone())?;
+        let writes = core.db.total_changes();
+        core.navigate_settings(View::Theme, SettingsMove::Open)?;
+        let revision = |core: &Core| core.pages.permits[&SETTINGS].wire.revision;
+        let apply = |core: &mut Core, key: &str, value: &str| {
+            core.field(SETTINGS, revision(core), key, value.into())
+        };
+        let old = revision(&core);
+        apply(&mut core, "mode", "dark")?;
+        assert_eq!(core.db.total_changes(), writes);
+        assert_eq!(revision(&core), old);
+        apply(&mut core, "mode", "light")?;
+        expected.light = true;
+        assert_eq!(db::theme(&core.db)?, expected);
+        assert_eq!(
+            core.quick_page().field("quick.light").unwrap().control,
+            Control::Toggle(true)
+        );
+        core.field(SETTINGS, old, "tint:1", String::new())?;
+        assert_eq!(core.db.total_changes(), writes + 1);
+        apply(&mut core, "tint:15", "")?;
+        expected.accent = 15;
+        let selected = revision(&core);
+        apply(&mut core, "tint:15", "")?;
+        assert_eq!(revision(&core), selected);
+        assert_eq!(core.db.total_changes(), writes + 2);
+        assert_eq!(db::theme(&core.db)?, expected);
+        let card = QuickControl::for_key("quick.light").unwrap();
+        core.quick_action(Role::Shell, card, "false")?;
+        expected.light = false;
+        assert_eq!(db::theme(&core.db)?, expected);
+        let page = &core.pages.permits[&SETTINGS].wire;
+        assert!(matches!(
+            page.field("mode").unwrap().control,
+            Control::Choice { index: 0, .. }
+        ));
+        assert_eq!(page.field("tint:15").unwrap().value, "selected");
+        Ok(())
+    }
 
     #[test]
     fn developer_test_actions_need_no_hardware_or_quick_control() {

@@ -1329,7 +1329,7 @@ impl Core {
             View::Updates(s) => self.update_page(s),
             View::Activity(id) => self.activity_page(id),
             View::BackgroundExit(id, exit) => self.background_page(id, exit),
-            View::Theme => self.theme_page(),
+            View::Theme => system::theme_page(&self.theme),
             View::Hud => hud::settings_page(&self.control.hud),
             View::HudEditor => hud::editor_page(
                 &self.control.hud,

@@ -161,7 +161,22 @@ pub struct Theme {
 impl Theme {
     // Positions are persisted IDs. Append new choices without renumbering old ones.
     pub const ACCENTS: &[&str] = &[
-        "青柠", "薄荷", "天蓝", "蓝色", "紫色", "玫红", "珊瑚", "琥珀",
+        "青柠",
+        "薄荷",
+        "天蓝",
+        "蓝色",
+        "紫色",
+        "玫红",
+        "珊瑚",
+        "琥珀",
+        "柚橙",
+        "樱桃",
+        "孔雀青",
+        "鸢尾",
+        "鼠尾草",
+        "雾蓝",
+        "藕粉",
+        "麦芽",
     ];
 
     /// Older releases display the default but keep the saved ID across rollbacks.

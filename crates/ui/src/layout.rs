@@ -8,6 +8,8 @@ const CONTROL_CARD_HEIGHT: f32 = 60.;
 // At Deck's 960 × 536 reference size the header, hints, tabs, note and
 // second primary row leave 250 logical pixels for the plot and buttons.
 const COMPACT_PLOT: f32 = 246.;
+const PRIMARY_MIN_WIDTH: f32 = 830.;
+const PRIMARY_SHARE: f32 = 0.59;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Sources {
@@ -46,6 +48,7 @@ pub(crate) struct Metrics {
     grid: bool,
     control_center: bool,
     pinned_card: bool,
+    pub theme_preview: bool,
     document: bool,
     pub notice_body_height: f32,
     binding_width: f32,
@@ -59,7 +62,7 @@ impl Metrics {
         self.sources.map_or(0, |s| s.first_result)
     }
     fn fixed_fields(self) -> usize {
-        self.rail_len() + usize::from(self.pinned_card)
+        self.rail_len() + usize::from(self.pinned_card || self.theme_preview)
     }
     pub fn source(self) -> Option<usize> {
         self.sources.map(|s| s.current)
@@ -75,7 +78,7 @@ impl Metrics {
             _ if binding::is_picker(&p.id) => (42., 6., 36.),
             _ if p.capacity.is_some() => (48., 7., 32.),
             Style::Tiles => (116., 16., 39.),
-            Style::Appearance => (76., 16., 39.),
+            Style::Appearance => (64., 10., (width * 0.036).clamp(16., 36.)),
             Style::ControlCenter => (CONTROL_CARD_HEIGHT, 9., 12.),
             Style::Feed => (86., 8., 12.),
             Style::Reader => (46., 8., 18.),
@@ -138,6 +141,11 @@ impl Metrics {
             56.
         };
         let pinned_card = p.style == Style::ControlDetail && !p.fields.is_empty();
+        let theme_preview = p.style == Style::Appearance
+            && p.primary_fields.len() == 1
+            && p.fields
+                .first()
+                .is_some_and(|f| matches!(f.control, Control::Read));
         let fixed = if pinned_card {
             pad + CONTROL_CARD_HEIGHT
         } else {
@@ -165,6 +173,7 @@ impl Metrics {
             grid,
             control_center: p.style == Style::ControlCenter,
             pinned_card,
+            theme_preview,
             document: p.style == Style::Reader,
             notice_body_height: 0.,
             binding_width: if binding::is_picker(&p.id) {
@@ -172,13 +181,26 @@ impl Metrics {
             } else {
                 0.
             },
-            primary: p.primary_fields.len(),
+            primary: p.primary_fields.len() - usize::from(theme_preview),
             available,
             split: 0.,
             curve_height: 350.,
         }
     }
     pub fn measure_primary(&mut self, page: &Page, view: f32) {
+        if self.theme_preview {
+            // A read-only primary pane is outside the scrolling focus chain.
+            // Keep it visible above the controls when the columns stack.
+            if self.available >= PRIMARY_MIN_WIDTH && view <= self.available * 0.85 {
+                self.inset = self.primary_width() + 2. * self.gap;
+            } else {
+                self.fixed = (view * 0.42).clamp(190., 444.).min((view - 90.).max(0.));
+            }
+            let rows = page.fields.len().saturating_sub(2).div_ceil(self.columns) + 1;
+            self.height =
+                ((view - self.fixed - self.head - 4.) / rows as f32 - self.gap).clamp(60., 82.);
+            return;
+        }
         if self.primary == 0 {
             return;
         }
@@ -198,14 +220,17 @@ impl Metrics {
         self.curve_height = free.clamp(COMPACT_PLOT, 560.);
         // Bound the sticky projection. Large or short forms retain normal
         // single-column virtualization.
-        if self.available >= 830.
+        if self.available >= PRIMARY_MIN_WIDTH
             && self.fixed_fields() == 0
             && page.fields.len() <= 64
             && self.primary < page.fields.len()
             && free >= if chart { COMPACT_PLOT } else { 0. }
         {
-            self.split = (self.available - 2. * self.gap) * 0.59;
+            self.split = self.primary_width();
         }
+    }
+    fn primary_width(self) -> f32 {
+        (self.available - 2. * self.gap) * PRIMARY_SHARE
     }
     pub fn column(self, i: usize) -> (f32, f32) {
         if self.split == 0. {
@@ -283,9 +308,9 @@ impl Flow {
             } else if metrics.control_center {
                 i > 0 && f.span < 2 && p.fields[i - 1].span < 2
             } else if p.style == Style::Appearance {
-                i > 0
+                i > metrics.fixed_fields()
                     && matches!(f.control, Control::Color(_))
-                        == matches!(p.fields[i - 1].control, Control::Color(_))
+                    && matches!(p.fields[i - 1].control, Control::Color(_))
             } else {
                 metrics.grid || f.inline
             };
@@ -457,7 +482,7 @@ impl Flow {
         };
         let col = index - row.fields.start;
         let next = match nav {
-            Nav::Lt => return self.notice_target(0),
+            Nav::Lt => return self.notice_target(usize::from(self.metrics.theme_preview)),
             Nav::Left if col > 0 => return index - 1,
             Nav::Right if index + 1 < row.fields.end => return index + 1,
             Nav::Up => i.saturating_sub(1),
@@ -943,29 +968,6 @@ mod tests {
             flow.reveal(0, &mut offset, 460.);
             assert!(flow.reading());
             assert_eq!(flow.scroll, 0.);
-        }
-    }
-    #[test]
-    fn appearance_modes_share_the_last_row_and_follow_the_swatch_centers() {
-        let mut page = Page::new("appearance", "主题").style(Style::Appearance);
-        for i in 0..8 {
-            let mut swatch = Field::new(format!("tint:{i}"), "");
-            swatch.control = Control::Color(i);
-            page.push(swatch);
-        }
-        page.push(Field::new("dark", "深色").action());
-        page.push(Field::new("light", "浅色").action());
-        for width in [410., 1280.] {
-            let mut flow = Flow::default();
-            flow.build(&page, Metrics::new(&page, width, false, true));
-            assert_eq!(flow.rows.len(), 3);
-            assert_eq!(flow.rows[2].fields, 8..10);
-            for column in 0..4 {
-                assert_eq!(flow.target(4 + column, Nav::Down), 8 + column / 2);
-            }
-            assert_eq!(flow.target(8, Nav::Right), 9);
-            assert_eq!(flow.target(9, Nav::Up), 6);
-            assert_eq!(flow.target(8, Nav::Down), 8);
         }
     }
 

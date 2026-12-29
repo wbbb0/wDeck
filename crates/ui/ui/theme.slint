@@ -1,24 +1,76 @@
+struct Accent {
+    light: color,
+    dark: color,
+    ink: color,
+    edge: color,
+}
+
+export struct ThemeColors {
+    accent: color, accent-ink: color, accent-edge: color, pick: color,
+    bg: color, paper: color, raised: color, line: color,
+    ink: color, subtle: color, low: color,
+}
+
 export global Palette {
     in-out property <bool> light;
     in-out property <bool> reduced;
     in-out property <int> tint;
-    // Fills, small text and thin outlines have different contrast needs.
-    out property <[color]> accents: light ? [#a4e82c,#22deb1,#35c6ff,#6395ff,#b38aff,#ff76b9,#ff806b,#ffba28] : [#c2f46d,#60e4b2,#62d5ff,#91adff,#c49fff,#ffa7d2,#ff9789,#ffcc62];
-    out property <color> accent: accents[tint];
-    out property <color> accent-ink: light ? [#4d7200,#007452,#006ba0,#1e56db,#7633d5,#b6196c,#c32d1c,#9a5700][tint] : accent;
-    out property <color> accent-edge: light ? [#629300,#00916b,#008ac6,#437bff,#965cff,#ec4089,#ec4530,#bf7600][tint] : accent;
+
+    // The row index is the persisted tint ID. A preview never changes that ID.
+    private property <[Accent]> swatches: [
+        { light: #a4e82c, dark: #c2f46d, ink: #4d7200, edge: #629300 },
+        { light: #22deb1, dark: #60e4b2, ink: #007452, edge: #00916b },
+        { light: #35c6ff, dark: #62d5ff, ink: #006ba0, edge: #008ac6 },
+        { light: #6395ff, dark: #91adff, ink: #1e56db, edge: #4077fa },
+        { light: #b38aff, dark: #c49fff, ink: #7633d5, edge: #965cff },
+        { light: #ff76b9, dark: #ffa7d2, ink: #b6196c, edge: #e53b86 },
+        { light: #ff806b, dark: #ff9789, ink: #c32d1c, edge: #ec4530 },
+        { light: #ffba28, dark: #ffcc62, ink: #9a5700, edge: #bf7600 },
+        { light: #ff9239, dark: #ffaa62, ink: #914000, edge: #b85208 },
+        { light: #ff6481, dark: #ff7896, ink: #ad163b, edge: #d2294e },
+        { light: #0fc5bd, dark: #4bd6d1, ink: #00645f, edge: #007d78 },
+        { light: #8680ff, dark: #948fff, ink: #5536b3, edge: #7159d3 },
+        { light: #9bc49a, dark: #acd5b1, ink: #385f3c, edge: #4f7952 },
+        { light: #90b4cd, dark: #a1c6dd, ink: #335875, edge: #496f8c },
+        { light: #d8a7b9, dark: #e4bac7, ink: #803f59, edge: #a55c77 },
+        { light: #dab57d, dark: #e0c292, ink: #6a4b20, edge: #88602b },
+    ];
+
+    public pure function colors(id: int, bright: bool) -> ThemeColors {
+        let swatch = self.swatches[id >= 0 && id < self.swatches.length ? id : 0];
+        let fill = bright ? swatch.light : swatch.dark;
+        let surface = bright ? #ffffff : #151515;
+        return {
+            accent: fill,
+            accent-ink: bright ? swatch.ink : fill,
+            accent-edge: bright ? swatch.edge : fill,
+            pick: fill.mix(surface, 10%),
+            bg: bright ? #f7f7f7 : #000000,
+            paper: surface,
+            raised: bright ? #ededed : #252525,
+            line: bright ? #dcdcdc : #363636,
+            ink: bright ? #111111 : #f8f8f8,
+            subtle: bright ? #525252 : #bcbcbc,
+            low: bright ? #6b6b6b : #909090,
+        };
+    }
+
+    private property <ThemeColors> current: self.colors(tint, light);
+    out property <color> accent: current.accent;
+    out property <color> accent-ink: current.accent-ink;
+    out property <color> accent-edge: current.accent-edge;
     out property <color> warning: light ? #875000 : #ffd279;
     out property <color> danger: light ? #b01f27 : #ff938a;
     out property <color> on-accent: #090909;
     out property <color> on-alert: light ? #ffffff : #090909;
-    out property <color> bg: light ? #f7f7f7 : #000000;
-    out property <color> paper: light ? white : #151515;
-    out property <color> raised: light ? #ededed : #252525;
-    out property <color> line: light ? #dcdcdc : #363636;
-    out property <color> ink: light ? #111111 : #f8f8f8;
-    out property <color> subtle: light ? #525252 : #bcbcbc;
-    out property <color> low: light ? #747474 : #8f8f8f;
-    out property <color> pick: accent.mix(paper, 10%);
+    out property <color> bg: current.bg;
+    out property <color> paper: current.paper;
+    out property <color> raised: current.raised;
+    out property <color> line: current.line;
+    out property <color> ink: current.ink;
+    out property <color> subtle: current.subtle;
+    out property <color> low: current.low;
+    out property <color> pick: current.pick;
     out property <duration> fast: reduced ? 0ms : 125ms;
     out property <duration> smooth: reduced ? 0ms : 220ms;
     in-out property <length> u: 1px;
@@ -134,6 +186,37 @@ export component MeterFill inherits Rectangle {
             border-radius:self.height/2;
             background:root.ink.with-alpha(!root.moving || Palette.reduced || part==parent.active-part ? 0.88 : 0.3);
         }
+    }
+}
+
+export component Toggle inherits Rectangle {
+    in property <bool> checked;
+    in property <color> fill: Palette.accent;
+    width:42*Palette.u; height:23*Palette.u; border-radius:self.height/2;
+    background: checked ? fill : Palette.low;
+    Rectangle { x:root.checked ? root.width - self.width - 3*Palette.u : 3*Palette.u; y:3*Palette.u;
+        width:parent.height - 6*Palette.u;height:self.width;border-radius:self.width/2;
+        background:root.checked ? Palette.on-accent : Palette.paper;
+        animate x {duration:Palette.fast;easing:Curves.navigation;}
+    }
+}
+
+export component RangeTrack inherits Rectangle {
+    in property <bool> moving;
+    in property <bool> indeterminate;
+    in property <bool> thumb;
+    in property <float> fraction;
+    in property <color> ink: Palette.accent;
+    height:4*Palette.u;
+    background:Palette.line;border-radius:self.height/2;
+    MeterFill {
+        width:parent.width;height:parent.height;border-radius:parent.border-radius;
+        fraction:root.fraction;indeterminate:root.indeterminate;moving:root.moving;
+        ink:root.ink;
+    }
+    if thumb : Rectangle {
+        x:parent.width*root.fraction - self.width/2; y:(parent.height - self.height)/2;
+        width:13*Palette.u; height:self.width;border-radius:self.width/2; background:root.ink;
     }
 }
 

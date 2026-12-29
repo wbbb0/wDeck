@@ -324,6 +324,27 @@ def motion():
     stop()
     print("Home, Files, switcher focus, LT underlay, cancelled resume, Previous and pointer passed")
 
+def appearance(settings):
+    with sqlite3.connect(home / ".local/share/wdeck/library.sqlite") as db:
+        def saved():
+            return json.loads(db.execute("SELECT value FROM preferences WHERE name='theme'").fetchone()[0])
+
+        original = saved()
+        key("Right", "Down", "Down")  # New swatch 9 in the third row.
+        assert saved() == original
+        key("Return")
+        selected = dict(original, accent=9)
+        assert saved() == selected
+        key("Return", "Down", "Down", "Return", "Down")
+        assert saved() == selected
+        key("Escape")
+        assert saved() == selected
+        key("Return", "Down", "Return")
+        assert saved() == dict(selected, light=True)
+        assert clients("系统设置") == [settings]
+    print("Theme focus, confirmation, cancelled appearance choice and live switch passed")
+
+
 def control_layout():
     # Return from the theme page to Appearance, then open the dual-column catalog.
     key("Escape", "Down", "Down", "Return")
@@ -522,7 +543,7 @@ def execute():
     key("Down", "Down", "Down", "Down", "Down", "Down", "Return", "Down", "Down", "Down")
     shared_quiet(settings)
     key("Up", "Up", "Up", "Return");snap("05-theme")
-    key("Right", "Return", "Down", "Down", "Right", "Return");snap("06-light")
+    appearance(settings);snap("06-light")
     control_layout()
     key("Escape","Escape")
     assert switch("主页", "ctrl+alt+h") == origin
@@ -566,7 +587,8 @@ def execute():
     db=sqlite3.connect(home/".local/share/wdeck/library.sqlite")
     assert db.execute("pragma integrity_check").fetchone()==("ok",)
     assert second < active_drafts() and len(active_drafts())==3
-    assert json.loads(db.execute("select value from preferences where name='theme'").fetchone()[0])["light"]
+    theme = json.loads(db.execute("select value from preferences where name='theme'").fetchone()[0])
+    assert theme["light"] and theme["accent"] == 9
     stop()
 with tempfile.TemporaryDirectory(prefix="wd-home-") as d, (out/"smoke.log").open("w") as log:
     home=Path(d)

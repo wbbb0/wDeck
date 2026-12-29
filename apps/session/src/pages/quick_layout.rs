@@ -298,9 +298,10 @@ mod tests {
         }
         apply(&mut core, "theme", "")?;
         let page = &core.pages.permits[&SETTINGS].wire;
-        for key in ["light", "dark"] {
-            assert!(page.accepts(page.revision, key, ""));
+        for value in ["light", "dark"] {
+            assert!(page.accepts(page.revision, "mode", value));
         }
+        assert!(page.accepts(page.revision, "tint:15", ""));
         core.navigate_settings(View::System(SettingsCategory::Network), SettingsMove::Open)?;
         let page = &core.pages.permits[&SETTINGS].wire;
         for key in ["wifi", "bluetooth"] {

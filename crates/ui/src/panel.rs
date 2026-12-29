@@ -11,6 +11,9 @@ use wdeck_protocol::{Control, Emphasis, Field, Nav, Page, Style};
 
 const DOUBLE_PRESS: Duration = Duration::from_millis(450);
 
+#[cfg(test)]
+mod appearance;
+
 pub(crate) enum Pane {
     Main,
     Detail,
@@ -343,7 +346,12 @@ impl Panel {
                 page.fields[i].disabled = true;
             }
         }
-        if !page.valid_layout() {
+        if !page.valid_layout()
+            || page.style == Style::Appearance
+                && !page.fields.iter().any(|f| {
+                    f.footer.is_none() && !f.disabled && matches!(f.control, Control::Color(_))
+                })
+        {
             eprintln!("wdeck-ui: invalid field layout");
             page.primary_fields.clear();
             page.fields.clear();
@@ -440,6 +448,15 @@ impl Panel {
         }
         let (width, compact, hide_title) = self.viewport.unwrap_or((960., false, false));
         let mut metrics = Metrics::new(&page, width, compact, hide_title);
+        if metrics.theme_preview && self.index == 0 {
+            self.index = page
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| matches!(f.control, Control::Color(_)) && !f.disabled)
+                .min_by_key(|(_, f)| f.value != "selected")
+                .map_or(0, |(i, _)| i);
+        }
         if same && page.style == Style::Feed && self.page.notice_expanded == page.notice_expanded {
             metrics.notice_body_height = self.flow.metrics.notice_body_height;
         }
@@ -564,7 +581,7 @@ impl Panel {
     }
     pub fn locate(&mut self, key: &str) -> bool {
         if let Some(i) = self.page.fields.iter().position(|f| f.key == key) {
-            if self.flow.notice_header(i) {
+            if self.flow.notice_header(i) || i == 0 && self.flow.metrics.theme_preview {
                 return false;
             }
             self.flow.follow_row(i);
@@ -746,13 +763,9 @@ impl Panel {
                 !p.note.is_empty(),
             )
         });
-        let view = height
-            - footer
-            - button_height
-            - capacity.header
-            - capacity.note_height
-            - metrics.fixed;
-        metrics.measure_primary(p, view);
+        let content = height - footer - button_height - capacity.header - capacity.note_height;
+        metrics.measure_primary(p, content - metrics.fixed);
+        let view = content - metrics.fixed;
         if self.flow.metrics != metrics {
             let anchor = self.flow.row_y(self.index).map(|y| y - self.flow.scroll);
             self.flow.build(p, metrics);

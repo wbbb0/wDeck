@@ -65,6 +65,7 @@ fn stalled_focus_is_bounded_and_a_late_reply_cannot_authorize_input() {
 pub(super) enum At {
     Grabbed,
     Press,
+    ConfirmedPress,
     BeforeUngrab,
     BeforeFlush,
     Release,
@@ -72,8 +73,15 @@ pub(super) enum At {
     RescueUngrab,
 }
 thread_local! { static PAUSE:Cell<Option<At>>=const { Cell::new(None) }; }
+thread_local! { static REVOKE_ON_RELEASE:Cell<Option<std::path::PathBuf>>=const { Cell::new(None) }; }
 
 pub(super) fn pause(c: &RustConnection, at: At) {
+    if at == At::Release {
+        if let Some(path) = REVOKE_ON_RELEASE.take() {
+            c.flush().unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+    }
     if PAUSE.get() == Some(at) {
         PAUSE.set(None);
         c.flush().unwrap();
@@ -127,7 +135,7 @@ fn interrupted_grab_chord_drag_release_and_flush_are_fenced() {
     let mut output = Output::new(Some(display));
     for at in [
         At::Grabbed,
-        At::Press,
+        At::ConfirmedPress,
         At::BeforeUngrab,
         At::BeforeFlush,
         At::Release,
@@ -139,7 +147,7 @@ fn interrupted_grab_chord_drag_release_and_flush_are_fenced() {
             .unwrap();
         let x = output.x11.as_ref().unwrap();
         let codes = [x.keys[&Key::Control], x.keys[&Key::A]];
-        if at != At::Press {
+        if at != At::ConfirmedPress {
             press(&mut output);
             c = check_levels(c, codes, true);
         }
@@ -148,7 +156,7 @@ fn interrupted_grab_chord_drag_release_and_flush_are_fenced() {
         PAUSE.set(Some(at));
         if at != At::Fence {
             let event = match at {
-                At::Press => OutputEvent::Button(CHORD[0], true),
+                At::ConfirmedPress => OutputEvent::Button(CHORD[0], true),
                 At::Release => OutputEvent::Button(CHORD[2], false),
                 _ => OutputEvent::Move(1, 0),
             };
@@ -610,4 +618,135 @@ fn shutdown_preempts_queued_reconnects() {
     }
     other.ungrab_server().unwrap().check().unwrap();
     worker.thread.join().unwrap();
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn broken_stream_before_first_press_cannot_claim_another_clients_code() {
+    let (_server, display) = crate::tests::x11::start();
+    let (other, window) = focused(&display);
+    let mut output = Output::new(Some(display));
+    output
+        .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+        .unwrap();
+    output.write(OutputEvent::Button(CHORD[1], true)).unwrap();
+    output.flush().unwrap();
+    output.begin_batch();
+    let x = output.x11.as_mut().unwrap();
+    let kind = xproto::KEY_PRESS_EVENT;
+    let (code, ours) = (x.keys[&Key::Control], x.keys[&Key::A]);
+    deadline::interrupt(&x.socket);
+    assert!(x.button(kind, code, true, &mut || true).is_err());
+    assert!(!recovery::down(&other, window, kind, code).unwrap());
+    other
+        .xtest_fake_input(kind, code, 0, 0, 0, 0, 0)
+        .unwrap()
+        .check()
+        .unwrap();
+    let result = output.fence();
+    assert!(
+        recovery::down(&other, window, kind, code).unwrap(),
+        "foreign press released"
+    );
+    assert!(!recovery::down(&other, window, kind, ours).unwrap());
+    assert!(result.is_err());
+    assert_eq!(output.unresolved, Some(BTreeSet::from([(kind, code)])));
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn flushed_first_press_without_confirmation_fails_closed() {
+    let (_server, display) = crate::tests::x11::start();
+    let (other, window) = focused(&display);
+    let mut output = Output::new(Some(display));
+    output
+        .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+        .unwrap();
+    let code = output.x11.as_ref().unwrap().keys[&Key::Control];
+    let kind = xproto::KEY_PRESS_EVENT;
+    output.begin_batch();
+    let start = Instant::now();
+    PAUSE.set(Some(At::Press));
+    output.write(OutputEvent::Button(CHORD[0], true)).unwrap();
+    assert!(matches!(output.flush(), Err(OutputLoss::Backend(_))));
+    assert_eq!(PAUSE.get(), None);
+    assert_eq!(output.fence(), Err(UNRELEASED.into()));
+    assert!(start.elapsed() < Duration::from_millis(400));
+    assert_eq!(output.unresolved, Some(BTreeSet::from([(kind, code)])));
+    assert!(recovery::down(&other, window, kind, code).unwrap());
+    output.begin_batch();
+    assert!(output
+        .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+        .is_err());
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn last_xtest_reply_cannot_authorize_mapped_delivery_after_revoke() {
+    use crate::worker::Backend;
+    let (_server, display) = crate::tests::x11::start();
+    let (other, window) = focused(&display);
+    let (root, mut backend) = with_seat(display, window);
+    let code = backend.output.x11.as_ref().unwrap().keys[&Key::Control];
+    backend.output(OutputEvent::Button(CHORD[0], true)).unwrap();
+    backend.flush().unwrap();
+    REVOKE_ON_RELEASE.set(Some(root.path().join("controller-seat")));
+    backend
+        .output(OutputEvent::Button(CHORD[0], false))
+        .unwrap();
+    let result = backend.flush();
+    assert!(REVOKE_ON_RELEASE.take().is_none());
+    assert!(!recovery::down(&other, window, xproto::KEY_PRESS_EVENT, code).unwrap());
+    assert_eq!(result, Err(OutputLoss::SeatUnavailable));
+    assert!(backend.seat_revoked(Instant::now()));
+    backend.fence().unwrap();
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn seat_revoked_while_verifying_focus_cancels_delivery() {
+    use crate::{tests::gestures::*, worker::Backend};
+    let (_server, display) = crate::tests::x11::start();
+    let (other, window) = focused(&display);
+    let (root, mut backend) = with_seat(display, window);
+    let now = Instant::now();
+    let mut engine = handheld(now, Target::Game { window }, Preset::desktop());
+    engine.keys = SystemKeys::PocketDs;
+    quick(&mut engine, true, 0, now, now);
+    timed(&mut engine, 2, Button::Extra, true, now);
+    quick(&mut engine, false, 1000, now, now);
+    let routed = |phase| InputEvent::Routed {
+        generation: 1,
+        owner: InputOwner {
+            layer: InputLayer::Foreground,
+            instance: 1,
+        },
+        action: RoutedAction::Navigation(Navigation::Confirm),
+        phase,
+        pressed_at: None,
+    };
+    engine.event(InputEvent::System {
+        generation: 1,
+        action: SystemAction::Mute,
+    });
+    engine.event(routed(InputPhase::Release));
+    engine.event(InputEvent::BottomIdle);
+    let (tx, rx) = std::sync::mpsc::channel();
+    other.grab_server().unwrap().check().unwrap();
+    let path = root.path().join("controller-seat");
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(35));
+        std::fs::remove_file(path).unwrap();
+        other.ungrab_server().unwrap().check().unwrap();
+        other
+    });
+    backend.begin_output_batch();
+    let result = crate::worker::drain(&mut engine, &mut backend, &tx);
+    let _other = other.join().unwrap();
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [routed(InputPhase::Cancel), InputEvent::BottomIdle]
+    );
+    assert_eq!(result, Err(OutputLoss::SeatUnavailable));
+    assert!(backend.seat_revoked(Instant::now()));
 }

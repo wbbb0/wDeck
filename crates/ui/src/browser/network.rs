@@ -19,6 +19,7 @@ pub(super) struct Network {
     omitted: usize,
     page: usize,
     snapshot: u64,
+    layout: u64,
     restore: Option<String>,
     filter: String,
     pending: Option<(u64, NetworkQuery)>,
@@ -61,9 +62,25 @@ fn identity(ep: &Endpoint) -> &str {
     }
 }
 impl Network {
+    pub(super) fn target(&self) -> (u64, u64) {
+        (self.layout, self.snapshot)
+    }
+
     fn items(&self) -> &[NetworkSummary] {
         self.catalog.as_deref().unwrap_or_default()
     }
+    pub(super) fn same_connections(&self, next: &[NetworkSummary], pinned_only: bool) -> bool {
+        let shown = |item: &&NetworkSummary| !pinned_only || item.info.pinned;
+        self.items()
+            .iter()
+            .filter(shown)
+            .map(|item| (&item.info.key, item.info.revision))
+            .eq(next
+                .iter()
+                .filter(shown)
+                .map(|item| (&item.info.key, item.info.revision)))
+    }
+
     fn find(&self, id: &str) -> Option<&NetworkSummary> {
         self.items().iter().find(|i| i.info.key == id)
     }
@@ -109,8 +126,16 @@ impl Network {
         (!std::mem::replace(&mut self.login_cancelling, true))
             .then_some(NetworkCommand::Cancel(*serial))
     }
+    pub(super) fn pending_query(&self, serial: u64) -> Option<&NetworkQuery> {
+        self.pending
+            .as_ref()
+            .filter(|(id, _)| *id == serial)
+            .map(|(_, query)| query)
+    }
+
     fn take_reply(&mut self, serial: u64) -> Option<NetworkQuery> {
-        let (_, query) = self.pending.take_if(|(pending, _)| *pending == serial)?;
+        self.pending_query(serial)?;
+        let (_, query) = self.pending.take()?;
         self.login_cancelling = false;
         Some(query)
     }
@@ -350,6 +375,22 @@ impl Network {
             page.note = "正在保存连接…".into();
         }
         page.error = self.error.clone();
+        // Numeric entry keys are indices into a snapshot. The same index
+        // can now name another object, even with an unchanged row count.
+        if !self.panel.keeps_scroll_layout(&page)
+            || self
+                .panel
+                .page
+                .fields
+                .iter()
+                .zip(&page.fields)
+                .any(|(old, new)| {
+                    old.key.starts_with("entry.")
+                        && (old.label != new.label || old.icon != new.icon)
+                })
+        {
+            self.layout = self.layout.wrapping_add(1);
+        }
         if self.panel.page.id == page.id {
             self.panel.replace(page)
         } else {
@@ -618,7 +659,11 @@ impl Network {
         self.rebuild(picker);
         if let Some(focus) = self.restore.take().or(previous) {
             if let Some(i) = self.entries.iter().position(|entry| entry.name == focus) {
-                self.panel.locate(&format!("entry.{i}"));
+                // Panel::replace already retained the anchor for an unchanged row.
+                let key = format!("entry.{i}");
+                if self.panel.field().is_none_or(|f| f.key != key) {
+                    self.panel.locate(&key);
+                }
             }
         }
         if self.panel.field().is_none() {
@@ -630,6 +675,12 @@ impl Network {
             NetworkEvent::Catalog(items) => {
                 if self.catalog.as_ref() == Some(items) {
                     return;
+                }
+                if self.active
+                    && self.panel.page.id == "connections"
+                    && !self.same_connections(items, false)
+                {
+                    self.layout = self.layout.wrapping_add(1);
                 }
                 self.catalog = Some(items.clone());
                 if !self.active {
@@ -1339,6 +1390,31 @@ fn fixture_entries(count: usize) -> Vec<RemoteItem> {
 }
 
 #[test]
+fn identical_remote_rows_keep_motion_but_not_the_old_selection_grant() {
+    let mut tab = Browser::default();
+    tab.net.active = true;
+    let path = RemotePath::default();
+    let mut rows = fixture_entries(60);
+    tab.net.listed(7, path.clone(), &rows, 0, false);
+    assert!(tab.net.panel.locate("entry.6"));
+    tab.net.panel.restore_anchor(23.5);
+    let first = tab.target();
+    let anchor = tab.net.panel.anchor();
+    assert_eq!(anchor, Some(23.5));
+    tab.net.listed(8, path.clone(), &rows, 0, false);
+    assert_ne!(first, tab.target());
+    assert!(first.keeps_scroll(tab.target()));
+    assert_eq!(anchor, tab.net.panel.anchor());
+    rows[0].name = "another".into();
+    tab.net.listed(9, path.clone(), &rows, 0, false);
+    assert!(!first.keeps_scroll(tab.target()));
+    let changed = tab.target();
+    rows[0].directory = true;
+    tab.net.listed(10, path, &rows, 0, false);
+    assert!(!changed.keeps_scroll(tab.target()));
+}
+
+#[test]
 fn directory_matching_preserves_entry_indices_on_page_turn_and_query_change() {
     let mut browser = Network::default();
     let path = RemotePath::default();
@@ -1388,7 +1464,10 @@ fn login_cancel_preserves_the_pending_reply_until_the_matching_serial() {
         browser.rebuild(true);
         assert_eq!(browser.panel.page.note, "正在取消登录…");
         assert!(browser.request_login_cancel().is_none());
+        assert!(browser.pending_query(8).is_none());
+        assert!(browser.pending_query(9).is_some());
         assert!(browser.take_reply(8).is_none());
+        assert!(browser.pending_query(9).is_some());
         assert!(browser.login_cancelling);
         assert!(matches!(
             browser.take_reply(9),

@@ -102,14 +102,12 @@ impl Network {
         serial: u64,
         result: &Result<Vec<DiscoveredHost>, NetworkError>,
     ) -> bool {
+        if !matches!(self.pending_query(serial), Some(NetworkQuery::Discover)) {
+            return false;
+        }
         let Some(AddPage { hosts, .. }) = self.add.as_mut() else {
             return false;
         };
-        if !self.pending.as_ref().is_some_and(|(pending, query)| {
-            *pending == serial && matches!(query, NetworkQuery::Discover)
-        }) {
-            return false;
-        }
         self.pending = None;
         match result {
             Ok(items) => hosts.clone_from(items),

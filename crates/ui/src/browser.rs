@@ -17,9 +17,26 @@ struct Bookmark {
     offset: usize,
 }
 
+/// A list can retain its geometry when a fresh snapshot replaces the
+/// selection authority. Never carry a tap or footer command across that grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Target {
+    browser: u64,
+    network: bool,
+    layout: u64,
+    grant: u64,
+}
+
+impl Target {
+    pub(crate) fn keeps_scroll(self, next: Self) -> bool {
+        self.browser == next.browser && self.network == next.network && self.layout == next.layout
+    }
+}
+
 #[derive(Default)]
 pub struct Browser {
     net: network::Network,
+    layout: u64,
     pub path: PathBuf,
     pub entries: Vec<Item>,
     patch_rows: Vec<usize>,
@@ -51,19 +68,43 @@ pub enum Operation {
     None,
 }
 impl Browser {
+    pub(crate) fn target(&self) -> Target {
+        let (layout, grant) = if self.net.active {
+            self.net.target()
+        } else {
+            (self.layout, self.serial)
+        };
+        Target {
+            browser: self.id,
+            network: self.net.active,
+            layout,
+            grant,
+        }
+    }
+
     pub fn network_event(&mut self, c: &mut Context, event: &NetworkEvent, visible: bool) {
         if !matches!(self.picker, None | Some(Pick::Source)) {
             return;
         }
         self.net.browser = self.id;
-        let changed = matches!(event, NetworkEvent::Catalog(items) if self.net.catalog.as_ref() != Some(items));
-        self.net.receive(c, event, self.picker.is_some(), visible);
-        if changed && self.path.as_os_str().is_empty() {
-            let cursor = self.panel.field().map(|f| f.key.clone());
-            self.rebuild();
-            if let Some(key) = cursor {
-                self.panel.locate(&key);
+        let locations = match event {
+            NetworkEvent::Catalog(items)
+                if self.path.as_os_str().is_empty()
+                    && self.filter.is_empty()
+                    && self.net.catalog.as_ref() != Some(items) =>
+            {
+                Some(self.net.same_connections(items, true))
             }
+            _ => None,
+        };
+        self.net.receive(c, event, self.picker.is_some(), visible);
+        if let Some(same_connections) = locations {
+            // A connectivity update need not reset the location panel's flow.
+            let page = self.listing_page();
+            if !same_connections || !self.panel.keeps_scroll_layout(&page) {
+                self.layout = self.layout.wrapping_add(1);
+            }
+            self.panel.replace(page);
         }
     }
     pub fn network_selection(&self, browser: u64, serial: u64) -> bool {
@@ -249,16 +290,13 @@ impl Browser {
         })
     }
     pub fn receive(&mut self, result: Listing) {
-        if !self.loading || self.serial != result.serial || self.id != result.browser {
+        if !self.listing_matches(&result) {
             return;
         }
         if !result.error.is_empty() {
             self.loading = false;
             self.error = result.error;
             self.rebuild();
-            return;
-        }
-        if result.path != self.path {
             return;
         }
         self.loading = false;
@@ -297,9 +335,15 @@ impl Browser {
             }
         }
     }
+    fn listing_matches(&self, result: &Listing) -> bool {
+        self.loading
+            && self.browser_ref() == (result.browser, result.serial)
+            && (!result.error.is_empty() || result.path == self.path)
+    }
+
     pub fn waiting_for(&self, result: &Listing) -> bool {
-        self.id == result.browser
-            && (self.inspecting(result.serial) || self.loading && self.serial == result.serial)
+        (self.id == result.browser && self.inspecting(result.serial))
+            || self.listing_matches(result)
     }
     fn inspecting(&self, serial: u64) -> bool {
         self.inspection
@@ -332,7 +376,12 @@ impl Browser {
             return false;
         }
         let (_, path) = self.inspection.take().unwrap();
-        if !visible || c.local.is_some() || self.selected().is_none_or(|item| item.path != path) {
+        if !visible
+            || self.net.active
+            || c.picker_active()
+            || c.panel().is_some()
+            || self.selected().is_none_or(|item| item.path != path)
+        {
             return true;
         }
         if !result.error.is_empty() {
@@ -404,6 +453,11 @@ impl Browser {
         c.send(self.request(self.snapshot, start, None));
     }
     fn rebuild(&mut self) {
+        self.layout = self.layout.wrapping_add(1);
+        self.panel = Panel::new(self.listing_page());
+    }
+
+    fn listing_page(&self) -> Page {
         let title = match self.picker {
             Some(Pick::Source) => "选择游戏文件或文件夹",
             Some(Pick::Logo) => "选择游戏 Logo",
@@ -469,7 +523,7 @@ impl Browser {
                 Field::new("retry", "重新读取").action()
             });
         }
-        self.panel = Panel::new(page);
+        page
     }
     pub fn up(&mut self, c: &mut Context) -> bool {
         if !self.filter.is_empty() {
@@ -908,6 +962,51 @@ impl SourceScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_receipts_only_change_the_matching_local_target() {
+        let mut tab = Browser {
+            path: "/local".into(),
+            ..Default::default()
+        };
+        let Command::Browse(first) = tab.request(0, 0, None) else {
+            unreachable!()
+        };
+        let Command::Browse(second) = tab.request(0, 0, None) else {
+            unreachable!()
+        };
+        let waiting = tab.target();
+        let mut reply = Listing {
+            browser: first.browser,
+            serial: first.serial,
+            path: first.path,
+            ..Default::default()
+        };
+        assert!(!tab.waiting_for(&reply));
+        tab.receive(reply.clone());
+        reply.serial = second.serial;
+        reply.path = "/wrong".into();
+        assert!(!tab.waiting_for(&reply));
+        tab.receive(reply.clone());
+        assert_eq!(waiting, tab.target());
+
+        tab.net.active = true;
+        let remote = tab.target();
+        assert!(!waiting.keeps_scroll(remote));
+        reply.path = second.path;
+        assert!(tab.waiting_for(&reply));
+        tab.receive(reply.clone());
+        assert!(tab.ready && !tab.waiting_for(&reply));
+        assert_eq!(remote, tab.target());
+        tab.net.active = false;
+        let loaded = tab.target();
+        assert!(!waiting.keeps_scroll(loaded));
+        reply.serial = first.serial;
+        tab.receive(reply);
+        tab.invalidate_locations();
+        assert_eq!(loaded, tab.target());
+    }
+
     #[test]
     fn patch_menu_names_a_local_row_in_one_ordinary_snapshot_only() {
         let mut tab = Browser {

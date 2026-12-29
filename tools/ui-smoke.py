@@ -764,7 +764,13 @@ def exercise_patch_pickers(home, out, tmp):
         x, y = header_coordinates(frame, (410, 165))
         xd("mousemove", x, y, "click", 1)
         browse_applied(link)
-        xd("click", 1)
+        xd("mousedown", 1)
+        try:
+            browse_reply(link, listing, error="stale under picker")
+            send(link, {"Network": "DiscoveryReset"})
+            browse_applied(link)
+        finally:
+            xd("mouseup", 1)
         expect(ticket, {"Select": 2})
         # A prefetched page must retire old presses but keep the user's
         # local filter menu and unsubmitted search text on the same query.
@@ -892,6 +898,95 @@ def exercise_patch_pickers(home, out, tmp):
     print("Patch picker ownership, row choices, locked selections and preview guard passed")
 
 
+@contextmanager
+def browser_press(link, win, x, y):
+    xd("mousemove", "--window", win, x, y, "mousedown", 1, "sleep", .08)
+    try:
+        yield
+        browse_applied(link)
+        time.sleep(.11)
+    finally:
+        xd("mouseup", 1)
+    time.sleep(.1)
+
+
+def exercise_browser_scroll(app, role, tmp):
+    """The second half of the same drag must still reach the foreground list."""
+    files = role == "files"
+    with client(app, role, tmp, task="files" if files else "import:slow") as (link, win):
+        def pick(path):
+            send(link, {"Pick": dict(purpose="Source", path=path)})
+        if not files:
+            pick("/slow")
+        slow = read(link)["command"]["Browse"]
+        if files:
+            send(link, {"OpenPath": "/live"})
+        else:
+            activate_client(link, "import:live", 2)
+            pick("/live")
+        live = read(link)["command"]["Browse"]
+        assert slow["browser"] != live["browser"]
+        rows = [dict(name=f"Directory {i:03}", path=f"/live/{i}", directory=True,
+                     size=None, detail="", icon="") for i in range(60)]
+        browse_reply(link, live, rows)
+        browse_applied(link)
+        time.sleep(.25)
+        xd("mousemove", "--window", win, 340, 547, "mousedown", 1,
+           "mousemove", 340, 390, "sleep", .12)
+        try:
+            browse_reply(link, slow, [dict(rows[0], path="/slow/sub")])
+            browse_reply(link, live, error="stale duplicate")
+            send(link, {"Network": {"Result": dict(serial=slow["serial"], result={"Ok": []})}})
+            send(link, {"Network": "DiscoveryReset"})
+            send(link, "LocationsChanged")
+            if not files:
+                # Session can also renew the parent while the picker is open.
+                parent = quick_page(71, 42, 40, 0, "import:live", "wifi")["Page"]
+                send(link, {"Page": dict(parent, style="List")})
+            browse_applied(link)
+            xd("mousemove", 340, 220, "sleep", .14)
+        finally:
+            xd("mouseup", 1)
+        send(link, {"Navigate": "a"})
+        reply = read(link)["command"]["Browse"]
+        assert reply["path"] == "/live/4", (role, reply)
+        if not files:
+            send(link, {"ImportPickerClosed": dict(task="import:live")})
+            network_closed(link, live["browser"])
+            assert read(link)["command"] == {"CancelBrowse": dict(browser=live["browser"], serial=reply["serial"])}
+            send(link, {"Navigate": "a"})
+            expect_page_field(link, 71, "wifi", generation=2)
+
+    if files:
+        # Identical row numbers in two tabs are not the same click target.
+        with client(app, role, tmp) as (link, win):
+            other = read(link)["command"]["Browse"]
+            browse_reply(link, other, [dict(rows[0], path="/other/0")])
+            send(link, {"OpenPath": "/live"})
+            live = read(link)["command"]["Browse"]
+            browse_reply(link, live, rows)
+            browse_applied(link)
+            time.sleep(.2)
+            with browser_press(link, win, 340, 202):
+                send(link, {"Navigate": "lb"})
+            browse_applied(link)
+            xd("click", 1)
+            chosen = read(link)["command"]["Browse"]
+            assert chosen["path"] == "/other/0"
+            browse_reply(link, chosen, rows)
+            browse_applied(link)
+
+            # The same footer shortcut is valid across an unrelated reply,
+            # but a press cannot migrate to a different tab.
+            with browser_press(link, win, 74, 684):
+                send(link, {"Navigate": "rb"})
+            browse_applied(link)
+            with browser_press(link, win, 74, 684):
+                browse_reply(link, other, error="retired request")
+            fresh = read(link)["command"]["Browse"]
+            assert fresh["path"] == "" and fresh["browser"] not in (live["browser"], other["browser"])
+
+
 def exercise_files(app, out, tmp, brand):
     with client(app, "files", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 文件管理"
@@ -950,6 +1045,9 @@ def exercise_files(app, out, tmp, brand):
         request=read(link)["command"]["Browse"]
         assert request["file"]=="Test.EXE" and request["path"]=="/first/4", request
         browse_reply(link, request, [dict(exe, path="Test.EXE", size=4096)], parent="/first/4")
+        browse_applied(link)
+        browse_reply(link, request, error="stale under properties")
+        send(link, {"Network": "DiscoveryReset"})
         browse_applied(link)
         key("Escape")
         send(link, {"Ping":5})
@@ -1133,6 +1231,19 @@ def exercise_network(app, out, tmp):
         browse_applied(link)
     folder=dict(name="Game",directory=True)
     exe=dict(name="Start.exe",directory=False)
+    with client(app, "files", tmp) as (link, win):
+        original = root(catalog)
+        nav("down", "a")
+        q = network_operation(link, "Query", original)
+        answer(q, [folder])
+        time.sleep(.2)
+        with browser_press(link, win, 340, 202):
+            send(link, {"Network": {"Catalog": []}})
+            assert command() == {"Release": dict(browser=original, snapshot=q["serial"])}
+            answer(q, [folder])  # A late duplicate cannot restore the revoked snapshot.
+        browse_applied(link)
+        nav("a", "a")
+        assert network_operation(link, "Query", original)["query"] == "Discover"
     with client(app,"files",tmp) as (link,win):
         link.settimeout(3)
         original = root({"Network":{"Catalog":[]}})
@@ -1145,6 +1256,15 @@ def exercise_network(app, out, tmp):
         send(link,{"Network":{"Discovered":dict(serial=q["serial"],result={"Ok":[host,other]})}})
         browse_applied(link)
         screenshot(out,"network-discovery")
+        # Even after Discover completed, the unnumbered reset retires these hosts.
+        send(link, {"Network": "DiscoveryReset"})
+        browse_applied(link)
+        nav("x")
+        old = q
+        q = network_operation(link, "Query", original)
+        assert q["query"] == "Discover" and q["serial"] != old["serial"]
+        send(link, {"Network": {"Discovered": dict(serial=q["serial"], result={"Ok": [host, other]})}})
+        browse_applied(link)
         for retry in (lambda: nav("x"), lambda: key("space")):
             retry()
             assert command()=={"EndDiscovery":q["serial"]}
@@ -4646,6 +4766,8 @@ if __name__=="__main__":
             exercise_game_tabs(home, args.out, Path(path))
             exercise_dialog(home,args.out,Path(path))
             exercise_files_frame_setup(home.with_name("wdeck-files"), Path(path))
+            for role in ("files", "import"):
+                exercise_browser_scroll(home.with_name("wdeck-" + role), role, Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_patch_pickers(home, args.out, Path(path))
             exercise_file_actions(home.with_name("wdeck-files"), Path(path))

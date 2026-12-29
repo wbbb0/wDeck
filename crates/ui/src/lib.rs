@@ -182,6 +182,10 @@ pub trait Application: 'static {
         false
     }
     fn finish_scroll(&mut self, _surface: Surface) {}
+    /// Only the foreground tab or the attached wizard can own a browser gesture.
+    fn browser(&self) -> Option<&browser::Browser> {
+        None
+    }
     fn scroll_target_changed(&self, _event: &Event) -> bool {
         false
     }
@@ -224,20 +228,6 @@ impl Action {
                     | Event::GameState { .. }
                     | Event::GameVisited { .. }
                     | Event::Tasks(_)
-                    | Event::Network(
-                        NetworkEvent::Result { .. }
-                            | NetworkEvent::Discovered { .. }
-                            | NetworkEvent::DiscoveryReset
-                    )
-                    | Event::Browse(_)
-                    | Event::Patch(_)
-                    | Event::Pick { .. }
-                    | Event::OpenPath(_)
-                    | Event::OpenFiles
-                    | Event::RestoreFileTab(_)
-                    | Event::FileRequest { .. }
-                    | Event::RetireFileRequest(_)
-                    | Event::LocationsChanged
             ),
             Self::Render => false,
             _ => true,
@@ -401,6 +391,18 @@ impl Context {
             .start(slint::TimerMode::SingleShot, delay, || {
                 dispatch(Action::ScrollTick)
             });
+    }
+
+    fn scroll_target(&self, surface: Surface) -> ScrollTarget {
+        if self.picker.is_some() && self.local.is_none() {
+            ScrollTarget::Picker
+        } else if surface == Surface::Categories {
+            ScrollTarget::Categories
+        } else if surface == Surface::Sheet && self.panel().is_some() {
+            ScrollTarget::Panel
+        } else {
+            ScrollTarget::Application
+        }
     }
 
     pub fn scrolling(&self, surface: Surface) -> bool {
@@ -1061,6 +1063,14 @@ impl Context {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ScrollTarget {
+    Picker,
+    Categories,
+    Panel,
+    Application,
+}
+
 struct Runtime {
     app: Box<dyn Application>,
     c: Context,
@@ -1111,14 +1121,11 @@ impl Runtime {
     }
 
     fn scroll(&mut self, surface: Surface, delta: f32) -> bool {
-        let moved = if self.c.picker.is_some() && self.c.local.is_none() {
-            self.c.scroll_picker(surface, delta)
-        } else if surface == Surface::Categories {
-            self.c.pan_categories(delta, true)
-        } else if surface == Surface::Sheet && self.c.panel().is_some() {
-            self.c.pan_sheet(delta, true)
-        } else {
-            self.app.scroll(surface, delta)
+        let moved = match self.c.scroll_target(surface) {
+            ScrollTarget::Picker => self.c.scroll_picker(surface, delta),
+            ScrollTarget::Categories => self.c.pan_categories(delta, true),
+            ScrollTarget::Panel => self.c.pan_sheet(delta, true),
+            ScrollTarget::Application => self.app.scroll(surface, delta),
         };
         if moved {
             self.invalidate_footer_press();
@@ -1241,6 +1248,18 @@ impl Runtime {
             let Some(event) = self.transfer_event(event) else {
                 return;
             };
+            // An attached picker parks the import page in its wizard. A fresh
+            // grant updates that page and the progress header, not the active
+            // sheet, editor, or pointer. A suspended wizard must still reattach.
+            if let Action::Receive(Event::Page(Some(page))) = &event {
+                if self.app.browser().is_some() {
+                    if self.c.accepts_page(page) {
+                        self.c.transfer.show(&self.c.w, page.import.as_ref());
+                        self.app.handle(&mut self.c, event);
+                    }
+                    return;
+                }
+            }
             event
         } else {
             event
@@ -1299,6 +1318,15 @@ impl Runtime {
         }
     }
 
+    fn browser_target(&self) -> Option<browser::Target> {
+        if matches!(self.c.role, Role::Files | Role::Import)
+            && self.c.scroll_target(Surface::Sheet) == ScrollTarget::Application
+        {
+            return self.app.browser().map(browser::Browser::target);
+        }
+        None
+    }
+
     fn handle_action(&mut self, mut event: Action) {
         if matches!(&event, Action::Custom(action) if action == "LaunchRetired") {
             if !self.c.w.get_launch_visible() && !self.c.w.get_launch_handoff() {
@@ -1323,6 +1351,9 @@ impl Runtime {
         {
             self.invalidate_footer_press();
         }
+        // Observe the actual recipient on both sides of dispatch. Only the
+        // existing reply handler may consume a request or change the list.
+        let browser = self.browser_target();
         let scrolling = self.c.contact.is_some() || self.c.fling.is_some();
         match &event {
             Action::Receive(Event::Transition { .. }) => {
@@ -1349,24 +1380,7 @@ impl Runtime {
             {
                 self.stop_scroll();
             }
-            Action::Receive(
-                Event::Tabs { .. }
-                | Event::HomeTab(_)
-                | Event::OpenPath(_)
-                | Event::OpenFiles
-                | Event::RestoreFileTab(_)
-                | Event::FileRequest { .. }
-                | Event::RetireFileRequest(_)
-                | Event::Pick { .. }
-                | Event::Network(
-                    NetworkEvent::Result { .. }
-                    | NetworkEvent::Discovered { .. }
-                    | NetworkEvent::DiscoveryReset,
-                )
-                | Event::Browse(_)
-                | Event::Patch(_)
-                | Event::LocationsChanged,
-            )
+            Action::Receive(Event::Tabs { .. } | Event::HomeTab(_))
             | Action::Nav(_)
             | Action::Receive(Event::Navigate(_))
             | Action::Tab(_)
@@ -1793,7 +1807,6 @@ impl Runtime {
             Action::Receive(Event::Patch(ref mut picker)) if c.role == Role::Files => {
                 c.set_picker(picker.take());
             }
-            Action::Receive(Event::RestoreFileTab(_)) => c.invalidate_dialog_press(),
             // Import must attach the task's panels before resolving focus and edit continuity.
             Action::Receive(Event::Page(ref mut page)) if c.role != Role::Import => {
                 let token = c.editor_token;
@@ -1909,12 +1922,22 @@ impl Runtime {
                 self.app.handle(c, ev);
             }
         }
-        if c.active
+        let redraw = c.active
             || c.renders_underlay()
             || validate_hidden_home
-            || c.role == Role::Bottom
-            || c.role == Role::Shell
-        {
+            || matches!(c.role, Role::Bottom | Role::Shell);
+        let next = self.browser_target();
+        if browser != next {
+            self.c.invalidate_dialog_press();
+            self.invalidate_footer_press();
+            if !browser
+                .zip(next)
+                .is_some_and(|(old, new)| old.keeps_scroll(new))
+            {
+                self.c.cancel_scroll(Surface::Sheet);
+            }
+        }
+        if redraw {
             self.render();
         }
     }

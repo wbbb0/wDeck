@@ -3926,7 +3926,7 @@ def exercise_notices(app, out, tmp):
         activate(2, False)
         toast = dict(id="0", generation=7, title=entries[0]["label"], body=entries[0]["detail"],
                      ticket=71, remaining_ms=5000, enter=True)
-        send(link, {"Toast": toast})
+        send(link, {"Toast": dict(toast, title=entries[1]["label"])})
         banner = snap("banner")
         # A replaced or dragged press must never open another notification.
         icon = banner.crop(header_coordinates(banner, (896, 48, 925, 75)))
@@ -3937,6 +3937,18 @@ def exercise_notices(app, out, tmp):
         send(link, {"Toast": toast})
         fence()
         xd("mouseup", 1)
+        # Pong confirms dispatch, but the replacement accepts presses only
+        # after its first paint. Observe the title, outside the animated glyph.
+        title_box = header_coordinates(banner, (590, 31, 806, 52))
+        old_title = banner.crop(title_box)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            title = ImageGrab.grab().convert("RGB").crop(title_box)
+            if ImageChops.difference(title, old_title).getbbox() and title.getextrema()[0][1] > 160:
+                break
+            time.sleep(.01)
+        else:
+            raise AssertionError("replacement banner never painted")
         xd("mousemove", 1200, 75, "mousedown", 1, "mousemove", 530, 75, "mouseup", 1)
         fence()
         xd("mousemove", 1200, 75, "click", 1)

@@ -1294,15 +1294,24 @@ impl Engine {
         let modifier = self.modifier();
         let mut suspend = !self.native() || !self.mapped.includes(id) || self.private_fn_held();
         batch.retain(|event| {
-            match event {
+            let (device, button, pressed) = match event {
                 Ok(PhysicalEvent::Disconnect { device }) if self.shares_controller(id, *device) => {
                     suspend = true;
+                    return true;
                 }
                 Ok(PhysicalEvent::Resynchronized { device, held, .. })
                     if self.shares_controller(id, *device) =>
                 {
-                    suspend |= modifier.is_some_and(|button| held.contains(&button));
+                    // A keyboard snapshot cannot rule out a complete Fn tap.
+                    // Only a verified Xbox snapshot with intact keyboard edges
+                    // can preserve an already active native route.
+                    suspend |= self.mapped.sources.is_none_or(|[xbox, _]| xbox != *device)
+                        || modifier.is_some_and(|button| held.contains(&button));
+                    return true;
                 }
+                Ok(PhysicalEvent::QuickEdge {
+                    device, pressed, ..
+                }) => (*device, Button::QuickAccess, *pressed),
                 Ok(
                     PhysicalEvent::Button {
                         device,
@@ -1314,19 +1323,20 @@ impl Engine {
                         sample: DeviceSample::Button { button, pressed },
                         ..
                     },
-                ) if self.shares_controller(id, *device) => {
-                    suspend |= Some(*button) == modifier;
-                    let peer = self.devices.get_mut(device).expect("connected pair");
-                    if *pressed {
-                        peer.held.insert(*button);
-                    } else {
-                        peer.held.remove(*button);
-                    }
-                    return false;
-                }
-                _ => {}
+                ) => (*device, *button, *pressed),
+                _ => return true,
+            };
+            if !self.shares_controller(id, device) {
+                return true;
             }
-            true
+            suspend |= Some(button) == modifier;
+            let peer = self.devices.get_mut(&device).expect("connected pair");
+            if pressed {
+                peer.held.insert(button);
+            } else {
+                peer.held.remove(button);
+            }
+            false
         });
         self.stop_controller(id);
         // A previous shortcut may still be waiting for rumble teardown.

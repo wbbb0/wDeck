@@ -404,6 +404,18 @@ impl Device {
         })
     }
 
+    fn recover(&mut self, native: Option<&mut Vec<PhysicalEvent>>) -> io::Result<PhysicalEvent> {
+        let (held, axes) = self.read_state(native)?;
+        self.frame.clear();
+        self.frame_retired = false;
+        self.partial_since = None;
+        Ok(PhysicalEvent::Resynchronized {
+            device: self.info.id,
+            held,
+            axes,
+        })
+    }
+
     fn read_state(
         &mut self,
         native: Option<&mut Vec<PhysicalEvent>>,
@@ -505,10 +517,11 @@ pub(super) struct NativeSource {
 
 const MAX_MAPPED_REPORT: usize = 64;
 
-// After SYN_DROPPED the next evdev read can still contain old reports. Discard
-// through a complete SYN_REPORT and stop at EAGAIN. Never spin on a busy fd.
-fn drain_overrun(raw: &mut RawDevice, batch: &[InputEvent]) -> bool {
+// Return whether we discarded additional input. An empty queue is only
+// safe at a report boundary. Never spin on a busy fd.
+fn drain_reports(raw: &mut RawDevice, batch: &[InputEvent]) -> Option<bool> {
     let mut last = batch.last().copied();
+    let mut discarded = false;
     for _ in 0..32 {
         match raw.fetch_events() {
             Ok(events) => {
@@ -516,19 +529,22 @@ fn drain_overrun(raw: &mut RawDevice, batch: &[InputEvent]) -> bool {
                 if last.is_none() {
                     break;
                 }
+                discarded = true;
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                return last.is_some_and(|e| {
-                    matches!(
-                        e.destructure(),
-                        EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _)
-                    )
-                });
+                return last
+                    .is_none_or(|e| {
+                        matches!(
+                            e.destructure(),
+                            EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _)
+                        )
+                    })
+                    .then_some(discarded);
             }
             Err(_) => break,
         }
     }
-    false
+    None
 }
 
 fn native_snapshot(
@@ -672,12 +688,24 @@ impl Devices {
         self.next_scan = None;
         self.failed.clear();
         self.order.clear();
-        std::mem::take(&mut self.opened)
-            .into_values()
+        let mut opened = std::mem::take(&mut self.opened);
+        let events = opened
+            .values()
             .map(|device| PhysicalEvent::Disconnect {
                 device: device.info.id,
             })
-            .collect()
+            .collect();
+        if self.issued.is_some() && opened.len() == 2 {
+            // Each grabbed evdev close can block for a kernel grace period.
+            // Overlap the two closes but join before acknowledging the lease.
+            // If spawning fails the captured handle is dropped here instead.
+            std::thread::scope(|scope| {
+                let peer = opened.pop_last();
+                let _ = std::thread::Builder::new().spawn_scoped(scope, move || drop(peer));
+                drop(opened);
+            });
+        }
+        events
     }
 
     pub fn fds(&self) -> impl Iterator<Item = libc::c_int> + '_ {
@@ -871,6 +899,53 @@ impl Devices {
         Ok(vec![PhysicalEvent::Disconnect { device: id }, snapshot])
     }
 
+    // The two fds have no common snapshot ioctl. Read the Xbox levels first,
+    // then prove that the keyboard read covered that instant, in either fd
+    // order. Only the worker may decide if these levels can still be forwarded.
+    fn recover_pair(
+        &mut self,
+        native_xbox: Option<u64>,
+        out: &mut Vec<Result<PhysicalEvent, String>>,
+    ) -> bool {
+        let mut raw = Vec::new();
+        for kind in ["xb360", "keyboard"] {
+            let Some(device) = self
+                .opened
+                .values_mut()
+                .find(|device| managed_kind(&self.selectors[device.selector]) == Some(kind))
+            else {
+                return false;
+            };
+            let Some(discarded) = drain_reports(&mut device.raw, &device.frame) else {
+                return false;
+            };
+            if kind == "keyboard"
+                && native_xbox.is_some()
+                && !discarded
+                && device.frame.is_empty()
+                && !device.frame_retired
+            {
+                // Preserve complete modifier transitions, including a tap whose
+                // final level is up. recover_managed_pair consumes these without
+                // launching shortcuts. Never replay superseded Xbox reports.
+                for (_, xbox, event) in self.order.pending.drain(..) {
+                    if !xbox {
+                        out.push(Ok(event));
+                    }
+                }
+                continue;
+            }
+            let native = native_xbox == Some(device.info.id);
+            let Ok(snapshot) = device.recover(native.then_some(&mut raw)) else {
+                return false;
+            };
+            out.push(Ok(snapshot));
+        }
+        self.order.clear();
+        out.extend(raw.into_iter().map(Ok));
+        true
+    }
+
     pub fn poll(
         &mut self,
         now: Instant,
@@ -887,7 +962,7 @@ impl Devices {
         self.order.begin();
         let mut lost = false;
         let mut overrun = false;
-        let buffered = !self.order.pending.is_empty();
+        let mut disconnected = false;
         let mut paired_clock = true;
         for device in self
             .opened
@@ -912,7 +987,7 @@ impl Devices {
                 Ok(events) => self.raw_events.extend(events),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
                 Err(error) => {
-                    lost |= managed.is_some();
+                    disconnected |= managed.is_some();
                     out.push(Ok(PhysicalEvent::Disconnect {
                         device: device.info.id,
                     }));
@@ -936,23 +1011,14 @@ impl Devices {
             }) {
                 if managed.is_some() {
                     overrun = true;
-                    lost |= buffered || !device.frame.is_empty();
+                    lost |= drain_reports(&mut device.raw, &self.raw_events).is_none();
+                    // Even an all-up keyboard snapshot can hide a complete
+                    // modifier tap. Retire the edge stream until we read levels.
+                    device.frame_retired = true;
+                    device.frame.clear();
                     device.partial_since = None;
                     device.last_stamp = None;
-                }
-                // Only the native route consumes levels. Do not reconstruct
-                // edges for keyboard shortcuts or mapped inputs.
-                if native && drain_overrun(&mut device.raw, &self.raw_events) {
-                    if let Ok((held, axes)) = device.read_state(Some(&mut recovered)) {
-                        device.frame.clear();
-                        device.frame_retired = false;
-                        out.push(Ok(PhysicalEvent::Resynchronized {
-                            device: device.info.id,
-                            held,
-                            axes,
-                        }));
-                        return true;
-                    }
+                    return true;
                 }
                 return resynchronize(device, path, &mut self.generation, &mut out);
             }
@@ -966,20 +1032,13 @@ impl Devices {
                 if device.frame_retired {
                     // Do not migrate a buffered edge to a new lease. Read
                     // levels once the report is complete, without new presses.
-                    device.frame.clear();
-                    device.partial_since = None;
-                    device.frame_retired = false;
-                    if read && !drain_overrun(&mut device.raw, &self.raw_events) {
+                    if read && drain_reports(&mut device.raw, &self.raw_events).is_none() {
                         lost = true;
                         return true;
                     }
-                    return match device.read_state(native.then_some(&mut recovered)) {
-                        Ok((held, axes)) => {
-                            out.push(Ok(PhysicalEvent::Resynchronized {
-                                device: id,
-                                held,
-                                axes,
-                            }));
+                    return match device.recover(native.then_some(&mut recovered)) {
+                        Ok(snapshot) => {
+                            out.push(Ok(snapshot));
                             true
                         }
                         Err(_) => resynchronize(device, path, &mut self.generation, &mut out),
@@ -1096,11 +1155,17 @@ impl Devices {
             }
             return out;
         }
-        if overrun {
-            // A recovered native report contains levels only. A simultaneous
-            // keyboard transition has no safe position relative to that snapshot.
-            lost |=
-                !self.order.pending.is_empty() || self.opened.values().any(|d| !d.frame.is_empty());
+        if disconnected {
+            // Without a seat lease the surviving fd is still valid. Revoke
+            // the missing source and retire its pair's queued reports only.
+            self.retire_reports();
+            return out;
+        }
+        if overrun && !lost {
+            if self.recover_pair(native_xbox, &mut out) {
+                return out;
+            }
+            lost = true;
         }
         // Do not order a shortcut by comparing stamps from different clocks.
         // Keep ordinary levels available on older kernels without EVIOCSCLOCKID.

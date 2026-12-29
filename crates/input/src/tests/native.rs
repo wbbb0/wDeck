@@ -292,9 +292,23 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         )));
         drop(blocker);
     }
-    for _ in 0..2 {
-        expect(&w, |ev| matches!(ev, InputEvent::DeviceAdded(_)));
-    }
+    let expect_pair = || {
+        let mut pair = [None, None];
+        for _ in 0..2 {
+            let InputEvent::DeviceAdded(info) =
+                expect(&w, |ev| matches!(ev, InputEvent::DeviceAdded(_)))
+            else {
+                unreachable!()
+            };
+            let index = s[..2]
+                .iter()
+                .position(|selector| selector.path.as_ref() == Some(&info.path))
+                .unwrap();
+            assert!(pair[index].replace(info.id).is_none(), "duplicate source");
+        }
+        pair.map(Option::unwrap)
+    };
+    let [original_xbox, original_keyboard] = expect_pair();
     let key = |pressed| E::new(1, 304, pressed);
     let keyboard = |pressed| E::new(1, 307, pressed);
     let mouse = |pressed| E::new(1, 305, pressed);
@@ -385,7 +399,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
     };
     // Block the input worker inside its periodic focus check and overflow
     // the real evdev queue without changing the focused game.
-    let overflow = |xb: &mut VirtualDevice, button, stick, hat| {
+    let overflow = |xb: &mut VirtualDevice, button, stick, hat, during: &mut dyn FnMut()| {
         x.grab_server().unwrap().check().unwrap();
         thread::sleep(Duration::from_millis(100));
         xb.emit(&[key(button), E::new(3, 16, hat)]).unwrap();
@@ -393,6 +407,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             xb.emit(&[E::new(3, 0, n + 1)]).unwrap();
         }
         xb.emit(&[E::new(3, 0, stick)]).unwrap();
+        during();
         x.ungrab_server().unwrap().check().unwrap();
     };
     let mut elapsed = vec![];
@@ -420,7 +435,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
                 thread::sleep(Duration::from_millis(1));
             }
             for (button, stick, hat) in [(1, 23111, -1), (0, 0, 0)] {
-                overflow(&mut xb, button, stick, hat);
+                overflow(&mut xb, button, stick, hat, &mut || {});
                 let until = Instant::now() + Duration::from_secs(2);
                 loop {
                     for event in w.events.try_iter() {
@@ -489,10 +504,15 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             // In this custom layout only new Fn+A presses are disabled.
             function(true);
             if mapped {
-                for _ in 0..48 {
-                    xb.emit(&[key(1), key(0)]).unwrap();
+                // Keep all 48 presses, but fence each group with a real axis
+                // report. A full 144-event burst can overflow evdev before
+                // the consumer runs, testing SYN_DROPPED instead of Fn+A.
+                for marker in [1500, 1600, 1700, 1800, 1900, 2000] {
+                    for _ in 0..8 {
+                        xb.emit(&[key(1), key(0)]).unwrap();
+                    }
+                    change(&mut xb, E::new(3, 0, marker));
                 }
-                change(&mut xb, E::new(3, 0, 2000));
             } else {
                 change(&mut xb, key(1));
                 change(&mut xb, key(0));
@@ -536,31 +556,52 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             xb.emit(&[key(0)]).unwrap();
             expect_change(&mut monitor, 1, 304, 0);
         }
-        if !mapped && g == 1 {
-            // Overflow while Fn is held. Releasing Fn
-            // must wait for the physical controls without replaying them,
-            // even transiently, to the still-focused game.
+        if g == 1 && !seat {
+            // Fn held before loss, a complete tap during loss, and both
+            // queues overflowing all require real release without replay.
             use std::os::fd::AsRawFd;
-            kb.emit(&[E::new(1, 185, 1)]).unwrap();
-            let monitor = RawDevice::open(p[i].node()).unwrap();
-            overflow(&mut xb, 1, 23111, -1);
-            kb.emit(&[E::new(1, 185, 0)]).unwrap();
-            expect(&w, |event| {
-                matches!(
-                    event,
-                    InputEvent::GamepadState {
-                        state: PadState::WaitingRelease,
-                        ..
+            let taps: &[usize] = if mapped { &[1] } else { &[0, 1, 128] };
+            for &taps in taps {
+                if taps == 0 {
+                    kb.emit(&[E::new(1, 185, 1)]).unwrap();
+                }
+                let monitor = RawDevice::open(p[i].node()).unwrap();
+                overflow(&mut xb, 1, 23111, -1, &mut || {
+                    for _ in 0..taps {
+                        kb.emit(&[E::new(1, 185, 1), E::new(1, 185, 0)]).unwrap();
                     }
-                )
-            });
-            assert!(!held(i) && !held(1 - i));
-            xb.emit(&[key(0), E::new(3, 0, 0), E::new(3, 16, 0)])
-                .unwrap();
-            active(true);
-            let mut fds = [crate::wake::readable(monitor.as_raw_fd())];
-            crate::wake::wait(&mut fds, Some(Duration::ZERO)).unwrap();
-            assert_eq!(fds[0].revents, 0, "Fn overrun leaked a gamepad report");
+                });
+                if taps == 0 {
+                    kb.emit(&[E::new(1, 185, 0)]).unwrap();
+                }
+                expect(&w, |event| {
+                    assert!(
+                        !matches!(
+                            event,
+                            InputEvent::DeviceRemoved { .. }
+                                | InputEvent::DeviceAdded(_)
+                                | InputEvent::System { .. }
+                                | InputEvent::MappedSystem { .. }
+                                | InputEvent::SidebarGesture { .. }
+                        ),
+                        "{event:?}"
+                    );
+                    matches!(
+                        event,
+                        InputEvent::GamepadState {
+                            state: PadState::WaitingRelease,
+                            ..
+                        }
+                    )
+                });
+                assert!(!held(i) && !held(1 - i));
+                xb.emit(&[key(0), E::new(3, 0, 0), E::new(3, 16, 0)])
+                    .unwrap();
+                active(true);
+                let mut fds = [crate::wake::readable(monitor.as_raw_fd())];
+                crate::wake::wait(&mut fds, Some(Duration::ZERO)).unwrap();
+                assert_eq!(fds[0].revents, 0, "Fn overrun leaked a gamepad report");
+            }
         }
         if mapped && g == 1 {
             use x11rb::protocol::xproto::KeyButMask;
@@ -756,9 +797,9 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
                     .any(|e| matches!(e, InputEvent::DeviceAdded(_))));
                 break;
             }
-            for _ in 0..2 {
-                expect(&w, |e| matches!(e, InputEvent::DeviceAdded(_)));
-            }
+            let [xbox, keyboard] = expect_pair();
+            assert_ne!(xbox, original_xbox);
+            assert_ne!(keyboard, original_keyboard);
             focus(if round == 2 { 14 } else { 11 + round }, 1);
             active(false);
             assert!(!held(1));
@@ -786,7 +827,11 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap();
         match event {
-            InputEvent::DeviceRemoved { .. } => removed = true,
+            InputEvent::DeviceRemoved { device } => {
+                assert_eq!(device, original_xbox);
+                assert!(!removed);
+                removed = true;
+            }
             InputEvent::OutputLost {
                 generation: 10,
                 reason: OutputLoss::Device(_),
@@ -800,8 +845,19 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
     let mut replacement = make_xbox(&mut fresh);
     fresh.push_str(m.lines().nth(1).unwrap());
     fresh.push('\n');
-    fs::write(path.join("controller-targets"), fresh).unwrap();
-    expect(&w, |ev| matches!(ev, InputEvent::DeviceAdded(_)));
+    let stage = path.join("next");
+    fs::write(&stage, fresh).unwrap();
+    fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(stage, path.join("controller-targets")).unwrap();
+    let InputEvent::DeviceAdded(new_source) = expect(&w, |ev| {
+        assert!(!matches!(ev, InputEvent::DeviceRemoved { .. }), "{ev:?}");
+        matches!(ev, InputEvent::DeviceAdded(_))
+    }) else {
+        unreachable!()
+    };
+    assert_eq!(new_source.path, "inputplumber:xb360");
+    assert_ne!(new_source.id, original_xbox);
+    assert_ne!(new_source.id, original_keyboard);
     focus(11, 1);
     active(true);
     replacement.emit(&[key(1)]).unwrap();

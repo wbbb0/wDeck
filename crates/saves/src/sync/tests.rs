@@ -13,6 +13,7 @@ struct Memory {
     downloads: usize,
     fail: Option<String>,
     lost: bool,
+    competing_chunks: bool,
     race: Option<BTreeMap<Vec<String>, Vec<u8>>>,
 }
 
@@ -47,6 +48,9 @@ impl Store for Memory {
         }
         if path[2] == "chunks" {
             self.puts += 1;
+            if self.competing_chunks && self.puts == 128 {
+                fill(self, parse_id(&path[1])?, "chunks", APPEND_LIMIT - 128);
+            }
         }
         self.replace(path, data)?;
         if path[2] == "versions" {
@@ -698,6 +702,200 @@ fn long_offline_client_can_fast_forward_but_not_replace_newer_data() -> Result<(
     let fork = b.do_run(&mut store, Operation::Upload)?;
     assert_eq!(fork.status, Status::Conflict);
     assert_eq!(fork.heads.len(), 2);
+    Ok(())
+}
+
+fn fill(store: &mut Memory, game: Uuid, kind: &str, count: usize) {
+    for i in 0..count {
+        store
+            .data
+            .insert(key(game, kind, &format!("{i:064x}")).to_vec(), Vec::new());
+    }
+}
+
+#[test]
+fn directory_capacity_is_checked_before_the_first_payload_write() -> Result<()> {
+    let game = Uuid::new_v4();
+    for (kind, extra) in [("chunks", 32_765), ("trees", 32_767)] {
+        let mut store = Memory::default();
+        let mut a = Client::new(game)?;
+        a.write("old")?;
+        a.do_run(&mut store, Operation::Sync)?;
+        fill(&mut store, game, kind, extra);
+        let before = store.data.len();
+        a.write("new")?;
+        fs::write(a.path().join("slot2"), "2")?;
+        fs::write(a.path().join("slot3"), "3")?;
+        let result = a.do_run(&mut store, Operation::Upload);
+        assert!(result.is_err(), "{kind} must reject new objects");
+        assert_eq!(crate::issue(&result.unwrap_err()), SaveIssue::Limit);
+        assert_eq!(store.data.len(), before);
+        let mut b = Client::new(game)?;
+        assert_eq!(
+            b.do_run(&mut store, Operation::Sync)?.status,
+            Status::Downloaded
+        );
+        assert_eq!(fs::read(b.path().join("slot"))?, b"old");
+    }
+    Ok(())
+}
+
+#[test]
+fn reserve_counts_unique_missing_objects_and_allows_reuse_at_capacity() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut store = Memory::default();
+    let mut a = Client::new(game)?;
+    a.write("first")?;
+    a.do_run(&mut store, Operation::Sync)?;
+    fill(&mut store, game, "chunks", APPEND_LIMIT - 2);
+    fill(&mut store, game, "trees", APPEND_LIMIT - 2);
+    a.write("second")?;
+    fs::write(a.path().join("copy"), "second")?;
+    assert_eq!(
+        a.do_run(&mut store, Operation::Upload)?.status,
+        Status::Uploaded
+    );
+    assert_eq!(store.puts, 2);
+    // Return to an earlier complete set. Both namespaces are at their
+    // append cutoff but the version directory still has room.
+    a.write("first")?;
+    fs::remove_file(a.path().join("copy"))?;
+    assert_eq!(
+        a.do_run(&mut store, Operation::Upload)?.status,
+        Status::Uploaded
+    );
+    assert_eq!(store.puts, 2);
+    a.write("third")?;
+    assert_eq!(
+        crate::issue(&a.do_run(&mut store, Operation::Upload).unwrap_err()),
+        SaveIssue::Limit
+    );
+    Ok(())
+}
+
+#[test]
+fn version_capacity_keeps_old_heads_readable_and_reserves_both_decision_records() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut store = Memory::default();
+    let mut a = Client::new(game)?;
+    a.write("remote")?;
+    let original = a.do_run(&mut store, Operation::Sync)?;
+    let mut id = original.heads[0].id.clone();
+    let mut record: history::Commit =
+        serde_json::from_slice(&store.data[key(game, "versions", &id).as_slice()])?;
+    // A real hash-linked chain, one slot below the append cutoff.
+    for _ in 1..APPEND_LIMIT - 1 {
+        record.parents = vec![id];
+        let data = serde_json::to_vec(&record)?;
+        id = digest(&data);
+        store.data.insert(key(game, "versions", &id).to_vec(), data);
+    }
+    let mut b = Client::new(game)?;
+    b.write("local")?;
+    let ticket = Ticket {
+        game,
+        device: b.device.id,
+        heads: vec![id.clone()],
+        base: None,
+        local: launch_base(game, b.local.as_deref(), None, &Cancellation::default())?
+            .start
+            .tree,
+    };
+    let before = store.data.len();
+    let result = b.do_run(
+        &mut store,
+        Operation::Choose {
+            ticket,
+            version: None,
+        },
+    );
+    assert_eq!(crate::issue(&result.unwrap_err()), SaveIssue::Limit);
+    assert_eq!(store.data.len(), before);
+    record.parents = vec![id];
+    let data = serde_json::to_vec(&record)?;
+    store
+        .data
+        .insert(key(game, "versions", &digest(&data)).to_vec(), data);
+    let mut c = Client::new(game)?;
+    assert_eq!(
+        c.do_run(&mut store, Operation::Sync)?.status,
+        Status::Downloaded
+    );
+    assert_eq!(fs::read(c.path().join("slot"))?, b"remote");
+    c.write("next")?;
+    assert_eq!(
+        crate::issue(&c.do_run(&mut store, Operation::Upload).unwrap_err()),
+        SaveIssue::Limit
+    );
+    assert_eq!(store.puts, 1);
+    Ok(())
+}
+
+#[test]
+fn launch_baseline_tracks_the_actual_tree_and_empty_is_not_absent() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    a.launch()?;
+    assert_eq!(a.base.as_ref().unwrap().game(), game);
+    assert!(!a.base.as_ref().unwrap().has_tree());
+    a.write("")?;
+    fs::remove_file(a.path().join("slot"))?;
+    a.launch()?;
+    assert!(a.base.as_ref().unwrap().has_tree());
+    a.local = None;
+    a.launch()?;
+    assert!(!a.base.as_ref().unwrap().has_tree());
+    Ok(())
+}
+
+#[test]
+fn root_and_device_directories_stop_growing_while_existing_hints_can_refresh() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    let mut store = Memory::default();
+    for i in 1..=APPEND_LIMIT {
+        store.data.insert(
+            namespace(Uuid::from_u128(i as u128), "trees").to_vec(),
+            Vec::new(),
+        );
+    }
+    a.write("new")?;
+    assert_eq!(
+        crate::issue(&a.do_run(&mut store, Operation::Sync).unwrap_err()),
+        SaveIssue::Limit
+    );
+    assert!(heartbeat(&mut store, game, &a.device, 42, true).is_err());
+    let game = Uuid::from_u128(1);
+    heartbeat(&mut store, game, &a.device, 42, true)?;
+    assert!(store
+        .data
+        .contains_key(key(game, "leases", &a.device.id.simple().to_string()).as_slice()));
+    fill(&mut store, game, LEASES, MAX_DEVICES - 1);
+    heartbeat(&mut store, game, &a.device, 43, false)?;
+    let other = Client::new(game)?;
+    assert!(heartbeat(&mut store, game, &other.device, 44, true).is_err());
+    Ok(())
+}
+
+#[test]
+fn competing_writer_during_a_large_batch_stops_before_final_publication() -> Result<()> {
+    let mut store = Memory {
+        competing_chunks: true,
+        ..Default::default()
+    };
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    a.write("first")?;
+    for i in 0..128 {
+        fs::write(a.path().join(i.to_string()), format!("slot-{i}"))?;
+    }
+    assert_eq!(
+        crate::issue(&a.do_run(&mut store, Operation::Upload).unwrap_err()),
+        SaveIssue::Limit
+    );
+    assert_eq!(store.puts, 128);
+    assert!(store.list(&namespace(game, "trees"))?.is_empty());
+    assert!(store.list(&namespace(game, "versions"))?.is_empty());
     Ok(())
 }
 

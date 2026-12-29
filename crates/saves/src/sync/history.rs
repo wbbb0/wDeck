@@ -223,6 +223,13 @@ impl History {
             .collect()
     }
 
+    pub fn reserve_versions(&self, store: &mut dyn Store, additional: usize) -> Result<()> {
+        if self.records.is_empty() {
+            reserve_game(store, self.game)?;
+        }
+        reserve(self.records.len(), additional)
+    }
+
     pub fn commit(
         &mut self,
         store: &mut dyn Store,
@@ -232,8 +239,8 @@ impl History {
         record.validate(self.game)?;
         record.check_choice(&self.records)?;
         let data = serde_json::to_vec(&record)?;
+        reserve(self.records.len(), 1)?;
         if data.len() > RECORD
-            || self.records.len() >= MAX_LIST
             || self.bytes + data.len() > HISTORY_BYTES
             || self
                 .heads

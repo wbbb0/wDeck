@@ -145,7 +145,20 @@ impl Tree {
         known: Option<&Self>,
     ) -> Result<String> {
         let dir = private(path)?;
+        let manifest = self.encode()?;
+        let id = digest(&manifest);
+        let directory = namespace(io.game, "trees");
+        let exists = reserve_name(io.store, &directory, &id)?;
         let mut available = chunks(io.store, io.game)?;
+        let mut pending: HashSet<&str> = self
+            .entries
+            .iter()
+            .flat_map(|e| &e.chunks)
+            .filter(|hash| !available.contains(*hash))
+            .map(String::as_str)
+            .collect();
+        reserve(available.len(), pending.len())?;
+        let mut writes = 0;
         let known = known.map(Tree::locations).unwrap_or_default();
         let mut checked = HashSet::new();
         let mut done = 0;
@@ -157,14 +170,23 @@ impl Tree {
                 check_cancel(io.cancel)?;
                 let size = left.min(BLOCK as u64);
                 if checked.insert(id) {
+                    // Large concurrent batches must not independently consume
+                    // the entire initial free count. Refresh in bounded groups.
+                    if writes == 128 && !pending.is_empty() {
+                        available = chunks(io.store, io.game)?;
+                        pending.retain(|hash| !available.contains(*hash));
+                        reserve(available.len(), pending.len())?;
+                        writes = 0;
+                    }
                     if !available.contains(id) {
-                        if available.len() >= MAX_LIST {
-                            return Err(limit());
+                        if !pending.remove(id.as_str()) {
+                            return Err(changed());
                         }
                         let data =
                             local_chunk(&dir, &entry.path, i as u64 * BLOCK as u64, size, id)?;
                         publish(io.store, io.game, "chunks", &data)?;
                         available.insert(id.clone());
+                        writes += 1;
                     } else if !known.contains_key(id.as_str()) {
                         // Orphan after a failed upload or a concurrent writer.
                         let data = read(io.store, io.game, "chunks", id, size as usize)?;
@@ -179,8 +201,12 @@ impl Tree {
             }
         }
         check_cancel(io.cancel)?;
-        let id = publish(io.store, io.game, "trees", &self.encode()?)?;
         self.present(&chunks(io.store, io.game)?)?;
+        if exists || reserve_name(io.store, &directory, &id)? {
+            read(io.store, io.game, "trees", &id, manifest.len())?;
+        } else {
+            publish(io.store, io.game, "trees", &manifest)?;
+        }
         Ok(id)
     }
 
@@ -283,7 +309,12 @@ pub(super) fn chunks(store: &mut dyn Store, game: Uuid) -> Result<HashSet<String
     if list.iter().any(|s| !is_hash(s)) {
         return Err(invalid());
     }
-    Ok(list.into_iter().collect())
+    let len = list.len();
+    let names: HashSet<_> = list.into_iter().collect();
+    if names.len() != len {
+        return Err(invalid());
+    }
+    Ok(names)
 }
 
 fn local_chunk(dir: &Dir, path: &str, offset: u64, size: u64, id: &str) -> Result<Vec<u8>> {

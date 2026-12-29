@@ -124,9 +124,48 @@ pub struct Ticket {
     local: Option<String>,
 }
 
+impl Baseline {
+    pub fn game(&self) -> Uuid {
+        self.game
+    }
+
+    /// Whether the actual local snapshot exists, including a valid empty tree.
+    /// A provisional offline launch can have a tree but no published parent.
+    pub fn has_tree(&self) -> bool {
+        self.start.tree.is_some()
+    }
+}
+
 const ROOT: &str = "sync-v1";
-const MAX_LIST: usize = 65536;
 const BLOCK: usize = 4 * 1024 * 1024;
+// The remote reader counts hidden staging and SMB lock entries before
+// filtering. Leave room for those and competing writers. Reading an old
+// directory must not depend on whether we could still append to it.
+const MAX_LIST: usize = 32_768;
+const APPEND_LIMIT: usize = MAX_LIST - 1024;
+const LEASES: &str = "leases";
+const MAX_DEVICES: usize = 256;
+
+fn reserve(current: usize, additional: usize) -> Result<()> {
+    if current > MAX_LIST || (additional != 0 && current.saturating_add(additional) > APPEND_LIMIT)
+    {
+        return Err(limit());
+    }
+    Ok(())
+}
+
+// Return true for an existing name; no new slot is needed in that case.
+fn reserve_name(store: &mut dyn Store, directory: &[String], name: &str) -> Result<bool> {
+    let names = store.list(directory)?;
+    let exists = names.iter().any(|n| n == name);
+    reserve(names.len(), usize::from(!exists))?;
+    Ok(exists)
+}
+
+fn reserve_game(store: &mut dyn Store, game: Uuid) -> Result<()> {
+    reserve_name(store, &[ROOT.into()], &game.simple().to_string())?;
+    Ok(())
+}
 
 fn invalid() -> anyhow::Error {
     fail(
@@ -223,8 +262,16 @@ pub fn heartbeat(
     if game.is_nil() {
         return Err(invalid());
     }
+    let id = device.id.simple().to_string();
+    let leases = store.list(&namespace(game, LEASES))?;
+    if leases.is_empty() {
+        reserve_game(store, game)?;
+    }
+    if leases.len() >= MAX_DEVICES && !leases.contains(&id) {
+        return Err(limit());
+    }
     store.replace(
-        &key(game, "active", &device.id.simple().to_string()),
+        &key(game, LEASES, &id),
         &serde_json::to_vec(&Hint {
             device: device.clone(),
             time_ms: now_ms,
@@ -241,8 +288,8 @@ pub fn active_devices(
     me: Uuid,
     now_ms: u64,
 ) -> Result<Vec<Device>> {
-    let names = store.list(&namespace(game, "active"))?;
-    if names.len() > 256 {
+    let names = store.list(&namespace(game, LEASES))?;
+    if names.len() > MAX_DEVICES {
         return Err(limit());
     }
     let mut devices = Vec::new();
@@ -251,7 +298,7 @@ pub fn active_devices(
         if id == me {
             continue;
         }
-        let Some(data) = store.get(&key(game, "active", &name), 1024)? else {
+        let Some(data) = store.get(&key(game, LEASES, &name), 1024)? else {
             continue;
         };
         let Ok(h) = serde_json::from_slice::<Hint>(&data) else {

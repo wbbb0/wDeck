@@ -242,6 +242,9 @@ impl Worker<'_, '_> {
     // Save is a child of the actual parent only, even if another device
     // finished while the game was running. Never absorb an unseen branch.
     fn save(&mut self, confirmed: bool) -> Result<Option<String>> {
+        // An unpublished choice needs a protective save and a resolution.
+        self.history
+            .reserve_versions(self.io.store, if confirmed { 2 } else { 1 })?;
         let path = self.request.local.ok_or_else(invalid)?;
         let local = self.local.as_ref().ok_or_else(invalid)?;
         let known = if let Some(parent) = self.parent() {
@@ -261,7 +264,8 @@ impl Worker<'_, '_> {
             local.bytes(),
         );
         self.recheck_local()?;
-        if confirmed && !self.refresh()? {
+        let unchanged = self.refresh()?;
+        if confirmed && !unchanged {
             return Ok(None);
         }
         let id = self.history.commit(self.io.store, record, self.io.cancel)?;
@@ -349,6 +353,7 @@ impl Worker<'_, '_> {
             }
             _ => return Err(invalid()),
         };
+        self.history.reserve_versions(self.io.store, 1)?;
         parents.sort();
         parents.dedup();
         let (tree, bytes, status) = if let Some(id) = choice {

@@ -856,7 +856,7 @@ impl Workflow {
                 task.reset_probe();
                 let cancel = Cancellation::default();
                 task.icons.cancel = Some(cancel.clone());
-                self.metadata(key, Action::Pe(source, None, cancel))
+                self.metadata(key, Action::Pe(source, None, None, cancel))
             }
             "retry-inspect" | "inspect-pe" => {
                 let task = self.task(key)?;
@@ -2441,6 +2441,7 @@ impl Workflow {
                             group.language,
                             frame.id,
                             task.cache_path()?,
+                            Cancellation::default(),
                         ));
                         task.editor.loading = Some((id, false));
                     }
@@ -2520,15 +2521,18 @@ impl Workflow {
                 source: ImageSource::Local,
                 selection: None,
             }),
-            Action::Icon(_, _, group, language, frame, _) => Some(ArtworkRequest {
-                slot: Slot::Icon,
-                source: ImageSource::PeIcon {
-                    group_id: group.clone(),
-                    language: *language,
-                    frame_id: *frame,
-                },
-                selection: None,
-            }),
+            Action::Icon(_, _, group, language, frame, _, cancel) => {
+                task.icons.frame = Some(cancel.clone());
+                Some(ArtworkRequest {
+                    slot: Slot::Icon,
+                    source: ImageSource::PeIcon {
+                        group_id: group.clone(),
+                        language: *language,
+                        frame_id: *frame,
+                    },
+                    selection: None,
+                })
+            }
             Action::Vndb(slot, candidate, _, _) => Some(ArtworkRequest {
                 slot: *slot,
                 source: candidate.source(),
@@ -2613,10 +2617,15 @@ impl Workflow {
             .is_none_or(|pending| pending.token != token)
         {
             // An edit or navigation invalidated the result, but the task's
-            // controls can now issue another request.
+            // controls can now issue another request. Entry changes may have
+            // queued a new gallery while the cancelled frame was exiting.
             task.bump();
+            if task.in_gallery() && task.pe.is_some() && !task.editor.frozen {
+                self.load_gallery(key)?;
+            }
             return Ok(Vec::new());
         }
+        task.icons.frame = None;
         let pending = task.pending_meta.take().unwrap();
         task.message.clear();
         let detail = pending.detail;
@@ -2646,12 +2655,23 @@ impl Workflow {
                     Some(wdeck_metadata::MetadataError::LocalFileUnavailable)
                 )
             }) {
+                // This is the live frame's stamp check, not a stale completion.
+                // Preserve review even if losing the early source also ends
+                // the in-flight rebind. A formal file can still fill the gap.
+                let early = task.icons.early.is_some();
+                task.icons.review |= task.new_import() && task.pe.is_some();
                 task.reset_probe();
-                task.probe = entry::Probe::Failed("启动文件已变化，请重新读取");
+                if early {
+                    task.icons.waiting = Some("启动文件已变化，等待正式文件");
+                } else {
+                    task.probe = entry::Probe::Failed("启动文件已变化，请重新读取");
+                }
             }
         }
         match result {
-            Ok(Metadata::Committed(_) | Metadata::Nup(_)) => return Ok(Vec::new()),
+            Ok(Metadata::Committed(_) | Metadata::Nup(_) | Metadata::Rejected(_)) => {
+                return Ok(Vec::new())
+            }
             Ok(Metadata::Works(_, results)) if detail.is_some() => {
                 if let Some(w) = results.works.into_iter().find(|w| {
                     Some(&w.id) == detail.as_ref()
@@ -2800,7 +2820,11 @@ impl Workflow {
             }
         }
         let resume_gallery = try_next_image || task.message.is_empty();
+        let recheck = task.icons.waiting.is_some();
         self.changed(db, key)?;
+        if recheck {
+            self.inspect_next();
+        }
         if resume_gallery {
             self.load_gallery(key)?;
         }

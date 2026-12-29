@@ -1524,7 +1524,114 @@ def exercise_network_protocols(app, out, tmp):
         assert saved["info"]["endpoint"]["protocol"] == {"Ftp": {"confirmed": scope}}
     print("Network protocols, HTTPS and explicit FTPS default, scoped FTP cancel and save passed")
 
+def exercise_import_icons(app, out, tmp):
+    """Exercise the real full remote wizard. Local dialogs must consume their own B/A."""
+    task = "import:icons"
+
+    def wizard(revision, feedback=None, editing=False):
+        tab = 1 if editing else 2
+        cursor = "name" if editing else "exe-limit"
+        page = quick_page(revision, 42, 40, 0, f"editor/fixture/{tab}", cursor)["Page"]
+        field = dict(page["fields"][2], key=cursor, label="查看 EXE 图标读取限制",
+                     value="", icon="", control="Action")
+        if editing:
+            field.update(label="游戏名称", control={"Text": dict(limit=100, secret=False)},
+                         keep_edit=True)
+        page.update(style="Wizard", title="编辑资料", tabs=True, metadata_editor=True,
+                    steps=["资料来源", "基本资料", "图片素材", "预览"], step=tab,
+                    fields=[field], exe_feedback=feedback)
+        return page
+
+    def limit(automatic, request=0):
+        return {"Limit": dict(id=1 if automatic else 2, automatic=automatic, request=request,
+                              title="暂时无法提取 EXE 图标" if automatic else "部分 EXE 图标无法读取",
+                              message="Game.exe 的文件大小为 32 MiB，网络预读上限为 16 MiB。"
+                              if automatic else "Game.exe 的单帧大小为 3 MiB，上限为 2 MiB。")}
+
+    with client(app, "import", tmp, task=task, page=wizard(1)) as (link, _):
+        def check(serial):
+            send(link, {"Ping": serial})
+            assert read(link)["command"] == {"Pong": serial}, "local feedback leaked input"
+
+        def frame(name):
+            time.sleep(.25)
+            return screenshot(out, "import-icons-" + name)
+
+        def toast_area(image):
+            return image.crop(header_coordinates(image, (620, 426, 930, 468)))
+
+        send(link, {"Theme": dict(reduced=True)})
+        base = frame("gallery")
+        send(link, {"Page": wizard(2, limit(True))})
+        automatic = frame("automatic")
+        assert ImageChops.difference(automatic, base).getbbox(), "missing automatic limit"
+        send(link, {"Navigate": "b"})
+        check(12)
+        send(link, {"Page": wizard(3, limit(True))})
+        send(link, {"Navigate": "a"})
+        expect_page_field(link, 3, "exe-limit")
+        send(link, {"Page": wizard(4, limit(False))})
+        send(link, {"Navigate": "a"})
+        expect_page_field(link, 4, "exe-limit")
+        send(link, {"Page": wizard(5, limit(False, 5))})
+        manual = frame("manual")
+        assert ImageChops.difference(manual, automatic).getbbox(), "manual limit text unchanged"
+        key("Return")
+        check(15)
+        send(link, {"Navigate": "a"})
+        expect_page_field(link, 5, "exe-limit")
+
+        # A hidden task is not eligible for a toast on its next activation.
+        send(link, {"Page": wizard(6, editing=True)})
+        quiet = toast_area(frame("quiet"))
+        activate_client(link, task, 2, active=False, visible=False)
+        send(link, {"Page": wizard(7, {"Available": 7}, editing=True)})
+        check(17)
+        activate_client(link, task, 3, page=wizard(7, {"Available": 7}, editing=True))
+        assert toast_area(frame("resumed")).tobytes() == quiet.tobytes(), "stale toast replayed"
+
+        send(link, {"Navigate": "a"})
+        check(20)
+        xd("type", "keep")
+        send(link, {"Page": wizard(8, {"Available": 8}, editing=True)})
+        check(18)
+        before = toast_area(frame("typing"))
+        send(link, {"Navigate": "y"})
+        expect_page_field(link, 8, "name", "keep")
+        shown = toast_area(frame("available"))
+        assert shown.tobytes() != quiet.tobytes(), "missing deferred EXE toast"
+        assert shown.tobytes() != before.tobytes(), "toast interrupted editing"
+        time.sleep(3.5)
+        send(link, {"Page": wizard(9, {"Available": 8}, editing=True)})
+        assert toast_area(frame("expired")).tobytes() == quiet.tobytes(), "toast replayed"
+
+        # A local menu remains the input owner across a late update. Closing
+        # it may show the new limit, which consumes the second B itself.
+        dropdown = wizard(10)
+        dropdown["fields"][0].update(control={"Choice": dict(items=["A", "B"], index=0)},
+                                      keep_edit=True)
+        send(link, {"Page": dropdown})
+        send(link, {"Navigate": "a"})
+        later = limit(True)
+        later["Limit"]["id"] = 3
+        send(link, {"Page": dict(dropdown, revision=11, exe_feedback=later)})
+        send(link, {"Navigate": "b"})
+        check(21)
+        title = header_coordinates(automatic, (280, 190, 600, 256))
+        assert frame("after-dropdown").crop(title).tobytes() == (
+            automatic.crop(title).tobytes()
+        ), "the held limit did not appear after dismissing the menu"
+        send(link, {"Navigate": "b"})
+        check(22)
+        send(link, {"Page": wizard(12, limit(False, 12))})
+        send(link, {"Page": wizard(13)})
+        send(link, {"Navigate": "a"})
+        expect_page_field(link, 13, "exe-limit")
+        print("Import wizard EXE dialogs, receipt deduplication, focus and deferred toast passed")
+
+
 def exercise_import(app, out, tmp, brand):
+    exercise_import_icons(app, out, tmp)
     with client(app, "import", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 导入游戏"
         page=quick_page(1, 42, 40, 0, "import:fixture", "")["Page"]

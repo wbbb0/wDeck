@@ -266,6 +266,15 @@ impl Workflow {
         key: &str,
         selected: [String; 4],
     ) -> Result<Vec<Outcome>> {
+        if self.tasks[key].entry_needs_review() {
+            if !self.tasks[key].in_editor() {
+                self.transition(db, key, Step::Metadata)?;
+            }
+            let task = self.task(key)?;
+            task.editor.overlay = editor::Overlay::Entry;
+            task.bump();
+            return Ok(vec![Outcome::Inform("启动文件已变化，请重新选择")]);
+        }
         let task = &self.tasks[key];
         let job = task
             .prepared

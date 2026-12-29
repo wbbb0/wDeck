@@ -1341,7 +1341,15 @@ impl Workflow {
                 t.editor.loading = Some((id, true));
                 self.metadata(
                     key,
-                    Action::Icon(source, stamp, group, language, frame, path),
+                    Action::Icon(
+                        source,
+                        stamp,
+                        group,
+                        language,
+                        frame,
+                        path,
+                        Cancellation::default(),
+                    ),
                 )?;
                 return Ok(());
             }

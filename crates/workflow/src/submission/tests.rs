@@ -523,6 +523,22 @@ fn restarting_with_incomplete_protection_cannot_publish_verified_bytes() -> Resu
 }
 
 #[test]
+fn changed_preview_redirects_confirmation_to_entry_selection() -> Result<()> {
+    let mut import = Import::new()?;
+    import.complete(import.prepared())?;
+    import.w.task(&import.key)?.icons.review = true;
+    let result = import.field("confirm")?;
+    assert!(matches!(result.as_slice(), [Outcome::Inform(_)]));
+    assert!(!import.w.submitted(&import.key));
+    let page = import.w.page(&import.key).unwrap();
+    assert_eq!(page.title, "选择启动文件");
+    assert_eq!(import.w.tasks[&import.key].name, "保留标题");
+    import.field("entry-file-0")?;
+    assert!(!import.w.tasks[&import.key].entry_needs_review());
+    Ok(())
+}
+
+#[test]
 fn a_preview_of_different_bytes_requires_review_before_registration() -> Result<()> {
     for seen in [b"old", b"one"] {
         let mut f = Import::new()?;

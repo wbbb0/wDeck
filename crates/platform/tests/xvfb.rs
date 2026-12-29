@@ -1543,6 +1543,72 @@ fn override_redirect_menu_outside_client_list_is_observed_without_stealing_focus
 }
 
 #[test]
+#[ignore = "requires a local Xvfb executable"]
+fn managed_window_edges_follow_the_server_order_without_inventing_maps_on_rescan() {
+    let server = Server::start();
+    let (c, root) = server.connect();
+    let home = window(&c, root, b"home", true);
+    let first = window(&c, root, b"first", false);
+    let last = window(&c, root, b"last", false);
+    let platform = wdeck_platform::spawn_with_focus(
+        Some(server.display.clone()),
+        wdeck_platform::FocusControl::SessionOwner,
+    )
+    .unwrap();
+    wait_event(&platform, |event| {
+        assert!(!matches!(event, Event::WindowChanges { .. }));
+        matches!(event, Event::Windows(w) if w.len() == 3)
+    });
+    platform
+        .commands
+        .send(Command::Focus {
+            generation: 1,
+            window: home,
+            app_id: 0,
+        })
+        .unwrap();
+    wait_event(&platform, |event| {
+        matches!(event, Event::Focused { generation: 1, .. })
+    });
+    c.grab_server().unwrap().check().unwrap();
+    c.map_window(last).unwrap().ignore_error();
+    c.map_window(first).unwrap().ignore_error();
+    c.ungrab_server().unwrap().check().unwrap();
+    let mut seen = Vec::new();
+    wait_event(&platform, |event| {
+        if let Event::WindowChanges {
+            changes, windows, ..
+        } = event
+        {
+            assert_eq!(changes.generation, 1);
+            assert!(changes.mapped.iter().all(|xid| windows
+                .iter()
+                .any(|w| w.window == *xid && w.pid_verified && w.mapped)));
+            seen.extend_from_slice(&changes.mapped);
+        }
+        seen.len() >= 2
+    });
+    assert_eq!(seen, [last, first]);
+    platform.commands.send(Command::Scan).unwrap();
+    wait_event(&platform, |event| {
+        assert!(!matches!(event, Event::WindowChanges { .. }));
+        matches!(event, Event::Windows(w) if w.len()==3)
+    });
+    c.unmap_window(first).unwrap().check().unwrap();
+    wait_event(
+        &platform,
+        |event| matches!(event, Event::WindowChanges { changes, .. } if changes.retired == [first] && changes.mapped.is_empty()),
+    );
+    c.map_window(first).unwrap().check().unwrap();
+    wait_event(
+        &platform,
+        |event| matches!(event, Event::WindowChanges { changes, .. } if changes.mapped == [first]),
+    );
+    platform.commands.send(Command::Shutdown).unwrap();
+    platform.thread.join().unwrap();
+}
+
+#[test]
 #[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
 fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
     use x11rb::protocol::xproto::ClientMessageEvent;
@@ -1630,7 +1696,12 @@ fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
             .ignore_error();
         c.ungrab_server().unwrap().check().unwrap();
         wait_event(&platform, |event| match event {
-            Event::ActivationRequested { request, windows } => {
+            Event::ActivationRequested { request, windows }
+            | Event::WindowChanges {
+                request: Some(request),
+                windows,
+                ..
+            } => {
                 assert_eq!(request.generation, 1);
                 assert_eq!(request.window, child);
                 assert!(windows
@@ -1663,15 +1734,29 @@ fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
             .send(Command::VerifyFocus { generation: 1 })
             .unwrap();
         wait_event(&platform, |event| {
-            assert!(!matches!(event, Event::ActivationRequested { .. }));
+            assert!(!matches!(
+                event,
+                Event::ActivationRequested { .. }
+                    | Event::WindowChanges {
+                        request: Some(_),
+                        ..
+                    }
+            ));
             matches!(event, Event::FocusVerified { generation: 1, .. })
         });
         request(base, 1);
         request(child, 2);
         c.unmap_window(child).unwrap().check().unwrap();
         wait_event(&platform, |event| {
-            assert!(!matches!(event, Event::ActivationRequested { .. }));
-            matches!(event, Event::Windows(windows) if windows.iter().any(|w| w.window == child && !w.mapped))
+            assert!(!matches!(
+                event,
+                Event::ActivationRequested { .. }
+                    | Event::WindowChanges {
+                        request: Some(_),
+                        ..
+                    }
+            ));
+            matches!(event, Event::WindowChanges{changes,windows,..} if changes.retired.contains(&child) && windows.iter().any(|w| w.window == child && !w.mapped))
         });
         if round == 1 {
             c.grab_server().unwrap().check().unwrap();
@@ -1679,8 +1764,15 @@ fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
             c.destroy_window(child).unwrap().check().unwrap();
             c.ungrab_server().unwrap().check().unwrap();
             wait_event(&platform, |event| {
-                assert!(!matches!(event, Event::ActivationRequested { .. }));
-                matches!(event, Event::Windows(windows) if windows.iter().all(|w| w.window != child))
+                assert!(!matches!(
+                    event,
+                    Event::ActivationRequested { .. }
+                        | Event::WindowChanges {
+                            request: Some(_),
+                            ..
+                        }
+                ));
+                matches!(event, Event::WindowChanges{changes,windows,..} if changes.retired.contains(&child) && windows.iter().all(|w| w.window != child))
             });
         }
     }
@@ -1741,7 +1833,12 @@ fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
         }
         c.ungrab_server().unwrap().check().unwrap();
         wait_event(&platform, |event| match event {
-            Event::ActivationRequested { request, windows } => {
+            Event::ActivationRequested { request, windows }
+            | Event::WindowChanges {
+                request: Some(request),
+                windows,
+                ..
+            } => {
                 assert_eq!(
                     request,
                     &wdeck_platform::Activation {

@@ -1076,7 +1076,7 @@ impl Core {
                     self.expire_launches()?;
                 }
                 if let Some(launch) = self.monitor.game_launches.get(id) {
-                    let target = self.tasks.target(id, |w| self.ui.owns(w));
+                    let target = self.tasks.launch_target(id);
                     if let Some(target) =
                         target.filter(|target| launch.gate.ready(Some(target), Instant::now()))
                     {
@@ -1285,7 +1285,7 @@ impl Core {
             || self.ending_task(&id)
             || self.ending_task("steam")
             || !self.game_launch_active(&id, Instant::now())
-            || self.tasks.owned_window(&id).is_some()
+            || self.tasks.launch_target(&id).is_some()
         {
             return None;
         }
@@ -1331,7 +1331,7 @@ impl Core {
             {
                 continue;
             }
-            let target = self.tasks.target(&id, |w| self.ui.owns(w));
+            let target = self.tasks.launch_target(&id);
             let game_visible = target.is_some();
             let launch = self.monitor.game_launches.get_mut(&id).expect("launch");
             let decision = launch.gate.observe(target.clone(), now);
@@ -1393,6 +1393,7 @@ impl Core {
     pub(super) fn find_launch(&mut self) -> Result<()> {
         let now = Instant::now();
         self.monitor.launch_timer = None;
+        self.recheck_window_owner()?;
         if self.focus.target.is_some()
             || self.waiting.is_some()
             || !self.focus.confirmed
@@ -1440,7 +1441,7 @@ impl Core {
         let Some(id) = self.launching.clone() else {
             return Ok(());
         };
-        let target = self.tasks.target(&id, |w| self.ui.owns(w));
+        let target = self.tasks.launch_target(&id);
         let decision = self.monitor.launch_gate.observe(target.clone(), now);
         if decision == LaunchDecision::Wait {
             return Ok(());

@@ -536,7 +536,7 @@ impl Core {
         {
             self.monitor.motion.waiting_launch = None;
             if self.theme.reduced || self.control.leaving.is_some() {
-                return self.go(id);
+                return self.open_without_motion(id, launch_target);
             }
             let mut spec = visual(MotionKind::ExpandFromHome, "home", Some(id));
             spec.rect = self.monitor.motion.anchor_for(id);
@@ -553,7 +553,21 @@ impl Core {
             spec.art = self.task_identity(id).1;
             return self.motion_exit_to(Role::Home, id, 0, Some(spec), launch_target);
         }
-        self.go(id)
+        self.open_without_motion(id, launch_target)
+    }
+
+    fn open_without_motion(
+        &mut self,
+        id: &str,
+        launch_target: Option<focus::Target>,
+    ) -> Result<()> {
+        let Some(base) = launch_target else {
+            return self.go(id);
+        };
+        if self.launch_handoff_allowed() && self.switchable_task(id) && !self.activity.closing(id) {
+            self.request_window(focus::Scene { base, layer: None })?;
+        }
+        Ok(())
     }
 
     pub(super) fn show_home(&mut self) -> Result<()> {
@@ -712,12 +726,7 @@ impl Core {
                     self.emit_home_motion(None);
                     return self.expire_launches();
                 }
-                if self
-                    .tasks
-                    .target(&target.task, |w| self.ui.owns(w))
-                    .as_ref()
-                    != Some(target)
-                {
+                if self.tasks.launch_target(&target.task).as_ref() != Some(target) {
                     if application {
                         self.show_launch_card(&exit.destination, None);
                         return self.find_launch();
@@ -727,6 +736,7 @@ impl Core {
                     }
                     return Ok(());
                 }
+                return self.open_without_motion(&exit.destination, exit.launch_target);
             }
             if self.switchable_task(&exit.destination)
                 || exit.destination == Role::Switcher.task() && self.focus.nested_sidebar()

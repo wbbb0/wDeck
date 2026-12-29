@@ -3,7 +3,7 @@
 use crate::{db::Record, focus::Target};
 use std::collections::{HashMap, HashSet};
 use wdeck_launcher::{ProcessIdentity as Process, SteamClientLease};
-use wdeck_platform::WindowInfo;
+use wdeck_platform::{WindowInfo, WindowKind};
 use wdeck_protocol::{Card, Role, TaskClose, WindowPreview};
 
 pub(super) fn preview(w: &WindowInfo, blurred: bool) -> Option<WindowPreview> {
@@ -83,6 +83,24 @@ pub struct Tasks {
 }
 fn active(w: &WindowInfo) -> bool {
     w.mapped && !w.overlay && w.window > 1
+}
+pub(super) fn untyped_popup(w: &WindowInfo) -> bool {
+    w.kind == WindowKind::Unknown && !w.supports_delete && !w.dialog()
+}
+// Automated transitions must never turn a native menu or notification into
+// the input owner, even after the launcher's process census catches up.
+pub(super) fn application(w: &WindowInfo) -> bool {
+    active(w)
+        && w.pid_verified
+        && w.pid != 0
+        && w.start_time.is_some()
+        && !w.override_redirect
+        && !Role::reserved_app_id(w.app_id)
+        && !matches!(
+            w.kind,
+            WindowKind::Menu | WindowKind::Tooltip | WindowKind::Other
+        )
+        && !untyped_popup(w)
 }
 impl Tasks {
     pub fn steam_busy(
@@ -221,10 +239,21 @@ impl Tasks {
         )
     }
     pub fn owned_window(&self, task: &str) -> Option<&WindowInfo> {
+        self.ranked_window(task, |_| true)
+    }
+    fn ranked_window(
+        &self,
+        task: &str,
+        accepts: impl Fn(&WindowInfo) -> bool,
+    ) -> Option<&WindowInfo> {
         self.windows
             .iter()
-            .filter(|w| self.candidate(w) == Some(task))
+            .filter(|w| accepts(w) && self.candidate(w) == Some(task))
             .max_by_key(|w| self.rank(task, w))
+    }
+    pub(super) fn launch_target(&self, task: &str) -> Option<Target> {
+        self.ranked_window(task, application)
+            .map(|w| self.window_target(task, w))
     }
     // Group live windows, not launch requests or past visits. A modal
     // replaces its parent's target without changing the card's identity.
@@ -243,7 +272,7 @@ impl Tasks {
     }
     pub fn steam_prompt(&self, w: &WindowInfo) -> bool {
         self.steam_ready
-            && active(w)
+            && application(w)
             && !self.ephemeral(w)
             && self.ids.get("steam") == Some(&w.app_id)
             && self.owner(w) == Some("steam")
@@ -251,7 +280,7 @@ impl Tasks {
     pub(super) fn dialogs<'a>(&'a self, task: &'a str) -> impl Iterator<Item = &'a WindowInfo> {
         self.windows
             .iter()
-            .filter(move |w| w.dialog() && !w.override_redirect && self.candidate(w) == Some(task))
+            .filter(move |w| w.dialog() && application(w) && self.candidate(w) == Some(task))
     }
     pub(super) fn sole_dialog<'a>(&'a self, task: &'a str) -> Option<&'a WindowInfo> {
         let mut dialogs = self.dialogs(task);
@@ -277,6 +306,10 @@ impl Tasks {
         self.ephemeral.retain(|w| current.contains(w));
         self.selected.retain(|_, w| current.contains(w));
     }
+    pub(super) fn retire_windows(&mut self, retired: &[u32]) {
+        self.ephemeral.retain(|w| !retired.contains(&w.window));
+        self.selected.retain(|_, w| !retired.contains(&w.window));
+    }
     pub fn select(&mut self, task: &str, window: u32) {
         if let Some(w) = self.windows.iter().find(|w| {
             w.window == window && !w.dialog() && !self.ephemeral(w) && self.owner(w) == Some(task)
@@ -296,18 +329,33 @@ impl Tasks {
         &'a self,
         is_ui: impl Fn(&WindowInfo) -> bool + 'a,
     ) -> impl Iterator<Item = &'a WindowInfo> {
-        self.windows.iter().filter(move |w| {
-            active(w)
-                && !self.ephemeral(w)
-                && !w.dialog()
-                && !is_ui(w)
-                && w.pid > 0
-                && !w.title.is_empty()
-                && self.owner(w).is_none()
-                && w.transient_for.is_none()
-                && w.supports_delete
-                && !Role::reserved_app_id(w.app_id)
-        })
+        self.windows
+            .iter()
+            .filter(move |w| self.is_external(w, &is_ui))
+    }
+    fn is_external(&self, w: &WindowInfo, is_ui: impl Fn(&WindowInfo) -> bool) -> bool {
+        active(w)
+            && !self.ephemeral(w)
+            && !w.dialog()
+            && !is_ui(w)
+            && w.pid > 0
+            && !w.title.is_empty()
+            && self.owner(w).is_none()
+            && w.transient_for.is_none()
+            && w.supports_delete
+            && !Role::reserved_app_id(w.app_id)
+    }
+    pub(super) fn mapped_target(
+        &self,
+        w: &WindowInfo,
+        is_ui: impl Fn(&WindowInfo) -> bool,
+    ) -> Option<Target> {
+        if let Some(task) = self.candidate(w) {
+            Some(self.window_target(task, w))
+        } else {
+            self.is_external(w, is_ui)
+                .then(|| self.window_target(&Self::foreign_id(w), w))
+        }
     }
     pub fn target(&self, id: &str, ui: impl Fn(&WindowInfo) -> bool) -> Option<Target> {
         let w = if id.starts_with("window:") {
@@ -315,17 +363,20 @@ impl Tasks {
         } else {
             self.owned_window(id)?
         };
+        Some(self.window_target(id, w))
+    }
+    fn window_target(&self, id: &str, w: &WindowInfo) -> Target {
         let app_id = if w.app_id != 0 {
             w.app_id
         } else {
             self.ids.get(id).copied().unwrap_or_default()
         };
-        Some(Target {
+        Target {
             task: id.into(),
             window: w.window,
             role: None,
             app_id,
-        })
+        }
     }
     pub(super) fn window_close(w: &WindowInfo) -> Option<TaskClose> {
         (w.supports_delete && w.pid != 0).then_some(TaskClose::Window {

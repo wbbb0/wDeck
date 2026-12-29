@@ -1,7 +1,7 @@
 use crate::{
     shortcuts::{Shortcuts, SidebarClock},
     x11::{Display, ExpectedFocus, FocusSignature, Hover, WindowChange},
-    Command, Event, Platform,
+    Command, Event, Platform, WindowChanges,
 };
 use std::{
     collections::BTreeSet,
@@ -68,8 +68,8 @@ pub(crate) fn spawn(display: Option<String>, control: crate::FocusControl) -> io
                 verify_requested: None,
             };
             actor.register_shortcuts();
-            actor.scan();
-            actor.observe_focus(false, None);
+            actor.scan(None);
+            actor.observe_focus(false, None, &mut None);
             loop {
                 let mut handled = 0;
                 for command in bridge_rx.try_iter().take(COMMAND_BATCH) {
@@ -162,9 +162,26 @@ impl Actor {
         }
     }
 
-    fn scan(&mut self) {
+    fn inventory(
+        &self,
+        windows: Vec<crate::WindowInfo>,
+        request: Option<crate::Activation>,
+        changes: Option<WindowChanges>,
+    ) {
+        self.report(match (changes, request) {
+            (Some(changes), request) => Event::WindowChanges {
+                changes,
+                request,
+                windows,
+            },
+            (None, Some(request)) => Event::ActivationRequested { request, windows },
+            (None, None) => Event::Windows(windows),
+        });
+    }
+
+    fn scan(&mut self, changes: Option<WindowChanges>) {
         match self.display.scan() {
-            Ok(Some(windows)) => self.report(Event::Windows(windows)),
+            Ok(Some(windows)) => self.inventory(windows, None, changes),
             Ok(None) => (),
             Err(message) => self.report(Event::Error(message)),
         }
@@ -260,7 +277,7 @@ impl Actor {
                 message,
             }),
         }
-        self.observe_focus(false, None);
+        self.observe_focus(false, None, &mut None);
     }
 
     fn verify_focus(&mut self, generation: u64) {
@@ -273,7 +290,7 @@ impl Actor {
             return;
         };
         let windows = self.display.focus_windows(expected);
-        self.observe_focus(false, None);
+        self.observe_focus(false, None, &mut None);
         match windows {
             Ok(windows)
                 if self
@@ -301,6 +318,10 @@ impl Actor {
         let mut titles = BTreeSet::new();
         let mut inspect_focus = scan;
         let mut activation = None;
+        let mut changes = WindowChanges {
+            generation: self.generation,
+            ..Default::default()
+        };
         let mut keyboard_mapping = false;
         let mut shortcuts = Vec::new();
         let mut full_batch = true;
@@ -329,11 +350,38 @@ impl Actor {
             if activation.is_some() && retired == activation {
                 activation = None;
             }
+            // StructureNotify also arrives on each selected child. Only the
+            // server's root SubstructureNotify is an ordered lifetime edge.
+            if self.generation != 0
+                && self.display.focus_control == crate::FocusControl::SessionOwner
+            {
+                let root = self.display.root;
+                match &event {
+                    XEvent::MapNotify(e)
+                        if e.event == root
+                            && e.response_type & 0x80 == 0
+                            && !e.override_redirect =>
+                    {
+                        changes.mapped.push(e.window)
+                    }
+                    XEvent::UnmapNotify(e) if e.event == root && e.response_type & 0x80 == 0 => {
+                        changes.retire(e.window)
+                    }
+                    XEvent::DestroyNotify(e) if e.event == root && e.response_type & 0x80 == 0 => {
+                        changes.retire(e.window)
+                    }
+                    XEvent::ReparentNotify(e) if e.event == root && e.response_type & 0x80 == 0 => {
+                        changes.retire(e.window)
+                    }
+                    _ => (),
+                }
+            }
             match &event {
                 // A pinned Gamescope base can take focus back before the end
                 // of this batch. Keep the last explicit client request separate
                 // from the actual keyboard focus and refresh its identity first.
                 XEvent::ClientMessage(event) if self.display.client_activation(event) => {
+                    changes.before_request = changes.mapped.len();
                     activation =
                         (self.generation != 0 && self.pending.is_none()).then_some(event.window);
                 }
@@ -408,8 +456,29 @@ impl Actor {
                 .pending
                 .as_ref()
                 .is_some_and(|pending| !shortcuts.is_empty() || Instant::now() >= pending.deadline);
+        // A real user switch in this batch owns the original input epoch,
+        // even if X focus moved before we can report its shortcut.
+        if !shortcuts.is_empty() {
+            activation = None;
+            if !changes.mapped.is_empty()
+                && shortcuts.iter().any(|e| matches!(e, Event::Sidebar(_)))
+            {
+                // A completed press already carries its generation and time
+                // proof. Preserve shortcut order before ExternalFocus can
+                // revoke that generation. Session still checks both proofs.
+                for shortcut in shortcuts.drain(..) {
+                    self.report(shortcut);
+                }
+            }
+            changes.mapped.clear();
+        }
+        let mut changes =
+            (!changes.mapped.is_empty() || !changes.retired.is_empty()).then_some(changes);
+        if changes.is_some() {
+            self.display.force_scan();
+        }
         if inspect_focus {
-            scan = self.observe_focus(scan, activation.filter(|_| shortcuts.is_empty()));
+            scan = self.observe_focus(scan, activation, &mut changes);
         }
         for shortcut in shortcuts {
             self.report(shortcut);
@@ -419,12 +488,12 @@ impl Actor {
         }
         let renamed = !titles.is_empty();
         if scan || (renamed && full_batch) {
-            self.scan();
+            self.scan(changes);
         } else if renamed {
             match self.display.refresh_titles(titles) {
                 Ok(Some(windows)) => self.report(Event::Windows(windows)),
                 Ok(None) => (),
-                Err(_) => self.scan(),
+                Err(_) => self.scan(None),
             }
         }
         let verify = self.verify_requested.take();
@@ -471,7 +540,12 @@ impl Actor {
         }
     }
 
-    fn observe_focus(&mut self, mut scan: bool, activation: Option<u32>) -> bool {
+    fn observe_focus(
+        &mut self,
+        mut scan: bool,
+        activation: Option<u32>,
+        changes: &mut Option<WindowChanges>,
+    ) -> bool {
         let mut actual = self.observed_focus();
         if let Some(pending) = &self.pending {
             if self.display.matches_focus(actual, pending.expected) {
@@ -512,10 +586,7 @@ impl Actor {
                         windows.iter().any(|w| w.window == r.window && w.mapped)
                             && self.display.activation(actual, r.generation, r.window) == Some(*r)
                     });
-                    self.report(match request {
-                        Some(request) => Event::ActivationRequested { request, windows },
-                        None => Event::Windows(windows),
-                    });
+                    self.inventory(windows, request, changes.take());
                 }
                 Ok(None) => (),
                 Err(message) => self.report(Event::Error(message)),
@@ -530,6 +601,18 @@ impl Actor {
             });
         }
         scan
+    }
+}
+
+impl WindowChanges {
+    fn retire(&mut self, window: u32) {
+        if let Some(index) = self.mapped.iter().position(|w| *w == window) {
+            self.mapped.remove(index);
+            if index < self.before_request {
+                self.before_request -= 1;
+            }
+        }
+        self.retired.push(window);
     }
 }
 

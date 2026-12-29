@@ -6,6 +6,7 @@ use wdeck_input::{
 };
 
 mod routes;
+mod windows;
 pub(crate) use routes::Routes;
 
 fn navigation(action: Navigation) -> Nav {
@@ -29,6 +30,7 @@ fn navigation(action: Navigation) -> Nav {
 
 #[derive(Default)]
 pub(super) struct FocusGuard {
+    windows: windows::Visits,
     menu: Option<NativeMenu>,
     recovery: Option<Recovery>,
     scan_at: Option<Instant>,
@@ -229,9 +231,7 @@ fn same_task_menu(tasks: &Tasks, scene: &Scene, w: &WindowInfo) -> bool {
         && w.window != scene.base.window
         && same_owner
         && (scene.base.app_id == 0 || w.app_id == 0 || scene.base.app_id == w.app_id)
-        && (tasks.ephemeral(w)
-            || (foreign && w.dialog())
-            || (w.kind == platform::WindowKind::Unknown && !w.supports_delete && !w.dialog()))
+        && (tasks.ephemeral(w) || (foreign && w.dialog()) || tasks::untyped_popup(w))
 }
 
 fn role_of(task: &str) -> Option<Role> {
@@ -642,6 +642,9 @@ impl Core {
         let Some(scene) = self.intended_scene().filter(|s| s.base.task == task) else {
             return Ok(());
         };
+        if let Some(next) = self.previous_window(scene) {
+            return self.request_window(next);
+        }
         if scene.switcher().is_some() {
             if let Some(next) = self
                 .home_target()
@@ -1218,12 +1221,20 @@ impl Core {
     }
 
     pub(super) fn display(&mut self, msg: X) -> Result<()> {
-        let activation = match &msg {
-            X::ActivationRequested { request, .. } => Some(*request),
-            _ => None,
+        let (msg, changes, activation) = match msg {
+            X::WindowChanges {
+                changes,
+                windows,
+                request,
+            } => (X::Windows(windows), Some(changes), request),
+            X::ActivationRequested { request, windows } => {
+                (X::Windows(windows), None, Some(request))
+            }
+            msg => (msg, None, None),
         };
         match msg {
-            X::Windows(windows) | X::ActivationRequested { windows, .. } => {
+            X::Windows(windows) => {
+                let changes = changes.as_ref();
                 let procs = windows
                     .iter()
                     .filter(|w| w.mapped && w.pid_verified)
@@ -1235,36 +1246,23 @@ impl Core {
                     })
                     .collect();
                 self.ui.observe_windows(&windows);
+                let lost = self.track_windows(&windows, changes);
                 self.tasks.windows = windows;
                 self.monitor.playtime.recheck();
                 self.tasks.prune_windows();
                 self.pause.verify_windows(&self.tasks);
-                if self.focus.closing.is_some_and(|closing| {
-                    !self
-                        .tasks
-                        .windows
-                        .iter()
-                        .any(|w| w.window == closing && w.mapped)
-                }) {
-                    self.focus.closing = None;
-                }
                 self.run.observe_windows(procs);
                 self.ready_window()?;
-                // The same inventory can also retire the native menu. Resolve
-                // the client's choice before defaulting back to the parent.
-                if let Some(request) = activation.filter(|_| {
-                    self.managed
-                        && self.monitor.seat.accepts_input()
-                        && self.control.leaving.is_none()
-                        && !self.switching.blocks_commands()
-                        && self.waiting.is_none()
+                self.route_windows(changes, activation, lost)?;
+                if self.focus.closing.is_some_and(|closing| {
+                    changes.is_some_and(|c| c.retired.contains(&closing))
+                        || !self
+                            .tasks
+                            .windows
+                            .iter()
+                            .any(|w| w.window == closing && w.mapped)
                 }) {
-                    if let Some(base) = self
-                        .activation_target(request)
-                        .filter(|base| !self.ending_task(&base.task))
-                    {
-                        self.request_focus(Scene { base, layer: None })?;
-                    }
+                    self.focus.closing = None;
                 }
                 self.find_launch()?;
                 if self
@@ -1910,6 +1908,8 @@ impl Core {
     }
     pub(super) fn activated(&mut self, s: Scene) -> Result<()> {
         self.patch_focus_changed()?;
+        self.focus_guard.windows.automatic = None;
+        self.remember_window(&s.base);
         if s.active_host().is_none() || s.base.role.is_some() {
             self.monitor.input_history.invalidate();
         }

@@ -210,6 +210,17 @@ pub struct Activation {
     pub window: u32,
 }
 
+/// Root-child lifetime edges observed in one bounded X11 batch. A pure
+/// inventory scan never implies a new window. Maps retain server order.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WindowChanges {
+    pub generation: u64,
+    pub retired: Vec<u32>,
+    pub mapped: Vec<u32>,
+    /// Number of surviving maps preceding the batch's last activation.
+    pub before_request: usize,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
     Focused {
@@ -231,6 +242,11 @@ pub enum Event {
     /// back to the previous base when a native menu closes.
     ActivationRequested {
         request: Activation,
+        windows: Vec<WindowInfo>,
+    },
+    WindowChanges {
+        changes: WindowChanges,
+        request: Option<Activation>,
         windows: Vec<WindowInfo>,
     },
     Windows(Vec<WindowInfo>),

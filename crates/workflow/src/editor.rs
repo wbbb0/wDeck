@@ -290,6 +290,16 @@ fn valid_date(s: &str) -> bool {
         && parts.next().is_none()
 }
 
+impl Editor {
+    pub(super) fn step(&self) -> Step {
+        if self.tab == 2 {
+            Step::Artwork
+        } else {
+            Step::Metadata
+        }
+    }
+}
+
 impl Task {
     pub(crate) fn cache_path(&mut self) -> Result<PathBuf> {
         if self.editor.cache.is_none() {
@@ -311,15 +321,12 @@ impl Task {
             self.editor.suggested_folder = None;
         }
         self.editor.tab = tab;
-        if tab == 2 {
+        let step = self.editor.step();
+        if step == Step::Artwork {
             self.icons.notice = 0;
         }
         if !self.editing_during_prepare() {
-            self.step = if tab == 2 {
-                Step::Artwork
-            } else {
-                Step::Metadata
-            };
+            self.step = step;
         }
         self.editor.overlay = Overlay::None;
         self.message.clear();

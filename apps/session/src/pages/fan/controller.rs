@@ -147,12 +147,17 @@ impl Controller {
         db: &rusqlite::Connection,
         p: Profile,
         curve: Option<Curve>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         ensure!(self.connected() && !self.incompatible);
         self.saved
             .commit(db, p, curve, self.caps.as_ref().context("控制器未连接")?)?;
         self.apply = true;
-        Ok(())
+        Ok(self.saved.revision)
+    }
+    pub(super) fn saved_current(&self, editor: &Editor) -> bool {
+        !self.incompatible
+            && editor.saved == Some((editor.profile, self.saved.revision))
+            && !editor.dirty(self, editor.profile)
     }
     fn applied(&self) -> bool {
         self.status.is_some_and(|s| {
@@ -170,17 +175,19 @@ impl Controller {
             self.listen_at(profile, curve, step, now);
         }
     }
-    fn listen_at(&mut self, profile: Profile, curve: Curve, step: Option<u8>, at_ms: u64) {
-        if !self.connected()
-            || self.saving()
-            || !self.status.is_some_and(|s| {
+    pub(super) fn can_preview(&self) -> bool {
+        self.connected()
+            && !self.saving()
+            && self.status.is_some_and(|s| {
                 s.accepted == Some(self.saved.revision)
                     && !matches!(
                         s.reason,
                         Reason::Sleep | Reason::Sensor | Reason::Fault | Reason::Power
                     )
             })
-        {
+    }
+    fn listen_at(&mut self, profile: Profile, curve: Curve, step: Option<u8>, at_ms: u64) {
+        if !self.can_preview() {
             return;
         }
         let step = step
@@ -329,16 +336,13 @@ impl Controller {
             Action::Preview { .. } | Action::Renew { .. }
         ) && state.status.preview.is_none();
         if self.audition.is_some()
-            && !self.cancel
-            && (expired
-                || matches!(
-                    state.status.reason,
-                    Reason::Sleep | Reason::Sensor | Reason::Fault | Reason::Power
-                )
-                || previous.is_some_and(|s| {
-                    (!cancelled && s.epoch != state.status.epoch)
-                        || s.profile != state.status.profile
-                }))
+            && (!self.can_preview()
+                || !self.cancel
+                    && (expired
+                        || previous.is_some_and(|s| {
+                            (!cancelled && s.epoch != state.status.epoch)
+                                || s.profile != state.status.profile
+                        })))
         {
             self.audition = None;
             self.cancel = state.status.preview.is_some();
@@ -355,7 +359,7 @@ impl Controller {
             ..Default::default()
         };
         let Some(s) = self.status else {
-            state.text = if editor.saved.is_some() {
+            state.text = if self.saved_current(editor) {
                 "控制器已断开 · 已保存，等待应用"
             } else {
                 "控制器已断开"
@@ -402,7 +406,7 @@ impl Controller {
         if s.profile.is_none() {
             labels.push("档位待确认".into());
         }
-        if editor.saved == Some(editor.profile) && !editor.dirty(self, editor.profile) {
+        if self.saved_current(editor) {
             labels.push(if self.saving() {
                 "正在保存".into()
             } else if s.accepted != Some(self.saved.revision) || s.profile.is_none() {
@@ -522,6 +526,7 @@ impl Core {
         let fan = &mut self.control.fan;
         let ticket = reply.ticket;
         let active = fan.audition.is_some();
+        let was_available = fan.can_preview();
         let previous = reply
             .state
             .as_ref()
@@ -535,7 +540,7 @@ impl Core {
         if !fan.receive(reply) {
             return Ok(());
         }
-        let reset = active && fan.audition.is_none();
+        let reset = active && fan.audition.is_none() || was_available != fan.can_preview();
         let opened = self.pages.fan.as_mut().is_some_and(|editor| {
             if editor
                 .opening
@@ -552,6 +557,9 @@ impl Core {
         if transition {
             if let Some(editor) = self.pages.fan.as_mut() {
                 editor.dialog = None;
+                if fan.incompatible {
+                    editor.saved = None;
+                }
                 // A renewed lease can advertise different defaults and bounds.
                 // Keep compatible edits, never issue an unusable curve permit.
                 if let (Some(before), Some(after), Some(caps)) =

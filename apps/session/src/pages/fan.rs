@@ -27,7 +27,7 @@ pub(super) struct Editor {
     pub(super) serial: u64,
     opening: Option<u64>,
     dialog: Option<Dialog>,
-    saved: Option<Profile>,
+    saved: Option<(Profile, u64)>,
 }
 
 impl Editor {
@@ -111,7 +111,14 @@ impl Editor {
                 Field::new("preview_input", "模拟温度")
                     .range(0, 17, 1, 0)
                     .preview_ticks(labels)
-                    .unavailable_if(!fan.connected(), "控制器已断开"),
+                    .unavailable_if(
+                        !fan.can_preview(),
+                        if fan.connected() {
+                            "暂时无法试听"
+                        } else {
+                            "控制器已断开"
+                        },
+                    ),
                 Field::new("stop", "低温停转")
                     .toggle(c.stop)
                     .note(if c.stop {
@@ -150,15 +157,13 @@ impl Editor {
             ])
             .primary_fields(&["curve", "preview_input"]);
         if !fan.connected() {
-            page.push(
-                Field::new("fan.retry", "重试连接")
-                    .action()
-                    .note(if self.saved.is_some() {
-                        "已保存，等待应用"
-                    } else {
-                        "控制器已断开"
-                    }),
-            );
+            page.push(Field::new("fan.retry", "重试连接").action().note(
+                if fan.saved_current(self) {
+                    "已保存，等待应用"
+                } else {
+                    "控制器已断开"
+                },
+            ));
         } else if fan.incompatible {
             page.note = "配置不兼容，已使用安全默认值".into();
         }
@@ -474,9 +479,9 @@ impl Core {
             let result = self.control.fan.save(&self.db, p, next);
             let editor = self.pages.fan.as_mut().unwrap();
             editor.dialog = None;
-            if result.is_ok() {
+            if let Ok(revision) = result {
                 editor.drafts[p] = self.control.fan.baseline().unwrap()[p];
-                editor.saved = Some(p);
+                editor.saved = Some((p, revision));
             } else {
                 self.inform("未能保存风扇曲线，草稿已保留");
             }

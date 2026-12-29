@@ -428,8 +428,7 @@ impl Core {
         if let Some(view) = view {
             self.enter_management_page(role, view)?;
         } else if role == pages::SETTINGS {
-            self.restore_settings_device_view()?;
-            self.replay(role);
+            self.resume_settings_page()?;
         } else {
             ensure!(self.pages.view(role).is_some(), "missing application work");
             self.render_page(role)?;

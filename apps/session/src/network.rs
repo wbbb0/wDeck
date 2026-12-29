@@ -279,7 +279,10 @@ impl State {
             .find(|i| i.key == path.key && i.revision == path.revision)
             .ok_or(NetworkError::Changed)
     }
-    fn available(&self, path: &RemotePath) -> wdeck_remote::Result<&ConnectionInfo> {
+    pub(crate) fn connections(&self) -> &[ConnectionInfo] {
+        &self.items
+    }
+    pub(crate) fn available(&self, path: &RemotePath) -> wdeck_remote::Result<&ConnectionInfo> {
         let info = self.find(path)?;
         if self.pending.values().any(|request| {
             matches!(&request.effect, Effect::Clear { path: pending, .. } if pending.key == path.key)
@@ -776,12 +779,37 @@ impl Core {
         persist_connections(&tx, &items)?;
         tx.commit()?;
         self.update_network_catalog(items);
+        self.save_connections_changed();
         Ok(())
     }
     fn update_network_catalog(&mut self, items: Vec<ConnectionInfo>) {
         self.workflow
             .set_connections(self.network.pool.clone(), items.clone());
         self.network.items = items;
+    }
+    pub(crate) fn browse_save_directory(
+        &mut self,
+        path: RemotePath,
+        password: Option<String>,
+    ) -> wdeck_remote::Result<u64> {
+        if !save_settings::supported(self.network.available(&path)?) {
+            return Err(NetworkError::Invalid);
+        }
+        let epoch = self
+            .ui
+            .epoch(pages::SETTINGS)
+            .ok_or(NetworkError::Cancelled)?;
+        let ticket = self.network.mutation_ticket(pages::SETTINGS, epoch);
+        let query = if password.is_some() {
+            NetworkQuery::Authenticate {
+                path,
+                remember: false,
+            }
+        } else {
+            NetworkQuery::List(path)
+        };
+        self.start_query(ticket, query, password)?;
+        Ok(ticket.2)
     }
     fn start_query(
         &mut self,
@@ -939,6 +967,15 @@ impl Core {
             || p.discovering && !self.network.browsing.contains(&ticket)
         {
             result = Err(NetworkError::Cancelled)
+        }
+        if ticket.0 == pages::SETTINGS {
+            let listing = result.and_then(|reply| match reply {
+                Reply::Entries(entries, login) => Ok((entries, login)),
+                _ => Err(NetworkError::Invalid),
+            });
+            self.save_directory_result(ticket.2, listing);
+            self.broadcast_network(false);
+            return;
         }
         if let (Some(path), Ok(Reply::Entries(entries, login))) = (p.location, &result) {
             let views = &mut self.network.snapshots;

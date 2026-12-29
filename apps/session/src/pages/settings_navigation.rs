@@ -39,6 +39,7 @@ fn settings_route(view: &View) -> Option<SettingsRoute> {
         View::Hud => SettingsRoute::Hud,
         View::HudEditor => SettingsRoute::HudEditor,
         View::Proxy => SettingsRoute::Proxy,
+        View::SaveSync => SettingsRoute::SaveSync,
         _ => return None,
     })
 }
@@ -59,6 +60,7 @@ fn settings_view(route: SettingsRoute) -> View {
         SettingsRoute::Hud => View::Hud,
         SettingsRoute::HudEditor => View::HudEditor,
         SettingsRoute::Proxy => View::Proxy,
+        SettingsRoute::SaveSync => View::SaveSync,
     }
 }
 
@@ -203,6 +205,7 @@ impl Pages {
                     | ("display", "bottom.seconds", false)
             ),
             View::Proxy => !secret && matches!(key, "name" | "url" | "address"),
+            View::SaveSync => matches!((key, secret), ("device-name", false) | ("password", true)),
             _ => false,
         }
     }
@@ -258,6 +261,9 @@ impl Core {
             if movement == SettingsMove::Back {
                 self.pages.proxy.release();
             }
+        }
+        if old == Some(View::SaveSync) && view != View::SaveSync {
+            self.close_save_picker();
         }
         let origin = match self.pages.pending_settings.take() {
             Some(previous) => previous.origin,
@@ -418,6 +424,7 @@ mod tests {
                 SettingsRoute::Hud,
                 SettingsRoute::HudEditor,
                 SettingsRoute::Proxy,
+                SettingsRoute::SaveSync,
             ])
         {
             assert_eq!(settings_route(&settings_view(route)), Some(route));
@@ -585,6 +592,8 @@ mod tests {
             (View::Proxy, "name", false),
             (View::Proxy, "url", false),
             (View::Proxy, "address", false),
+            (View::SaveSync, "device-name", false),
+            (View::SaveSync, "password", true),
             (View::Device("bluetooth".into()), "device.bt.pin", true),
             (View::Device("display".into()), "bottom.seconds", false),
         ] {

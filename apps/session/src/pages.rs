@@ -17,6 +17,7 @@ pub(crate) mod power;
 mod power_tests;
 pub(crate) mod proxy;
 mod quick_layout;
+mod save_sync;
 mod settings_navigation;
 mod sidebar_settings;
 #[cfg(test)]
@@ -170,6 +171,7 @@ pub(super) enum View {
     System(SettingsCategory),
     Idle,
     Proxy,
+    SaveSync,
     Theme,
     QuickLayout,
     Hud,
@@ -238,6 +240,7 @@ impl View {
             View::Hidden => role == Role::Home,
             View::Patch(..) => role == GAME,
             View::Saves(_) => role == SAVES,
+            View::SaveSync => role == SETTINGS,
             View::SteamList => role == STEAM_LIST,
             View::Storage
             | View::Disk(_)
@@ -449,6 +452,7 @@ pub(super) struct Pages {
     wifi_scans: HashMap<Role, wifi::Scan>,
     reread_display: HashSet<Role>,
     proxy: proxy::State,
+    save_picker: save_sync::Picker,
     pub(super) shelf: ShelfTab,
     pub(super) pending_reader: Option<(u64, Reader)>,
     notice_paint: Option<(u64, u64, String)>,
@@ -605,6 +609,7 @@ impl Pages {
             self.settings_candidate = None;
             self.retained_settings_device = false;
             self.proxy.release();
+            self.save_picker = Default::default();
         }
     }
 
@@ -626,7 +631,9 @@ impl Pages {
         let edit_revisions = self
             .permits
             .get(&r)
-            .filter(|old| r == Role::Import && old.view == view)
+            .filter(|old| {
+                old.view == view && (r == Role::Import || (r == SETTINGS && view == View::SaveSync))
+            })
             .map(|old| old.retained_edits(&p))
             .unwrap_or_default();
         let volume_revisions = self
@@ -1130,6 +1137,7 @@ impl Core {
             }
             Some(View::Updates(updater::Screen::Hub)) if role == UPDATES => self.pop_back(role),
             Some(View::Proxy) if self.pages.proxy.back() => self.render_page(role),
+            Some(View::SaveSync) if self.save_picker_back() => self.render_page(role),
             Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. }) => {
                 ensure!(role == LAYOUTS, "layout host required");
                 if self
@@ -1283,6 +1291,7 @@ impl Core {
             View::System(category) => self.system_page(*category)?,
             View::Idle => self.idle_page(),
             View::Proxy => self.pages.proxy.page(),
+            View::SaveSync => self.save_settings_page(),
             View::Runtime(review) => self.review_page(review),
             View::Runtimes(n) => self.runtime_list(*n),
             View::Diagnostics => self.diagnostics(),

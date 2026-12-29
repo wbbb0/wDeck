@@ -1075,6 +1075,7 @@ pub enum SettingsRoute {
     Hud,
     HudEditor,
     Proxy,
+    SaveSync,
 }
 
 impl SettingsRoute {
@@ -1088,6 +1089,7 @@ impl SettingsRoute {
             Self::Device(SettingsDevice::Power) | Self::Idle => Power,
             Self::Theme | Self::QuickLayout => Appearance,
             Self::HudEditor => return Some(Self::Hud),
+            Self::SaveSync => Storage,
         }))
     }
 }

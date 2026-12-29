@@ -46,7 +46,8 @@ export component CapacityMap inherits Rectangle {
         property <bool> chosen:root.focused-row==block.row;
         property <bool> labeled:self.width>=52*Palette.u && self.height>=32*Palette.u;
         property <bool> size-visible:self.width>=56*Palette.u && self.height>=54*Palette.u;
-        background:self.chosen || hit.has-hover
+        private property <bool> highlighted:self.chosen || hit.has-hover;
+        background:self.highlighted
             ? Palette.accent.mix(Palette.paper, self.chosen ? 25% : 17%)
             : (Palette.light ? [#dedede,#e6e6e6,#d6d6d6,#eaeaea,#e3e3e3]
                 : [#414141,#353535,#2d2d2d,#292929,#393939])[block.shade];
@@ -56,7 +57,7 @@ export component CapacityMap inherits Rectangle {
         for part in block.parts : Rectangle {
             x:part.x*parent.width;y:part.y*parent.height;
             width:part.width*parent.width;height:part.height*parent.height;
-            background:Palette.ink.with-alpha(0.045);
+            background:(parent.highlighted ? Palette.paper : Palette.ink).with-alpha(0.045);
             border-width:1px;border-color:Palette.bg.with-alpha(0.27);
         }
         if self.labeled : Label {

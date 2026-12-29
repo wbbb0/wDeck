@@ -33,7 +33,7 @@ def contrast(a, b):
 
 def mix(fill, paper, percent):
     # Slint weights the receiver by the given percentage for opaque colors.
-    return bytes((a*percent + b*(100-percent) + 50) // 100
+    return bytes(int((a*percent + b*(100-percent) + 50) // 100)
                  for a, b in zip(bytes.fromhex(fill), bytes.fromhex(paper))).hex()
 
 
@@ -66,6 +66,9 @@ class Theme(unittest.TestCase):
 
     def test_contrast(self):
         on_accent = re.search(rf"on-accent:\s*{HEX}", SOURCE).group(1)
+        capacity = (UI / "capacity.slint").read_text(encoding="utf-8")
+        weights = re.search(r"self.chosen \? (\d+)% : (\d+)%", capacity)
+        layer = 100 * float(re.search(r"background:.*\.with-alpha\(([\d.]+)\);", capacity).group(1))
         pick = int(re.search(r"pick:\s*fill\.mix\(surface,\s*(\d+)%\)", SOURCE).group(1))
         surfaces = {name: (light, dark) for name, light, dark in re.findall(
             rf"(\w+)\s*[:=]\s*bright\s*\?\s*{HEX}\s*:\s*{HEX}", SOURCE)}
@@ -82,11 +85,12 @@ class Theme(unittest.TestCase):
                             self.assertGreaterEqual(contrast(text, bg), 4.5, (text, bg))
                     self.assertGreaterEqual(contrast(on_accent, fill), 4.5)
                     # CapacityMap uses stronger hover and selected blends.
-                    for weight in (17, 25):
+                    for weight in map(int, weights.groups()):
                         bg = mix(fill, paper, weight)
-                        backgrounds.append(bg)
-                        for text in (colors["ink"], colors["subtle"]):
-                            self.assertGreaterEqual(contrast(text, bg), 4.5, (text, bg))
+                        for surface in (bg, mix(paper, bg, layer)):
+                            backgrounds.append(surface)
+                            for text in (colors["ink"], colors["subtle"]):
+                                self.assertGreaterEqual(contrast(text, surface), 4.5, (text, surface))
                     for bg in backgrounds:
                         self.assertGreaterEqual(contrast(dark if mode else edge, bg), 3, bg)
 

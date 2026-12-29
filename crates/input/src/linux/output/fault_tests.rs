@@ -1,0 +1,419 @@
+use super::*;
+use x11rb::{
+    protocol::xproto::{CreateWindowAux, InputFocus, WindowClass},
+    COPY_DEPTH_FROM_PARENT, CURRENT_TIME,
+};
+
+fn focused(display: &str) -> (RustConnection, u32) {
+    let (c, screen) = x11rb::connect(Some(display)).unwrap();
+    let root = c.setup().roots[screen].root;
+    let window = c.generate_id().unwrap();
+    c.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        window,
+        root,
+        0,
+        0,
+        600,
+        500,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::default(),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    c.map_window(window).unwrap().check().unwrap();
+    c.set_input_focus(InputFocus::PARENT, window, CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    c.warp_pointer(0u32, window, 0, 0, 0, 0, 60, 60)
+        .unwrap()
+        .check()
+        .unwrap();
+    (c, window)
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn stalled_focus_is_bounded_and_a_late_reply_cannot_authorize_input() {
+    let (_server, display) = crate::tests::x11::start();
+    let (c, window) = focused(&display);
+    let mut output = Output::new(Some(display));
+    output
+        .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+        .unwrap();
+    c.grab_server().unwrap().check().unwrap();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        c.ungrab_server().unwrap().check().unwrap();
+        c
+    });
+    let start = Instant::now();
+    let result = output.verify_focus();
+    let elapsed = start.elapsed();
+    let _c = other.join().unwrap();
+    eprintln!("focus wait {elapsed:?}: {result:?}");
+    assert!(elapsed < Duration::from_millis(350));
+    assert!(matches!(result, Err(OutputLoss::Backend(_))));
+    assert!(output.verify_focus().is_err());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum At {
+    Grabbed,
+    Press,
+    BeforeUngrab,
+    BeforeFlush,
+    Release,
+    Fence,
+}
+thread_local! { static PAUSE:Cell<Option<At>>=const { Cell::new(None) }; }
+
+pub(super) fn pause(c: &RustConnection, at: At) {
+    if PAUSE.get() == Some(at) {
+        PAUSE.set(None);
+        c.flush().unwrap();
+        // Wait for the real deadline to shut down the private stream while
+        // this thread is inside x11rb. Never alter the independent observer.
+        while c.wait_for_event().is_ok() {}
+    }
+}
+
+const CHORD: [OutputButton; 3] = [
+    OutputButton::Key(Key::Control),
+    OutputButton::Key(Key::A),
+    OutputButton::Mouse(MouseButton::Left),
+];
+fn press(output: &mut Output) {
+    for button in CHORD {
+        output.write(OutputEvent::Button(button, true)).unwrap();
+    }
+    output.flush().unwrap();
+}
+
+fn check_levels(observer: RustConnection, codes: [u8; 2], down: bool) -> RustConnection {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let map = observer.query_keymap().unwrap().reply().unwrap().keys;
+        for code in codes {
+            assert_eq!(map[usize::from(code / 8)] & (1 << (code % 8)) != 0, down);
+        }
+        let root = observer.setup().roots[0].root;
+        assert_eq!(
+            observer
+                .query_pointer(root)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .mask
+                .contains(xproto::KeyButMask::BUTTON1),
+            down
+        );
+        tx.send(observer).unwrap();
+    });
+    rx.recv_timeout(Duration::from_secs(1))
+        .expect("server grab or input levels not restored")
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn interrupted_grab_chord_drag_release_and_flush_are_fenced() {
+    let (_server, display) = crate::tests::x11::start();
+    let (mut c, window) = focused(&display);
+    let mut output = Output::new(Some(display));
+    for at in [
+        At::Grabbed,
+        At::Press,
+        At::BeforeUngrab,
+        At::BeforeFlush,
+        At::Release,
+        At::Fence,
+    ] {
+        output.begin_batch();
+        output
+            .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+            .unwrap();
+        let x = output.x11.as_ref().unwrap();
+        let codes = [x.keys[&Key::Control], x.keys[&Key::A]];
+        if at != At::Press {
+            press(&mut output);
+            c = check_levels(c, codes, true);
+        }
+        output.begin_batch();
+        let start = Instant::now();
+        PAUSE.set(Some(at));
+        if at != At::Fence {
+            let event = match at {
+                At::Press => OutputEvent::Button(CHORD[0], true),
+                At::Release => OutputEvent::Button(CHORD[2], false),
+                _ => OutputEvent::Move(1, 0),
+            };
+            output.write(event).unwrap();
+            assert!(matches!(output.flush(), Err(OutputLoss::Backend(_))));
+        }
+        assert_eq!(output.fence(), Ok(()), "{at:?}");
+        assert_eq!(PAUSE.get(), None);
+        eprintln!(
+            "interrupted {at:?} and neutralized in {:?}",
+            start.elapsed()
+        );
+        assert!(start.elapsed() < Duration::from_millis(400));
+        c = check_levels(c, codes, false);
+        assert!(output.pending.is_empty() && output.unresolved.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn unavailable_server_never_reports_clean_or_replays_across_generations() {
+    let (_server, display) = crate::tests::x11::start();
+    let (c, window) = focused(&display);
+    let mut output = Output::new(Some(display));
+    let prepare =
+        |out: &mut Output| out.prepare(Target::Game { window }, OutputMode::KeyboardMouse);
+    prepare(&mut output).unwrap();
+    press(&mut output);
+    c.grab_server().unwrap().check().unwrap();
+    output.begin_batch();
+    let start = Instant::now();
+    assert!(output.fence().is_err());
+    assert!(start.elapsed() < Duration::from_millis(400));
+    c.ungrab_server().unwrap().check().unwrap();
+    assert!(output.fence().is_err());
+    assert!(!output.unresolved.is_empty());
+    output.begin_batch();
+    assert!(prepare(&mut output).is_err());
+    assert!(output.write(OutputEvent::Button(CHORD[0], true)).is_err());
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn a_revoked_seat_never_sends_a_global_release_to_the_next_owner() {
+    let (_server, display) = crate::tests::x11::start();
+    let (c, window) = focused(&display);
+    let mut output = Output::new(Some(display));
+    output
+        .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+        .unwrap();
+    press(&mut output);
+    let x = output.x11.as_ref().unwrap();
+    let codes = [x.keys[&Key::Control], x.keys[&Key::A]];
+    assert!(output.retire(|| false).is_err());
+    assert!(output.retire(|| true).is_err());
+    let _c = check_levels(c, codes, true);
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn setup_reconnect_watch_and_successive_batches_use_one_deadline() {
+    let (_server, display) = crate::tests::x11::start();
+    let (c, window) = focused(&display);
+    let mut output = Output::new(Some(display));
+    let prepare = |out: &mut Output| out.prepare(Target::Game { window }, OutputMode::Native);
+    c.grab_server().unwrap().check().unwrap();
+    let start = Instant::now();
+    output.begin_batch();
+    assert!(prepare(&mut output).is_err());
+    assert!(start.elapsed() < Duration::from_millis(350));
+    assert!(prepare(&mut output).is_err());
+    assert!(start.elapsed() < Duration::from_millis(350));
+    c.ungrab_server().unwrap().check().unwrap();
+    output.begin_batch();
+    prepare(&mut output).unwrap();
+    output.watch_native().unwrap();
+    c.grab_server().unwrap().check().unwrap();
+    let start = Instant::now();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(90));
+        c.ungrab_server().unwrap().check().unwrap();
+        c
+    });
+    output.begin_batch();
+    output.verify_focus().unwrap();
+    let c = other.join().unwrap();
+    c.grab_server().unwrap().check().unwrap();
+    assert!(output.stop_native_watch().is_err());
+    assert!(start.elapsed() < IO_BUDGET + Duration::from_millis(55));
+    c.ungrab_server().unwrap().check().unwrap();
+    output.fence().unwrap();
+    for _ in 0..10 {
+        output.begin_batch();
+        prepare(&mut output).unwrap();
+        output.watch_native().unwrap();
+        output.stop_native_watch().unwrap();
+        output.fence().unwrap();
+    }
+    output.begin_batch();
+    prepare(&mut output).unwrap();
+    std::thread::sleep(IO_BUDGET + Duration::from_millis(30));
+    output.begin_batch();
+    output.verify_focus().unwrap();
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn emergency_cleanup_does_not_take_over_preexisting_input() {
+    let (_server, display) = crate::tests::x11::start();
+    let (c, window) = focused(&display);
+    let mut output = Output::new(Some(display));
+    output
+        .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+        .unwrap();
+    let x = output.x11.as_ref().unwrap();
+    let codes = [x.keys[&Key::Control], x.keys[&Key::A]];
+    for code in codes {
+        c.xtest_fake_input(xproto::KEY_PRESS_EVENT, code, 0, 0, 0, 0, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+    c.xtest_fake_input(xproto::BUTTON_PRESS_EVENT, 1, 0, 0, 0, 0, 0)
+        .unwrap()
+        .check()
+        .unwrap();
+    press(&mut output);
+    assert!(output.x11.as_ref().unwrap().held.is_empty());
+    output.write(OutputEvent::Scroll(2, 1)).unwrap();
+    for pressed in [true, false] {
+        output
+            .write(OutputEvent::Button(
+                OutputButton::Mouse(MouseButton::Back),
+                pressed,
+            ))
+            .unwrap();
+    }
+    output.flush().unwrap();
+    output.fence().unwrap();
+    let _c = check_levels(c, codes, true);
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn a_stalled_worker_shutdown_reports_unconfirmed_releases() {
+    let (_server, display) = crate::tests::x11::start();
+    let (c, window) = focused(&display);
+    let mut backend = crate::linux::LinuxBackend::new(InputOptions {
+        display: Some(display),
+        devices: vec![],
+    })
+    .unwrap();
+    backend
+        .output
+        .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+        .unwrap();
+    press(&mut backend.output);
+    let worker = crate::worker::start(backend).unwrap();
+    c.grab_server().unwrap().check().unwrap();
+    let start = Instant::now();
+    worker.send(InputCommand::Shutdown).unwrap();
+    while !worker.thread.is_finished() {
+        assert!(start.elapsed() < Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    worker.thread.join().unwrap();
+    c.ungrab_server().unwrap().check().unwrap();
+    assert!(worker.events.try_iter().any(|e| matches!(
+        e,
+        InputEvent::OutputLost {
+            reason: OutputLoss::Backend(_),
+            ..
+        }
+    )));
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn failed_fence_blocks_stopped_and_focus_ready_even_on_a_new_generation() {
+    let (_server, display) = crate::tests::x11::start();
+    let (_c, window) = focused(&display);
+    let mut backend = crate::linux::LinuxBackend::new(InputOptions {
+        display: Some(display),
+        devices: vec![],
+    })
+    .unwrap();
+    backend
+        .output
+        .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+        .unwrap();
+    press(&mut backend.output);
+    assert!(backend.output.retire(|| false).is_err());
+    let worker = crate::worker::start(backend).unwrap();
+    for generation in [1, 2] {
+        worker
+            .send(InputCommand::BeginFocus {
+                generation,
+                seat_sequence: None,
+            })
+            .unwrap();
+        worker
+            .send(InputCommand::ConfirmFocus {
+                generation,
+                seat_sequence: None,
+                target: Target::Ui { window: 0 },
+                preset: Preset::desktop(),
+                keyboard_capture: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(worker.events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            InputEvent::OutputLost{generation:g,reason:OutputLoss::Backend(_)} if g==generation)
+        );
+    }
+    worker.send(InputCommand::Shutdown).unwrap();
+    worker.thread.join().unwrap();
+    assert!(!worker.events.try_iter().any(|e| matches!(
+        e,
+        InputEvent::Stopped { .. } | InputEvent::FocusReady { .. }
+    )));
+}
+
+#[test]
+#[ignore = "private Xvfb"]
+fn recovery_uses_only_the_original_server_and_never_replays_a_pending_press() {
+    let (_old, display) = crate::tests::x11::start();
+    let (original, old_window) = focused(&display);
+    let (_new, replacement) = crate::tests::x11::start();
+    let (other, new_window) = focused(&replacement);
+    let mut out = Output::new(Some(display));
+    out.prepare(
+        Target::Game { window: old_window },
+        OutputMode::KeyboardMouse,
+    )
+    .unwrap();
+    press(&mut out);
+    let old = out.x11.as_ref().unwrap();
+    let codes = [old.keys[&Key::Control], old.keys[&Key::A]];
+    for code in codes {
+        other
+            .xtest_fake_input(xproto::KEY_PRESS_EVENT, code, 0, 0, 0, 0, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+    other
+        .xtest_fake_input(xproto::BUTTON_PRESS_EVENT, 1, 0, 0, 0, 0, 0)
+        .unwrap()
+        .check()
+        .unwrap();
+    out.display = Some(replacement);
+    out.begin_batch();
+    out.write(OutputEvent::Button(OutputButton::Key(Key::B), true))
+        .unwrap();
+    PAUSE.set(Some(At::Grabbed));
+    assert!(out.flush().is_err());
+    out.fence().unwrap();
+    let _original = check_levels(original, codes, false);
+    let other = check_levels(other, codes, true);
+    out.begin_batch();
+    out.prepare(
+        Target::Game { window: new_window },
+        OutputMode::KeyboardMouse,
+    )
+    .unwrap();
+    out.flush().unwrap();
+    let b = out.x11.as_ref().unwrap().keys[&Key::B];
+    assert!(!recovery::down(&other, new_window, xproto::KEY_PRESS_EVENT, b).unwrap());
+}

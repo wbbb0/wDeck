@@ -53,6 +53,7 @@ pub(crate) struct LinuxBackend {
     seat: Option<seat::Seat>,
     observe_activity: bool,
     output: output::Output,
+    output_seat: Option<u64>,
     output_fault: Option<OutputLoss>,
     activity: Option<activity::Monitor>,
     wake: Option<Arc<Wake>>,
@@ -81,6 +82,7 @@ impl LinuxBackend {
             seat: seat::Seat::managed()?,
             observe_activity: false,
             output: output::Output::new(options.display),
+            output_seat: None,
             output_fault: None,
             activity: None,
             wake: None,
@@ -196,9 +198,9 @@ impl Backend for LinuxBackend {
         if retiring.is_some() {
             self.retiring = retiring;
         }
-        self.output.stop_native_watch();
+        let watch = self.output.stop_native_watch();
         self.record_cleanup(&result);
-        result
+        result.and(watch)
     }
 
     fn gamepad_quiet(&self) -> bool {
@@ -362,7 +364,9 @@ impl Backend for LinuxBackend {
     }
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss> {
         self.mapped = matches!(target, Target::Game { .. }) && mode == OutputMode::MappedXbox;
-        self.output.prepare(target, mode)
+        self.output.prepare(target, mode)?;
+        self.output_seat = self.active_seat_sequence();
+        Ok(())
     }
     fn output(&mut self, event: OutputEvent) -> Result<(), OutputLoss> {
         match event {
@@ -405,8 +409,30 @@ impl Backend for LinuxBackend {
     fn verify_focus(&self) -> Result<(), OutputLoss> {
         self.output.verify_focus()
     }
+    fn begin_output_batch(&self) {
+        self.output.begin_batch();
+    }
+    fn output_ready(&self) -> Result<(), OutputLoss> {
+        self.output.ready()
+    }
+    fn fence_owns_releases(&self) -> bool {
+        true
+    }
     fn fence(&mut self) -> Result<(), OutputLoss> {
-        let result = self.output.fence();
+        let seat = self.seat.as_ref();
+        let expected = self.output_seat;
+        let result = self.output.retire(|| {
+            seat.is_none_or(|s| {
+                // A pending authority change is not a lease for global XTest.
+                s.authority_active()
+                    && s.active_sequence() == expected
+                    && !s.refresh_due()
+                    && s.fds().all(|fd| {
+                        let mut watch = readable(fd);
+                        unsafe { libc::poll(&mut watch, 1, 0) == 0 }
+                    })
+            })
+        });
         self.record_cleanup(&result);
         result
     }

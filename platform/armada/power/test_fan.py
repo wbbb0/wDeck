@@ -5,6 +5,7 @@ from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
 import sys
 import subprocess
@@ -68,6 +69,37 @@ class PolicyTest(unittest.TestCase):
                 for t in range(20, 101):
                     self.assertGreaterEqual(target(p.caps, name, minimum, t, False),
                                             floor_at(guards, t))
+
+    def test_start_hold_survives_cancel_apply_switch_and_rapid_preview(self):
+        p = applied(True)
+        self.assertEqual(step(p, 0, 40, 35), 0)
+        p.command(preview(p, 100), 100)
+        self.assertEqual(step(p, 100, 0, 35, regular=False), 128)
+        p.command(dict(op="cancel"), 200)
+        self.assertEqual(step(p, 200, p.pwm, 35, regular=False), 128)
+        p.switch("eco")
+        p.command(dict(op="apply", rev=2, profiles=p.profiles), 210)
+        for t in (220, 300, 399, 400):
+            p.command(preview(p, t), t)
+            self.assertEqual(step(p, t, p.pwm, 35, regular=False), 128 if t < 400 else 152)
+        p.switch("performance")
+        self.assertEqual(step(p, 410, p.pwm, 35, regular=False), 152)
+        self.assertEqual(step(p, 700, p.pwm, 35, regular=False), 128)
+        self.assertEqual(step(p, 3099, p.pwm, 35, regular=False), 128)
+        self.assertEqual(step(p, 3100, p.pwm, 35, regular=False), 0)
+
+    def test_start_hold_protects_hot_and_fault_starts_without_limiting_heat(self):
+        for mean in (35, None):
+            p = applied(True)
+            self.assertEqual(step(p, 0, 40, 35), 0)
+            self.assertEqual(step(p, 100, 0, mean, 90), 204)
+            step(p, 150, p.pwm, 35, regular=False)
+            p.command(preview(p, 200, 1), 200)
+            self.assertGreaterEqual(step(p, 200, p.pwm, 35, regular=False), 128)
+            self.assertEqual(step(p, 250, p.pwm, 35, 99, regular=False), 255)
+            self.assertEqual(step(p, 300, p.pwm, None, 35), 255)
+            self.assertGreaterEqual(step(p, 3099, p.pwm, 35), 128)
+            self.assertEqual(step(p, 3100, p.pwm, 35), 0)
 
     def test_hysteresis_and_reliable_first_step(self):
         for name in ("eco", "balanced", "performance"):
@@ -242,6 +274,10 @@ class FakePower:
     def apply_profile(self):
         pass
 
+    def handle_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params):
+        if not params.unpack()[0]:
+            self.apply_profile()
+
     def load_config(self):
         pass
 
@@ -251,6 +287,9 @@ class AdapterTest(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(lease, "STATE", self.root))
         self.enterContext(patch.object(adapter, "RESTART", self.root / "verified"))
+        self.enterContext(patch.object(service, "FUSE", self.root / "fallback"))
+        self.recover = self.enterContext(patch.object(adapter.Adapter, "recover_unit",
+                                                      side_effect=SystemExit(1)))
         self.enterContext(patch.multiple(hw, PWM_PARENT=self.root, SUPPLIES=self.root / "supply"))
         self.vendor = Mock(ArmadaPower=FakePower, FAN_SAFE_PWM=128)
         self.vendor.write_text.side_effect = lambda path, value: path.write_text(str(value))
@@ -309,6 +348,53 @@ class AdapterTest(unittest.TestCase):
                 service.main()
                 execute.assert_called_once_with(service.DAEMON, [str(service.DAEMON), *args])
                 self.assertEqual(configure.call_count, int(not args))
+
+    def test_latch_precedes_adapter_import_and_persists_only_on_failure(self):
+        with patch.object(service, "configure") as configure, patch.object(
+                service.os, "execv") as execute, patch.object(sys, "argv", ["test"]):
+            daemon = configure.return_value
+            daemon.ArmadaPower.failed = False
+            service.main()
+            self.assertFalse(service.FUSE.exists())
+            daemon.ArmadaPower.failed = True
+            service.main()
+            self.assertTrue(service.FUSE.exists())
+            service.main()
+            self.assertEqual(configure.call_count, 2)
+            self.assertEqual(daemon.main.call_count, 2)
+            execute.assert_called_once_with(service.DAEMON, [str(service.DAEMON)])
+
+    def test_dropin_falls_back_in_place_before_and_during_launcher_load(self):
+        import hashlib
+        unit = (HERE / "50-wdeck-fan.conf").read_text().replace("\\\n", " ")
+        args = shlex.split(unit.split("ExecStart=")[-1])
+        self.assertEqual(args[:3], ["/usr/bin/python3", "-IB", "-c"])
+        code = args[3].replace("\\n", "\n")
+        launcher = self.root / "fan-service"
+        digest = hashlib.sha256((HERE / "fan-service").read_bytes()).hexdigest()
+        self.assertIn(digest, code)
+        code = code.replace(str(service.DATA / "fan-service"), str(launcher))
+        code = code.replace("/run/wdeck-fan-fallback", str(service.FUSE))
+        # Stand in for Armada with a Python interpreter reading stdin. No
+        # temporary executable is required on noexec test filesystems.
+        code = code.replace(str(service.DAEMON), sys.executable)
+        for src, latched, accepted in ((None, False, False),
+                                      (b"broken !", False, True),
+                                      (b"raise ImportError", False, True),
+                                      (b"print('wrong digest')", False, False),
+                                      (b"print('latched')", True, True),
+                                      (b"import os; print(os.getpid())", False, True)):
+            service.FUSE.unlink(missing_ok=True)
+            if latched:
+                service.FUSE.touch()
+            if src is not None:
+                launcher.write_bytes(src)
+            script = code.replace(digest, hashlib.sha256(src).hexdigest()) if accepted else code
+            with subprocess.Popen([*args[:3], script], stdin=subprocess.PIPE, env={},
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                out, err = child.communicate(b"import os; print(os.getpid())\n", timeout=3)
+                self.assertEqual((child.returncode, out.strip()), (0, str(child.pid).encode()), err)
+                self.assertEqual(bool(err), latched or not accepted or src.startswith((b"broken", b"raise")))
 
     def test_mismatching_root_does_not_get_a_fan_grant(self):
         with patch.object(lease.socket, "socket") as sock:
@@ -382,7 +468,7 @@ class AdapterTest(unittest.TestCase):
         self.pump()
         self.seq, self.token = 0, None
         reply = self.ask("hello")
-        self.assertFalse(reply["caps"]["stop"])
+        self.assertEqual(reply["caps"]["stop"], self.control.stop)
         self.token = reply["lease"]
         self.profiles = reply["caps"]["defaults"]
         return reply["status"]
@@ -416,7 +502,12 @@ class AdapterTest(unittest.TestCase):
         self.assertTrue(self.ask("renew", epoch=first["epoch"])["ok"])
         self.power.profile = "performance"
         self.power.apply_profile()
-        self.assertEqual(self.ask("renew", epoch=first["epoch"])["error"], "stale")
+        for old in (dict(op="renew", epoch=first["epoch"]), q):
+            reply = self.ask(**old)
+            self.assertEqual((reply["ok"], reply["lease"], reply["seq"]), (True, self.token, self.seq))
+            self.assertEqual(reply["status"]["applied"], 0)
+            self.assertGreater(reply["status"]["epoch"], first["epoch"])
+            self.assertIsNone(self.control.policy.deadline)
         self.assertIsNone(self.ask("status")["status"]["preview"])
         self.power.suspended = True
         self.power.fan_tick()
@@ -440,6 +531,81 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(set(self.control.handles), {"root"})
         self.assertIsNone(self.control.timer)
         self.assertFalse(self.control.marker.exists())
+
+    def test_verified_start_hold_survives_disconnect_and_reconnect(self):
+        self.start()
+        self.control.stop = True
+        clock = self.enterContext(patch.object(adapter, "now_ms", return_value=100))
+        self.enterContext(patch.object(hw, "now_ms", clock))
+        self.connect()
+        self.assertEqual(self.ask("apply", rev=0, profiles=self.profiles)["status"]["pwm"], 0)
+        self.assertEqual(self.ask(**preview(self.control.policy, 100))["status"]["pwm"], 128)
+        clock.return_value = 200
+        self.assertEqual(self.ask("cancel")["status"]["pwm"], 128)
+        self.assertIsNotNone(self.control.timer)
+        self.sock.close()
+        self.pump()
+        self.assertEqual(self.control.io.read(), 128)
+        self.assertIsNone(self.control.timer)
+        self.connect()
+        self.assertEqual(self.ask("apply", rev=1, profiles=self.profiles)["status"]["pwm"], 128)
+        self.assertIsNotNone(self.control.timer)
+        clock.return_value = 3100
+        self.control.update(False)
+        self.assertEqual(self.control.io.read(), 0)
+        self.assertIsNone(self.control.timer)
+
+    def test_logind_alone_invalidates_audition_without_switching_cpu_suspend(self):
+        self.start()
+        self.connect()
+        self.ask("apply", rev=3, profiles=self.profiles)
+        p = self.control.policy
+        old = preview(p, hw.now_ms())
+        self.ask(**old)
+        signal = Mock()
+        signal.unpack.return_value = (True,)
+        self.power.handle_prepare_for_sleep(None, None, None, None, None, signal)
+        self.assertFalse(self.power.suspended)
+        self.assertEqual((p.preview, p.applied, p.reason, p.pwm), (None, None, "sleep", 51))
+        self.assertIsNone(self.control.timer)
+        self.assertEqual(self.ask(**old)["status"]["reason"], "sleep")
+        (self.root / "gpu0/temp").write_text("99000")
+        signal.unpack.return_value = (False,)
+        self.power.handle_prepare_for_sleep(None, None, None, None, None, signal)
+        self.assertEqual((p.preview, p.applied, p.reason, p.pwm), (None, 3, "hot", 255))
+        self.assertEqual(self.ask("renew", epoch=old["epoch"])["status"]["pwm"], 255)
+        self.assertIsNone(self.control.timer)
+        self.assertTrue(self.control.marker.exists())
+        self.power.perf_tick.assert_not_called()
+
+    def test_late_packets_cannot_extend_a_new_preview_or_drop_saved_profiles(self):
+        self.start()
+        self.connect()
+        self.ask("apply", rev=2, profiles=self.profiles)
+        p = self.control.policy
+        now = hw.now_ms()
+        old = preview(p, now)
+        self.ask(**old)
+        self.power.temp_paths[0].write_text("0")
+        self.power.fan_tick()
+        self.assertEqual(self.ask(**old)["status"]["reason"], "sensor")
+        self.power.temp_paths[0].write_text("32000")
+        self.power.fan_tick()
+        with patch.object(adapter, "now_ms", return_value=now + 500) as clock:
+            self.ask(**preview(p, now + 500, profile="eco"))
+            deadline = p.deadline
+            clock.return_value += 100
+            for stale in (dict(op="renew", epoch=old["epoch"]), old):
+                reply = self.ask(**stale)
+                self.assertEqual(reply["status"], p.status())
+                self.assertEqual((p.preview["profile"], p.deadline, p.applied), ("eco", deadline, 2))
+            self.assertEqual(self.ask("renew", epoch=p.epoch + 1)["error"], "stale")
+            self.assertEqual(self.ask("renew", epoch=old["epoch"], extra=1)["error"], "invalid")
+            clock.return_value = p.deadline
+            reply = self.ask("renew", epoch=p.epoch)
+            self.assertEqual(reply["status"]["accepted"], 2)
+            self.assertIsNone(p.preview)
+            self.assertIsNone(p.deadline)
 
     def test_malformed_sequences_split_read_and_timer_expiry(self):
         self.start()
@@ -510,6 +676,110 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual(set(self.control.handles), {"root", "grant", "owner", "listen"})
         self.assertEqual(len(list(Path("/proc/self/fd").iterdir())), baseline)
 
+    def test_telemetry_failure_preserves_hot_readback_and_stops_optional_control(self):
+        self.start()
+        self.connect()
+        self.ask("apply", rev=0, profiles=self.profiles)
+        self.power.connection = True
+        self.power.fan_rpm_value = Mock(return_value=0)
+        self.power.emit_properties = Mock(side_effect=OSError("disconnected"))
+        self.power.temp_paths[0].write_text("99000")
+        self.power.fan_tick()
+        self.assertEqual((self.control.io.read(), self.power.last_pwm), (255, 255))
+        self.assertTrue(self.control.failed)
+        self.assertFalse(self.control.handles)
+        self.assertFalse(self.control.marker.exists())
+        self.power.fan_safe.assert_not_called()
+        self.recover.assert_not_called()
+        self.vendor.sd_notify.assert_not_called()
+
+    def test_failed_hot_readback_retains_same_cycle_floor_when_sample_cools(self):
+        self.start()
+        self.connect()
+        self.ask("apply", rev=1, profiles=self.profiles)
+        self.power.temp_paths[0].write_text("99000")
+        read = self.control.io.read
+
+        def fail_first_hot_read():
+            if read() == 255 and self.power.temp_paths[0].read_text() == "99000":
+                self.power.temp_paths[0].write_text("32000")
+                self.power.fan_pwm.write_text("40")
+                raise OSError("readback")
+            return read()
+
+        with patch.object(self.control.io, "read", side_effect=fail_first_hot_read):
+            self.power.fan_tick()
+        self.assertTrue(self.control.failed)
+        self.assertEqual([c.args[1] for c in self.vendor.write_text.call_args_list], [255, 255])
+        self.assertEqual((read(), self.power.last_pwm), (255, 255))
+        self.assertFalse(self.control.marker.exists())
+        self.recover.assert_not_called()
+
+    def test_unconfirmed_output_exits_the_daemon_without_faking_success(self):
+        # Verify the actual exit in an isolated process, outside GLib's
+        # exception handling. The only hardware interface is a failing mock.
+        script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from unittest.mock import Mock
+from fan_adapter import Adapter
+a = Adapter.__new__(Adapter)
+a.io = Mock()
+a.io.emergency.side_effect = OSError("unconfirmed")
+try:
+    a.safe()
+finally:
+    print('unchecked vendor shutdown')
+"""
+        result = subprocess.run([sys.executable, "-IB", "-c", script, str(HERE)],
+                                timeout=5, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"requesting unit recovery", result.stderr)
+        self.assertFalse(result.stdout)
+
+    def test_untrusted_node_and_stuck_readback_keep_active_marker(self):
+        self.start()
+        self.connect()
+        self.ask("apply", rev=1, profiles=self.profiles)
+        with patch.object(self.control.io, "read", side_effect=OSError("unavailable")):
+            with self.assertRaises(SystemExit):
+                self.power.fan_tick()
+        self.assertTrue(self.control.marker.exists())
+        self.assertEqual(self.power.last_pwm, 40)
+        self.assertEqual(self.vendor.write_text.call_args.args[1], 255)
+        self.vendor.sd_notify.assert_not_called()
+        self.power.fan_enable.write_text("1")
+        self.vendor.write_text.reset_mock()
+        with self.assertRaises(SystemExit):
+            self.control.safe()
+        self.vendor.write_text.assert_not_called()
+        self.assertTrue(self.control.marker.exists())
+        self.power.fan_enable.write_text("3")
+
+    def test_emergency_confirms_charge_prior_output_and_pending_hot_write(self):
+        power = FakePower(self.root)
+        io = hw.Hardware(power, self.vendor)
+        power.fan_config = dict(power.fan_config, charging_pwm=183)
+        (self.root / "supply/usb/online").write_text("1")
+        io.emergency()
+        self.assertEqual(io.read(), 183)
+        (self.root / "supply/usb/online").write_text("0")
+        power.fan_pwm.write_text("40")
+        io.emergency()
+        self.assertEqual(io.read(), 183)
+        with patch.object(io, "read", side_effect=[183, OSError("readback")]):
+            with self.assertRaises(OSError):
+                io.commit(255, 35)
+        self.assertEqual(power.last_pwm, 183)
+        power.fan_pwm.write_text("40")
+        io.emergency()
+        self.assertEqual((power.last_pwm, io.read()), (255, 255))
+        self.vendor.write_text.reset_mock()
+        power.fan_enable.write_text("1")
+        with self.assertRaises(ValueError):
+            io.emergency()
+        self.vendor.write_text.assert_not_called()
+
     def test_control_flood_bad_peer_stale_and_fault_paths(self):
         self.start()
         with patch.object(lease, "is_core", return_value=False):
@@ -526,13 +796,16 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(self.ask("apply", rev=11, profiles=self.profiles)["error"], "stale")
         self.vendor.write_text.side_effect = lambda *_: False
         (self.root / "cpu0/temp").write_text("99000")
-        self.power.fan_tick()
+        with self.assertRaises(SystemExit):
+            self.power.fan_tick()
         self.assertTrue(self.control.failed)
         self.assertTrue(self.control.marker.exists())
-        self.power.fan_safe.assert_called_once()
-        self.assertFalse(self.control.handles)
-        self.power.fan_tick()
-        self.assertEqual(self.power.last_pwm, 51)
+        self.power.fan_safe.assert_not_called()
+        self.recover.assert_called_once()
+        self.vendor.sd_notify.assert_not_called()
+        self.assertEqual(self.power.last_pwm, 40)
+        self.assertEqual(self.vendor.write_text.call_args.args[1], 255)
+        self.vendor.write_text.side_effect = lambda path, value: path.write_text(str(value))
 
 
 if __name__ == "__main__":

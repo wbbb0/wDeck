@@ -14,7 +14,6 @@ from fan_hardware import Hardware, now_ms
 
 
 LIMIT = 4096
-FUSE = Path("/run/wdeck-fan-fallback")
 RESTART = Path("/var/usrlocal/libexec/wdeck-armada-power/restart-verified")
 
 
@@ -68,7 +67,9 @@ class Adapter:
         self.handles = {}
         self.timer = self.policy = None
         self.failed = False
-        self.io = Hardware(power, vendor)
+        self.active = self.preparing = False
+        self.motion = fan_policy.Motion()
+        self.io = Hardware(power, vendor, self.motion)
         self.add("root", listener(f"\0wdeck-armada-fan-v1-{os.getpid()}",
                                   socket.SOCK_SEQPACKET), self.offer)
 
@@ -135,7 +136,7 @@ class Adapter:
             cfg = self.power.fan_config
             check(cfg["max_pwm"] == 255 and cfg["pwm_quantum"] == 8)
             check(not self.marker.exists())
-            self.io = Hardware(self.power, self.vendor)
+            self.io = Hardware(self.power, self.vendor, self.motion)
             self.add("listen", listener(f"\0wdeck-fan-v1-{self.owner[1]}",
                                         socket.SOCK_STREAM), self.accept)
             link.sendall(b"F1")
@@ -161,7 +162,7 @@ class Adapter:
         try:
             self.add("core", os.pidfd_open(credentials(client)[0]), self.disconnect)
             check(self.lease.is_core(client, self.owner))
-            self.policy = fan_policy.Policy(self.stop, self.power.profile)
+            self.policy = fan_policy.Policy(self.stop, self.power.profile, self.motion)
             self.token = secrets.randbelow(2**63 - 1) + 1
             self.buffer = bytearray()
             self.seq = -1
@@ -214,7 +215,7 @@ class Adapter:
             self.seq = 0
             reply["caps"] = policy.caps
             policy.pwm = self.io.read()
-            if self.power.suspended:
+            if self.power.suspended or self.preparing:
                 policy.reason = "sleep"
             else:
                 (mean, _), _ = self.io.sample()
@@ -228,6 +229,10 @@ class Adapter:
             initial = policy.accepted is None
             try:
                 changed = policy.command(request, now)
+            except fan_policy.OldEpoch:
+                # Return current state for a raced preview/renew. Never replay
+                # the action or extend a later preview's lease.
+                changed = False
             except Invalid:
                 if expired:
                     self.update(False)
@@ -237,6 +242,7 @@ class Adapter:
                     policy.filtered = None
                     # An interrupted hand-back must survive watcher/daemon loss.
                     with self.marker.open("x") as mark:
+                        self.active = True
                         mark.write(f"{os.getpid()}\n")
                 self.update(False)
             else:
@@ -249,10 +255,13 @@ class Adapter:
         if self.timer is not None:
             self.glib.source_remove(self.timer)
             self.timer = None
-        if self.policy:
+        if self.policy and self.policy.accepted is not None and self.policy.reason != "sleep":
             due = [t for t in (self.policy.deadline, self.policy.next_step) if t is not None]
+            now = now_ms()
+            if self.motion.floor(now):
+                due.append(self.motion.until)
             if due:
-                self.timer = self.glib.timeout_add(max(1, min(due) - now_ms()), self.advance)
+                self.timer = self.glib.timeout_add(max(1, min(due) - now), self.advance)
 
     def advance(self):
         self.timer = None
@@ -273,9 +282,13 @@ class Adapter:
         policy, power = self.policy, self.power
         if policy.profile != power.profile:
             policy.switch(power.profile)
-        if power.suspended:
+        if power.suspended or self.preparing:
             policy.reset(power.profile, "sleep")
+            if not power.suspended and policy.accepted is not None:
+                self.io.restore(policy)
             policy.pwm = self.io.read()
+            if policy.pwm != power.last_pwm:
+                raise OSError("sleep output unconfirmed")
         elif policy.accepted is not None:
             current = self.io.read()
             temps, online = self.io.sample()
@@ -288,6 +301,8 @@ class Adapter:
                 self.disconnect()
                 return
             self.io.commit(pwm, temps[0])
+            if policy.next_step is not None:
+                policy.next_step = self.motion.next_ramp
             power.smoothed_temp = policy.filtered or 0.0
             policy.pwm = pwm
             if policy.preview is None and policy.filtered is not None:
@@ -300,7 +315,12 @@ class Adapter:
         self.schedule()
         if policy is not None and policy.accepted is not None:
             self.io.restore(policy)
+            self.release_marker()
+
+    def release_marker(self):
+        if self.active:
             self.marker.unlink()
+            self.active = False
 
     def revoke(self):
         self.remove("listen", "owner", "grant")
@@ -313,11 +333,32 @@ class Adapter:
             return
         self.failed = True
         type(self.power).failed = True
+        self.safe()
+        try:
+            self.remove(*list(self.handles))
+            self.policy = None
+            self.schedule()
+            self.release_marker()
+        except Exception:
+            self.recover_unit()
         print("wDeck fan adapter disabled; reverting to Armada", file=sys.stderr)
-        self.remove(*list(self.handles))
-        self.policy = None
-        self.schedule()
-        self.power.fan_safe()
+
+    @staticmethod
+    def recover_unit():
+        try:
+            print("wDeck fan hand-back unconfirmed; requesting unit recovery",
+                  file=sys.stderr, flush=True)
+        finally:
+            os._exit(1)
+
+    def safe(self):
+        try:
+            self.io.emergency()
+        except Exception:
+            # A GLib callback exception alone does not stop the watchdog.
+            # Don't run vendor finally handlers that overwrite last_pwm with
+            # an unchecked 128. Let the original unit recover with the fuse set.
+            self.recover_unit()
 
 
 def adapted_class(vendor, lease):
@@ -350,6 +391,34 @@ def adapted_class(vendor, lease):
                 except Exception:
                     self.adapter.trip()
 
+        def target_pwm(self, temp):
+            target = super().target_pwm(temp)
+            if self.adapter and self.adapter.motion.until:
+                target = max(target, self.adapter.motion.floor(now_ms()))
+            return target
+
+        def fan_safe(self):
+            if self.adapter and (self.adapter.active or self.adapter.failed):
+                self.adapter.safe()
+            else:
+                super().fan_safe()
+
+        def handle_prepare_for_sleep(self, connection, sender, path, iface, signal, params):
+            adapter = self.adapter
+            if not adapter or adapter.failed:
+                return super().handle_prepare_for_sleep(connection, sender, path, iface, signal, params)
+            adapter.preparing = params.unpack()[0]
+            # logind and the vendor Suspend/Resume methods are independent.
+            # Keep the native CPU/GPU and suspend transitions entirely native.
+            if not adapter.preparing and adapter.policy:
+                adapter.policy.reset(self.profile, "sleep")
+            super().handle_prepare_for_sleep(connection, sender, path, iface, signal, params)
+            if adapter.policy:
+                try:
+                    adapter.update(False)
+                except Exception:
+                    adapter.trip()
+
         def fan_tick(self):
             adapter = self.adapter
             if not adapter or not adapter.policy or adapter.policy.accepted is None:
@@ -364,6 +433,5 @@ def adapted_class(vendor, lease):
                     vendor.sd_notify("WATCHDOG=1")
             except Exception:
                 adapter.trip()
-                vendor.sd_notify("WATCHDOG=1")
             return True
     return ManagedPower

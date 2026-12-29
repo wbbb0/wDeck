@@ -8,6 +8,26 @@ class Invalid(ValueError):
     pass
 
 
+class OldEpoch(Invalid):
+    """A well-formed audition lost a race with a controller transition."""
+
+
+START_PWM = 128
+
+
+class Motion:
+    """Physical limits survive a change of draft, profile or connection."""
+    def __init__(self):
+        self.until = self.next_ramp = 0
+
+    def start(self, now):
+        self.until = now + 3000
+        self.next_ramp = now + 300
+
+    def floor(self, now):
+        return START_PWM if now < self.until else 0
+
+
 def check(condition, reason="invalid"):
     if not condition:
         raise Invalid(reason)
@@ -66,7 +86,7 @@ def ramp(current, wanted, up, down):
 
 class Policy:
     """One policy per authenticated connection. Times are CLOCK_BOOTTIME ms."""
-    def __init__(self, stop, profile):
+    def __init__(self, stop, profile, motion=None):
         self.caps = fan_capabilities(stop)
         self.profile = profile
         self.accepted = self.applied = self.profiles = None
@@ -74,9 +94,9 @@ class Policy:
         self.preview = None
         self.last_action = -1
         self.preview_off = False
-        self.deadline = self.next_step = self.last_step = None
+        self.deadline = self.next_step = None
         self.normal = self.last_tick = self.filtered = None
-        self.kick_until = 0
+        self.motion = motion or Motion()
         self.reason = "automatic"
         self.target = self.pwm = None
 
@@ -96,8 +116,7 @@ class Policy:
         self.cancel()
         self.profile, self.reason = profile, reason
         self.applied = self.filtered = self.normal = self.last_tick = self.target = None
-        self.next_step = self.last_step = None
-        self.kick_until = 0
+        self.next_step = None
 
     def switch(self, profile):
         # A fast return must use the real shadow, not inherit the last
@@ -145,18 +164,24 @@ class Policy:
             self.profiles, self.accepted, self.applied = profiles, rev, None
             return True
         check(op in ("renew", "preview") and "epoch" in fields)
-        check(integer(request["epoch"], 1) == self.epoch, "stale")
-        if op == "renew":
+        epoch = integer(request["epoch"], 1)
+        if op == "preview":
+            check(fields == {"epoch", "rev", "profile", "curve", "step", "at_ms"})
+            validate(self.caps, request["profile"], request["curve"])
+            integer(request["step"], 0, 17)
+            at = integer(request["at_ms"])
+            rev = integer(request["rev"])
+        else:
             check(fields == {"epoch"})
+        if epoch < self.epoch:
+            raise OldEpoch("stale")
+        check(epoch == self.epoch, "stale")
+        if op == "renew":
             check(self.preview is not None, "stale")
             self.deadline = min(now + 1800, self.last_action + 30000)
             return False
-        check(fields == {"epoch", "rev", "profile", "curve", "step", "at_ms"})
-        check(self.accepted == integer(request["rev"]), "stale")
+        check(self.accepted == rev, "stale")
         check(self.reason not in ("sleep", "power", "sensor", "fault"), "unavailable")
-        validate(self.caps, request["profile"], request["curve"])
-        integer(request["step"], 0, 17)
-        at = integer(request["at_ms"])
         check(self.last_action < at and 0 <= now - at <= 1000, "stale")
         if self.preview is None:
             self.preview_off = self.pwm == 0
@@ -174,7 +199,9 @@ class Policy:
         if mean is None or online is None:
             guard = math.ceil(floor_at(guards, max(peak, self.filtered or 0)))
             self.reset(self.profile, "sensor" if mean is None else "power")
-            self.target = max(128, guard, current, charge)
+            self.target = max(START_PWM, guard, current, charge)
+            if not current:
+                self.motion.start(now)
             return self.target
         if self.filtered is None:
             self.filtered = mean
@@ -202,7 +229,7 @@ class Policy:
             self.normal = wanted
         self.normal = max(self.normal, safety)
         if was_off and self.normal:
-            self.normal = max(self.normal, 128)
+            self.normal = max(safety, START_PWM)
         self.target = wanted
         self.reason = "normal"
         goal = self.normal
@@ -222,22 +249,19 @@ class Policy:
             self.reason = "hot"
         elif charge:
             self.reason = "charging"
+        starting = current == 0 and max(goal, safety, self.motion.floor(now)) > 0
+        if starting:
+            self.motion.start(now)
+        safety = max(safety, self.motion.floor(now))
         goal = max(safety, goal)
         if self.preview or self.next_step is not None:
-            if self.last_step is None or now - self.last_step >= 300:
-                self.last_step = now
+            if now >= self.motion.next_ramp:
+                self.motion.next_ramp = now + 300
                 output = ramp(current, goal, 24, 24)
             else:
-                output = current if goal and current else goal
+                output = current if goal else 0
             output = max(safety, output)
-            self.next_step = self.last_step + 300 if output != goal else None
-            if self.preview is None and self.next_step is None:
-                self.last_step = None
+            self.next_step = self.motion.next_ramp if output != goal else None
         else:
-            output = goal
-        if not output:
-            self.kick_until = 0
-            return 0
-        if not current:
-            self.kick_until = now + 3000
-        return max(output, self.caps["min_pwm"], 128 if now < self.kick_until else 0)
+            output = safety if starting else goal
+        return max(output, self.caps["min_pwm"]) if output else 0

@@ -13,6 +13,7 @@ DAEMON = Path("/usr/libexec/armada/armada-powerd")
 DIGEST = "aaabfa35b90ac325838c59118e41fb43294f197201cec1477d1429e589e30129"
 DATA = Path("/var/usrlocal/libexec/wdeck-armada-power")
 HELPER = DATA.parent / "wdeck-power-session"
+FUSE = Path("/run/wdeck-fan-fallback")
 
 
 def trusted(path):
@@ -52,21 +53,21 @@ def configure():
     lease = load("wdeck_power_lease", HELPER)
     service = load("armada_powerd", DAEMON, installed)
     service.ArmadaPower = fan_adapter.adapted_class(service, lease)
-    return service, fan_adapter.FUSE
+    return service
 
 
 def main():
     sys.argv[0] = str(DAEMON)
     if len(sys.argv) == 1:
         try:
-            service, fuse = configure()
             # A crash, watchdog kill or adapter fault leaves a boot-local
             # latch. The next invocation runs the unmodified vendor daemon.
-            with fuse.open("x") as marker:
+            with FUSE.open("x") as marker:
                 marker.write(f"{os.getpid()}\n")
+            service = configure()
             service.main()
             if not service.ArmadaPower.failed:
-                fuse.unlink()
+                FUSE.unlink()
             return
         except Exception:
             print("wDeck fan integration unavailable; starting Armada", file=sys.stderr)

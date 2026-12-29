@@ -4,7 +4,8 @@ import math
 import re
 import time
 
-from fan_policy import floor_at
+from fan_policy import Motion, floor_at
+from profiles import fan_capabilities
 
 
 PWM_PARENT = Path("/sys/devices/platform/pwm-fan/hwmon")
@@ -57,8 +58,9 @@ def identity(power):
 
 
 class Hardware:
-    def __init__(self, power, vendor):
+    def __init__(self, power, vendor, motion=None):
         self.power, self.vendor = power, vendor
+        self.motion = motion or Motion()
         self.hwmon = identity(power)
         self.zones = [(temp, text(temp.parent / "type").lower()) for temp in power.temp_paths]
         if (len({path for path, _ in self.zones}) < 3 or
@@ -66,7 +68,8 @@ class Hardware:
                 any(not any(name.startswith(group) for _, name in self.zones)
                     for group in ("cpu", "gpu"))):
             raise ValueError("incomplete thermal coverage")
-        self.read()
+        self.confirmed = self.read()
+        self.pending = 0
 
     def read(self):
         if identity(self.power) != self.hwmon:
@@ -98,13 +101,41 @@ class Hardware:
             mean = sum(sorted(values, reverse=True)[:3]) // 3
         return (mean, peak), online
 
-    def commit(self, pwm, mean):
-        power = self.power
-        if self.read() != pwm and not self.vendor.write_text(power.fan_pwm, pwm):
+    def confirm(self, pwm, current):
+        if current != pwm and not self.vendor.write_text(self.power.fan_pwm, pwm):
             raise OSError("fan output failed")
         if self.read() != pwm:
             raise OSError("fan output unconfirmed")
-        power.last_pwm = pwm
+        self.power.last_pwm = self.confirmed = pwm
+        self.pending = 0
+        if not current and pwm:
+            self.motion.start(now_ms())
+
+    def emergency(self):
+        """A failed write may have taken effect. Never lower a known protection.
+        A telemetry failure must not prevent independent PWM confirmation.
+        """
+        power = self.power
+        try:
+            (_, peak), online = self.sample()
+            guards = fan_capabilities(False)["guards"][power.profile]
+            guard = math.ceil(floor_at(guards, max(peak, power.smoothed_temp)))
+            charge = power.fan_config["charging_pwm"] if online is not False else 0
+            current = self.read()
+            pwm = max(self.vendor.FAN_SAFE_PWM, guard, charge, current,
+                      self.confirmed, self.pending, power.last_pwm)
+        except Exception:
+            # Without a usable reading only full output is conservative, and
+            # only a positively identified actuator may receive that command.
+            if identity(power) != self.hwmon:
+                raise ValueError("pwm-fan changed")
+            current, pwm = None, 255
+        self.confirm(pwm, current)
+
+    def commit(self, pwm, mean):
+        power = self.power
+        self.pending = pwm
+        self.confirm(pwm, self.read())
         if power.connection:
             variant = self.vendor.GLib.Variant
             power.emit_properties({"FanPwm": variant("u", pwm),
@@ -124,6 +155,8 @@ class Hardware:
         current = self.read()
         if mean is None or online is None:
             target = max(target, current, self.vendor.FAN_SAFE_PWM)
+        if not power.suspended:
+            target = max(target, self.motion.floor(now_ms()))
         if not current:
             target = max(target, self.vendor.FAN_SAFE_PWM)
         power.smoothed_temp = float(mean or 0)

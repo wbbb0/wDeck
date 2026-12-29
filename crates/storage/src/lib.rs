@@ -62,7 +62,7 @@ pub use work::download;
 pub use work::{
     check_job_library, cleanup, cleanup_protected, inspect_recovery, open_installed_entry,
     open_preview, prepare, prepare_move, prepare_protected, suggest_game_folder,
-    verify_for_publish, verify_move_for_publish, Prepared, Verified,
+    verify_for_publish, verify_move_for_publish, Prepared, SourceProof, Verified,
 };
 
 use serde::{Deserialize, Serialize};

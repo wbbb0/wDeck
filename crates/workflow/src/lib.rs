@@ -21,6 +21,7 @@ mod operations;
 mod pages;
 mod previews;
 mod progress;
+mod submission;
 mod tiles;
 mod worker;
 
@@ -62,6 +63,10 @@ pub enum Outcome {
     Inform(&'static str),
     Show(String),
     Dismiss(String),
+    /// The actor durably saved this wizard's selection.
+    Submitted(String),
+    /// The current detail action resumed a background import.
+    Resumed(String),
     Notify(Toast),
     ImportFailed(Toast),
     OpenPicker(Pick, PathBuf),
@@ -103,6 +108,7 @@ pub struct Workflow {
     pending: VecDeque<(String, Work)>,
     active: Option<Active>,
     metadata_workers: BTreeMap<String, u64>,
+    saving: BTreeMap<String, u64>,
     inspection: Option<u64>,
     foreground_import: Option<String>,
     discovery: discovery::Discovery,
@@ -252,6 +258,7 @@ impl Workflow {
             active: None,
             network: Default::default(),
             metadata_workers: BTreeMap::new(),
+            saving: BTreeMap::new(),
             inspection: None,
             foreground_import: None,
             discovery: Default::default(),
@@ -318,6 +325,7 @@ impl Workflow {
             || !self.pending.is_empty()
             || self.inspection.is_some()
             || !self.metadata_workers.is_empty()
+            || !self.saving.is_empty()
     }
 
     /// The shared importer also hosts idle drafts, pickers and recovery views.
@@ -350,6 +358,14 @@ impl Workflow {
         self.invalidate_discovery();
         self.revoke_early_icons(None);
         self.invalidate_operation_protection();
+        for task in self.tasks.values_mut() {
+            if task.submitted()
+                && task.step == Step::Publishing
+                && (task.mode == ImportMode::Move || task.replacement.is_some())
+            {
+                task.require_review(Issue::Review);
+            }
+        }
         for active in self.active.iter().chain(&self.network.active) {
             if active.staging_pass.is_none() {
                 active.cancel.cancel();
@@ -539,7 +555,7 @@ impl Workflow {
     /// the full path, worker manifest, user confirmation and active generation.
     pub fn pending_identity(&self, key: &str) -> Option<(wdeck_protocol::PlatformId, u64)> {
         let task = self.tasks.get(key)?;
-        if !task.new_import() || task.step != Step::Confirm {
+        if !task.new_import() || task.page_step() != Step::Confirm {
             return None;
         }
         Some((task.runner.platform()?, task.nup.as_ref()?.native_id))
@@ -615,7 +631,11 @@ impl Workflow {
             self.can_sample(task),
         );
         if task.editor.frozen {
-            return Some(page.waiting("正在保存选中的图片"));
+            return Some(page.waiting(if task.new_import() {
+                "正在保存导入资料"
+            } else {
+                "正在保存选中的图片"
+            }));
         }
         if let Some(status) = self.storage_status(task_key, task) {
             if task.progress.is_some() && !page.progress.is_empty() {
@@ -655,6 +675,7 @@ impl Workflow {
         if let Some(task) = self.tasks.get_mut(key).filter(|task| {
             task.import_failed()
                 && !task.editor.frozen
+                && (!task.submitted() || !matches!(task.step, Step::Confirm | Step::Review))
                 && task.failure_presentation == FailurePresentation::Pending
         }) {
             task.failure_presentation = FailurePresentation::Open;
@@ -744,6 +765,9 @@ impl Workflow {
                 let task = self.task(key)?;
                 task.confirm_cancel = field == "cancel-import";
                 task.bump();
+                if field == "continue-import" {
+                    return self.advance_submission(db, key, false);
+                }
                 return Ok(Vec::new());
             }
             "confirm-cancel" => return self.cancel(db, key),
@@ -770,8 +794,7 @@ impl Workflow {
             return Ok(Vec::new());
         }
         if field == "failure-dismiss" {
-            self.dismiss_failure(key);
-            return Ok(Vec::new());
+            return self.back(db, key);
         }
         if self.operations.contains_key(key) {
             return Ok(self.operation_field(key, field));
@@ -803,6 +826,20 @@ impl Workflow {
             "local-logo" => self.picker(key, Pick::Logo),
             "local-icon" => self.picker(key, Pick::Icon),
             "start" => self.start(db, key),
+            "edit-submission" => {
+                let task = self.task(key)?;
+                task.clear_issue();
+                task.editor.provider = task
+                    .runner
+                    .platform()
+                    .is_none()
+                    .then_some(wdeck_metadata::Provider::Vndb);
+                task.query.clone_from(&task.name);
+                task.switch(1);
+                task.bump();
+                self.inspect_next();
+                Ok(vec![])
+            }
             "plan-check" => self.preview_plan(key),
             "reopen-plan" => self.reopen_plan(db, key),
             "retry" => self.retry(db, key, None),
@@ -828,6 +865,15 @@ impl Workflow {
             "platform-confirm" => {
                 self.task(key)?.platform_confirmed = value == "true";
                 self.changed(db, key)
+            }
+            "art-next"
+                if self.tasks[key].editing_during_prepare()
+                    && self.tasks[key].runner.platform().is_some() =>
+            {
+                let task = self.task(key)?;
+                task.editor.platform_review = true;
+                task.bump();
+                Ok(vec![])
             }
             "art-next" => {
                 ensure!(
@@ -861,6 +907,9 @@ impl Workflow {
             "confirm" if self.tasks[key].mode == ImportMode::Move => {
                 self.transition(db, key, Step::MoveConfirm)
             }
+            "confirm" | "confirm-move" if self.tasks[key].new_import() => self
+                .apply_editor(db, key, register)
+                .or_else(|_| self.submission_failed(key)),
             "confirm" | "confirm-move" => self
                 .apply_editor(db, key, register)
                 .or_else(|error| self.publication_start_failed(db, key, error, None)),
@@ -952,18 +1001,35 @@ impl Workflow {
     }
 
     pub fn back(&mut self, db: &Connection, key: &str) -> Result<Vec<Outcome>> {
+        if self.submitting(key) {
+            return Ok(vec![]);
+        }
         if let Some(task) = self.tasks.get_mut(key).filter(|task| task.confirm_cancel) {
             task.confirm_cancel = false;
             task.bump();
-            return Ok(Vec::new());
+            return self.advance_submission(db, key, false);
         }
         if let Some(task) = self.tasks.get_mut(key).filter(|task| task.sample_prompt) {
             task.sample_prompt = false;
             task.bump();
             return Ok(Vec::new());
         }
+        if let Some(t) = self
+            .tasks
+            .get_mut(key)
+            .filter(|t| t.editor.platform_review && !t.editor.frozen)
+        {
+            t.editor.platform_review = false;
+            t.platform_confirmed = false;
+            t.bump();
+            return Ok(vec![]);
+        }
         if self.dismiss_failure(key) {
-            return Ok(Vec::new());
+            return Ok(if self.submitted(key) {
+                vec![Outcome::Dismiss(key.into())]
+            } else {
+                vec![]
+            });
         }
         if self.operations.contains_key(key) {
             return Ok(self.operation_back(key));
@@ -994,13 +1060,20 @@ impl Workflow {
             | Step::Done => Ok(vec![Outcome::Dismiss(key.into())]),
             _ if task.editor.frozen => Ok(vec![]),
             Step::Metadata | Step::Artwork => self.editor_back(db, key),
-            Step::Confirm if task.relocation.is_some() => Ok(vec![Outcome::Dismiss(key.into())]),
+            Step::Confirm if task.relocation.is_some() || task.submitted() => {
+                Ok(vec![Outcome::Dismiss(key.into())])
+            }
             Step::Confirm => {
                 let tab = task.editor.tab;
                 self.task(key)?.switch(tab);
                 self.changed(db, key)
             }
             Step::TrashConfirm => self.transition(db, key, Step::Done),
+            Step::ReplaceConfirm | Step::MoveConfirm if task.submitted() => {
+                self.task(key)?.replacement = None;
+                self.transition(db, key, Step::Confirm)?;
+                Ok(vec![Outcome::Dismiss(key.into())])
+            }
             Step::ReplaceConfirm => {
                 self.task(key)?.replacement = None;
                 self.transition(db, key, Step::Confirm)
@@ -1015,7 +1088,7 @@ impl Workflow {
         }
         self.network.sampled.remove(key);
         if let Some(view) = self.operations.get(key) {
-            if view.is_reviewing() && self.tasks.contains_key(key) {
+            if view.is_reviewing() && self.tasks.contains_key(key) && !self.submitted(key) {
                 self.parked.insert(key.into());
             }
             return Ok(vec![Outcome::Dismiss(key.into())]);
@@ -1027,7 +1100,7 @@ impl Workflow {
             return Ok(vec![]);
         }
         if task.step == Step::Review {
-            if task.mode != ImportMode::Move {
+            if task.mode != ImportMode::Move && !task.submitted() {
                 self.parked.insert(key.into());
             }
             return Ok(vec![Outcome::Dismiss(key.into())]);
@@ -1113,6 +1186,29 @@ impl Workflow {
     {
         let WorkerEvent { key, completion } = event;
         let completion = match completion {
+            Completion::RemotePlan(token, generation, digest) => {
+                if self.network.active.as_ref().is_some_and(|active| {
+                    active.live(&key, self.protection_epoch) && active.cancel.same_work(&token)
+                }) {
+                    if let Some(t) = self.tasks.get_mut(&key).filter(|t| {
+                        t.step == Step::Preparing
+                            && t.prepared
+                                .as_ref()
+                                .is_some_and(|job| job.generation == generation)
+                    }) {
+                        t.transfer_plan = Some(digest);
+                        if let Some(approval) = &mut t.submission {
+                            if approval.remote_plan.is_some_and(|before| before != digest) {
+                                approval.review = Some(Issue::SourceChanged);
+                            } else {
+                                approval.remote_plan = Some(digest);
+                            }
+                            save(db, &key, t)?;
+                        }
+                    }
+                }
+                return Ok(vec![]);
+            }
             Completion::Candidates(origin, batch) => {
                 self.accept_candidates(&key, origin, batch);
                 self.inspect_next();
@@ -1181,6 +1277,9 @@ impl Workflow {
             }
             return Ok(Vec::new());
         }
+        if let Completion::Submission(token, result) = completion {
+            return self.saved_submission(db, &key, token, result);
+        }
         if let Completion::Metadata(token, output) = completion {
             if self.inspection == Some(token) {
                 self.inspection = None;
@@ -1195,7 +1294,15 @@ impl Workflow {
                 return Ok(Vec::new());
             }
             self.metadata_workers.remove(&key);
-            if self.tasks.get(&key).is_some_and(|t| t.editor.frozen) {
+            if self.saving.contains_key(&key) {
+                // This is an optional gallery response, not the durable save.
+                return Ok(vec![]);
+            }
+            if self
+                .tasks
+                .get(&key)
+                .is_some_and(|t| t.editor.frozen && !t.new_import())
+            {
                 let t = self.task(&key)?;
                 t.editor.frozen = false;
                 let paths: Option<[String; 4]> = match output {
@@ -1203,14 +1310,6 @@ impl Workflow {
                     _ => None,
                 };
                 let Some([cover, hero, logo, icon]) = paths else {
-                    if t.new_import() {
-                        return self.publication_start_failed(
-                            db,
-                            &key,
-                            anyhow!(SAVE_IMAGES_FAILED),
-                            Some(SAVE_IMAGES_FAILED),
-                        );
-                    }
                     t.message = SAVE_IMAGES_FAILED.into();
                     t.bump();
                     return Ok(vec![]);
@@ -1621,6 +1720,7 @@ impl Workflow {
                 }
                 JobState::Waiting | JobState::Pending => {
                     let job = storage::begin_attempt(&tx, job.id)?;
+                    next.transfer_plan = None;
                     let passwords =
                         password.map_or_else(|| self.passwords_for(key), |value| vec![value]);
                     next.step = Step::Preparing;
@@ -1655,13 +1755,20 @@ impl Workflow {
             }
         }
         self.tasks.insert(key.into(), next);
+        let mut outcomes = if self.submitted(key) {
+            vec![Outcome::Resumed(key.into())]
+        } else {
+            Vec::new()
+        };
         if let Some(work) = work {
             if !sample {
                 self.request_discovery(key);
             }
             self.queue(key, work);
+        } else {
+            outcomes.extend(self.advance_submission(db, key, false)?);
         }
-        Ok(Vec::new())
+        Ok(outcomes)
     }
 
     fn storage_retry_needed(
@@ -1682,7 +1789,7 @@ impl Workflow {
             task.hidden = false;
             task.bump();
         }
-        if issue == Issue::Cancelled || self.tasks[key].step == Step::Cancelling {
+        if issue == Issue::Cancelled {
             return Vec::new();
         }
         vec![self.failure_notice(key, notice.unwrap_or(pages::issue(issue)))]
@@ -1742,6 +1849,11 @@ impl Workflow {
             self.tasks.insert(key.into(), done);
             return Ok(vec![Outcome::Published(Box::new(installation))]);
         }
+        self.publish_ready(db, key)
+    }
+
+    fn publish_ready(&mut self, db: &Connection, key: &str) -> Result<Vec<Outcome>> {
+        let task = &self.tasks[key];
         let tx = db.unchecked_transaction()?;
         let job = storage::load(&tx, task.id)?.ok_or_else(|| anyhow!("files are not ready"))?;
         let job = bind_selected_source_kind(&tx, task, job)?;
@@ -1758,7 +1870,16 @@ impl Workflow {
                 .is_some_and(|p| p.contains_file(relative)),
             "invalid entry point"
         );
-        if task.new_import() {
+        if task.submitted() {
+            ensure!(
+                task.prepared
+                    .as_deref()
+                    .is_some_and(|current| current.generation == job.generation
+                        && current.target_root == job.target_root
+                        && current.plan == job.plan),
+                "文件任务已变化"
+            );
+        } else if task.new_import() {
             task.check_entry(job.prepared.as_ref().unwrap())?;
         }
         let job = if job.plan.mode != ImportMode::Reference {
@@ -1813,6 +1934,11 @@ impl Workflow {
         };
         task.prepared = Some(std::sync::Arc::new(job.clone()));
         task.issue = job.issue;
+        task.recovering = task.submitted()
+            && matches!(
+                job.state,
+                JobState::Pending | JobState::Ready | JobState::Waiting
+            );
         match job.state {
             JobState::Pending | JobState::Waiting | JobState::Ready
                 if job.source_kind.is_none() =>
@@ -1828,12 +1954,55 @@ impl Workflow {
                 task.step = Step::Preparing;
                 task.issue = Some(Issue::Review);
             }
+            JobState::Pending if task.submitted() => {
+                // Wait for the session's complete protection and connection set.
+                task.step = Step::Preparing;
+            }
             JobState::Pending => {
                 task.step = Step::Preparing;
                 self.pending
                     .push_back((key.into(), Work::Prepare(job, Vec::new())));
             }
             JobState::Waiting => task.step = Step::Preparing,
+            JobState::Ready if task.submitted() => {
+                task.hidden = false;
+                match task.step {
+                    Step::Preparing | Step::Publishing => {
+                        task.step = if task.submission.as_ref().and_then(|s| s.review)
+                            == Some(Issue::SourceChanged)
+                        {
+                            Step::Entry
+                        } else {
+                            Step::Preparing
+                        };
+                    }
+                    Step::Entry | Step::Confirm => {}
+                    _ => {
+                        task.require_review(Issue::Review);
+                        task.step = Step::Confirm;
+                    }
+                }
+                if let Some(issue) = task.submission.as_ref().and_then(|s| s.review) {
+                    if task.step != Step::Entry {
+                        task.step = Step::Confirm;
+                        task.issue = Some(issue);
+                    }
+                }
+                if task.step == Step::Entry {
+                    task.entry = None;
+                    task.native_id = None;
+                    task.message = "来源或启动文件已变化，请重新选择并确认".into();
+                }
+                if let Ok(base) = storage::game_folder(&task.name) {
+                    if base != task.destination_name {
+                        task.editor.numbered_from = Some(base);
+                    }
+                }
+                if task.runner.platform().is_some() && task.step == Step::Confirm {
+                    task.step = Step::Metadata;
+                    task.issue = None;
+                }
+            }
             JobState::Ready if task.step == Step::Preparing => {
                 if let Err(error) = advance_prepared(task, &job) {
                     task.issue = Some(storage::issue(&error));
@@ -1857,6 +2026,9 @@ impl Workflow {
             }
             JobState::Published => {
                 task.step = Step::Done;
+                if task.submitted() {
+                    self.parked.insert(key.into());
+                }
                 self.pending.push_back((key.into(), Work::Cleanup(job)));
             }
             JobState::Cancelled => {
@@ -1936,6 +2108,11 @@ impl Workflow {
                 || self.move_roots.clone(),
                 |task| self.task_move_roots(task),
             );
+            let selected = self
+                .tasks
+                .get(&key)
+                .filter(|_| matches!(work, Work::Verify(_) | Work::Replace(..)))
+                .and_then(|task| task.selection_files(&self.art_dir));
             worker::dispatch(
                 self.send.clone(),
                 key,
@@ -1948,6 +2125,7 @@ impl Workflow {
                     download,
                     self.source_protection_probe,
                     preferred,
+                    selected,
                 ),
             );
         }
@@ -2728,8 +2906,14 @@ impl Workflow {
                         let cancelled = next.issue == Some(Issue::Cancelled)
                             || next.network_error == Some(wdeck_protocol::NetworkError::Cancelled);
                         self.tasks.insert(key.into(), next);
-                        if cancelled {
+                        if cancelled || self.submitting(key) {
                             return Ok(Vec::new());
+                        }
+                        if self.submitted(key) && !failed {
+                            return self.advance_submission(db, key, false);
+                        }
+                        if !failed && self.tasks[key].new_import() {
+                            return Ok(vec![]);
                         }
                         Ok(vec![if failed {
                             self.failure_notice(key, body)
@@ -2754,6 +2938,7 @@ impl Workflow {
             }
             Completion::Replacement(candidate) => {
                 let task = self.task(key)?;
+                task.require_review(Issue::Conflict);
                 task.replacement = Some(*candidate);
                 task.step = Step::ReplaceConfirm;
                 task.clear_issue();
@@ -2774,6 +2959,9 @@ impl Workflow {
             Completion::Publication(result) => {
                 match result.and_then(|operation| self.authorize_operation(db, key, *operation)) {
                     Ok(outcome) => Ok(outcome),
+                    Err(error) if error.is::<submission::PackageChanged>() => {
+                        self.reselect_entry(db, key)
+                    }
                     Err(error)
                         if storage::issue(&error) == Issue::Conflict
                             && self.tasks[key].can_number_folder() =>
@@ -2852,7 +3040,7 @@ impl Workflow {
                     .and_then(|()| storage::finish_cleanup(db, id, job.generation))
                     .and_then(|job| {
                         let cancelled = job.state == JobState::Cancelled;
-                        if cancelled || self.parked.contains(key) {
+                        if cancelled || self.parked.contains(key) || self.submitted(key) {
                             self.erase(db, key)?;
                         }
                         Ok(Vec::new())
@@ -2929,6 +3117,7 @@ impl Workflow {
         apply_step(task, step);
         task.prepared = Some(std::sync::Arc::new(job));
         task.issue = Some(issue);
+        task.require_review(issue);
         task.bump();
         let notice = if save(db, key, task).is_ok() {
             pages::task_issue(task, issue)
@@ -2967,14 +3156,17 @@ impl Workflow {
         let saved = save(db, key, task).is_ok();
         let message = match job {
             Ok(job) => {
+                if self.submitted(key) {
+                    self.parked.insert(key.into());
+                }
                 self.queue(key, Work::Cleanup(job));
                 if saved {
-                    "已加入游戏库"
+                    "已添加到游戏库"
                 } else {
-                    "已加入游戏库，任务状态暂未保存"
+                    "已添加到游戏库，任务状态暂未保存"
                 }
             }
-            Err(_) => "已加入游戏库，暂存清理仍待完成",
+            Err(_) => "已添加到游戏库，暂存清理仍待完成",
         };
         Ok(vec![
             Outcome::Published(Box::new(installation)),
@@ -3005,7 +3197,11 @@ impl Workflow {
             .map(|_| body.into());
         Outcome::ImportFailed(Toast {
             id: key.into(),
-            title: pages::failure_title(task).into(),
+            title: if task.submitted() {
+                task.title()
+            } else {
+                pages::failure_title(task).into()
+            },
             body: body.into(),
             generation: task.revision,
         })
@@ -3139,6 +3335,10 @@ fn advance_prepared(task: &mut Task, job: &Job) -> Result<()> {
 }
 
 fn advance_entry(task: &mut Task, prepared: &storage::Prepared) -> Result<(), Issue> {
+    if task.submitted() || task.editor.frozen {
+        task.step = Step::Preparing;
+        return Ok(());
+    }
     if task.mode == ImportMode::ExtractRar
         && task
             .copied_entry()
@@ -3158,7 +3358,9 @@ fn advance_entry(task: &mut Task, prepared: &storage::Prepared) -> Result<(), Is
         task.step = Step::Confirm;
     } else if selected && task.matches_entry(prepared) {
         // A late completion must preserve the current tab, edit or modal.
-        task.step = if task.editor.tab == 2 {
+        task.step = if std::mem::take(&mut task.editor.platform_review) {
+            Step::Confirm
+        } else if task.editor.tab == 2 {
             Step::Artwork
         } else {
             Step::Metadata
@@ -3297,17 +3499,39 @@ fn runner_for(kind: storage::EntryKind) -> Runner {
 }
 
 fn save(db: &Connection, key: &str, task: &Task) -> Result<()> {
-    // Only the file operation is resumable. Never serialize the editor, provider
-    // responses or /dev/shm paths, including values adopted before confirmation.
+    // Only a committed selection may accompany a resumable file operation.
+    // Never replace that selection with transient edits or tmpfs artwork.
     if task.existing.is_some() {
         return Ok(());
     }
     let mut copy;
-    let task = if task.relocation.is_none()
+    let task = if task.submitted() {
+        if task.approved_selection() {
+            serde_json::to_string(task)?
+        } else {
+            // Keep the last committed metadata while selecting a new entry or
+            // changing a folder. A restart must return to manual review.
+            let previous: String = db.query_row(
+                "SELECT data FROM workflow_tasks WHERE task_key=?",
+                [key],
+                |row| row.get(0),
+            )?;
+            let mut prior: Task = serde_json::from_str(&previous)?;
+            prior.require_review(Issue::Review);
+            prior.step = match task.step {
+                Step::Cancelling => Step::Cancelling,
+                Step::Entry | Step::Metadata | Step::Artwork => Step::Entry,
+                _ => Step::Confirm,
+            };
+            prior.revision = task.revision;
+            serde_json::to_string(&prior)?
+        }
+    } else if task.relocation.is_none()
         && !matches!(
             task.step,
             Step::Publishing | Step::Done | Step::Trashing | Step::TrashConfirm | Step::Review
-        ) {
+        )
+    {
         copy = serde_json::to_value(task)?;
         copy["details"] = serde_json::json!({});
         copy["native_id"] = serde_json::Value::Null;

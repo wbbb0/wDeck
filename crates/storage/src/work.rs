@@ -69,7 +69,64 @@ impl Job {
     }
 }
 
+/// Local evidence captured on an I/O worker when the user submits a choice
+/// before preparation has sealed a manifest. It grants no filesystem access.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SourceProof {
+    root: Binding,
+    entry: Option<Stamp>,
+}
+
+impl SourceProof {
+    pub fn capture(job: &Job, entry: &Path) -> Result<Self> {
+        path_key(entry, Limits::default().depth)?;
+        let (_, name, source, root) = open_source(&job.plan, job.source_kind)?;
+        let entry = if job.plan.mode == ImportMode::ExtractRar {
+            None
+        } else {
+            let file = if root.directory {
+                Dir::from_file(source)?.read_path(entry)?
+            } else {
+                anyhow::ensure!(
+                    entry == Path::new(&name),
+                    "entry is outside the selected source"
+                );
+                source
+            };
+            let meta = file.metadata()?;
+            anyhow::ensure!(meta.is_file() && meta.nlink() == 1, "invalid source entry");
+            Some(Stamp::of(&meta))
+        };
+        Ok(Self { root, entry })
+    }
+
+    pub fn matches(&self, prepared: &Prepared, entry: &Path) -> bool {
+        self.root == prepared.source
+            && self
+                .entry
+                .is_none_or(|stamp| prepared.entry_stamp(entry) == Some(stamp))
+    }
+}
+
 impl Prepared {
+    // Sealed local, extracted and download manifests are ordered by path.
+    // Only candidates are separately sorted by launch preference.
+    fn file_item(&self, path: &Path) -> Option<&crate::tree::Item> {
+        let files = &self.tree.items;
+        let index = files
+            .binary_search_by(|item| item.path.as_path().cmp(path))
+            .ok()?;
+        files.get(index).filter(|item| item.is_file())
+    }
+
+    pub fn entry_stamp(&self, path: &Path) -> Option<Stamp> {
+        self.file_item(path)?.stamp
+    }
+
+    pub fn entry_digest(&self, path: &Path) -> Option<[u8; 32]> {
+        self.file_item(path)?.digest
+    }
+
     pub fn archive_recovered(&self) -> bool {
         self.archive
             .as_ref()
@@ -124,10 +181,7 @@ impl Prepared {
     }
 
     pub fn contains_file(&self, path: &Path) -> bool {
-        self.tree
-            .items
-            .iter()
-            .any(|item| item.path == path && item.is_file())
+        self.file_item(path).is_some()
     }
 }
 

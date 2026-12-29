@@ -134,50 +134,38 @@ fn steam_library_images_require_an_explicit_request_and_never_bind_metadata() ->
 }
 
 #[test]
-fn image_commit_errors_and_failed_confirmation_report_only_the_live_import() -> Result<()> {
-    let mut fixture = Fixture::new()?;
-    let mut task = Task::new("/library".into());
-    task.name = "Game".into();
-    task.step = Step::Confirm;
+fn stale_metadata_cannot_complete_a_pending_import_save() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let task = f.workflow.task(&f.key)?;
     task.editor.frozen = true;
-    let key = task_key(task.id);
-    fixture.workflow.tasks.insert(key.clone(), task);
-    fixture.workflow.metadata_workers.insert(key.clone(), 4);
-    let mut reply = |token, result| {
-        fixture.workflow.handle(
-            &fixture.db,
-            WorkerEvent {
-                key: key.clone(),
-                completion: Completion::Metadata(token, result),
-            },
-            |_, _, _| unreachable!("fixture has no prepared files"),
-        )
-    };
+    f.workflow.saving.insert(f.key.clone(), 4);
+    f.workflow.metadata_workers.insert(f.key.clone(), 3);
     let private_error = || anyhow!("private data from an image helper");
-    assert!(reply(3, Err(private_error()))?.is_empty());
-    let failure = reply(4, Err(private_error()))?;
-    let [Outcome::ImportFailed(toast)] = failure.as_slice() else {
-        panic!("image publication failure was not reported");
-    };
-    assert_eq!(toast.body, SAVE_IMAGES_FAILED);
-    fixture.workflow.show_pending_failure(&key);
-    let dialog = fixture.workflow.page(&key).unwrap();
-    assert!(!serde_json::to_string(&dialog)?.contains("private data"));
-    fixture.workflow.back(&fixture.db, &key)?;
-
-    // Receiving the images does not guarantee that storage authorization can finish.
-    fixture.workflow.task(&key)?.editor.frozen = true;
-    fixture.workflow.metadata_workers.insert(key.clone(), 5);
-    let output = fixture.workflow.handle(
-        &fixture.db,
+    for completion in [
+        Completion::Submission(2, Err(private_error())),
+        Completion::Metadata(3, Ok(Metadata::Committed(vec![String::new(); 4]))),
+    ] {
+        let result = f.workflow.handle(
+            &f.db,
+            WorkerEvent {
+                key: f.key.clone(),
+                completion,
+            },
+            |_, _, _| unreachable!(),
+        )?;
+        assert!(result.is_empty() && f.workflow.submitting(&f.key));
+    }
+    let failure = f.workflow.handle(
+        &f.db,
         WorkerEvent {
-            key: key.clone(),
-            completion: Completion::Metadata(5, Ok(Metadata::Committed(vec![String::new(); 4]))),
+            key: f.key.clone(),
+            completion: Completion::Submission(4, Err(private_error())),
         },
-        |_, _, _| unreachable!("fixture has no prepared files"),
+        |_, _, _| unreachable!(),
     )?;
-    assert!(matches!(output.as_slice(), [Outcome::ImportFailed(_)]));
-    assert!(!fixture.workflow.tasks[&key].editor.frozen);
+    assert!(matches!(failure.as_slice(), [Outcome::Inform(_)]));
+    assert!(!f.workflow.submitting(&f.key));
+    assert!(!serde_json::to_string(&f.page())?.contains("private data"));
     Ok(())
 }
 
@@ -975,7 +963,7 @@ fn draft_geometry_and_private_terms_are_not_part_of_the_restart_plan() -> Result
     f.workflow.task(&f.key)?.mode = ImportMode::Copy;
     f.field("step-3", "")?;
     assert!(f.page().field("use-title").is_none());
-    f.field("art-next", "")?;
+    assert!(f.page().field("confirm").is_some());
     let data: String = f.db.query_row(
         "SELECT data FROM workflow_tasks WHERE task_key=?",
         [&f.key],

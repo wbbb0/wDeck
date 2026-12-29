@@ -473,11 +473,11 @@ pub fn metadata_worker_main() -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use wdeck_metadata::{CachedImage, ImageKind, ImageSource};
 
-    fn sample(cache: &DraftCache, bytes: &[u8]) -> Result<CachedImage> {
+    pub(crate) fn sample(cache: &DraftCache, bytes: &[u8]) -> Result<CachedImage> {
         let scratch = CacheScratch::open(cache.path())?;
         let digest = format!("{:x}", Sha256::digest(bytes));
         let mut image = CachedImage {

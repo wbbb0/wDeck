@@ -248,6 +248,9 @@ impl Download {
                         report_entry.flush(true);
                     }
                     let plan = plan?;
+                    if !sink.recovering() {
+                        report_entry.plan(plan.key);
+                    }
                     // Bind the seal to the metadata observed when opening files,
                     // including SMB object numbers and HEAD-only DAV validators.
                     // A second plan containing additions must prove the sealed

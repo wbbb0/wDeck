@@ -55,7 +55,7 @@ impl Task {
     pub(crate) fn can_cancel_import(&self) -> bool {
         self.new_import()
             && !self.editor.frozen
-            && matches!(
+            && (matches!(
                 self.step,
                 Step::Source
                     | Step::Creating
@@ -64,7 +64,12 @@ impl Task {
                     | Step::Metadata
                     | Step::Artwork
                     | Step::Confirm
-            )
+            ) || self.step == Step::Publishing
+                && self.submitted()
+                && self
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|j| j.state == JobState::Ready))
             && self.prepared.as_ref().is_none_or(|j| {
                 matches!(
                     j.state,
@@ -79,7 +84,7 @@ impl Task {
             .as_ref()
             .and_then(|j| j.prepared.as_ref())
             .map(|p| p.bytes);
-        let step = match self.step {
+        let step = match self.page_step() {
             Step::Creating | Step::Preparing if self.editing_during_prepare() => 2,
             Step::Creating if self.discovering_entries() => 1,
             Step::Source | Step::Creating => 0,

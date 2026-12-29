@@ -171,6 +171,12 @@ pub(crate) struct PeInspection {
 pub(crate) struct Task {
     pub id: Uuid,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<crate::submission::Submission>,
+    #[serde(skip)]
+    pub recovering: bool,
+    #[serde(skip)]
+    pub transfer_plan: Option<[u8; 32]>,
     #[serde(serialize_with = "persist_step")]
     pub step: Step,
     pub source: Option<PathBuf>,
@@ -293,6 +299,9 @@ impl Task {
         Self {
             id: Uuid::new_v4(),
             revision: 1,
+            submission: None,
+            recovering: false,
+            transfer_plan: None,
             step: Step::Source,
             source: None,
             remote: None,
@@ -441,6 +450,8 @@ impl Task {
             format!("移动到库 · {}", self.name)
         } else if self.existing.is_some() {
             format!("管理游戏 · {}", self.name)
+        } else if self.submitted() {
+            format!("导入 {}", self.name)
         } else {
             format!("导入 {source}")
         }
@@ -520,6 +531,7 @@ impl Task {
     // editor is open. A failed operation returns to the existing retry page.
     pub fn collecting_entries(&self) -> bool {
         self.issue.is_none()
+            && !self.submitted()
             && self.new_import()
             && (self.step == Step::Creating && self.advisory_entry_scan()
                 || self.step == Step::Preparing
@@ -535,8 +547,17 @@ impl Task {
         self.collecting_entries() && self.entry.is_some()
     }
 
+    pub fn page_step(&self) -> Step {
+        if self.editor.platform_review && self.editing_during_prepare() {
+            Step::Confirm
+        } else {
+            self.step
+        }
+    }
+
     pub fn in_editor(&self) -> bool {
-        matches!(self.step, Step::Metadata | Step::Artwork) || self.editing_during_prepare()
+        matches!(self.step, Step::Metadata | Step::Artwork)
+            || self.editing_during_prepare() && !self.editor.platform_review
     }
 
     pub fn in_gallery(&self) -> bool {
@@ -544,6 +565,15 @@ impl Task {
     }
 
     pub fn clear_copied_entries(&mut self) {
+        if self.submitted() || self.editor.frozen {
+            // Keep the approved choice intact. The sealed manifest must prove
+            // that a replacement extraction did not reuse its relative name.
+            self.copied.clear();
+            self.early_entries.clear();
+            self.discovery_finished = false;
+            return;
+        }
+        self.editor.platform_review = false;
         if self.mode == ImportMode::ExtractRar && !self.copied.is_empty() {
             // A repaired archive or a password retry may reuse every filename.
             // Keep typed fields and provider results, not the discarded file.

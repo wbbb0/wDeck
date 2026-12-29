@@ -9,6 +9,7 @@ struct CancelTarget {
     step: Step,
     job: Option<(u64, JobState)>,
     issue: Option<Issue>,
+    submission: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +31,7 @@ impl Task {
                 .as_ref()
                 .map(|job| (job.generation, job.state)),
             issue: self.issue,
+            submission: self.submission.as_ref().map(|s| s.revision),
         }
     }
 

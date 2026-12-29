@@ -2,9 +2,46 @@
 //! unambiguous process identity from both XRes and the launch tracker.
 use crate::{db::Record, focus::Target};
 use std::collections::{HashMap, HashSet};
+use wdeck_browse::DesktopApp;
 use wdeck_launcher::{ProcessIdentity as Process, SteamClientLease};
 use wdeck_platform::{WindowInfo, WindowKind};
 use wdeck_protocol::{Card, Role, TaskClose, WindowPreview};
+
+/// Presentation metadata only. Window ownership and close permissions
+/// still come from live process evidence.
+pub(super) enum Identity<'a> {
+    Steam,
+    Desktop(&'a DesktopApp),
+    Game(&'a Record),
+    Unknown,
+}
+
+impl<'a> Identity<'a> {
+    pub(super) fn resolve(key: &str, games: &'a [Record], apps: &'a [DesktopApp]) -> Self {
+        if key == "steam" {
+            return Self::Steam;
+        }
+        if let Some(id) = key.strip_prefix("app:") {
+            return apps
+                .iter()
+                .find(|app| app.id == id)
+                .map_or(Self::Unknown, Self::Desktop);
+        }
+        // Match Record::id exactly. UUID parsing also accepts compact,
+        // uppercase, braced and URN spellings which were never task keys.
+        if key.len() != uuid::fmt::Hyphenated::LENGTH || key.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return Self::Unknown;
+        }
+        let Ok(id) = uuid::Uuid::try_parse(key) else {
+            return Self::Unknown;
+        };
+        games
+            .iter()
+            .find(|game| game.install.id == id)
+            .map_or(Self::Unknown, Self::Game)
+    }
+}
 
 pub(super) fn preview(w: &WindowInfo, blurred: bool) -> Option<WindowPreview> {
     task_preview(w, blurred, false)
@@ -404,7 +441,7 @@ impl Tasks {
     pub fn cards(
         &self,
         games: &[Record],
-        apps: &[wdeck_browse::DesktopApp],
+        apps: &[DesktopApp],
         blurred_apps: &HashSet<String>,
         pending: &HashMap<String, std::time::Instant>,
         ui: impl Fn(&WindowInfo) -> bool,
@@ -417,37 +454,42 @@ impl Tasks {
                 ..Default::default()
             };
             card.close = Self::window_close(w);
-            if key == "steam" {
-                card.title = "Steam".into();
-                card.preview = preview(w, blurred_apps.contains(":steam"));
-                let busy = self.steam_busy(games, pending);
-                if self.steam_ready && !busy {
-                    card.close = Some(TaskClose::Steam)
-                } else {
-                    card.close = None
+            match Identity::resolve(key, games, apps) {
+                Identity::Steam => {
+                    card.title = "Steam".into();
+                    card.preview = preview(w, blurred_apps.contains(":steam"));
+                    let busy = self.steam_busy(games, pending);
+                    if self.steam_ready && !busy {
+                        card.close = Some(TaskClose::Steam)
+                    } else {
+                        card.close = None
+                    }
+                    if !self.steam_games.is_empty() {
+                        card.subtitle = "游戏运行中".into();
+                    } else if busy {
+                        card.subtitle = "正在启动".into();
+                    }
                 }
-                if !self.steam_games.is_empty() {
-                    card.subtitle = "游戏运行中".into();
-                } else if busy {
-                    card.subtitle = "正在启动".into();
+                Identity::Game(r) => {
+                    card.title = r.install.name.clone();
+                    card.preview = task_preview(w, r.options.blur_task_preview, r.steam.is_none());
+                    if let Some(run) = self.game_run(key, r, Some(w)) {
+                        card.close = Some(BackgroundExit::Game(run).action());
+                    }
+                    card.art = r.install.art.cover.clone();
+                    card.subtitle = wdeck_protocol::Game {
+                        runner: r.install.runner,
+                        ..Default::default()
+                    }
+                    .origin()
+                    .into();
                 }
-            } else if let Some(r) = games.iter().find(|r| r.id() == key) {
-                card.title = r.install.name.clone();
-                card.preview = task_preview(w, r.options.blur_task_preview, r.steam.is_none());
-                if let Some(run) = self.game_run(key, r, Some(w)) {
-                    card.close = Some(BackgroundExit::Game(run).action());
+                Identity::Desktop(app) => {
+                    card.title = app.title.clone();
+                    card.art = app.icon.clone();
+                    card.preview = preview(w, blurred_apps.contains(&app.id));
                 }
-                card.art = r.install.art.cover.clone();
-                card.subtitle = r.game(true).origin().into();
-            } else if let Some(app) = apps
-                .iter()
-                .find(|a| Some(a.id.as_str()) == key.strip_prefix("app:"))
-            {
-                card.title = app.title.clone();
-                card.art = app.icon.clone();
-                card.preview = preview(w, blurred_apps.contains(&app.id));
-            } else {
-                card.title = w.title.clone();
+                Identity::Unknown => card.title = w.title.clone(),
             }
             list.push(card);
         }
@@ -741,6 +783,67 @@ pub(crate) mod tests {
         }
         assert!(cards(&t).is_empty());
         assert!(t.present("app"));
+    }
+
+    #[test]
+    fn presentation_matches_only_canonical_installations_and_exact_app_ids() {
+        let mut game = steam_record();
+        game.install.id = uuid::Uuid::from_u128(0xabcdef);
+        game.install.art.cover = "cover".into();
+        game.steam = None;
+        game.install.runner = wdeck_protocol::Runner::Native;
+        let id = game.id();
+        let apps = [DesktopApp {
+            id: id.clone(),
+            title: "desktop".into(),
+            icon: "icon".into(),
+            comment: String::new(),
+            path: Default::default(),
+        }];
+        let app_key = format!("app:{id}");
+        let blurred = HashSet::from([id.clone()]);
+        let card = |key: &str| {
+            let mut t = Tasks::default();
+            t.windows.push(window());
+            t.groups.insert(key.into(), vec![process()]);
+            t.stoppable.insert(key.into(), uuid::Uuid::nil());
+            t.cards(
+                std::slice::from_ref(&game),
+                &apps,
+                &blurred,
+                &HashMap::new(),
+                |_| false,
+            )
+            .pop()
+            .unwrap()
+        };
+        let install = card(&id);
+        assert_eq!(install.title, game.install.name);
+        assert_eq!(install.art, "cover");
+        assert_eq!(install.subtitle, game.game(true).origin());
+        assert!(matches!(install.close, Some(TaskClose::EndGame { .. })));
+        let desktop = card(&app_key);
+        assert_eq!(desktop.title, "desktop");
+        assert_eq!(desktop.art, "icon");
+        assert!(desktop.preview.unwrap().blurred);
+        assert!(matches!(
+            desktop.close,
+            Some(TaskClose::Window { window: 501, .. })
+        ));
+        for unknown in [
+            id.to_uppercase(),
+            id.replace('-', ""),
+            format!("{{{id}}}"),
+            format!("urn:uuid:{id}"),
+            uuid::Uuid::nil().to_string(),
+            "app:missing".into(),
+            "files".into(),
+        ] {
+            let fallback = card(&unknown);
+            assert_eq!(fallback.title, window().title);
+            assert!(fallback.preview.is_none() && fallback.art.is_empty());
+            assert_eq!(fallback.close, desktop.close);
+        }
     }
 
     #[test]

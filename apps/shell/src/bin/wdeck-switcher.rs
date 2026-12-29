@@ -27,6 +27,7 @@ enum Presentation {
 struct Switcher {
     sidebar: sidebar::Sidebar,
     presented: Presentation,
+    sidebar_synced: bool,
     previews: preview::Previews,
     shield: Option<PreviewShield>,
     memory: memory::Memory,
@@ -192,6 +193,7 @@ impl Switcher {
     }
 
     fn forget_preview(&mut self, id: &str) {
+        self.sidebar_synced = false;
         self.previews.forget(id);
         for card in &mut self.cards {
             if id.is_empty() || id == card.id {
@@ -200,6 +202,14 @@ impl Switcher {
         }
         if let Some(motion) = &mut self.transition {
             motion.forget(id);
+        }
+    }
+
+    fn update_previews(&mut self) {
+        // Consume completions even while hidden, including revocations for
+        // which the capture slot must drain before the shield is acknowledged.
+        if self.previews.update(&self.cards) {
+            self.sidebar_synced = false;
         }
     }
 
@@ -355,7 +365,7 @@ impl wdeck_ui::Application for Switcher {
                 return;
             }
             Action::Render => {
-                self.previews.update(&self.cards);
+                self.update_previews();
                 self.finish_shield(c);
                 return;
             }
@@ -381,6 +391,7 @@ impl wdeck_ui::Application for Switcher {
             _ => {}
         }
         if let Action::Receive(Event::Activation { active, .. }) = &event {
+            self.sidebar_synced = false;
             let next = match (*active, c.sidebar()) {
                 (false, _) => Presentation::Hidden,
                 (true, true) => Presentation::Sidebar,
@@ -431,9 +442,11 @@ impl wdeck_ui::Application for Switcher {
                 self.set_transition(visual);
             }
             Action::Receive(Event::TaskMemory(entries)) => {
+                self.sidebar_synced = false;
                 c.w.set_memory(self.memory.update(entries));
             }
             Action::Receive(Event::Tasks(list)) => {
+                self.sidebar_synced = false;
                 if self.presented == Presentation::Tasks && self.targets_changed(&list) {
                     let context = c.w.get_dialog_context();
                     c.w.set_dialog_context(context.wrapping_add(1));
@@ -516,10 +529,33 @@ impl wdeck_ui::Application for Switcher {
         self.scroll = self.rows().reveal(self.scroll, self.index / 3);
     }
     fn render_underlay(&mut self, c: &mut Context) {
-        self.pitch = (c.w.get_switcher_height().max(300.) / 2.).max(1.);
+        self.sync_underlay(&c.w);
+    }
+
+    fn render(&mut self, c: &mut Context) {
+        if self.presented == Presentation::Sidebar {
+            self.sidebar.render(c);
+        } else {
+            hints(&c.w, &self.footer_hints());
+        }
+    }
+}
+
+impl Switcher {
+    fn sync_underlay(&mut self, w: &wdeck_ui::Deck) {
+        // Nested sidebar navigation changes only the foreground panel.
+        // Reuse the live model, never a second copy of its sensitive images.
+        let pitch = (w.get_switcher_height().max(300.) / 2.).max(1.);
+        let stable =
+            self.presented == Presentation::Sidebar && self.transition.is_none() && !self.dragging;
+        if stable && self.sidebar_synced && self.pitch == pitch {
+            return;
+        }
+        self.sidebar_synced = stable;
+        self.pitch = pitch;
         let rows = self.rows().window(self.scroll, 1);
         let first = rows.start * 3;
-        let lines = c.w.get_switcher_data().lines;
+        let lines = w.get_switcher_data().lines;
         let mut data = SheetData {
             lines: lines.clone(),
             focus: self.index as i32,
@@ -538,34 +574,26 @@ impl wdeck_ui::Application for Switcher {
             |lines| data.lines = lines,
         );
         if let Some(card) = &self.transition {
-            c.w.set_origin_card(card.source.line.clone());
-            c.w.set_anchor_card(card.anchor.line.clone());
-            c.w.set_origin_index(card.index);
-            c.w.set_origin_scroll(card.scroll);
+            w.set_origin_card(card.source.line.clone());
+            w.set_anchor_card(card.anchor.line.clone());
+            w.set_origin_index(card.index);
+            w.set_origin_scroll(card.scroll);
         } else {
-            c.w.set_origin_card(Line::default());
-            c.w.set_anchor_card(Line::default());
-            c.w.set_origin_index(-1);
-            c.w.set_origin_scroll(0.);
+            w.set_origin_card(Line::default());
+            w.set_anchor_card(Line::default());
+            w.set_origin_index(-1);
+            w.set_origin_scroll(0.);
         }
-        c.w.set_switcher_data(data);
+        w.set_switcher_data(data);
         if self.presented == Presentation::Sidebar {
             sync_rows(
-                c.w.get_switcher_hints(),
+                w.get_switcher_hints(),
                 self.footer_hints()
                     .into_iter()
                     .filter_map(|(nav, label)| OperationHint::new(nav, label).render())
                     .collect(),
-                |rows| c.w.set_switcher_hints(rows),
+                |rows| w.set_switcher_hints(rows),
             );
-        }
-    }
-
-    fn render(&mut self, c: &mut Context) {
-        if self.presented == Presentation::Sidebar {
-            self.sidebar.render(c);
-        } else {
-            hints(&c.w, &self.footer_hints());
         }
     }
 }

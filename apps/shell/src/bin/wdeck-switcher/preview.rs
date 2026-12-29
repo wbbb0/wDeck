@@ -212,9 +212,10 @@ impl Previews {
         }
     }
 
-    pub fn update(&mut self, cards: &[Card]) {
+    /// A completed request may change an already rendered task row.
+    pub fn update(&mut self, cards: &[Card]) -> bool {
         let Some(worker) = self.worker.as_mut() else {
-            return;
+            return false;
         };
         match worker.receive.try_recv() {
             Ok(pixels) => {
@@ -227,10 +228,11 @@ impl Previews {
                     self.store(source, pixels, cards);
                 }
             }
-            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => self.worker = None,
         }
         self.start_next();
+        true
     }
 
     fn store(&mut self, source: Source, pixels: PreviewPixels, cards: &[Card]) {
@@ -532,6 +534,80 @@ mod tests {
         assert_eq!(switcher.with_preview(&current).snapshot.size().width, 4);
         current.preview = None;
         assert_eq!(switcher.with_preview(&current).snapshot.size().width, 0);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated X11 display for the switcher model"]
+    fn nested_background_reuses_live_rows_and_revokes_every_snapshot() {
+        use super::super::Presentation;
+        use wdeck_ui::slint::Model;
+        let deck = wdeck_ui::Deck::new().unwrap();
+        let (previews, worker) = TestWorker::previews();
+        let files = card("files", 1);
+        let mut switcher = Switcher {
+            previews,
+            cards: vec![files.clone()],
+            ..Default::default()
+        };
+        let width = || {
+            deck.get_switcher_data()
+                .lines
+                .row_data(0)
+                .unwrap()
+                .snapshot
+                .size()
+                .width
+        };
+        // Standby consumes the result before any task surface is presented.
+        capture(&mut switcher.previews, &files, &switcher.cards);
+        worker.assert_started(&files);
+        worker.results.try_send(Some(pixels(2, 1))).unwrap();
+        switcher.update_previews();
+        switcher.presented = Presentation::Sidebar;
+        switcher.sync_underlay(&deck);
+        assert_eq!(width(), 2);
+        assert!(switcher.sidebar_synced);
+        switcher.sync_underlay(&deck);
+        assert_eq!(width(), 2);
+        capture(&mut switcher.previews, &files, &switcher.cards);
+        worker.assert_started(&files);
+        worker.results.try_send(Some(pixels(3, 1))).unwrap();
+        switcher.update_previews();
+        assert!(!switcher.sidebar_synced);
+        switcher.sync_underlay(&deck);
+        assert_eq!(width(), 3);
+
+        switcher.forget_preview("files");
+        switcher.sync_underlay(&deck);
+        assert_eq!(width(), 0);
+        switcher.cards[0] = files.clone();
+        capture(&mut switcher.previews, &files, &switcher.cards);
+        worker.assert_started(&files);
+        worker.results.try_send(Some(pixels(4, 1))).unwrap();
+        switcher.update_previews();
+        switcher.presented = Presentation::Tasks;
+        for kind in [MotionKind::Enter, MotionKind::ExpandTask, MotionKind::Enter] {
+            switcher.set_transition(transition(kind, "files", Some("files")));
+            switcher.sync_underlay(&deck);
+            assert_eq!(deck.get_origin_card().snapshot.size().width, 4);
+            assert_eq!(deck.get_anchor_card().snapshot.size().width, 4);
+        }
+        capture(&mut switcher.previews, &files, &switcher.cards);
+        worker.assert_started(&files);
+        switcher.presented = Presentation::Hidden;
+        switcher.forget_preview("");
+        switcher.sync_underlay(&deck);
+        assert_eq!(width(), 0);
+        assert_eq!(deck.get_origin_card().snapshot.size().width, 0);
+        assert_eq!(deck.get_anchor_card().snapshot.size().width, 0);
+        switcher.cards[0] = files;
+        worker.results.try_send(Some(pixels(5, 1))).unwrap();
+        switcher.update_previews();
+        switcher.presented = Presentation::Sidebar;
+        switcher.set_transition(None);
+        switcher.sync_underlay(&deck);
+        assert_eq!(width(), 0);
+        assert!(!switcher.previews.capturing_files());
     }
 
     #[test]

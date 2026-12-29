@@ -104,6 +104,64 @@ fn chassis_default_is_visible_on_both_layers_but_only_an_explicit_binding_persis
 }
 
 #[test]
+fn inherited_extra_follows_the_child_modifier_in_hints_reset_and_saved_layout() {
+    let db = db();
+    let parent = copy(&db, DESKTOP_ID, "Parent", false).unwrap();
+    let child = copy(&db, &parent, "Child", false).unwrap();
+    db.execute(
+        "UPDATE wdeck_layout_presets SET patch=?2 WHERE id=?1",
+        [&parent, r#"{"fn_button":"extra"}"#],
+    )
+    .unwrap();
+    let owner = Uuid::new_v4().to_string();
+    associate(&db, Some(&owner), Some(&child), false).unwrap();
+    let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    for key in [
+        "layout.library",
+        &format!("layout.preset.{child}"),
+        "layout.edit",
+        "layout.button.Extra",
+    ] {
+        edit(&mut ui, &db, &mut page, key, "");
+    }
+    choose(&mut ui, &db, &mut page, "layout.fn.source", "LC");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    for reset in [false, true] {
+        assert_eq!(field(&page, "layout.button.Extra").value, SCREENSHOT);
+        edit(&mut ui, &db, &mut page, "layout.button.Extra", "");
+        edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
+        assert_eq!(
+            field(&page, "layout.button.Extra").detail,
+            format!("已覆盖 · 继承值 {SCREENSHOT}")
+        );
+        if reset {
+            edit(&mut ui, &db, &mut page, "layout.reset.Extra", "");
+            assert_eq!(page.note, format!("当前：Tab\n默认：{SCREENSHOT}"));
+            edit(&mut ui, &db, &mut page, "layout.reset.confirm", "");
+        } else {
+            edit(&mut ui, &db, &mut page, "layout.button.Extra", "");
+            assert_eq!(
+                field(&page, "layout.binding.inherit").label,
+                format!("继承 {SCREENSHOT}")
+            );
+            edit(&mut ui, &db, &mut page, "layout.binding.inherit", "");
+        }
+        assert_eq!(field(&page, "layout.button.Extra").value, SCREENSHOT);
+        edit(&mut ui, &db, &mut page, "layout.save", "");
+        let saved = ui.preset(&db, Some(&owner)).unwrap();
+        assert_eq!(saved.fn_button, Some(Button::BackLeft));
+        assert!(!saved.bindings.contains_key(&Button::Extra));
+        assert_eq!(
+            ui.system_keys()
+                .default_action(Button::Extra, Some((&saved, false))),
+            Some(SystemAction::Screenshot)
+        );
+        edit(&mut ui, &db, &mut page, "layout.edit", "");
+    }
+}
+
+#[test]
 fn legacy_extra_patches_distinguish_omission_null_disabled_and_fn_ownership() {
     let keys = wdeck_layouts::system_keys(DeviceKind::PocketDs);
     let apply = |preset, raw: &str| {
@@ -215,9 +273,15 @@ fn named_xbox_game_and_temporary_screenshot_bindings_preserve_native_equivalence
     ] {
         edit(&mut ui, &db, &mut page, key, "");
     }
-    let (legacy,current):(String,String) = db.query_row(
-        "SELECT p.patch,x.patch FROM wdeck_layout_presets p JOIN wdeck_layout_xbox_presets_v1 x ON p.id=x.preset WHERE name='Named screenshot'",[],
-        |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let (legacy, current): (String, String) = db
+        .query_row(
+            "SELECT p.patch,x.patch FROM wdeck_layout_presets p
+             JOIN wdeck_layout_xbox_presets_v1 x ON p.id=x.preset
+             WHERE name='Named screenshot'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
     assert!(!legacy.contains("screenshot") && current.contains("screenshot"));
     page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
     choose(&mut ui, &db, &mut page, "layout.assign", "Named screenshot");
@@ -225,6 +289,58 @@ fn named_xbox_game_and_temporary_screenshot_bindings_preserve_native_equivalence
         ui.preset(&db, Some(&owner)).unwrap().fn_bindings[&Button::Extra],
         explicit
     );
+    // The ordinary Xbox override is kept even when a named base is active.
+    // Select it explicitly before removing its binding for rollback.
+    choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 游戏覆盖");
+    assert_eq!(
+        ui.preset(&db, Some(&owner)).unwrap().binding(Button::South),
+        explicit
+    );
+    for key in [
+        "layout.owner_edit",
+        "layout.button.South",
+        "layout.binding.inherit",
+        "layout.save",
+    ] {
+        edit(&mut ui, &db, &mut page, key, "");
+    }
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    choose(&mut ui, &db, &mut page, "layout.assign", "Named screenshot");
+    assert_eq!(
+        ui.preset(&db, Some(&owner)).unwrap().fn_bindings[&Button::Extra],
+        explicit
+    );
+    let id: String = db
+        .query_row(
+            "SELECT id FROM wdeck_layout_presets WHERE name='Named screenshot'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    page = ui.open(&db, None).unwrap().page.unwrap();
+    for key in [
+        "layout.library",
+        &format!("layout.preset.{id}"),
+        "layout.edit",
+        "layout.layer",
+        "layout.button.Extra",
+        "layout.binding.inherit",
+        "layout.save",
+    ] {
+        edit(&mut ui, &db, &mut page, key, "");
+    }
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    let remaining: i64 = db
+        .query_row(
+            "SELECT count(*) FROM (
+                SELECT patch FROM wdeck_layout_xbox_presets_v1
+                UNION ALL SELECT patch FROM wdeck_layout_xbox_patches_v1
+            ) WHERE patch LIKE '%screenshot%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
 }
 
 fn edit(

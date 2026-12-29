@@ -640,6 +640,36 @@ fn resynchronize(
     }
 }
 
+fn unordered_conflict(
+    pending: &[(SystemTime, bool, PhysicalEvent)],
+    peer_idle: impl Fn(bool) -> bool,
+) -> bool {
+    let Some((_, xbox, _)) = pending.iter().find(|(_, _, event)| {
+        matches!(
+            event.sample(),
+            Some((
+                _,
+                DeviceSample::Button {
+                    button: Button::Up | Button::BackLeft,
+                    ..
+                }
+            ))
+        )
+    }) else {
+        return false;
+    };
+    // No cross-clock comparison: the other node must have contributed no
+    // report and still be drained *after* both reads, in either fd order.
+    pending.iter().any(|(_, node, _)| node != xbox) || !peer_idle(!xbox)
+}
+
+fn queue_empty(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+    let mut poll = crate::wake::readable(fd.as_raw_fd());
+    // An interrupted poll is not proof of an empty queue.
+    // SAFETY: one initialized pollfd and its borrowed fd are live for this call.
+    unsafe { libc::poll(&mut poll, 1, 0) == 0 }
+}
+
 pub(super) struct Devices {
     selectors: Vec<DeviceSelector>,
     // An active seat lease pins one issuance, even across in-place node reuse.
@@ -901,6 +931,7 @@ impl Devices {
     fn recover_pair(
         &mut self,
         native_xbox: Option<u64>,
+        preserve_keyboard: bool,
         out: &mut Vec<Result<PhysicalEvent, String>>,
     ) -> bool {
         let mut raw = Vec::new();
@@ -917,6 +948,7 @@ impl Devices {
             };
             if kind == "keyboard"
                 && native_xbox.is_some()
+                && preserve_keyboard
                 && !discarded
                 && device.frame.is_empty()
                 && !device.frame_retired
@@ -1066,6 +1098,13 @@ impl Devices {
                     if device.frame.is_empty() {
                         continue;
                     }
+                    // A wall clock can jump between reports. Keep fd order,
+                    // never compare it to the other node's monotonic stamps.
+                    let at = if paired_clock {
+                        at
+                    } else {
+                        SystemTime::UNIX_EPOCH
+                    };
                     if mapped {
                         self.order.pending.push((
                             at,
@@ -1156,27 +1195,24 @@ impl Devices {
             self.retire_reports();
             return;
         }
+        if !paired_clock && !lost && !overrun {
+            overrun = unordered_conflict(&self.order.pending, |xbox| {
+                let kind = if xbox { "xb360" } else { "keyboard" };
+                self.opened.values().any(|device| {
+                    managed_kind(&self.selectors[device.selector]) == Some(kind)
+                        && device.frame.is_empty()
+                        && !device.frame_retired
+                        && queue_empty(device.raw.as_fd())
+                })
+            });
+        }
         if overrun && !lost {
-            if self.recover_pair(native_xbox, out) {
+            // An ambiguous pair needs both snapshots. Even an all-up keyboard
+            // must stop native forwarding before a recovered HAT reaches it.
+            if self.recover_pair(native_xbox, paired_clock, out) {
                 return;
             }
             lost = true;
-        }
-        // Do not order a shortcut by comparing stamps from different clocks.
-        // Keep ordinary levels available on older kernels without EVIOCSCLOCKID.
-        if !paired_clock {
-            lost |= self.order.pending.iter().any(|(_, _, event)| {
-                matches!(
-                    event.sample(),
-                    Some((
-                        _,
-                        DeviceSample::Button {
-                            button: Button::Up | Button::BackLeft,
-                            ..
-                        }
-                    ))
-                )
-            });
         }
         if lost || !self.order.publish(out) {
             self.order.clear();
@@ -1442,6 +1478,58 @@ pub(super) fn default_axis(axis: Axis) -> u16 {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
+
+    #[test]
+    fn unordered_isolated_edges_do_not_retire_the_pair() {
+        for (xbox, button) in [(true, Button::Up), (false, Button::BackLeft)] {
+            for pressed in [true, false] {
+                let events = [(
+                    SystemTime::UNIX_EPOCH,
+                    xbox,
+                    PhysicalEvent::Buffered {
+                        device: if xbox { 1 } else { 2 },
+                        at: Instant::now(),
+                        sample: DeviceSample::Button { button, pressed },
+                    },
+                )];
+                assert!(
+                    !unordered_conflict(&events, |peer| peer != xbox),
+                    "{button:?} {pressed}"
+                );
+                assert!(unordered_conflict(&events, |_| false));
+            }
+        }
+    }
+
+    #[test]
+    fn unordered_reports_never_guess_a_cross_node_chord() {
+        use std::{io::Write, os::unix::net::UnixStream};
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        let idle = |_| queue_empty(reader.as_fd());
+        let key = |xbox, button| {
+            (
+                SystemTime::UNIX_EPOCH,
+                xbox,
+                PhysicalEvent::Button {
+                    device: if xbox { 1 } else { 2 },
+                    button,
+                    pressed: true,
+                },
+            )
+        };
+        let mut reports = [key(true, Button::Up), key(false, Button::BackLeft)];
+        for _ in 0..2 {
+            assert!(unordered_conflict(&reports, idle));
+            assert!(!unordered_conflict(&reports[..1], idle));
+            reports.reverse();
+        }
+        writer.write_all(&[1]).unwrap();
+        assert!(unordered_conflict(&reports[..1], idle));
+        assert!(unordered_conflict(&reports[1..], idle));
+        assert!(!unordered_conflict(&[key(true, Button::South)], idle));
+        drop(writer);
+        assert!(!idle(false));
+    }
 
     #[test]
     fn repeated_axis_reports_reuse_the_warmed_output_batch() {

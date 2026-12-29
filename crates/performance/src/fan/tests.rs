@@ -63,12 +63,30 @@ fn transact(request: Request, response: &[u8]) -> (Option<State>, serde_json::Va
     let (client, mut server) = UnixStream::pair().unwrap();
     server.write_all(response).unwrap();
     server.shutdown(std::net::Shutdown::Write).unwrap();
-    let mut socket = Some(client);
-    let reply = handle(&mut socket, request, true);
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut socket = Some(Lease::watch(client, request.lease, tx.clone()).unwrap());
+    let reply = handle(&mut socket, request, true, &tx);
     let mut line = String::new();
     io::BufReader::new(server).read_line(&mut line).unwrap();
     assert_eq!(socket.is_some(), reply.state.is_some());
     (reply.state, serde_json::from_str(&line).unwrap())
+}
+
+#[test]
+fn closing_an_idle_peer_reports_only_its_lease_without_status_polling() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (client, server) = UnixStream::pair().unwrap();
+    let lease = Lease::watch(client, 42, tx).unwrap();
+    assert!(rx.try_recv().is_err());
+    drop(server);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        crate::Event::FanClosed(42)
+    );
+    drop(lease);
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let (client, _server) = UnixStream::pair().unwrap();
+    drop(Lease::watch(client, 43, tx).unwrap());
 }
 
 #[test]

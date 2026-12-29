@@ -10,6 +10,11 @@ use perf::{
 mod controller;
 pub(crate) use controller::Controller;
 
+pub(crate) struct Receipt {
+    revision: u64,
+    returning: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
     Reset,
@@ -19,7 +24,8 @@ enum Dialog {
 pub(super) struct Editor {
     profile: Profile,
     drafts: Profiles<Curve>,
-    serial: u64,
+    pub(super) serial: u64,
+    opening: Option<u64>,
     dialog: Option<Dialog>,
     saved: Option<Profile>,
 }
@@ -30,6 +36,7 @@ impl Editor {
             profile: fan.active().unwrap_or(Profile::Balanced),
             drafts: fan.baseline()?,
             serial: 0,
+            opening: None,
             dialog: None,
             saved: None,
         })
@@ -120,7 +127,7 @@ impl Editor {
                         1,
                         c.h.into(),
                     )
-                    .deferred()
+                    .deferred_band()
                     .unavailable_if(!c.stop, "低温停转已关闭"),
                 Field::new("up", "升速响应").choice(response, c.up.into()),
                 Field::new("down", "降速响应").choice(response, c.down.into()),
@@ -216,11 +223,72 @@ fn model(c: Curve, caps: &Capabilities, p: Profile) -> wdeck_protocol::Curve {
 }
 
 impl Core {
+    pub(crate) fn fan_receipt(&self, msg: &Request) -> Option<Receipt> {
+        let permit = self.pages.permits.get(&SETTINGS)?;
+        if permit.view != View::FanCurve || self.focus.epoch != msg.generation {
+            return None;
+        }
+        let current = permit.wire.revision;
+        let returning = match &msg.command {
+            Command::Field {
+                revision,
+                key,
+                value,
+            } if *revision == current
+                && permit.wire.field(key).is_some_and(|field| {
+                    field.checked(value)
+                        && (matches!(
+                            field.control,
+                            Control::Curve(_) | Control::Toggle(_) | Control::Choice { .. }
+                        ) || field.range_edit.is_some()
+                            || matches!(key.as_str(), "back" | "fan.discard"))
+                }) =>
+            {
+                false
+            }
+            Command::Back => false,
+            Command::SettingsReturn { revision, .. }
+                if self.pages.settings_back == Some(*revision) && *revision == current =>
+            {
+                true
+            }
+            _ => return None,
+        };
+        Some(Receipt {
+            revision: current,
+            returning,
+        })
+    }
+    pub(crate) fn finish_fan_receipt(&mut self, receipt: Receipt) {
+        if self
+            .pages
+            .permits
+            .get(&SETTINGS)
+            .is_some_and(|p| p.view == View::FanCurve && p.wire.revision == receipt.revision)
+            && (receipt.returning || self.pages.settings_back.is_none())
+        {
+            self.pages.settings_back = None;
+            self.cancel_fan_preview();
+            self.reset_fan_grant();
+        }
+    }
+
+    pub(crate) fn suspend_fan(&mut self) {
+        self.cancel_fan_preview();
+        // Keep the draft and the covered client's presentation. The regular
+        // Settings restore path will grant a new page on the next activation.
+        if self.pages.view_ref(SETTINGS) == Some(&View::FanCurve) {
+            self.pages.settings_back = None;
+            self.pages.permits.remove(&SETTINGS);
+        }
+    }
+
     pub(super) fn open_fan(&mut self) -> Result<()> {
         if !self.control.fan.connected() {
             return Ok(());
         }
         self.pages.fan = Editor::new(&self.control.fan);
+        self.begin_fan_read();
         self.push(SETTINGS, View::FanCurve)?;
         self.send_fan_feedback(true);
         self.fan_tick();
@@ -229,6 +297,11 @@ impl Core {
 
     pub(super) fn fan_page(&self) -> Page {
         if let (Some(editor), Some(caps)) = (&self.pages.fan, &self.control.fan.caps) {
+            if editor.opening.is_some() {
+                return Page::new("fan.read", "风扇曲线")
+                    .note("正在读取风扇状态")
+                    .fields([Field::new("back", "返回").cancel()]);
+            }
             return editor.page(&self.control.fan, caps);
         }
         Page::new("fan.offline", "控制器已断开").fields([Field::new("back", "返回").cancel()])
@@ -242,9 +315,10 @@ impl Core {
             && self.accepts_page_reply(SETTINGS, self.focus.epoch)
     }
 
-    fn send_fan_feedback(&self, reset: bool) {
+    pub(super) fn send_fan_feedback(&self, reset: bool) {
         if let (Some(editor), Some(permit)) = (&self.pages.fan, self.pages.permits.get(&SETTINGS)) {
-            if permit.view == View::FanCurve && editor.dialog.is_none() {
+            if permit.view == View::FanCurve && editor.dialog.is_none() && editor.opening.is_none()
+            {
                 self.emit_page(
                     SETTINGS,
                     Event::Preview(
@@ -276,6 +350,20 @@ impl Core {
         else {
             return;
         };
+        let Some(editor) = self
+            .pages
+            .fan
+            .as_mut()
+            .filter(|e| serial > e.serial && serial < u64::MAX)
+        else {
+            return;
+        };
+        if phase == PreviewPhase::Cancel && value.is_empty() {
+            editor.serial = serial;
+            self.cancel_fan_preview();
+            self.reset_fan_grant();
+            return;
+        }
         let Some(field) = permit
             .wire
             .field(key)
@@ -283,14 +371,6 @@ impl Core {
         else {
             return;
         };
-        let Some(editor) = self.pages.fan.as_mut().filter(|e| serial > e.serial) else {
-            return;
-        };
-        if phase == PreviewPhase::Cancel && value.is_empty() {
-            editor.serial = serial;
-            self.cancel_fan_preview();
-            return;
-        }
         if phase == PreviewPhase::Cancel || !field.preview_checked(value) {
             return;
         }
@@ -310,6 +390,19 @@ impl Core {
         };
         fan.listen(editor.profile, curve, step);
         self.fan_tick();
+    }
+
+    // Expiry and revocation invalidate the whole old gesture, including a
+    // delayed final Field that carries no preview serial.
+    fn reset_fan_grant(&mut self) {
+        if self.pages.settings_current(SETTINGS, &View::FanCurve)
+            && self.pages.settings_back.is_none()
+            && self.control.power_exit.is_none()
+        {
+            self.pages.permits.remove(&SETTINGS);
+            self.present(SETTINGS, View::FanCurve, self.fan_page());
+            self.send_fan_feedback(true);
+        }
     }
 
     pub(super) fn fan_has_edits(&self) -> bool {

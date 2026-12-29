@@ -632,6 +632,11 @@ impl Pages {
     }
 
     fn grant(&mut self, r: Role, view: View, mut p: Page) -> Page {
+        if r == SETTINGS && view == View::FanCurve {
+            if let Some(editor) = self.fan.as_mut() {
+                editor.serial = 0;
+            }
+        }
         self.range_generations(r, &view, &mut p);
         let original = p.revision;
         let scope = self.scope(r).cloned();
@@ -902,6 +907,9 @@ impl Core {
             self.pages.tool_wire(r, page, SettingsMove::Replay);
         }
         self.emit_page(r, Event::Page(p.map(Box::new)));
+        if r == SETTINGS {
+            self.send_fan_feedback(false);
+        }
     }
     fn saves_install(&self, role: Role, id: &str) -> Result<uuid::Uuid> {
         let install = uuid::Uuid::parse_str(id)?;

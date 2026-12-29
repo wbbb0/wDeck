@@ -179,6 +179,8 @@ pub enum Command {
 pub enum Event {
     #[cfg(target_os = "linux")]
     Fan(fan::Reply),
+    #[cfg(target_os = "linux")]
+    FanClosed(u64),
     Capabilities(Capabilities),
     CpuAcceleration(Option<CpuAcceleration>),
     Applied {

@@ -109,8 +109,11 @@ pub(crate) struct Controller {
     apply: bool,
     cancel: bool,
     audition: Option<Audition>,
+    last_preview: Option<u64>,
     poll: u64,
     retry: Option<u64>,
+    attempts: u8,
+    established: u64,
 }
 
 impl Controller {
@@ -163,10 +166,13 @@ impl Controller {
                 .is_some_and(|r| matches!(r.action, Action::Apply { .. }))
     }
     pub(super) fn listen(&mut self, profile: Profile, curve: Curve, step: Option<u8>) {
+        if let Some(now) = now_ms() {
+            self.listen_at(profile, curve, step, now);
+        }
+    }
+    fn listen_at(&mut self, profile: Profile, curve: Curve, step: Option<u8>, at_ms: u64) {
         if !self.connected()
             || self.saving()
-            || self.cancel
-            || self.waiting.is_some_and(|r| r.action == Action::Cancel)
             || !self.status.is_some_and(|s| {
                 s.accepted == Some(self.saved.revision)
                     && !matches!(
@@ -177,17 +183,9 @@ impl Controller {
         {
             return;
         }
-        let Some(at_ms) = now_ms() else { return };
         let step = step
             .or_else(|| self.audition.as_ref().map(|a| a.step))
             .unwrap_or(0);
-        if self
-            .audition
-            .as_ref()
-            .is_some_and(|a| a.at_ms >= at_ms && !a.pending)
-        {
-            return;
-        }
         self.audition = Some(Audition {
             profile,
             curve,
@@ -212,7 +210,7 @@ impl Controller {
         if self.audition.take().is_none() {
             return false;
         }
-        self.cancel = self.connected();
+        self.cancel = self.connected() && !self.waiting.is_some_and(|r| r.action == Action::Cancel);
         true
     }
 
@@ -241,15 +239,23 @@ impl Controller {
             .filter(|a| a.pending || now >= a.renew)
         {
             let epoch = self.status?.epoch;
+            // Distinct UI actions can share a clock tick. Keep the actual
+            // input time for expiry, wait for the next representable wire
+            // timestamp, and never send a future or duplicate timestamp.
+            let at_ms = self.last_preview.map_or(a.at_ms, |t| a.at_ms.max(t + 1));
+            if a.pending && at_ms > now {
+                return None;
+            }
             a.renew = now + 700;
             if std::mem::take(&mut a.pending) {
+                self.last_preview = Some(at_ms);
                 Action::Preview {
                     epoch,
                     rev: self.saved.revision,
                     profile: a.profile,
                     curve: a.curve,
                     step: a.step,
-                    at_ms: a.at_ms,
+                    at_ms,
                 }
             } else {
                 Action::Renew { epoch }
@@ -270,13 +276,20 @@ impl Controller {
     }
 
     fn disconnect(&mut self, retry: bool) {
+        if self.connected() && now_ms().is_some_and(|n| n >= self.established + 30_000) {
+            self.attempts = 0;
+        }
         self.lease = 0;
         self.status = None;
         self.audition = None;
+        self.last_preview = None;
+        self.waiting = None;
         self.apply = false;
         self.cancel = false;
-        self.retry = if retry {
-            now_ms().map(|n| n + 1000)
+        self.retry = if retry && self.attempts < 4 {
+            let delay = 1000 << self.attempts;
+            self.attempts += 1;
+            now_ms().map(|n| n + delay)
         } else {
             None
         };
@@ -287,11 +300,12 @@ impl Controller {
             return false;
         };
         let Some(mut state) = reply.state else {
-            self.disconnect(request.action != Action::Hello);
+            self.disconnect(request.action != Action::Hello || self.caps.is_some());
             return true;
         };
         if let Some(caps) = state.caps.take() {
             self.lease = state.lease;
+            self.established = now_ms().unwrap_or_default();
             if self.saved.resolve(&caps).is_none() {
                 // Keep the original record untouched, including unknown versions
                 // and revisions the v1 helper cannot represent.
@@ -307,11 +321,27 @@ impl Controller {
             return true;
         }
         let previous = self.status.replace(state.status);
+        // A new gesture may already be queued behind the previous tab's
+        // Cancel. Only that ack is expected to change the preview epoch.
+        let cancelled = request.action == Action::Cancel;
+        let expired = matches!(
+            request.action,
+            Action::Preview { .. } | Action::Renew { .. }
+        ) && state.status.preview.is_none();
         if self.audition.is_some()
-            && previous
-                .is_some_and(|s| s.epoch != state.status.epoch || s.profile != state.status.profile)
+            && !self.cancel
+            && (expired
+                || matches!(
+                    state.status.reason,
+                    Reason::Sleep | Reason::Sensor | Reason::Fault | Reason::Power
+                )
+                || previous.is_some_and(|s| {
+                    (!cancelled && s.epoch != state.status.epoch)
+                        || s.profile != state.status.profile
+                }))
         {
-            self.revoke();
+            self.audition = None;
+            self.cancel = state.status.preview.is_some();
         }
         self.poll = now_ms().unwrap_or_default() + 1000;
         true
@@ -405,15 +435,24 @@ impl Core {
         if fan.enabled && fan.waiting.is_none() {
             // Refresh once on entering Power before choosing the editing tab.
             fan.hello = !fan.connected();
+            if fan.hello {
+                fan.attempts = 0;
+            }
             self.dispatch_fan(true);
         }
     }
     pub(crate) fn cancel_fan_preview(&mut self) {
         if self.control.fan.revoke() {
-            self.send_fan_feedback(true);
-            self.fan_tick();
+            self.dispatch_fan(false);
         }
     }
+
+    pub(super) fn begin_fan_read(&mut self) {
+        if let Some(editor) = self.pages.fan.as_mut() {
+            editor.opening = Some(self.control.fan.ticket);
+        }
+    }
+
     pub(crate) fn fan_tick(&mut self) {
         if !self.control.fan.enabled {
             return;
@@ -427,7 +466,10 @@ impl Core {
             !visible || now.saturating_sub(a.at_ms) >= if a.pending { 1000 } else { 30_000 }
         }) {
             fan.revoke();
-            self.send_fan_feedback(true);
+            self.reset_fan_grant();
+        }
+        if visible && self.pages.fan.as_ref().is_some_and(|e| e.opening.is_some()) {
+            self.control.fan.poll = 0;
         }
         self.dispatch_fan(visible);
     }
@@ -449,8 +491,36 @@ impl Core {
         }
     }
 
+    pub(crate) fn fan_closed(&mut self, lease: u64) -> Result<()> {
+        let fan = &mut self.control.fan;
+        if lease == 0 || lease != fan.lease {
+            return Ok(());
+        }
+        fan.disconnect(true);
+        if let Some(editor) = self.pages.fan.as_mut() {
+            editor.dialog = None;
+            editor.opening = None;
+        }
+        self.render_fan_transition()?;
+        self.send_fan_feedback(true);
+        Ok(())
+    }
+
+    fn render_fan_transition(&mut self) -> Result<()> {
+        if self.pages.settings_back.is_none()
+            && self.pages.permits.contains_key(&SETTINGS)
+            && matches!(
+                self.pages.view_ref(SETTINGS),
+                Some(View::System(SettingsCategory::Power) | View::FanCurve)
+            )
+        {
+            self.render_page(SETTINGS)?;
+        }
+        Ok(())
+    }
     pub(crate) fn fan_reply(&mut self, reply: Reply) -> Result<()> {
         let fan = &mut self.control.fan;
+        let ticket = reply.ticket;
         let active = fan.audition.is_some();
         let previous = reply
             .state
@@ -466,14 +536,20 @@ impl Core {
             return Ok(());
         }
         let reset = active && fan.audition.is_none();
-        let transition = old.0 != fan.connected() || old.1 != fan.saving() || old.2;
-        if transition
-            && self.pages.settings_back.is_none()
-            && matches!(
-                self.pages.view_ref(SETTINGS),
-                Some(View::System(SettingsCategory::Power) | View::FanCurve)
-            )
-        {
+        let opened = self.pages.fan.as_mut().is_some_and(|editor| {
+            if editor
+                .opening
+                .is_some_and(|t| !fan.connected() || ticket > t && !fan.saving())
+            {
+                editor.profile = fan.active().unwrap_or(Profile::Balanced);
+                editor.opening = None;
+                true
+            } else {
+                false
+            }
+        });
+        let transition = opened || old.0 != fan.connected() || old.1 != fan.saving() || old.2;
+        if transition {
             if let Some(editor) = self.pages.fan.as_mut() {
                 editor.dialog = None;
                 // A renewed lease can advertise different defaults and bounds.
@@ -495,7 +571,11 @@ impl Core {
                     }
                 }
             }
-            self.render_page(SETTINGS)?;
+            self.render_fan_transition()?;
+        } else if reset {
+            self.reset_fan_grant();
+            self.fan_tick();
+            return Ok(());
         }
         if !self
             .control

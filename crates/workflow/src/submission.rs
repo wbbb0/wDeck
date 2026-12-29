@@ -31,14 +31,22 @@ pub(crate) struct Submission {
 // The worker reopens them under the configured cache root before authorizing
 // a publication, including on restart and after a conflict.
 fn image_stamps(root: &Path, art: &Artwork) -> Result<Vec<Stamp>> {
+    ensure!(staged(root, art).next().is_none(), "所选图片仍待提交");
+    selected_stamps(root, art)
+}
+
+fn selected_stamps(root: &Path, art: &Artwork) -> Result<Vec<Stamp>> {
     let mut stamps = Vec::new();
     for value in [&art.cover, &art.hero, &art.logo, &art.icon] {
         if value.is_empty() {
             continue;
         }
         let path = Path::new(value);
-        ensure!(path.parent() == Some(root), "图片目录已变化");
-        let dir = Dir::open(root)?;
+        ensure!(
+            path.parent() == Some(root) || local_worker::stage_id(root, path).is_some(),
+            "图片目录已变化"
+        );
+        let dir = Dir::open(path.parent().ok_or_else(|| anyhow!(SAVE_IMAGES_FAILED))?)?;
         dir.check_private()?;
         let meta = dir
             .read(
@@ -266,6 +274,15 @@ impl Workflow {
         key: &str,
         selected: [String; 4],
     ) -> Result<Vec<Outcome>> {
+        if self.tasks[key].entry_needs_review() {
+            if !self.tasks[key].in_editor() {
+                self.transition(db, key, Step::Metadata)?;
+            }
+            let task = self.task(key)?;
+            task.editor.overlay = editor::Overlay::Entry;
+            task.bump();
+            return Ok(vec![Outcome::Inform("启动文件已变化，请重新选择")]);
+        }
         let task = &self.tasks[key];
         let job = task
             .prepared
@@ -336,6 +353,7 @@ impl Workflow {
                 .iter()
                 .any(|s| Path::new(s).starts_with(cache.path()))
         });
+        let batch = cache.as_ref().map(|_| Uuid::new_v4());
         let destination = self.art_dir.clone();
         let needs_io = local.is_some() || selected.iter().any(|s| !s.is_empty());
         let protection_epoch = self.protection_epoch;
@@ -345,7 +363,11 @@ impl Workflow {
             }
             let [cover, hero, logo, icon] = if let Some(cache) = cache {
                 cache
-                    .publish(&destination, &selected)?
+                    .stage(
+                        &destination,
+                        batch.expect("draft has an artwork batch"),
+                        &selected,
+                    )?
                     .try_into()
                     .map_err(|_| anyhow!(SAVE_IMAGES_FAILED))?
             } else {
@@ -357,7 +379,7 @@ impl Workflow {
                 logo,
                 icon,
             };
-            approval.images = image_stamps(&destination, &art)?;
+            approval.images = selected_stamps(&destination, &art)?;
             Ok(Box::new(Saved {
                 approval,
                 art,
@@ -368,6 +390,12 @@ impl Workflow {
             return self.record_submission(db, key, *materialize()?);
         }
         ensure!(self.saving.len() < MAX_METADATA_WORKERS, "保存队列已满");
+        if let Some(id) = batch {
+            db.execute(
+                "INSERT INTO workflow_art_stages(id,owner) VALUES(?,?)",
+                params![id.to_string(), key],
+            )?;
+        }
         self.token += 1;
         let token = self.token;
         let send = self.send.clone();
@@ -380,7 +408,7 @@ impl Workflow {
                     completion: Completion::Submission(token, materialize()),
                 });
             })?;
-        self.saving.insert(key.into(), token);
+        self.saving.insert(key.into(), (token, batch));
         let task = self.task(key)?;
         task.pending_meta = None;
         task.editor.frozen = true;
@@ -395,17 +423,27 @@ impl Workflow {
         token: u64,
         result: Result<Box<Saved>>,
     ) -> Result<Vec<Outcome>> {
-        if self.saving.get(key) != Some(&token) {
+        let Some((_, batch)) = self
+            .saving
+            .get(key)
+            .copied()
+            .filter(|(active, _)| *active == token)
+        else {
             return Ok(vec![]);
-        }
+        };
         self.saving.remove(key);
-        if !self.submitting(key) {
-            return Ok(vec![]);
+        let result = if self.submitting(key) {
+            self.task(key)?.editor.frozen = false;
+            result
+                .and_then(|saved| self.record_submission(db, key, *saved))
+                .or_else(|_| self.submission_failed(key))
+        } else {
+            Ok(vec![])
+        };
+        if let Some(id) = batch {
+            self.release_stage(db, id);
         }
-        self.task(key)?.editor.frozen = false;
         result
-            .and_then(|saved| self.record_submission(db, key, *saved))
-            .or_else(|_| self.submission_failed(key))
     }
 
     pub(super) fn submission_failed(&mut self, key: &str) -> Result<Vec<Outcome>> {
@@ -478,11 +516,15 @@ impl Workflow {
             package.icon = None;
         }
         next.bump();
+        let previous = self.previous_art(db, key);
         save(db, key, &next)?;
         self.stop_discovery(key);
         // Any outstanding optional icon read loses its editor at this point.
         self.pickers.remove(key);
         self.tasks.insert(key.into(), next);
+        if let Some(art) = previous {
+            self.release_art(db, &art);
+        }
         let mut out = vec![Outcome::Submitted(key.into())];
         if let Some(issue) = self.tasks[key].issue {
             let body = pages::task_issue(&self.tasks[key], issue);
@@ -573,10 +615,29 @@ impl Workflow {
         }) {
             return self.publication_failed(db, key, issue);
         }
+        if staged(&self.art_dir, &t.art).next().is_some() {
+            if !self.pending.iter().any(|(k, _)| k == key)
+                && self.active.as_ref().is_none_or(|a| a.key != key)
+            {
+                let work = Promotion {
+                    root: self.art_dir.clone(),
+                    art: t.art.clone(),
+                    stamps: approval.images.clone(),
+                    revision: approval.revision,
+                    move_epoch: moving.then_some(self.protection_epoch),
+                };
+                self.queue(key, Work::Promote(Box::new(work)));
+            }
+            return Ok(vec![]);
+        }
         self.publish_ready(db, key)
             .or_else(|error| self.publication_start_failed(db, key, error, None))
     }
 }
+
+mod artwork;
+use artwork::staged;
+pub(crate) use artwork::Promotion;
 
 #[cfg(test)]
 mod tests;

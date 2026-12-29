@@ -26,7 +26,9 @@ pub(crate) struct Draft {
     pub request: u64,
     pub followup: bool,
     pub rebind: bool,
-    pub terminal: bool,
+    pub terminal: Option<Arc<Rejection>>,
+    pub review: bool,
+    pub frame: Option<Cancellation>,
     pub cancel: Option<Cancellation>,
     pub sizes: BTreeMap<PathBuf, u64>,
     spent: Arc<AtomicU64>,
@@ -37,6 +39,11 @@ pub(crate) struct Draft {
     // Matching a previous selection reuses the result only after a worker
     // has compared the complete set of bytes which determined that result.
     previous: VecDeque<(PathBuf, model::PeInspection)>,
+}
+
+pub(crate) struct Rejection {
+    pub error: MetadataError,
+    pub binding: wdeck_metadata::PeBinding,
 }
 
 #[derive(Clone, Copy)]
@@ -94,7 +101,10 @@ impl Draft {
         self.limit = None;
         self.followup = false;
         self.rebind = false;
-        self.terminal = false;
+        self.terminal = None;
+        if let Some(token) = self.frame.take() {
+            token.cancel();
+        }
     }
 
     pub fn retire(&mut self) {
@@ -290,6 +300,29 @@ impl std::fmt::Display for Wait {
 impl std::error::Error for Wait {}
 
 impl Task {
+    /// Only a fresh selection acknowledges a changed executable. Retrying a
+    /// decoder or changing tabs must not implicitly confirm that replacement.
+    pub fn entry_needs_review(&self) -> bool {
+        self.icons.review
+    }
+
+    pub(crate) fn clear_icon_frames(&mut self) {
+        self.editor.images.retain(|id, _| !id.starts_with("exe|"));
+        self.editor.failed.retain(|id| !id.starts_with("exe|"));
+        if let Some(token) = self.icons.frame.take() {
+            token.cancel();
+        }
+        if self
+            .pending_meta
+            .as_ref()
+            .and_then(|p| p.artwork.as_ref())
+            .is_some_and(|a| matches!(a.source, ImageSource::PeIcon { .. }))
+        {
+            self.pending_meta = None;
+            self.editor.loading = None;
+        }
+    }
+
     /// Once the real transfer owns this source, cancel any extra network
     /// stream. A complete anonymous copy already being decoded may finish.
     pub(super) fn yield_to_download(&mut self) {
@@ -322,6 +355,7 @@ impl Workflow {
 
     pub fn cancel_icon(&mut self, key: &str) {
         if let Some(task) = self.tasks.get_mut(key) {
+            task.clear_icon_frames();
             task.icons.retire();
             if task.runner == Runner::Proton {
                 task.probe = Probe::Idle;

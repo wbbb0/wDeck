@@ -108,7 +108,7 @@ pub struct Workflow {
     pending: VecDeque<(String, Work)>,
     active: Option<Active>,
     metadata_workers: BTreeMap<String, u64>,
-    saving: BTreeMap<String, u64>,
+    saving: BTreeMap<String, (u64, Option<Uuid>)>,
     inspection: Option<u64>,
     foreground_import: Option<String>,
     discovery: discovery::Discovery,
@@ -163,6 +163,7 @@ impl Workflow {
             "CREATE TABLE IF NOT EXISTS workflow_tasks(
             task_key TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS workflow_art_stages(id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL);
         CREATE VIEW IF NOT EXISTS network_transfers AS
         SELECT task_key, json_extract(data,'$.id') AS job_id,
           json_extract(data,'$.remote.location.key') AS connection_id,
@@ -310,6 +311,7 @@ impl Workflow {
                 result.request_discovery(&key);
             }
         }
+        result.reap_interrupted_stages(db)?;
         result.dispatch();
         result.inspect_next();
         Ok(result)
@@ -856,7 +858,7 @@ impl Workflow {
                 task.reset_probe();
                 let cancel = Cancellation::default();
                 task.icons.cancel = Some(cancel.clone());
-                self.metadata(key, Action::Pe(source, None, cancel))
+                self.metadata(key, Action::Pe(source, None, None, cancel))
             }
             "retry-inspect" | "inspect-pe" => {
                 let task = self.task(key)?;
@@ -1190,6 +1192,14 @@ impl Workflow {
     {
         let WorkerEvent { key, completion } = event;
         let completion = match completion {
+            Completion::DiscardedArt(id) => {
+                // A crash before cleanup leaves the claim for the next open.
+                let _ = db.execute(
+                    "DELETE FROM workflow_art_stages WHERE id=?",
+                    [id.to_string()],
+                );
+                return Ok(vec![]);
+            }
             Completion::RemotePlan(token, generation, digest) => {
                 if self.network.active.as_ref().is_some_and(|active| {
                     active.live(&key, self.protection_epoch) && active.cancel.same_work(&token)
@@ -1504,11 +1514,15 @@ impl Workflow {
     }
 
     fn erase(&mut self, db: &Connection, key: &str) -> Result<()> {
+        let previous = self.previous_art(db, key);
         db.execute("DELETE FROM workflow_tasks WHERE task_key = ?1", [key])?;
         self.stop_discovery(key);
         self.cancel_icon(key);
         if let Some(task) = self.tasks.remove(key) {
             self.approved_moves.remove(&task.id);
+        }
+        if let Some(art) = previous {
+            self.release_art(db, &art);
         }
         self.network.credentials.remove(key);
         self.previews.invalidate(key);
@@ -2103,7 +2117,7 @@ impl Workflow {
             } else {
                 self.active = active
             }
-            let download = if matches!(work, Work::Recheck(..)) {
+            let download = if matches!(work, Work::Recheck(..) | Work::Promote(_)) {
                 None
             } else {
                 self.download(&key)
@@ -2441,6 +2455,7 @@ impl Workflow {
                             group.language,
                             frame.id,
                             task.cache_path()?,
+                            Cancellation::default(),
                         ));
                         task.editor.loading = Some((id, false));
                     }
@@ -2520,15 +2535,18 @@ impl Workflow {
                 source: ImageSource::Local,
                 selection: None,
             }),
-            Action::Icon(_, _, group, language, frame, _) => Some(ArtworkRequest {
-                slot: Slot::Icon,
-                source: ImageSource::PeIcon {
-                    group_id: group.clone(),
-                    language: *language,
-                    frame_id: *frame,
-                },
-                selection: None,
-            }),
+            Action::Icon(_, _, group, language, frame, _, cancel) => {
+                task.icons.frame = Some(cancel.clone());
+                Some(ArtworkRequest {
+                    slot: Slot::Icon,
+                    source: ImageSource::PeIcon {
+                        group_id: group.clone(),
+                        language: *language,
+                        frame_id: *frame,
+                    },
+                    selection: None,
+                })
+            }
             Action::Vndb(slot, candidate, _, _) => Some(ArtworkRequest {
                 slot: *slot,
                 source: candidate.source(),
@@ -2613,10 +2631,15 @@ impl Workflow {
             .is_none_or(|pending| pending.token != token)
         {
             // An edit or navigation invalidated the result, but the task's
-            // controls can now issue another request.
+            // controls can now issue another request. Entry changes may have
+            // queued a new gallery while the cancelled frame was exiting.
             task.bump();
+            if task.in_gallery() && task.pe.is_some() && !task.editor.frozen {
+                self.load_gallery(key)?;
+            }
             return Ok(Vec::new());
         }
+        task.icons.frame = None;
         let pending = task.pending_meta.take().unwrap();
         task.message.clear();
         let detail = pending.detail;
@@ -2646,12 +2669,23 @@ impl Workflow {
                     Some(wdeck_metadata::MetadataError::LocalFileUnavailable)
                 )
             }) {
+                // This is the live frame's stamp check, not a stale completion.
+                // Preserve review even if losing the early source also ends
+                // the in-flight rebind. A formal file can still fill the gap.
+                let early = task.icons.early.is_some();
+                task.icons.review |= task.new_import() && task.pe.is_some();
                 task.reset_probe();
-                task.probe = entry::Probe::Failed("启动文件已变化，请重新读取");
+                if early {
+                    task.icons.waiting = Some("启动文件已变化，等待正式文件");
+                } else {
+                    task.probe = entry::Probe::Failed("启动文件已变化，请重新读取");
+                }
             }
         }
         match result {
-            Ok(Metadata::Committed(_) | Metadata::Nup(_)) => return Ok(Vec::new()),
+            Ok(Metadata::Committed(_) | Metadata::Nup(_) | Metadata::Rejected(_)) => {
+                return Ok(Vec::new())
+            }
             Ok(Metadata::Works(_, results)) if detail.is_some() => {
                 if let Some(w) = results.works.into_iter().find(|w| {
                     Some(&w.id) == detail.as_ref()
@@ -2800,7 +2834,11 @@ impl Workflow {
             }
         }
         let resume_gallery = try_next_image || task.message.is_empty();
+        let recheck = task.icons.waiting.is_some();
         self.changed(db, key)?;
+        if recheck {
+            self.inspect_next();
+        }
         if resume_gallery {
             self.load_gallery(key)?;
         }
@@ -2832,6 +2870,9 @@ impl Workflow {
             };
         }
         match completion {
+            Completion::Promoted(revision, epoch, result) => {
+                self.art_promoted(db, key, revision, epoch, result)
+            }
             Completion::Create(plan, result) => self.finish_creation(db, key, &plan, result),
             Completion::Prepare(job, _, result) => {
                 let mut next = task.clone();

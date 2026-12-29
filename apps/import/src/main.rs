@@ -97,7 +97,12 @@ impl wdeck_ui::Application for Importer {
 
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
-            Action::Receive(Event::Activation { task, .. }) => self.switch(c, task),
+            Action::Receive(Event::Activation { task, .. }) => {
+                if !c.active || self.task != task {
+                    self.current.icons.discard_notice(c);
+                }
+                self.switch(c, task);
+            }
             Action::Receive(Event::ImportClosed { task }) => {
                 if self.task == task {
                     self.task.clear();
@@ -164,6 +169,9 @@ impl wdeck_ui::Application for Importer {
                     },
                     None => c.set_page(None),
                 }
+                if !c.active {
+                    self.current.icons.discard_notice(c);
+                }
                 if self.current.browser.is_some() {
                     if let Some(panel) = c.remote.take() {
                         self.current.page = Some(panel.into_page());
@@ -172,6 +180,12 @@ impl wdeck_ui::Application for Importer {
             }
             _ if self.current.suspended.is_some() => {}
             event => self.current.handle(c, event),
+        }
+    }
+
+    fn render_underlay(&mut self, c: &mut Context) {
+        if self.current.suspended.is_none() && self.current.browser.is_none() {
+            self.current.icons.render(c);
         }
     }
 
@@ -257,9 +271,6 @@ impl Wizard {
         }
     }
     fn render(&mut self, c: &mut Context) {
-        if self.suspended.is_none() && self.browser.is_none() {
-            self.icons.render(c);
-        }
         if let Some(b) = self.browser.as_mut().filter(|_| self.suspended.is_none()) {
             b.render(c);
         } else {

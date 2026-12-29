@@ -264,3 +264,221 @@ fn manifest_after_a_late_preview_failure_fills_the_missing_receipt_only_once() -
     assert!(workflow.tasks[&key].exe_feedback().is_none());
     Ok(())
 }
+
+#[test]
+fn moving_source_waits_for_the_formal_manifest() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (mut workflow, key) = fixture(root.path())?;
+    let t = workflow.task(&key)?;
+    t.mode = ImportMode::Move;
+    assert!(!t.collecting_entries());
+    assert!(workflow.early_icon(&key).is_none());
+    Ok(())
+}
+
+fn fake_decoder(root: &Path, script: &str) -> Result<LocalBackend> {
+    use std::os::unix::fs::PermissionsExt;
+    let worker = root.join("decoder");
+    std::fs::write(
+        &worker,
+        format!(
+        "#!/usr/bin/python3 -I\nimport sys, time\nopen(__file__+'.started','w').close()\n{script}\n"
+    ),
+    )?;
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700))?;
+    Ok(LocalBackend {
+        worker: worker.clone(),
+        bubblewrap: worker,
+    })
+}
+
+#[test]
+fn changing_entry_stops_the_decoder_and_resumes_the_new_gallery() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let (mut workflow, key) = fixture(root)?;
+    let db = Connection::open_in_memory()?;
+    let first = root.join("source/game.exe");
+    let second = root.join("source/other.exe");
+    std::fs::write(&first, b"one")?;
+    std::fs::write(&second, b"two")?;
+    let seed = |workflow: &mut Workflow, path: &Path, pixel| -> Result<()> {
+        let early = workflow.early_icon(&key).unwrap();
+        let t = workflow.task(&key)?;
+        t.switch(2);
+        t.icons.early = Some(early);
+        t.probe = Probe::Reading(49);
+        workflow.inspected(&key, 49, inspection(path, pixel));
+        workflow.load_gallery(&key)
+    };
+    workflow.local_backend = Some(fake_decoder(root, "time.sleep(25)")?);
+    seed(&mut workflow, &first, 1)?;
+    let started = Instant::now();
+    while !root.join("decoder.started").exists() {
+        assert!(started.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (tx, rx) = unbounded();
+    workflow.test_metadata_requests = Some(tx);
+    workflow
+        .task(&key)?
+        .select_entry("other.exe".into(), Some(EntryKind::WindowsExe));
+    seed(&mut workflow, &second, 2)?;
+    assert!(rx.is_empty());
+    let event = workflow.events().recv_timeout(Duration::from_secs(3))?;
+    workflow.handle(&db, event, |_, _, _| unreachable!())?;
+    let (_, _, Action::Icon(_, stamp, _, _, _, _, cancel)) = rx.try_recv()? else {
+        panic!("new gallery did not request its icon");
+    };
+    assert_eq!(stamp, Stamp::of(&second.metadata()?));
+    assert!(!cancel.is_cancelled());
+    workflow.cancel_icon(&key);
+    assert!(cancel.is_cancelled());
+    assert!(workflow.tasks[&key].pending_meta.is_none());
+    Ok(())
+}
+
+#[test]
+fn live_frame_stamp_failure_preserves_the_review_requirement() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let (mut w, key) = fixture(root)?;
+    let path = root.join("source/game.exe");
+    std::fs::write(&path, b"initial")?;
+    let early = w.early_icon(&key).unwrap();
+    let t = w.task(&key)?;
+    t.switch(2);
+    t.icons.early = Some(early);
+    t.probe = Probe::Reading(9);
+    t.art.icon = "adopted.png".into();
+    w.inspected(&key, 9, inspection(&path, 1));
+    std::fs::write(&path, b"changed file")?;
+    w.load_gallery(&key)?;
+    let db = Connection::open_in_memory()?;
+    let failed = w.events().recv_timeout(Duration::from_secs(3))?;
+    w.handle(&db, failed, |_, _, _| unreachable!())?;
+    let t = w.task(&key)?;
+    assert!(t.entry_needs_review() && t.icons.waiting.is_some());
+    assert_eq!(t.art.icon, "adopted.png");
+    t.select_entry("second.exe".into(), Some(EntryKind::WindowsExe));
+    assert!(!t.entry_needs_review());
+    Ok(())
+}
+
+// A valid PE32 header with no resources, a permanent resource limit, or
+// an invalid signature. Equal lengths are deliberate except for truncation.
+fn program(kind: u8) -> Vec<u8> {
+    let mut bytes = vec![0; 512];
+    bytes[..2].copy_from_slice(b"MZ");
+    bytes[60] = 64;
+    bytes[64..66].copy_from_slice(b"PE");
+    bytes[70] = 1;
+    bytes[84] = 224;
+    bytes[88..90].copy_from_slice(&0x10bu16.to_le_bytes());
+    bytes[180] = 16;
+    match kind {
+        0 => bytes[0] = 0,
+        1 => {
+            bytes[200] = 1;
+            bytes[204..208].copy_from_slice(&(25u32 << 20).to_le_bytes());
+        }
+        4 => bytes[60] = 254,   // malformed PE signature at another offset
+        5 => bytes.truncate(2), // incomplete first read, no reusable evidence
+        _ => bytes[10] = kind,
+    }
+    bytes
+}
+
+#[test]
+fn formal_copy_compares_the_selected_version_even_after_permanent_rejection() -> Result<()> {
+    use wdeck_metadata::{inspect_pe_bound, WorkerResponse};
+    for (old, new) in [
+        (0, 0),
+        (1, 1),
+        (2, 2),
+        (0, 2),
+        (1, 2),
+        (2, 3),
+        (2, 0),
+        (2, 4),
+        (5, 5),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let (mut w, key) = fixture(root)?;
+        let source = root.join("source");
+        let path = source.join("game.exe");
+        std::fs::write(&path, program(old))?;
+        let result = match inspect_pe_bound(File::open(&path)?) {
+            Ok(evidence) => Metadata::Pe(PeInspection {
+                evidence: Arc::new(evidence),
+                stamp: Stamp::of(&path.metadata()?),
+            }),
+            Err((error, binding)) => Metadata::Rejected(Arc::new(Rejection { error, binding })),
+        };
+        let early = w.early_icon(&key).unwrap();
+        let t = w.task(&key)?;
+        t.icons.early = Some(early);
+        t.probe = Probe::Reading(10);
+        t.art.icon = "adopted.png".into();
+        w.inspected(&key, 10, Ok(result));
+        let t = w.task(&key)?;
+        assert_eq!(t.icons.terminal.is_some(), old != 2);
+        t.switch(2);
+        let previous = t.exe_feedback();
+        t.switch(1);
+        std::fs::write(&path, program(new))?;
+        let db = Connection::open_in_memory()?;
+        storage::install_schema(&db)?;
+        std::fs::create_dir(root.join("games"))?;
+        let job = storage::create_idempotent(
+            &db,
+            t.id,
+            &ImportPlan {
+                source,
+                mode: ImportMode::Copy,
+                library_root: Some(root.join("games")),
+                destination: None,
+            },
+        )?;
+        let prepared = storage::prepare(&job, &Default::default(), &Cancellation::default())?;
+        advance_entry(t, &prepared).unwrap();
+        t.prepared = Some(Arc::new(storage::record_prepared(&db, job.id, &prepared)?));
+        let response = match inspect_pe_bound(File::open(&path)?) {
+            Ok(mut evidence) => {
+                let Metadata::Pe(pe) = inspection(&path, new)? else {
+                    unreachable!()
+                };
+                evidence.icon_groups = pe.evidence.icon_groups.clone();
+                WorkerResponse::Pe { evidence }
+            }
+            Err((error, binding)) => WorkerResponse::PeRejected { error, binding },
+        };
+        let response = serde_json::to_string(&response)?;
+        w.set_local_backend(Some(fake_decoder(root, &format!("print('{response}')"))?));
+        let event = w.events().recv_timeout(Duration::from_secs(3))?;
+        w.handle(&db, event, |_, _, _| unreachable!())?;
+        w.inspect_next();
+        assert!(w.inspection.is_none());
+        let t = w.task(&key)?;
+        assert_eq!(
+            root.join("decoder.started").exists(),
+            old != new || old == 5
+        );
+        assert_eq!(t.entry_needs_review(), old == 2 && old != new);
+        assert_eq!(t.art.icon, "adopted.png");
+        assert_eq!(t.pe.is_some(), matches!(new, 2 | 3));
+        if old < 2 && new == 2 {
+            assert_eq!(t.icon_choices().len(), 1);
+            assert!(matches!(t.exe_feedback(), Some(ExeFeedback::Available(_))));
+        }
+        if old == 1 && new == 1 {
+            t.switch(2);
+            assert!(matches!(previous, Some(ExeFeedback::Limit { .. })));
+            assert_eq!(t.exe_feedback(), previous);
+        }
+        t.select_entry("game.exe".into(), Some(EntryKind::WindowsExe));
+        assert!(!t.entry_needs_review());
+    }
+    Ok(())
+}

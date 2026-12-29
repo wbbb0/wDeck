@@ -107,6 +107,10 @@ impl PeEvidence {
 }
 
 impl PeBinding {
+    pub fn version(&self) -> (u64, [u8; 32]) {
+        (self.length, self.digest)
+    }
+
     /// Check only the bytes used by the preview. A match cannot replace
     /// source and full-manifest validation for an installation.
     pub fn matches_file(&self, file: &File) -> bool {
@@ -150,7 +154,14 @@ pub fn inspect_pe(path: &Path) -> Result<PeEvidence> {
 }
 
 pub fn inspect_pe_file(file: File) -> Result<PeEvidence> {
-    let mut pe = Pe::new(file, true)?;
+    inspect_pe_bound(file).map_err(|(error, _)| error)
+}
+
+/// Return the header ranges that determined an early rejection, too. A
+/// changed or unverifiable header must be tried once on the formal file.
+pub fn inspect_pe_bound(file: File) -> std::result::Result<PeEvidence, (MetadataError, PeBinding)> {
+    let mut binding = PeBinding::default();
+    let mut pe = Pe::new(file, Some(&mut binding)).map_err(|error| (error, binding))?;
     let mut result = PeEvidence::default();
     for (_, language, value) in pe.resources(RT_VERSION).into_iter().take(16) {
         if let Some(bytes) = pe.payload(value, 128 * 1024) {
@@ -285,7 +296,7 @@ pub fn cache_pe_icon_file(
     if group_id.len() > 512 {
         return Err(MetadataError::IconUnavailable);
     }
-    let mut pe = Pe::new(file, false)?;
+    let mut pe = Pe::new(file, None)?;
     let value = pe
         .resources(RT_GROUP_ICON)
         .into_iter()
@@ -353,7 +364,7 @@ struct Pe {
 }
 
 impl Pe {
-    fn new(mut file: File, bind: bool) -> Result<Self> {
+    fn new(mut file: File, mut binding: Option<&mut PeBinding>) -> Result<Self> {
         let metadata = file
             .metadata()
             .map_err(|_| MetadataError::LocalFileUnavailable)?;
@@ -364,13 +375,28 @@ impl Pe {
         if length > PE_INPUT_MAX {
             return Err(MetadataError::PeLimit(PeLimit::File(length)));
         }
-        let dos = read_at(&mut file, length, 0, 64).ok_or(MetadataError::InvalidPe)?;
+        let mut digest = Sha256::new();
+        let mut header = |offset, size| {
+            let Some(bytes) = read_at(&mut file, length, offset, size) else {
+                if let Some(binding) = binding.as_deref_mut() {
+                    binding.ranges.clear();
+                }
+                return Err(MetadataError::InvalidPe);
+            };
+            if let Some(binding) = binding.as_deref_mut() {
+                digest.update(&bytes);
+                binding.length = length;
+                binding.ranges.push((offset, size as u32));
+                binding.digest = digest.clone().finalize().into();
+            }
+            Ok::<_, MetadataError>(bytes)
+        };
+        let dos = header(0, 64)?;
         if dos.get(..2) != Some(b"MZ") {
             return Err(MetadataError::InvalidPe);
         }
         let signature_offset = u64::from(le_u32(&dos, 60).ok_or(MetadataError::InvalidPe)?);
-        let coff =
-            read_at(&mut file, length, signature_offset, 24).ok_or(MetadataError::InvalidPe)?;
+        let coff = header(signature_offset, 24)?;
         if coff.get(..4) != Some(b"PE\0\0") {
             return Err(MetadataError::InvalidPe);
         }
@@ -379,13 +405,7 @@ impl Pe {
         if section_count == 0 || section_count > 96 || optional_size > 4096 {
             return Err(MetadataError::InvalidPe);
         }
-        let headers = read_at(
-            &mut file,
-            length,
-            signature_offset + 24,
-            optional_size + section_count * 40,
-        )
-        .ok_or(MetadataError::InvalidPe)?;
+        let headers = header(signature_offset + 24, optional_size + section_count * 40)?;
         let optional = &headers[..optional_size];
         let table_start = match le_u16(optional, 0) {
             Some(0x10b) => 96,
@@ -400,17 +420,12 @@ impl Pe {
                 raw_offset: le_u32(section, 20).ok_or(MetadataError::InvalidPe)?,
             });
         }
-        let mut digest = Sha256::new();
-        digest.update(&dos);
-        digest.update(&coff);
-        digest.update(&headers);
         let mut pe = Self {
-            ranges: vec![
-                (0, 64),
-                (signature_offset, 24),
-                (signature_offset + 24, headers.len() as u32),
-            ],
-            digest: bind.then_some(digest),
+            ranges: binding
+                .as_ref()
+                .map(|b| b.ranges.clone())
+                .unwrap_or_default(),
+            digest: binding.is_some().then_some(digest),
             file,
             length,
             sections,
@@ -427,9 +442,13 @@ impl Pe {
         if size as usize > MAX_RESOURCE_REGION {
             return Err(MetadataError::PeLimit(PeLimit::Resources(u64::from(size))));
         }
-        pe.directory = pe
-            .payload(Resource { rva, size }, MAX_RESOURCE_REGION)
-            .ok_or(MetadataError::InvalidPe)?;
+        let Some(directory) = pe.payload(Resource { rva, size }, MAX_RESOURCE_REGION) else {
+            if let Some(binding) = binding {
+                binding.ranges.clear();
+            }
+            return Err(MetadataError::InvalidPe);
+        };
+        pe.directory = directory;
         Ok(pe)
     }
 

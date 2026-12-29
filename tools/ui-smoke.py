@@ -3926,6 +3926,53 @@ def exercise_settings_categories(app, out, tmp):
         send(link, {"Page": page("input", 13)})
         nav("up")
         assert read(link)["command"] == {"SettingsCategory": "display"}
+
+        # Display has no eager preview. Neither waiting for it nor entering
+        # Input's populated preview may dispatch a field on the old page.
+        send(link, {"Page": None})
+        network = page("network", 14)
+        network["settings"]["categories"] = [categories[0], ("display", []), categories[2]]
+        send(link, {"Page": network})
+        fence()
+        nav("down")
+        assert read(link)["command"] == {"SettingsCategory": "display"}
+        nav("right", "a", "a", "b", "down")
+        assert read(link)["command"] == {"SettingsCategory": "input"}
+        nav("right", "a", "a")
+        fence()
+        send(link, {"Page": page("display", 15)})
+        nav("a", "a")
+        fence()
+        confirmed = page("input", 16)
+        confirmed["fields"] = [dict(label, key="input.confirmed")]
+        send(link, {"Page": confirmed})
+        send(link, {"Page": page("display", 15)})
+        nav("a")
+        expect_page_field(link, 16, "input.confirmed", generation=generation)
+
+        # A wheel on the inactive rail must not move or dispatch the body.
+        confirmed["revision"] = 17
+        confirmed["settings"]["categories"] = categories + [
+            (name, []) for name in ("audio", "power", "storage", "appearance", "developer")
+        ]
+        send(link, {"Page": confirmed})
+        fence()
+        rail, body = (0, 84, 400, 640), (420, 84, 1260, 640)
+        xd("mousemove", 1, 1)
+        before_rail, before_body = settled_content(rail), settled_content(body)
+        xd("mousemove", 200, 310, "click", "--repeat", 4, 5, "mousemove", 1, 1)
+        assert settled_content(rail) != before_rail
+        assert settled_content(body) == before_body
+        nav("a")
+        expect_page_field(link, 17, "input.confirmed", generation=generation)
+
+        deep = page("display", 18)
+        deep.update(id="device.display", cursor="display.2", cursor_request=22)
+        deep["settings_navigation"]["movement"] = "open"
+        send(link, {"Page": deep})
+        nav("a", "b", "b")
+        expect("display", 18, 2)
+        assert read(link)["command"] == "Back"
         print("Settings category preview, touch, separate scroll, restored focus and directional navigation passed")
 
 

@@ -523,7 +523,8 @@ impl Core {
                 .window_for(role)
                 .map(|w| Target::ui(role, w, task.clone())),
             Some(_) => None,
-            None => self.tasks.target(task, |w| self.ui.owns(w)),
+            None if task.starts_with("window:") => self.tasks.target(task, |w| self.ui.owns(w)),
+            None => self.tasks.launch_target(task),
         }
         .filter(|base| self.focus.closing != Some(base.window));
         recovery.scans += 1;
@@ -780,8 +781,7 @@ impl Core {
         if scene.layer.is_none() && scene.base.role.is_none() {
             if let Some(w) = self.tasks.windows.iter().find(|w| {
                 Some(w.window) == window
-                    && w.mapped
-                    && !w.overlay
+                    && tasks::application(w)
                     && !self.tasks.ephemeral(w)
                     && (self.focus.closing != Some(w.window) || scene.base.window != w.window)
                     && self.tasks.owner(w) == Some(&scene.base.task)
@@ -1251,9 +1251,6 @@ impl Core {
                 self.monitor.playtime.recheck();
                 self.tasks.prune_windows();
                 self.pause.verify_windows(&self.tasks);
-                self.run.observe_windows(procs);
-                self.ready_window()?;
-                self.route_windows(changes, activation, lost)?;
                 if self.focus.closing.is_some_and(|closing| {
                     changes.is_some_and(|c| c.retired.contains(&closing))
                         || !self
@@ -1264,6 +1261,9 @@ impl Core {
                 }) {
                     self.focus.closing = None;
                 }
+                self.run.observe_windows(procs);
+                self.ready_window()?;
+                self.route_windows(changes, activation, lost)?;
                 self.find_launch()?;
                 if self
                     .focus_guard

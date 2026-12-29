@@ -302,8 +302,8 @@ fn frame_actor_windows_return_in_map_order_across_tasks_and_overlapping_handoffs
     core.tasks.remove(&game);
     core.base_closed(&game)?;
     finish(&mut core, 22)?;
-    // WM_DELETE marks only the selected window as closing. Its sibling
-    // remains a valid return target throughout the task's grace period.
+    // WM_DELETE only marks the selected window. Its sibling can immediately
+    // return and open another window without waiting for a task timeout.
     core.send_close(
         crate::library::CloseRequest::Window {
             task: "steam".into(),
@@ -317,9 +317,47 @@ fn frame_actor_windows_return_in_map_order_across_tasks_and_overlapping_handoffs
     windows.retain(|w| w.window != 22);
     snapshot(&mut core, &windows, &[], &[22])?;
     finish(&mut core, 40)?;
-    assert!(core.activity.closing("steam"));
+    assert!(!core.activity.closing("steam"));
     assert_eq!(core.focus.closing, None);
-    core.activity.clear_exit("steam");
+    // The same close request can hand off to a save prompt instead. Cancel
+    // the prompt while the original parent remains mapped.
+    core.send_close(
+        crate::library::CloseRequest::Window {
+            task: "steam".into(),
+            window: 40,
+            pid: 12,
+            start_time: 48,
+        },
+        true,
+    )?;
+    assert!(core.activity.closing("steam"));
+    windows.push(WindowInfo {
+        kind: WindowKind::Dialog,
+        transient_for: Some(40),
+        ..window(25)
+    });
+    snapshot(&mut core, &windows, &[25], &[])?;
+    finish(&mut core, 25)?;
+    assert!(!core.activity.closing("steam"));
+    assert_eq!(core.focus.closing, None);
+    windows.retain(|w| w.window != 25);
+    snapshot(&mut core, &windows, &[], &[25])?;
+    finish(&mut core, 40)?;
+    // A non-application window acquiring actual keyboard focus is still
+    // excluded during the focus change and the subsequent recovery scan.
+    windows.push(WindowInfo {
+        kind: WindowKind::Other,
+        modal: true,
+        ..window(86)
+    });
+    snapshot(&mut core, &windows, &[86], &[])?;
+    assert!(core.focus.target.is_none());
+    core.display(X::ExternalFocus { window: Some(86) })?;
+    finish(&mut core, 40)?;
+    core.recover_scene(core.focus.current.clone().unwrap())?;
+    core.display(X::Windows(windows.clone()))?;
+    finish(&mut core, 40)?;
+    windows.retain(|w| w.window != 86);
     windows.push(window(24));
     snapshot(&mut core, &windows, &[24], &[])?;
     finish(&mut core, 24)?;

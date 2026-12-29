@@ -60,9 +60,15 @@ impl Stage {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitScope {
+    Task,
+    Window(tasks::WindowIdentity),
+    Game(uuid::Uuid),
+}
 struct ExitRequest {
     deadline: Instant,
-    run: Option<uuid::Uuid>,
+    scope: ExitScope,
 }
 #[derive(Default)]
 pub(super) struct History {
@@ -108,19 +114,21 @@ impl History {
         self.closing.contains_key(id)
     }
     pub(super) fn ending(&self, id: &str) -> bool {
-        self.closing.get(id).is_some_and(|r| r.run.is_some())
+        self.closing
+            .get(id)
+            .is_some_and(|r| matches!(r.scope, ExitScope::Game(_)))
     }
     pub(super) fn ending_run(&self, id: &str, run: uuid::Uuid, deadline: Instant) -> bool {
         self.closing
             .get(id)
-            .is_some_and(|r| r.run == Some(run) && r.deadline == deadline)
+            .is_some_and(|r| r.scope == ExitScope::Game(run) && r.deadline == deadline)
     }
     pub(super) fn end_game(&mut self, id: &str, run: uuid::Uuid, deadline: Instant) {
         self.closing.insert(
             id.into(),
             ExitRequest {
                 deadline,
-                run: Some(run),
+                scope: ExitScope::Game(run),
             },
         );
     }
@@ -128,6 +136,23 @@ impl History {
         self.closing.remove(id);
     }
     pub(super) fn requested_exit(&mut self, id: &str) {
+        self.request_exit(id, ExitScope::Task);
+    }
+    pub(super) fn requested_window_exit(&mut self, id: &str, window: tasks::WindowIdentity) {
+        self.request_exit(id, ExitScope::Window(window));
+    }
+    // A single WM_DELETE is resolved by that window disappearing or handing
+    // control to its save prompt. Neither observation ends a whole-task wait.
+    pub(super) fn retain_window_exits(
+        &mut self,
+        keep: impl Fn(&str, tasks::WindowIdentity) -> bool,
+    ) {
+        self.closing.retain(|task, request| match request.scope {
+            ExitScope::Window(window) => keep(task, window),
+            _ => true,
+        });
+    }
+    fn request_exit(&mut self, id: &str, scope: ExitScope) {
         // Steam reports a terminal outcome. Leave a short grace period for
         // its worker to deliver it before falling back to a UI timeout.
         let timeout = if id == "steam" {
@@ -139,7 +164,7 @@ impl History {
             id.into(),
             ExitRequest {
                 deadline: Instant::now() + timeout,
-                run: None,
+                scope,
             },
         );
     }
@@ -154,7 +179,7 @@ impl History {
         let timed_out = self
             .closing
             .values()
-            .any(|r| r.run.is_some() && r.deadline <= now);
+            .any(|r| matches!(r.scope, ExitScope::Game(_)) && r.deadline <= now);
         (self.expire_at(now), timed_out)
     }
     fn expire_at(&mut self, now: Instant) -> bool {
@@ -431,6 +456,20 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completing_a_window_close_preserves_task_and_run_waits() {
+        let mut h = History::default();
+        let win = tasks::WindowIdentity::from(&tasks::tests::window());
+        h.requested_window_exit("desktop", win);
+        h.requested_exit("steam");
+        let run = uuid::Uuid::new_v4();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        h.end_game("game", run, deadline);
+        h.retain_window_exits(|_, window| window != win);
+        assert!(!h.closing("desktop"));
+        assert!(h.closing("steam"));
+        assert!(h.ending_run("game", run, deadline));
+    }
     #[test]
     fn live_work_precedes_failures_and_retry_clears_history() {
         let mut h = History::default();

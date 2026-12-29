@@ -578,7 +578,19 @@ impl Core {
                     }
                 };
                 self.services.display.send(command)?;
-                self.activity.requested_exit(&task);
+                if delivery.is_some() {
+                    // An update's checked close still waits for the full task.
+                    self.activity.requested_exit(&task);
+                } else {
+                    self.activity.requested_window_exit(
+                        &task,
+                        tasks::WindowIdentity {
+                            window,
+                            pid,
+                            start_time: Some(start_time),
+                        },
+                    );
+                }
                 if foreground {
                     self.focus.closing = Some(window);
                 }

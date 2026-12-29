@@ -55,6 +55,15 @@ impl Core {
         if !retired.is_empty() {
             self.tasks.retire_windows(retired);
         }
+        self.activity.retain_window_exits(|task, id| {
+            live(id)
+                && !windows.iter().any(|w| {
+                    w.transient_for == Some(id.window)
+                        && application(w)
+                        && !self.tasks.ephemeral(w)
+                        && self.tasks.owner(w) == Some(task)
+                })
+        });
         let base = &self.intended_scene()?.base;
         let old = self
             .tasks
@@ -64,14 +73,10 @@ impl Core {
         (base.role.is_none() && !live(old.into())).then(|| base.clone())
     }
 
-    fn window_target(&self, w: &WindowInfo, replacing: Option<&Target>) -> Option<Target> {
+    fn window_target(&self, w: &WindowInfo) -> Option<Target> {
         let base = self.tasks.mapped_target(w, |w| self.ui.owns(w))?;
-        // WM_DELETE marks the whole task as closing for the card grace
-        // period, even when only one of its windows is being closed.
-        let sibling = replacing
-            .is_some_and(|old| old.task == base.task && self.focus.closing == Some(old.window));
         (!self.ending_task(&base.task)
-            && (sibling || !self.activity.closing(&base.task))
+            && !self.activity.closing(&base.task)
             && self.focus.closing != Some(w.window))
         .then_some(base)
     }
@@ -107,7 +112,7 @@ impl Core {
                 if !application(w) || self.ui.owns(w) {
                     return None;
                 }
-                let base = self.window_target(w, Some(&scene.base))?;
+                let base = self.window_target(w)?;
                 (base.task == old.task || old.task.starts_with("window:")).then_some(base)
             })?;
         // The palette remains the owner when only its background disappeared.
@@ -210,7 +215,7 @@ impl Core {
             else {
                 continue;
             };
-            if let Some(base) = self.window_target(w, None) {
+            if let Some(base) = self.window_target(w) {
                 self.remember_window(&base);
                 next = Some(base);
                 unresolved = None;
@@ -255,7 +260,7 @@ impl Core {
                 .iter()
                 .find(|w| WindowIdentity::from(*w) == id && application(w) && !self.ui.owns(w))
             {
-                if let Some(base) = self.window_target(w, None) {
+                if let Some(base) = self.window_target(w) {
                     return self.request_window(Scene { base, layer: None });
                 }
                 self.focus_guard.windows.unresolved = Some((epoch, start, id));
@@ -274,7 +279,7 @@ impl Core {
                         && self.tasks.owner(w).is_some()
                 })
             })
-            .and_then(|w| self.window_target(w, None))
+            .and_then(|w| self.window_target(w))
         {
             return self.request_window(Scene { base, layer: None });
         }

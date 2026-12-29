@@ -245,6 +245,7 @@ impl Page {
         self
     }
     pub fn valid_layout(&self) -> bool {
+        let mut curves = 0;
         self.primary_fields.len() <= 16
             && self.primary_fields.iter().enumerate().all(|(i, key)| {
                 !key.is_empty()
@@ -252,9 +253,96 @@ impl Page {
                     && self.field(key).is_some_and(|f| f.footer.is_none())
             })
             && self.fields.iter().all(|f| {
-                f.valid_edit()
+                if matches!(f.control, Control::Curve(_)) {
+                    curves += 1;
+                }
+                curves <= 1
+                    && f.valid_edit()
                     && (!matches!(f.control, Control::Curve(_))
                         || self.primary_fields.contains(&f.key))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example() -> Curve {
+        let axis = CurveAxis {
+            min: 0,
+            max: 100,
+            step: 2,
+            unit: "%".into(),
+        };
+        Curve {
+            x: axis.clone(),
+            y: axis,
+            points: vec![(10, 14), (50, 44), (88, 78)],
+            limits: vec![(0, 100); 3],
+            minimum: 4,
+            gap: 5,
+            monotone: true,
+            baseline: true,
+            band: 6,
+            lower_bound: vec![(40, 20), (80, 60), (100, 100)],
+        }
+    }
+
+    #[test]
+    fn legal_ticks_respect_both_the_next_point_and_the_reference_floor() {
+        let c = example();
+        assert!(c.valid());
+        assert_eq!(c.fit(1, 100, 0, false), Some((82, 64)));
+        assert_eq!(c.fit(1, 100, 99, true), Some((64, 44)));
+        assert_eq!(c.fit(1, -100, 0, false), Some((16, 14)));
+        for v in [
+            "",
+            "01,50,44",
+            "1,50,044",
+            "3,1,6",
+            "1,80,40",
+            "1,20,21",
+            "1,50,44,0",
+            "1,86,88",
+        ] {
+            assert!(c.edit(v).is_none(), "{v}");
+        }
+        assert_eq!(c.edit("1,50,44"), Some((1, 50, 44)));
+        let mut invalid = c.clone();
+        invalid.limits[1] = (i32::MIN, i32::MAX);
+        assert_eq!(invalid.fit(1, 50, 44, false), None);
+        invalid = c;
+        invalid.y.step = 0;
+        assert!(!invalid.valid());
+    }
+
+    #[test]
+    fn declared_keys_are_unique_and_preview_ticks_are_never_writes() {
+        let shape = Field::new("shape", "").curve(example());
+        let test = Field::new("input", "")
+            .range(0, 1, 1, 0)
+            .preview_ticks(vec!["normal".into(), "sample".into()]);
+        let p = Page::new("example", "")
+            .fields([shape.clone(), test.clone()])
+            .primary_fields(&["shape", "input"]);
+        assert!(p.valid_layout());
+        assert!(p.accepts(p.revision, "shape", "1,50,44"));
+        assert!(!p.accepts(p.revision, "input", "1"));
+        assert!(!p.accepts(p.revision, "shape", ""));
+        assert!(test.preview_checked("1"));
+        assert!(!test.preview_checked("01"));
+        assert!(!test.preview_checked("2"));
+        for page in [
+            p.clone().primary_fields(&[]),
+            p.clone().primary_fields(&["shape", "shape"]),
+            p.clone().primary_fields(&["shape", "missing"]),
+            p.clone()
+                .fields([shape.clone(), shape.clone(), test.clone()]),
+            p.fields([shape, test.preview_ticks(vec![])]),
+        ] {
+            assert!(!page.valid_layout());
+            assert!(!page.accepts(page.revision, "shape", "1,50,44"));
+        }
     }
 }

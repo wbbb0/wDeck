@@ -141,6 +141,8 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     w.on_context(|s| dispatch(Action::Context(s.to_string())));
     w.on_amount(|s, q| dispatch(Action::Range(s.to_string(), q)));
     w.on_gesture(|op, x, y| dispatch(Action::Gesture(op.to_string(), x, y)));
+    w.global::<ScrollInput>()
+        .on_tune(|op, key, x, y| dispatch(Action::Gesture(format!("tune:{op}:{key}"), x, y)));
     w.on_touch(|op, x, y| dispatch(Action::Touch(op.to_string(), x, y)));
     w.on_wheel(|x, y| dispatch(Action::Wheel(x, y)));
     w.on_scroll_input(|surface, phase, delta| {
@@ -212,14 +214,23 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
                 if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
                     list_contact.set(None);
                     if touch.phase == TouchPhase::Cancelled {
-                        dispatch(Action::Gesture("order:cancel".into(), 0., 0.));
+                        let op = if weak.upgrade().is_some_and(|w| w.get_data().tunable) {
+                            "tune:cancel-native"
+                        } else {
+                            "order:cancel"
+                        };
+                        dispatch(Action::Gesture(op.into(), 0., 0.));
                     }
                 }
             } else if touch.phase == TouchPhase::Started
                 && keyboard_contact.get().is_none()
-                && weak
-                    .upgrade()
-                    .is_some_and(|w| w.get_page() && !w.get_modal() && w.get_data().order.active)
+                && weak.upgrade().is_some_and(|w| {
+                    if !w.get_page() || w.get_modal() {
+                        return false;
+                    }
+                    let data = w.get_data();
+                    data.order.active || data.tunable
+                })
             {
                 list_contact.set(Some(touch.id));
             }

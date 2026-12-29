@@ -22,6 +22,8 @@ import {StatusIndicators} from "sidebar-status.slint";
 export {StatusIndicators}
 import {LaunchVisual,LaunchScreen} from "launch.slint";
 import {ScrollInput} from "scroll.slint";
+import {CurveView,PlotPoint} from "theme.slint";
+export {CurveView,PlotPoint}
 import {DeviceMapView, MapData, MapFace} from "device-map.slint";
 import {MapKey} from "device-keys.slint";
 export {MapData, MapKey, MapFace}
@@ -390,12 +392,13 @@ export component Deck inherits Window {
     private property <length> source-top: dropdown-in-dialog
         ? max(12*Palette.u,(source-height - (source-sheet.extent + source-sheet.foot + source-sheet.button-height)*Palette.u)/2)
         : head + dropdown-sidebar-inset + (source-sheet.capacity.header + source-sheet.fixed)*Palette.u;
-    private property <length> row-y:source-top + (source-row.top - source-sheet.scroll)*Palette.u;
+    private property <length> row-y:source-top + (source-row.top - (source-row.pinned ? 0 : source-sheet.scroll))*Palette.u;
     private property <length> cell-pitch: (source-width - (source-sheet.pad*2 - source-sheet.gap)*Palette.u
         - (!dropdown-in-dialog && sheet-mode && source-sheet.image.width>0 ? source-width*0.31 + 24*Palette.u : 0px))
         / max(1,source-row.columns);
     private property <length> row-right: (dropdown-in-dialog ? (self.width + source-width)/2 : self.width)
-        - source-sheet.pad*Palette.u - max(0,source-row.columns - source-row.column - 1)*cell-pitch;
+        - source-sheet.pad*Palette.u - (source-row.pinned ? source-width - (2*source-sheet.pad + source-row.width)*Palette.u
+            : max(0,source-row.columns - source-row.column - 1)*cell-pitch);
     private property <length> above: row-y - dropdown-sidebar-inset - 16*Palette.u;
     private property <length> below: self.height - dialog-foot - row-y - (source-sheet.row-height + 16)*Palette.u;
     out property <float> dropdown-h: clamp(max(above,below)/Palette.u,68,306);

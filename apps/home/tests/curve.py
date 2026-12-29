@@ -1,0 +1,111 @@
+"""WD_ISOLATED=1 xvfb-run -a python3 -B apps/home/tests/curve.py target/debug/wdeck-home"""
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+
+smoke = runpy.run_path(str(Path(__file__).resolve().parents[3] / "tools/ui-smoke.py"))
+read, send = (smoke[k] for k in ("read", "send"))
+
+
+def page(revision):
+    fixture = smoke["quick_page"](revision, 0, 0, 0, "editor", "")["Page"]
+    row = dict(fixture["fields"][2], value="", icon="")
+    axis = dict(min=20, max=100, step=1, unit="°C")
+    graph = dict(x=axis, y=dict(axis, min=0, unit="%"), minimum=8, gap=3, monotone=True,
+                 baseline=True, band=4, points=[[42, 16], [55, 24], [65, 40], [80, 70]],
+                 limits=[[25, 65], [30, 70], [35, 80], [40, 88]],
+                 lower_bound=[[75, 36], [80, 48], [85, 70], [90, 95]])
+    labels = ["实时"] + [f"{n}°C" for n in range(20, 101, 5)]
+    rows = [dict(row, key="shape", label="曲线", control={"Curve": graph}),
+            dict(row, key="input", label="模拟温度", range_edit={"Preview": labels},
+                 control={"Range": dict(min=0, max=17, step=1, value=0)}),
+            dict(row, key="stop", label="低温停转", control={"Toggle": True}),
+            dict(row, key="gap", label="滞回区间 (°C)", range_edit="Deferred",
+                 control={"Range": dict(min=0, max=5, step=1, value=4)})]
+    for key, title in (("rise", "升速响应"), ("fall", "降速响应")):
+        rows.append(dict(row, key=key, label=title,
+                         control={"Choice": dict(items=["缓慢", "标准", "快速"], index=1)}))
+    for nav, title in (("x", "恢复默认"), ("y", "保存当前"), ("b", "返回")):
+        rows.append(dict(row, key=nav, label=title, control="Action",
+                         footer=dict(nav=nav, emphasis="Normal")))
+    return dict(fixture, title="风扇曲线", note="42°C 停转 · 46°C 起转", style="List",
+                primary_fields=["shape", "input"], fields=rows, tabs=True,
+                steps=["节能", "均衡", "性能"], step=1,
+                settings_navigation=dict(route="fan_curve", movement="replay"))
+
+
+def exercise(link, tmp):
+    def command():
+        return read(link)["command"]
+
+    def nav(*keys):
+        for key in keys:
+            send(link, {"Navigate": key})
+
+    def fence():
+        send(link, {"Ping": 23})
+        assert command() == {"Pong": 23}
+
+    def preview(serial, reset=False):
+        send(link, {"Preview": dict(revision=1, serial=serial, active=1, reset=reset,
+                                   marker=None if reset else [63, 37], text="实际 42°C · 输出 24%")})
+
+    preview(0)
+    fence()
+    frame = smoke["screenshot"](tmp, "curve")
+    nav("right", "a", "up")
+    initial = command()["Preview"]
+    assert initial["phase"] == "Update" and initial["value"] == "1,55,25", initial
+    preview(initial["serial"])
+    nav("x", "y", "rb", "right", "b")
+    end = command()["Preview"]
+    if end["phase"] == "Update":
+        end = command()["Preview"]
+    assert end["phase"] == "End" and end["value"] == "1,56,25", end
+    assert command() == {"Field": dict(key="shape", value=end["value"], revision=1)}
+    nav("right", "x", "y", "b")
+    fence()
+    send(link, {"Page": page(2)})
+    nav("down", "down", "a", "right", "b")
+    for phase in ("Update", "End"):
+        data = command()["Preview"]
+        assert data["phase"] == phase and data["key"] == "input" and data["value"] == "1", data
+    fence()
+    nav("right", "down", "a", "left")
+    assert command()["Preview"]["value"] == "3"
+    send(link, {"Preview": dict(revision=2, serial=3, active=1, reset=True, marker=None, text="")})
+    nav("y")
+    assert command() == {"Field": dict(key="y", value="", revision=2)}
+    fence()
+
+    # Move a real X11 pointer twice. The handle moves under the captured
+    # contact between events, and a status reply must not interrupt it.
+    if frame.size == (1280, 720):
+        send(link, {"Page": page(3)})
+        fence()
+        xd = smoke["xd"]
+        xd("mousemove", 278, 359, "mousedown", 1, "mousemove", 296, 354)
+        first = command()["Preview"]
+        assert first["phase"] == "Update" and first["key"] == "shape", first
+        send(link, {"Preview": dict(revision=3, serial=first["serial"], active=0,
+                                    reset=False, marker=[50, 20], text="试听")})
+        fence()
+        xd("mousemove", 325, 352, "mouseup", 1)
+        end = command()["Preview"]
+        if end["phase"] == "Update":
+            end = command()["Preview"]
+        assert end["phase"] == "End" and end["value"].startswith("0,49,"), end
+        assert command() == {"Field": dict(key="shape", value=end["value"], revision=3)}
+        fence()
+
+
+if __name__ == "__main__":
+    if os.environ.get("WD_ISOLATED") != "1":
+        raise SystemExit("Use a private Xvfb display")
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        with smoke["client"](str(Path(sys.argv[1]).resolve()), {"app": "settings"}, tmp,
+                             page=page(1)) as (sock, _):
+            exercise(sock, tmp)

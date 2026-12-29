@@ -24,6 +24,7 @@ pub(crate) fn fresh_y(last: &mut Option<Instant>, now: Instant) -> bool {
 
 #[derive(Default)]
 pub struct Panel {
+    pub(crate) editor: Option<Box<crate::curve::Editor>>,
     pub(crate) picker: Option<wdeck_protocol::PatchMode>,
     pub page: Page,
     pub index: usize,
@@ -342,6 +343,20 @@ impl Panel {
                 page.fields[i].disabled = true;
             }
         }
+        if !page.valid_layout() {
+            eprintln!("wdeck-ui: invalid field layout");
+            page.primary_fields.clear();
+            page.fields.clear();
+        }
+        if !page.primary_fields.is_empty() {
+            page.fields.sort_by_key(|f| {
+                page.primary_fields
+                    .iter()
+                    .position(|k| *k == f.key)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        crate::curve::Editor::replace(&mut self.editor, &self.page, &page);
         let mut start_row = false;
         let footer: Vec<_> = page
             .fields
@@ -606,6 +621,17 @@ impl Panel {
         }
         let old = self.index;
         self.index = self.flow.target(old, nav);
+        if !self.page.primary_fields.is_empty() {
+            while self.index != old && self.page.fields[self.index].disabled {
+                let direction = if nav == Nav::Right { Nav::Down } else { nav };
+                let next = self.flow.target(self.index, direction);
+                if next == self.index {
+                    self.index = old;
+                    break;
+                }
+                self.index = next;
+            }
+        }
         if nav == Nav::Up && self.index < old {
             self.flow.follow_row(self.index);
         } else if self.index != old || nav == Nav::Lt || self.page.style != Style::Feed {
@@ -686,13 +712,6 @@ impl Panel {
                 metrics.head = w.get_document_height().ceil();
             }
         }
-        if self.flow.metrics != metrics {
-            let anchor = self.flow.row_y(self.index).map(|y| y - self.flow.scroll);
-            self.flow.build(p, metrics);
-            if let (Some(y), Some(offset)) = (self.flow.row_y(self.index), anchor) {
-                self.flow.scroll = (y - offset).max(0.);
-            }
-        }
         let height = if self.picker.is_some() {
             w.get_picker_height()
         } else if dropdown {
@@ -727,16 +746,21 @@ impl Panel {
                 !p.note.is_empty(),
             )
         });
-        let (window, ease) = self.flow.reveal(
-            self.index,
-            &mut self.offset,
-            height
-                - footer
-                - button_height
-                - capacity.header
-                - capacity.note_height
-                - metrics.fixed,
-        );
+        let view = height
+            - footer
+            - button_height
+            - capacity.header
+            - capacity.note_height
+            - metrics.fixed;
+        metrics.measure_primary(p, view);
+        if self.flow.metrics != metrics {
+            let anchor = self.flow.row_y(self.index).map(|y| y - self.flow.scroll);
+            self.flow.build(p, metrics);
+            if let (Some(y), Some(offset)) = (self.flow.row_y(self.index), anchor) {
+                self.flow.scroll = (y - offset).max(0.);
+            }
+        }
+        let (window, ease) = self.flow.reveal(self.index, &mut self.offset, view);
         let preview = p
             .game_preview
             .as_ref()
@@ -794,6 +818,11 @@ impl Panel {
                 previous
             }
         };
+        let curve = self
+            .editor
+            .as_mut()
+            .map(|e| e.render(p, metrics, previous.curve))
+            .unwrap_or_default();
         let mut lines = previous.lines;
         use slint::Model as _;
         let mut rail = previous.rail;
@@ -818,7 +847,10 @@ impl Panel {
         let mut build = |row: &crate::layout::Row, column: usize, i: usize| {
             let field = &p.fields[i];
             let mut item = if let Some(token) = self.range_token(field, input_epoch) {
-                let mut item = if let Some(intent) = self.range_intent(&token) {
+                let mut item = if let Some(intent) = self
+                    .range_intent(&token)
+                    .or_else(|| self.editor.as_ref()?.range(i, field))
+                {
                     let mut field = field.clone();
                     if let Control::Range { value, .. } = &mut field.control {
                         *value = intent;
@@ -829,6 +861,7 @@ impl Panel {
                 };
                 item.range_token = token.into();
                 item.live_range = field.live_range;
+                item.phased = field.range_edit.is_some();
                 item
             } else if row.image {
                 image_line(field, cache, Size::Cover)
@@ -869,6 +902,10 @@ impl Panel {
             } as i32;
             item.top = row.y;
             item.height = row.height;
+            if metrics.split > 0. {
+                (item.left, item.width) = metrics.column(i);
+                item.pinned = i < metrics.primary;
+            }
             if let Some(cell) = row.cells.get(column) {
                 item.left = cell.left;
                 item.width = cell.width;
@@ -901,6 +938,8 @@ impl Panel {
             sync_rows(lines.clone(), items, |updated| lines = updated);
         }
         SheetData {
+            curve,
+            tunable: self.editor.is_some(),
             control_header: if p.style == Style::ControlDetail {
                 p.fields.first().map(|f| line(f, cache)).unwrap_or_default()
             } else {
@@ -957,7 +996,23 @@ impl Panel {
             style: format!("{:?}", p.style).to_lowercase().into(),
             footer: message.as_str().into(),
             waiting: !p.progress.is_empty() && p.error.is_empty(),
-            steps: strings(p.steps.iter().map(String::as_str)),
+            steps: if let Some(active) = self.editor.as_ref().and_then(|e| e.state.active) {
+                crate::model(
+                    p.steps
+                        .iter()
+                        .enumerate()
+                        .map(|(i, label)| {
+                            if i == active {
+                                format!("{label} · 使用中").into()
+                            } else {
+                                label.as_str().into()
+                            }
+                        })
+                        .collect(),
+                )
+            } else {
+                strings(p.steps.iter().map(String::as_str))
+            },
             step: p.step as i32,
             tabs: p.tabs,
             metadata_editor: p.metadata_editor,
@@ -996,6 +1051,7 @@ fn image_line(f: &Field, cache: &mut Cache, image_size: Size) -> Line {
         Control::Menu => "menu",
         Control::Read => "read",
         Control::Path => "path",
+        Control::Curve(_) => "curve",
         Control::Toggle(x) => {
             out.on = *x;
             "toggle"
@@ -1017,7 +1073,12 @@ fn image_line(f: &Field, cache: &mut Cache, image_size: Size) -> Line {
         } => {
             out.fraction =
                 ((*value as f32 - *min as f32) / (*max as f32 - *min as f32).max(1.)).clamp(0., 1.);
-            if f.value.is_empty() {
+            if let Some(wdeck_protocol::RangeEdit::Preview(labels)) = &f.range_edit {
+                out.value = labels
+                    .get(*value as usize)
+                    .map_or("—", String::as_str)
+                    .into();
+            } else if f.value.is_empty() {
                 out.value = format!("{value}").into()
             }
             "range"

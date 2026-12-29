@@ -1,0 +1,120 @@
+import {Palette,Label,CurveView} from "theme.slint";
+import {ScrollSurface,ScrollInput} from "scroll.slint";
+
+export component CurveEditor inherits Rectangle {
+    in property <CurveView> data;
+    in property <string> title;
+    in property <string> identity;
+    in property <bool> interactive;
+    in property <bool> editing;
+    in property <int> input-context;
+    callback pan(string,float);
+    callback wheel(float);
+    border-radius:12*Palette.u;
+    background:Palette.paper;
+    property <length> u:Palette.u;
+    property <length> left:data.left*u;
+    property <length> right:data.right*u;
+    property <length> top:data.top*u;
+    property <length> bottom:data.bottom*u;
+    Label {
+        x:14*root.u;y:0px;width:parent.width - 2*self.x;height:34*root.u;
+        text:root.data.status=="" ? root.title : root.data.status;
+        horizontal-alignment:root.data.status=="" ? TextHorizontalAlignment.left : TextHorizontalAlignment.right;
+        font-weight:650;color:root.editing ? Palette.accent-ink : Palette.ink;
+    }
+    for name[i] in data.x-ticks : Rectangle {
+        x:root.left + i*(root.right - root.left)/max(1,root.data.x-ticks.length - 1);
+        y:root.top;width:root.u;height:root.bottom - root.top;background:Palette.line;
+        Label {x:-self.width/2;y:parent.height + 6*root.u;width:64*root.u;height:20*root.u;
+            text:name;color:Palette.subtle;horizontal-alignment:center;font-size:12*root.u;}
+    }
+    for name[i] in data.y-ticks : Rectangle {
+        x:root.left;y:root.bottom - i*(root.bottom - root.top)/max(1,root.data.y-ticks.length - 1);
+        height:root.u;width:root.right - root.left;background:Palette.line;
+        Label {x:-self.width - 6*root.u;y:-self.height/2;width:48*root.u;height:20*root.u;
+            text:name;color:Palette.subtle;horizontal-alignment:TextHorizontalAlignment.right;font-size:12*root.u;}
+    }
+    if data.baseline : Rectangle {
+        x:root.left;y:root.top;
+        width:max(0px,root.data.points[0].x*root.u - self.x);height:root.bottom - root.top;
+        background:Palette.line;opacity:0.4;
+    }
+    if data.band>0 : Rectangle {
+        x:root.data.points[0].x*root.u;y:root.top;width:root.data.band*root.u;height:root.bottom - root.top;
+        background:Palette.accent.transparentize(0.79);
+        for i in 14 : Rectangle {
+            x:parent.width;y:i*parent.height/14;width:1.5*root.u;height:parent.height/28;
+            background:Palette.accent-edge;
+        }
+    }
+    if data.floor!="" : Path {
+        width:parent.width;height:parent.height;fit:fill;
+        viewbox-width:self.width/root.u;viewbox-height:self.height/root.u;
+        commands:root.data.floor;stroke:Palette.warning;stroke-width:2*root.u;opacity:0.72;
+    }
+    Path {
+        width:parent.width;height:parent.height;fit:fill;
+        viewbox-width:self.width/root.u;viewbox-height:self.height/root.u;
+        commands:root.data.path;stroke:Palette.accent-edge;stroke-width:3*root.u;
+    }
+    if data.marked : Rectangle {
+        x:root.data.marker.x*root.u - self.width/2;y:root.top;width:2*root.u;height:root.bottom - root.top;background:Palette.ink;
+        Rectangle {
+            x:(parent.width - self.width)/2;y:root.data.marker.y*root.u - root.top - self.height/2;
+            width:13*root.u;height:self.width;border-radius:self.width/2;
+            background:Palette.paper;border-width:2*root.u;border-color:Palette.ink;
+        }
+    }
+    // The plot background scrolls the sheet. Only the handles capture drags.
+    ScrollSurface {
+        input-context:root.input-context;surface:"sheet";identity:root.identity;
+        pan(phase,dy)=>{root.pan(phase,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+    }
+    for point[i] in data.points : Rectangle {
+        x:point.x*root.u - self.width/2;y:point.y*root.u - self.height/2;
+        width:44*root.u;height:self.width;
+        Rectangle {
+            property <bool> current:i==root.data.selected;
+            x:(parent.width - self.width)/2;y:self.x;
+            width:(self.current ? 28 : 21)*root.u;height:self.width;border-radius:self.width/2;
+            background:self.current ? Palette.accent : Palette.paper;
+            border-width:2*root.u;border-color:Palette.accent-edge;
+            Label {text:i+1;horizontal-alignment:center;font-weight:750;color:parent.current ? Palette.on-accent : Palette.ink;}
+        }
+        ScrollSurface {
+            raw:true;enabled:root.interactive;input-context:root.input-context;identity:root.identity;
+            gesture(op,px,py)=>{ScrollInput.tune(op,root.identity,px + parent.x/root.u,py + parent.y/root.u);}
+            wheel(dx,dy)=>{root.wheel(dy);}
+        }
+    }
+    for point[i] in data.points : Rectangle {
+        width:parent.width/max(1,root.data.points.length);height:44*root.u;
+        x:i*self.width;y:parent.height - 96*root.u;
+        Rectangle {
+            x:4*root.u;y:3*root.u;width:parent.width - 2*self.x;height:parent.height - 2*self.y;
+            background:root.data.selected==i ? Palette.accent : Palette.raised;border-radius:9*root.u;
+            Label {text:i+1;horizontal-alignment:center;font-weight:700;color:root.data.selected==i ? Palette.on-accent : Palette.ink;}
+        }
+        ScrollSurface {
+            enabled:root.interactive;input-context:root.input-context;identity:root.identity;surface:"sheet";
+            tap=>{ScrollInput.tune("select",root.identity,i,0);}
+            pan(op,dy)=>{root.pan(op,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+        }
+    }
+    for value[i] in data.values : Rectangle {
+        x:i*parent.width/2 + 4*root.u;y:parent.height - 46*root.u;
+        width:parent.width/2 - 8*root.u;height:44*root.u;
+        border-radius:10*root.u;background:Palette.raised;
+        Label {x:44*root.u;width:parent.width - 2*self.x;text:value;horizontal-alignment:center;font-weight:700;}
+        for side in 2 : Rectangle {
+            x:side*(parent.width - self.width);width:44*root.u;height:parent.height;
+            Label {text:side==0 ? "−" : "+";font-size:21*root.u;color:Palette.accent-ink;horizontal-alignment:center;}
+            ScrollSurface {
+                enabled:root.interactive;input-context:root.input-context;identity:root.identity;surface:"sheet";
+                tap=>{ScrollInput.tune("step",root.identity,i,side*2 - 1);}
+                pan(op,dy)=>{root.pan(op,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+            }
+        }
+    }
+}

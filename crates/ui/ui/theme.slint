@@ -46,6 +46,7 @@ export struct LaunchBounds { x: float, y: float, width: float, height: float, vi
 export enum HintTone { normal, primary, warning, danger }
 export struct Hint { key: string, label: string, action: string, tone: HintTone, disabled: bool, priority: bool, }
 export struct Line {
+    phased: bool, pinned: bool,
     range-token: string,
     live-range: bool,
     details: bool,
@@ -85,7 +86,15 @@ export struct TransferView {
 export struct PreviewView {
     visible: bool, tile: Cover, hero: image, logo: image, shade: image,
 }
+export struct PlotPoint {x:float,y:float}
+export struct CurveView {
+    points:[PlotPoint], path:string, floor:string, status:string,
+    left:float, top:float, right:float, bottom:float, band:float, baseline:bool,
+    x-ticks:[string], y-ticks:[string], marker:PlotPoint, marked:bool,
+    values:[string], selected:int, fine:int,
+}
 export struct SheetData {
+    curve:CurveView, tunable:bool,
     control-header: Line,
     fixed: float, inset: float, rail: [Line], source: int, preview: PreviewView,
     order: OrderView,

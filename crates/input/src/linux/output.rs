@@ -358,7 +358,7 @@ impl Output {
         };
         let timer = self.timer.as_ref().unwrap();
         let end = self.end();
-        let direct = if !x.held.is_empty() && x.releasing.is_none() && authorized() {
+        let direct = if !x.held.is_empty() && x.unconfirmed.is_none() && authorized() {
             timer
                 .arm(&x.socket, end)
                 .and_then(|guard| guard.finish(recovery::release(&mut x, &mut authorized)))
@@ -366,6 +366,9 @@ impl Output {
             Ok(())
         };
         deadline::interrupt(&x.socket);
+        if let Some(key) = x.unconfirmed {
+            x.held.insert(key);
+        }
         if x.held.is_empty() && direct.is_ok() {
             return Ok(());
         }
@@ -377,7 +380,7 @@ impl Output {
                         timer,
                         end + RELEASE_BUDGET,
                         held,
-                        x.releasing,
+                        x.unconfirmed,
                         &mut authorized,
                     )
                     .map_err(|_| OutputLoss::from(UNRELEASED))?;
@@ -400,8 +403,9 @@ struct X11 {
     follow_menus: bool,
     keys: BTreeMap<Key, u8>,
     held: BTreeSet<(u8, u8)>,
-    // Checked requests are serialized. Only one release can lack a reply.
-    releasing: Option<(u8, u8)>,
+    // Checked requests are serialized. The first press or a release may
+    // have been lost before reaching X, or its reply may have been lost.
+    unconfirmed: Option<(u8, u8)>,
 }
 
 impl X11 {
@@ -470,7 +474,7 @@ impl X11 {
             root,
             keys,
             held: BTreeSet::new(),
-            releasing: None,
+            unconfirmed: None,
         })
     }
 
@@ -767,10 +771,8 @@ impl X11 {
             return Err(OutputLoss::SeatUnavailable);
         }
         let first = pressed && !owned;
-        if first {
-            self.held.insert((kind, code));
-        } else if !pressed {
-            self.releasing = Some((kind, code));
+        if first || !pressed {
+            self.unconfirmed = Some((kind, code));
         }
         let request = self
             .connection
@@ -786,13 +788,18 @@ impl X11 {
             },
         );
         if let Err(error) = request.check() {
-            if first && matches!(error, ReplyError::X11Error(_)) {
-                self.held.remove(&(kind, code));
+            if matches!(error, ReplyError::X11Error(_)) {
+                // An explicit rejection did not change the confirmed state.
+                self.unconfirmed = None;
             }
             return Err(xerror(error));
         }
-        if !pressed {
-            self.releasing = None;
+        self.unconfirmed = None;
+        if first {
+            self.held.insert((kind, code));
+            #[cfg(test)]
+            fault_tests::pause(&self.connection, fault_tests::At::ConfirmedPress);
+        } else if !pressed {
             self.held.remove(&(kind, code));
         }
         Ok(())

@@ -397,6 +397,9 @@ impl Backend for LinuxBackend {
         let expected = self.output_seat;
         self.output
             .flush_if(|| self.seat.as_mut().is_none_or(|s| s.can_inject(expected)))?;
+        // The final XTest reply may span a revocation. No queued Xbox
+        // report may cross that edge, including a mixed keyboard/pad frame.
+        self.check_output_seat()?;
         if let Some(route) = self.private.as_mut().filter(|route| route.active) {
             if let Some(report) = &mut route.mapped {
                 report
@@ -408,6 +411,16 @@ impl Backend for LinuxBackend {
     }
     fn verify_focus(&self) -> Result<(), OutputLoss> {
         self.output.verify_focus()
+    }
+    fn check_output_seat(&mut self) -> Result<(), OutputLoss> {
+        if self
+            .seat
+            .as_mut()
+            .is_some_and(|s| !s.can_inject(self.output_seat))
+        {
+            return Err(OutputLoss::SeatUnavailable);
+        }
+        Ok(())
     }
     fn begin_output_batch(&self) {
         self.output.begin_batch();

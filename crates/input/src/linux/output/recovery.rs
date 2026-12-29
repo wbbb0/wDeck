@@ -140,7 +140,7 @@ impl Rescue {
         timer: &Timer,
         end: Instant,
         held: &mut BTreeSet<(u8, u8)>,
-        releasing: Option<(u8, u8)>,
+        unconfirmed: Option<(u8, u8)>,
         authorized: &mut impl FnMut() -> bool,
     ) -> Result<(), OutputLoss> {
         let guard = timer.arm(&self.socket, end)?;
@@ -163,15 +163,15 @@ impl Rescue {
                 .map_err(xerror)?
                 .check()
                 .map_err(xerror)?;
-            // If our release ran before disconnect, another client may
-            // already have pressed the same code. A global down bit cannot
-            // resolve that ambiguity. Never retry it, even on this server.
-            if let Some((kind, code)) = releasing {
+            // A first press might never have reached X, or our release
+            // might already have run. Neither permits us to claim another
+            // client's new press based solely on a global down bit.
+            if let Some((kind, code)) = unconfirmed {
                 if !down(&self.connection, self.root, kind, code)? {
                     held.remove(&(kind, code));
                 }
             }
-            while let Some(&(kind, code)) = held.iter().rfind(|&&key| Some(key) != releasing) {
+            while let Some(&(kind, code)) = held.iter().rfind(|&&key| Some(key) != unconfirmed) {
                 if down(&self.connection, self.root, kind, code)? {
                     if !authorized() {
                         return Err(OutputLoss::SeatUnavailable);
@@ -199,9 +199,9 @@ pub(super) fn release(
         if !authorized() {
             return Err(OutputLoss::SeatUnavailable);
         }
-        x.releasing = Some((kind, code));
+        x.unconfirmed = Some((kind, code));
         release_one(&x.connection, kind, code)?;
-        x.releasing = None;
+        x.unconfirmed = None;
         x.held.remove(&(kind, code));
     }
     Ok(())

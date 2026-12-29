@@ -160,6 +160,9 @@ pub(crate) trait Backend: Send + 'static {
     fn verify_focus(&self) -> Result<(), OutputLoss> {
         Ok(())
     }
+    fn check_output_seat(&mut self) -> Result<(), OutputLoss> {
+        Ok(())
+    }
     fn begin_output_batch(&self) {}
     fn output_ready(&self) -> Result<(), OutputLoss> {
         Ok(())
@@ -777,7 +780,7 @@ fn stop_output(
     }
 }
 
-fn drain(
+pub(crate) fn drain(
     engine: &mut Engine,
     backend: &mut impl Backend,
     events: &Sender<InputEvent>,
@@ -881,6 +884,16 @@ fn drain(
         result = backend.verify_focus();
     }
     for mut event in outgoing {
+        // A successful X11 reply says nothing about a concurrent seat
+        // withdrawal. Stop the whole remainder on the first failed check.
+        let requires_seat = match &event {
+            InputEvent::Stopped { .. } => false,
+            InputEvent::FocusReady { .. } => engine.target != Target::Disabled,
+            _ => !safe_after_loss(&event),
+        };
+        if result.is_ok() && requires_seat {
+            result = backend.check_output_seat();
+        }
         if result.is_err() {
             // A release was already removed from the hold table. It cannot
             // be reconstructed when fault() cancels the remaining presses.
@@ -890,31 +903,36 @@ fn drain(
                 }
             }
         }
-        if result.is_ok()
-            || matches!(
-                event,
-                InputEvent::Navigate { pressed: false, .. }
-                    | InputEvent::Routed { phase: InputPhase::Cancel, .. }
-                    | InputEvent::KeyboardPad { pressed: false, .. }
-                    | InputEvent::KeyboardPadReset { .. }
-                    | InputEvent::DeviceAdded(_)
-                    | InputEvent::DeviceRemoved { .. }
-                    | InputEvent::ObservationLost(_)
-                    | InputEvent::Error { .. }
-                    | InputEvent::GamepadState { state: PadState::Neutral | PadState::FunctionLayer | PadState::WaitingRelease, .. }
-                    // The backlight handshake is independent of the current
-                    // game output lease. Dropping either edge strands touch.
-                    | InputEvent::BottomIdle
-                    | InputEvent::BottomWake { .. }
-                    | InputEvent::Activity
-                    | InputEvent::ActivityCoverage { .. }
-                    | InputEvent::MainGate { .. }
-            )
-        {
+        if result.is_ok() || safe_after_loss(&event) {
             let _ = events.send(event);
         }
     }
     result
+}
+
+fn safe_after_loss(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::Navigate { pressed: false, .. }
+            | InputEvent::Routed { phase: InputPhase::Cancel, .. }
+            | InputEvent::KeyboardPad { pressed: false, .. }
+            | InputEvent::KeyboardPadReset { .. }
+            | InputEvent::DeviceAdded(_)
+            | InputEvent::DeviceRemoved { .. }
+            | InputEvent::ObservationLost(_)
+            | InputEvent::Error { .. }
+            | InputEvent::GamepadState {
+                state: PadState::Neutral | PadState::FunctionLayer | PadState::WaitingRelease,
+                ..
+            }
+            // The backlight handshake is independent of the current
+            // game output lease. Dropping either edge strands touch.
+            | InputEvent::BottomIdle
+            | InputEvent::BottomWake { .. }
+            | InputEvent::Activity
+            | InputEvent::ActivityCoverage { .. }
+            | InputEvent::MainGate { .. }
+    )
 }
 
 fn fault(

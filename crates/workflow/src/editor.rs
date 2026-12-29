@@ -308,6 +308,9 @@ impl Task {
             self.editor.suggested_folder = None;
         }
         self.editor.tab = tab;
+        if tab == 2 {
+            self.icons.notice = 0;
+        }
         if !self.editing_during_prepare() {
             self.step = if tab == 2 {
                 Step::Artwork
@@ -320,6 +323,7 @@ impl Task {
     }
     pub(crate) fn finish_editor(&mut self) {
         self.copied.clear();
+        self.icons.retire();
         self.editor = Editor::default();
         self.query.clear();
         self.work = None;
@@ -574,6 +578,9 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
         return page;
     }
     page.metadata_editor = true;
+    if !t.editor.frozen {
+        page.exe_feedback = t.exe_feedback().map(Box::new);
+    }
     page.primary = if t.needs_entry() {
         "choose-entry"
     } else {
@@ -961,6 +968,11 @@ impl Workflow {
         let t = self.task(key)?;
         t.message.clear();
         match field {
+            "exe-limit" => {
+                t.icons.request = t.revision.saturating_add(1);
+                t.bump();
+                return Ok(Some(Vec::new()));
+            }
             "library-assets" => {
                 let query = steam_art_query(t).ok_or_else(|| anyhow!("invalid Steam AppID"))?;
                 t.editor.detail = Some(query.text().to_owned());

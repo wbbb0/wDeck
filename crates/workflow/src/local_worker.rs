@@ -16,10 +16,10 @@ use wdeck_metadata::{
 use wdeck_proxy::Route;
 use wdeck_storage::fs::{remove_child, Dir};
 mod draft;
-pub(crate) use draft::DraftCache;
+pub(crate) use draft::{DraftCache, PreviewFile};
 
 const IMAGE_INPUT_MAX: u64 = 24 * 1024 * 1024;
-const PE_INPUT_MAX: u64 = 4 * 1024 * 1024 * 1024;
+use wdeck_metadata::PE_INPUT_MAX;
 const OUTPUT_MAX: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const REMOTE_TIMEOUT: Duration = wdeck_metadata::IMAGE_DOWNLOAD_BUDGET.saturating_add(TIMEOUT);
@@ -174,6 +174,16 @@ pub(crate) fn read(
     kind: ReadKind,
     cache: Option<&Path>,
 ) -> Result<WorkerResponse> {
+    read_cancellable(backend, input, kind, cache, None)
+}
+
+pub(crate) fn read_cancellable(
+    backend: Option<&LocalBackend>,
+    input: File,
+    kind: ReadKind,
+    cache: Option<&Path>,
+    cancel: Option<&wdeck_storage::Cancellation>,
+) -> Result<WorkerResponse> {
     let backend = backend.ok_or_else(|| anyhow!("local metadata sandbox unavailable"))?;
     let metadata = input.metadata()?;
     let limit = match kind {
@@ -186,6 +196,11 @@ pub(crate) fn read(
         "local metadata requires an ordinary file"
     );
     if metadata.len() > limit {
+        if matches!(kind, ReadKind::Pe | ReadKind::Icon { .. }) {
+            return Err(
+                MetadataError::PeLimit(wdeck_metadata::PeLimit::File(metadata.len())).into(),
+            );
+        }
         return Err(MetadataError::TooLarge.into());
     }
     let args = match kind {
@@ -205,7 +220,7 @@ pub(crate) fn read(
             ]
         }
     };
-    run(backend, Stdio::from(input), args, None, cache)
+    run(backend, Stdio::from(input), args, None, cache, cancel)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -238,6 +253,7 @@ pub(crate) fn remote(
         vec!["vndb".into()],
         Some(request),
         Some(cache),
+        None,
     )
 }
 
@@ -247,6 +263,7 @@ fn run(
     args: Vec<String>,
     request: Option<Vec<u8>>,
     cache: Option<&Path>,
+    cancel: Option<&wdeck_storage::Cancellation>,
 ) -> Result<WorkerResponse> {
     ensure!(
         backend.bubblewrap.is_absolute() && backend.worker.is_absolute(),
@@ -340,6 +357,11 @@ fn run(
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
+        }
+        if cancel.is_some_and(wdeck_storage::Cancellation::is_cancelled) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(MetadataError::LocalFileUnavailable.into());
         }
         if started.elapsed() >= if network { REMOTE_TIMEOUT } else { TIMEOUT } {
             let _ = child.kill();

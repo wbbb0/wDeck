@@ -56,6 +56,7 @@ impl Workflow {
     /// Running work already holds a revocable Client owned by the shared pool.
     pub fn revoke_network_login(&mut self, connection: &str) {
         self.revoke_remote_discovery(connection);
+        self.revoke_early_icons(Some(connection));
         self.network
             .sampled
             .retain(|_, (_, source, _)| source.location.key != connection);
@@ -179,6 +180,7 @@ impl Download {
         cancel: &Cancellation,
         protected: &[PathBuf],
         report_entry: &mut crate::discovery::Reporter,
+        preferred: &crate::icons::Preferred,
     ) -> Result<storage::Prepared> {
         let parts = &self.source.location.parts;
         wdeck_remote::check_parts(parts)?;
@@ -267,9 +269,10 @@ impl Download {
                     if !sink.recovering() {
                         sink.begin_resume(plan.key, plan.files, plan.total)?;
                     }
-                    let mut file_index = 0;
                     let mut reused = Vec::new();
-                    for (index, entry) in plan.entries.iter().enumerate() {
+                    let priority = (archive.is_none() && !sink.recovering()).then_some(preferred);
+                    for (index, file_index) in plan::order(&plan.entries, priority) {
+                        let entry = &plan.entries[index];
                         cancel.check()?;
                         if sink.sealed(&entry.local) {
                             continue;
@@ -386,7 +389,6 @@ impl Download {
                         if retained && archive.is_none() {
                             reused.push((index, expected));
                         }
-                        file_index += 1;
                     }
                     let after = plan::Plan::read(
                         reader,
@@ -808,6 +810,7 @@ mod tests {
             key: "busy".into(),
             cancel: Cancellation::default(),
             epoch: 1,
+            preferred: Default::default(),
             staging_pass: Some(0),
         });
         w.revoke_network_login("b");

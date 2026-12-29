@@ -29,6 +29,7 @@ pub(crate) enum Origin {
 
 pub(crate) struct Batch {
     entries: Vec<EntryCandidate>,
+    sizes: BTreeMap<PathBuf, u64>,
     completed_empty: bool,
 }
 
@@ -203,12 +204,15 @@ impl Workflow {
                 Origin::Plan(..) => task.collecting_entries() && task.mode == ImportMode::Copy,
             }
         }) {
+            let sizes_changed = !batch.sizes.is_empty();
+            task.icons.sizes.extend(batch.sizes);
+            task.check_icon_size();
             if batch.completed_empty {
                 task.discovery_finished = true;
                 if task.early_entries.is_empty() {
                     task.bump();
                 }
-            } else if task.add_early_entries(batch.entries, MAX_CANDIDATES) {
+            } else if task.add_early_entries(batch.entries, MAX_CANDIDATES) || sizes_changed {
                 task.bump();
             }
         }
@@ -350,6 +354,7 @@ pub(super) struct Reporter {
     count: usize,
     last: Option<Instant>,
     batch: Vec<EntryCandidate>,
+    sizes: BTreeMap<PathBuf, u64>,
 }
 
 impl Reporter {
@@ -367,6 +372,7 @@ impl Reporter {
             count: 0,
             last: None,
             batch: Vec::new(),
+            sizes: BTreeMap::new(),
         }
     }
 
@@ -375,11 +381,14 @@ impl Reporter {
         self.batch.push(EntryCandidate { path, kind });
     }
 
-    pub(super) fn record(&mut self, path: &Path) {
+    pub(super) fn record(&mut self, path: &Path, size: Option<u64>) {
         if self.count < MAX_CANDIDATES && !self.cancel.is_cancelled() {
             if let Some(kind) = EntryKind::from_name(path).filter(|_| {
                 storage::portable_path_key(path, storage::Limits::default().depth).is_ok()
             }) {
+                if let Some(size) = size.filter(|_| kind == EntryKind::WindowsExe) {
+                    self.sizes.insert(path.into(), size);
+                }
                 self.push(path.into(), kind);
             }
         }
@@ -407,6 +416,7 @@ impl Reporter {
                     origin,
                     Batch {
                         entries: std::mem::take(&mut self.batch),
+                        sizes: std::mem::take(&mut self.sizes),
                         completed_empty,
                     },
                 ),

@@ -75,6 +75,56 @@ impl<'a> Selection<'a> {
     }
 }
 
+/// Move at most one entry and its not-yet-created ancestors ahead at a
+/// safe file boundary. Keep the original file number for every checkpoint.
+/// RAR streams and recovery supplements always stay in their original order.
+pub(super) fn order<'a>(
+    entries: &'a [Entry],
+    preferred: Option<&'a crate::icons::Preferred>,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let mut next = 0;
+    let mut ordinal = 0;
+    let mut last = None;
+    let mut ahead = VecDeque::new();
+    let mut handled = BTreeSet::new();
+    let mut promoted = false;
+    std::iter::from_fn(move || {
+        if !promoted && preferred.is_some_and(|p| p.changed(&mut last)) {
+            if let Some(target) = last.as_deref() {
+                let mut file = ordinal;
+                for (index, item) in entries.iter().enumerate().skip(next) {
+                    if !item.directory && item.local == target {
+                        ahead.push_back((index, file));
+                        promoted = true;
+                        break;
+                    }
+                    if item.directory && target.starts_with(&item.local) {
+                        ahead.push_back((index, file));
+                    }
+                    file += usize::from(!item.directory);
+                }
+                if !promoted {
+                    ahead.clear();
+                }
+            }
+        }
+        if let Some((index, file)) = ahead.pop_front() {
+            handled.insert(index);
+            return Some((index, file));
+        }
+        loop {
+            let index = next;
+            let entry = entries.get(index)?;
+            let file = ordinal;
+            next += 1;
+            ordinal += usize::from(!entry.directory);
+            if !handled.remove(&index) {
+                return Some((index, file));
+            }
+        }
+    })
+}
+
 impl Plan {
     pub fn archive_identity(
         &self,
@@ -327,7 +377,7 @@ impl Scan<'_> {
         } else {
             if !item.directory {
                 if let Some(report) = &mut self.report_entry {
-                    report.record(local);
+                    report.record(local, item.size);
                 }
             }
             self.entries.push(Entry {
@@ -441,6 +491,44 @@ mod tests {
         };
         assert_ne!(sign(dav("one"))?, sign(dav("two"))?);
         Ok(())
+    }
+
+    #[test]
+    fn selecting_a_nested_entry_preserves_checkpoint_numbers_and_the_plan() {
+        let paths = [
+            ("a", false),
+            ("b", false),
+            ("dir", true),
+            ("dir/c", false),
+            ("dir/run.exe", false),
+            ("tail", false),
+        ];
+        let entries: Vec<_> = paths
+            .iter()
+            .map(|&(name, directory)| Entry {
+                local: name.into(),
+                item: RemoteItem {
+                    name: name.into(),
+                    directory,
+                    size: None,
+                    modified: None,
+                },
+                directory,
+                evidence: None,
+            })
+            .collect();
+        let preferred = crate::icons::Preferred::default();
+        let mut next = order(&entries, Some(&preferred));
+        assert_eq!(next.next(), Some((0, 0)));
+        preferred.select(Some(Path::new("dir/run.exe")));
+        assert_eq!(
+            next.collect::<Vec<_>>(),
+            [(2, 2), (4, 3), (1, 1), (3, 2), (5, 4)]
+        );
+        assert_eq!(
+            order(&entries, None).collect::<Vec<_>>(),
+            [(0, 0), (1, 1), (2, 2), (3, 2), (4, 3), (5, 4)]
+        );
     }
 
     #[test]

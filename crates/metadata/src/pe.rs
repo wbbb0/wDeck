@@ -2,12 +2,40 @@ use crate::artwork::{cache_icon_image, decode_image, ImageSource};
 use crate::{display_text, open_local, CachedImage, MetadataError, Result};
 use image::{DynamicImage, GenericImageView, ImageFormat};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
+
+pub const PE_INPUT_MAX: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Report only measured values. A limited group does not hide usable siblings.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum PeLimit {
+    File(u64),
+    Resources(u64),
+    Frame(u64),
+    IconBytes(u64),
+    Groups(usize),
+    GroupFrames(usize),
+    Frames(usize),
+}
+impl PeLimit {
+    pub fn maximum(self) -> u64 {
+        match self {
+            Self::File(_) => PE_INPUT_MAX,
+            Self::Resources(_) => MAX_RESOURCE_REGION as u64,
+            Self::Frame(_) => MAX_ICON_BYTES as u64,
+            Self::IconBytes(_) => MAX_ICON_INSPECTION_BYTES as u64,
+            Self::Groups(_) => MAX_GROUPS as u64,
+            Self::GroupFrames(_) => MAX_FRAMES_PER_GROUP as u64,
+            Self::Frames(_) => MAX_INSPECTED_FRAMES as u64,
+        }
+    }
+}
 
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
@@ -26,6 +54,10 @@ pub struct PeEvidence {
     pub file_description: Option<String>,
     pub versions: Vec<VersionEvidence>,
     pub icon_groups: Vec<IconGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub icon_limits: Vec<PeLimit>,
+    #[serde(default)]
+    pub binding: PeBinding,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -54,6 +86,55 @@ pub struct IconFrame {
     pub height: u32,
     pub bit_depth: u16,
     pub has_transparency: bool,
+    /// Same pixels in the same dimensions are a single gallery choice.
+    pub pixels: [u8; 32],
+}
+
+/// Rebind only the evidence (never the import) when a copy has new
+/// inode/timestamps. Recheck every byte range used by the isolated reader.
+/// The worker response is untrusted, so cap both the requests and their sum.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PeBinding {
+    length: u64,
+    ranges: Vec<(u64, u32)>,
+    digest: [u8; 32],
+}
+
+impl PeEvidence {
+    pub fn matches_file(&self, file: &File) -> bool {
+        use std::os::unix::fs::FileExt;
+        let binding = &self.binding;
+        if binding.ranges.is_empty()
+            || binding.ranges.len() > 256
+            || !file.metadata().is_ok_and(|m| m.len() == binding.length)
+        {
+            return false;
+        }
+        let mut remaining = 52 * 1024 * 1024;
+        let mut buf = [0; 64 * 1024];
+        let mut digest = Sha256::new();
+        for &(mut at, size) in &binding.ranges {
+            if size > remaining
+                || at
+                    .checked_add(u64::from(size))
+                    .is_none_or(|end| end > binding.length)
+            {
+                return false;
+            }
+            remaining -= size;
+            let mut left = size as usize;
+            while left != 0 {
+                let n = left.min(buf.len());
+                if file.read_exact_at(&mut buf[..n], at).is_err() {
+                    return false;
+                }
+                digest.update(&buf[..n]);
+                left -= n;
+                at += n as u64;
+            }
+        }
+        <[u8; 32]>::from(digest.finalize()) == binding.digest
+    }
 }
 
 pub fn inspect_pe(path: &Path) -> Result<PeEvidence> {
@@ -61,7 +142,7 @@ pub fn inspect_pe(path: &Path) -> Result<PeEvidence> {
 }
 
 pub fn inspect_pe_file(file: File) -> Result<PeEvidence> {
-    let mut pe = Pe::new(file)?;
+    let mut pe = Pe::new(file, true)?;
     let mut result = PeEvidence::default();
     for (_, language, value) in pe.resources(RT_VERSION).into_iter().take(16) {
         if let Some(bytes) = pe.payload(value, 128 * 1024) {
@@ -84,10 +165,27 @@ pub fn inspect_pe_file(file: File) -> Result<PeEvidence> {
     let resources = icon_resources(&pe);
     let mut decoded: HashMap<(u32, u32, GroupFrame), Option<IconFrame>> = HashMap::new();
     let mut remaining_bytes = MAX_ICON_INSPECTION_BYTES;
-    for (name, language, value) in pe.resources(RT_GROUP_ICON).into_iter().take(MAX_GROUPS) {
-        let Some(group) = pe.payload(value, 6 + 14 * MAX_FRAMES_PER_GROUP) else {
+    let groups = pe.resources(RT_GROUP_ICON);
+    let mut limited = |limit| {
+        if !result
+            .icon_limits
+            .iter()
+            .any(|other| std::mem::discriminant(other) == std::mem::discriminant(&limit))
+        {
+            result.icon_limits.push(limit);
+        }
+    };
+    if groups.len() > MAX_GROUPS {
+        limited(PeLimit::Groups(groups.len()));
+    }
+    for (name, language, value) in groups.into_iter().take(MAX_GROUPS) {
+        let Some(group) = pe.group(value) else {
             continue;
         };
+        let count = usize::from(le_u16(&group, 4).unwrap_or_default());
+        if count > MAX_FRAMES_PER_GROUP {
+            limited(PeLimit::GroupFrames(count));
+        }
         let mut frames = Vec::new();
         let mut used_ids = HashSet::new();
         for frame in group_frames(&group) {
@@ -99,8 +197,19 @@ pub fn inspect_pe_file(file: File) -> Result<PeEvidence> {
             };
             let key = (resource.rva, resource.size, frame);
             if !decoded.contains_key(&key) {
-                if decoded.len() >= MAX_INSPECTED_FRAMES || resource.size as usize > remaining_bytes
-                {
+                if resource.size as usize > MAX_ICON_BYTES {
+                    limited(PeLimit::Frame(u64::from(resource.size)));
+                    continue;
+                }
+                if decoded.len() >= MAX_INSPECTED_FRAMES {
+                    limited(PeLimit::Frames(decoded.len() + 1));
+                    continue;
+                }
+                if resource.size as usize > remaining_bytes {
+                    limited(PeLimit::IconBytes(
+                        (MAX_ICON_INSPECTION_BYTES - remaining_bytes) as u64
+                            + u64::from(resource.size),
+                    ));
                     continue;
                 }
                 remaining_bytes -= resource.size as usize;
@@ -108,12 +217,14 @@ pub fn inspect_pe_file(file: File) -> Result<PeEvidence> {
             let evidence = decoded.entry(key).or_insert_with(|| {
                 let data = pe.payload(resource, MAX_ICON_BYTES)?;
                 let (image, depth) = decode_icon(frame, &data)?;
+                let rgba = image.to_rgba8();
                 Some(IconFrame {
                     id: frame.id,
                     width: image.width(),
                     height: image.height(),
                     bit_depth: depth,
-                    has_transparency: image.to_rgba8().pixels().any(|pixel| pixel.0[3] != 255),
+                    has_transparency: rgba.pixels().any(|pixel| pixel.0[3] != 255),
+                    pixels: Sha256::digest(rgba.as_raw()).into(),
                 })
             });
             if let Some(evidence) = evidence {
@@ -138,6 +249,11 @@ pub fn inspect_pe_file(file: File) -> Result<PeEvidence> {
             });
         }
     }
+    result.binding = PeBinding {
+        length: pe.length,
+        ranges: pe.ranges,
+        digest: pe.digest.unwrap().finalize().into(),
+    };
     Ok(result)
 }
 
@@ -161,7 +277,7 @@ pub fn cache_pe_icon_file(
     if group_id.len() > 512 {
         return Err(MetadataError::IconUnavailable);
     }
-    let mut pe = Pe::new(file)?;
+    let mut pe = Pe::new(file, false)?;
     let value = pe
         .resources(RT_GROUP_ICON)
         .into_iter()
@@ -169,9 +285,7 @@ pub fn cache_pe_icon_file(
         .find(|(name, lang, _)| name.display() == group_id && *lang == language)
         .map(|(_, _, value)| value)
         .ok_or(MetadataError::IconUnavailable)?;
-    let group = pe
-        .payload(value, 6 + 14 * MAX_FRAMES_PER_GROUP)
-        .ok_or(MetadataError::IconUnavailable)?;
+    let group = pe.group(value).ok_or(MetadataError::IconUnavailable)?;
     let frame = group_frames(&group)
         .into_iter()
         .find(|frame| frame.id == frame_id)
@@ -226,10 +340,12 @@ struct Pe {
     length: u64,
     sections: Vec<Section>,
     directory: Vec<u8>,
+    ranges: Vec<(u64, u32)>,
+    digest: Option<Sha256>,
 }
 
 impl Pe {
-    fn new(mut file: File) -> Result<Self> {
+    fn new(mut file: File, bind: bool) -> Result<Self> {
         let metadata = file
             .metadata()
             .map_err(|_| MetadataError::LocalFileUnavailable)?;
@@ -237,6 +353,9 @@ impl Pe {
             return Err(MetadataError::LocalFileUnavailable);
         }
         let length = metadata.len();
+        if length > PE_INPUT_MAX {
+            return Err(MetadataError::PeLimit(PeLimit::File(length)));
+        }
         let dos = read_at(&mut file, length, 0, 64).ok_or(MetadataError::InvalidPe)?;
         if dos.get(..2) != Some(b"MZ") {
             return Err(MetadataError::InvalidPe);
@@ -273,7 +392,17 @@ impl Pe {
                 raw_offset: le_u32(section, 20).ok_or(MetadataError::InvalidPe)?,
             });
         }
+        let mut digest = Sha256::new();
+        digest.update(&dos);
+        digest.update(&coff);
+        digest.update(&headers);
         let mut pe = Self {
+            ranges: vec![
+                (0, 64),
+                (signature_offset, 24),
+                (signature_offset + 24, headers.len() as u32),
+            ],
+            digest: bind.then_some(digest),
             file,
             length,
             sections,
@@ -288,12 +417,18 @@ impl Pe {
             return Ok(pe);
         }
         if size as usize > MAX_RESOURCE_REGION {
-            return Err(MetadataError::TooLarge);
+            return Err(MetadataError::PeLimit(PeLimit::Resources(u64::from(size))));
         }
         pe.directory = pe
             .payload(Resource { rva, size }, MAX_RESOURCE_REGION)
             .ok_or(MetadataError::InvalidPe)?;
         Ok(pe)
+    }
+
+    fn group(&mut self, mut value: Resource) -> Option<Vec<u8>> {
+        let max = 6 + 14 * MAX_FRAMES_PER_GROUP;
+        value.size = value.size.min(max as u32);
+        self.payload(value, max)
     }
 
     fn payload(&mut self, resource: Resource, limit: usize) -> Option<Vec<u8>> {
@@ -308,7 +443,12 @@ impl Pe {
             }
             Some(u64::from(section.raw_offset) + u64::from(delta))
         })?;
-        read_at(&mut self.file, self.length, offset, size)
+        let bytes = read_at(&mut self.file, self.length, offset, size)?;
+        if let Some(digest) = &mut self.digest {
+            self.ranges.push((offset, size as u32));
+            digest.update(&bytes);
+        }
+        Some(bytes)
     }
 
     fn resources(&self, kind: u16) -> Vec<(ResourceName, u16, Resource)> {
@@ -479,8 +619,7 @@ fn group_frames(group: &[u8]) -> Vec<GroupFrame> {
     if le_u16(group, 0) != Some(0)
         || le_u16(group, 2) != Some(1)
         || count == 0
-        || count > MAX_FRAMES_PER_GROUP
-        || group.len() < 6 + 14 * count
+        || group.len() < 6 + 14 * count.min(MAX_FRAMES_PER_GROUP)
     {
         return Vec::new();
     }

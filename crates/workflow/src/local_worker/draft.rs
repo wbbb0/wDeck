@@ -22,6 +22,52 @@ static USAGE: AtomicU64 = AtomicU64::new(0);
 static REAP: Once = Once::new();
 static PUBLISH: Mutex<()> = Mutex::new(());
 
+/// Unlink before the first byte arrives. Only the read-only descriptor
+/// survives a successful read, with its reservation in the shared tmpfs pool.
+pub(crate) struct PreviewFile {
+    pub file: File,
+    reserved: u64,
+}
+
+impl PreviewFile {
+    pub fn receive(limit: u64, mut write: impl FnMut(&mut File) -> Result<()>) -> Result<Self> {
+        let (_, dir) = open_root()?;
+        ensure!(
+            dir.available()? >= limit + 32 * 1024 * 1024,
+            "image preview storage full"
+        );
+        let name = OsString::from(format!(".exe-{}", Uuid::new_v4()));
+        let mut output = dir.create_file(&name, 0o600)?;
+        let file = dir.read(&name);
+        dir.unlink(&name, false)?;
+        let file = file?;
+        ensure!(
+            file.metadata()?.nlink() == 0 && file.metadata()?.ino() == output.metadata()?.ino()
+        );
+        USAGE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n + limit <= POOL_BYTES).then_some(n + limit)
+            })
+            .map_err(|_| MetadataError::TooLarge)?;
+        let mut preview = Self {
+            file,
+            reserved: limit,
+        };
+        write(&mut output)?;
+        let size = output.metadata()?.len();
+        ensure!(size <= limit);
+        USAGE.fetch_sub(limit - size, Ordering::Relaxed);
+        preview.reserved = size;
+        Ok(preview)
+    }
+}
+
+impl Drop for PreviewFile {
+    fn drop(&mut self) {
+        USAGE.fetch_sub(self.reserved, Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct DraftCache {
     path: PathBuf,
     folder: Arc<Folder>,

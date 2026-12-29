@@ -16,7 +16,7 @@ pub use artwork::{
 pub use nup::{inspect_nup_file, nup_title_id, NupEvidence};
 pub use pe::{
     cache_pe_icon, cache_pe_icon_file, inspect_pe, inspect_pe_file, IconFrame, IconGroup,
-    PeEvidence, VersionEvidence,
+    PeBinding, PeEvidence, PeLimit, VersionEvidence, PE_INPUT_MAX,
 };
 pub use providers::Provider;
 pub use query::{
@@ -61,6 +61,7 @@ pub enum MetadataError {
     MissingNupBase,
     IconUnavailable,
     TooLarge,
+    PeLimit(PeLimit),
     LocalFileUnavailable,
     CacheUnavailable,
     InvalidRequest,
@@ -87,7 +88,7 @@ impl fmt::Display for MetadataError {
             Self::InvalidNup => "Invalid or unsupported NUP file",
             Self::MissingNupBase => "A game base package is required for this NUP",
             Self::IconUnavailable => "The selected executable icon is unavailable",
-            Self::TooLarge => "The selected data exceeds the processing limit",
+            Self::PeLimit(_) | Self::TooLarge => "The selected data exceeds the processing limit",
             Self::LocalFileUnavailable => "Could not open or read the selected file",
             Self::CacheUnavailable => "Could not read or write the image cache",
             Self::InvalidRequest => "The metadata worker received an invalid request",

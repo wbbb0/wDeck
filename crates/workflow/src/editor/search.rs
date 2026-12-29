@@ -146,7 +146,7 @@ pub(super) fn sources(page: &mut Page, t: &Task, busy: bool) {
         if !status.is_empty() {
             page.push(readonly("entry-status", "启动文件", status));
         }
-        if matches!(t.probe, entry::Probe::Failed(_)) {
+        if matches!(t.probe, entry::Probe::Failed(_)) && (!t.can_inspect_pe() || t.retry_icon()) {
             page.push(action("retry-inspect", "重新读取"));
             if t.new_import() && t.runner.platform().is_some() && !t.editing_during_prepare() {
                 page.push(action("reopen-plan", "更换文件来源"));

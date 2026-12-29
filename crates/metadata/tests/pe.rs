@@ -287,6 +287,59 @@ fn truncated_and_oversized_resource_regions_fail_with_sanitized_errors() {
     put32(&mut bytes, 88 + 96 + 20, 30 * 1024 * 1024);
     fs::write(&exe, bytes).unwrap();
     let error = inspect_pe(&exe).unwrap_err();
-    assert_eq!(error, MetadataError::TooLarge);
+    assert_eq!(
+        error,
+        MetadataError::PeLimit(wdeck_metadata::PeLimit::Resources(30 * 1024 * 1024))
+    );
     assert!(!error.to_string().contains("private.exe"));
+}
+
+#[test]
+fn an_oversized_frame_does_not_hide_other_sizes_and_evidence_survives_a_copy() {
+    use wdeck_metadata::PeLimit;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("run.exe");
+    let copy = dir.path().join("copy.exe");
+    let small = png(16);
+    let big = vec![0u8; 2 * 1024 * 1024 + 1];
+    let mut frames = vec![(1, 16, 32, small.len()), (2, 24, 32, big.len())];
+    frames.resize(65, frames[0]);
+    let bytes = build_pe(
+        [
+            (3, [(1, [(0, small)].into()), (2, [(0, big)].into())].into()),
+            (14, [(1, [(0, group(&frames))].into())].into()),
+        ]
+        .into(),
+        false,
+    );
+    fs::write(&source, &bytes).unwrap();
+    let pe = inspect_pe(&source).unwrap();
+    assert!(pe.icon_limits.contains(&PeLimit::GroupFrames(65)));
+    assert!(pe
+        .icon_limits
+        .contains(&PeLimit::Frame(2 * 1024 * 1024 + 1)));
+    assert_eq!(pe.icon_groups[0].frames.len(), 1);
+    cache_pe_icon(&source, "1", 0, 1, dir.path()).unwrap();
+    fs::copy(&source, &copy).unwrap();
+    assert!(pe.matches_file(&fs::File::open(&copy).unwrap()));
+    let mut changed = bytes;
+    changed[512] ^= 1;
+    fs::write(&copy, changed).unwrap();
+    assert!(!pe.matches_file(&fs::File::open(&copy).unwrap()));
+}
+
+#[test]
+fn file_limit_includes_four_gibibytes() {
+    let mut file = tempfile::tempfile().unwrap();
+    use std::io::Write;
+    file.write_all(&fixture(false)).unwrap();
+    file.set_len(wdeck_metadata::PE_INPUT_MAX).unwrap();
+    inspect_pe_file(file.try_clone().unwrap()).unwrap();
+    file.set_len(wdeck_metadata::PE_INPUT_MAX + 1).unwrap();
+    assert_eq!(
+        inspect_pe_file(file).unwrap_err(),
+        MetadataError::PeLimit(wdeck_metadata::PeLimit::File(
+            wdeck_metadata::PE_INPUT_MAX + 1
+        ))
+    );
 }

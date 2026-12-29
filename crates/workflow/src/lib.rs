@@ -8,6 +8,7 @@ mod draft_tests;
 mod editor;
 mod entry;
 mod failure_log;
+mod icons;
 mod lifecycle;
 mod local_worker;
 mod maintenance;
@@ -103,6 +104,7 @@ pub struct Workflow {
     active: Option<Active>,
     metadata_workers: BTreeMap<String, u64>,
     inspection: Option<u64>,
+    foreground_import: Option<String>,
     discovery: discovery::Discovery,
     previews: previews::Previews,
     #[cfg(test)]
@@ -251,6 +253,7 @@ impl Workflow {
             network: Default::default(),
             metadata_workers: BTreeMap::new(),
             inspection: None,
+            foreground_import: None,
             discovery: Default::default(),
             previews: Default::default(),
             #[cfg(test)]
@@ -345,6 +348,7 @@ impl Workflow {
     fn invalidate_protection(&mut self) {
         self.protection_epoch = self.protection_epoch.saturating_add(1);
         self.invalidate_discovery();
+        self.revoke_early_icons(None);
         self.invalidate_operation_protection();
         for active in self.active.iter().chain(&self.network.active) {
             if active.staging_pass.is_none() {
@@ -803,8 +807,19 @@ impl Workflow {
             "reopen-plan" => self.reopen_plan(db, key),
             "retry" => self.retry(db, key, None),
             "retry-create" => self.queue_creation(key),
-            "retry-inspect" => {
+            "inspect-pe" if self.local_backend.is_none() && self.tasks[key].existing.is_some() => {
                 let task = self.task(key)?;
+                let Some(source) = EntrySource::for_task(task) else {
+                    return Ok(Vec::new());
+                };
+                task.reset_probe();
+                let cancel = Cancellation::default();
+                task.icons.cancel = Some(cancel.clone());
+                self.metadata(key, Action::Pe(source, None, cancel))
+            }
+            "retry-inspect" | "inspect-pe" => {
+                let task = self.task(key)?;
+                task.icons.reset();
                 task.probe = entry::Probe::Idle;
                 task.bump();
                 self.inspect_next();
@@ -1065,6 +1080,7 @@ impl Workflow {
         save(&tx, key, &next)?;
         tx.commit()?;
         self.tasks.insert(key.into(), next);
+        self.cancel_icon(key);
         self.pickers.remove(key);
         self.stop_discovery(key);
         self.pending.retain(|(other, _)| other != key);
@@ -1099,6 +1115,7 @@ impl Workflow {
         let completion = match completion {
             Completion::Candidates(origin, batch) => {
                 self.accept_candidates(&key, origin, batch);
+                self.inspect_next();
                 return Ok(Vec::new());
             }
             Completion::DiscoveryDone(token) => {
@@ -1123,7 +1140,7 @@ impl Workflow {
                     if t.mode == ImportMode::Copy {
                         t.add_early_entries(
                             [preview.candidate.clone()],
-                            discovery::MAX_CANDIDATES + storage::ENTRY_PREVIEW_LIMIT,
+                            discovery::MAX_CANDIDATES + storage::ENTRY_PREVIEW_LIMIT + 1,
                         );
                     }
                     t.copied.push(preview);
@@ -1386,6 +1403,7 @@ impl Workflow {
     fn erase(&mut self, db: &Connection, key: &str) -> Result<()> {
         db.execute("DELETE FROM workflow_tasks WHERE task_key = ?1", [key])?;
         self.stop_discovery(key);
+        self.cancel_icon(key);
         if let Some(task) = self.tasks.remove(key) {
             self.approved_moves.remove(&task.id);
         }
@@ -1512,6 +1530,7 @@ impl Workflow {
         let expected = selected_source_kind(task);
         self.request_discovery(key);
         self.queue(key, Work::Create(plan, expected));
+        self.inspect_next();
         Ok(Vec::new())
     }
 
@@ -1894,11 +1913,16 @@ impl Workflow {
             };
             let (key, work) = self.pending.remove(index).unwrap();
             let active = Active::new(key.clone(), &work, self.protection_epoch);
+            let preferred = active.preferred.clone();
+            preferred.select(self.tasks.get(&key).and_then(|task| task.entry.as_deref()));
             let cancel = active.cancel.clone();
             let protected = self.protected_for(&key);
             let active = Some(active);
             if remote {
                 self.stop_discovery(&key);
+                if let Some(task) = self.tasks.get_mut(&key) {
+                    task.yield_to_download();
+                }
                 self.network.active = active
             } else {
                 self.active = active
@@ -1919,7 +1943,12 @@ impl Workflow {
                 self.rar.clone(),
                 cancel,
                 protected,
-                (move_roots, download, self.source_protection_probe),
+                (
+                    move_roots,
+                    download,
+                    self.source_protection_probe,
+                    preferred,
+                ),
             );
         }
     }
@@ -1968,6 +1997,7 @@ impl Workflow {
         normalize_protected(&mut roots)?;
         if self.file_action_roots != roots {
             self.file_action_roots = roots;
+            self.revoke_early_icons(None);
             self.previews.invalidate_all();
         }
         Ok(())
@@ -2128,7 +2158,7 @@ impl Workflow {
                     "2" => Runner::Java,
                     _ => return Ok(Vec::new()),
                 };
-                task.pe = None;
+                task.reset_probe();
                 task.pending_meta = None;
             }
             "entries-next" => task.editor.entry_offset += entry::PAGE,
@@ -2142,6 +2172,7 @@ impl Workflow {
                 };
                 let path = path.to_owned();
                 task.select_entry(path, kind);
+                task.check_icon_size();
                 if task.step == Step::Entry {
                     task.step = Step::Metadata;
                 }
@@ -2151,12 +2182,6 @@ impl Workflow {
                 save(db, key, task)?;
                 self.inspect_next();
                 return Ok(vec![]);
-            }
-            "inspect-pe" => {
-                if let Some(source) = EntrySource::for_task(task) {
-                    task.pe = None;
-                    action = Some(Action::Pe(source));
-                }
             }
             "pe-name" => {
                 if let Some(name) = task
@@ -2439,7 +2464,7 @@ impl Workflow {
                     Some(wdeck_metadata::MetadataError::LocalFileUnavailable)
                 )
             }) {
-                task.pe = None;
+                task.reset_probe();
                 task.probe = entry::Probe::Failed("启动文件已变化，请重新读取");
             }
         }
@@ -2545,9 +2570,7 @@ impl Workflow {
                 }
             }
             Ok(Metadata::Pe(evidence)) => {
-                if task.in_gallery() && evidence.evidence.icon_groups.is_empty() {
-                    task.message = "该 EXE 没有可用的图标".into();
-                }
+                task.probe = entry::Probe::Ready;
                 task.pe = Some(evidence);
             }
             Err(error) => {
@@ -2574,7 +2597,7 @@ impl Workflow {
                             MissingNupBase => "仅有更新或附加内容，请选择游戏本体",
                             InvalidPe => "无法读取该程序的 Windows 资源",
                             IconUnavailable => "没有可用的 EXE 图标",
-                            TooLarge => "文件超出处理上限",
+                            TooLarge | PeLimit(_) => "文件超出处理上限",
                             LocalFileUnavailable if task.in_gallery() => {
                                 "无法读取所选文件，可选择本地图标或图片"
                             }
@@ -3386,6 +3409,7 @@ mod protection_tests {
             key: key.clone(),
             cancel: token.clone(),
             epoch: wizard.protection_epoch,
+            preferred: Default::default(),
             staging_pass: None,
         });
         let report = |wizard: &mut Workflow, token, bytes| {

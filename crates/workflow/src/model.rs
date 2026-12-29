@@ -163,7 +163,7 @@ pub(crate) struct PendingMetadata {
 
 #[derive(Clone)]
 pub(crate) struct PeInspection {
-    pub evidence: PeEvidence,
+    pub evidence: std::sync::Arc<PeEvidence>,
     pub stamp: wdeck_storage::fs::Stamp,
 }
 
@@ -215,6 +215,8 @@ pub(crate) struct Task {
     pub platform_confirmed: bool,
     #[serde(skip)]
     pub probe: crate::entry::Probe,
+    #[serde(skip)]
+    pub icons: crate::icons::Draft,
     #[serde(skip)]
     pub nup: Option<wdeck_metadata::NupEvidence>,
     pub runner: Runner,
@@ -346,6 +348,7 @@ impl Task {
             releases_page: 0,
             releases_more: false,
             pe: None,
+            icons: Default::default(),
             pending_meta: None,
             reveal: None,
             preview: None,
@@ -477,7 +480,7 @@ impl Task {
             source.filter(|_| !is_dir).and_then(file_name),
             directory.and_then(file_name),
             executable,
-            self.pe.as_ref().map(|pe| &pe.evidence),
+            self.pe.as_ref().map(|pe| &*pe.evidence),
         )
     }
 
@@ -557,6 +560,7 @@ impl Task {
         self.early_entries.clear();
         self.discovery_finished = false;
         self.reset_probe();
+        self.icons.retire();
         self.pending_meta = None;
         if self.editor.overlay == crate::editor::Overlay::Entry {
             self.editor.overlay = crate::editor::Overlay::None;
@@ -643,24 +647,26 @@ impl Task {
                     .entry
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        } else if self.editing_during_prepare() {
-            self.copied_entry()
-                .is_some_and(|p| p.candidate.kind == wdeck_storage::EntryKind::WindowsExe)
-                && (self.entry.is_none() || self.runner == Runner::Proton)
         } else {
             self.runner == Runner::Proton
-                && self.entry.is_some()
                 && self
-                    .prepared
-                    .as_ref()
-                    .is_some_and(|job| job.state == wdeck_storage::JobState::Ready)
+                    .entry
+                    .as_deref()
+                    .and_then(wdeck_storage::EntryKind::from_name)
+                    == Some(wdeck_storage::EntryKind::WindowsExe)
+                && (self.editing_during_prepare()
+                    || self
+                        .prepared
+                        .as_ref()
+                        .is_some_and(|job| job.state == wdeck_storage::JobState::Ready))
         }
     }
 
     pub fn icon_choices(&self) -> Vec<(&wdeck_metadata::IconGroup, &wdeck_metadata::IconFrame)> {
         let mut choices = Vec::new();
         if let Some(pe) = &self.pe {
-            for group in pe.evidence.icon_groups.iter().take(12) {
+            let mut shown = std::collections::HashSet::new();
+            for group in &pe.evidence.icon_groups {
                 let mut frames = group.frames.iter().collect::<Vec<_>>();
                 frames.sort_by_key(|frame| {
                     (
@@ -668,10 +674,15 @@ impl Task {
                         std::cmp::Reverse(frame.width),
                     )
                 });
-                choices.extend(frames.into_iter().take(12).map(|frame| (group, frame)));
+                choices.extend(
+                    frames
+                        .into_iter()
+                        .filter(|frame| shown.insert((frame.width, frame.height, frame.pixels)))
+                        .map(|frame| (group, frame)),
+                );
             }
         }
-        choices.truncate(48);
+        choices.sort_by_key(|(g, f)| (g.preferred_frame != f.id, std::cmp::Reverse(f.width)));
         choices
     }
 

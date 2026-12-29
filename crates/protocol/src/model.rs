@@ -1348,6 +1348,19 @@ pub struct GamePreview {
     pub art: Artwork,
 }
 
+/// Importer-only presentation. Never creates a session notification or grants an action.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ExeFeedback {
+    Available(u64),
+    Limit {
+        id: u64,
+        title: String,
+        message: String,
+        automatic: bool,
+        request: u64,
+    },
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     /// Stable across updates. Revision changes on every new authorization.
@@ -1392,6 +1405,8 @@ pub struct Page {
     /// Only the import editor has a source rail, candidate actions and an artwork grid.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub metadata_editor: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_feedback: Option<Box<ExeFeedback>>,
     pub step: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<ImportHeader>,

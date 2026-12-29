@@ -1,8 +1,9 @@
 use super::*;
 use wdeck_metadata::{IconFrame, IconGroup, ImageKind};
 
-pub(crate) fn pe_key(g: &IconGroup, f: &IconFrame) -> String {
-    format!("exe|{}|{}|{}", g.id, g.language, f.id)
+pub(crate) fn pe_key(_g: &IconGroup, f: &IconFrame) -> String {
+    let pixels = sha2::digest::Output::<sha2::Sha256>::from(f.pixels);
+    format!("exe|{}x{}|{pixels:x}", f.width, f.height)
 }
 
 pub(super) fn resolution(t: &Task, path: &str, fallback: (u32, u32)) -> String {
@@ -152,16 +153,30 @@ pub(super) fn gallery(page: &mut Page, t: &Task, busy: bool) {
             ));
         }
     }
-    if tiles.is_empty() {
-        page.note = if t.can_inspect_pe() || t.runner.platform().is_some() {
+    if tiles.is_empty() && !t.can_inspect_pe() {
+        page.note = if t.runner.platform().is_some() {
             t.entry_status().into()
         } else {
             "可添加本地图片，或先在资料搜索中选定作品。".into()
         };
     }
     page.fields.extend(tiles);
-    if t.can_inspect_pe() && t.pe.is_none() && !matches!(t.probe, entry::Probe::Reading(_)) {
-        page.push(action("inspect-pe", "重新读取 EXE 图标").off(busy));
+    if t.can_inspect_pe() {
+        if t.pe
+            .as_ref()
+            .is_none_or(|pe| pe.evidence.icon_groups.is_empty())
+        {
+            page.note = t.entry_status().into();
+        }
+        if matches!(
+            page.exe_feedback.as_deref(),
+            Some(wdeck_protocol::ExeFeedback::Limit { .. })
+        ) {
+            page.push(action("exe-limit", "查看 EXE 图标读取限制"));
+        }
+        if t.retry_icon() {
+            page.push(action("inspect-pe", "重新读取 EXE 图标").off(busy));
+        }
     }
     for w in gallery_sources(t) {
         let p = w.provider();

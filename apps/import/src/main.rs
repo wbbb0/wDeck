@@ -1,3 +1,4 @@
+mod icons;
 use std::collections::HashMap;
 use wdeck_protocol::*;
 use wdeck_ui::{
@@ -16,6 +17,7 @@ struct Wizard {
     suspended: Option<ImportContext>,
     page: Option<Page>,
     source_scope: SourceScope,
+    icons: icons::Feedback,
 }
 impl Wizard {
     fn retire_browser(&mut self, c: &mut Context) {
@@ -44,6 +46,7 @@ impl Importer {
         if task == self.task {
             return;
         }
+        c.w.invoke_expire_message();
         let mut previous = std::mem::take(&mut self.current);
         let old = std::mem::replace(&mut self.task, task);
         if old.starts_with("import:")
@@ -239,6 +242,9 @@ impl Wizard {
         }
     }
     fn render(&mut self, c: &mut Context) {
+        if self.suspended.is_none() && self.browser.is_none() {
+            self.icons.render(c);
+        }
         if let Some(b) = self.browser.as_mut().filter(|_| self.suspended.is_none()) {
             b.render(c);
         } else {

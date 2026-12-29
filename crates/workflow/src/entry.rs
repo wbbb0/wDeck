@@ -1,5 +1,5 @@
-//! Startup file choices can be discovered early. Inspection uses the worker's
-//! completed outputs or sealed manifest.
+//! Prefer completed outputs or a sealed manifest. For a selected EXE only,
+//! a revocable read of the original may run while preparation is queued.
 //! Local inspection shares the isolated metadata worker, without taking the
 //! user's search slot. One background inspection is sufficient for all drafts.
 use super::*;
@@ -72,8 +72,17 @@ impl Task {
     }
 
     pub(crate) fn reset_probe(&mut self) {
+        self.icons.leave(self.entry.as_deref(), self.pe.take());
+        if self
+            .pending_meta
+            .as_ref()
+            .and_then(|p| p.artwork.as_ref())
+            .is_some_and(|a| matches!(a.source, ImageSource::PeIcon { .. }))
+        {
+            self.pending_meta = None;
+            self.editor.loading = None;
+        }
         self.probe = Probe::Idle;
-        self.pe = None;
         self.editor.images.retain(|id, _| !id.starts_with("exe|"));
         self.editor.failed.retain(|id| !id.starts_with("exe|"));
         if let Some(old) = self.nup.take() {
@@ -200,12 +209,32 @@ impl Task {
         self.nup = Some(evidence);
     }
 
+    pub(crate) fn check_icon_size(&mut self) {
+        if self.remote.is_some()
+            && self.mode == ImportMode::Copy
+            && self.editing_during_prepare()
+            && self.copied_entry().is_none()
+            && self.probe == Probe::Idle
+        {
+            self.icons.check_size(self.entry.as_ref().unwrap());
+        }
+    }
+
     pub(crate) fn entry_status(&self) -> &'static str {
         match self.probe {
             Probe::Reading(_) => "正在读取启动文件",
             Probe::Failed(why) => why,
             Probe::Ready if self.nup.is_some() => "已核对 NUP 本体",
+            Probe::Ready
+                if self
+                    .pe
+                    .as_ref()
+                    .is_some_and(|pe| pe.evidence.icon_groups.is_empty()) =>
+            {
+                "未找到程序图标"
+            }
             Probe::Ready => "已读取 EXE 资料",
+            _ if self.icons.waiting.is_some() => self.icons.waiting.unwrap(),
             _ if self.editing_during_prepare() && self.copied_entry().is_none() => {
                 match self.mode {
                     ImportMode::Reference => "等待启动文件索引并核验",
@@ -220,49 +249,84 @@ impl Task {
 }
 
 impl Workflow {
+    fn next_input(&self, key: &str, task: &Task) -> Option<(String, EntrySource, bool)> {
+        if !task.in_editor() || task.editor.frozen || matches!(task.probe, Probe::Reading(_)) {
+            return None;
+        }
+        let package = task.new_import() && task.runner.platform().is_some();
+        if !package && self.local_backend.is_none() {
+            return None;
+        }
+        let complete = EntrySource::for_entry(task, package);
+        let rebind = complete.is_some() && task.icons.early.is_some();
+        if task.probe != Probe::Idle && (!rebind || task.icons.terminal) {
+            return None;
+        }
+        let source = if let Some(source) = complete {
+            source
+        } else {
+            if package || task.icons.waiting.is_some() {
+                return None;
+            }
+            EntrySource::Early(self.early_icon(key)?)
+        };
+        Some((key.to_owned(), source, package))
+    }
+
     pub(super) fn inspect_next(&mut self) {
+        for active in self.active.iter().chain(self.network.active.iter()) {
+            let selected = self
+                .tasks
+                .get(&active.key)
+                .and_then(|task| task.entry.as_deref());
+            active.preferred.select(selected);
+        }
         if self.inspection.is_some() {
             return;
         }
-        for (key, task) in &mut self.tasks {
-            if task.probe != Probe::Idle
-                || !task.in_editor()
-                || task.editor.frozen
-                || task.pe.is_some()
-            {
-                continue;
+        let first = self.foreground_import.as_deref();
+        let Some((key, source, package)) = first
+            .and_then(|key| self.next_input(key, self.tasks.get(key)?))
+            .or_else(|| {
+                self.tasks
+                    .iter()
+                    .find_map(|(key, task)| self.next_input(key, task))
+            })
+        else {
+            return;
+        };
+        let task = self.tasks.get_mut(&key).unwrap();
+        let Some(backend) = self.local_backend.clone() else {
+            if package {
+                task.probe = Probe::Failed("缺少隔离读取组件，无法核验 NUP");
             }
-            let package = task.new_import() && task.runner.platform().is_some();
-            let Some(source) = EntrySource::for_entry(task, package) else {
-                continue;
-            };
-            let Some(backend) = self.local_backend.clone() else {
-                if package {
-                    task.probe = Probe::Failed("缺少隔离读取组件，无法核验 NUP");
-                }
-                continue;
-            };
-            let action = if package {
-                Action::Nup(source, task.cache_path().ok())
+            return;
+        };
+        let action = if package {
+            Action::Nup(source, task.cache_path().ok())
+        } else {
+            if let EntrySource::Early(early) = &source {
+                task.icons.early = Some(early.clone());
             } else {
-                Action::Pe(source)
-            };
-            self.token = self.token.saturating_add(1);
-            let token = self.token;
-            task.bump();
-            if worker::dispatch_metadata(
-                self.send.clone(),
-                key.clone(),
-                token,
-                action,
-                Some(backend),
-            )
-            .is_ok()
-            {
-                self.inspection = Some(token);
-                task.probe = Probe::Reading(token);
-                break;
+                task.icons.rebind = task.icons.early.is_some();
+                task.icons.followup = task.icons.waiting.take().is_some();
+                task.icons.limit = None;
             }
+            let cancel = Cancellation::default();
+            task.icons.cancel = Some(cancel.clone());
+            let previous = task
+                .pe
+                .clone()
+                .or_else(|| task.icons.previous(task.entry.as_deref()));
+            Action::Pe(source, previous, cancel)
+        };
+        self.token = self.token.saturating_add(1);
+        let token = self.token;
+        task.bump();
+        if worker::dispatch_metadata(self.send.clone(), key, token, action, Some(backend)).is_ok() {
+            self.inspection = Some(token);
+            task.probe = Probe::Reading(token);
+        } else {
             task.probe = Probe::Failed("无法启动本地资料读取");
         }
     }
@@ -275,9 +339,37 @@ impl Workflow {
         else {
             return;
         };
+        if task.editor.frozen
+            || !task.in_editor()
+            || task
+                .icons
+                .early
+                .as_ref()
+                .is_some_and(|input| !input.current())
+        {
+            task.probe = Probe::Idle;
+            task.icons.retire();
+            return;
+        }
+        task.icons.cancel = None;
+        if task.icons.rebind {
+            task.icons.early = None;
+            task.icons.rebind = false;
+        }
         task.probe = Probe::Ready;
         match result {
-            Ok(Metadata::Pe(pe)) if task.runner == Runner::Proton => task.pe = Some(pe),
+            Ok(Metadata::Pe(pe)) if task.can_inspect_pe() => {
+                let new_choice = task.icons.remember(&pe.evidence);
+                if task.icons.followup
+                    && new_choice
+                    && !task.in_gallery()
+                    && self.foreground_import.as_deref() == Some(key)
+                {
+                    task.icons.notice = token;
+                }
+                task.icons.followup = false;
+                task.pe = Some(pe);
+            }
             Ok(Metadata::Nup(evidence)) if task.runner.platform().is_some() => {
                 task.accept_package(evidence)
             }
@@ -286,14 +378,41 @@ impl Workflow {
                     .as_ref()
                     .err()
                     .and_then(|e| e.downcast_ref::<MetadataError>());
-                task.probe = Probe::Failed(match error {
-                    Some(MetadataError::MissingNupBase) => "只有更新或附加内容，请选择游戏本体",
-                    Some(MetadataError::InvalidNup) => "NUP 容器无效或格式不受支持",
-                    _ if task.runner.platform().is_some() => {
-                        "无法核验游戏本体，请重试或更换启动文件"
-                    }
-                    _ => "无法读取 EXE 资料",
-                });
+                task.pe = None;
+                if let Some(MetadataError::PeLimit(limit)) = error {
+                    task.icons.limit = Some(icons::Limit::Pe(*limit));
+                    task.icons.terminal = true;
+                    task.probe = Probe::Failed("EXE 超出解析上限");
+                } else if task.icons.early.is_some()
+                    && !matches!(error, Some(MetadataError::InvalidPe))
+                {
+                    let reason = match other
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<icons::Wait>())
+                    {
+                        Some(icons::Wait::Limit(size, limit)) => {
+                            task.icons.limit = Some(icons::Limit::Network(*size, *limit));
+                            "超出网络预读上限，等待下载完成"
+                        }
+                        Some(icons::Wait::Timeout) => "预读超时，等待下载完成",
+                        Some(icons::Wait::Unknown) => "文件大小未知，等待下载完成",
+                        _ => "暂时无法读取，等待正式文件",
+                    };
+                    task.icons.waiting = Some(reason);
+                    task.probe = Probe::Idle;
+                } else {
+                    task.icons.terminal = matches!(error, Some(MetadataError::InvalidPe));
+                    task.probe = Probe::Failed(match error {
+                        Some(MetadataError::InvalidPe) => "无法读取该程序的 Windows 资源",
+                        Some(MetadataError::MissingNupBase) => "只有更新或附加内容，请选择游戏本体",
+                        Some(MetadataError::InvalidNup) => "NUP 容器无效或格式不受支持",
+                        _ if task.runner.platform().is_some() => {
+                            "无法核验游戏本体，请重试或更换启动文件"
+                        }
+                        _ => "无法读取 EXE 资料",
+                    });
+                }
             }
         }
         task.bump();

@@ -48,6 +48,7 @@ pub(super) struct Active {
     pub cancel: Cancellation,
     pub epoch: u64,
     pub staging_pass: Option<u8>,
+    pub preferred: crate::icons::Preferred,
 }
 
 impl Active {
@@ -69,6 +70,7 @@ impl Active {
             cancel: Cancellation::default(),
             epoch,
             staging_pass,
+            preferred: Default::default(),
         }
     }
     pub fn live(&self, key: &str, epoch: u64) -> bool {
@@ -104,12 +106,14 @@ pub(crate) enum Action {
     Releases(String, u16),
     Local(Slot, PathBuf, PathBuf),
     Vndb(Slot, ImageCandidate, bool, PathBuf),
-    Pe(EntrySource),
+    Pe(EntrySource, Option<PeInspection>, Cancellation),
     Nup(EntrySource, Option<PathBuf>),
     Icon(EntrySource, Stamp, String, u16, u16, PathBuf),
 }
 
+#[derive(Clone)]
 pub(crate) enum EntrySource {
+    Early(Arc<crate::icons::Early>),
     Copied(Arc<storage::EntryPreview>),
     Prepared(Arc<Job>, PathBuf),
     Installed {
@@ -121,6 +125,11 @@ pub(crate) enum EntrySource {
 
 impl EntrySource {
     pub fn for_task(task: &Task) -> Option<Self> {
+        if task.can_inspect_pe() && task.pe.is_some() {
+            if let Some(early) = &task.icons.early {
+                return early.current().then(|| Self::Early(early.clone()));
+            }
+        }
         Self::for_entry(task, false)
     }
 
@@ -143,6 +152,7 @@ impl EntrySource {
 
     fn open(&self) -> Result<File> {
         match self {
+            Self::Early(early) => return early.open(),
             Self::Copied(entry) => entry.open(),
             Self::Installed {
                 root,
@@ -170,7 +180,7 @@ impl EntrySource {
         let check = file.try_clone()?;
         let response = local_worker::read(backend, file, kind, cache)?;
         ensure!(
-            Stamp::of(&check.metadata()?) == stamp,
+            Stamp::of(&check.metadata()?) == stamp && Stamp::of(&self.open()?.metadata()?) == stamp,
             MetadataError::LocalFileUnavailable
         );
         Ok((response, stamp))
@@ -218,9 +228,10 @@ pub(crate) fn dispatch(
         storage::MoveRoots,
         Option<crate::network::Download>,
         Option<ProtectionProbe>,
+        crate::icons::Preferred,
     ),
 ) {
-    let (move_roots, mut download, probe) = sources;
+    let (move_roots, mut download, probe, preferred) = sources;
     std::thread::spawn(move || {
         let protected = if let Some(read) = probe.filter(|_| {
             matches!(
@@ -346,10 +357,14 @@ pub(crate) fn dispatch(
                         options.on_entry_reset = Some(Arc::new(move || reset(None)));
                     }
                     let count = std::sync::atomic::AtomicUsize::new(0);
+                    let selected = preferred.clone();
+                    let reserved = std::sync::atomic::AtomicBool::new(false);
                     options.on_entry = Some(Arc::new(move |entry| {
                         // Bound queued handles across all attempts, including cached passwords.
                         if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                             < storage::ENTRY_PREVIEW_LIMIT
+                            || selected.selected(&entry.candidate.path)
+                                && !reserved.swap(true, std::sync::atomic::Ordering::Relaxed)
                         {
                             emit(Some(Arc::new(entry)));
                         }
@@ -371,6 +386,7 @@ pub(crate) fn dispatch(
                                     &cancel,
                                     &protected,
                                     &mut report_entry,
+                                    &preferred,
                                 )
                             } else if job.plan.mode == storage::ImportMode::Move {
                                 storage::prepare_move(
@@ -580,13 +596,33 @@ fn metadata(action: Action, backend: Option<&LocalBackend>) -> Result<Metadata> 
                 _ => return Err(anyhow!("unexpected local metadata response")),
             }
         }
-        Action::Pe(source) => {
-            let (response, stamp) = source.read(backend, ReadKind::Pe, None, None)?;
-            match response {
-                WorkerResponse::Pe { evidence } => Metadata::Pe(PeInspection { evidence, stamp }),
-                WorkerResponse::Error { error } => return Err(error.into()),
-                _ => return Err(anyhow!("unexpected local metadata response")),
-            }
+        Action::Pe(source, previous, cancel) => {
+            cancel.check()?;
+            let file = source.open()?;
+            cancel.check()?;
+            let stamp = Stamp::of(&file.metadata()?);
+            let evidence =
+                if let Some(old) = previous.filter(|old| old.evidence.matches_file(&file)) {
+                    old.evidence
+                } else {
+                    match local_worker::read_cancellable(
+                        backend,
+                        file.try_clone()?,
+                        ReadKind::Pe,
+                        None,
+                        Some(&cancel),
+                    )? {
+                        WorkerResponse::Pe { evidence } => Arc::new(evidence),
+                        WorkerResponse::Error { error } => return Err(error.into()),
+                        _ => return Err(anyhow!("unexpected local metadata response")),
+                    }
+                };
+            ensure!(
+                Stamp::of(&file.metadata()?) == stamp
+                    && Stamp::of(&source.open()?.metadata()?) == stamp,
+                MetadataError::LocalFileUnavailable
+            );
+            Metadata::Pe(PeInspection { evidence, stamp })
         }
         Action::Icon(source, stamp, group, language, frame, cache) => image(
             Slot::Icon,

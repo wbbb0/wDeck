@@ -214,6 +214,9 @@ impl Home {
     ) {
         self.apps = apps;
         self.blurred_apps = blurred_apps;
+        self.sync_application_tiles(c);
+    }
+    fn sync_application_tiles(&mut self, c: &mut Context) {
         if self.applications() && self.tab == 0 {
             c.cancel_scroll(Surface::Applications);
             // A tile can move away and back between press and release.
@@ -582,7 +585,7 @@ impl Home {
                     if self.all {
                         c.send(Command::Refresh);
                     }
-                    self.applications();
+                    self.sync_application_tiles(c);
                 }
                 Nav::X if self.tab == 3 => c.send(Command::Open(Route::Power)),
                 _ => {

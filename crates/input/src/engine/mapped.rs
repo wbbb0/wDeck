@@ -94,7 +94,7 @@ impl Runtime {
     }
 }
 
-fn modifier_sample(event: &PhysicalEvent, modifier: Button) -> Option<DeviceSample> {
+pub(crate) fn modifier_sample(event: &PhysicalEvent, modifier: Button) -> Option<DeviceSample> {
     let (_, sample) = event.sample()?;
     let button = match sample {
         DeviceSample::Button { button, .. } => button,

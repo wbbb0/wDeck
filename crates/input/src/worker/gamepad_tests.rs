@@ -25,7 +25,7 @@ impl NativeLease {
 }
 
 impl Backend for NativeLease {
-    fn poll(&mut self, _: Instant, batch: &mut Batch) {
+    fn poll(&mut self, _: Instant, _: Option<Button>, batch: &mut Batch) {
         if let Ok(events) = self.physical.try_recv() {
             batch.extend(events.into_iter().map(Ok));
         }

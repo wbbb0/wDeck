@@ -642,28 +642,48 @@ fn resynchronize(
 
 fn unordered_conflict(
     pending: &[(SystemTime, bool, PhysicalEvent)],
+    modifier: Option<Button>,
+    native: bool,
     peer_idle: impl Fn(bool) -> bool,
 ) -> bool {
-    let Some((_, xbox, _)) = pending.iter().find(|(_, _, event)| {
-        matches!(
-            event.sample(),
-            Some((
-                _,
-                DeviceSample::Button {
-                    button: Button::Up | Button::BackLeft,
-                    ..
-                }
-            ))
-        )
-    }) else {
+    let Some(modifier) = modifier else {
         return false;
     };
-    // Only a button edge on the other node can change the chord. Complete
-    // analog-only reports must not interrupt a held direction. Still require
-    // a drained peer after both reads, since a partial report may hide a key.
-    pending.iter().any(|(_, node, event)| {
-        node != xbox && matches!(event.sample(), Some((_, DeviceSample::Button { .. })))
-    }) || !peer_idle(!xbox)
+    // Only native passthrough guarantees that the modifier cannot change
+    // analog output. Custom layouts can bind even a stick or trigger to Fn.
+    let layer_input = |event: &PhysicalEvent| {
+        if native {
+            matches!(
+                event.sample(),
+                Some((
+                    _,
+                    DeviceSample::Button {
+                        button: SystemKeys::KEYBOARD,
+                        ..
+                    }
+                ))
+            )
+        } else {
+            event.sample().is_some()
+        }
+    };
+    if let Some((_, xbox, _)) = pending
+        .iter()
+        .find(|(_, _, event)| engine::modifier_sample(event, modifier).is_some())
+    {
+        return !peer_idle(!xbox)
+            || pending
+                .iter()
+                .any(|(_, node, event)| node != xbox && layer_input(event));
+    }
+    // An unread peer can still supply a modifier edge. Check once per source,
+    // never once per report on a busy stick.
+    [true, false].into_iter().any(|node| {
+        pending
+            .iter()
+            .any(|(_, xbox, event)| *xbox == node && layer_input(event))
+            && !peer_idle(!node)
+    })
 }
 
 fn queue_empty(fd: std::os::fd::BorrowedFd<'_>) -> bool {
@@ -977,7 +997,13 @@ impl Devices {
         true
     }
 
-    pub fn poll(&mut self, now: Instant, native_xbox: Option<u64>, out: &mut worker::Batch) {
+    pub fn poll(
+        &mut self,
+        now: Instant,
+        native_xbox: Option<u64>,
+        modifier: Option<Button>,
+        out: &mut worker::Batch,
+    ) {
         debug_assert!(out.is_empty());
         let mut recovered = Vec::new();
         if self.next_scan.is_none_or(|next| now >= next) {
@@ -1199,15 +1225,20 @@ impl Devices {
             return;
         }
         if !paired_clock && !lost && !overrun {
-            overrun = unordered_conflict(&self.order.pending, |xbox| {
-                let kind = if xbox { "xb360" } else { "keyboard" };
-                self.opened.values().any(|device| {
-                    managed_kind(&self.selectors[device.selector]) == Some(kind)
-                        && device.frame.is_empty()
-                        && !device.frame_retired
-                        && queue_empty(device.raw.as_fd())
-                })
-            });
+            overrun = unordered_conflict(
+                &self.order.pending,
+                modifier,
+                native_xbox.is_some(),
+                |xbox| {
+                    let kind = if xbox { "xb360" } else { "keyboard" };
+                    self.opened.values().any(|device| {
+                        managed_kind(&self.selectors[device.selector]) == Some(kind)
+                            && device.frame.is_empty()
+                            && !device.frame_retired
+                            && queue_empty(device.raw.as_fd())
+                    })
+                },
+            );
         }
         if overrun && !lost {
             // An ambiguous pair needs both snapshots. Even an all-up keyboard
@@ -1482,6 +1513,8 @@ pub(super) fn default_axis(axis: Axis) -> u16 {
 mod filter_tests {
     use super::*;
 
+    const MODIFIER: Option<Button> = Some(Button::BackLeft);
+
     #[test]
     fn unordered_isolated_edges_do_not_retire_the_pair() {
         for (xbox, button) in [(true, Button::Up), (false, Button::BackLeft)] {
@@ -1496,16 +1529,16 @@ mod filter_tests {
                     },
                 )];
                 assert!(
-                    !unordered_conflict(&events, |peer| peer != xbox),
+                    !unordered_conflict(&events, MODIFIER, true, |peer| peer != xbox),
                     "{button:?} {pressed}"
                 );
-                assert!(unordered_conflict(&events, |_| false));
+                assert!(unordered_conflict(&events, MODIFIER, true, |_| false));
             }
         }
     }
 
     #[test]
-    fn a_complete_stick_report_does_not_make_a_separate_fn_edge_ambiguous() {
+    fn only_native_can_keep_fn_across_an_unclocked_stick_report() {
         let mut reports = [
             (
                 SystemTime::UNIX_EPOCH,
@@ -1528,10 +1561,43 @@ mod filter_tests {
             ),
         ];
         for _ in 0..2 {
-            assert!(!unordered_conflict(&reports, |xbox| xbox));
-            assert!(unordered_conflict(&reports, |_| false));
+            assert!(unordered_conflict(&reports, MODIFIER, false, |xbox| xbox));
+            assert!(!unordered_conflict(&reports, MODIFIER, true, |xbox| xbox));
+            assert!(unordered_conflict(&reports, MODIFIER, true, |_| false));
+            assert!(!unordered_conflict(&reports, None, false, |_| false));
             reports.reverse();
         }
+    }
+
+    #[test]
+    fn unclocked_layout_must_honor_a_trigger_modifier_and_extra_override() {
+        let reports = [
+            (
+                SystemTime::UNIX_EPOCH,
+                false,
+                PhysicalEvent::Button {
+                    device: 1,
+                    button: Button::Extra,
+                    pressed: true,
+                },
+            ),
+            (
+                SystemTime::UNIX_EPOCH,
+                true,
+                PhysicalEvent::Axis {
+                    device: 2,
+                    axis: Axis::RightTrigger,
+                    raw: 200,
+                    normalized: 0.78,
+                },
+            ),
+        ];
+        for modifier in [Button::Extra, Button::RightTrigger] {
+            assert!(unordered_conflict(&reports, Some(modifier), false, |_| {
+                true
+            }));
+        }
+        assert!(!unordered_conflict(&reports, MODIFIER, false, |_| true));
     }
 
     #[test]
@@ -1552,14 +1618,19 @@ mod filter_tests {
         };
         let mut reports = [key(true, Button::Up), key(false, Button::BackLeft)];
         for _ in 0..2 {
-            assert!(unordered_conflict(&reports, idle));
-            assert!(!unordered_conflict(&reports[..1], idle));
+            assert!(unordered_conflict(&reports, MODIFIER, true, idle));
+            assert!(!unordered_conflict(&reports[..1], MODIFIER, true, idle));
             reports.reverse();
         }
         writer.write_all(&[1]).unwrap();
-        assert!(unordered_conflict(&reports[..1], idle));
-        assert!(unordered_conflict(&reports[1..], idle));
-        assert!(!unordered_conflict(&[key(true, Button::South)], idle));
+        assert!(unordered_conflict(&reports[..1], MODIFIER, true, idle));
+        assert!(unordered_conflict(&reports[1..], MODIFIER, true, idle));
+        assert!(!unordered_conflict(
+            &[key(true, Button::South)],
+            MODIFIER,
+            true,
+            idle
+        ));
         drop(writer);
         assert!(!idle(false));
     }
@@ -1581,7 +1652,7 @@ mod filter_tests {
                     normalized: raw as f32 / 32767.,
                 },
             ));
-            devices.poll(now, None, &mut out);
+            devices.poll(now, None, None, &mut out);
             assert!(
                 matches!(out.as_slice(),[Ok(PhysicalEvent::Axis {raw:value,..})] if *value == raw)
             );

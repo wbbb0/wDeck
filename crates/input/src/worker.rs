@@ -176,7 +176,7 @@ pub(crate) trait Backend: Send + 'static {
     fn retire_reports(&mut self) {}
     fn idle_tracking(&mut self, _enabled: bool) {}
     /// Append to an empty worker-owned batch. Partial reports stay in the backend.
-    fn poll(&mut self, now: Instant, batch: &mut Batch);
+    fn poll(&mut self, now: Instant, modifier: Option<Button>, batch: &mut Batch);
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss>;
     fn output(&mut self, event: OutputEvent) -> Result<(), OutputLoss>;
     fn keyboard_output(&mut self, key: Key, pressed: bool) -> Result<(), OutputLoss> {
@@ -227,7 +227,7 @@ struct FakeBackend {
 }
 
 impl Backend for FakeBackend {
-    fn poll(&mut self, _: Instant, batch: &mut Batch) {
+    fn poll(&mut self, _: Instant, _: Option<Button>, batch: &mut Batch) {
         batch.extend(self.physical.try_iter().take(512).map(Ok));
     }
     fn prepare(&mut self, _: Target, _: OutputMode) -> Result<(), OutputLoss> {
@@ -298,7 +298,7 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                 }
                 backend.begin_output_batch();
                 let read_started = Instant::now();
-                backend.poll(read_started, &mut batch);
+                backend.poll(read_started, engine.modifier(), &mut batch);
                 // A device edge can arrive during poll. Validate against the
                 // end of this read, never against the preceding wakeup.
                 let now = Instant::now();
@@ -1468,7 +1468,7 @@ mod fault_tests {
             fn seat_revoked(&mut self, _: Instant) -> bool {
                 std::mem::take(&mut self.revoke)
             }
-            fn poll(&mut self, _: Instant, batch: &mut Batch) {
+            fn poll(&mut self, _: Instant, _: Option<Button>, batch: &mut Batch) {
                 assert!(batch.is_empty());
                 self.round += 1;
                 match self.round {
@@ -1683,7 +1683,7 @@ mod fault_tests {
     }
 
     impl Backend for FailingOutput {
-        fn poll(&mut self, _: Instant, _: &mut Batch) {}
+        fn poll(&mut self, _: Instant, _: Option<Button>, _: &mut Batch) {}
 
         fn seat_authorized(&self) -> bool {
             !self.seat_blocked

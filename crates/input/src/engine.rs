@@ -4,6 +4,7 @@ mod routing;
 use self::routing::Routing;
 
 use crate::{bottom::BottomGate, *};
+pub(crate) use mapped::modifier_sample;
 use mapped::Action as BindingAction;
 use std::{
     collections::BTreeMap,
@@ -1627,7 +1628,7 @@ impl Engine {
         }
     }
 
-    fn modifier(&self) -> Option<Button> {
+    pub(crate) fn modifier(&self) -> Option<Button> {
         if matches!(self.target, Target::Ui { .. }) {
             Some(SystemKeys::UI_MODIFIER)
         } else if self.native() && !self.keyboard_shortcut(Button::Up, true) {

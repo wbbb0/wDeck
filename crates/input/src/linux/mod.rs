@@ -318,7 +318,7 @@ impl Backend for LinuxBackend {
         }
         self.activity = enabled.then(|| activity::Monitor::start(self.wake.clone()));
     }
-    fn poll(&mut self, now: Instant, batch: &mut Batch) {
+    fn poll(&mut self, now: Instant, modifier: Option<Button>, batch: &mut Batch) {
         if !self.authorized() {
             return;
         }
@@ -331,7 +331,7 @@ impl Backend for LinuxBackend {
             .as_ref()
             .filter(|route| route.mapped.is_none())
             .map(|route| route.source.xbox);
-        self.devices.poll(now, native_xbox, batch);
+        self.devices.poll(now, native_xbox, modifier, batch);
         if let Some(activity) = &self.activity {
             batch.extend(activity.events.try_iter().map(Ok));
         }

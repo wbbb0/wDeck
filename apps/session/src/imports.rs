@@ -9,6 +9,10 @@ struct View {
     open: bool,
     hidden: bool,
     picking: bool,
+    origin: Option<String>,
+    // The request belongs to this attachment only. A fresh attachment
+    // (including a client reconnect) cannot inherit a pending close.
+    submitting: bool,
 }
 
 #[derive(Default)]
@@ -59,6 +63,8 @@ impl Views {
                         open: false,
                         hidden: false,
                         picking,
+                        origin: None,
+                        submitting: false,
                     },
                 );
             }
@@ -85,11 +91,32 @@ impl Views {
         for view in self.tasks.values_mut() {
             view.open = false;
             view.picking = false;
+            view.submitting = false;
+            view.origin = None;
         }
     }
 
-    pub(super) fn hidden(&self, key: &str) -> bool {
-        self.tasks.get(key).is_some_and(|view| view.hidden)
+    fn hidden(&self, key: &str, in_library: bool) -> bool {
+        self.tasks
+            .get(key)
+            .is_some_and(|view| view.hidden || (in_library && !view.open))
+    }
+
+    pub(super) fn origin(&self, key: &str) -> Option<&str> {
+        self.tasks.get(key)?.origin.as_deref()
+    }
+
+    pub(super) fn mark_submission(&mut self, key: &str) {
+        if let Some(view) = self.tasks.get_mut(key) {
+            view.submitting = view.open;
+        }
+    }
+
+    fn take_submission(&mut self, key: &str, synchronous: bool) -> bool {
+        self.tasks.get_mut(key).is_some_and(|view| {
+            let owns = std::mem::take(&mut view.submitting);
+            view.open && (synchronous || owns)
+        })
     }
 
     pub(super) fn restore_unlinked(&mut self, notices: &notices::Notices) -> bool {
@@ -132,6 +159,82 @@ impl Views {
 }
 
 impl Core {
+    // Startup admission follows core activation, network setup and any
+    // outstanding uninstalls, whose directories are not yet stable.
+    pub(crate) fn resume_imports(&mut self) -> Result<()> {
+        let outcomes = self.workflow.resume_submissions(&self.db)?;
+        if !outcomes.is_empty() || self.workflow.busy() {
+            self.import_result(outcomes, false)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn import_hidden(&self, task: &str) -> bool {
+        self.imports
+            .hidden(task, self.monitor.home_imports.contains_key(task))
+    }
+
+    pub(super) fn open_import_view(&mut self, task: &str, details: bool) -> Result<()> {
+        if !self.workflow.has_card(task) {
+            return Ok(());
+        }
+        let origin = self
+            .focus
+            .base()
+            .filter(|base| {
+                self.focus.confirmed
+                    && base.task != task
+                    && !self.import_hidden(&base.task)
+                    && self.switchable_task(&base.task)
+            })
+            .map(|base| base.task.clone());
+        if let (Some(view), Some(origin)) = (self.imports.tasks.get_mut(task), origin) {
+            view.origin = Some(origin);
+        }
+        if details {
+            self.workflow.open_details(task);
+        }
+        self.go(task)
+    }
+
+    pub(super) fn finish_import_request(&mut self, key: &str, synchronous: bool) -> Result<()> {
+        if !self.imports.take_submission(key, synchronous) {
+            return Ok(());
+        }
+        if self.focus.confirmed && self.focus.active().is_some_and(|a| a.task == key) {
+            self.back_from_app(Role::Import)
+        } else {
+            // The user may already be editing a different import.
+            self.detach_import_view(key)
+        }
+    }
+
+    // A retry is quiet. It does not recreate a notification the user cleared.
+    pub(super) fn refresh_import_notice(&mut self, key: &str) -> Result<bool> {
+        if !self.notices.links_to_task(key) {
+            return Ok(false);
+        }
+        let Some(task) = self
+            .workflow
+            .import_tile_task(key)
+            .filter(|t| t.kind == GameTaskKind::Importing)
+        else {
+            return Ok(false);
+        };
+        let Some(toast) = self.notices.push_workflow(Toast {
+            id: key.into(),
+            title: "正在导入".into(),
+            body: task.detail,
+            ..Default::default()
+        }) else {
+            return Ok(false);
+        };
+        if self.overlays.live().is_some_and(|n| n.id == toast.id) {
+            self.hide_toast()?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn restore_unlinked_imports(&mut self) {
         if self.imports.restore_unlinked(&self.notices) {
             self.cards();
@@ -140,6 +243,16 @@ impl Core {
 
     pub(super) fn import_close_action(&self, task: &str) -> Option<TaskClose> {
         let policy = self.workflow.close_policy(task)?;
+        // A submitted task has a persistent library entrance. Closing
+        // its detail window is never confirmation to cancel the job.
+        if self.monitor.home_imports.contains_key(task) {
+            let view = self.imports.tasks.get(task)?;
+            return (view.open && view.policy == policy).then(|| TaskClose::Import {
+                action: ImportClose::CloseView,
+                version: view.version,
+                epoch: self.ui.epoch(Role::Import).unwrap_or_default(),
+            });
+        }
         self.imports.action(
             task,
             policy,
@@ -153,7 +266,12 @@ impl Core {
         for event in self.imports.sync(&self.workflow) {
             let key = match &event {
                 Event::ImportClosed { task } => {
-                    changed |= self.notices.retire_task(task);
+                    // A published job can be hidden while its private
+                    // staging is reclaimed. Keep its one history row for
+                    // the success and any subsequent cleanup issue.
+                    if !self.workflow.submitted(task) {
+                        changed |= self.notices.retire_task(task);
+                    }
                     self.focus.forget(task);
                     self.management.forget_source(task);
                     task
@@ -171,10 +289,11 @@ impl Core {
     // A window-manager close carries no destructive confirmation. Keep an
     // editable draft intact. Discard/cancel is explicit in the switcher.
     pub(super) fn close_import_window(&mut self, task: &str) -> Result<()> {
-        if self
-            .workflow
-            .close_policy(task)
-            .is_some_and(|p| p.action == ImportClose::CloseView)
+        if self.monitor.home_imports.contains_key(task)
+            || self
+                .workflow
+                .close_policy(task)
+                .is_some_and(|p| p.action == ImportClose::CloseView)
         {
             self.close_import(task, ImportClose::CloseView)
         } else {
@@ -182,9 +301,8 @@ impl Core {
         }
     }
 
-    // A root Back has already committed Home. Detach just this projection,
-    // leaving the workflow and any other open views intact. A draft or job
-    // still needs its card unless a live notification can reopen it.
+    // A committed return or background submission detaches only this
+    // projection. Keep a fallback for work without another entrance.
     pub(super) fn detach_import_view(&mut self, task: &str) -> Result<()> {
         let hide = matches!(
             self.import_close_action(task),
@@ -218,16 +336,17 @@ impl Core {
             }
             ImportClose::CloseView => {
                 view.open = false;
+                view.submitting = false;
+                view.origin = None;
                 view.picking = false;
                 self.workflow.dismiss_picker(task);
                 self.local_sources.forget_import(task);
                 self.network.forget_import(task);
                 self.ui
                     .emit(Role::Import, Event::ImportClosed { task: task.into() });
-                if self
-                    .last_scene
-                    .get(&Role::Import)
-                    .is_some_and(|(_, old)| old == task)
+                // The next import may already own the grant while the
+                // outgoing task is still in last_scene until frame commit.
+                if matches!(self.pages.view(Role::Import), Some(pages::View::Import(old)) if old == task)
                 {
                     self.pages.forget_client(Role::Import);
                 }
@@ -283,6 +402,32 @@ mod tests {
     }
 
     #[test]
+    fn only_the_submitting_attachment_can_close_and_the_last_entrance_survives() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let mut w = Workflow::open(&db, "/library".into(), "/art".into())?;
+        let key = add(&mut w, &db)?;
+        let other = add(&mut w, &db)?;
+        let mut views = Views::new(&w);
+        assert!(!views.hidden(&key, false));
+        assert!(views.hidden(&key, true));
+        views.attach(&key);
+        views.attach(&other);
+        assert!(!views.hidden(&key, true));
+        views.mark_submission(&key);
+        assert!(!views.take_submission(&other, false));
+        assert!(views.take_submission(&key, false));
+        assert!(!views.take_submission(&key, false));
+        views.mark_submission(&key);
+        views.disconnected();
+        assert!(views.hidden(&key, true));
+        assert!(!views.hidden(&key, false));
+        views.attach(&key);
+        assert!(!views.take_submission(&key, false));
+        assert!(views.take_submission(&key, true));
+        Ok(())
+    }
+
+    #[test]
     fn hiding_requires_a_live_backlink_and_never_parks_work() -> Result<()> {
         let db = Connection::open_in_memory()?;
         let open = || Workflow::open(&db, "/library".into(), "/art".into());
@@ -320,19 +465,19 @@ mod tests {
             })
         ));
         views.tasks.get_mut(&key).unwrap().hidden = true;
-        assert!(views.hidden(&key) && done.has_card(&key));
+        assert!(views.hidden(&key, false) && done.has_card(&key));
         assert!(!views.restore_unlinked(&notices));
         assert_eq!(notices.task(&notice.id), Some(key.clone()));
         views.attach(&key);
-        assert!(!views.hidden(&key));
+        assert!(!views.hidden(&key, false));
         views.tasks.get_mut(&key).unwrap().hidden = true;
         notices.retire_task(&key);
         assert!(views.restore_unlinked(&notices));
-        assert!(!views.hidden(&key));
+        assert!(!views.hidden(&key, false));
         views.tasks.get_mut(&key).unwrap().hidden = true;
         let review = phase("Review")?;
         assert!(views.sync(&review).is_empty());
-        assert!(!views.hidden(&key));
+        assert!(!views.hidden(&key, false));
         assert!(views.action(&key, policy, 1, true).is_none());
         assert!(review.has_card(&key));
         Ok(())

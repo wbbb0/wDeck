@@ -401,7 +401,7 @@ impl Core {
             Command::Switch { id } if r == Role::Switcher => {
                 if let Some(target) = self.updater.work_target(&id) {
                     self.open_updates(target)?;
-                } else if self.switchable_task(&id) && !self.imports.hidden(&id) {
+                } else if self.switchable_task(&id) && !self.import_hidden(&id) {
                     self.depart(&id, 0)?;
                 } else {
                     self.cards();

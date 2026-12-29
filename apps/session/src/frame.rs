@@ -486,8 +486,10 @@ mod tests {
     ) -> impl Fn(&mut Core, bool) -> Result<Option<(Role, u64, Request)>> {
         move |core, hold| {
             let timeout = crossbeam_channel::after(Duration::from_secs(15));
+            let exits = core.ui.exits.clone();
             while !core.focus.confirmed {
                 crossbeam_channel::select! {
+                    recv(exits) -> exit => core.client_reaped(exit?)?,
                     recv(timeout) -> _ => anyhow::bail!("no frame at {:?}", core.focus.phase),
                     recv(requests) -> event => match event? {
                         clients::Update::Request(r, epoch, msg) => {
@@ -496,6 +498,9 @@ mod tests {
                             }
                             core.request(r, epoch, msg)?;
                         }
+                        // A deliberately retired importer can report its old
+                        // disconnect after the user already reopened the tile.
+                        clients::Update::Lost(r, e) if core.ui.epoch(r) != Some(e) => {}
                         clients::Update::Lost(r, _) => anyhow::bail!("lost client {r:?}"),
                     },
                     recv(signals) -> event => match event? {
@@ -564,6 +569,139 @@ mod tests {
                 assert!(core.known_task(&task), "draft must remain accessible");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home and Import"]
+    fn frame_actor_submission_returns_to_home_and_reopens_only_the_current_job() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+        let dir = tempfile::tempdir()?;
+        let (tx, signals) = crossbeam_channel::unbounded();
+        let (updates, requests) = crossbeam_channel::unbounded();
+        let mut core = Core::create(pages::fixture_paths(dir.path())?, false, tx, updates)?;
+        core.theme.reduced = true;
+        let pump = frame_pump(signals, requests);
+        pump(&mut core, false)?;
+        let source = dir.path().join("Synthetic");
+        fs::create_dir(&source)?;
+        fs::write(source.join("game.exe"), b"fixture")?;
+        let out = core.workflow.add_from(
+            &core.db,
+            PickedPath {
+                path: source.clone(),
+                directory: true,
+                entry_hint: None,
+            },
+        )?;
+        core.import_result(out, true)?;
+        pump(&mut core, false)?;
+        let key = core.owner_task().context("missing importer")?;
+        let choose = |core: &mut Core, field: &str, value: &str| -> Result<()> {
+            let page = core.workflow.page(&key).context("missing import page")?;
+            ensure!(
+                page.accepts(page.revision, field, value),
+                "unexpected field {field}"
+            );
+            let out = core.workflow.field(
+                &core.db,
+                &key,
+                page.revision,
+                field,
+                value.into(),
+                db::register_workflow,
+            )?;
+            core.import_reply(&key, field, out)
+        };
+        let drain = |core: &mut Core| -> Result<()> {
+            while core.workflow.busy() {
+                let event = core
+                    .workflow
+                    .events()
+                    .recv_timeout(Duration::from_secs(10))?;
+                let out = core
+                    .workflow
+                    .handle(&core.db, event, db::register_workflow)?;
+                core.import_result(out, false)?;
+            }
+            Ok(())
+        };
+        choose(&mut core, "mode", "1")?;
+        choose(&mut core, "start", "")?;
+        drain(&mut core)?;
+        assert!(core.monitor.home_imports.is_empty());
+        assert!(!core.notices.links_to_task(&key));
+        choose(&mut core, "confirm", "")?;
+        // Hold the worker receipts so the submitted tile is observable even
+        // with a tiny local fixture. Returning must not need a worker result.
+        pump(&mut core, false)?;
+        assert_eq!(core.owner_task().as_deref(), Some("home"));
+        assert!(!core.imports.any_open());
+        assert!(!core.card_list().iter().any(|c| c.id == key));
+        let tile = &core.monitor.home_imports[&key];
+        let id = tile.id.clone();
+        assert_eq!(tile.primary_action(), GameAction::ImportTask);
+        core.game_action(&id, GameAction::ImportTask)?;
+        pump(&mut core, false)?;
+        assert_eq!(core.owner_task().as_deref(), Some(key.as_str()));
+        assert!(matches!(
+            core.import_close_action(&key),
+            Some(TaskClose::Import {
+                action: ImportClose::CloseView,
+                ..
+            })
+        ));
+        core.back(Role::Import)?;
+        pump(&mut core, false)?;
+        assert!(!core.imports.any_open());
+        assert!(core.monitor.home_imports.contains_key(&key));
+
+        // Follow the notification route above a different draft in the
+        // same process. Returning must not revoke that draft's page.
+        let out = core.workflow.add_from(
+            &core.db,
+            PickedPath {
+                path: source.clone(),
+                directory: true,
+                entry_hint: None,
+            },
+        )?;
+        core.import_result(out, true)?;
+        pump(&mut core, false)?;
+        let draft = core.owner_task().context("missing second draft")?;
+        assert_ne!(draft, key);
+        core.visit_task(&key)?;
+        pump(&mut core, false)?;
+        assert_eq!(core.owner_task().as_ref(), Some(&key));
+        core.back(Role::Import)?;
+        pump(&mut core, false)?;
+        assert_eq!(core.owner_task().as_ref(), Some(&draft));
+        assert_eq!(
+            core.pages.view(Role::Import),
+            Some(pages::View::Import(draft.clone()))
+        );
+        core.back(Role::Import)?;
+        pump(&mut core, false)?;
+        assert!(core.workflow.has_card(&draft));
+        assert_eq!(core.owner_task().as_deref(), Some("home"));
+        drain(&mut core)?;
+        assert!(!core.workflow.has_card(&key));
+        assert!(core.monitor.home_imports.is_empty());
+        assert_eq!(core.games.len(), 1);
+        assert_eq!(core.games[0].id(), id);
+        assert_eq!(fs::read(source.join("game.exe"))?, b"fixture");
+        let notices = core.notices.page(false);
+        assert_eq!(
+            notices
+                .fields
+                .iter()
+                .filter(|f| f.detail == "已添加到游戏库")
+                .count(),
+            1
+        );
+        core.game_action(&id, GameAction::ImportTask)?;
+        assert!(core.pending_launch.is_empty() && !core.imports.any_open());
+        assert_eq!(core.owner_task().as_deref(), Some("home"));
         Ok(())
     }
 

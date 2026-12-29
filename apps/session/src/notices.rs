@@ -1065,7 +1065,7 @@ mod tests {
         assert_eq!(page.body, "等待密码");
         assert_eq!(page.fields[0].key, header(&top));
         assert!(!page.fields[1].notice_new);
-        assert_eq!(page.field("notices.task").unwrap().label, "查看导入任务");
+        assert_eq!(page.field("notices.task").unwrap().label, "查看详情");
         assert!(n.page(false).field("notices.task").is_none());
     }
 

@@ -1489,7 +1489,7 @@ impl Core {
     fn previous(&mut self) -> Result<()> {
         let key = self
             .focus
-            .last(|k| self.switchable_task(k) && !self.imports.hidden(k));
+            .last(|k| self.switchable_task(k) && !self.import_hidden(k));
         self.slide_task(&key)
     }
     fn home_tap(&mut self) -> Result<()> {

@@ -441,8 +441,8 @@ impl Core {
         self.leave_app(role, false)
     }
 
-    // A business completion may also resume the caller. Only an explicit root
-    // Back which reaches Home is permission to retire the source instance.
+    // A management instance is retired only on root Back to Home.
+    // An importer projection is also detached on a return to its caller.
     pub(crate) fn back_from_app(&mut self, role: Role) -> Result<()> {
         self.leave_app(role, true)
     }
@@ -460,13 +460,18 @@ impl Core {
             .live
             .get(&active.task)
             .and_then(|item| item.origin.as_deref())
+            .or_else(|| {
+                self.imports
+                    .origin(&active.task)
+                    .filter(|task| !self.import_hidden(task))
+            })
             .filter(|task| self.switchable_task(task))
             .unwrap_or(Role::Home.task())
             .to_owned();
         self.management.returning = Some(Return {
             from: active.task,
             target: target.clone(),
-            close: back && target == Role::Home.task(),
+            close: back && (target == Role::Home.task() || role == Role::Import),
             file_tab: None,
         });
         self.resume_management_source(&target)

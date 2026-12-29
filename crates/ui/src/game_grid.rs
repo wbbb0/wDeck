@@ -169,7 +169,7 @@ fn task_badge(tile: &mut Cover, task: &GameTask) {
         Uploading => "dpad-up",
         Downloading => "dpad-down",
         PendingUpload => "pending",
-        Conflict => "conflict",
+        Conflict | ImportPending => "conflict",
         Failed | ImportFailed => "failure",
         Importing => "package",
     }
@@ -223,6 +223,7 @@ mod tests {
             (Conflict, "conflict", false),
             (Failed, "failure", false),
             (Importing, "package", true),
+            (ImportPending, "conflict", false),
             (ImportFailed, "failure", false),
         ] {
             let mut tile = Cover {

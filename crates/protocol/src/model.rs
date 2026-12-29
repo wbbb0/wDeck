@@ -297,6 +297,7 @@ pub enum GameTaskKind {
     Conflict,
     Failed,
     Importing,
+    ImportPending,
     ImportFailed,
 }
 
@@ -311,7 +312,7 @@ impl GameTask {
     pub fn importing(&self) -> bool {
         matches!(
             self.kind,
-            GameTaskKind::Importing | GameTaskKind::ImportFailed
+            GameTaskKind::Importing | GameTaskKind::ImportPending | GameTaskKind::ImportFailed
         )
     }
 
@@ -402,7 +403,17 @@ impl Game {
             "切回"
         } else {
             match self.primary_action() {
-                crate::GameAction::ImportTask => "查看导入",
+                crate::GameAction::ImportTask => {
+                    if self
+                        .task
+                        .as_ref()
+                        .is_some_and(|t| t.kind == GameTaskKind::Importing)
+                    {
+                        "查看进度"
+                    } else {
+                        "查看详情"
+                    }
+                }
                 crate::GameAction::Details => "安装管理",
                 crate::GameAction::Play
                     if self

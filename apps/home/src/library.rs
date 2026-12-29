@@ -1703,6 +1703,31 @@ mod tests {
     }
 
     #[test]
+    fn promotion_with_the_same_uuid_invalidates_the_pressed_action() {
+        use wdeck_protocol::{GameTask, GameTaskKind};
+        for kind in [
+            GameTaskKind::Importing,
+            GameTaskKind::ImportPending,
+            GameTaskKind::ImportFailed,
+        ] {
+            let mut l = lib(80);
+            let now = Instant::now();
+            let strip = l.settled();
+            l.games[0].task = Some(GameTask {
+                kind,
+                detail: String::new(),
+                percent: None,
+            });
+            l.pointer_input(&strip, "down", 56., 310., now);
+            assert!(l.pointer.is_some());
+            l.games[0].task = None;
+            l.games[0].available = true;
+            assert!(l.pointer_input(&strip, "up", 56., 310., now).is_none());
+            assert!(l.last.is_none());
+        }
+    }
+
+    #[test]
     fn unconfirmed_frame_keeps_hero_focus_and_outgoing_reorder_cancels_press() {
         let mut l = lib(80);
         let now = Instant::now();

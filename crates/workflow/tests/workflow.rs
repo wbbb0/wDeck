@@ -928,17 +928,31 @@ fn independent_drafts_multiple_jobs_and_copy_publish() -> Result<()> {
     field(&mut wizard, &fixture, &draft_key, "mode", "1")?;
     let key = shown(field(&mut wizard, &fixture, &draft_key, "start", "")?);
     assert_eq!(key, draft_key);
-    let tile = wizard.import_tile(&key).expect("copy task");
-    assert_eq!(
-        tile.primary_action(),
-        wdeck_protocol::GameAction::ImportTask
-    );
-    assert!(!tile.available);
+    assert!(wizard.import_tile(&key).is_none());
     assert_eq!(fixture.count()?, 0);
     let blank = shown(wizard.add(&fixture.db)?);
     assert_eq!(wizard.cards().len(), 3);
     reach_confirm(&mut wizard, &fixture, &key)?;
-    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    assert!(wizard.import_tile(&key).is_none());
+    let revision = wizard.page(&key).unwrap().revision;
+    let out = field(&mut wizard, &fixture, &key, "confirm", "")?;
+    assert_eq!(
+        out.iter()
+            .filter(|item| matches!(item, Outcome::Submitted(id) if *id == key))
+            .count(),
+        1
+    );
+    assert!(wizard
+        .field(
+            &fixture.db,
+            &key,
+            revision,
+            "confirm",
+            String::new(),
+            register
+        )?
+        .is_empty());
+    let tile = wizard.import_tile(&key).expect("confirmed copy");
     let mut committing = false;
     let installation = loop {
         let state = pending_tile(&wizard, &key);
@@ -1139,7 +1153,7 @@ fn cancelling_before_worker_completion_does_not_publish() -> Result<()> {
     let mut wizard = fixture.open()?;
     let key = start_copy(&mut wizard, &fixture)?;
     assert!(wizard.busy());
-    assert!(wizard.import_tile(&key).is_some());
+    assert!(wizard.import_tile(&key).is_none());
     wizard.cancel(&fixture.db, &key)?;
     assert!(wizard.import_tile(&key).is_none());
     assert!(wizard.busy());
@@ -1393,9 +1407,8 @@ fn single_file_progress_has_a_total_without_preflight_and_no_stale_actions() -> 
             let header = page.import.unwrap();
             assert_eq!(header.total, Some(bytes));
             assert!(header.done.is_some_and(|n| n > 0 && n <= bytes));
-            let delta = w.import_tile_task(key).unwrap();
-            assert_eq!(delta.percent, header.done.map(|n| (n * 100 / bytes) as u8));
-            assert_eq!(Some(delta), w.import_tile(key).unwrap().task);
+            assert!(w.import_tile_task(key).is_none());
+            assert!(w.import_tile(key).is_none());
             received = true;
         }
     }
@@ -2077,7 +2090,10 @@ fn completed_rename_with_stale_protection_remains_reviewable_until_rechecked() -
     assert!(wizard.events().is_empty() && !wizard.busy());
     assert_eq!(fixture.count()?, 0);
     assert_eq!(wdeck_storage::pending_operations(&fixture.db)?.len(), 1);
-    assert_eq!(pending_tile(&wizard, &key).kind, GameTaskKind::ImportFailed);
+    assert_eq!(
+        pending_tile(&wizard, &key).kind,
+        GameTaskKind::ImportPending
+    );
     field(&mut wizard, &fixture, &key, "operation-check", "")?;
     let retry = pending_tile(&wizard, &key);
     assert_eq!(retry.kind, GameTaskKind::Importing);
@@ -2460,7 +2476,7 @@ fn reopening_workflow_reconciles_visible_directory_after_registration_rollback()
         assert!(fixture.library.join("OTHER/作品/起動.exe").is_file());
         assert_eq!(fixture.count()?, 0);
         let review = pending_tile(&wizard, &key);
-        assert_eq!(review.kind, GameTaskKind::ImportFailed);
+        assert_eq!(review.kind, GameTaskKind::ImportPending);
         assert_eq!(review.detail, "等待文件核对");
         assert!(wizard
             .page(&key)
@@ -2484,7 +2500,7 @@ fn reopening_workflow_reconciles_visible_directory_after_registration_rollback()
     ));
     assert_eq!(fixture.count()?, 1);
     assert!(wizard.import_tile(&key).is_none());
-    assert!(wizard.page(&key).is_some());
+    assert!(!wizard.has_card(&key));
     Ok(())
 }
 

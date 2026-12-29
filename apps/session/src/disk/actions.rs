@@ -318,6 +318,9 @@ impl Core {
             })?;
         } else {
             self.disk.running = None;
+            if self.disk.pending.is_empty() && !self.switching.blocks_commands() {
+                self.resume_imports()?;
+            }
         }
         Ok(())
     }

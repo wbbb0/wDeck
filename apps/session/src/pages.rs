@@ -1910,9 +1910,13 @@ impl Core {
                         slot.insert(guard);
                     }
                 }
+                let saving = self.workflow.submitting(id);
                 let result =
                     self.workflow
                         .field(&self.db, id, inner, key, value, db::register_workflow);
+                if !saving && self.workflow.submitting(id) {
+                    self.imports.mark_submission(id);
+                }
                 self.move_guards
                     .retain(|id, _| self.workflow.relocating(id));
                 let out = result?;

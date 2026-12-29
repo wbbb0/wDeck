@@ -939,6 +939,13 @@ impl Core {
         let mut diagnostics = clients::diagnostics::Server::open(self);
         let never = crossbeam_channel::never();
         while !self.done && !STOP.load(Ordering::Acquire) {
+            let foreground = self
+                .focus
+                .current
+                .as_ref()
+                .filter(|scene| self.focus.confirmed && scene.active_host() == Some(Role::Import))
+                .map(|scene| scene.base.task.as_str());
+            self.workflow.set_foreground_import(foreground);
             let pause_due = self.pause.timer.as_ref().unwrap_or(&never);
             let preview = self.monitor.preview_timer.as_ref().unwrap_or(&never);
             let launched = self.monitor.launch_timer.as_ref().unwrap_or(&never);

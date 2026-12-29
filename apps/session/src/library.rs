@@ -443,7 +443,7 @@ impl Core {
             }
         }
         list.extend(self.workflow.cards().into_iter().filter_map(|mut card| {
-            if self.imports.hidden(&card.id) {
+            if self.import_hidden(&card.id) {
                 return None;
             }
             card.close = self.import_close_action(&card.id);
@@ -2010,14 +2010,19 @@ impl Core {
                             .active()
                             .is_none_or(|a| a.role != Some(Role::Import) || a.task != key) =>
                 {
-                    self.go(&key)?
+                    self.open_import_view(&key, false)?
                 }
                 Outcome::Progress(_) | Outcome::Show(_) => {}
+                Outcome::Submitted(key) | Outcome::Resumed(key) => {
+                    self.finish_import_request(&key, requested)?;
+                    refresh_notices |= self.refresh_import_notice(&key)?;
+                }
                 Outcome::Dismiss(id) => {
                     self.refresh_task_notice(&id)?;
-                    if back == Some(id.as_str())
+                    if (back == Some(id.as_str()) || self.workflow.submitted(&id))
                         && self.workflow.has_card(&id)
-                        && self.owner_task().as_ref() == Some(&id)
+                        && self.focus.confirmed
+                        && self.focus.active().is_some_and(|a| a.task == id)
                     {
                         self.back_from_app(Role::Import)?;
                     } else {
@@ -2025,7 +2030,8 @@ impl Core {
                     }
                 }
                 Outcome::Notify(t) => {
-                    let popup = self.focus.active().is_none_or(|a| a.task != t.id);
+                    let popup = !self.workflow.has_card(&t.id)
+                        || self.focus.active().is_none_or(|a| a.task != t.id);
                     if let Some(toast) = self.notices.push_workflow(t) {
                         refresh_notices = true;
                         if popup {

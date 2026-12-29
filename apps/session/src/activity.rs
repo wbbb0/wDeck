@@ -362,6 +362,9 @@ impl Core {
         if let Some(target) = updater::Destination::component(id, self.updater.armada_supported()) {
             return self.open_updates(target);
         }
+        if self.workflow.has_card(id) {
+            return self.open_import_view(id, true);
+        }
         if self.switchable_task(id) {
             return self.go(id);
         }

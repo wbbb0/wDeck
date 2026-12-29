@@ -109,10 +109,10 @@ fn catalog_refresh_during_download_keeps_the_payload_and_editor() -> Result<()> 
                 },
             )?;
             assert_eq!(w.tasks[&key].progress.unwrap().bytes, 1048576);
-            let tile = w.import_tile(&key).unwrap();
-            assert_eq!(tile.art.cover, "/synthetic/card.png");
-            assert_eq!(tile.name, "已编辑");
-            assert_eq!(tile.task.unwrap().percent, None);
+            assert!(w.import_tile(&key).is_none());
+            assert_eq!(w.tasks[&key].art.cover, "/synthetic/card.png");
+            assert_eq!(w.tasks[&key].name, "已编辑");
+            assert_eq!(w.import_header(&key).unwrap().total, None);
             sink.file(Path::new("second.bin"), |write| write(b"ok"))?;
             Ok(())
         },
@@ -197,15 +197,17 @@ fn real_download_error_is_not_swallowed_by_catalog_refresh() -> Result<()> {
         Some(wdeck_protocol::NetworkError::Invalid)
     );
     assert!(w.tasks[&key].import_failed());
-    let game = w.import_tile(&key).unwrap();
-    assert_eq!(
-        game.primary_action(),
-        wdeck_protocol::GameAction::ImportTask
-    );
-    assert_eq!(
-        game.task.unwrap().kind,
-        wdeck_protocol::GameTaskKind::ImportFailed
-    );
+    assert!(w.has_card(&key));
+    assert!(w.import_tile(&key).is_none());
+    w.show_pending_failure(&key);
+    let page = w.page(&key).unwrap();
+    assert!(page.field("failure-dismiss").is_some());
+    w.back(&db, &key)?;
+    assert!(w.page(&key).unwrap().field("failure-dismiss").is_none());
+    w.open_details(&key);
+    let reopened = w.page(&key).unwrap();
+    assert!(reopened.field("failure-dismiss").is_some());
+    assert!(reopened.revision > page.revision);
     Ok(())
 }
 

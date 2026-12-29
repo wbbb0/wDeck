@@ -57,6 +57,10 @@ impl Backend for NativeLease {
         self.contacts != [0; 2]
     }
 
+    fn managed_sources(&self) -> Option<[u64; 2]> {
+        self.open.then_some([2, 1])
+    }
+
     fn gamepad_quiet(&self) -> bool {
         !self.active && self.suspending == 0
     }
@@ -135,6 +139,14 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
             if expected.is_empty() {
                 break;
             }
+        } else {
+            assert!(
+                !matches!(
+                    event,
+                    InputEvent::System { .. } | InputEvent::SidebarGesture { .. }
+                ),
+                "{event:?}"
+            );
         }
     };
     let wait = |expected| wait_for_all(vec![expected]);
@@ -199,6 +211,25 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
     wait(state(6, PadState::Neutral));
     wait(state(6, PadState::Forwarding));
     starts.recv_timeout(deadline).unwrap();
+    // Up already belongs to the game. Fn cannot retract it or start a
+    // keyboard request. A later axis report proves the whole batch ran.
+    physical
+        .send(vec![
+            button(2, Button::Up, true),
+            raw(17, -1),
+            button(1, Button::BackLeft, true),
+            raw(0, 12345),
+            button(1, Button::BackLeft, false),
+            raw(0, 0),
+            button(2, Button::Up, false),
+            raw(17, 0),
+        ])
+        .unwrap();
+    for expected in [(3, 17, -1), (3, 0, 12345), (3, 0, 0), (3, 17, 0)] {
+        assert_eq!(reports.recv_timeout(deadline).unwrap(), expected);
+    }
+    assert!(starts.try_recv().is_err());
+    assert!(worker.events.try_recv().is_err());
     for (fn_held, expected) in [(false, PadState::Neutral), (true, PadState::FunctionLayer)] {
         let mut batch = Vec::new();
         if fn_held {
@@ -248,6 +279,82 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
         // During a short chord the worker may coalesce equal Forwarding states.
         // Wait for the real backend restart before sending the next axis value.
         starts.recv_timeout(deadline).unwrap();
+    }
+    let changed_at = Instant::now();
+    let banner = SidebarBanner::Visible(Arc::new(Notice {
+        id: "fixture".into(),
+        generation: 4,
+        visible_until: changed_at + deadline,
+    }));
+    send(InputCommand::RecordSidebarBanner {
+        changed_at,
+        banner: banner.clone(),
+    });
+    let timed = |button, pressed| PhysicalEvent::Timed {
+        device: 1,
+        at: changed_at,
+        sample: DeviceSample::Button { button, pressed },
+    };
+    physical
+        .send(vec![timed(Button::BackLeft, true), raw(0, 2187)])
+        .unwrap();
+    assert_eq!(reports.recv_timeout(deadline).unwrap(), (3, 0, 2187));
+    physical
+        .send(vec![
+            timed(Button::QuickAccess, true),
+            timed(Button::QuickAccess, false),
+        ])
+        .unwrap();
+    wait(InputEvent::SidebarGesture {
+        press: SidebarPress {
+            generation: 7,
+            gesture: 1,
+            pressed_at: Some(changed_at),
+            source: SidebarSource::QuickAccess { device: 1 },
+            banner,
+        },
+        fn_held: true,
+    });
+    assert_eq!(reports.recv_timeout(deadline).unwrap(), (3, 0, 0));
+    physical
+        .send(vec![timed(Button::BackLeft, false), raw(0, 0)])
+        .unwrap();
+    starts.recv_timeout(deadline).unwrap();
+
+    let resync = || PhysicalEvent::Resynchronized {
+        device: 2,
+        held: vec![Button::Up],
+        axes: [0.; 6],
+    };
+    for already_held in [true, false] {
+        // A restored HAT and a modifier edge cannot be ordered. Neither
+        // releasing Fn in this poll nor pressing it late may leak that HAT.
+        if already_held {
+            physical
+                .send(vec![timed(Button::BackLeft, true), raw(0, 2187)])
+                .unwrap();
+            assert_eq!(reports.recv_timeout(deadline).unwrap(), (3, 0, 2187));
+        }
+        physical
+            .send(vec![
+                resync(),
+                timed(Button::BackLeft, !already_held),
+                raw(17, -1),
+            ])
+            .unwrap();
+        if already_held {
+            assert_eq!(reports.recv_timeout(deadline).unwrap(), (3, 0, 0));
+        } else {
+            physical.send(vec![timed(Button::BackLeft, false)]).unwrap();
+        }
+        wait(state(6, PadState::WaitingRelease));
+        assert!(reports.try_recv().is_err());
+        physical
+            .send(vec![button(2, Button::Up, false), raw(17, 0), raw(0, 0)])
+            .unwrap();
+        wait(state(6, PadState::Forwarding));
+        starts.recv_timeout(deadline).unwrap();
+        assert!(reports.try_recv().is_err());
     }
     physical.send(vec![raw(0, 2187)]).unwrap();
     assert_eq!(reports.recv_timeout(deadline).unwrap(), (3, 0, 2187));

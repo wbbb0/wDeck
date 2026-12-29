@@ -237,7 +237,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                 if stop {
                     break;
                 }
-                let batch = backend.poll(now);
+                let mut batch = backend.poll(now);
                 // A device edge can arrive during poll. Validate against the
                 // end of this read, never against the preceding wakeup.
                 let now = Instant::now();
@@ -255,16 +255,34 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         output_fault = Some(cleanup);
                     }
                 }
-                let retired: std::collections::BTreeSet<_> = batch
-                    .iter()
-                    .filter_map(|event| {
-                        if let Ok(PhysicalEvent::Disconnect { device }) = event {
-                            Some(*device)
-                        } else {
-                            None
+                let mut retired = std::collections::BTreeSet::new();
+                let mut lost_pair = None;
+                for event in &batch {
+                    let device = match event {
+                        Ok(PhysicalEvent::Disconnect { device }) => {
+                            retired.insert(*device);
+                            *device
                         }
-                    })
-                    .collect();
+                        Ok(PhysicalEvent::Resynchronized { device, .. }) => *device,
+                        _ => continue,
+                    };
+                    if engine.managed_controller(device) {
+                        lost_pair = Some(device);
+                    }
+                }
+                if let Some(device) = lost_pair {
+                    if engine.recover_managed_pair(device, &mut batch)
+                        && engine.private_route.wanted
+                        && output_fault.is_none()
+                    {
+                        // Suspend before the first recovered raw level. Only
+                        // the end of the batch may authorize a fresh start.
+                        engine.set_mapped_active(false);
+                        if let Err(error) = backend.update_gamepad(false, false, now) {
+                            output_fault = Some(error);
+                        }
+                    }
+                }
                 for &device in &retired {
                     engine.physical(PhysicalEvent::Disconnect { device }, now);
                 }
@@ -412,6 +430,12 @@ pub(crate) struct GamepadRoute {
     pub(crate) request: Option<u64>,
     wanted: bool,
     acknowledged: Option<PadState>,
+}
+
+impl GamepadRoute {
+    pub(crate) fn forwarding(&self) -> bool {
+        self.wanted && self.acknowledged.is_some_and(PadState::forwarding)
+    }
 }
 
 fn sync_gamepad(

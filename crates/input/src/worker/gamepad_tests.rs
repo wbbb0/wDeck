@@ -333,6 +333,40 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
         held: vec![Button::Up],
         axes: [0.; 6],
     };
+    // Both an observed Fn tap and a lost keyboard report ending with Fn up
+    // make the recovered HAT ambiguous. Neither may synthesize a shortcut.
+    for keyboard in [
+        vec![
+            timed(Button::BackLeft, true),
+            timed(Button::BackLeft, false),
+        ],
+        vec![PhysicalEvent::Resynchronized {
+            device: 1,
+            held: vec![],
+            axes: [0.; 6],
+        }],
+    ] {
+        let mut batch = vec![resync()];
+        batch.extend(keyboard);
+        for pressed in [true, false] {
+            batch.push(PhysicalEvent::QuickEdge {
+                device: 1,
+                at: changed_at,
+                stamp: Duration::from_millis(1),
+                pressed,
+            });
+        }
+        batch.push(raw(17, -1));
+        physical.send(batch).unwrap();
+        wait(state(6, PadState::WaitingRelease));
+        assert!(reports.try_recv().is_err());
+        physical
+            .send(vec![button(2, Button::Up, false), raw(17, 0)])
+            .unwrap();
+        wait(state(6, PadState::Forwarding));
+        starts.recv_timeout(deadline).unwrap();
+        assert!(reports.try_recv().is_err());
+    }
     for already_held in [true, false] {
         // A restored HAT and a modifier edge cannot be ordered. Neither
         // releasing Fn in this poll nor pressing it late may leak that HAT.

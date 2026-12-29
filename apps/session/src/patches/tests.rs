@@ -105,8 +105,21 @@ fn storage_actor_patch_handoff_retries_preserve_the_entry_and_existing_game_stac
     activate(&mut core, Role::Home, Role::Home.task())?;
     core.game_action(&game, GameAction::Details)?;
     let owner = present_actor(&mut core, GAME)?;
-    let details = View::Details(game.clone());
+    let details = View::Game(game.clone(), crate::pages::GameTab::Install);
     assert!(core.pages.tool_top(GAME, &owner, &details));
+    core.open_game_patch(install)?;
+    let local = core.patches.drafts[&install].ticket.request;
+    assert!(core
+        .pages
+        .tool_top(GAME, &owner, &View::Patch(install, local)));
+    assert_eq!(
+        core.patches.drafts[&install].task.as_deref(),
+        Some(owner.as_str())
+    );
+    core.patch_back(install, local)?;
+    assert!(!core.patches.has_draft(install));
+    assert!(core.pages.tool_top(GAME, &owner, &details));
+    assert!(core.waiting.is_none());
     let ticket = files(&mut core, install)?;
     core.patch_action(ticket, PatchAction::Select(98))?;
     let aborted = core.patches.drafts[&install].ticket.request;
@@ -127,6 +140,17 @@ fn storage_actor_patch_handoff_retries_preserve_the_entry_and_existing_game_stac
         core.patches.drafts[&install].task.as_deref(),
         Some(owner.as_str())
     );
+    // Opening management or the patch menu must return to this same wizard,
+    // even if the original catalog entry is no longer ready.
+    activate(&mut core, Role::Home, Role::Home.task())?;
+    core.game_action(&game, GameAction::Menu)?;
+    let menu = core.pages.view(Role::Home);
+    assert_eq!(menu, Some(View::GameMenu(game.clone())));
+    core.pop(Role::Home)?;
+    core.game_action(&game, GameAction::Settings)?;
+    assert_eq!(present_actor(&mut core, GAME)?, owner);
+    core.patch_focus_changed()?;
+    assert_eq!(core.patches.drafts[&install].ticket.request, request);
     // This is only a catalog row, deliberately not a usable Steam root.
     assert!(matches!(
         core.patches.drafts[&install].screen,

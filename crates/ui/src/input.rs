@@ -853,7 +853,7 @@ impl Context {
             {
                 return self.edit_metadata(None)
             }
-            Action::Context(id) if self.panel()?.page.tabs && self.panel()?.page.step == 1 => {
+            Action::Context(id) if self.panel()?.page.metadata_tab(1) => {
                 return self.edit_metadata(Some(id));
             }
             Action::Nav(Nav::X) if self.reset_field().is_some() => return self.reset_focused(),
@@ -940,7 +940,7 @@ impl Context {
                 let moved = self.panel_mut()?.step(n);
                 if moved && matches!(n, Nav::Up | Nav::Down) {
                     let panel = self.panel()?;
-                    if panel.page.tabs
+                    if panel.page.metadata_tab(0)
                         && (1..=panel.page.sources).contains(&panel.index)
                         && panel
                             .field()

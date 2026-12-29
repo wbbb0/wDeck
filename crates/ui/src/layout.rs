@@ -14,7 +14,7 @@ struct Sources {
 
 impl Sources {
     fn from_page(p: &Page) -> Option<Self> {
-        if !p.tabs || p.step != 0 || p.sources == 0 || p.sources >= p.fields.len() {
+        if !p.metadata_tab(0) || p.sources == 0 || p.sources >= p.fields.len() {
             return None;
         }
         Some(Self {
@@ -59,10 +59,10 @@ impl Metrics {
     }
     pub fn new(p: &Page, width: f32, compact: bool, hide_title: bool) -> Self {
         let sources = Sources::from_page(p);
-        let gallery = p.tabs && p.step == 2;
+        let gallery = p.metadata_tab(2);
         let (height, gap, pad) = match p.style {
             _ if sources.is_some() => (50., 8., 34.),
-            _ if p.tabs && p.step == 1 => (78., 16., 34.),
+            _ if p.metadata_tab(1) => (78., 16., 34.),
             _ if gallery => (48., 13., 34.),
             _ if p.game_preview.is_some() => (48., 4., 32.),
             _ if binding::is_picker(&p.id) => (42., 6., 36.),
@@ -99,7 +99,7 @@ impl Metrics {
                 ((available + gap) / (195. + gap)).floor().clamp(1., 5.) as usize,
                 false,
             ),
-            _ if p.tabs && p.step == 1 => (if available >= 520. { 2 } else { 1 }, false),
+            _ if p.metadata_tab(1) => (if available >= 520. { 2 } else { 1 }, false),
             Style::Tiles => (2, true),
             Style::Appearance => (4, false),
             Style::ControlCenter => (2, true),
@@ -688,6 +688,7 @@ mod tests {
             Field::new("local", "").action(),
         ]);
         p.tabs = true;
+        p.metadata_editor = true;
         p.sources = 3;
         p.steps = vec!["搜索".into(), "文字".into()];
         p.fields
@@ -720,6 +721,7 @@ mod tests {
     fn gallery_groups_only_picture_rows_and_reveals_the_full_tile() {
         let mut p = Page::new("editor/task/2", "");
         p.tabs = true;
+        p.metadata_editor = true;
         p.step = 2;
         p.push(Field::new("open", "").action());
         p.fields

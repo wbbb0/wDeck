@@ -748,7 +748,7 @@ impl Core {
     pub(super) fn transfer_page(&self, id: Uuid) -> Page {
         let game = self.game(&id.to_string()).ok();
         let title = game.as_ref().map_or("游戏", |game| &game.install.name);
-        let mut page = Page::new("library-transfer", "跨盘迁移").note(title);
+        let mut page = Page::new("library-transfer", "移动游戏").note(title);
         let back = Field::new("back", "返回");
         if let Some(task) = self.transfers.pending.get(&id) {
             transfer_paths(&mut page, task);
@@ -867,7 +867,7 @@ impl Core {
                         Field::new("transfer-arguments", "启动参数")
                             .readonly()
                             .note(
-                            "已有启动参数会保留。如参数引用原卷的绝对路径，请先返回游戏设置核对。",
+                            "已有启动参数会保留。如参数引用原卷的绝对路径，请先返回运行设置核对。",
                         ),
                     );
                 }
@@ -1448,8 +1448,9 @@ impl Core {
                             let outcomes = self.workflow.relocate(&self.db, current.install)?;
                             self.import_result(outcomes, true)?;
                         }
-                        Err(_) => self
-                            .inform("无法核对源盘和默认游戏库，请检查卷或从游戏详情打开跨盘迁移"),
+                        Err(_) => self.inform(
+                            "无法核对源盘和默认游戏库，请检查存储设备或在安装管理中选择其他盘",
+                        ),
                     }
                     Ok(())
                 })();

@@ -1331,6 +1331,9 @@ pub struct Page {
     pub steps: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tabs: bool,
+    /// Only the import editor has a source rail, candidate actions and an artwork grid.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub metadata_editor: bool,
     pub step: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<ImportHeader>,
@@ -1374,6 +1377,7 @@ impl Page {
         self.id == next.id
             && self.style == next.style
             && self.tabs == next.tabs
+            && self.metadata_editor == next.metadata_editor
             && (!self.tabs || self.step == next.step)
             && match (&self.management_navigation, &next.management_navigation) {
                 (None, None) => true,
@@ -1435,7 +1439,7 @@ impl Page {
             display.control.clone_from(&fresh.control);
         }
         display.detail.clone_from(&fresh.detail);
-        if self.tabs && next.tabs && self.step == 1 && next.step == 1 {
+        if self.metadata_tab(1) && next.metadata_tab(1) {
             // A candidate can arrive while the user is editing this value.
             display.details.clone_from(&fresh.details);
         }
@@ -1579,11 +1583,32 @@ impl Page {
             None => false,
         }
     }
+    /// Share the header and its hidden shoulder shortcuts without granting
+    /// editor-specific input or choosing a layout for the page content.
+    pub fn tab_bar(&mut self, labels: &[&str], index: usize) {
+        debug_assert!(index < labels.len());
+        self.tabs = true;
+        self.steps = labels.iter().copied().map(String::from).collect();
+        self.step = index;
+        for (key, title, nav) in [
+            ("tab-prev", "上一页", Nav::Lb),
+            ("tab-next", "下一页", Nav::Rb),
+        ] {
+            self.push(
+                Field::new(key, title)
+                    .action()
+                    .footer(nav, Emphasis::Normal)
+                    .show_hint(false),
+            );
+        }
+    }
+    pub fn metadata_tab(&self, index: usize) -> bool {
+        self.tabs && self.metadata_editor && self.step == index
+    }
     /// An editor field may declare a candidate picker. An ambiguous key or
     /// collision with another control must never authorize a second action.
     pub fn candidate_action(&self, key: &str) -> bool {
-        self.tabs
-            && self.step == 1
+        self.metadata_tab(1)
             && !self.dialog()
             && !key.is_empty()
             && !self.fields.iter().any(|f| f.key == key)
@@ -1996,6 +2021,8 @@ mod tests {
         page.step = 1;
         assert!(!page.accepts(9, "values-title", ""));
         page.tabs = true;
+        assert!(!page.accepts(9, "values-title", ""));
+        page.metadata_editor = true;
         assert!(page.accepts(9, "values-title", ""));
         assert!(!page.accepts(8, "values-title", ""));
         assert!(!page.accepts(9, "values-title", "manual"));

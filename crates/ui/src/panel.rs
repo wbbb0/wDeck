@@ -523,8 +523,7 @@ impl Panel {
         Some((self.page.revision, field.key.clone()))
     }
     pub(crate) fn metadata_text(&self, field: &Field) -> bool {
-        self.page.tabs
-            && self.page.step == 1
+        self.page.metadata_tab(1)
             && !field.disabled
             && matches!(field.control, Control::Text { secret: false, .. })
     }
@@ -786,7 +785,8 @@ impl Panel {
                     }
                     .into();
                 }
-                if p.tabs && matches!(field.control, Control::Text { secret: false, .. }) {
+                if p.metadata_editor && matches!(field.control, Control::Text { secret: false, .. })
+                {
                     item.value = field.value.as_str().into();
                     if p.step == 1 {
                         item.details = self.metadata_candidates(field);
@@ -936,6 +936,7 @@ impl Panel {
             steps: strings(p.steps.iter().map(String::as_str)),
             step: p.step as i32,
             tabs: p.tabs,
+            metadata_editor: p.metadata_editor,
             ..Default::default()
         }
     }

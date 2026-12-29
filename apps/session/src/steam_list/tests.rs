@@ -551,7 +551,10 @@ fn steam_list_actor_resolves_the_current_entry_and_keeps_the_source() -> Result<
         .context("game instance")?
         .id;
     assert_eq!(crate::pages::present_actor(&mut core, role)?, game);
-    assert_eq!(core.pages.view(role), Some(View::Details(id.to_string())));
+    assert_eq!(
+        core.pages.view(role),
+        Some(View::Game(id.to_string(), crate::pages::GameTab::Install))
+    );
     assert!(core.pages.view(Role::Home).is_none());
     assert!(matches!(core.steam_list.screen, Screen::Detail(77)));
     assert_eq!(core.management.role(&task), Some(ROLE));

@@ -4,6 +4,7 @@ mod control_center;
 #[cfg(test)]
 mod disk_tests;
 mod game;
+pub(super) use game::GameTab;
 pub(super) mod hud;
 mod layouts;
 mod management_editor;
@@ -192,9 +193,10 @@ pub(super) enum View {
         control: system::QuickControl,
         adapter: Option<String>,
     },
-    Game(String),
+    GameMenu(String),
+    Game(String, GameTab),
+    MoveGame(String),
     Patch(uuid::Uuid, u64),
-    Details(String),
     Repair(uuid::Uuid),
     LibraryTransfer(uuid::Uuid),
     Remove(String),
@@ -235,7 +237,8 @@ impl View {
 
     fn accepts_data_host(&self, role: Role) -> bool {
         match self {
-            View::Hidden => role == Role::Home,
+            View::Hidden | View::GameMenu(_) => role == Role::Home,
+            View::Game(..) | View::MoveGame(_) => role == GAME,
             View::Patch(..) => role == GAME,
             View::Saves(_) => role == SAVES,
             View::SteamList => role == STEAM_LIST,
@@ -1313,9 +1316,10 @@ impl Core {
                 self.pages.scopes.entry(r).or_default();
                 self.hud_control_page()
             }
-            View::Game(id) => self.game_page(&self.game(id)?)?,
+            View::GameMenu(id) => self.game_menu(&self.game(id)?),
+            View::Game(id, tab) => self.game_page(&self.game(id)?, *tab),
             View::Patch(install, request) => self.patch_page(*install, *request),
-            View::Details(id) => self.details(&self.game(id)?),
+            View::MoveGame(id) => self.move_game_page(&self.game(id)?),
             View::Repair(id) => self.repair_page(*id),
             View::LibraryTransfer(id) => self.transfer_page(*id),
             View::Remove(id) => self.remove_page(&self.game(id)?),
@@ -1384,7 +1388,7 @@ impl Core {
                 } else {
                     self.pages.archive = None;
                     Page::new("saves.unavailable", "存档暂不可用")
-                        .note("请先完成此游戏的文件操作，或返回游戏详情重新核对。")
+                        .note("请先完成此游戏的文件操作，或返回游戏管理重新核对。")
                         .fields([Field::new("back", "返回").cancel()])
                 }
             }
@@ -2098,8 +2102,9 @@ impl Core {
                 notices::Effect::Task(id) if self.openable_task(&id) => self.visit_task(&id),
                 notices::Effect::Task(_) | notices::Effect::List => self.update_notices(),
             },
-            View::Game(id)
-            | View::Details(id)
+            View::GameMenu(id) => self.game_menu_field(id, key),
+            View::Game(id, _)
+            | View::MoveGame(id)
             | View::Remove(id)
             | View::SteamInstall { id, .. } => self.game_field(r, id, key, value),
             View::Repair(id) => self.repair_field(*id, key),

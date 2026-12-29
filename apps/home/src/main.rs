@@ -149,60 +149,12 @@ impl Home {
     fn options(&mut self, c: &mut Context) {
         let l = self.current();
         l.cancel();
-        let Some(g) = l.select().cloned() else {
-            return;
-        };
-        let stoppable = can_stop(&g);
-        self.pending = g.id;
-        self.layout = "game".into();
-        let mut menu = Page::new("game", g.name).style(Style::Dialog).fields([
-            Field::new(
-                "favorite",
-                if g.favorite {
-                    "取消收藏"
-                } else {
-                    "加入收藏"
-                },
-            )
-            .glyph(if g.favorite { "unfavorite" } else { "favorite" })
-            .action(),
-            Field::new("details", "查看详情").glyph("details"),
-            Field::new("metadata", "编辑元数据").glyph("edit"),
-            Field::new("profile", "选择输入布局").glyph("gamepad"),
-            Field::new("settings", "游戏设置").glyph("settings"),
-        ]);
-        if g.runner == Runner::Steam && g.available && !g.hidden {
-            menu.push(
-                Field::new("patch", "安装补丁")
-                    .glyph("download")
-                    .off(g.state.running || g.state.starting || g.state.paused)
-                    .action(),
-            );
+        if let Some(game) = l.select() {
+            c.send(Command::Game {
+                id: game.id.clone(),
+                action: GameAction::Menu,
+            });
         }
-        if !g.state.running
-            && g.available
-            && g.runner.platform().is_some()
-            && g.readiness == Some(RunnerReadiness::Prepare)
-        {
-            menu.push(Field::new("prepare", "提前准备").glyph("download").action());
-        }
-        if g.outside_library && g.runner != Runner::Steam {
-            menu.push(
-                Field::new("relocate", "移动到库")
-                    .glyph("move")
-                    .off(g.state.running),
-            );
-        }
-        if stoppable {
-            menu.push(Field::new("stop", "停止游戏").action());
-        }
-        menu.push(
-            Field::new("remove", "隐藏游戏")
-                .glyph("hidden")
-                .action()
-                .off(g.state.running),
-        );
-        c.show(menu);
     }
     fn choose(&mut self, c: &mut Context, sort: bool) {
         self.layout = if sort { "sort" } else { "filter" }.into();
@@ -389,35 +341,6 @@ impl Home {
                 "steam-list" => c.send(Command::Open(Route::SteamList)),
                 _ => {}
             },
-            "game" => {
-                if key == "stop" {
-                    let id = self.pending.clone();
-                    let game = self.current().games.iter().find(|g| g.id == id);
-                    if game.is_some_and(can_stop) {
-                        c.send(Command::Game {
-                            id,
-                            action: GameAction::Stop,
-                        });
-                    }
-                    return;
-                }
-                let action = match key {
-                    "settings" => GameAction::Settings,
-                    "patch" => GameAction::Patch,
-                    "prepare" => GameAction::Prepare,
-                    "details" => GameAction::Details,
-                    "metadata" => GameAction::Metadata,
-                    "relocate" => GameAction::Relocate,
-                    "profile" => GameAction::Profile,
-                    "remove" => GameAction::Remove,
-                    "favorite" => GameAction::Favorite,
-                    _ => return,
-                };
-                c.send(Command::Game {
-                    id: self.pending.clone(),
-                    action,
-                });
-            }
             "app" if key == "blur" => {
                 if let Ok(blurred) = value.parse() {
                     c.send(Command::PreviewBlur {

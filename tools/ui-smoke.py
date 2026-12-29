@@ -374,6 +374,7 @@ def exercise_home_tab_handoff(app, tmp):
         modal_area = (365, 235, 915, 485)
         before = ImageGrab.grab().crop(modal_area)
         navigate("y")
+        game_menu(link, "fixture-0", 17)
         ping(14)
         time.sleep(.24)
         assert ImageGrab.grab().crop(modal_area).tobytes() != before.tobytes()
@@ -514,10 +515,9 @@ def exercise(app,dir,tmp):
         key("Down")
         screenshot(dir,"grid")
         key("Menu")
+        game_menu(link, "fixture-4", 32)
         screenshot(dir,"menu")
-        key("Return")
-        request=read(link)["command"]
-        assert request=={"Game":{"id":"fixture-4","action":"Favorite"}}, request
+        choose_favorite(link, 32)
         key("e","e")
         assert_brand(screenshot(dir,"system"), brand, True)
         key("Return")
@@ -532,6 +532,27 @@ def exercise(app,dir,tmp):
         key("Escape")
         print("Home UI smoke passed")
         return brand
+
+
+def game_menu(link, game_id, revision, patch=False):
+    command = read(link)["command"]
+    assert command == {"Game": {"id": game_id, "action": "Menu"}}, command
+    page = quick_page(revision, 42, 40, 0, "game.menu." + game_id, "")["Page"]
+    row = page["fields"][2]
+    fields = [dict(row, key="favorite", label="加入收藏", icon="favorite", value="", control="Action"),
+              dict(row, key="settings", label="游戏管理", icon="settings", value=""),
+              dict(row, key="profile", label="输入布局", icon="gamepad", value="默认")]
+    if patch:
+        fields.append(dict(row, key="patch", label="安装补丁", icon="download", value="", control="Action"))
+    send(link, {"Page": dict(page, title="示例游戏", style="Dialog", fields=fields)})
+    browse_applied(link)
+
+
+def choose_favorite(link, revision):
+    key("Return")
+    expect_page_field(link, revision, "favorite")
+    send(link, {"Page": None})
+    browse_applied(link)
 
 
 def quick_page(revision, brightness, volume, profile, page_id, cursor):
@@ -707,9 +728,10 @@ def exercise_patch_pickers(home, out, tmp):
         game = dict(fixtures(tmp)[0], runner="steam")
         send(link, {"Library": {"games": [game], "apps": []}})
         browse_applied(link)
-        nav("y", *["down"] * 5, "a")
-        command = read(link)["command"]
-        assert command == {"Game": {"id": game["id"], "action": "Patch"}}, command
+        nav("y")
+        game_menu(link, game["id"], 41, patch=True)
+        nav("down", "down", "down", "a")
+        expect_page_field(link, 41, "patch")
 
     files = home.with_name("wdeck-files")
     with client(files, "files", tmp) as (link, win):
@@ -1581,6 +1603,45 @@ def exercise_import(app, out, tmp, brand):
                 network_closed(link, request["browser"])
                 assert read(link)["command"]=="DismissPicker"
         print("Import header, EXE scope, isolated draft picker and direct launch entry passed")
+
+
+def exercise_game_tabs(app, out, tmp):
+    task = management_task()
+    def tab(revision, index):
+        page = quick_page(revision, 40, 40, 0, "game.fixture", "")["Page"]
+        row = dict(page["fields"][2], icon="", value="", control="Action")
+        page.update(style="List", title="示例游戏", tabs=True,
+                    steps=["游戏信息", "运行设置", "安装管理"], step=index, fields=[
+            dict(row, key="profile", label="输入布局"), dict(row, key="blur", label="模糊后台预览"),
+            dict(row, key="tab-prev", label="上一页", footer=dict(nav="lb", emphasis="Normal", show_hint=False)),
+            dict(row, key="tab-next", label="下一页", footer=dict(nav="rb", emphasis="Normal", show_hint=False)),
+        ])
+        return management_page(page, task, 77, "open" if revision == 1 else "push")
+
+    with client(app, {"app": "game"}, tmp, task=task, page=tab(1, 1)) as (link, _):
+        link.settimeout(4)
+        send(link, {"Navigate": "lb"})
+        expect_page_field(link, 1, "tab-prev")
+        send(link, {"Page": tab(2, 0)})
+        browse_applied(link)
+        key("e")
+        expect_page_field(link, 2, "tab-next")
+        send(link, {"Page": tab(3, 1)})
+        frame = screenshot(out, "game-tabs")
+        xd("mousemove", *header_coordinates(frame, (682, 88)), "click", 1)
+        expect_page_field(link, 3, "step-2")
+        send(link, {"Theme": {"light": True}})
+        send(link, {"Page": tab(4, 2)})
+        screenshot(out, "game-tabs-install")
+        send(link, {"Navigate": "down"})
+        activate_client(link, task, 2, active=False, visible=False)
+        activate_client(link, task, 3, page=dict(tab(5, 2),
+            management_navigation=dict(task=task, entry=77, movement="replay")))
+        send(link, {"Navigate": "a"})
+        expect_page_field(link, 5, "blur")
+        send(link, {"ManagementBack": dict(revision=5)})
+        assert read(link)["command"] == {"ManagementReturn": dict(revision=5, target=None)}
+    print("Game management kept one root across LB, keyboard and pointer tabs")
 
 
 def exercise_management_instances(app, tmp):
@@ -4582,6 +4643,7 @@ if __name__=="__main__":
         if not args.shell_only:
             brand=exercise(home, args.out, Path(path))
             exercise_management_instances(home, Path(path))
+            exercise_game_tabs(home, args.out, Path(path))
             exercise_dialog(home,args.out,Path(path))
             exercise_files_frame_setup(home.with_name("wdeck-files"), Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)

@@ -573,9 +573,7 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
     if render_overlay(&mut page, t, busy) {
         return page;
     }
-    page.tabs = true;
-    page.steps = TABS.into_iter().map(String::from).collect();
-    page.step = tab;
+    page.metadata_editor = true;
     page.primary = if t.needs_entry() {
         "choose-entry"
     } else {
@@ -588,16 +586,7 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
         2 => gallery(&mut page, t, busy),
         _ => preview(&mut page, t),
     }
-    page.push(
-        action("tab-prev", "上一页")
-            .footer(Nav::Lb, Emphasis::Normal)
-            .show_hint(false),
-    );
-    page.push(
-        action("tab-next", "下一页")
-            .footer(Nav::Rb, Emphasis::Normal)
-            .show_hint(false),
-    );
+    page.tab_bar(&TABS, tab);
     page.push(action("back", "返回").cancel());
     let next = if t.needs_entry() {
         action("choose-entry", "选择启动入口").off(t.pending_meta.is_some())

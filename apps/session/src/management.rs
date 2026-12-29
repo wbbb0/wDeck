@@ -122,6 +122,10 @@ impl Instances {
         self.live.remove(task)
     }
 
+    pub(super) fn entering_game(&self, id: &str) -> bool {
+        matches!(self.entry.as_ref().and_then(|e| e.view.as_ref()), Some(View::Game(game, _)) if game == id)
+    }
+
     pub(super) fn entering_hidden(&self) -> bool {
         self.destination(Role::Home.task()) == Some(View::Hidden)
     }

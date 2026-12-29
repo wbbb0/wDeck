@@ -297,7 +297,7 @@ impl Core {
             let Some(game) = current else {
                 return self.render_page(role);
             };
-            return self.start_review(role, &game);
+            return self.open_game_view(game.install.id, View::Game(game.id(), GameTab::Run));
         }
         let total = affected(&self.games, &self.control.runtime.installs).count();
         let actual = n.min(total.saturating_sub(1) / PER_PAGE);
@@ -565,12 +565,7 @@ impl Core {
             && self.review_permitted(&review)
             && self.admit_task();
         if !approved {
-            if self
-                .pages
-                .stacks
-                .get(&role)
-                .is_some_and(|stack| stack.len() > 1)
-            {
+            if self.pages.management_task(role).is_some() && !self.pages.at_tool_root(role) {
                 self.pop(role)?;
             } else {
                 self.render_page(role)?;
@@ -586,16 +581,19 @@ impl Core {
         self.save_game(&game)?;
         // Finish both review pages without initiating a return transition
         // between confirmation and the next explicitly planned window.
-        let stack = self.pages.stacks.entry(role).or_default();
-        stack.pop();
-        if matches!(stack.last(), Some(View::Runtime(chooser))
-            if chooser.selected.is_none() && chooser.id == review.id)
-        {
-            stack.pop();
+        if !self.pages.at_tool_root(role) {
+            self.pages.change_tool(role, tool_navigation::Change::Pop)?;
         }
-        let root = stack.is_empty();
+        if matches!(self.pages.view_ref(role), Some(View::Runtime(chooser))
+            if chooser.selected.is_none() && chooser.id == review.id)
+            && !self.pages.at_tool_root(role)
+        {
+            self.pages.change_tool(role, tool_navigation::Change::Pop)?;
+        }
+        let root = matches!(self.pages.view_ref(role), Some(View::Runtime(active)) if active.id == review.id);
         if root {
-            stack.push(View::Game(review.id.clone()));
+            self.pages
+                .replace_tool_root(role, View::Game(review.id.clone(), GameTab::Run))?;
         }
         self.render_page(role)?;
         if let Some(launch) = launch {
@@ -627,7 +625,7 @@ impl Core {
         for role in [Role::Home, Role::Shell, Role::App(ManagementKind::Game)] {
             let refresh = match self.pages.view(role) {
                 Some(View::Runtime(_)) => true,
-                Some(View::Game(id)) => self.games.iter().any(|game| game.id() == id),
+                Some(View::Game(id, GameTab::Run)) => self.games.iter().any(|game| game.id() == id),
                 _ => false,
             };
             if refresh {
@@ -744,12 +742,11 @@ mod tests {
         assert_eq!(present_actor(&mut core, game_host)?, game.id);
         assert!(matches!(
             core.pages.view(game_host),
-            Some(View::Runtime(review)) if review.id == record.id()
+            Some(View::Game(id, GameTab::Run)) if id == record.id()
         ));
-        assert!(core.pages.permits[&game_host]
-            .wire
-            .id
-            .starts_with("runtime."));
+        assert_eq!(core.pages.permits[&game_host].wire.cursor, "runtime");
+        core.render_page(game_host)?;
+        assert!(core.pages.permits[&game_host].wire.cursor.is_empty());
         assert_eq!(core.pages.view(UPDATES), Some(View::Runtimes(0)));
         assert!(core.pending_launch.is_empty());
         Ok(())
@@ -1058,16 +1055,10 @@ mod tests {
             core.monitor.launch_intent.as_ref().map(|launch| launch.id),
             Some(first_intent)
         );
-        let (role, task, _, _) = core.waiting.take().context("pending Game window")?;
-        assert_eq!(role, GAME);
+        // A committed management frame consumes its entry. Otherwise the
+        // following layout request would abandon a still-cold Game window.
+        let task = present_actor(&mut core, GAME)?;
         assert!(!core.pages.permits.contains_key(&Role::Home));
-        core.focus.current = Some(crate::focus::Scene {
-            base: crate::focus::Target::ui(GAME, 2, task.clone()),
-            layer: None,
-        });
-        core.focus.phase = crate::focus::Phase::Idle;
-        core.focus.confirmed = true;
-        core.present_management(GAME, &task)?;
         let committed = core.focus.current.clone().context("Game focus")?;
         core.activated(committed)?;
         assert!(core.monitor.launch_intent.is_some());
@@ -1096,7 +1087,7 @@ mod tests {
         assert_eq!(core.pages.permits[&GAME].wire.id, "runtime.choose");
 
         // Apply from the settings entry without dispatching a real game.
-        core.push(GAME, View::Game(id.clone()))?;
+        core.push(GAME, View::Game(id.clone(), GameTab::Run))?;
         let revision = core.pages.permits[&GAME].wire.revision;
         assert!(core.game_editor_allowed(revision, "args"));
         assert!(!core.game_editor_allowed(revision, "profile"));
@@ -1106,6 +1097,10 @@ mod tests {
         press(&mut core, "proton-10")?;
         press(&mut core, "adopt")?;
         finish(&mut core)?;
+        assert_eq!(
+            core.pages.view(GAME),
+            Some(View::Game(id.clone(), GameTab::Run))
+        );
         let pin = core.game(&id)?.options.runtime.context("confirmed 10.0")?;
         assert_eq!(pin.proton_build, "3658110");
         assert!(core.control.runtime.installs.exact(&pin).is_some());
@@ -1130,16 +1125,8 @@ mod tests {
             .as_ref()
             .context("second Play")?
             .id;
-        let (role, destination, ..) = core.waiting.take().context("Game review")?;
-        assert_eq!((role, &destination), (GAME, &task));
-        let review = crate::focus::Scene {
-            base: crate::focus::Target::ui(role, 2, destination.clone()),
-            layer: None,
-        };
-        core.focus.current = Some(review.clone());
-        core.focus.phase = crate::focus::Phase::Idle;
-        core.focus.confirmed = true;
-        core.present_management(role, &destination)?;
+        assert_eq!(present_actor(&mut core, GAME)?, task);
+        let review = core.focus.current.clone().context("Game review")?;
         core.activated(review)?;
         press(&mut core, "proton-10")?;
         press(&mut core, "adopt")?;

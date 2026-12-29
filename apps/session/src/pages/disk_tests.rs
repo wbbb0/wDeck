@@ -9,6 +9,10 @@ pub(super) fn publish(core: &mut Core) -> Result<db::Record> {
 }
 
 fn publish_named(core: &mut Core, name: &str) -> Result<db::Record> {
+    publish_local(core, name, ImportMode::Copy)
+}
+
+fn publish_local(core: &mut Core, name: &str, mode: ImportMode) -> Result<db::Record> {
     let source = core.paths.home.join("Downloads").join(name);
     let library = core.workflow.root().to_owned();
     fs::create_dir_all(&source)?;
@@ -19,14 +23,16 @@ fn publish_named(core: &mut Core, name: &str) -> Result<db::Record> {
         &core.db,
         &ImportPlan {
             source,
-            library_root: Some(library.clone()),
+            library_root: (mode == ImportMode::Copy).then(|| library.clone()),
             destination: None,
-            mode: ImportMode::Copy,
+            mode,
         },
     )?;
     let prepared = storage::prepare(&job, &Default::default(), &Default::default())?;
     storage::record_prepared(&core.db, job.id, &prepared)?;
-    let job = storage::set_destination(&core.db, job.id, &storage::game_destination("VN", name)?)?;
+    if mode == ImportMode::Copy {
+        storage::set_destination(&core.db, job.id, &storage::game_destination("VN", name)?)?;
+    }
     storage::publish(&core.db, job.id, |tx, published| {
         db::register_workflow(
             tx,
@@ -41,10 +47,14 @@ fn publish_named(core: &mut Core, name: &str) -> Result<db::Record> {
                 entry: "launch".into(),
                 origin: Some(published.origin.clone()),
                 position_version: 0,
-                managed: Some(ManagedRoot {
-                    root: library.clone(),
-                    origin: RootIdentity::capture(&library)?,
-                }),
+                managed: if mode == ImportMode::Copy {
+                    Some(ManagedRoot {
+                        root: library.clone(),
+                        origin: RootIdentity::capture(&library)?,
+                    })
+                } else {
+                    None
+                },
                 runner: Runner::Native,
                 art: Default::default(),
                 vndb_work: None,
@@ -1018,6 +1028,54 @@ fn storage_actor_uninstall_and_reassociate() -> Result<()> {
 }
 
 #[test]
+#[ignore = "needs isolated Xvfb, network namespace and built Home"]
+fn storage_actor_external_game_routes_a_move_without_authorizing_publication() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"));
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    // Move roots are captured once at startup.
+    fs::create_dir(temp.path().join("Downloads"))?;
+    fs::create_dir(temp.path().join("Games"))?;
+    let mut core = Core::create(actor_paths(&temp)?, false, tx, updates)?;
+    let game = publish_local(&mut core, "external", ImportMode::Reference)?;
+    present_actor(&mut core, HOME)?;
+    core.game_action(&game.id(), GameAction::Details)?;
+    present_actor(&mut core, GAME)?;
+    let press = |core: &mut Core, key: &str| -> Result<()> {
+        let page = core.game_permit_for_test();
+        ensure!(
+            page.accepts(page.revision, key, ""),
+            "missing {key} on {}",
+            page.id
+        );
+        core.field(GAME, page.revision, key, String::new())
+    };
+    press(&mut core, "library-transfer")?;
+    assert!(core.game_permit_for_test().field("move-other").is_some());
+    press(&mut core, "move-default")?;
+    core.pop(GAME)?;
+    let late = core.transfers.reports.recv_timeout(WAIT)?;
+    core.transfer_report(late)?;
+    assert!(core.waiting.is_none());
+    assert!(!core.workflow.relocating(&game.install.id));
+    press(&mut core, "library-transfer")?;
+    press(&mut core, "move-default")?;
+    let route = core.transfers.reports.recv_timeout(WAIT)?;
+    core.transfer_report(route)?;
+    assert!(core.workflow.relocating(&game.install.id));
+    assert!(game.install.root.join("launch").exists());
+    assert_eq!(core.game(&game.id())?.install, game.install);
+    let run = core.game_page(&game, GameTab::Run);
+    assert!(run.field("args").unwrap().disabled && run.accepts(run.revision, "tab-next", ""));
+    let install = core.game_page(&game, GameTab::Install);
+    assert!(!install.field("library-transfer").unwrap().disabled);
+    assert!(install.field("repair-relocate").unwrap().disabled);
+    assert!(install.field("hide").unwrap().disabled);
+    Ok(())
+}
+
+#[test]
 #[ignore = "needs isolated Xvfb, network namespace and a second local volume"]
 fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
@@ -1109,7 +1167,7 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     core.open_management(
         ManagementKind::Game,
         Some(id),
-        Some(View::Details(original.id())),
+        Some(View::Game(original.id(), crate::pages::GameTab::Install)),
     )?;
     present_actor(&mut core, game_role)?;
     let revision = core.pages.permits[&game_role].wire.revision;
@@ -1117,7 +1175,7 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     present_actor(&mut core, STORAGE)?;
     assert_eq!(
         core.pages.view(game_role),
-        Some(View::Details(original.id()))
+        Some(View::Game(original.id(), crate::pages::GameTab::Install))
     );
     assert!(
         storage_page(&core)

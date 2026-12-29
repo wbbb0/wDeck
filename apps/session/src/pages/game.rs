@@ -2,6 +2,29 @@ use super::*;
 use crate::db::{PauseMode, Record};
 use perf::{Filter, Profile, Scaler};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GameTab {
+    Info,
+    Run,
+    Install,
+}
+
+impl GameTab {
+    const ALL: [Self; 3] = [Self::Info, Self::Run, Self::Install];
+    const LABELS: [&'static str; 3] = ["游戏信息", "运行设置", "安装管理"];
+
+    fn select(self, key: &str) -> Option<Self> {
+        let count = Self::ALL.len();
+        let current = self as usize;
+        let target = match key {
+            "tab-prev" => (current + count - 1) % count,
+            "tab-next" => (current + 1) % count,
+            _ => key.strip_prefix("step-")?.parse::<usize>().ok()?,
+        };
+        Self::ALL.get(target).copied().filter(|tab| *tab != self)
+    }
+}
+
 fn describe_catalog(page: &mut Page, game: &wdeck_protocol::Game, released: &str) {
     if game.art.cover.is_empty() {
         page.art.clone_from(if game.art.logo.is_empty() {
@@ -105,6 +128,9 @@ const LOCALES: &[(&str, &str)] = &[
 impl Core {
     pub(crate) fn open_game_view(&mut self, install: uuid::Uuid, view: View) -> Result<()> {
         if !matches!(view, View::Patch(..)) && self.patches.has_draft(install) {
+            if matches!(view, View::Game(..)) {
+                return self.open_game_patch(install);
+            }
             self.inform("请先完成或退出此游戏的补丁向导");
             return Ok(());
         }
@@ -128,7 +154,9 @@ impl Core {
                     && self.management_install(role) == Some(*install)
                     && self.patches.matches(*install, *request);
             }
-            View::Game(id) | View::Details(id) | View::Remove(id) => uuid::Uuid::parse_str(id).ok(),
+            View::GameMenu(id) | View::Game(id, _) | View::MoveGame(id) | View::Remove(id) => {
+                uuid::Uuid::parse_str(id).ok()
+            }
             View::SteamInstall {
                 id,
                 app,
@@ -169,7 +197,8 @@ impl Core {
             && matches!(permit.view, View::Patch(..))
             && self.focus.page_receiver(self.focus.epoch, GAME) == Some(GAME);
         (password
-            || (matches!(key, "args" | "cwd" | "java") && matches!(permit.view, View::Game(_))))
+            || (matches!(key, "args" | "cwd" | "java")
+                && matches!(permit.view, View::Game(_, GameTab::Run))))
             && self.pages.view(GAME).as_ref() == Some(&permit.view)
             && self.game_view_live(GAME, &permit.view)
             && permit.wire.revision == revision
@@ -230,16 +259,156 @@ impl Core {
             |x| format!("{x} FPS"),
         )
     }
-    pub(super) fn game_page(&self, r: &Record) -> Result<Page> {
+    pub(crate) fn open_game_management(&mut self, record: &Record) -> Result<()> {
+        let tab = if !record.available
+            || (record.steam.is_some() && !self.monitor.catalog.ready(record))
+        {
+            GameTab::Install
+        } else {
+            GameTab::Run
+        };
+        self.open_game_view(record.install.id, View::Game(record.id(), tab))
+    }
+
+    fn layout_field(&self, key: &str, id: &str, detail: bool) -> Field {
+        let mut field = Field::new(key, "输入布局").glyph("gamepad");
+        if let Ok(summary) = self.layouts.summary(&self.db, Some(id)) {
+            field.value = summary.name;
+            if detail {
+                field.detail = summary.detail;
+            }
+        }
+        field
+    }
+
+    fn patch_field_for_game(&self, record: &Record) -> Option<Field> {
+        let id = record.install.id;
+        if record.steam.is_none() || record.hidden {
+            return None;
+        }
+        let resume = self.patches.has_draft(id)
+            || self.patch_jobs.running(id).is_some()
+            || self.patch_jobs.review(id).is_some();
+        if !resume && !self.monitor.catalog.ready(record) {
+            return None;
+        }
+        let mut field = Field::new(
+            "patch",
+            if resume {
+                "继续安装补丁"
+            } else {
+                "安装补丁"
+            },
+        )
+        .glyph("download")
+        .action();
+        if !resume {
+            if let Err(error) = self.check_patch_candidate(record) {
+                field = field.unavailable_if(true, error.to_string());
+            }
+        }
+        Some(field)
+    }
+
+    // Resolve only the selected install. Library publication never joins
+    // layouts or projects a per-install menu for every game.
+    pub(super) fn game_menu(&self, record: &Record) -> Page {
+        let game = self.library_game(record);
+        let prepare = game.primary_action() == GameAction::Runner(RunnerReadiness::Prepare);
+        let mut menu = Page::new(format!("game.menu.{}", game.id), game.name).style(Style::Dialog);
+        menu.push(
+            Field::new(
+                "favorite",
+                if game.favorite {
+                    "取消收藏"
+                } else {
+                    "加入收藏"
+                },
+            )
+            .glyph(if game.favorite {
+                "unfavorite"
+            } else {
+                "favorite"
+            })
+            .action(),
+        );
+        menu.push(Field::new("settings", "游戏管理").glyph("settings"));
+        menu.push(self.layout_field("profile", &game.id, false));
+        if let Some(patch) = self.patch_field_for_game(record) {
+            menu.push(patch);
+        }
+        if prepare {
+            menu.push(Field::new("prepare", "提前准备").glyph("download").action());
+        }
+        if game.state.stoppable {
+            menu.push(Field::new("stop", "停止游戏").action().danger());
+        }
+        let moving = self.transfers.blocks(record.install.id) || self.repairing(record.install.id);
+        let importing = self.workflow.reserves_install(&record.install);
+        let patching = self.patch_reserves(record);
+        for field in &mut menu.fields {
+            field.disabled |= field.key != "settings"
+                && (moving
+                    || (field.key != "favorite"
+                        && (importing || (patching && field.key != "patch"))));
+        }
+        menu
+    }
+
+    pub(super) fn game_menu_field(&mut self, id: &str, key: &str) -> Result<()> {
+        let action = match key {
+            "favorite" => GameAction::Favorite,
+            "settings" => GameAction::Settings,
+            "profile" => GameAction::Profile,
+            "patch" => GameAction::Patch,
+            "prepare" => GameAction::Prepare,
+            "stop" => GameAction::Stop,
+            _ => return Ok(()),
+        };
+        // A running game may have exited while the sheet was open. Never
+        // let a stale Stop fall through to a different background action.
+        let live = self.game_menu(&self.game(id)?);
+        if live.field(key).is_none_or(|f| !f.checked("")) {
+            return self.render_page(Role::Home);
+        }
+        self.pop(Role::Home)?;
+        self.game_action(id, action)
+    }
+
+    pub(super) fn game_page(&mut self, r: &Record, tab: GameTab) -> Page {
+        let mut page = Page::new(format!("game.{}", r.id()), &r.install.name);
+        match tab {
+            GameTab::Info => self.game_info(&mut page, r),
+            GameTab::Run => self.run_settings(&mut page, r),
+            GameTab::Install => self.installation_fields(&mut page, r),
+        }
+        let moving = self.transfers.blocks(r.install.id);
+        let repairing = self.repairing(r.install.id);
+        let importing = self.workflow.reserves_install(&r.install);
+        let patching = self.patch_reserves(r);
+        if self.disk.blocks(r.install.id) || moving || repairing || importing || patching {
+            for field in &mut page.fields {
+                if matches!(field.control, Control::Read | Control::Path)
+                    || (field.key == "library-transfer"
+                        && (moving || self.workflow.relocating(&r.install.id)))
+                    || (repairing
+                        && matches!(field.key.as_str(), "repair-entry" | "repair-relocate"))
+                    || (patching && field.key == "patch")
+                {
+                    continue;
+                }
+                field.disabled = true;
+            }
+        }
+        page.tab_bar(&GameTab::LABELS, tab as usize);
+        page
+    }
+
+    fn run_settings(&self, p: &mut Page, r: &Record) {
         let options = &r.options;
         let game = &r.install;
         let key = r.id();
-        let mut p = Page::new(format!("settings.{key}"), "游戏设置").note(&game.name);
-        let mut layout = Field::new("layout", "游戏内按键布局").glyph("gamepad");
-        if let Ok(summary) = self.layouts.summary(&self.db, Some(&key)) {
-            layout = layout.value(summary.name).note(summary.detail);
-        }
-        p.push(layout);
+        p.push(self.layout_field("layout", &key, true));
         p.push(
             Field::new("blur-task-preview", "模糊后台预览")
                 .toggle(options.blur_task_preview)
@@ -253,8 +422,7 @@ impl Core {
             p.push(self.fps_field(options.performance.frame_limit));
         }
         if game.runner == Runner::Steam {
-            p.push(Field::new("steam", "打开 Steam").glyph("steam"));
-            return Ok(p);
+            return;
         }
         let deferred = p.fields.len();
         let n = &self.control.nested;
@@ -344,6 +512,14 @@ impl Core {
             let runtime = &self.control.runtime;
             let recommended = runtime.recommended();
             let pin = options.runtime.as_ref();
+            // A fresh review may reopen the very same tab. Replaying a
+            // parked instance must never reset its last focused control.
+            if self.management.entering_game(&key)
+                && pin.is_some_and(|fingerprint| runtime.installs.exact(fingerprint).is_none())
+            {
+                p.cursor = "runtime".into();
+                p.cursor_request = self.focus.epoch;
+            }
             if wdeck_launcher::gamescope_x86() {
                 let active = pin.and_then(|fingerprint| runtime.installs.exact(fingerprint));
                 let status = active
@@ -388,15 +564,23 @@ impl Core {
                 f.effect = EffectTime::NextLaunch;
             }
         }
-        p.push(Field::new("saves", "存档与备份").glyph("folder"));
-        Ok(p)
     }
-    pub(super) fn details(&mut self, g: &Record) -> Page {
+
+    fn game_info(&mut self, p: &mut Page, g: &Record) {
         let i = &g.install;
-        let mut p = Page::new(format!("details.{}", i.id), &i.name).style(Style::Detail);
+        p.style = Style::Detail;
         let game = g.game(false);
-        describe_catalog(&mut p, &game, &i.details.released);
+        describe_catalog(p, &game, &i.details.released);
         p.push(self.monitor.playtime.field(&self.db, i.id));
+        p.push(Field::new("metadata", "编辑游戏资料").glyph("edit"));
+        if g.steam.is_none() {
+            p.push(Field::new("saves", "存档管理").glyph("folder"));
+        }
+    }
+
+    fn installation_fields(&self, p: &mut Page, g: &Record) {
+        let i = &g.install;
+        let game = g.game(false);
         p.push(
             Field::new("origin", "运行方式")
                 .value(game.origin())
@@ -444,6 +628,9 @@ impl Core {
                 );
             }
             p.push(Field::new("steam", "打开 Steam").glyph("steam"));
+            if let Some(patch) = self.patch_field_for_game(g) {
+                p.push(patch);
+            }
         }
         p.push(
             Field::new("folder", "游戏目录")
@@ -464,10 +651,12 @@ impl Core {
             p.push(
                 Field::new(
                     "library-transfer",
-                    if self.transfers.blocks(g.install.id) {
-                        "查看跨盘迁移"
+                    if self.transfers.blocks(g.install.id)
+                        || self.workflow.relocating(&g.install.id)
+                    {
+                        "继续移动游戏"
                     } else {
-                        "跨盘迁移"
+                        "移动游戏"
                     },
                 )
                 .action(),
@@ -480,19 +669,26 @@ impl Core {
                     .glyph("folder"),
             );
         }
-        p.push(Field::new("settings", "游戏设置"));
-        if g.steam.is_none() {
-            p.push(Field::new("saves", "存档与备份").glyph("folder"));
-            if self
-                .archives
-                .details(&self.db, g.install.id, &mut p)
-                .is_err()
-            {
-                p.push(Field::new("save-unavailable", "无法读取备份摘要").readonly());
-            }
-        }
-        p
+        p.push(
+            Field::new("hide", "隐藏游戏")
+                .glyph("hidden")
+                .action()
+                .danger()
+                .off(self.tasks.present(&g.id()) || self.pending_launch.contains_key(&g.id())),
+        );
     }
+
+    pub(super) fn move_game_page(&self, game: &Record) -> Page {
+        Page::new(format!("move.{}", game.id()), "移动游戏")
+            .style(Style::Dialog)
+            .fields([
+                Field::new("move-default", "默认游戏库")
+                    .note(self.workflow.root().to_string_lossy())
+                    .glyph("folder"),
+                Field::new("move-other", "选择其他卷上的游戏库").glyph("storage"),
+            ])
+    }
+
     pub(super) fn steam_install_page(&self, game: &Record) -> Page {
         Page::new(format!("install.{}", game.id()), "用 Steam 安装游戏？")
             .style(Style::Confirm)
@@ -525,9 +721,29 @@ impl Core {
         value: String,
     ) -> Result<()> {
         let mut g = self.game(id)?;
+        if let Some(View::Game(_, tab)) = self.pages.view(role) {
+            if let Some(next) = tab.select(key) {
+                return self.push(role, View::Game(id.into(), next));
+            }
+        }
+        if key == "patch" {
+            if self
+                .patch_field_for_game(&g)
+                .is_none_or(|field| !field.checked(""))
+            {
+                return self.render_page(role);
+            }
+            return self.game_action(id, GameAction::Patch);
+        }
         if matches!(
             key,
-            "library-transfer" | "repair-entry" | "repair-relocate" | "remove"
+            "library-transfer"
+                | "move-default"
+                | "move-other"
+                | "repair-entry"
+                | "repair-relocate"
+                | "hide"
+                | "remove"
         ) && self.preparing_game(g.install.id)
         {
             self.inform("请先完成或取消游戏准备");
@@ -546,7 +762,13 @@ impl Core {
             return Ok(());
         }
         if key == "library-transfer" {
-            return self.begin_transfer(g.install.id);
+            if self.workflow.relocating(&g.install.id) {
+                return self.game_action(id, GameAction::Relocate);
+            }
+            if self.transfers.blocks(g.install.id) || !self.workflow.outside_library(&g.install) {
+                return self.begin_transfer(g.install.id);
+            }
+            return self.push(role, View::MoveGame(id.into()));
         }
         if self.transfers.blocks(g.install.id) && key != "back" {
             self.inform("请先完成此游戏的跨盘迁移");
@@ -586,8 +808,10 @@ impl Core {
                     Route::Files(Some(self.paths.prefixes.join(id).join("pfx"))),
                 )
             }
-            "settings" if role == GAME => return self.push(role, View::Game(id.into())),
-            "settings" => return self.open_game_view(g.install.id, View::Game(id.into())),
+            "metadata" => return self.game_action(id, GameAction::Metadata),
+            "hide" => return self.push(role, View::Remove(id.into())),
+            "move-default" => return self.game_action(id, GameAction::Relocate),
+            "move-other" => return self.begin_transfer(g.install.id),
             "steam" => return self.steam(),
             "install" if offer_install && role == GAME => {
                 let view = View::SteamInstall {
@@ -644,7 +868,11 @@ impl Core {
                 };
                 db::set_hidden(&self.db, id, true)?;
                 self.reload()?;
-                return self.pop(role);
+                return if role == GAME {
+                    self.back_from_app(role)
+                } else {
+                    self.pop(role)
+                };
             }
             "profile" => {
                 let profile = caps
@@ -711,6 +939,113 @@ impl Core {
 mod tests {
     use super::*;
     use wdeck_protocol::{Artwork, Game, Maker};
+
+    #[test]
+    fn tabs_wrap_and_pointer_selection_requires_a_different_live_tab() {
+        let mut p = Page::new("game.fixture", "fixture");
+        p.tab_bar(&GameTab::LABELS, 2);
+        assert!(p.accepts(p.revision, "tab-next", ""));
+        assert!(p.accepts(p.revision, "step-0", ""));
+        assert!(!p.accepts(p.revision, "step-2", ""));
+        assert!(!p.accepts(p.revision, "step-3", ""));
+        assert!(!p.accepts(p.revision, "step-1", "yes"));
+        assert_eq!(GameTab::Install.select("tab-next"), Some(GameTab::Info));
+        assert_eq!(GameTab::Info.select("tab-prev"), Some(GameTab::Install));
+        assert_eq!(GameTab::Info.select("step-1"), Some(GameTab::Run));
+        assert_eq!(GameTab::Run.select("step-1"), None);
+        assert_eq!(GameTab::Run.select("step-3"), None);
+    }
+
+    #[test]
+    #[ignore = "isolated Xvfb, network namespace and built Home"]
+    fn storage_actor_game_menu_tabs_revoke_edits_and_hide_only_on_confirmation() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+        let game = super::super::disk_tests::publish(&mut core)?;
+        let id = game.id();
+        present_actor(&mut core, Role::Home)?;
+        core.game_action(&id, GameAction::Menu)?;
+        let menu = &core.pages.permits[&Role::Home].wire;
+        assert_eq!(
+            menu.fields
+                .iter()
+                .map(|f| f.key.as_str())
+                .collect::<Vec<_>>(),
+            ["favorite", "settings", "profile"]
+        );
+        assert!(!menu.field("profile").unwrap().value.is_empty());
+        core.field(Role::Home, menu.revision, "settings", String::new())?;
+        let task = present_actor(&mut core, GAME)?;
+        let press = |core: &mut Core, key: &str| -> Result<()> {
+            let page = core.game_permit_for_test();
+            ensure!(
+                page.accepts(page.revision, key, ""),
+                "missing {key} on {}",
+                page.id
+            );
+            core.field(GAME, page.revision, key, String::new())
+        };
+        let run = core.game_permit_for_test();
+        assert_eq!(run.steps, GameTab::LABELS);
+        assert_eq!(run.step, 1);
+        assert!(!run.metadata_editor);
+        assert!(core.game_editor_allowed(run.revision, "args"));
+        let revision = run.revision;
+        let entry = |core: &Core| {
+            let mut wire = core.game_permit_for_test().clone();
+            core.pages.tool_wire(GAME, &mut wire, SettingsMove::Replay);
+            wire.management_navigation.unwrap().entry
+        };
+        let root = entry(&core);
+        press(&mut core, "tab-prev")?;
+        let info = core.game_permit_for_test();
+        assert!(info.field("saves").is_some() && info.field("metadata").is_some());
+        assert!(!core.game_editor_allowed(revision, "args"));
+        core.field(GAME, revision, "args", "stale".into())?;
+        assert!(core.game(&id)?.options.args.is_empty());
+        press(&mut core, "step-2")?;
+        let install = core.game_permit_for_test();
+        assert_eq!(entry(&core), root);
+        assert!(core.pages.at_tool_root(GAME));
+        assert!(
+            install.field("repair-entry").is_some() && install.field("library-transfer").is_some()
+        );
+        assert!(install.field("patch").is_none() && install.field("saves").is_none());
+        let mut emu = game.clone();
+        emu.install.runner = Runner::Emulated(wdeck_protocol::PlatformId::Switch2);
+        let emulated = core.game_page(&emu, GameTab::Run);
+        assert!(emulated.field("args").is_none() && emulated.field("locale").is_none());
+        assert!(core
+            .game_page(&emu, GameTab::Install)
+            .field("runner")
+            .is_some());
+        press(&mut core, "hide")?;
+        assert!(!core.game(&id)?.hidden);
+        press(&mut core, "back")?;
+        assert_eq!(
+            core.pages.view(GAME),
+            Some(View::Game(id.clone(), GameTab::Install))
+        );
+        press(&mut core, "hide")?;
+        press(&mut core, "remove")?;
+        assert!(core.game(&id)?.hidden);
+        present_actor(&mut core, Role::Home)?;
+        assert!(!core.known_task(&task));
+        core.game_action(&id, GameAction::Restore)?;
+        assert!(!core.game(&id)?.hidden);
+        let mut unavailable = core.game(&id)?;
+        unavailable.available = false;
+        core.open_game_management(&unavailable)?;
+        present_actor(&mut core, GAME)?;
+        assert_eq!(
+            core.pages.view(GAME),
+            Some(View::Game(id, GameTab::Install))
+        );
+        Ok(())
+    }
 
     #[test]
     fn pause_choices_round_trip_and_reject_stale_indices() {

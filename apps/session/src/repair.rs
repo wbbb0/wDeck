@@ -351,7 +351,7 @@ fn commit(
     );
     let tx = db.unchecked_transaction()?;
     let mut current = db::get(&tx, &original.id())?.context("原安装记录已移除")?;
-    ensure!(&current == original, "原安装记录已变化，请返回游戏详情");
+    ensure!(&current == original, "原安装记录已变化，请返回安装管理");
     ensure!(
         wdeck_archive_ui::policy(&tx, original.install.id)? == scope.policy,
         "存档策略已变化，请重新核对"
@@ -650,7 +650,7 @@ impl Core {
         let id = original.id();
         ensure!(
             db::get(&self.db, &id)?.as_ref() == Some(original),
-            "原安装记录已变化，请返回游戏详情"
+            "原安装记录已变化，请返回安装管理"
         );
         ensure!(
             !self.tasks.present(&id)
@@ -953,7 +953,7 @@ impl Core {
                 || self.management_install(role) != Some(original.install.id)
             {
                 return self
-                    .repair_error(id, anyhow::anyhow!("确认时游戏详情已离开前台，请重新核对"));
+                    .repair_error(id, anyhow::anyhow!("确认时安装管理已离开前台，请重新核对"));
             }
             if !self.admit_task() {
                 return self.repair_error(id, anyhow::anyhow!("系统正忙，请稍后重新核对"));

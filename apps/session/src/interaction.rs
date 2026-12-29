@@ -361,7 +361,20 @@ impl Core {
                 self.workers.queue(Work::Scan);
                 self.workers.queue(Work::Apps);
             }
-            Command::Game { id, action } if r == Role::Home && self.pages.view(r).is_none() => {
+            // Only direct card actions cross the wire without a page
+            // revision. Menu choices require the current Session grant.
+            Command::Game { id, action }
+                if r == Role::Home
+                    && self.pages.view(r).is_none()
+                    && matches!(
+                        action,
+                        GameAction::Menu
+                            | GameAction::Play
+                            | GameAction::Details
+                            | GameAction::Runner(_)
+                            | GameAction::Stop
+                    ) =>
+            {
                 self.game_action(&id, action)?
             }
             Command::PreviewBlur { id, blurred }

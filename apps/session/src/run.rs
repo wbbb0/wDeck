@@ -459,9 +459,9 @@ pub(crate) fn reason(e: launch::LauncherError) -> &'static str {
             "未找到完整的 Proton 和 Steam Linux Runtime，请在运行器检查中查看"
         }
         RuntimeUnavailable => "未找到可用的 Proton ARM64 和 Steam Linux Runtime 4",
-        RuntimeApprovalRequired => "请先在游戏设置中确认 Proton 运行器",
+        RuntimeApprovalRequired => "请先在运行设置中确认 Proton 运行器",
         RuntimeUpdating => "运行器正在更新，请稍后重试",
-        RuntimeChanged => "运行器版本已变化，请在游戏设置中重新确认",
+        RuntimeChanged => "运行器版本已变化，请在运行设置中重新确认",
         PrefixUnavailable => "无法打开独立前缀",
         InstallBusy => "该安装已在使用",
         InvalidWorkingDirectory => "工作目录不可用",

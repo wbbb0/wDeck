@@ -13,20 +13,27 @@ Pocket DS 与 Odin 3 共用一份 Armada ARM64 完整包。正式版本来自 [w
    ```bash
    openssl pkey -pubin -in ~/wdeck-public.pem -outform DER | sha256sum
    ```
-2. 进入可信源码根目录，运行下面的安装命令。工具先核对签名、有效期、平台和整包，再把签名中的包摘要交给完整安装器复核。请等待游戏、下载、云同步和系统更新结束，再运行第二行从原版 Steam 游戏模式进入 wDeck。全新安装也会尝试开启下次开机进入 wDeck，可在电源设置关闭。
+
+2. 进入可信源码根目录，把下面的占位文字替换成通过独立渠道确认的完整标签，勿从下载的清单自动填入。工具会检查签名、标签、有效期、平台和整包，再把签名中的包摘要交给完整安装器复核。安装成功后请等待游戏、下载、云同步和系统更新结束，再从原版 Steam 游戏模式运行最后一行。全新安装会尝试开启下次开机进入 wDeck，可在电源设置关闭。
 
    ```bash
-   python3 -IB tools/issue-release.py install ~/wdeck-assets --public ~/wdeck-public.pem
+   tag='发行方独立确认的完整标签'
+   python3 -IB tools/issue-release.py install ~/wdeck-assets --public ~/wdeck-public.pem --expected-tag "$tag"
+   ```
+
+   ```bash
    ~/.local/share/wdeck/current/platform/armada/enter
    ```
 
-3. 确认主页、正式游戏库和返回原版入口正常。保持 wDeck 主页打开，从同一份源码执行一次登记。
+3. 确认主页、正式游戏库和返回原版入口正常。保持 wDeck 主页打开，从同一份源码执行一次登记。若更换终端，请先重新设置上一步的 `tag`。
 
    ```bash
-   python3 -IB tools/issue-release.py enroll ~/wdeck-assets --public ~/wdeck-public.pem
+   python3 -IB tools/issue-release.py enroll ~/wdeck-assets --public ~/wdeck-public.pem --expected-tag "$tag"
    ```
 
-登记会重新验签，核实运行进程、正式库、版本目录和递增的心跳，然后调用该目录的更新器。断电中断后使用原材料重跑登记命令。仅完全相同的初始记录可补齐，已登记设备不会更换公钥或清空历史。首次登记没有上一版记录，无法通过签名恢复切回登记前的开发版。
+安装中断且还没登记时，重跑原安装命令。若版本目录已经落盘，工具只在未登记且完整目录仍与签名树相符时恢复启动选择，保留开机偏好。目录不符时保留现场，不要手动改链接或覆盖目录。
+
+登记会重新验签，核实运行进程、正式库、版本目录和递增的心跳，然后调用该目录的更新器。登记中断后使用原材料重跑登记命令。仅完全相同的初始记录可补齐，已登记设备不会更换公钥或清空历史。首次登记没有上一版记录，无法通过签名恢复切回登记前的开发版。
 
 ## 日常更新
 

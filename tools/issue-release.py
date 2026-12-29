@@ -134,25 +134,55 @@ def verify(directory, public, resident_from=None):
     print(f"Verified {tag} serial {document['serial']} tree {document['tree']}")
 
 
-def onboard(action, directory, public):
+def resume_install(document):
+    # The installer can be interrupted after publishing the directory but
+    # before selecting it. Never replace that directory or its startup policy.
+    with API["installation"](recovery=True) as base:
+        journal = API["Journal"](base)
+        release = journal.releases / document["tag"]
+
+        def selection():
+            if os.path.lexists(journal.file) or os.path.lexists(journal.config):
+                raise SystemExit("设备已有更新记录，请使用签名更新或继续原登记")
+            return journal.selection_link() if os.path.lexists(base / "current") else None
+
+        original = selection()
+        snapshot = API["validated"](release, API["release"](document))
+
+        def recheck():
+            if (release.resolve(strict=True) != release or API["evidence"](release) != snapshot
+                    or selection() != original):
+                raise SystemExit("核验期间安装目录或启动选择已变化")
+
+        recheck()
+        if original is None or original[0] != release.name:
+            INSTALL["select_release"](release, base, False, before_switch=recheck)
+
+
+def onboard(action, directory, public, expected_tag):
     if API["TARGET"] != ARM or not os.getuid() or os.getuid() != os.geteuid() or os.getenv("WDECK_TRIAL") == "1":
         raise SystemExit("请使用 Armada 掌机的普通登录用户")
     pem = API["read_regular"](public, 1024)
     doc, files = verified_assets(directory, API["key_bytes"](pem))
     tag = doc["tag"]
+    if tag != expected_tag:
+        raise SystemExit("签名版本与预期发行标签不一致")
     installer = TOOLS / "install-armada.py"
     if API["digest"](installer.read_bytes()) != files["platform/armada/install-armada.py"]:
         raise SystemExit("请使用本次发行对应的可信安装工具")
     python = ["/usr/bin/python3", "-IB"]
+    release = Path.home().resolve() / ".local/share/wdeck/releases" / tag
     if action == "install":
-        subprocess.run([*python, installer, tag, "--archive", directory / (tag + ".tar.xz"),
-                        "--sha256", doc["sha256"]], check=True)
+        if os.path.lexists(release):
+            resume_install(doc)
+        else:
+            subprocess.run([*python, installer, tag, "--archive", directory / (tag + ".tar.xz"),
+                            "--sha256", doc["sha256"]], check=True)
         print("请正常进入 wDeck，保持主页打开，再执行 enroll。")
         return
     # Check the program actually using the formal database. A selected
     # directory alone may be waiting for the next login.
     status = runpy.run_path(str(TOOLS / "device-status.py"))
-    release = Path.home().resolve() / ".local/share/wdeck/releases" / tag
     snapshot = API["validated"](release, API["release"](doc))
     try:
         live = status["inspect"](None)
@@ -191,6 +221,8 @@ def main():
         check.add_argument("--public", required=True, type=Path, help="independently trusted public PEM")
         if name == "verify":
             check.add_argument("--resident-from", type=Path, help="prior signed assets for immediate switching")
+        else:
+            check.add_argument("--expected-tag", required=True, help="independently confirmed release tag")
     args = cli.parse_args()
     os.umask(0o077)
     if args.action == "init":
@@ -201,7 +233,7 @@ def main():
         prior = args.resident_from.resolve(strict=True) if args.resident_from else None
         verify(args.directory.resolve(strict=True), args.public, prior)
     else:
-        onboard(args.action, args.directory.resolve(strict=True), args.public)
+        onboard(args.action, args.directory.resolve(strict=True), args.public, args.expected_tag)
 
 
 if __name__ == "__main__":

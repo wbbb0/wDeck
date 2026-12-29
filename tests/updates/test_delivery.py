@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -165,6 +166,7 @@ class Delivery(unittest.TestCase):
         issue = runpy.run_path(str(TOOLS / "issue-release.py"))
         private, public = self.keys()
         assets = self.signed(private, 23)
+        other = self.signed(private, 24, replace="wdeck-home")
         document = API["decode"]((assets / "release.json").read_bytes())
         tag = document["tag"]
         release = self.root / ".local/share/wdeck/releases" / tag
@@ -189,27 +191,96 @@ class Delivery(unittest.TestCase):
         with (patch.dict(issue["API"], api), patch.object(os, "getuid", return_value=1000),
               patch.object(os, "geteuid", return_value=1000), patch.object(Path, "home", return_value=self.root),
               patch.object(runpy, "run_path", return_value=status), patch.object(subprocess, "run", command)):
-            issue["onboard"]("install", assets, public)
+            for action in ("install", "enroll"):
+                with self.assertRaisesRegex(SystemExit, "标签"):
+                    issue["onboard"](action, other, public, tag)
+            self.assertFalse(calls)
+            issue["onboard"]("install", assets, public, tag)
             self.assertEqual(calls.pop(), [TOOLS / "install-armada.py", tag, "--archive",
                                            assets / (tag + ".tar.xz"), "--sha256", document["sha256"]])
             for wrong in (dict(release="older"), dict(formal_library=False), dict(schema=0)):
                 with patch.dict(live, wrong), self.assertRaises(SystemExit):
-                    issue["onboard"]("enroll", assets, public)
+                    issue["onboard"]("enroll", assets, public, tag)
             offline = Mock(side_effect=RuntimeError("heartbeat"))
             with patch.dict(status, {"inspect": offline}), self.assertRaisesRegex(SystemExit, "heartbeat"):
-                issue["onboard"]("enroll", assets, public)
+                issue["onboard"]("enroll", assets, public, tag)
             with patch.dict(issue["API"], {"evidence": lambda path: None}), self.assertRaises(SystemExit):
-                issue["onboard"]("enroll", assets, public)
+                issue["onboard"]("enroll", assets, public, tag)
             self.assertFalse(calls)
-            issue["onboard"]("enroll", assets, public)
+            issue["onboard"]("enroll", assets, public, tag)
             args = calls.pop()
             self.assertEqual(args[:3], [release / "platform/armada/wdeck-update.py", "enroll", "--public"])
             self.assertEqual(args[4:], ["--tree", document["tree"], "--serial", "23", "--channel", "stable",
                                         "--source", API["GITHUB_LATEST"]])
             (assets / "release.sig").write_bytes(bytes(64))
             with self.assertRaisesRegex(issue["API"]["Failure"], "signature"):
-                issue["onboard"]("install", assets, public)
+                issue["onboard"]("install", assets, public, tag)
             self.assertFalse(calls)
+
+    def test_interrupted_initial_selection_reuses_only_the_original_tree_under_lock(self):
+        issue = runpy.run_path(str(TOOLS / "issue-release.py"))
+        private, public = self.keys()
+        assets = self.signed(private, 30)
+        api = issue["API"]
+        doc, _ = issue["verified_assets"](assets, api["key_bytes"](public.read_bytes()))
+        tag = doc["tag"]
+        base = self.root / ".local/share/wdeck"
+        final = base / "releases" / tag
+        current = base / "current"
+        main = issue["INSTALL"]["main"]
+        resume = issue["resume_install"]
+        argv = ["installer", tag, "--archive", str(assets / (tag + ".tar.xz")), "--sha256", doc["sha256"]]
+        real = subprocess.run
+
+        def command(args, **opts):
+            if args[0] == "/usr/bin/ldd":
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            return real(args, **opts)
+
+        self.addCleanup(os.umask, os.umask(0o077))
+        # Exercise the real rename, verification and selection with synthetic
+        # ARM binaries. Only the host architecture and ldd are substituted.
+        with (patch.dict(os.environ, HOME=str(self.root), XDG_DATA_HOME=""),
+              patch.object(os, "uname", return_value=Mock(machine="aarch64")),
+              patch.object(subprocess, "run", command),
+              patch.dict(api["validated"].__globals__, MACHINE="aarch64", TARGET=issue["ARM"],
+                         NEEDED=INSTALL["required_files"](issue["ARM"]))):
+            with (patch.object(sys, "argv", argv),
+                  patch.dict(main.__globals__, select_release=Mock(side_effect=InterruptedError)),
+                  self.assertRaises(InterruptedError)):
+                main()
+            inode = final.stat().st_ino
+            self.assertFalse(current.is_symlink())
+            with api["installation"](recovery=True), self.assertRaisesRegex(api["Failure"], "busy"):
+                resume(doc)
+            with self.assertRaisesRegex(api["Failure"], "incompatible"):
+                resume(doc | {"tree": "0" * 64})
+            for name in ("update-trust.json", "update-state.json"):
+                marker = base / name
+                marker.touch()
+                with self.assertRaisesRegex(SystemExit, "更新记录"):
+                    resume(doc)
+                marker.unlink()
+            select = issue["INSTALL"]["select_release"]
+
+            def changed(*args, **kwargs):
+                current.symlink_to("releases/other")
+                select(*args, **kwargs)
+
+            with patch.dict(issue["INSTALL"], select_release=changed), self.assertRaisesRegex(SystemExit, "变化"):
+                resume(doc)
+            self.assertEqual(os.readlink(current), "releases/other")
+            current.unlink()
+            self.assertFalse(current.is_symlink())
+            resume(doc)
+            self.assertEqual(current.resolve(strict=True), final)
+            self.assertEqual(final.stat().st_ino, inode)
+            before = current.lstat()
+            resume(doc)
+            self.assertTrue(os.path.samestat(before, current.lstat()))
+            (final / "bin/wdeck-home").write_bytes(b"changed")
+            with self.assertRaisesRegex(api["Failure"], "incompatible"):
+                resume(doc)
 
     def test_public_release_preparation_and_readback_verify_same_three_assets(self):
         issue = runpy.run_path(str(TOOLS / "issue-release.py"))

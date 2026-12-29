@@ -151,6 +151,14 @@ pub(crate) trait Backend: Send + 'static {
     fn verify_focus(&self) -> Result<(), OutputLoss> {
         Ok(())
     }
+    fn begin_output_batch(&self) {}
+    fn output_ready(&self) -> Result<(), OutputLoss> {
+        Ok(())
+    }
+    // Linux remembers the actual injected codes, including uncertain presses.
+    fn fence_owns_releases(&self) -> bool {
+        false
+    }
     fn fence(&mut self) -> Result<(), OutputLoss> {
         Ok(())
     }
@@ -192,7 +200,7 @@ impl Backend for FakeBackend {
     }
 }
 
-fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
+pub(crate) fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
     let (channel, command_rx) = mpsc::channel();
     #[cfg(target_os = "linux")]
     let wake = Arc::new(crate::wake::Wake::new()?);
@@ -215,6 +223,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                 #[cfg(target_os = "linux")]
                 wake.clear();
                 let now = Instant::now();
+                backend.begin_output_batch();
                 refresh_seat(&mut engine, &mut backend, &event_tx, now);
                 let mut command_count = 0;
                 let mut stop = false;
@@ -237,6 +246,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                 if stop {
                     break;
                 }
+                backend.begin_output_batch();
                 let batch = backend.poll(now);
                 // A device edge can arrive during poll. Validate against the
                 // end of this read, never against the preceding wakeup.
@@ -394,10 +404,15 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            engine.close_gate();
-            let _ = backend.close_gamepad();
-            let _ = drain(&mut engine, &mut backend, &event_tx);
-            let _ = backend.fence();
+            backend.begin_output_batch();
+            if let Err(reason) = retire_output(&mut engine, &mut backend, &event_tx) {
+                // The session may already have stopped consuming events.
+                eprintln!("wDeck input: output neutralization incomplete at shutdown");
+                let _ = event_tx.send(InputEvent::OutputLost {
+                    generation: engine.generation,
+                    reason,
+                });
+            }
         })?;
     Ok(InputWorker {
         commands,
@@ -560,6 +575,7 @@ fn handle(
     command: InputCommand,
     now: Instant,
 ) {
+    backend.begin_output_batch();
     let result = match command {
         InputCommand::RoutedKey { .. }
         | InputCommand::Contact { .. }
@@ -774,6 +790,19 @@ fn drain(
     if wrote && result.is_ok() {
         result = backend.flush();
     }
+    if result.is_ok()
+        && outgoing.iter().any(|e| {
+            matches!(
+                e,
+                InputEvent::Stopped { .. }
+                    | InputEvent::FocusReady { .. }
+                    | InputEvent::RoutesReady { .. }
+                    | InputEvent::KeyboardCaptureReady { .. }
+            )
+        })
+    {
+        result = backend.output_ready();
+    }
     outgoing.retain(|event| {
         let generation = match event {
             InputEvent::Stopped { generation }
@@ -882,6 +911,20 @@ fn fault(
     events: &Sender<InputEvent>,
     reason: OutputLoss,
 ) -> bool {
+    let cleanup = retire_output(engine, backend, events);
+    let clean = cleanup.is_ok();
+    let _ = events.send(InputEvent::OutputLost {
+        generation: engine.generation,
+        reason: cleanup.err().unwrap_or(reason),
+    });
+    clean
+}
+
+fn retire_output(
+    engine: &mut Engine,
+    backend: &mut impl Backend,
+    events: &Sender<InputEvent>,
+) -> Result<(), OutputLoss> {
     engine.close_gate();
     engine.pending = false;
     // These actions may have been queued before the route failed.
@@ -914,6 +957,7 @@ fn fault(
                 | InputEvent::Stopped { .. }
                 | InputEvent::FocusReady { .. }
         ),
+        Effect::Output(_) | Effect::KeyboardOutput { .. } if backend.fence_owns_releases() => false,
         Effect::Output(OutputEvent::Button(_, false)) => true,
         Effect::Output(OutputEvent::Axis(_, center)) => *center == 0.0,
         Effect::Output(OutputEvent::RawAxis(_, center)) => *center == 0,
@@ -924,20 +968,11 @@ fn fault(
     // Try to neutralize the previously owned output before closing the lease.
     let neutralize = drain(engine, backend, events);
     let fence = backend.fence();
-    let neutralized = neutralize
-        .as_ref()
-        .err()
-        .is_none_or(|error| error.target_invalid());
-    let clean = gamepad.is_ok() && fence.is_ok() && neutralized;
-    let reason = [gamepad, fence, neutralize]
-        .into_iter()
-        .find_map(|result| result.err().filter(|error| !error.target_invalid()))
-        .unwrap_or(reason);
-    let _ = events.send(InputEvent::OutputLost {
-        generation: engine.generation,
-        reason,
-    });
-    clean
+    // A stale target is harmless only after the actual fence succeeded.
+    gamepad.and(fence).and(match neutralize {
+        Err(error) if error.target_invalid() => Ok(()),
+        other => other,
+    })
 }
 
 #[cfg(test)]

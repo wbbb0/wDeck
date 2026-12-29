@@ -4,8 +4,11 @@ use crate::{
 };
 use std::{
     io,
-    sync::mpsc::{self, Receiver, Sender},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -25,6 +28,7 @@ pub struct InputWorker {
 #[derive(Clone)]
 pub struct InputCommands {
     channel: Sender<InputCommand>,
+    stopping: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     wake: Arc<crate::wake::Wake>,
 }
@@ -35,7 +39,12 @@ impl InputCommands {
         reason = "returns the original unsent command"
     )]
     pub fn send(&self, command: InputCommand) -> Result<(), mpsc::SendError<InputCommand>> {
+        let shutdown = matches!(command, InputCommand::Shutdown);
         self.channel.send(command)?;
+        if shutdown {
+            // An exit is a cancellation barrier, not another queued route.
+            self.stopping.store(true, Ordering::Release);
+        }
         #[cfg(target_os = "linux")]
         self.wake.notify();
         Ok(())
@@ -202,12 +211,14 @@ impl Backend for FakeBackend {
 
 pub(crate) fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
     let (channel, command_rx) = mpsc::channel();
+    let stopping = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "linux")]
     let wake = Arc::new(crate::wake::Wake::new()?);
     #[cfg(target_os = "linux")]
     backend.set_wake(wake.clone());
     let commands = InputCommands {
         channel,
+        stopping: stopping.clone(),
         #[cfg(target_os = "linux")]
         wake: wake.clone(),
     };
@@ -219,22 +230,23 @@ pub(crate) fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
             let mut next_command = None;
             let mut mapped_frame = Vec::new();
             let mut next_keyboard_focus_check = Instant::now();
-            'input: loop {
+            'input: while !stopping.load(Ordering::Acquire) {
                 #[cfg(target_os = "linux")]
                 wake.clear();
                 let now = Instant::now();
                 backend.begin_output_batch();
                 refresh_seat(&mut engine, &mut backend, &event_tx, now);
                 let mut command_count = 0;
-                let mut stop = false;
                 for _ in 0..128 {
+                    if stopping.load(Ordering::Acquire) {
+                        break 'input;
+                    }
                     let command = match next_command
                         .take()
                         .map_or_else(|| command_rx.try_recv(), Ok)
                     {
                         Ok(InputCommand::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
-                            stop = true;
-                            break;
+                            break 'input;
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Ok(command) => command,
@@ -243,7 +255,7 @@ pub(crate) fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                     handle(&mut engine, &mut backend, &event_tx, command, now);
                     command_count += 1;
                 }
-                if stop {
+                if stopping.load(Ordering::Acquire) {
                     break;
                 }
                 backend.begin_output_batch();

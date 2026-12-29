@@ -37,7 +37,8 @@ pub(super) struct Output {
     timer: Option<Timer>,
     connector: Connector,
     deadline: Cell<Option<Instant>>,
-    unresolved: BTreeSet<(u8, u8)>,
+    // Some(empty) means the levels settled but the final barrier failed.
+    unresolved: Option<BTreeSet<(u8, u8)>>,
     x11: Option<X11>,
     window: Option<u32>,
     game_target: bool,
@@ -56,7 +57,7 @@ impl Output {
             timer: None,
             connector: Connector::default(),
             deadline: Cell::new(None),
-            unresolved: BTreeSet::new(),
+            unresolved: None,
             x11: None,
             window: None,
             game_target: false,
@@ -80,7 +81,7 @@ impl Output {
     }
 
     pub fn ready(&self) -> Result<(), OutputLoss> {
-        if self.unresolved.is_empty() {
+        if self.unresolved.is_none() {
             Ok(())
         } else {
             Err(UNRELEASED.into())
@@ -294,7 +295,12 @@ impl Output {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn flush(&mut self) -> Result<(), OutputLoss> {
+        self.flush_if(|| true)
+    }
+
+    pub fn flush_if(&mut self, mut authorized: impl FnMut() -> bool) -> Result<(), OutputLoss> {
         let end = self.end();
         let window = self
             .window
@@ -325,7 +331,13 @@ impl Output {
             )?);
         }
         let guard = timer.arm(&x11.socket, end)?;
-        guard.finish(x11.emit(window, base_scope, allow_menus, events.as_slice()))
+        guard.finish(x11.emit(
+            window,
+            base_scope,
+            allow_menus,
+            events.as_slice(),
+            &mut authorized,
+        ))
     }
 
     #[cfg(test)]
@@ -333,7 +345,7 @@ impl Output {
         self.retire(|| true)
     }
 
-    pub fn retire(&mut self, authorized: impl Fn() -> bool) -> Result<(), OutputLoss> {
+    pub fn retire(&mut self, mut authorized: impl FnMut() -> bool) -> Result<(), OutputLoss> {
         self.pending.clear();
         self.pending_exact_focus = false;
         self.window = None;
@@ -346,28 +358,32 @@ impl Output {
         };
         let timer = self.timer.as_ref().unwrap();
         let end = self.end();
-        let direct = if !x.held.is_empty() && authorized() {
-            timer.arm(&x.socket, end).and_then(|guard| {
-                guard.finish(recovery::release(&x.connection, &mut x.held, &authorized))
-            })
+        let direct = if !x.held.is_empty() && x.releasing.is_none() && authorized() {
+            timer
+                .arm(&x.socket, end)
+                .and_then(|guard| guard.finish(recovery::release(&mut x, &mut authorized)))
         } else {
             Ok(())
         };
         deadline::interrupt(&x.socket);
-        if x.held.is_empty() {
-            return direct;
+        if x.held.is_empty() && direct.is_ok() {
+            return Ok(());
         }
-        self.unresolved = x.held;
-        if !self.unresolved.is_empty() && authorized() {
+        let held = self.unresolved.insert(x.held);
+        if !held.is_empty() && authorized() {
             if let Some(rescue) = x.rescue {
                 rescue
                     .release(
                         timer,
                         end + RELEASE_BUDGET,
-                        &mut self.unresolved,
-                        &authorized,
+                        held,
+                        x.releasing,
+                        &mut authorized,
                     )
                     .map_err(|_| OutputLoss::from(UNRELEASED))?;
+                if held.is_empty() {
+                    self.unresolved = None;
+                }
             }
         }
         self.ready()
@@ -384,6 +400,8 @@ struct X11 {
     follow_menus: bool,
     keys: BTreeMap<Key, u8>,
     held: BTreeSet<(u8, u8)>,
+    // Checked requests are serialized. Only one release can lack a reply.
+    releasing: Option<(u8, u8)>,
 }
 
 impl X11 {
@@ -452,6 +470,7 @@ impl X11 {
             root,
             keys,
             held: BTreeSet::new(),
+            releasing: None,
         })
     }
 
@@ -544,6 +563,7 @@ impl X11 {
         base_scope: Option<&Cell<bool>>,
         allow_menus: bool,
         events: &[OutputEvent],
+        authorized: &mut impl FnMut() -> bool,
     ) -> Result<(), OutputLoss> {
         // Keep a checked X11 focus stable through the short XTest batch.
         let grab = self.connection.grab_server().map_err(xerror)?;
@@ -572,7 +592,7 @@ impl X11 {
                         down[usize::from(code / 8)] &= !(1 << (code % 8));
                     }
                 }
-                self.emit_grabbed(target, base_scope, allow_menus, events, down)
+                self.emit_grabbed(target, base_scope, allow_menus, events, down, authorized)
             });
         #[cfg(test)]
         fault_tests::pause(&self.connection, fault_tests::At::BeforeUngrab);
@@ -595,6 +615,7 @@ impl X11 {
         allow_menus: bool,
         events: &[OutputEvent],
         foreign_keys: [u8; 32],
+        authorized: &mut impl FnMut() -> bool,
     ) -> Result<(), OutputLoss> {
         self.check_focus(target, base_scope, allow_menus)?;
         for &event in events {
@@ -604,7 +625,7 @@ impl X11 {
                         format!("{key:?} has no keycode in the main display layout")
                     })?;
                     if foreign_keys[usize::from(code / 8)] & (1 << (code % 8)) == 0 {
-                        self.button(xproto::KEY_PRESS_EVENT, code, pressed)?;
+                        self.button(xproto::KEY_PRESS_EVENT, code, pressed, authorized)?;
                     }
                 }
                 OutputEvent::Button(OutputButton::Mouse(button), pressed) => {
@@ -623,11 +644,14 @@ impl X11 {
                         self.held.contains(&(xproto::BUTTON_PRESS_EVENT, code))
                     };
                     if deliver {
-                        self.button(xproto::BUTTON_PRESS_EVENT, code, pressed)?;
+                        self.button(xproto::BUTTON_PRESS_EVENT, code, pressed, authorized)?;
                     }
                 }
                 OutputEvent::Move(dx, dy) => {
                     if dx != 0 || dy != 0 {
+                        if !authorized() {
+                            return Err(OutputLoss::SeatUnavailable);
+                        }
                         self.connection
                             .xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 1, 0, 0, dx, dy, 0)
                             .map_err(xerror)?
@@ -637,8 +661,8 @@ impl X11 {
                 }
                 OutputEvent::Scroll(horizontal, vertical) => {
                     if self.pointer_allowed(target, base_scope.is_some_and(Cell::get))? {
-                        self.wheel(horizontal, 7, 6)?;
-                        self.wheel(vertical, 5, 4)?;
+                        self.wheel(horizontal, 7, 6, authorized)?;
+                        self.wheel(vertical, 5, 4, authorized)?;
                     }
                 }
                 _ => return Err("native gamepad event entered XTest output".into()),
@@ -726,16 +750,27 @@ impl X11 {
         Ok(hit.same_screen && hit.child == target)
     }
 
-    fn button(&mut self, kind: u8, code: u8, pressed: bool) -> Result<(), OutputLoss> {
+    fn button(
+        &mut self,
+        kind: u8,
+        code: u8,
+        pressed: bool,
+        authorized: &mut impl FnMut() -> bool,
+    ) -> Result<(), OutputLoss> {
         // Don't claim a key or a drag already held by a different source.
         // Check under the same grab as the first press, never on repeats.
         let owned = self.held.contains(&(kind, code));
         if !pressed && !owned {
             return Ok(());
         }
+        if !authorized() {
+            return Err(OutputLoss::SeatUnavailable);
+        }
         let first = pressed && !owned;
         if first {
             self.held.insert((kind, code));
+        } else if !pressed {
+            self.releasing = Some((kind, code));
         }
         let request = self
             .connection
@@ -757,12 +792,19 @@ impl X11 {
             return Err(xerror(error));
         }
         if !pressed {
+            self.releasing = None;
             self.held.remove(&(kind, code));
         }
         Ok(())
     }
 
-    fn wheel(&mut self, amount: i8, positive: u8, negative: u8) -> Result<(), OutputLoss> {
+    fn wheel(
+        &mut self,
+        amount: i8,
+        positive: u8,
+        negative: u8,
+        authorized: &mut impl FnMut() -> bool,
+    ) -> Result<(), OutputLoss> {
         let code = if amount > 0 { positive } else { negative };
         if amount == 0
             || recovery::down(
@@ -775,8 +817,8 @@ impl X11 {
             return Ok(());
         }
         for _ in 0..amount.unsigned_abs().min(32) {
-            self.button(xproto::BUTTON_PRESS_EVENT, code, true)?;
-            self.button(xproto::BUTTON_PRESS_EVENT, code, false)?;
+            self.button(xproto::BUTTON_PRESS_EVENT, code, true, authorized)?;
+            self.button(xproto::BUTTON_PRESS_EVENT, code, false, authorized)?;
         }
         Ok(())
     }

@@ -298,6 +298,7 @@ pub(super) struct Seat {
     revalidate_same_target: bool,
     targets_dirty: bool,
     authority_dirty: bool,
+    overflow: bool,
     cleanup_failed: bool,
     marker: Option<Marker>,
     wanted: State,
@@ -361,6 +362,7 @@ impl Seat {
             revalidate_same_target: false,
             targets_dirty: true,
             authority_dirty: true,
+            overflow: false,
             cleanup_failed: false,
             marker: None,
             wanted: State::Unknown,
@@ -409,14 +411,15 @@ impl Seat {
         });
     }
 
-    pub(super) fn refresh(&mut self, now: Instant) -> Change {
-        let mut overflow = false;
+    // Waiting for X may span a seat change. Consume only the watch events
+    // here, leaving all lease transitions to refresh(), including overflow.
+    fn observe_changes(&mut self) {
         if let Some(watch) = &mut self.watch {
             match watch.changed() {
                 Ok(changed) => {
-                    overflow = changed.overflow;
-                    self.authority_dirty |= changed.authority || overflow;
-                    self.targets_dirty |= changed.targets || overflow;
+                    self.overflow |= changed.overflow;
+                    self.authority_dirty |= changed.authority || changed.overflow;
+                    self.targets_dirty |= changed.targets || changed.overflow;
                 }
                 Err(e) => {
                     eprintln!("wDeck controller authority unavailable: {e}");
@@ -425,6 +428,24 @@ impl Seat {
                 }
             }
         }
+    }
+
+    pub(super) fn owns_output(&mut self, expected: Option<u64>) -> bool {
+        self.observe_changes();
+        !self.authority_dirty && expected.is_some() && self.active_sequence() == expected
+    }
+
+    pub(super) fn can_inject(&mut self, expected: Option<u64>) -> bool {
+        // Withdrawal of the device pair stops new output. The same active
+        // seat can still neutralize the old pair before acknowledging it.
+        self.owns_output(expected)
+            && !self.cleanup_failed
+            && !(self.targets_dirty && self.active.is_some())
+    }
+
+    pub(super) fn refresh(&mut self, now: Instant) -> Change {
+        self.observe_changes();
+        let overflow = std::mem::take(&mut self.overflow);
         let was_active = self.authority_active();
         let previous = self.marker;
         if self.authority_dirty {
@@ -569,7 +590,7 @@ fn same_file(old: &File, new: &File) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -597,6 +618,38 @@ mod tests {
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
         let seat = Seat::open(root.path().to_path_buf(), pid)?;
         Ok((root, seat))
+    }
+
+    pub(in crate::linux) fn active_fixture() -> io::Result<(tempfile::TempDir, Seat)> {
+        let (root, mut seat) = fixture(std::process::id() as _)?;
+        write_state(&seat, 1, "active", 0)?;
+        atomic_file(&root.path().join("controller-targets"), VALID)?;
+        assert!(matches!(seat.refresh(Instant::now()), Change::Issue(_)));
+        Ok((root, seat))
+    }
+
+    #[test]
+    fn pending_output_checks_preserve_changes_for_normal_seat_refresh() -> io::Result<()> {
+        let (root, mut seat) = active_fixture()?;
+        let sequence = seat.active_sequence();
+        assert!(seat.can_inject(sequence));
+        assert!(!seat.can_inject(None));
+        fs::remove_file(root.path().join("controller-targets"))?;
+        assert!(!seat.can_inject(sequence));
+        assert!(seat.owns_output(sequence));
+        assert!(matches!(seat.refresh(Instant::now()), Change::Revoke));
+        seat.finish(true);
+        assert!(root.path().join("controller-neutral").is_file());
+        let lost = monotonic_ns().unwrap();
+        write_state(&seat, 2, "inactive", lost)?;
+        write_state(&seat, 3, "active", lost)?;
+        assert!(!seat.owns_output(sequence));
+        assert!(matches!(seat.refresh(Instant::now()), Change::Revoke));
+        seat.finish(true);
+        assert!(matches!(seat.refresh(Instant::now()), Change::Same));
+        assert!(!seat.can_inject(sequence));
+        assert!(seat.can_inject(seat.active_sequence()));
+        Ok(())
     }
 
     #[test]

@@ -358,8 +358,12 @@ impl Backend for LinuxBackend {
     }
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss> {
         self.mapped = matches!(target, Target::Game { .. }) && mode == OutputMode::MappedXbox;
+        let expected = self.active_seat_sequence();
         self.output.prepare(target, mode)?;
-        self.output_seat = self.active_seat_sequence();
+        if expected.is_some() && self.seat.as_mut().is_some_and(|s| !s.can_inject(expected)) {
+            return Err(OutputLoss::SeatUnavailable);
+        }
+        self.output_seat = expected;
         Ok(())
     }
     fn output(&mut self, event: OutputEvent) -> Result<(), OutputLoss> {
@@ -390,7 +394,9 @@ impl Backend for LinuxBackend {
         self.output.write_keyboard(key, pressed)
     }
     fn flush(&mut self) -> Result<(), OutputLoss> {
-        self.output.flush()?;
+        let expected = self.output_seat;
+        self.output
+            .flush_if(|| self.seat.as_mut().is_none_or(|s| s.can_inject(expected)))?;
         if let Some(route) = self.private.as_mut().filter(|route| route.active) {
             if let Some(report) = &mut route.mapped {
                 report
@@ -413,20 +419,10 @@ impl Backend for LinuxBackend {
         true
     }
     fn fence(&mut self) -> Result<(), OutputLoss> {
-        let seat = self.seat.as_ref();
         let expected = self.output_seat;
-        let result = self.output.retire(|| {
-            seat.is_none_or(|s| {
-                // A pending authority change is not a lease for global XTest.
-                s.authority_active()
-                    && s.active_sequence() == expected
-                    && !s.refresh_due()
-                    && s.fds().all(|fd| {
-                        let mut watch = readable(fd);
-                        unsafe { libc::poll(&mut watch, 1, 0) == 0 }
-                    })
-            })
-        });
+        let result = self
+            .output
+            .retire(|| self.seat.as_mut().is_none_or(|s| s.owns_output(expected)));
         self.record_cleanup(&result);
         result
     }

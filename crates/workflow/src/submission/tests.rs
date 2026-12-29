@@ -94,7 +94,7 @@ impl Import {
     fn event(&mut self) -> Result<Vec<Outcome>> {
         loop {
             let event = self.w.events().recv_timeout(Duration::from_secs(5))?;
-            let cleanup = matches!(event.completion, Completion::DiscardedArt(_));
+            let cleanup = matches!(event.completion, Completion::DiscardedArt(..));
             let result = self.w.handle(&self.db, event, register)?;
             if !cleanup {
                 return Ok(result);
@@ -148,7 +148,7 @@ impl Import {
             > 0
         {
             let event = self.w.events().recv_timeout(Duration::from_secs(5))?;
-            assert!(matches!(event.completion, Completion::DiscardedArt(_)));
+            assert!(matches!(event.completion, Completion::DiscardedArt(..)));
             self.w.handle(&self.db, event, register)?;
         }
         Ok(())
@@ -469,7 +469,7 @@ fn selected_art_survives_restart_and_a_failed_save_stays_in_the_editor() -> Resu
         if matches!(event.completion, Completion::Promoted(_, _, Ok(_))) {
             break;
         }
-        assert!(matches!(event.completion, Completion::DiscardedArt(_)));
+        assert!(matches!(event.completion, Completion::DiscardedArt(..)));
         f.w.handle(&f.db, event, register)?;
     }
     f.restart()?;
@@ -484,6 +484,87 @@ fn selected_art_survives_restart_and_a_failed_save_stays_in_the_editor() -> Resu
     assert_eq!(fs::read(&game.art.cover)?, b"kept");
     f.wait_for_reap()?;
     assert!(!Path::new(&installed_art.cover).exists());
+    Ok(())
+}
+
+#[test]
+fn interrupted_artwork_batch_reaps_only_recorded_files_and_retries_after_restart() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for interrupted in [false, true] {
+        let mut f = Import::new()?;
+        f.complete(f.prepared())?;
+        fs::create_dir(&f.w.art_dir)?;
+        fs::set_permissions(&f.w.art_dir, fs::Permissions::from_mode(0o700))?;
+        let t = f.w.task(&f.key)?;
+        t.cache_path()?;
+        let sample = local_worker::tests::sample(t.editor.cache.as_ref().unwrap(), b"original")?;
+        t.art.cover = t.remember_image(&sample);
+        // The original finishes before copying the corrupt second file fails.
+        fs::write(&sample.thumbnail, b"corrupt")?;
+        f.field("confirm")?;
+        let event = f.w.events().recv_timeout(Duration::from_secs(5))?;
+        assert!(matches!(
+            event.completion,
+            Completion::Submission(_, Err(_))
+        ));
+        let id: String =
+            f.db.query_row("SELECT id FROM workflow_art_stages", [], |r| r.get(0))?;
+        let dir = f.w.art_dir.join(".import-staging").join(id);
+        assert!(!dir.join(".selected").exists());
+        assert_eq!(
+            fs::read(dir.join(sample.original.file_name().unwrap()))?,
+            b"original"
+        );
+        if interrupted {
+            drop(event);
+            let other = dir.join("other-owner");
+            fs::write(&other, b"unrelated")?;
+            f.restart()?;
+            let event = f.w.events().recv_timeout(Duration::from_secs(5))?;
+            assert!(matches!(
+                event.completion,
+                Completion::DiscardedArt(_, false)
+            ));
+            f.w.handle(&f.db, event, register)?;
+            assert!(!f.w.busy());
+            assert_eq!(fs::read(&other)?, b"unrelated");
+            assert_eq!(
+                f.db.query_row("SELECT count(*) FROM workflow_art_stages", [], |r| r
+                    .get::<_, i64>(0))?,
+                1
+            );
+            fs::remove_file(other)?;
+            f.restart()?;
+        } else {
+            f.w.handle(&f.db, event, register)?;
+        }
+        f.wait_for_reap()?;
+        assert!(!dir.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_selected_thumbnail_does_not_publish_its_original() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Import::new()?;
+    fs::create_dir(&f.w.art_dir)?;
+    fs::set_permissions(&f.w.art_dir, fs::Permissions::from_mode(0o700))?;
+    let t = f.w.task(&f.key)?;
+    t.cache_path()?;
+    let sample = local_worker::tests::sample(t.editor.cache.as_ref().unwrap(), b"pair")?;
+    t.art.cover = t.remember_image(&sample);
+    f.submit()?;
+    let path = Path::new(&f.w.tasks[&f.key].art.cover);
+    fs::remove_file(path.with_file_name(sample.thumbnail.file_name().unwrap()))?;
+    f.complete(f.prepared())?;
+    f.drain()?;
+    assert_eq!(f.count()?, 0);
+    assert!(!f
+        .w
+        .art_dir
+        .join(sample.original.file_name().unwrap())
+        .exists());
     Ok(())
 }
 
@@ -530,7 +611,22 @@ fn crash_or_cancel_cleans_only_private_selected_pairs_and_preserves_shared_files
             drop(event);
             f.restart()?;
         }
-        f.wait_for_reap()?;
+        if case == "replaced" {
+            let event = f.w.events().recv_timeout(Duration::from_secs(5))?;
+            assert!(matches!(
+                event.completion,
+                Completion::DiscardedArt(_, false)
+            ));
+            f.w.handle(&f.db, event, register)?;
+            assert_eq!(
+                f.db.query_row("SELECT count(*) FROM workflow_art_stages", [], |r| r
+                    .get::<_, i64>(0))?,
+                1
+            );
+            assert!(!f.w.busy());
+        } else {
+            f.wait_for_reap()?;
+        }
         assert_eq!(fs::read(&shared[0])?, b"same digest");
         if case == "replaced" {
             assert_eq!(fs::read(&private)?, b"other owner");
@@ -626,7 +722,9 @@ fn missing_submitted_picture_stops_publication_and_keeps_editor_accessible() -> 
     let t = f.w.task(&f.key)?;
     t.cache_path()?;
     let kept = local_worker::tests::sample(t.editor.cache.as_ref().unwrap(), b"cover")?;
+    let retained = local_worker::tests::sample(t.editor.cache.as_ref().unwrap(), b"retained")?;
     t.art.cover = t.remember_image(&kept);
+    t.art.hero = t.remember_image(&retained);
     f.submit()?;
     fs::remove_file(&f.w.tasks[&f.key].art.cover)?;
     storage::record_prepared(&f.db, f.job.id, &f.prepared()?)?;
@@ -641,6 +739,15 @@ fn missing_submitted_picture_stops_publication_and_keeps_editor_accessible() -> 
     f.submit()?;
     f.drain()?;
     assert_eq!(f.count()?, 1);
+    assert_eq!(
+        fs::read(f.w.art_dir.join(retained.original.file_name().unwrap()))?,
+        b"retained"
+    );
+    assert_eq!(
+        fs::read(f.w.art_dir.join(retained.thumbnail.file_name().unwrap()))?,
+        b"retained"
+    );
+    f.wait_for_reap()?;
     Ok(())
 }
 

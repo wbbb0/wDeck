@@ -103,7 +103,7 @@ pub(crate) enum Completion {
     Cleanup(Box<Job>, Result<()>),
     Metadata(u64, Result<Metadata>),
     Submission(u64, Result<Box<crate::submission::Saved>>),
-    DiscardedArt(uuid::Uuid),
+    DiscardedArt(uuid::Uuid, bool),
     Promoted(
         u64,
         Option<u64>,

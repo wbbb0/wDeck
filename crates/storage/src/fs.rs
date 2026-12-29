@@ -561,7 +561,7 @@ impl Dir {
         )
     }
 
-    pub(crate) fn create_unnamed_file(&self, mode: u32) -> io::Result<File> {
+    pub fn create_unnamed_file(&self, mode: u32) -> io::Result<File> {
         file_from_fd(
             unsafe {
                 libc::openat(
@@ -575,7 +575,7 @@ impl Dir {
         )
     }
 
-    pub(crate) fn link_unnamed_file(&self, file: &File, name: &OsStr) -> io::Result<()> {
+    pub fn link_unnamed_file(&self, file: &File, name: &OsStr) -> io::Result<()> {
         let name = component(name)?;
         let descriptor = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
         check(unsafe {

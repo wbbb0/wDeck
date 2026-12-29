@@ -1,0 +1,54 @@
+import {FocusRing} from "focus.slint";
+import {Curves} from "theme.slint";
+
+// Outer bounds in the two sheets' common parent, before scrolling.
+export struct SettingsTarget {
+    rail:bool, x:length, y:length, width:length, height:length, radius:length,
+}
+
+export component SettingsFocus inherits FocusRing {
+    in property <SettingsTarget> target;
+    in property <length> rail-scroll;
+    in property <length> content-scroll;
+    in property <bool> crossing;
+    in property <bool> ease;
+    in property <bool> active;
+
+    // Keep the last destination until we have sampled its painted rectangle.
+    // No dependency on a formerly focused row surviving in either model.
+    private property <SettingsTarget> goal;
+    private property <SettingsTarget> start;
+    private property <float> end;
+    private property <float> phase:end;
+    animate phase { duration:root.travel; easing:Curves.navigation; }
+    private property <bool> moving;
+    private property <bool> animate-focus:active && self.travel>0ms;
+    private property <float> t:moving && animate-focus ? clamp(1 - abs(phase - end),0,1) : 1;
+    private property <length> offset:goal.rail ? rail-scroll : content-scroll;
+    init => { goal = target; }
+    changed animate-focus => { if !animate-focus { moving = false; } }
+    changed crossing => { if !crossing { moving = false; } }
+    changed target => {
+        let across = goal.rail != target.rail;
+        if animate-focus && goal.width>0px && (across ? crossing : ease) {
+            // Within one sheet both ends ride its track. Across sheets only
+            // the destination follows a track, even on a mid-flight reversal.
+            start = {rail:goal.rail, x:self.x, y:self.y + (across ? 0px : offset),
+                width:self.width, height:self.height, radius:self.border-radius};
+            end = phase + (phase>0 ? -1 : 1);
+            moving = true;
+        } else {
+            moving = false;
+        }
+        goal = target;
+    }
+    pure function blend(a:length, b:length) -> length {
+        return a*(1 - root.t) + b*root.t;
+    }
+    direct:true;
+    x:blend(start.x,goal.x);
+    y:blend(start.y - (start.rail==goal.rail ? offset : 0px),goal.y - offset);
+    width:blend(start.width,goal.width);
+    height:blend(start.height,goal.height);
+    radius:blend(start.radius,goal.radius);
+}

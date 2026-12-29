@@ -299,6 +299,7 @@ impl Context {
         let Some(cats) = &mut self.categories else {
             return;
         };
+        self.w.set_settings_crossing(false);
         if cats.cancel_preview() {
             if let Some(settings) = self.remote.as_ref().and_then(|p| p.page.settings.as_ref()) {
                 cats.refresh(settings);
@@ -325,8 +326,16 @@ impl Context {
         let cats = self
             .categories
             .get_or_insert_with(|| Categories::new(settings));
+        let focused = cats.focused;
         cats.target_content(page, self.remote.as_ref());
         cats.refresh(settings);
+        if cats.focused != focused
+            || page
+                .settings_navigation
+                .is_some_and(|nav| nav.movement == SettingsMove::Open)
+        {
+            self.w.set_settings_crossing(false);
+        }
     }
 
     fn current_settings(&self) -> Option<&SettingsPage> {
@@ -407,6 +416,7 @@ impl Context {
         };
         match event {
             Action::Custom(action) if action.starts_with("Settings:") => {
+                self.w.set_settings_crossing(false);
                 if cats.rail.locate(&action["Settings:".len()..]) {
                     self.choose_category(!self.w.get_settings_wide());
                 }
@@ -421,6 +431,7 @@ impl Context {
                 self.choose_category(false);
             }
             Action::Nav(Nav::A | Nav::Right) if cats.focused => {
+                self.w.set_settings_crossing(self.w.get_settings_wide());
                 cats.focused = false;
             }
             Action::Nav(Nav::B | Nav::Left) if !cats.focused && self.adjusting.is_none() => {
@@ -432,6 +443,7 @@ impl Context {
                 {
                     return true;
                 }
+                self.w.set_settings_crossing(self.w.get_settings_wide());
                 cats.focused = true;
                 cats.rail.locate(cats.selected.id());
             }
@@ -439,11 +451,11 @@ impl Context {
                 self.cancel_category_preview();
                 self.send(Command::Back);
             }
-            Action::Wheel(..)
-            | Action::Click(_)
-            | Action::Range(..)
-            | Action::Context(_)
-            | Action::Change(..) => return cats.preview.is_some(),
+            Action::Click(_) | Action::Range(..) | Action::Context(_) | Action::Change(..) => {
+                self.w.set_settings_crossing(false);
+                return cats.preview.is_some();
+            }
+            Action::Wheel(..) => return cats.preview.is_some(),
             Action::Nav(_) => return cats.focused || cats.preview.is_some(),
             _ => return false,
         }
@@ -476,6 +488,7 @@ impl Context {
             return false;
         };
         self.w.set_settings_page(true);
+        self.w.set_settings_preview(cats.preview.is_some());
         self.w.set_categories_focused(cats.focused);
         self.w
             .set_setting_category_title(cats.selected.title().into());

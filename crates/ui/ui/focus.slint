@@ -5,6 +5,7 @@ import {Curves, Palette} from "theme.slint";
 export component FocusRing inherits Rectangle {
     in property <bool> direct;
     in property <length> radius: 14*Palette.u;
+    out property <duration> travel:Palette.reduced ? 0ms : 145ms;
     // Ease the destination radius once, then clip it to the painted bounds.
     // Animating the clip would restart the radius on every resize frame.
     private property <length> animated-radius: root.radius;
@@ -12,7 +13,7 @@ export component FocusRing inherits Rectangle {
     border-width:2.4*Palette.u;
     border-color:Palette.accent-edge;
     animate x, y, width, height, animated-radius {
-        duration: root.direct || Palette.reduced ? 0ms : 145ms;
+        duration: root.direct ? 0ms : root.travel;
         easing: Curves.navigation;
     }
 }

@@ -12,6 +12,7 @@ import {AppGrid} from "appgrid.slint";
 import {OrderedList} from "ordered-list.slint";
 import {EditorTabs} from "editor-tabs.slint";
 import {Sheet,Document} from "sheet.slint";
+import {SettingsFocus} from "settings-focus.slint";
 import {Curves, Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar, KeyboardMotion} from "keyboard.slint";
 export {WordBar}
@@ -184,6 +185,8 @@ export component Deck inherits Window {
     in property <bool> show-detail;
     out property <float> detail-width: self.width >= 780*Palette.u ? view-w*0.46 : 0;
     in property <bool> settings-page;
+    in property <bool> settings-crossing;
+    in property <bool> settings-preview;
     in property <bool> categories-focused;
     in property <string> setting-category-title;
     in property <[ShelfItem]> shelf-tabs;
@@ -674,17 +677,55 @@ export component Deck inherits Window {
             gesture(op,px,py)=>{root.gesture("order:" + op,px,py);}
         }
     }
-    if sheet-mode && page && !map-visible && !data.order.active && (!root.settings-page || root.settings-wide || !root.categories-focused) : Sheet {
-        focus-active:root.show-focus && !root.progress-open && !root.modal && !root.editing && !root.dropdown && (!root.settings-page || !root.categories-focused);
-        interactive:root.active && !root.picker && !root.progress-open && !root.modal && !root.dropdown && !root.editing && !root.motion-busy;
-        input-context:root.dialog-context;
-        x:root.settings-page && root.settings-wide ? root.category-width*Palette.u : 0px;
-        width:parent.width - self.x - (root.show-detail ? root.detail-width*Palette.u : 0px);
-        y:root.head; height:root.content; data:root.data;
-        hit(key)=>{root.action(key);}
-        click(id)=>{root.click(id);} menu(id)=>{root.context(id);} amount(id,n)=>{root.amount(id,n);}
-        outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
-        pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
+    if sheet-mode && page && !map-visible && !data.order.active : Rectangle {
+        x:0px;y:root.head;width:root.width;height:root.content;
+        property <bool> split:root.settings-page && root.settings-wide;
+        property <bool> show-rail:root.settings-page && (root.settings-wide || root.categories-focused);
+        property <bool> focus-active:root.show-focus && !root.modal && !root.editing && !root.dropdown;
+        property <bool> interactive:root.active && !root.modal && !root.dropdown && !root.editing && !root.motion-busy;
+        body:=Sheet {
+            visible:parent.split || !parent.show-rail;
+            external-focus:parent.split;
+            focus-active:parent.focus-active && !root.progress-open && (!root.settings-page || !root.categories-focused);
+            interactive:self.visible && parent.interactive && !root.picker && !root.progress-open
+                && !(root.settings-page && root.settings-preview);
+            input-context:root.dialog-context;
+            x:parent.split ? root.category-width*Palette.u : 0px;
+            width:parent.width - self.x - (root.show-detail ? root.detail-width*Palette.u : 0px);
+            y:0px;height:parent.height;data:root.data;
+            hit(key)=>{root.action(key);}
+            click(id)=>{root.click(id);} menu(id)=>{root.context(id);} amount(id,n)=>{root.amount(id,n);}
+            outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
+            pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
+        }
+        if self.show-rail : Rectangle {
+            x:0px;y:0px;width:parent.width;height:parent.height;clip:true;
+            property <bool> focus-active:parent.focus-active;
+            property <bool> interactive:parent.interactive;
+            rail:=Sheet {
+                external-focus:root.settings-wide;
+                focus-active:parent.focus-active && root.categories-focused;
+                interactive:parent.interactive;
+                input-context:root.dialog-context;
+                x:0px;y:0px;width:root.category-width*Palette.u;height:parent.height;data:root.category-data;
+                scroll-surface:"categories";
+                click(id)=>{root.action("Settings:" + id);}
+                pan(phase,dy)=>{root.scroll-input("categories",phase,dy);}
+                wheel(n)=>{root.gesture("categories-wheel",0,n);}
+                if root.settings-wide : Rectangle {x:parent.width - 1px;width:1px;height:parent.height;background:Palette.line;}
+            }
+            if root.settings-wide && (rail.has-focus-target || body.has-focus-target) : SettingsFocus {
+                active:root.active && !root.motion-busy;
+                crossing:root.settings-crossing;
+                ease:root.categories-focused ? root.category-data.ease : root.data.ease;
+                rail-scroll:rail.focus-scroll;content-scroll:body.focus-scroll;
+                target:root.categories-focused
+                    ? {rail:true,x:rail.x + rail.focus-x,y:rail.focus-local-y,width:rail.focus-width,
+                        height:rail.focus-height,radius:rail.focus-radius}
+                    : {rail:false,x:body.x + body.focus-x,y:body.focus-local-y,width:body.focus-width,
+                        height:body.focus-height,radius:body.focus-radius};
+            }
+        }
     }
     if sheet-mode && page && root.show-detail : Sheet {
         focus-active:false;
@@ -692,17 +733,6 @@ export component Deck inherits Window {
         x:parent.width - self.width;y:root.head;
         width:root.detail-width*Palette.u;height:root.content;data:root.detail-data;
         Rectangle {x:0px;y:0px;width:1px;height:parent.height;background:Palette.line;}
-    }
-    if sheet-mode && page && root.settings-page && (root.settings-wide || root.categories-focused) : Sheet {
-        focus-active:root.show-focus && !root.modal && !root.editing && !root.dropdown && root.categories-focused;
-        interactive:root.active && !root.modal && !root.editing && !root.dropdown && !root.motion-busy;
-        input-context:root.dialog-context;
-        x:0px;y:root.head; width:root.category-width*Palette.u;height:root.content;data:root.category-data;
-        scroll-surface:"categories";
-        click(id)=>{root.action("Settings:" + id);}
-        pan(phase,dy)=>{root.scroll-input("categories",phase,dy);}
-        wheel(n)=>{root.gesture("categories-wheel",0,n);}
-        if root.settings-wide : Rectangle {x:parent.width - 1px;width:1px;background:Palette.line;}
     }
     if sidebar-view && floating-reader && active : ReaderCard {
         data:root.data;hints:root.hints;progress:root.sidebar-progress;

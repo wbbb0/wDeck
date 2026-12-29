@@ -380,8 +380,9 @@ export component Sheet inherits Rectangle {
     private property <length> ring-top:(target.top - from-card*(target.top - open-gap.top + data.row-height))*Palette.u
         + notice-shift(target.top) - outset;
     out property <length> focus-x:canvas.x + body.x + list.x + ring-left;
-    out property <length> focus-y:canvas.y + (header-focus ? pad - outset : viewport.y + ring-top
-        - (reveal<1 ? scroll.offset-y : data.scroll*Palette.u));
+    out property <length> focus-local-y:canvas.y + (header-focus ? pad - outset : viewport.y + ring-top);
+    out property <length> focus-scroll:header-focus ? 0px : scroll.offset-y;
+    out property <length> focus-y:focus-local-y - (header-focus ? 0px : reveal<1 ? focus-scroll : data.scroll*Palette.u);
     out property <length> focus-width:(data.binding ? target.width*Palette.u : cell - gap) + 2*(outset - ring-inset);
     out property <length> focus-height:(header-focus ? data.fixed - data.pad : target.height>0
         ? target.height + from-card*(data.row-height - target.height) : data.row-height)*Palette.u + 2*outset;

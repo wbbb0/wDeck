@@ -1,6 +1,7 @@
 import {Curves, Palette} from "theme.slint";
 
 export global ScrollInput {
+    callback tune(string,string,float,float);
     in property <string> stopped-surface;
 }
 
@@ -28,6 +29,8 @@ export component ScrollSurface inherits TouchArea {
     in property <bool> raw;
     in property <bool> can-slide;
     in property <bool> live-slide;
+    in property <bool> phased;
+    callback tune(string,string);
     in property <string> surface;
     in property <int> input-context;
     out property <bool> dragged;
@@ -63,10 +66,15 @@ export component ScrollSurface inherits TouchArea {
         if !self.dragged {
             if (abs(self.absolute-x - self.anchor-x) < 7*Palette.u && abs(self.absolute-y - self.anchor-y) < 7*Palette.u) {return;}
             self.horizontal=abs(self.absolute-x - self.anchor-x)>abs(self.absolute-y - self.anchor-y);
+            if self.phased && self.captured-slider && !self.horizontal {
+                self.tune("cancel",self.captured);
+                self.captured-slider=false;
+            }
             self.dragged=true;
         }
-        if self.horizontal && self.current-press && self.captured-slider && self.captured==self.identity && (self.live-slide || commit) {
-            self.slide(self.captured);
+        if self.horizontal && self.current-press && self.captured-slider && self.captured==self.identity && (self.live-slide || self.phased || commit) {
+            if self.phased {self.tune(commit ? "up" : "move",self.captured);}
+            else {self.slide(self.captured);}
         } else if !self.horizontal && self.previous-y!=self.absolute-y {
             self.delta=self.previous-y - self.absolute-y;
             self.previous-y=self.absolute-y;
@@ -84,6 +92,7 @@ export component ScrollSurface inherits TouchArea {
             self.captured-context=self.input-context;
             self.braking=self.surface!="" && self.surface==ScrollInput.stopped-surface;
             self.captured-slider=self.can-slide && !self.braking;
+            if self.phased && self.captured-slider {self.tune("down",self.captured);}
             self.anchor-x=self.absolute-x;
             self.anchor-y=self.absolute-y;
             self.previous-y=self.anchor-y;
@@ -97,14 +106,18 @@ export component ScrollSurface inherits TouchArea {
             if self.raw {self.gesture("up",self.px,self.py);}
             else {
                 self.update-drag(true);
+                if self.phased && self.captured-slider && !(self.dragged && self.horizontal) {
+                    self.tune(self.current-press && !self.dragged && self.captured==self.identity && self.can-slide ? "up" : "cancel",self.captured);
+                }
                 self.pan("up",0);
                 if self.current-press && !self.braking && !self.dragged && self.captured==self.identity && self.mouse-x>=0px && self.mouse-x<self.width && self.mouse-y>=0px && self.mouse-y<self.height {
-                    if self.captured-slider && self.can-slide {self.slide(self.captured);}
+                    if self.captured-slider && self.can-slide {if !self.phased {self.slide(self.captured);}}
                     else {self.tap();}
                 }
             }
             self.dragged=false;
         } else if e.kind==PointerEventKind.cancel {
+            if self.tracking && self.phased && self.captured-slider {self.tune("cancel",self.captured);}
             self.tracking=false;
             self.dragged=false;
             if self.raw {self.gesture("cancel",0,0);}

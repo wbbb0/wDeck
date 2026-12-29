@@ -1732,13 +1732,13 @@ impl Page {
                 });
         }
         self.revision == revision
-            && (self
-                .field(key)
-                .is_some_and(|f| f.checked(value) || self.accepts_drop(f, value))
-                || value.is_empty()
-                    && matches!(self.list, Some(EditableList::Catalog { .. }))
-                    && self.hud_editor.as_ref().and_then(|e| e.tab(key)).is_some()
-                    && !self.fields.iter().any(|field| field.key == key)
+            && (self.field(key).is_some_and(|f| {
+                (!matches!(f.control, Control::Curve(_)) || self.primary_fields.contains(&f.key))
+                    && (f.checked(value) || self.accepts_drop(f, value))
+            }) || value.is_empty()
+                && matches!(self.list, Some(EditableList::Catalog { .. }))
+                && self.hud_editor.as_ref().and_then(|e| e.tab(key)).is_some()
+                && !self.fields.iter().any(|field| field.key == key)
                 || self.tabs
                     && !self.dialog()
                     && value.is_empty()

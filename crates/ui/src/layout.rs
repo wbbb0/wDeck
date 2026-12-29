@@ -5,6 +5,9 @@ use std::ops::Range;
 use wdeck_protocol::{Control, Nav, Page, Style};
 
 const CONTROL_CARD_HEIGHT: f32 = 60.;
+// At Deck's 960 × 536 reference size the header, hints, tabs, note and
+// second primary row leave 250 logical pixels for the plot and buttons.
+const COMPACT_PLOT: f32 = 246.;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Sources {
@@ -46,6 +49,10 @@ pub(crate) struct Metrics {
     document: bool,
     pub notice_body_height: f32,
     binding_width: f32,
+    pub primary: usize,
+    pub split: f32,
+    pub available: f32,
+    pub curve_height: f32,
 }
 impl Metrics {
     pub fn rail_len(self) -> usize {
@@ -165,6 +172,49 @@ impl Metrics {
             } else {
                 0.
             },
+            primary: p.primary_fields.len(),
+            available,
+            split: 0.,
+            curve_height: 350.,
+        }
+    }
+    pub fn measure_primary(&mut self, page: &Page, view: f32) {
+        if self.primary == 0 {
+            return;
+        }
+        let mut free = view - self.head - 8.;
+        let mut chart = false;
+        for field in page.fields.iter().take(self.primary) {
+            free -= self.gap;
+            if !field.section.is_empty() {
+                free -= 26.;
+            }
+            if matches!(field.control, Control::Curve(_)) {
+                chart = true;
+            } else {
+                free -= self.height;
+            }
+        }
+        self.curve_height = free.clamp(COMPACT_PLOT, 560.);
+        // Bound the sticky projection. Large or short forms retain normal
+        // single-column virtualization.
+        if self.available >= 830.
+            && self.fixed_fields() == 0
+            && page.fields.len() <= 64
+            && self.primary < page.fields.len()
+            && free >= if chart { COMPACT_PLOT } else { 0. }
+        {
+            self.split = (self.available - 2. * self.gap) * 0.59;
+        }
+    }
+    pub fn column(self, i: usize) -> (f32, f32) {
+        if self.split == 0. {
+            (0., self.available)
+        } else if i < self.primary {
+            (0., self.split)
+        } else {
+            let left = self.split + 2. * self.gap;
+            (left, self.available - left)
         }
     }
 }
@@ -219,7 +269,12 @@ impl Flow {
         self.mouse = MouseOutline::default();
         self.metrics = metrics;
         let mut top = metrics.head;
+        let mut primary_extent = 0.;
         for (i, f) in p.fields.iter().enumerate().skip(metrics.fixed_fields()) {
+            if metrics.split > 0. && i == metrics.primary {
+                primary_extent = top;
+                top = metrics.head;
+            }
             let image = metrics.gallery && matches!(f.control, Control::Image(_));
             let pair = if metrics.gallery {
                 self.rows
@@ -234,7 +289,7 @@ impl Flow {
             } else {
                 metrics.grid || f.inline
             };
-            if pair && f.section.is_empty() {
+            if pair && metrics.primary == 0 && f.section.is_empty() {
                 if let Some(last) = self
                     .rows
                     .last_mut()
@@ -261,7 +316,9 @@ impl Flow {
                 0.
             };
             let y = top + if f.section.is_empty() { 0. } else { 26. } + separation;
-            let height = if image {
+            let height = if matches!(f.control, Control::Curve(_)) {
+                metrics.curve_height
+            } else if image {
                 182.
             } else if p.style == Style::Feed && !crate::notice::header(&f.key) {
                 53.
@@ -325,7 +382,7 @@ impl Flow {
                 top = top.max(bottom);
             }
         }
-        self.extent = top + if p.dialog() { 12. } else { 4. };
+        self.extent = top.max(primary_extent) + if p.dialog() { 12. } else { 4. };
     }
     pub fn row_y(&self, index: usize) -> Option<f32> {
         if index < self.metrics.fixed_fields() || self.metrics.document {
@@ -351,6 +408,15 @@ impl Flow {
                 .is_some_and(|r| r.fields.len() > 1)
     }
     pub fn target(&self, index: usize, nav: Nav) -> usize {
+        let group = self.metrics.primary;
+        if group > 0 && index < self.rows.len() {
+            match nav {
+                Nav::Right if index < group && group < self.rows.len() => return group,
+                Nav::Left if index >= group => return 0,
+                Nav::Up if index == group && self.metrics.split > 0. => return index,
+                _ => {}
+            }
+        }
         if self.metrics.pinned_card {
             if index == 0 {
                 return match nav {
@@ -537,13 +603,18 @@ impl Flow {
                 return self.notice_target(text.header);
             }
         }
-        let first = self
-            .rows
-            .partition_point(|r| r.y < self.scroll)
-            .min(self.rows.len() - 1);
-        let end = self
-            .rows
-            .partition_point(|r| r.y + r.height <= self.scroll + self.viewport);
+        let pinned = if self.metrics.split > 0. {
+            self.metrics.primary
+        } else {
+            0
+        };
+        let first = pinned
+            + self.rows[pinned..]
+                .partition_point(|r| r.y < self.scroll)
+                .min(self.rows.len() - 1 - pinned);
+        let end = pinned
+            + self.rows[pinned..]
+                .partition_point(|r| r.y + r.height <= self.scroll + self.viewport);
         let row = self.row(index);
         let dest = &self.rows[Bounds::follow(row, first, end)];
         let col = index.saturating_sub(self.rows[row].fields.start);
@@ -568,7 +639,9 @@ impl Flow {
         }
         self.viewport = view;
         let i = self.row(index);
-        if index < self.metrics.fixed_fields() {
+        if index < self.metrics.fixed_fields()
+            || self.metrics.split > 0. && index < self.metrics.primary
+        {
             // A pinned title or source rail stays fixed as the list scrolls.
         } else if let Some(r) = self.rows.get(i) {
             // Preserve a manual position across refresh while focus stays visible.
@@ -597,6 +670,10 @@ impl Flow {
         let animate = !self.dragging && self.initialized && (old - self.scroll).abs() <= view;
         self.initialized = true;
         self.dragging = false;
+        if self.metrics.split > 0. {
+            *offset = 0;
+            return (0..self.rows.len(), animate);
+        }
         let before = |y| self.rows.partition_point(|r| r.y + r.height <= y);
         *offset = self
             .rows
@@ -613,6 +690,35 @@ impl Flow {
 mod tests {
     use super::*;
     use wdeck_protocol::Field;
+
+    #[test]
+    fn ordinary_primary_controls_share_right_hand_scrolling_and_stack_on_short_views() {
+        let p = Page::new("palette", "")
+            .fields((0..30).map(|i| Field::new(i.to_string(), "").action()))
+            .primary_fields(&["0", "1"]);
+        let mut flow = Flow::default();
+        let mut m = Metrics::new(&p, 1200., false, true);
+        m.measure_primary(&p, 440.);
+        flow.build(&p, m);
+        assert!(m.split > 0.);
+        assert_eq!(flow.rows[0].y, flow.rows[2].y);
+        assert_eq!(flow.target(0, Nav::Right), 2);
+        assert_eq!(flow.target(20, Nav::Left), 0);
+        let (rows, _) = flow.reveal(25, &mut 0, 440.);
+        let before = flow.scroll;
+        assert_eq!(rows, 0..30);
+        assert!(before > 0.);
+        flow.reveal(0, &mut 0, 440.);
+        assert_eq!(before, flow.scroll);
+        let index = flow.pan(0, 10., true);
+        assert!(index > 1);
+        let mut m = Metrics::new(&p, 1200., false, true);
+        m.measure_primary(&p, 112.);
+        flow.build(&p, m);
+        assert_eq!(m.split, 0.);
+        assert!(flow.rows[1].y < flow.rows[2].y);
+        assert_eq!(flow.target(2, Nav::Up), 1);
+    }
 
     #[test]
     fn opening_a_low_header_reveals_the_text_and_first_action_together() {

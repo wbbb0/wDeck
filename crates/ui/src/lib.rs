@@ -3,6 +3,7 @@
 mod binding;
 pub mod browser;
 mod capacity;
+mod curve;
 mod device_map;
 mod frame;
 pub mod game_grid;
@@ -464,6 +465,7 @@ impl Context {
         // Cover pointer, footer, keyboard and pad submissions during a reread.
         if let Command::Field { revision, .. }
         | Command::Adjust { revision, .. }
+        | Command::Preview { revision, .. }
         | Command::Details { revision, .. } = &cmd
         {
             if !self.active
@@ -474,6 +476,17 @@ impl Context {
                     .is_none_or(|p| p.page.revision != *revision)
             {
                 return;
+            }
+        }
+        if let Command::Field { key, .. } = &cmd {
+            if let Some(panel) = &mut self.remote {
+                if let Some(editor) = &mut panel.editor {
+                    if panel.page.field(key).is_some_and(|f| {
+                        matches!(f.control, Control::Toggle(_) | Control::Choice { .. })
+                    }) {
+                        editor.waiting = true;
+                    }
+                }
             }
         }
         if self.role == Role::Home {
@@ -903,6 +916,14 @@ impl Context {
             .is_some_and(|(old, next)| old.page.revision != next.revision);
         if !same || renewed {
             self.invalidate_dialog_press();
+            if !same
+                || self
+                    .remote
+                    .as_ref()
+                    .is_some_and(|p| p.editor.as_ref().is_some_and(|e| e.adjusting()))
+            {
+                self.cancel_tune();
+            }
         }
         if !same
             || renewed
@@ -1414,6 +1435,9 @@ impl Runtime {
             _ => {}
         }
         let c = &mut self.c;
+        if matches!(event, Action::WindowBlur | Action::Resize) {
+            c.cancel_tune();
+        }
         if matches!(event, Action::WindowBlur | Action::Resize | Action::Dismiss) {
             c.cancel_order();
             c.cancel_picker_press();
@@ -1644,6 +1668,36 @@ impl Runtime {
                 c.w.set_volume_visible(value.is_some());
                 return;
             }
+            Action::Receive(Event::Preview(state)) => {
+                if !c.active || c.remote_suspended() {
+                    return;
+                }
+                let Some(panel) = c.remote.as_mut() else {
+                    return;
+                };
+                let feedback_only = !state.reset
+                    && panel
+                        .editor
+                        .as_ref()
+                        .is_some_and(|e| e.state.active == state.active);
+                if !panel.tune_preview(state) {
+                    return;
+                }
+                if feedback_only {
+                    // Preserve the live repeaters, gesture and field grants on telemetry.
+                    let mut data = c.w.get_data();
+                    if data.tunable {
+                        panel
+                            .editor
+                            .as_ref()
+                            .unwrap()
+                            .feedback(&panel.page, &mut data.curve);
+                        c.w.set_data(data);
+                        return;
+                    }
+                }
+                event = Action::Render;
+            }
             Action::Receive(Event::Navigate(n)) => event = Action::Nav(n),
             Action::Receive(Event::Adjusted(sequence)) => {
                 if let Some(p) = &mut c.remote {
@@ -1679,6 +1733,7 @@ impl Runtime {
                     || switched
                     || sidebar_changed;
                 if changed {
+                    c.cancel_tune();
                     c.cancel_picker_press();
                     if active {
                         if let Some(panel) = &mut c.remote {
@@ -1807,6 +1862,7 @@ impl Runtime {
                     .is_some_and(|panel| panel.page.revision == revision)
                 {
                     c.cancel_order();
+                    c.cancel_tune();
                     c.revoke_page(revision);
                     c.input_epoch = c.input_epoch.saturating_add(1);
                     c.invalidate_dialog_press();
@@ -2019,7 +2075,10 @@ impl Runtime {
             }));
         }
         let mut dialog = remote_modal || local_dialog;
-        let adjusting = c.adjusted_control().is_some();
+        let tuning = c.panel().is_some_and(Panel::tune_busy);
+        let adjusting = c.adjusted_control().is_some()
+            || c.panel()
+                .is_some_and(|p| p.editor.as_ref().is_some_and(|e| e.adjusting()));
         c.w.set_backed_dialog(c.underlay.is_some());
         if let Some(parent) = c.underlay.as_mut().filter(|_| !map_visible) {
             c.w.set_page(true);
@@ -2092,6 +2151,24 @@ impl Runtime {
                 ));
             }
             footer = Some(rows);
+        } else if tuning {
+            let mut rows = Vec::new();
+            if c.panel()
+                .is_some_and(|p| p.editor.as_ref().is_some_and(|e| e.pad_edit()))
+            {
+                rows.push(hint(Nav::Left, "减小", Emphasis::Normal, false));
+                rows.push(hint(Nav::Right, "增大", Emphasis::Normal, false));
+                if c.panel()
+                    .and_then(Panel::field)
+                    .is_some_and(|f| matches!(f.control, Control::Curve(_)))
+                {
+                    rows.push(hint(Nav::Up, "提高", Emphasis::Normal, false));
+                    rows.push(hint(Nav::Down, "降低", Emphasis::Normal, false));
+                }
+                rows.push(hint(Nav::A, "完成", Emphasis::Normal, false));
+                rows.push(hint(Nav::B, "退出调整", Emphasis::Normal, false));
+            }
+            footer = Some(rows);
         } else if let Some(p) = c.panel() {
             let menu = p
                 .field()
@@ -2151,8 +2228,14 @@ impl Runtime {
                 }
                 if p.page.tabs {
                     if let Some(field) = p.field() {
+                        if matches!(field.control, Control::Curve(_)) {
+                            add(hint(Nav::Left, "上一个", Emphasis::Normal, false));
+                            add(hint(Nav::Right, "下一个", Emphasis::Normal, false));
+                        }
                         let metadata = p.metadata_text(field);
                         let caption = match &field.control {
+                            Control::Curve(_) => Some("调整"),
+                            Control::Toggle(_) if p.editor.is_some() => Some("切换"),
                             Control::Text { .. } if p.metadata_candidates(field) => Some("选择"),
                             Control::Text { .. } => Some("编辑"),
                             Control::Choice { .. } => Some("选择"),

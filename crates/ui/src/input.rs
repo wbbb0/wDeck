@@ -14,7 +14,7 @@ pub(super) enum YPress {
 
 // System values may originate from a finer-grained control. Always send a
 // legal neighboring tick, even when the maximum isn't a multiple of step.
-fn range_value(
+pub(super) fn range_value(
     min: i32,
     max: i32,
     step: i32,
@@ -351,6 +351,9 @@ impl Context {
     }
 
     fn write_range(&mut self, field: &Field, next: i32) -> Option<Action> {
+        if field.range_edit.is_some() {
+            return None;
+        }
         let Control::Range { value, .. } = field.control else {
             return None;
         };
@@ -559,7 +562,7 @@ impl Context {
     }
 
     pub(crate) fn pan_sheet(&mut self, dy: f32, dragging: bool) -> bool {
-        if self.settings_waiting() {
+        if self.settings_waiting() || self.panel().is_some_and(Panel::tune_busy) {
             return false;
         }
         self.adjusting = None;
@@ -568,6 +571,9 @@ impl Context {
     }
 
     pub(crate) fn filter(&mut self, mut event: Action, y_press: Option<YPress>) -> Option<Action> {
+        if self.tune_input(&event) {
+            return None;
+        }
         if matches!(event, Action::Dismiss | Action::Context(_)) {
             self.adjusting = None;
         }

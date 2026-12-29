@@ -52,6 +52,7 @@ impl Context {
             && self.local.is_none()
             && self.edit.is_none()
             && self.adjusting.is_none()
+            && !self.remote.as_ref().is_some_and(Panel::tune_busy)
             && !self.settings_waiting()
     }
 
@@ -66,6 +67,7 @@ impl Context {
 
     pub fn park_settings(&mut self) -> SettingsSnapshot {
         self.cancel_order();
+        self.cancel_tune();
         self.cancel_category_preview();
         let mut sheet = self.remote.take().filter(Panel::can_park);
         let mut underlay = self.underlay.take().filter(Panel::can_park);

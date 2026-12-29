@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use uuid::Uuid;
-use wdeck_protocol::{Artwork, Pick, PickedPath, Runner};
+use wdeck_protocol::{Artwork, GameAction, GameTask, GameTaskKind, Pick, PickedPath, Runner};
 use wdeck_workflow::{Installation, Outcome, Workflow};
 
 #[path = "cases/entry_discovery.rs"]
@@ -882,6 +882,23 @@ fn unsupported_reference_can_be_cancelled_before_choosing_copy() -> Result<()> {
     Ok(())
 }
 
+// Every worker reply, including one without outcomes, can refresh Home.
+fn pending_tile(wizard: &Workflow, key: &str) -> GameTask {
+    assert_eq!(wizard.card_keys().filter(|k| *k == key).count(), 1);
+    let tile = wizard
+        .import_tile(key)
+        .expect("unpublished import must keep its tile");
+    assert_eq!(
+        wdeck_workflow::task_key(Uuid::parse_str(&tile.id).unwrap()),
+        key
+    );
+    assert_eq!(tile.primary_action(), GameAction::ImportTask);
+    assert!(!tile.available);
+    assert!(wizard.page(key).is_some());
+    assert_eq!(wizard.import_tile_task(key), tile.task);
+    tile.task.unwrap()
+}
+
 #[test]
 fn independent_drafts_multiple_jobs_and_copy_publish() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -922,7 +939,15 @@ fn independent_drafts_multiple_jobs_and_copy_publish() -> Result<()> {
     assert_eq!(wizard.cards().len(), 3);
     reach_confirm(&mut wizard, &fixture, &key)?;
     field(&mut wizard, &fixture, &key, "confirm", "")?;
+    let mut committing = false;
     let installation = loop {
+        let state = pending_tile(&wizard, &key);
+        assert_eq!(fixture.count()?, 0);
+        if state.detail == "正在提交入库" {
+            committing = true;
+            assert_eq!(state.kind, GameTaskKind::Importing);
+            assert_eq!(state.percent, None);
+        }
         let outcomes = event(&mut wizard, &fixture, register)?;
         if let Some(Outcome::Published(result)) = outcomes
             .into_iter()
@@ -934,6 +959,7 @@ fn independent_drafts_multiple_jobs_and_copy_publish() -> Result<()> {
     assert_eq!(installation.root, fixture.library.join("OTHER/作品"));
     assert_eq!(installation.entry, Path::new("起動.exe"));
     assert!(installation.managed_location());
+    assert!(committing);
     assert_eq!(tile.id, installation.id.to_string());
     assert!(wizard.import_tile(&key).is_none());
     assert!(fixture.source.join("起動.exe").is_file());
@@ -1848,6 +1874,7 @@ fn classified_conflict_never_replaces_and_source_removal_is_separate() -> Result
     assert!(fixture.source.exists());
     let done = wizard.page(&key).unwrap();
     assert_eq!(done.cursor, "close");
+    assert!(wizard.import_tile(&key).is_none());
     assert!(!done.accepts(done.revision, "trash", ""));
     field(&mut wizard, &fixture, &key, "review-trash", "")?;
     let choice = wizard.page(&key).unwrap();
@@ -1876,6 +1903,7 @@ fn classified_conflict_never_replaces_and_source_removal_is_separate() -> Result
     fixture.db.execute_batch("DROP TRIGGER reject_transition")?;
     field(&mut wizard, &fixture, &key, "trash", "")?;
     while wizard.busy() {
+        assert!(wizard.import_tile(&key).is_none());
         event(&mut wizard, &fixture, register)?;
     }
     assert!(!fixture.source.exists() && target.join("起動.exe").exists());
@@ -2049,11 +2077,16 @@ fn completed_rename_with_stale_protection_remains_reviewable_until_rechecked() -
     assert!(wizard.events().is_empty() && !wizard.busy());
     assert_eq!(fixture.count()?, 0);
     assert_eq!(wdeck_storage::pending_operations(&fixture.db)?.len(), 1);
+    assert_eq!(pending_tile(&wizard, &key).kind, GameTaskKind::ImportFailed);
     field(&mut wizard, &fixture, &key, "operation-check", "")?;
+    let retry = pending_tile(&wizard, &key);
+    assert_eq!(retry.kind, GameTaskKind::Importing);
+    assert_eq!(retry.detail, "正在核对文件位置");
     while wizard.busy() {
         event(&mut wizard, &fixture, register)?;
     }
     assert_eq!(fixture.count()?, 1);
+    assert!(wizard.import_tile(&key).is_none());
     assert!(wdeck_storage::pending_operations(&fixture.db)?.is_empty());
     Ok(())
 }
@@ -2412,6 +2445,7 @@ fn reopening_workflow_reconciles_visible_directory_after_registration_rollback()
         reach_confirm(&mut wizard, &fixture, &key)?;
         field(&mut wizard, &fixture, &key, "confirm", "")?;
         for _ in 0..10 {
+            pending_tile(&wizard, &key);
             let outputs = event(&mut wizard, &fixture, |tx, installation, previous| {
                 register(tx, installation, previous)?;
                 anyhow::bail!("injected actor transaction failure");
@@ -2425,9 +2459,20 @@ fn reopening_workflow_reconciles_visible_directory_after_registration_rollback()
         }
         assert!(fixture.library.join("OTHER/作品/起動.exe").is_file());
         assert_eq!(fixture.count()?, 0);
+        let review = pending_tile(&wizard, &key);
+        assert_eq!(review.kind, GameTaskKind::ImportFailed);
+        assert_eq!(review.detail, "等待文件核对");
+        assert!(wizard
+            .page(&key)
+            .unwrap()
+            .field("operation-check")
+            .is_some());
     }
     let mut wizard = fixture.open()?;
     let outputs = loop {
+        let recheck = pending_tile(&wizard, &key);
+        assert_eq!(recheck.kind, GameTaskKind::Importing);
+        assert_eq!(recheck.detail, "正在核对中断的文件操作");
         let outcomes = event(&mut wizard, &fixture, register)?;
         if !outcomes.is_empty() || !wizard.busy() {
             break outcomes;
@@ -2438,6 +2483,7 @@ fn reopening_workflow_reconciles_visible_directory_after_registration_rollback()
         [Outcome::Published(_), Outcome::Notify(_)]
     ));
     assert_eq!(fixture.count()?, 1);
+    assert!(wizard.import_tile(&key).is_none());
     assert!(wizard.page(&key).is_some());
     Ok(())
 }

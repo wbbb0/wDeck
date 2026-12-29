@@ -11,6 +11,12 @@ use wdeck_protocol::{Control, Emphasis, Field, Nav, Page, Style};
 
 const DOUBLE_PRESS: Duration = Duration::from_millis(450);
 
+pub(crate) enum Pane {
+    Main,
+    Detail,
+    Files(crate::browser::Target),
+}
+
 pub(crate) fn fresh_y(last: &mut Option<Instant>, now: Instant) -> bool {
     last.replace(now)
         .is_none_or(|previous| now.duration_since(previous) >= DOUBLE_PRESS)
@@ -615,7 +621,7 @@ impl Panel {
         focus: bool,
         input_epoch: u64,
     ) -> SheetData {
-        self.render_pane(cache, w, compact, focus, input_epoch, false)
+        self.render_pane(cache, w, compact, focus, input_epoch, Pane::Main)
     }
     pub(crate) fn render_pane(
         &mut self,
@@ -624,8 +630,9 @@ impl Panel {
         compact: bool,
         focus: bool,
         input_epoch: u64,
-        detail: bool,
+        pane: Pane,
     ) -> SheetData {
+        let detail = matches!(pane, Pane::Detail);
         if let Some(order) = &mut self.order {
             return order.render(&self.page, self.index, cache, w);
         }
@@ -752,73 +759,6 @@ impl Panel {
             });
         let rows = &self.flow.rows[window];
         let offset = rows.first().map_or(0, |r| r.fields.start);
-        let mut items = Vec::new();
-        for row in rows {
-            for (column, i) in row.fields.clone().enumerate() {
-                let field = &p.fields[i];
-                let mut item = if let Some(token) = self.range_token(field, input_epoch) {
-                    let mut item = if let Some(intent) = self.range_intent(&token) {
-                        let mut field = field.clone();
-                        if let Control::Range { value, .. } = &mut field.control {
-                            *value = intent;
-                        }
-                        line(&field, cache)
-                    } else {
-                        line(field, cache)
-                    };
-                    item.range_token = token.into();
-                    item.live_range = field.live_range;
-                    item
-                } else if row.image {
-                    image_line(field, cache, Size::Cover)
-                } else {
-                    line(field, cache)
-                };
-                if p.style == Style::Feed && crate::notice::header(&field.key) {
-                    item.kind = "notice".into();
-                }
-                if let (Some(mode), Control::Toggle(_)) = (self.picker, &field.control) {
-                    item.kind = if mode == wdeck_protocol::PatchMode::Members {
-                        "check"
-                    } else {
-                        "pick"
-                    }
-                    .into();
-                }
-                if p.metadata_editor && matches!(field.control, Control::Text { secret: false, .. })
-                {
-                    item.value = field.value.as_str().into();
-                    if p.step == 1 {
-                        item.details = self.metadata_candidates(field);
-                    }
-                }
-                if item.value.is_empty() {
-                    if let Some(size) = self.capacity.size(i) {
-                        item.value = size.clone();
-                    }
-                }
-                item.section = field.section.as_str().into();
-                item.column = column as i32;
-                item.columns = if row.image
-                    || p.style == Style::Tiles
-                    || p.style == Style::ControlCenter && field.span < 2
-                {
-                    metrics.columns
-                } else {
-                    row.fields.len()
-                } as i32;
-                item.top = row.y;
-                item.height = row.height;
-                if let Some(cell) = row.cells.get(column) {
-                    item.left = cell.left;
-                    item.width = cell.width;
-                    item.binding_style = binding::style(field).into();
-                    item.on = field.value == "selected";
-                    item.value = if item.on { "" } else { field.value.as_str() }.into();
-                }
-                items.push(item);
-            }
-        }
         // Keep pointer capture when a field refresh or a scroll changes rows.
         let previous = if self.picker.is_some() {
             w.get_picker_data()
@@ -875,7 +815,91 @@ impl Panel {
         if !buttons.is_empty() || actions.row_count() > 0 {
             sync_rows(actions.clone(), buttons, |updated| actions = updated);
         }
-        sync_rows(lines.clone(), items, |updated| lines = updated);
+        let mut build = |row: &crate::layout::Row, column: usize, i: usize| {
+            let field = &p.fields[i];
+            let mut item = if let Some(token) = self.range_token(field, input_epoch) {
+                let mut item = if let Some(intent) = self.range_intent(&token) {
+                    let mut field = field.clone();
+                    if let Control::Range { value, .. } = &mut field.control {
+                        *value = intent;
+                    }
+                    line(&field, cache)
+                } else {
+                    line(field, cache)
+                };
+                item.range_token = token.into();
+                item.live_range = field.live_range;
+                item
+            } else if row.image {
+                image_line(field, cache, Size::Cover)
+            } else {
+                line(field, cache)
+            };
+            if p.style == Style::Feed && crate::notice::header(&field.key) {
+                item.kind = "notice".into();
+            }
+            if let (Some(mode), Control::Toggle(_)) = (self.picker, &field.control) {
+                item.kind = if mode == wdeck_protocol::PatchMode::Members {
+                    "check"
+                } else {
+                    "pick"
+                }
+                .into();
+            }
+            if p.metadata_editor && matches!(field.control, Control::Text { secret: false, .. }) {
+                item.value = field.value.as_str().into();
+                if p.step == 1 {
+                    item.details = self.metadata_candidates(field);
+                }
+            }
+            if item.value.is_empty() {
+                if let Some(size) = self.capacity.size(i) {
+                    item.value = size.clone();
+                }
+            }
+            item.section = field.section.as_str().into();
+            item.column = column as i32;
+            item.columns = if row.image
+                || p.style == Style::Tiles
+                || p.style == Style::ControlCenter && field.span < 2
+            {
+                metrics.columns
+            } else {
+                row.fields.len()
+            } as i32;
+            item.top = row.y;
+            item.height = row.height;
+            if let Some(cell) = row.cells.get(column) {
+                item.left = cell.left;
+                item.width = cell.width;
+                item.binding_style = binding::style(field).into();
+                item.on = field.value == "selected";
+                item.value = if item.on { "" } else { field.value.as_str() }.into();
+            }
+            item
+        };
+        if let Pane::Files(target) = pane {
+            let source = crate::browser::rows::Source {
+                target,
+                width,
+                height,
+                scale: w.global::<crate::Palette>().get_u(),
+                metrics,
+            };
+            lines = crate::browser::rows::sync(lines, source, offset, rows.len(), |index| {
+                let row = &rows[index - offset];
+                debug_assert_eq!(row.fields, index..index + 1);
+                build(row, 0, index)
+            });
+        } else {
+            let mut items = Vec::new();
+            for row in rows {
+                for (column, i) in row.fields.clone().enumerate() {
+                    items.push(build(row, column, i));
+                }
+            }
+            sync_rows(lines.clone(), items, |updated| lines = updated);
+        }
         SheetData {
             control_header: if p.style == Style::ControlDetail {
                 p.fields.first().map(|f| line(f, cache)).unwrap_or_default()

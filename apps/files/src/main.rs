@@ -104,6 +104,10 @@ impl Files {
         self.links.iter().find(|link| link.browser == browser)
     }
 
+    fn current_is_ordinary(&self) -> bool {
+        self.current().is_some_and(|id| self.link(id).is_none())
+    }
+
     fn has_ordinary_slot(&self) -> bool {
         self.tabs.len() - self.links.len() < FILE_TABS
     }
@@ -188,7 +192,7 @@ impl Files {
         }
         self.organize.permit = None;
         self.organize.revision = None;
-        let ordinary = self.current().is_some_and(|id| self.link(id).is_none());
+        let ordinary = self.current_is_ordinary();
         let tab = self.tabs.get_mut(self.index).filter(|_| ordinary);
         let browser = tab.as_ref().map(|tab| tab.browser_ref().0);
         c.send(Command::FileAction(FileActionCommand::Browser(browser)));
@@ -576,7 +580,11 @@ impl wdeck_ui::Application for Files {
         }
         c.w.set_tab(self.index as i32);
         c.tabs(&names);
-        self.tabs[self.index].render(c);
+        if self.current_is_ordinary() {
+            self.tabs[self.index].render_ordinary(c);
+        } else {
+            self.tabs[self.index].render(c);
+        }
     }
 }
 

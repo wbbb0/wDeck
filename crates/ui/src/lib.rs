@@ -1032,8 +1032,14 @@ impl Context {
     pub fn render_detail(&mut self, panel: &mut Panel) {
         if self.w.get_detail_width() > 0. {
             self.w.set_show_detail(true);
-            let data =
-                panel.render_pane(&mut self.art, &self.w, false, false, self.input_epoch, true);
+            let data = panel.render_pane(
+                &mut self.art,
+                &self.w,
+                false,
+                false,
+                self.input_epoch,
+                panel::Pane::Detail,
+            );
             self.w.set_detail_data(data);
         }
     }

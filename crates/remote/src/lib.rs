@@ -19,7 +19,7 @@ pub use pool::{
 };
 pub use read_failure::{FileStamp, ReadFailure, ReadPhase};
 pub use reader::{reader_main, reader_main_with, Provider, ReadEvent, ReadSpec};
-pub use save::{SaveDirectory, SaveTarget};
+pub use save::{valid_save_root, SaveDirectory, SaveTarget};
 use wdeck_protocol::{
     checked_network_name, ConnectionInfo, Endpoint, NetworkError, NetworkProtocol, NetworkSummary,
     RemotePath,
@@ -27,13 +27,17 @@ use wdeck_protocol::{
 pub type Result<T> = std::result::Result<T, NetworkError>;
 /// Cached readers and selection proofs have the same maximum idle window.
 pub const BROWSE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_PATH_PARTS: usize = 96;
+const MAX_PATH_BYTES: usize = 4096;
 const MAX_LIST: usize = 32_768;
 const CHUNK: usize = 256 * 1024;
 pub fn check_name(name: &str) -> Result<()> {
     checked_network_name(name)
 }
 pub fn check_parts(parts: &[String]) -> Result<()> {
-    if parts.len() > 96 || parts.iter().map(|p| p.len() + 1).sum::<usize>() > 4096 {
+    if parts.len() > MAX_PATH_PARTS
+        || parts.iter().map(|p| p.len() + 1).sum::<usize>() > MAX_PATH_BYTES
+    {
         return Err(NetworkError::Limit);
     }
     parts.iter().try_for_each(|p| check_name(p))

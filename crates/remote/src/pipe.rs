@@ -31,6 +31,8 @@ pub(super) struct Pipe {
     _owner: mpsc::Sender<()>,
     server_root: bool,
     login_pending: bool,
+    // Listing evidence cannot survive reconnecting a transfer subprocess.
+    save_session: Option<std::sync::Arc<()>>,
 }
 
 impl Pipe {
@@ -75,6 +77,7 @@ impl Pipe {
             _owner: owner,
             server_root: ep.server_root(),
             login_pending: !ep.user.is_empty(),
+            save_session: None,
         };
         child.send(&Request::Connect(ep), stop)?;
         let bytes = pass.map_or(&[][..], Secret::as_bytes);
@@ -160,6 +163,12 @@ impl Pipe {
                 .unwrap_or(NetworkError::Offline)),
         }
     }
+
+    pub fn save_session(&mut self) -> &std::sync::Arc<()> {
+        self.save_session
+            .get_or_insert_with(|| std::sync::Arc::new(()))
+    }
+
     pub fn make_save_directory(
         &mut self,
         path: crate::save::SavePath,

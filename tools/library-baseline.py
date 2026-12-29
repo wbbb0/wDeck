@@ -182,9 +182,16 @@ class Run:
             (110, lambda: xd("mousemove", self.x-60, self.y)),
             (295, lambda: xd("mouseup", 1))])
         self.record("enter-grid", [(0, lambda: self.nav("down"))])
-        self.still("grid")
+        grid = self.still("grid")
         xd("key", "Menu")
         self.still("menu")
+        # Home asks Session for the menu. Infer the selected installation
+        # from the first row's ring after the drag, not a fixed column.
+        y = round(203*self.unit)
+        left = next(x for x in range(grid.width) if grid.getpixel((x, y)) == self.edge)
+        column = round((left - 32*self.unit) / self.pitch)
+        assert 0 <= column < 7
+        assert self.commands() == [{"Game": dict(id=self.games[column]["id"], action="Menu")}]
         xd("key", "Escape")
         time.sleep(.26)
         send(self.link, {"HomeTab": "favorites"})

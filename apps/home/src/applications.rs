@@ -1,6 +1,7 @@
 use std::ops::Range;
 use wdeck_protocol::{Application, Nav};
 use wdeck_ui::scroll::Axis;
+use wdeck_ui::{slint::Image, Line};
 
 pub const CELL_WIDTH: f32 = 100.;
 pub const ROW_HEIGHT: f32 = 92.;
@@ -14,6 +15,24 @@ pub struct AppTile {
 }
 
 impl AppTile {
+    pub fn line(&self, old: Option<&Line>, pix: Image) -> Option<Line> {
+        if old.is_some_and(|v| {
+            v.id == self.id.as_str()
+                && v.title == self.title.as_str()
+                && v.icon == self.glyph
+                && v.pix == pix
+        }) {
+            return None;
+        }
+        Some(Line {
+            id: self.id.as_str().into(),
+            title: self.title.as_str().into(),
+            icon: self.glyph.into(),
+            pix,
+            ..Default::default()
+        })
+    }
+
     fn builtin(id: &str, title: &str, glyph: &'static str) -> Self {
         Self {
             id: id.into(),
@@ -179,6 +198,27 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn application_tiles_only_reuse_current_identity_title_glyph_and_icon() {
+        let mut app = AppTile::builtin(":files", "文件管理", "folder");
+        let first = app.line(None, Image::default()).unwrap();
+        assert!(app.line(Some(&first), Image::default()).is_none());
+        app.id = "new".into();
+        let next = app.line(Some(&first), Image::default()).unwrap();
+        assert_eq!(next.id, "new");
+        app.title = "标题".into();
+        let renamed = app.line(Some(&next), Image::default()).unwrap();
+        assert_eq!(renamed.title, "标题");
+        app.glyph = "file";
+        let changed = app.line(Some(&renamed), Image::default()).unwrap();
+        assert_eq!(changed.icon, "file");
+        let icon = Image::from_rgb8(wdeck_ui::slint::SharedPixelBuffer::new(2, 2));
+        let loaded = app.line(Some(&changed), icon.clone()).unwrap();
+        assert!(app.line(Some(&loaded), icon).is_none());
+        let evicted = app.line(Some(&loaded), Image::default()).unwrap();
+        assert_eq!(evicted.pix.size().width, 0);
     }
 
     #[test]

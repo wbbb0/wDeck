@@ -76,6 +76,21 @@ impl Core {
         if !self.ui.valid(r, epoch, msg.seq) {
             return Ok(());
         }
+        // A Settings editor can be waiting for a page even if the seat or
+        // interaction gate closes between sending a command and dispatch.
+        let receipt = if r == pages::SETTINGS && self.ui.window(r).is_some() {
+            self.fan_receipt(&msg)
+        } else {
+            None
+        };
+        let result = self.dispatch_request(r, epoch, msg);
+        if let Some(receipt) = receipt {
+            self.finish_fan_receipt(receipt);
+        }
+        result
+    }
+
+    fn dispatch_request(&mut self, r: Role, epoch: u64, msg: Request) -> Result<()> {
         // These replies carry no user action. The private channel, serial,
         // navigation and window must all match even before the first heartbeat.
         match msg.command {
@@ -967,6 +982,7 @@ impl Core {
     pub(super) fn power(&mut self, event: perf::Event) -> Result<()> {
         match event {
             perf::Event::Fan(reply) => self.fan_reply(reply)?,
+            perf::Event::FanClosed(lease) => self.fan_closed(lease)?,
             perf::Event::Capabilities(c) => {
                 self.control.capabilities = c;
                 self.update_performance()?;

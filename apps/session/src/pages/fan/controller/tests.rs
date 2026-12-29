@@ -162,7 +162,7 @@ fn coalescing_revoke_and_reconnect_never_replay_auditions() {
     let mut fan = fixture();
     let curve = fan.baseline().unwrap()[Eco];
     let now = now_ms().unwrap();
-    fan.listen(Eco, curve, Some(12));
+    fan.listen_at(Eco, curve, Some(12), now);
     let first = fan.next(now, true).unwrap();
     assert!(matches!(
         first.action,
@@ -185,6 +185,75 @@ fn coalescing_revoke_and_reconnect_never_replay_auditions() {
     assert!(!fan.connected());
     assert!(fan.audition.is_none());
     assert_eq!(fan.next(now + 10_000, false).unwrap().action, Action::Hello);
+}
+
+#[test]
+fn same_tick_end_and_first_new_tab_input_survive_old_cancel() {
+    let mut fan = fixture();
+    let c = fan.baseline().unwrap()[Eco];
+    fan.listen_at(Eco, c, Some(12), 500);
+    let first = fan.next(500, true).unwrap();
+    fan.listen_at(Eco, c, Some(17), 500);
+    assert!(fan.receive(ack(first.ticket, 27, 2)));
+    assert!(fan.next(500, true).is_none());
+    assert_eq!(fan.ticket, first.ticket);
+    let last = fan.next(501, true).unwrap();
+    assert!(matches!(
+        last.action,
+        Action::Preview {
+            at_ms: 501,
+            step: 17,
+            ..
+        }
+    ));
+    assert!(fan.revoke());
+    assert!(fan.receive(ack(last.ticket, 27, 2)));
+    let cancel = fan.next(501, true).unwrap();
+    assert_eq!(cancel.action, Action::Cancel);
+    fan.listen_at(Performance, c, Some(0), 501);
+    assert!(fan.next(502, true).is_none());
+    let mut cancelled = ack(cancel.ticket, 27, 3);
+    cancelled.state.as_mut().unwrap().status.preview = None;
+    assert!(fan.receive(cancelled));
+    let new = fan.next(502, true).unwrap();
+    assert!(matches!(
+        new.action,
+        Action::Preview {
+            profile: Performance,
+            at_ms: 502,
+            epoch: 3,
+            step: 0,
+            ..
+        }
+    ));
+    fan.revoke();
+    assert!(fan.receive(ack(new.ticket, 27, 3)));
+    let cancel = fan.next(503, true).unwrap();
+    fan.listen_at(Eco, c, Some(4), 503);
+    fan.revoke();
+    assert!(fan.receive(ack(cancel.ticket, 27, 4)));
+    assert!(fan.next(504, true).is_none());
+}
+
+#[test]
+fn idle_disconnect_retries_are_bounded_and_never_restore_preview() {
+    let mut fan = fixture();
+    let c = fan.baseline().unwrap()[Eco];
+    fan.listen_at(Eco, c, Some(8), 500);
+    fan.disconnect(true);
+    for attempt in 1..=4 {
+        let due = fan.retry.unwrap();
+        assert_eq!(fan.attempts, attempt);
+        assert!(fan.next(due - 1, false).is_none());
+        let hello = fan.next(due, false).unwrap();
+        assert_eq!(hello.action, Action::Hello);
+        assert!(fan.receive(Reply {
+            ticket: hello.ticket,
+            state: None
+        }));
+        assert!(fan.audition.is_none());
+    }
+    assert!(fan.retry.is_none());
 }
 
 #[test]
@@ -252,6 +321,11 @@ fn sidebar_actor_fan_page_rejects_old_edits_and_revokes_before_apply() -> Result
     };
     apply(&mut core, "fan.curve", "")?;
     assert_eq!(core.pages.view(SETTINGS), Some(View::FanCurve));
+    let perf::Command::Fan(read) = commands.try_recv()? else {
+        panic!("missing entry read")
+    };
+    assert_eq!(read.action, Action::Status);
+    core.fan_reply(ack(read.ticket, 27, 2))?;
     let initial = rev(&core);
     let generation = core.pages.permits[&SETTINGS]
         .wire
@@ -293,6 +367,7 @@ fn sidebar_actor_fan_page_rejects_old_edits_and_revokes_before_apply() -> Result
     };
     assert_eq!(cancel.action, Action::Cancel);
     core.fan_reply(ack(cancel.ticket, 27, 3))?;
+    thread::sleep(Duration::from_millis(2));
     apply(&mut core, "up", "2")?;
     let perf::Command::Fan(preview) = commands.try_recv()? else {
         panic!("missing parameter preview")
@@ -340,5 +415,122 @@ fn sidebar_actor_fan_page_rejects_old_edits_and_revokes_before_apply() -> Result
         core.pages.view(SETTINGS),
         Some(View::System(SettingsCategory::Power))
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn sidebar_actor_fan_revocation_discards_delayed_input_and_recovers_back() -> Result<()> {
+    use crate::focus::{Scene, Target};
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+    let (power, commands) = mpsc::channel();
+    core.services.power = power;
+    core.focus.current = Some(Scene {
+        base: Target::ui(SETTINGS, 1, SETTINGS.task().into()),
+        layer: None,
+    });
+    core.focus.confirmed = true;
+    core.control.fan = fixture();
+    core.navigate_settings(View::System(SettingsCategory::Power), SettingsMove::Open)?;
+    let rev = |core: &Core| core.pages.permits[&SETTINGS].wire.revision;
+    core.open_fan()?;
+    let perf::Command::Fan(read) = commands.try_recv()? else {
+        panic!()
+    };
+    assert_eq!(core.pages.permits[&SETTINGS].wire.id, "fan.read");
+    let mut latest = ack(read.ticket, 27, 2);
+    latest.state.as_mut().unwrap().status.profile = Some(Eco);
+    core.fan_reply(latest)?;
+    assert_eq!(core.pages.fan.as_ref().unwrap().profile, Eco);
+    let start = rev(&core);
+    core.fan_preview(start, 1, "preview_input", "12", PreviewPhase::End);
+    let perf::Command::Fan(listen) = commands.try_recv()? else {
+        panic!()
+    };
+    let mut reply = ack(listen.ticket, 27, 2);
+    reply.state.as_mut().unwrap().status.profile = Some(Eco);
+    core.fan_reply(reply)?;
+    core.control.fan.audition.as_mut().unwrap().at_ms = 0;
+    core.fan_tick();
+    assert_ne!(rev(&core), start);
+    let perf::Command::Fan(cancel) = commands.try_recv()? else {
+        panic!()
+    };
+    assert_eq!(cancel.action, Action::Cancel);
+    core.fan_reply(ack(cancel.ticket, 27, 3))?;
+    core.fan_preview(start, 2, "preview_input", "16", PreviewPhase::Update);
+    core.field(SETTINGS, start, "curve", "0,44,16".into())?;
+    assert!(!core.fan_has_edits());
+    assert!(commands.try_recv().is_err());
+    let current = rev(&core);
+    let field = wdeck_protocol::Request {
+        generation: core.focus.epoch,
+        seq: 4,
+        command: Command::Field {
+            revision: current,
+            key: "curve".into(),
+            value: "0,44,16".into(),
+        },
+    };
+    let receipt = core.fan_receipt(&field).unwrap();
+    core.finish_fan_receipt(receipt);
+    assert_ne!(rev(&core), current);
+    assert!(!core.fan_has_edits());
+    core.request_settings_back()?;
+    let back = rev(&core);
+    let command = wdeck_protocol::Request {
+        generation: core.focus.epoch,
+        seq: 5,
+        command: Command::SettingsReturn {
+            revision: back,
+            target: SettingsRoute::FanCurve.parent(),
+        },
+    };
+    let receipt = core.fan_receipt(&command).unwrap();
+    core.finish_fan_receipt(receipt);
+    assert!(core.pages.settings_back.is_none());
+    core.settings_return(back, SettingsRoute::FanCurve.parent())?;
+    assert_eq!(core.pages.view(SETTINGS), Some(View::FanCurve));
+    thread::sleep(Duration::from_millis(2));
+    core.field(SETTINGS, rev(&core), "stop", "false".into())?;
+    let perf::Command::Fan(toggle) = commands.try_recv()? else {
+        panic!()
+    };
+    assert!(matches!(toggle.action, Action::Preview { .. }));
+    assert!(
+        core.pages.permits[&SETTINGS]
+            .wire
+            .field("gap")
+            .unwrap()
+            .disabled
+    );
+    let current = rev(&core);
+    core.fan_preview(current, 1, "", "", PreviewPhase::Cancel);
+    assert_ne!(rev(&core), current);
+    assert!(core.control.fan.audition.is_none());
+    core.fan_reply(ack(toggle.ticket, 27, 3))?;
+    let perf::Command::Fan(cancel) = commands.try_recv()? else {
+        panic!()
+    };
+    assert_eq!(cancel.action, Action::Cancel);
+    core.fan_closed(28)?;
+    assert!(core.control.fan.connected());
+    let prior = rev(&core);
+    core.suspend_fan();
+    assert!(!core.pages.permits.contains_key(&SETTINGS));
+    assert!(core.fan_has_edits());
+    core.restore_settings_device_view()?;
+    assert_ne!(rev(&core), prior);
+    assert_eq!(core.pages.fan.as_ref().unwrap().serial, 0);
+    core.field(SETTINGS, prior, "up", "2".into())?;
+    assert_eq!(core.pages.fan.as_ref().unwrap().drafts[Eco].up, 1);
+    core.fan_closed(27)?;
+    assert!(!core.control.fan.connected());
+    assert!(core.control.fan.retry.is_some());
+    assert!(core.fan_has_edits());
     Ok(())
 }

@@ -1062,7 +1062,7 @@ impl Core {
         self.waiting = None;
         self.ui.resources.focus(&scene);
         let generation = self.focus.request(scene);
-        self.cancel_fan_preview();
+        self.suspend_fan();
         self.patch_focus_changed()?;
         self.pause_target();
         self.monitor

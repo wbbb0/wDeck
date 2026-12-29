@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 mod tests;
 use std::{
     io::{self, Read, Write},
+    os::fd::AsRawFd,
     os::unix::net::UnixStream,
+    sync::mpsc::Sender,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -256,11 +259,68 @@ fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<State> {
     Ok(state)
 }
 
-pub(crate) fn handle(socket: &mut Option<UnixStream>, request: Request, enabled: bool) -> Reply {
-    if request.action == Action::Hello {
-        *socket = enabled.then(|| lease_socket("fan").ok()).flatten();
+// The existing performance worker blocks on its command channel. Watch
+// only hangups, without reading replies or adding a polling interval.
+pub(crate) struct Lease {
+    socket: UnixStream,
+    watcher: Option<thread::JoinHandle<()>>,
+}
+
+impl Lease {
+    fn watch(socket: UnixStream, lease: u64, events: Sender<crate::Event>) -> io::Result<Self> {
+        let peer = socket.try_clone()?;
+        let watcher = thread::Builder::new()
+            .name("wdeck-fan-hup".into())
+            .spawn(move || {
+                let mut fd = libc::pollfd {
+                    fd: peer.as_raw_fd(),
+                    events: libc::POLLRDHUP,
+                    revents: 0,
+                };
+                // The duplicate remains owned by this thread throughout poll.
+                while unsafe { libc::poll(&mut fd, 1, -1) } < 0
+                    && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                {
+                }
+                let _ = events.send(crate::Event::FanClosed(lease));
+            })?;
+        Ok(Self {
+            socket,
+            watcher: Some(watcher),
+        })
     }
-    let state = socket.as_mut().and_then(|s| exchange(s, request).ok());
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+    }
+}
+
+pub(crate) fn handle(
+    socket: &mut Option<Lease>,
+    request: Request,
+    enabled: bool,
+    events: &Sender<crate::Event>,
+) -> Reply {
+    let state = if request.action == Action::Hello {
+        *socket = None;
+        enabled
+            .then(|| lease_socket("fan").ok())
+            .flatten()
+            .and_then(|mut stream| {
+                let state = exchange(&mut stream, request).ok()?;
+                *socket = Some(Lease::watch(stream, state.lease, events.clone()).ok()?);
+                Some(state)
+            })
+    } else {
+        socket
+            .as_mut()
+            .and_then(|s| exchange(&mut s.socket, request).ok())
+    };
     if state.is_none() {
         *socket = None;
     }

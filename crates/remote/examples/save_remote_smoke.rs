@@ -45,6 +45,7 @@ fn run(port: u16, protocol: NetworkProtocol, password: &str) -> Result<()> {
     if !smb {
         client.authenticate(password.to_owned(), false, &stop)?;
     }
+    check_history(&client, smb)?;
     let base = ["test #1".to_string()];
     let remote = client.save_remote(&base)?;
     let file = ["games".into(), "a".into(), "objects".into(), "ab".into()];
@@ -144,12 +145,59 @@ fn run(port: u16, protocol: NetworkProtocol, password: &str) -> Result<()> {
         );
         assert!(start.elapsed().as_secs() < 3);
         assert_eq!(remote.read(&path, 100, &stop)?, None);
+        let proof = remote.login_revision();
         client.authenticate(password.to_owned(), false, &stop)?;
+        assert!(!proof.current());
+        assert!(!remote.login_revision().current());
         assert_eq!(remote.put(&file, b"old", &stop), Err(Error::Cancelled));
     }
     pool.disconnect(&info.key);
     assert_eq!(remote.test(&stop), Err(Error::Cancelled));
     assert!(second.read(&file, 400_000, &stop)?.is_some());
     println!("{} save transport passed", info.endpoint.protocol.label());
+    Ok(())
+}
+
+fn check_history(client: &wdeck_remote::Client, smb: bool) -> Result<()> {
+    let remote = client.save_remote(&["batch".into()])?;
+    let stop = || false;
+    let mut dir = ["sync-v1".into(), "a".repeat(32), "versions".into()];
+    let mut object = dir.to_vec();
+    object.push(format!("{:064x}", 0));
+    let started = std::time::Instant::now();
+    assert_eq!(remote.list(&dir, &stop)?.len(), 129);
+    for i in 0..129 {
+        object[3] = format!("{i:064x}");
+        assert_eq!(
+            remote.read(&object, 64, &stop)?,
+            Some(format!("versions-{i}").into_bytes())
+        );
+    }
+    println!(
+        "{} list and 129 reads in {:?}",
+        if smb { "SMB" } else { "WebDAV" },
+        started.elapsed()
+    );
+    // The DAV fixture appends another version after serving the last GET.
+    assert_eq!(remote.list(&dir, &stop)?.len(), if smb { 129 } else { 130 });
+    if !smb {
+        // Its first object was replaced after the final listing. The strong
+        // validator must now fail instead of supplying different bytes.
+        object[3] = format!("{:064x}", 0);
+        assert_eq!(remote.read(&object, 64, &stop), Err(Error::Changed));
+    }
+    dir[2] = "chunks".into();
+    assert_eq!(remote.list(&dir, &stop)?.len(), 2);
+    for i in 0..2 {
+        for kind in ["trees", "chunks"] {
+            object[2] = kind.into();
+            object[3] = format!("{i:064x}");
+            assert_eq!(
+                remote.read(&object, 64, &stop)?,
+                Some(format!("{kind}-{i}").into_bytes())
+            );
+        }
+    }
+    assert_eq!(remote.read(&object, 64, &|| true), Err(Error::Cancelled));
     Ok(())
 }

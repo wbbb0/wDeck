@@ -6,9 +6,42 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use wdeck_protocol::ConnectionInfo;
 
 const ROOT: &str = "wdeck-saves-v1";
 pub(crate) const OBJECT_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Validate the *physical* selection, including the configured share and
+/// endpoint prefix, before probing or creating anything on the server.
+pub fn valid_save_root(info: &ConnectionInfo, parts: &[String]) -> bool {
+    validate_root(&info.endpoint, parts).is_ok()
+}
+
+fn validate_root(endpoint: &Endpoint, parts: &[String]) -> Result<()> {
+    let share = match &endpoint.protocol {
+        NetworkProtocol::Smb { share, .. } if !share.is_empty() => Some(share),
+        NetworkProtocol::Smb { .. } if !parts.is_empty() => None,
+        NetworkProtocol::WebDav => None,
+        _ => return Err(Error::Invalid),
+    };
+    crate::validate(endpoint)?;
+    check_parts(parts)?;
+    // sync-v1/<game>/versions/<digest> is longer than a sibling temporary
+    // UUID name, a probe under ROOT, a lease, or a chunks/trees object.
+    let mut segments = 5;
+    let mut bytes = ROOT.len() + "sync-v1".len() + 32 + "versions".len() + 64 + segments;
+    for part in share.into_iter().chain(&endpoint.base).chain(parts) {
+        if part.trim_end_matches([' ', '.']).eq_ignore_ascii_case(ROOT) {
+            return Err(Error::Invalid);
+        }
+        segments += 1;
+        bytes += part.len() + 1;
+    }
+    if segments > crate::MAX_PATH_PARTS || bytes > crate::MAX_PATH_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SavePath {
@@ -50,18 +83,14 @@ impl SavePath {
     }
 
     pub fn directory(&self, endpoint: &Endpoint) -> Result<SaveDirectory> {
-        if !matches!(
-            endpoint.protocol,
-            NetworkProtocol::Smb { .. } | NetworkProtocol::WebDav
-        ) || (endpoint.server_root() && self.base.is_empty())
-            || self.relative.iter().any(|part| {
-                part.starts_with('.')
-                    || part.ends_with('.')
-                    || !part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            })
-        {
+        validate_root(endpoint, &self.base)?;
+        if self.relative.iter().any(|part| {
+            part.starts_with('.')
+                || part.ends_with('.')
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        }) {
             return Err(Error::Invalid);
         }
         let mut path = self.base.clone();
@@ -190,6 +219,8 @@ mod tests {
     #[test]
     fn isolated_provider_rechecks_decoded_destinations_and_never_accepts_a_probe_name() {
         let endpoint = Endpoint {
+            host: "127.0.0.1".into(),
+            port: 443,
             protocol: NetworkProtocol::WebDav,
             ..Default::default()
         };

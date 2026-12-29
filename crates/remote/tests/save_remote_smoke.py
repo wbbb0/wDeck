@@ -21,12 +21,15 @@ SYNC = Path("test #1/wdeck-saves-v1")
 class Dav(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     guard = threading.Lock()
+    disable_nagle_algorithm = True
 
     def log_message(self, *args):
         pass
 
-    def reply(self, status, body=b""):
+    def reply(self, status, body=b"", etag=None):
         self.send_response(status)
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         try:
@@ -49,21 +52,41 @@ class Dav(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != self.server.auth:
             return self.reply(401)
         path = self.path_for(self.path)
+        batch = (self.server.root / "batch") in path.parents
         if self.command == "PROPFIND":
             assert self.headers["Depth"] == "1"
             if not path.is_dir():
                 return self.reply(404)
+            if batch:
+                self.server.batch_lists += 1
+            if batch and path.name in self.server.list_counts:
+                self.server.list_counts[path.name] += 1
+                if self.server.list_counts[path.name] > 2:
+                    return self.reply(409)
             xml = ['<d:multistatus xmlns:d="DAV:">']
             for item in [path, *path.iterdir()]:
                 name = quote("/" + str(item.relative_to(self.server.root)))
                 if item == self.server.root:
                     name = "/"
                 kind = "<d:collection/>" if item.is_dir() else ""
+                version = ""
+                if batch and item.is_file():
+                    version = f'<d:getetag>"{item.read_text()}"</d:getetag>'
                 xml.append(f"<d:response><d:href>{name}</d:href><d:propstat><d:prop>"
-                           f"<d:resourcetype>{kind}</d:resourcetype></d:prop>"
+                           f"<d:resourcetype>{kind}</d:resourcetype>{version}</d:prop>"
                            "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")
             return self.reply(207, ("".join(xml) + "</d:multistatus>").encode())
         if self.command == "GET":
+            if batch:
+                if path.parent.name == "versions":
+                    if int(path.name, 16) == 128:
+                        (path.parent / f"{129:064x}").write_text("versions-129")
+                    if self.server.list_counts["versions"] == 2 and int(path.name, 16) == 0:
+                        path.write_text("replacement")
+                tag = f'"{path.read_text()}"'
+                if self.headers.get("If-Match", tag) != tag:
+                    return self.reply(412)
+                return self.reply(200, path.read_bytes(), tag)
             if path.name == "stalled":
                 time.sleep(4)
                 self.close_connection = True
@@ -172,6 +195,11 @@ def main(root, executable, transfer):
     smb, dav = root / "smb", root / "dav"
     for share in (smb, dav):
         share.mkdir()
+        for kind in ("versions", "trees", "chunks"):
+            folder = share / "batch/wdeck-saves-v1/sync-v1" / ("a" * 32) / kind
+            folder.mkdir(parents=True)
+            for i in range(129 if kind == "versions" else 2):
+                (folder / f"{i:064x}").write_text(f"{kind}-{i}")
         (share / "test #1").mkdir()
         (share / "denied").mkdir()
         (share / "test #1/control").write_bytes(b"keep")
@@ -190,6 +218,8 @@ def main(root, executable, transfer):
         server.auth = "Basic " + base64.b64encode(f"fixture:{secret}".encode()).decode()
         server.signal = root / "cancel"
         server.contenders = threading.Barrier(2)
+        server.batch_lists = 0
+        server.list_counts = dict(versions=0, chunks=0, trees=0)
         server.conflicts = 0
         daemon, port = samba(root, smb)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -213,6 +243,11 @@ def main(root, executable, transfer):
                 assert not list((share / SYNC).rglob(".wdeck-probe-*"))
                 assert not [p for p in (share / SYNC).rglob(".wdeck-tmp-*") if p.parent.name != "pause"]
                 assert not (share / SYNC / "pause/cancelled").exists()
+            assert server.list_counts == dict(versions=2, chunks=1, trees=1), server.list_counts
+            # Each walk lists the reserved root, sync-v1, the game, and
+            # its leaf exactly once. No extra ancestor walk per object.
+            assert server.batch_lists == 16, server.batch_lists
+            print("WebDAV immutable directory lists", server.list_counts)
             assert server.conflicts == 4
             assert not any((dav / "corrupt/wdeck-saves-v1").iterdir())
         finally:

@@ -38,14 +38,8 @@ pub(super) enum Destination {
 
 fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
     let key = field.key.as_str();
-    let layout = matches!(
-        (view, key),
-        (View::Game(_), "layout") | (View::System(_), "layouts")
-    );
-    let game = matches!(
-        (view, key),
-        (View::Shelf(ShelfTab::System) | View::Details(_), "settings")
-    );
+    let layout = matches!(view, View::System(_)) && key == "layouts";
+    let game = matches!((view, key), (View::Shelf(ShelfTab::System), "settings"));
     let proxy = matches!(view, View::System(SettingsCategory::Network)) && key == "proxy";
     // Open and OWE networks can create profiles without showing an editor.
     // Like a password or first pairing, creating that profile belongs in Settings.
@@ -155,10 +149,6 @@ fn device_cursor(section: &str, page: &Page) -> Option<String> {
 fn destination(view: &View, action: SidebarAction, owner: Option<String>) -> Option<Destination> {
     Some(match (view, action) {
         (View::Shelf(ShelfTab::System), SidebarAction::Open) => Destination::Game(owner?),
-        (View::Game(id) | View::Details(id), SidebarAction::Layout) => {
-            Destination::Layout(Some(id.clone()))
-        }
-        (View::Game(id) | View::Details(id), SidebarAction::Open) => Destination::Game(id.clone()),
         (View::System(_), SidebarAction::Layout) => Destination::Layout(None),
         (View::System(category), SidebarAction::Open) => {
             Destination::Settings(View::System(*category))
@@ -208,10 +198,10 @@ impl Core {
                 self.open_management(ManagementKind::Settings, None, Some(target))
             }
             Destination::Game(id) => {
-                let Ok(install) = uuid::Uuid::parse_str(&id) else {
+                let Ok(record) = self.game(&id) else {
                     return Ok(());
                 };
-                self.open_game_view(install, View::Game(id))
+                self.open_game_management(&record)
             }
         }
     }
@@ -408,15 +398,12 @@ mod tests {
 
     #[test]
     fn sidebar_routes_explicit_destinations_without_home_fallback() {
-        let target = View::Game("g".into());
+        let target = View::Shelf(ShelfTab::System);
         assert_eq!(
-            destination(&target, SidebarAction::Open, None),
+            destination(&target, SidebarAction::Open, Some("g".into())),
             Some(Destination::Game("g".into()))
         );
-        assert_eq!(
-            destination(&target, SidebarAction::Layout, None),
-            Some(Destination::Layout(Some("g".into())))
-        );
+        assert_eq!(destination(&target, SidebarAction::Layout, None), None);
         assert_eq!(
             destination(&View::Shelf(ShelfTab::System), SidebarAction::Open, None),
             None

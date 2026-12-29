@@ -97,8 +97,9 @@ def exercise(app, out, tmp):
         options = snap("hero-options")
         assert not focus_outline(options, 82, 130)
         assert focus_outline(options, 218, 268)
-        key("Return", "Return")
-        expect("Favorite")
+        key("Return")
+        ui["game_menu"](link, "fixture-0", 1)
+        ui["choose_favorite"](link, 1)
         # Clicking Play must not dispatch the focused Options action.
         xd("mousemove", *ui["header_coordinates"](play, (106, 264)), "click", 1)
         expect("Play")
@@ -117,8 +118,9 @@ def exercise(app, out, tmp):
         assert wide.tobytes() not in (blank.tobytes(), original.tobytes())
         key("Left", "Left", "Left")
         assert banner(snap("backdrop-return")).tobytes() == original.tobytes()
-        key("Up", "Down", "Down", "Menu", "Return")
-        assert read(link)["command"] == {"Game": {"id": "fixture-4", "action": "Favorite"}}
+        key("Up", "Down", "Down", "Menu")
+        ui["game_menu"](link, "fixture-4", 2)
+        ui["choose_favorite"](link, 2)
         key("Page_Up")
         xd("mousemove", 980, 513, "mousedown", 1, "mousemove", 810, 520,
            "sleep", .08, "mousemove", 633, 549, "mouseup", 1)
@@ -130,8 +132,9 @@ def exercise(app, out, tmp):
            "sleep", .08, "mousemove", 700, 129, "mouseup", 1)
         time.sleep(.38)
         snap("grid-drag")
-        key("Menu", "Return")
-        assert read(link)["command"] == {"Game": {"id": "fixture-4", "action": "Favorite"}}
+        key("Menu")
+        ui["game_menu"](link, "fixture-4", 3)
+        ui["choose_favorite"](link, 3)
         print("Featured game actions and artwork fallback smoke passed")
 
 
@@ -281,8 +284,10 @@ def hero_press_keeps_its_target(app, out, tmp):
             fence(72 + i)
             xd("mousemove", *point, "click", 1)
             if action == "Favorite":
-                key("Return")
-            expect(action)
+                ui["game_menu"](link, "held-30", 1)
+                ui["choose_favorite"](link, 1)
+            else:
+                expect(action)
 
     print("Hero buttons ignore releases after their game changes and accept fresh clicks")
 

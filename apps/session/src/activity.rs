@@ -405,20 +405,9 @@ impl Core {
             }
             if let Some(game) = game {
                 if matches!(failure, Failure::Backup(_)) && game.steam.is_none() {
-                    page.push(Field::new("saves", "查看存档与备份").action());
+                    page.push(Field::new("saves", "存档管理").action());
                 }
-                page.push(
-                    Field::new(
-                        "details",
-                        if game.steam.is_some() {
-                            "查看游戏详情"
-                        } else {
-                            "游戏详情与修复"
-                        },
-                    )
-                    .action(),
-                );
-                page.push(Field::new("options", "游戏设置").action());
+                page.push(Field::new("options", "游戏管理").action());
             }
         }
         page
@@ -436,7 +425,6 @@ impl Core {
         }
         match action {
             "saves" => self.game_action(id, GameAction::Saves),
-            "details" => self.game_action(id, GameAction::Details),
             "options" => self.game_action(id, GameAction::Settings),
             "retry" if matches!(self.stage(id), Stage::Failed(Failure::Launch(_))) => {
                 self.pop(Role::Home)?;

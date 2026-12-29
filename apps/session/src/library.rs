@@ -192,7 +192,7 @@ impl Core {
             .cloned()
             .context("missing game")
     }
-    fn library_game(&self, record: &db::Record) -> Game {
+    pub(super) fn library_game(&self, record: &db::Record) -> Game {
         let id = record.id();
         let mut game = record.game(self.tasks.present(&id));
         if game.state.running {
@@ -231,8 +231,6 @@ impl Core {
             .map(|r| {
                 let mut game = self.library_game(r);
                 self.apply_maker_aliases(&mut game);
-                game.outside_library =
-                    r.steam.is_none() && self.workflow.outside_library(&r.install);
                 game
             })
             .collect();
@@ -992,11 +990,13 @@ impl Core {
             return Ok(());
         }
         let home = Role::Home;
-        if self.patch_reserves(&r)
-            && !matches!(
-                action,
-                GameAction::Details | GameAction::Patch | GameAction::Favorite
-            )
+        let browse = matches!(
+            action,
+            GameAction::Menu | GameAction::Details | GameAction::Settings
+        );
+        if !browse
+            && self.patch_reserves(&r)
+            && !matches!(action, GameAction::Patch | GameAction::Favorite)
         {
             self.inform("请等待游戏补丁安装完成");
             return Ok(());
@@ -1005,21 +1005,22 @@ impl Core {
             self.inform("请先完成此游戏的跨盘迁移");
             return Ok(());
         }
-        if self.transfers.blocks(r.install.id) && action != GameAction::Details {
+        if self.transfers.blocks(r.install.id) && !browse {
             return self.begin_transfer(r.install.id);
         }
         if r.hidden && !matches!(action, GameAction::Restore) {
             self.inform("请先从已隐藏的游戏中恢复");
             return Ok(());
         }
-        if self.repairing(r.install.id) && !matches!(action, GameAction::Details) {
+        if self.repairing(r.install.id) && !browse {
             self.inform("请先完成此游戏的修复");
             return Ok(());
         }
         let resuming_move =
             action == GameAction::Relocate && self.workflow.relocating(&r.install.id);
         if !resuming_move
-            && !matches!(action, GameAction::Details | GameAction::Favorite)
+            && !browse
+            && action != GameAction::Favorite
             && self.workflow.reserves_install(&r.install)
         {
             self.inform("请先在导入器中处理此游戏的文件操作");
@@ -1035,6 +1036,7 @@ impl Core {
         }
         match action {
             GameAction::ImportTask => return Ok(()),
+            GameAction::Menu => return self.push(home, View::GameMenu(id.into())),
             GameAction::Stop => return self.confirm_background_exit(home, id),
             GameAction::Runner(_) | GameAction::Prepare => {
                 let expected = if action == GameAction::Prepare {
@@ -1142,7 +1144,10 @@ impl Core {
                 }
                 if let Some(app) = r.steam.clone() {
                     if !self.monitor.catalog.ready(&r) {
-                        self.open_game_view(r.install.id, View::Details(id.into()))?;
+                        self.open_game_view(
+                            r.install.id,
+                            View::Game(id.into(), crate::pages::GameTab::Install),
+                        )?;
                     } else if first {
                         return self.plan_launch(launch, Step::Layout);
                     } else if !at_home {
@@ -1208,7 +1213,10 @@ impl Core {
                     )?;
                 }
             }
-            GameAction::Details => self.open_game_view(r.install.id, View::Details(id.into()))?,
+            GameAction::Details => self.open_game_view(
+                r.install.id,
+                View::Game(id.into(), crate::pages::GameTab::Install),
+            )?,
             GameAction::Profile => self.open_layout(Some(id.into()))?,
             GameAction::Saves => self.open_saves(&r)?,
             GameAction::Favorite => {
@@ -1222,7 +1230,7 @@ impl Core {
                 )?;
                 self.import_result(out, true)?;
             }
-            GameAction::Settings => self.open_game_view(r.install.id, View::Game(id.into()))?,
+            GameAction::Settings => self.open_game_management(&r)?,
             GameAction::Patch => self.open_game_patch(r.install.id)?,
             GameAction::Remove
                 if self.tasks.present(id) || self.pending_launch.contains_key(id) =>
@@ -1874,7 +1882,7 @@ impl Core {
                 let waiting = self.waiting_game() == Some(task.as_str());
                 let matches_page = match self.pages.view(Role::Home) {
                     None => true,
-                    Some(View::Details(id) | View::Game(id) | View::Activity(id)) => id == task,
+                    Some(View::Game(id, _) | View::GameMenu(id) | View::Activity(id)) => id == task,
                     _ => false,
                 };
                 self.runtime(Update::Error(task.clone(), run::reason(error)))?;
@@ -2085,7 +2093,7 @@ impl Core {
         self.invalidate_usage(install)?;
         let id = install.to_string();
         for role in [Role::App(ManagementKind::Game), Role::Shell] {
-            if self.pages.view(role) == Some(View::Details(id.clone())) {
+            if self.pages.view(role) == Some(View::Game(id.clone(), pages::GameTab::Info)) {
                 self.render_page(role)?;
             }
         }

@@ -567,8 +567,8 @@ export component Sheet inherits Rectangle {
                             height:self.inset>0px ? self.row-height*root.reveal : self.row-height;
                             clip:self.inset>0px && root.reveal<1;
                             property <bool> search:root.data.source>0 && root.data.rail.length==root.data.offset+i && entry.kind=="action" && entry.primary;
-                            property <bool> metadata:root.data.tabs && root.data.step==1 && (entry.kind=="text" || entry.kind=="choice");
-                            property <bool> picture:root.data.tabs && root.data.step==2 && entry.kind=="image";
+                            property <bool> metadata:root.data.metadata-editor && root.data.step==1 && (entry.kind=="text" || entry.kind=="choice");
+                            property <bool> picture:root.data.metadata-editor && root.data.step==2 && entry.kind=="image";
                             property <bool> preview:(root.data.preview.visible || root.data.source>0) && (entry.kind=="read" || entry.kind=="path");
                             if entry.section!="" : Label {
                                 x:2*Palette.u;y:-26*Palette.u;height:24*Palette.u;width:list.width;

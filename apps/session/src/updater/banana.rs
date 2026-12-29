@@ -604,7 +604,7 @@ impl Core {
                 });
             }
             for role in [Role::Home, Role::App(ManagementKind::Game)] {
-                if matches!(self.pages.view(role), Some(View::Details(id))
+                if matches!(self.pages.view(role), Some(View::Game(id, _) | View::GameMenu(id))
                     if self.games.iter().any(|game| game.id() == id))
                 {
                     self.render_page(role)?;

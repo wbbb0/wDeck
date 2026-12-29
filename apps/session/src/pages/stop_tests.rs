@@ -55,7 +55,18 @@ fn stop_actor_authorizes_only_the_current_run_and_waits_for_thaw() -> Result<()>
     core.tasks.groups.insert("steam".into(), steam.clone());
     core.fixture_paused_game(&game, first);
 
-    let cancelled = stop_offer(&mut core, &game, first)?;
+    core.game_action(&game, GameAction::Menu)?;
+    let menu = &core.pages.permits[&home].wire;
+    assert!(menu.field("stop").is_some_and(|field| field.danger));
+    core.field(home, menu.revision, "stop", String::new())?;
+    assert_eq!(
+        core.pages.view(home),
+        Some(View::BackgroundExit(
+            game.clone(),
+            BackgroundExit::Game(first)
+        ))
+    );
+    let cancelled = core.pages.permits[&home].wire.revision;
     core.field(home, cancelled, "task.cancel", String::new())?;
     assert!(core.pages.view(home).is_none());
     assert!(core.pause.paused(&game));

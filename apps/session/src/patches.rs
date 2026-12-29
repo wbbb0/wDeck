@@ -102,6 +102,7 @@ struct Draft {
     // No operation or permanent handoff before the receiving frame commits.
     task: Option<String>,
     caller: Option<FileRow>,
+    from_management: bool,
     epoch: u64,
     screen: Screen,
     error: String,
@@ -182,6 +183,14 @@ impl Core {
             self.inform("请选择已安装的 Steam 游戏");
             return Ok(());
         };
+        // Entering from the foreground installation needs no window handoff.
+        // Keep the tab underneath and let Back return to its exact entry.
+        let local = from.is_none()
+            && !self.patches.has_draft(install)
+            && self.management_install(GAME) == Some(install)
+            && self.accepts_page_reply(GAME, self.focus.epoch)
+            && self.pages.view(GAME)
+                == Some(View::Game(install.to_string(), pages::GameTab::Install));
         let request = if let Some(old) = self.patches.drafts.get(&install) {
             if from.as_ref().is_some_and(|(row, check)| {
                 Some(*row) != old.caller
@@ -216,6 +225,7 @@ impl Core {
                     ticket,
                     task: None,
                     caller: from.as_ref().map(|(row, _)| *row),
+                    from_management: local,
                     epoch: 0,
                     screen: Screen::Entering,
                     error: String::new(),
@@ -232,7 +242,18 @@ impl Core {
             );
             ticket.request
         };
-        let result = self.open_game_view(install, View::Patch(install, request));
+        let view = View::Patch(install, request);
+        let result = if local {
+            let task = self
+                .pages
+                .management_task(GAME)
+                .context("missing game owner")?
+                .to_owned();
+            self.push(GAME, view)
+                .and_then(|()| self.commit_patch_entry(&task))
+        } else {
+            self.open_game_view(install, view)
+        };
         if result.is_err() {
             self.discard_patch_entry(request);
         }
@@ -425,6 +446,10 @@ impl Core {
             Next::Leave => {
                 let draft = &self.patches.drafts[&install];
                 let from = draft.task.clone().context("missing patch owner")?;
+                if draft.from_management {
+                    self.finish_patch_return(&from)?;
+                    return self.render_page(GAME);
+                }
                 let target = if draft
                     .caller
                     .is_some_and(|row| self.ui.epoch(Role::Files) == Some(row.client))

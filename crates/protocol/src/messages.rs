@@ -305,6 +305,7 @@ pub enum Touch {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum GameAction {
     ImportTask,
+    Menu,
     Patch,
     Runner(crate::RunnerReadiness),
     Prepare,

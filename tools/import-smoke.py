@@ -161,7 +161,7 @@ def exercise(link, directory, output):
 
     def editor(tab, revision, fields, **kwargs):
         data = smoke.quick_page(revision, 0, 0, 0, f"editor/import-a/{tab}", "")["Page"]
-        data.update(title="导入", style="Wizard", tabs=True, steps=tabs, step=tab,
+        data.update(title="导入", style="Wizard", tabs=True, metadata_editor=True, steps=tabs, step=tab,
                     fields=fields + actions, **kwargs)
         data["import"] = header
         return data

@@ -155,8 +155,24 @@ fn isolated_game_wizard() -> Result<()> {
     let id = db::steam_id("42").unwrap().to_string();
     let record = core.game(&id)?;
     core.check_patch_candidate(&record)?;
-    core.game_action(&id, GameAction::Patch)?;
+    let menu = core.game_menu(&record);
+    assert!(menu.accepts(menu.revision, "patch", ""));
+    assert!(core
+        .game_page(&record, GameTab::Info)
+        .field("saves")
+        .is_none());
+    let install = core.game_page(&record, GameTab::Install);
+    assert!(install.field("appid").is_some() && install.field("steam-state").is_some());
+    assert!(install.field("patch").is_some() && install.field("steam").is_some());
+    assert!(install.field("library-transfer").is_none() && install.field("repair-entry").is_none());
+    core.game_action(&id, GameAction::Menu)?;
+    let revision = core.pages.permits[&Role::Home].wire.revision;
+    core.field(Role::Home, revision, "patch", String::new())?;
     present_actor(&mut core, GAME)?;
+    assert_eq!(
+        core.game_menu(&record).field("patch").unwrap().label,
+        "继续安装补丁"
+    );
     core.patch_focus_changed()?;
     settle(&mut core)?;
     core.assert_power_draft("游戏补丁");

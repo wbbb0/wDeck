@@ -78,10 +78,13 @@ impl Binding {
             .is_some_and(|s| s.kind == Kind::UpdateLink);
         // A temporary link must not consume an older occurrence of the same
         // screen buried below the user's current work.
-        let reuse = self
-            .steps
-            .iter()
-            .position(|step| !link && step.view == view);
+        // Tabs project one business step. Their revisions still revoke
+        // controls from the old tab without giving it a Back entry.
+        let reuse = self.steps.iter().position(|step| {
+            let same_game = matches!((&step.view, &view),
+                (View::Game(old, _), View::Game(new, _)) if self.role == GAME && old == new);
+            !link && (step.view == view || same_game)
+        });
         ensure!(
             self.steps.len() < 32 || reuse.is_some() || (link && replacing),
             "too many views"
@@ -361,10 +364,7 @@ impl Pages {
     /// confirmation or editor. Ordinary detail and settings stacks survive.
     pub(crate) fn accepts_patch(&self, task: &str) -> bool {
         self.tools.tasks.get(task).is_none_or(|b| {
-            b.role == GAME
-                && b.steps
-                    .iter()
-                    .all(|s| matches!(s.view, View::Game(_) | View::Details(_)))
+            b.role == GAME && b.steps.iter().all(|s| matches!(s.view, View::Game(..)))
         })
     }
 
@@ -570,8 +570,8 @@ mod tests {
     fn retiring_one_live_task_during_another_frame_never_resurrects_it() {
         let mut pages = Pages::default();
         let role = Role::App(ManagementKind::Game);
-        let a = View::Game("a".into());
-        let b = View::Game("b".into());
+        let a = View::Game("a".into(), GameTab::Run);
+        let b = View::Game("b".into(), GameTab::Run);
         pages.bind_tool(role, "app:a", None);
         push(&mut pages, role, a.clone(), SettingsMove::Push);
         pages.bind_tool(role, "app:b", None);

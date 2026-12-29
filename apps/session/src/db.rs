@@ -73,7 +73,6 @@ impl Record {
     }
     pub fn game(&self, running: bool) -> Game {
         Game {
-            outside_library: false,
             id: self.id(),
             name: self.install.name.clone(),
             developer: self.install.developer.clone(),

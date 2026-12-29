@@ -17,6 +17,8 @@ pub(crate) struct Submission {
     local: Option<storage::SourceProof>,
     archive_entry: Option<Stamp>,
     package_entry: Option<Stamp>,
+    #[serde(default)]
+    executable: Option<wdeck_metadata::PeBinding>,
     images: Vec<Stamp>,
     generation: u64,
     pub(super) remote_plan: Option<[u8; 32]>,
@@ -58,6 +60,7 @@ pub(super) struct SelectionFiles {
     art: Artwork,
     images: Vec<Stamp>,
     package: Option<(PathBuf, Stamp)>,
+    executable: Option<(PathBuf, wdeck_metadata::PeBinding)>,
 }
 
 #[derive(Debug)]
@@ -69,6 +72,12 @@ impl SelectionFiles {
             image_stamps(&self.root, &self.art)? == self.images,
             "已选图片发生变化"
         );
+        if let Some((path, binding)) = &self.executable {
+            let file = storage::open_preview(job, path)?;
+            if !binding.matches_file(&file) {
+                return Err(anyhow::Error::msg(PackageChanged));
+            }
+        }
         if let Some((path, expected)) = &self.package {
             let same = storage::open_preview(job, path)
                 .and_then(|file| Ok(Stamp::of(&file.metadata()?)))
@@ -107,6 +116,7 @@ impl Task {
             art: self.art.clone(),
             images: approved.images.clone(),
             package: self.entry.clone().zip(approved.package_entry),
+            executable: self.entry.clone().zip(approved.executable.clone()),
         })
     }
 
@@ -297,6 +307,9 @@ impl Workflow {
             local: None,
             archive_entry: None,
             package_entry: None,
+            // The preview may still refer to an early read when the files
+            // finish. Never rely on the name alone to carry it across.
+            executable: task.pe.as_ref().map(|pe| pe.evidence.binding.clone()),
             images: vec![],
             generation: job.generation,
             remote_plan: task.transfer_plan,

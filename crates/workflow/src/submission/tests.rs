@@ -498,3 +498,34 @@ fn restarting_with_incomplete_protection_cannot_publish_verified_bytes() -> Resu
     assert_eq!(f.count()?, 1);
     Ok(())
 }
+
+#[test]
+fn a_preview_of_different_bytes_requires_review_before_registration() -> Result<()> {
+    for seen in [b"old", b"one"] {
+        let mut f = Import::new()?;
+        let binding = serde_json::from_value(serde_json::json!({
+            "length": 3, "ranges": [[0, 3]], "digest": <[u8;32]>::from(Sha256::digest(seen)),
+        }))?;
+        let stamp = Stamp::of(&fs::metadata(f.job.plan.source.join("one.exe"))?);
+        f.w.tasks.get_mut(&f.key).unwrap().pe = Some(model::PeInspection {
+            evidence: Arc::new(wdeck_metadata::PeEvidence {
+                binding,
+                ..Default::default()
+            }),
+            stamp,
+        });
+        f.submit()?;
+        f.complete(f.prepared())?;
+        f.drain()?;
+        if seen == b"one" {
+            assert_eq!(f.count()?, 1);
+        } else {
+            assert_eq!(f.count()?, 0);
+            let t = &f.w.tasks[&f.key];
+            assert_eq!(t.step, Step::Entry);
+            assert!(t.entry.is_none());
+            assert_eq!(t.name, "保留标题");
+        }
+    }
+    Ok(())
+}

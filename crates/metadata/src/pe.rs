@@ -102,8 +102,16 @@ pub struct PeBinding {
 
 impl PeEvidence {
     pub fn matches_file(&self, file: &File) -> bool {
+        self.binding.matches_file(file)
+    }
+}
+
+impl PeBinding {
+    /// Check only the bytes used by the preview. A match cannot replace
+    /// source and full-manifest validation for an installation.
+    pub fn matches_file(&self, file: &File) -> bool {
         use std::os::unix::fs::FileExt;
-        let binding = &self.binding;
+        let binding = self;
         if binding.ranges.is_empty()
             || binding.ranges.len() > 256
             || !file.metadata().is_ok_and(|m| m.len() == binding.length)

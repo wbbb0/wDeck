@@ -186,41 +186,26 @@ force create mode = 0666
     return daemon, port
 
 
-def main(root, executable, transfer):
+def loopback(root, executable, transfer, handler, prepare):
     (root / "bin").mkdir()
-    runner = root / "bin/save_remote_smoke"
+    runner = root / "bin" / Path(executable).name
     shutil.copy(executable, runner)
     shutil.copy(transfer, runner.with_name("wdeck-network-transfer"))
     root.chmod(0o755)
     smb, dav = root / "smb", root / "dav"
-    for share in (smb, dav):
-        share.mkdir()
-        for kind in ("versions", "trees", "chunks"):
-            folder = share / "batch/wdeck-saves-v1/sync-v1" / ("a" * 32) / kind
-            folder.mkdir(parents=True)
-            for i in range(129 if kind == "versions" else 2):
-                (folder / f"{i:064x}").write_text(f"{kind}-{i}")
-        (share / "test #1").mkdir()
-        (share / "denied").mkdir()
-        (share / "test #1/control").write_bytes(b"keep")
-    (dav / "corrupt").mkdir()
-    (smb / "test #1").chmod(0o777)
     cert, key = root / "trust.pem", root / "key.pem"
     sp.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
             "-subj", "/CN=fixture-only", "-addext", "subjectAltName=IP:127.0.0.1",
             "-keyout", key, "-out", cert], check=True, stderr=sp.DEVNULL)
     secret = secrets.token_hex(16)
-    with ThreadingHTTPServer(("127.0.0.1", 0), Dav) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         server.root = dav
         server.auth = "Basic " + base64.b64encode(f"fixture:{secret}".encode()).decode()
         server.signal = root / "cancel"
-        server.contenders = threading.Barrier(2)
-        server.batch_lists = 0
-        server.list_counts = dict(versions=0, chunks=0, trees=0)
-        server.conflicts = 0
+        prepare(server, smb, dav)
         daemon, port = samba(root, smb)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -236,25 +221,50 @@ def main(root, executable, transfer):
                     'mount --bind "$1" "$2"\nexec "$3"', "test-trust", cert, CA, runner],
                    input=f"{port}\n{server.server_port}\n{secret}\n", text=True,
                    env=dict(os.environ, WD_SAVE_STOP=str(server.signal)), timeout=60, check=True)
-            for share in (smb, dav):
-                assert (share / "test #1/control").read_bytes() == b"keep"
-                assert not (share / "missing").exists()
-                assert not any((share / "denied").iterdir())
-                assert not list((share / SYNC).rglob(".wdeck-probe-*"))
-                assert not [p for p in (share / SYNC).rglob(".wdeck-tmp-*") if p.parent.name != "pause"]
-                assert not (share / SYNC / "pause/cancelled").exists()
-            assert server.list_counts == dict(versions=2, chunks=1, trees=1), server.list_counts
-            # Each walk lists the reserved root, sync-v1, the game, and
-            # its leaf exactly once. No extra ancestor walk per object.
-            assert server.batch_lists == 16, server.batch_lists
-            print("WebDAV immutable directory lists", server.list_counts)
-            assert server.conflicts == 4
-            assert not any((dav / "corrupt/wdeck-saves-v1").iterdir())
+            return server
         finally:
             daemon.terminate()
             daemon.wait(timeout=5)
             server.shutdown()
             thread.join(timeout=2)
+
+
+def prepare_saves(server, smb, dav):
+    for share in (smb, dav):
+        share.mkdir()
+        for kind in ("versions", "trees", "chunks"):
+            folder = share / "batch/wdeck-saves-v1/sync-v1" / ("a" * 32) / kind
+            folder.mkdir(parents=True)
+            for i in range(129 if kind == "versions" else 2):
+                (folder / f"{i:064x}").write_text(f"{kind}-{i}")
+        (share / "test #1").mkdir()
+        (share / "denied").mkdir()
+        (share / "test #1/control").write_bytes(b"keep")
+    (dav / "corrupt").mkdir()
+    (smb / "test #1").chmod(0o777)
+    server.contenders = threading.Barrier(2)
+    server.batch_lists = 0
+    server.list_counts = dict(versions=0, chunks=0, trees=0)
+    server.conflicts = 0
+
+
+def main(root, executable, transfer):
+    server = loopback(root, executable, transfer, Dav, prepare_saves)
+    smb, dav = root / "smb", root / "dav"
+    for share in (smb, dav):
+        assert (share / "test #1/control").read_bytes() == b"keep"
+        assert not (share / "missing").exists()
+        assert not any((share / "denied").iterdir())
+        assert not list((share / SYNC).rglob(".wdeck-probe-*"))
+        assert not [p for p in (share / SYNC).rglob(".wdeck-tmp-*") if p.parent.name != "pause"]
+        assert not (share / SYNC / "pause/cancelled").exists()
+    assert server.list_counts == dict(versions=2, chunks=1, trees=1), server.list_counts
+    # Each walk lists the reserved root, sync-v1, the game, and
+    # its leaf exactly once. No extra ancestor walk per object.
+    assert server.batch_lists == 16, server.batch_lists
+    print("WebDAV immutable directory lists", server.list_counts)
+    assert server.conflicts == 4
+    assert not any((dav / "corrupt/wdeck-saves-v1").iterdir())
 
 
 if __name__ == "__main__":

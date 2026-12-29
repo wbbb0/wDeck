@@ -37,13 +37,24 @@ pub(super) struct Pipe {
 
 impl Pipe {
     pub fn start(ep: Endpoint, pass: Option<&Secret>, stop: &dyn Fn() -> bool) -> Result<Self> {
+        Self::start_with_owner(ep, pass, stop, drop)
+    }
+
+    /// Only private previews need to join the reaper before releasing their
+    /// worker slot. Ordinary session pipes continue to retire asynchronously.
+    pub fn start_with_owner(
+        ep: Endpoint,
+        pass: Option<&Secret>,
+        stop: &dyn Fn() -> bool,
+        started: impl FnOnce(std::thread::JoinHandle<()>),
+    ) -> Result<Self> {
         if stop() {
             return Err(NetworkError::Cancelled);
         }
         let (ready, child) = mpsc::sync_channel(0);
         let (owner, released) = mpsc::channel();
         let smb = ep.protocol.is_smb();
-        std::thread::Builder::new()
+        let reaper = std::thread::Builder::new()
             .name("network-reader".into())
             .stack_size(256 * 1024)
             .spawn(move || match Self::spawn(smb) {
@@ -60,6 +71,7 @@ impl Pipe {
                 }
             })
             .map_err(|_| NetworkError::Unavailable)?;
+        started(reaper);
         let deadline = Deadline::new(IO_TIME, stop);
         let (stdin, stdout) = loop {
             deadline.check()?;

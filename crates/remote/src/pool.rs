@@ -1,3 +1,5 @@
+mod preview;
+pub use preview::{PreviewError, EXE_PREVIEW_LIMIT};
 mod save_remote;
 pub use save_remote::SaveRemote;
 
@@ -759,6 +761,20 @@ impl Client {
         login: &'a LoginRevision,
         cancel: &dyn Fn() -> bool,
     ) -> Result<DiscoveryReader<'a>> {
+        let pipe = self.auxiliary_pipe(login, cancel, drop)?;
+        Ok(DiscoveryReader {
+            client: self,
+            login,
+            pipe,
+        })
+    }
+
+    fn auxiliary_pipe(
+        &self,
+        login: &LoginRevision,
+        cancel: &dyn Fn() -> bool,
+        started: impl FnOnce(std::thread::JoinHandle<()>),
+    ) -> Result<Pipe> {
         let slot = &self.0;
         let stopped = || cancel() || !self.login_is_current(login);
         if stopped() {
@@ -773,12 +789,12 @@ impl Client {
             }
             Some(password.secret)
         };
-        let pipe = Pipe::start(slot.endpoint.clone(), password.as_deref(), &stopped)?;
-        Ok(DiscoveryReader {
-            client: self,
-            login,
-            pipe,
-        })
+        Pipe::start_with_owner(
+            slot.endpoint.clone(),
+            password.as_deref(),
+            &stopped,
+            started,
+        )
     }
 
     pub fn transfer<T, E: From<NetworkError>>(

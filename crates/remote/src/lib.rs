@@ -14,8 +14,8 @@ mod vault;
 pub use attributes::{strong_etag, FileDetails, FileVersion, ModificationTime};
 pub use listing::{DirectoryListing, ListedVersion, Omission, OmittedEntry};
 pub use pool::{
-    ClearConnection, Client, DiscoveryReader, LoginRevision, NewConnection, Pool, Reader,
-    SaveRemote,
+    ClearConnection, Client, DiscoveryReader, LoginRevision, NewConnection, Pool, PreviewError,
+    Reader, SaveRemote, EXE_PREVIEW_LIMIT,
 };
 pub use read_failure::{FileStamp, ReadFailure, ReadPhase};
 pub use reader::{reader_main, reader_main_with, Provider, ReadEvent, ReadSpec};

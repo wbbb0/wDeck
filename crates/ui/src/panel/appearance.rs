@@ -163,6 +163,27 @@ fn swatch_focus_hover_and_mode_candidates_only_recolor_the_sample() {
     assert!(p.step(Nav::Right));
     w.set_data(p.render(&mut cache, &w, false, true, 1));
     paint(1, false);
+    // A stationary pointer cannot reclaim the preview. Actual movement
+    // inside the same tile can, without an exit/re-entry or a click.
+    w.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    paint(1, false);
+    w.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(786., 104.),
+    });
+    paint(2, false);
+    let button = PointerEventButton::Left;
+    w.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    let drag = LogicalPosition::new(785., 129.);
+    w.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: drag });
+    paint(1, false);
+    w.window().dispatch_event(WindowEvent::PointerReleased {
+        position: drag,
+        button,
+    });
+    paint(1, false);
     assert!(p.locate("mode"));
     w.set_data(p.render(&mut cache, &w, false, true, 1));
     let mut menu = Panel::dropdown(p.field().unwrap(), 1, &mut None).unwrap();
@@ -181,6 +202,10 @@ fn swatch_focus_hover_and_mode_candidates_only_recolor_the_sample() {
     assert_eq!(menu.field().unwrap().key, "light");
     w.set_dropdown_data(menu.render(&mut cache, &w, false, true, 1));
     paint(0, true);
+    w.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(751., 306.),
+    });
+    paint(0, false);
     // The popup is already gone by the time the backend repeats Escape.
     // Only a fresh press may go back through the settings history.
     let actions = Rc::new(RefCell::new(Vec::new()));
@@ -202,7 +227,6 @@ fn swatch_focus_hover_and_mode_candidates_only_recolor_the_sample() {
     assert_eq!(*actions.borrow(), ["B", "B", "Down", "Down"]);
     paint(0, false);
     assert!(!palette.get_light());
-    let button = PointerEventButton::Left;
     for position in [LogicalPosition::new(310., 268.), position] {
         w.window()
             .dispatch_event(WindowEvent::PointerPressed { position, button });

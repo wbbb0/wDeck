@@ -175,17 +175,17 @@ component ItemRow inherits Rectangle {
     }
     if root.tile-color : Rectangle {
         private property <length> size:clamp(parent.height - 35*Palette.u,24*Palette.u,34*Palette.u);
-        opacity:root.data.disabled ? 0.52 : 1;
         swatch:=Rectangle {
             x:(parent.width - self.width)/2;y:(parent.height - self.height - 22*Palette.u)/2;
             width:parent.size;height:self.width;border-radius:self.width/2;
-            background:Palette.colors(root.data.shade,Palette.light).accent;
+            background:Palette.colors(root.data.shade,Palette.light).accent.with-alpha(root.data.disabled ? 0.78 : 1);
             if root.data.on : Label {
                 text:"✓";color:Palette.on-accent;horizontal-alignment:center;font-weight:850;font-size:17*Palette.u;
             }
         }
         Label {
             text:root.data.title;horizontal-alignment:center;
+            color:root.data.disabled ? Palette.low : Palette.ink;
             y:swatch.y + swatch.height + 2*Palette.u;height:20*Palette.u;
             font-size:13*Palette.u;font-weight:root.data.on ? 750 : 550;
         }
@@ -216,7 +216,11 @@ component ItemRow inherits Rectangle {
     }
     area:=ScrollSurface {
         enabled:root.interactive;
-        changed has-hover=>{if root.tracks-preview {root.hover(self.has-hover);}}
+        private property <{ x:length, y:length }> preview-point:root.tracks-preview && self.has-hover
+            ? {x:self.mouse-x,y:self.mouse-y} : {x:-1px,y:-1px};
+        changed preview-point=>{
+            if root.tracks-preview {root.hover(self.has-hover && !self.pressed && !self.dragged);}
+        }
         width:parent.width - (root.pickable ? 60*Palette.u : 0px);height:parent.height;
         // A live range already binds the press to its input epoch and target
         // through range-token. Its own readback can advance the page revision.

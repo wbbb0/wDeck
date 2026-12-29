@@ -2370,7 +2370,7 @@ impl Workflow {
                 task.select_entry(path, kind);
                 task.check_icon_size();
                 if task.step == Step::Entry {
-                    task.step = Step::Metadata;
+                    task.step = task.editor.step();
                 }
                 task.editor.overlay = editor::Overlay::None;
                 task.editor.entry_offset = 0;
@@ -3405,15 +3405,13 @@ fn advance_entry(task: &mut Task, prepared: &storage::Prepared) -> Result<(), Is
         // A late completion must preserve the current tab, edit or modal.
         task.step = if std::mem::take(&mut task.editor.platform_review) {
             Step::Confirm
-        } else if task.editor.tab == 2 {
-            Step::Artwork
         } else {
-            Step::Metadata
+            task.editor.step()
         };
     } else if task.entry.is_none() && prepared.entries.len() == 1 {
         let entry = &prepared.entries[0];
         task.select_entry(entry.path.clone(), Some(entry.kind));
-        task.step = Step::Metadata;
+        task.step = task.editor.step();
     } else {
         if task.entry.take().is_some() {
             task.reset_probe();

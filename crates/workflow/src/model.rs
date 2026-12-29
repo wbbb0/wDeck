@@ -561,7 +561,8 @@ impl Task {
     }
 
     pub fn in_gallery(&self) -> bool {
-        self.step == Step::Artwork || self.editing_during_prepare() && self.editor.tab == 2
+        self.step == Step::Artwork
+            || self.editing_during_prepare() && self.editor.step() == Step::Artwork
     }
 
     pub fn clear_copied_entries(&mut self) {

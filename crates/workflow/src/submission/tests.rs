@@ -179,6 +179,34 @@ fn register(
 }
 
 #[test]
+fn entry_selection_after_retry_restores_the_visible_editor_tab() -> Result<()> {
+    for multiple in [false, true] {
+        for tab in 0..4 {
+            let mut f = Import::new()?;
+            let task = f.w.task(&f.key)?;
+            task.switch(tab);
+            assert_eq!(task.step, Step::Preparing);
+            // A failed RAR attempt drops its provisional entry but keeps the editor.
+            task.entry = None;
+            if multiple {
+                fs::write(f.job.plan.source.join("two.exe"), b"two")?;
+            }
+            f.complete(f.prepared())?;
+            if multiple {
+                assert_eq!(f.w.tasks[&f.key].step, Step::Entry);
+                f.field("entry-file-0")?;
+            }
+            let task = &f.w.tasks[&f.key];
+            assert!(task.entry.is_some());
+            assert_eq!(task.editor.tab, tab);
+            assert_eq!(task.in_gallery(), tab == 2);
+            assert_eq!(task.step == Step::Artwork, tab == 2);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn both_orders_including_transfer_during_save_publish_and_notify_once() -> Result<()> {
     for order in ["files", "submission", "simultaneous"] {
         let mut f = Import::new()?;

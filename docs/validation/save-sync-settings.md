@@ -1,6 +1,6 @@
-# 全局存档同步设置验收
+# 存档同步设置与跨设备验收
 
-入口为「设置 → 游戏 → 存档同步」。仅用于非 Steam 游戏。选择「连接与目录」，从文件管理中已有的 SMB 或 WebDAV 连接进入。选中目标后先核对目录，再确认使用。初次保存后仍需手动开启同步。
+入口为「系统设置 → 游戏 → 存档同步」。仅用于非 Steam 游戏。选择「连接与目录」，从文件管理中已有的 SMB 或 HTTPS WebDAV 连接进入。选中目标后先核对目录，再确认使用。初次保存后仍需手动开启同步。单款游戏从「Y → 游戏管理 → 游戏信息 → 存档管理」进入。
 
 ## 范围与状态
 
@@ -16,5 +16,21 @@
 3. 更换已保存的目录，在确认页取消后旧目标保持不变。再次选择并确认后检查新目标和开关。确认关闭后仍能重启并找回目标与设备 ID。
 4. 在两台隔离设备上选同一目标并开启同步，核对测试结果、同步全部回执、同名设备识别和改名后的 ID。连接失效后检查旧修订号和开关，确认冷启动错误不会自动放行。换目录后不应显示旧目标的设备。
 5. 分别用手柄、键鼠和触摸核对入口、返回、密码遮蔽和确认。确认页默认选中「取消」。刷新同步结果不得覆盖正在浏览的目录或确认页。
+6. 核对「测试连接」只在所选目录的 `wdeck-saves-v1` 下创建、读回和清理探测文件。只读账号、缺失目标和嵌套在已有同步库内的目标应被拒绝。关闭单款游戏或全局同步，确认后台访问停止，本地分离、原始来源和已发布的远端数据保留。
+7. 冷启动先区分明确离线与局域网仍可用。后者断开服务器、撤销登录、打断下载或提供损坏数据时，应保留本机进度，显示 A 重试、X 本机启动、B 取消，无本机存档时标明从头开始。重连和后台重试不能代替选择。取消后迟到的结果不能应用，切回冻结中的游戏不触发新下载。
+8. 验证空库预取不绑定、首次两边都有进度时需选择、不同版本可分开同步。制造离线分叉后按整套选择，等待确认期间再发布新进度，旧选择应失效。分别验证撤销最近选择、游戏内删光槽位、本机清除和单独确认全局删除。检查上传中再次启动及异常中断后的恢复。
 
-定向单测可运行 `cargo test --locked -p wdeck-session --bin wdeck-session -- save_settings pages::save_sync pages::settings_navigation`。隔离会话用例 `storage_actor_save_settings_commits_only_a_confirmed_live_folder` 由 `bash tools/check-linux --ui` 的 storage_actor 组运行。该用例注入模拟目录回执，不验证真实服务器、网络传输或终端交互。
+## 回环联调与验证边界
+
+定向单测可运行 `cargo test --locked -p wdeck-session --bin wdeck-session -- save_settings pages::save_sync pages::settings_navigation`。`bash tools/check-linux --ui` 包含 `storage_actor_save_settings_commits_only_a_confirmed_live_folder` 和 `frame_actor_sync_launch_denies_failures_and_late_downloads`。两者用隔离会话核对目录授权、失败确认及迟到回执，不依赖真实服务器。
+
+传输联调另用 Linux 上的 Samba、OpenSSL、Bubblewrap 和私有挂载命名空间。使用同一源码构建三个程序。将 `SESSION_TEST` 设为第一条命令输出的测试可执行文件，`WD_RELAY_WORK` 可指定 ext4 上的临时工作目录。最后一条命令需在隔离环境中以 root 运行。
+
+```sh
+cargo test --locked -p wdeck-session --bin wdeck-session --no-run
+cargo build --locked -p wdeck-remote-curl --bin wdeck-network-transfer
+cargo build --locked -p wdeck-remote --example save_remote_smoke
+python3 -IB tools/check-save-transport "$SESSION_TEST" target/debug/wdeck-network-transfer target/debug/examples/save_remote_smoke
+```
+
+本机回环已通过 SMB 和 HTTPS WebDAV 两条路径。两个独立连接池和两份 ext4 安装数据通过实际同步工作线程验证了空库预取、首端上传、另一端下载应用、删除最后一槽后反向同步空树。版本引擎经同一传输适配器验证了分叉、整套选择、旧确认拒绝、内容摘要和游玩提示。夹具模拟会话授予提交许可，不覆盖真实 NAS、两台掌机间的身份与凭据验证或人工输入。

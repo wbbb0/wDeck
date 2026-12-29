@@ -1,6 +1,7 @@
 //! Navigation and virtualization for a cover grid, in its content area's
 //! logical coordinates. Owners retain their own ordered IDs and actions.
-use crate::{scroll::Axis, Context, Cover, GridViewport, Size};
+use crate::{scroll::Axis, Cover, GridViewport, Size};
+use std::borrow::Cow;
 use std::ops::Range;
 use wdeck_protocol::{Game, GameTask, GameTaskKind, Nav, PlatformId};
 
@@ -160,51 +161,86 @@ pub fn grid_slots<T>(window: std::ops::Range<usize>, item: impl FnMut(usize) -> 
     slots
 }
 
-fn task_badge(tile: &mut Cover, task: &GameTask) {
+fn task_badge(task: &GameTask) -> (&'static str, bool) {
     use GameTaskKind::*;
-    tile.task_status = task.label().into();
-    tile.task_icon = match task.kind {
-        Idle => return,
-        Syncing => "update",
-        Uploading => "dpad-up",
-        Downloading => "dpad-down",
-        PendingUpload => "pending",
-        Conflict | ImportPending => "conflict",
-        Failed | ImportFailed => "failure",
-        Importing => "package",
-    }
-    .into();
-    tile.task_meter = matches!(task.kind, Importing | Syncing | Uploading | Downloading);
-    if let Some(p) = task.percent.filter(|_| tile.task_meter) {
-        let p = p.min(100);
-        tile.task_percent = format!("{p}%").into();
-        tile.task_fraction = f32::from(p) / 100.;
+    match task.kind {
+        Idle => ("", false),
+        Syncing => ("update", true),
+        Uploading => ("dpad-up", true),
+        Downloading => ("dpad-down", true),
+        PendingUpload => ("pending", false),
+        Conflict | ImportPending => ("conflict", false),
+        Failed | ImportFailed => ("failure", false),
+        Importing => ("package", true),
     }
 }
 
-pub fn cover(c: &mut Context, index: i32, game: &Game) -> Cover {
-    let mut tile = Cover {
+/// Resolve artwork on every visit, including hits in the existing model.
+/// No image or text is held here after the corresponding slot goes away.
+pub fn cover(
+    index: i32,
+    game: &Game,
+    old: Option<&Cover>,
+    mut image: impl FnMut(&str, Size) -> slint::Image,
+) -> Option<Cover> {
+    let icon = if game.art.cover.is_empty() && !game.art.icon.is_empty() {
+        image(&game.art.icon, Size::Icon)
+    } else {
+        Default::default()
+    };
+    let pix = image(&game.art.cover, Size::Cover);
+    let detail = game.origin();
+    let platform = game.runner.platform().map_or("", PlatformId::label);
+    let task = game.task.as_ref();
+    let (task_icon, task_meter) = task.map(task_badge).unwrap_or_default();
+    let status = match task {
+        Some(t) if t.percent.is_some() => Cow::Owned(t.label()),
+        Some(t) => Cow::Borrowed(t.detail.as_str()),
+        None => Cow::Borrowed(""),
+    };
+    let percent = task
+        .filter(|_| task_meter)
+        .and_then(|t| t.percent)
+        .map(|n| n.min(100));
+    let task_fraction = f32::from(percent.unwrap_or_default()) / 100.;
+    if old.is_some_and(|v| {
+        v.index == index
+            && v.id == game.id.as_str()
+            && v.title == game.name.as_str()
+            && v.detail == detail
+            && v.platform == platform
+            && v.favorite == game.favorite
+            && v.running == game.state.running
+            && v.starting == game.state.starting
+            && v.paused == game.state.paused
+            && v.icon == icon
+            && v.pix == pix
+            && v.task_icon == task_icon
+            && v.task_meter == task_meter
+            && v.task_status == status.as_ref()
+            && v.task_fraction == task_fraction
+            && v.task_percent.is_empty() == percent.is_none()
+    }) {
+        return None;
+    }
+    Some(Cover {
         index,
         id: game.id.as_str().into(),
         title: game.name.as_str().into(),
-        detail: game.origin().into(),
-        platform: game.runner.platform().map_or("", PlatformId::label).into(),
-        icon: if game.art.cover.is_empty() && !game.art.icon.is_empty() {
-            c.image(&game.art.icon, Size::Icon)
-        } else {
-            Default::default()
-        },
-        pix: c.image(&game.art.cover, Size::Cover),
+        detail: detail.into(),
+        platform: platform.into(),
+        icon,
+        pix,
         favorite: game.favorite,
         running: game.state.running,
         starting: game.state.starting,
         paused: game.state.paused,
-        ..Default::default()
-    };
-    if let Some(task) = &game.task {
-        task_badge(&mut tile, task);
-    }
-    tile
+        task_icon: task_icon.into(),
+        task_meter,
+        task_status: status.as_ref().into(),
+        task_fraction,
+        task_percent: percent.map(|n| format!("{n}%").into()).unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]
@@ -226,38 +262,94 @@ mod tests {
             (ImportPending, "conflict", false),
             (ImportFailed, "failure", false),
         ] {
-            let mut tile = Cover {
+            let mut game = Game {
                 favorite: true,
-                paused: true,
-                platform: "system".into(),
-                ..Default::default()
-            };
-            task_badge(
-                &mut tile,
-                &GameTask {
+                runner: wdeck_protocol::Runner::Emulated(PlatformId::Switch2),
+                task: Some(GameTask {
                     kind,
                     detail: "状态".into(),
                     percent: None,
-                },
-            );
+                }),
+                ..Game::default()
+            };
+            game.state.paused = true;
+            let tile = cover(1, &game, None, |_, _| Default::default()).unwrap();
+            assert!(cover(1, &game, Some(&tile), |_, _| Default::default()).is_none());
             assert_eq!(tile.task_status, "状态");
             assert_eq!(tile.task_icon, icon);
             assert_eq!(tile.task_meter, meter);
             assert!(tile.task_percent.is_empty());
-            assert!(tile.favorite && tile.paused && tile.platform == "system");
+            assert!(tile.favorite && tile.paused);
+            assert_eq!(tile.platform, PlatformId::Switch2.label());
             if meter {
-                task_badge(
-                    &mut tile,
-                    &GameTask {
-                        kind,
-                        detail: "处理".into(),
-                        percent: Some(58),
-                    },
-                );
+                game.task = Some(GameTask {
+                    kind,
+                    detail: "处理".into(),
+                    percent: Some(58),
+                });
+                let tile = cover(1, &game, Some(&tile), |_, _| Default::default()).unwrap();
                 assert_eq!(tile.task_percent, "58%");
                 assert_eq!(tile.task_status, "处理 · 58%");
             }
         }
+    }
+
+    #[test]
+    fn same_slot_tracks_promotion_task_resets_and_artwork_eviction() {
+        let mut game = Game {
+            id: "install".into(),
+            name: "游戏".into(),
+            task: Some(GameTask {
+                kind: GameTaskKind::Importing,
+                detail: "复制".into(),
+                percent: Some(0),
+            }),
+            ..Game::default()
+        };
+        game.art.icon = "icon".into();
+        let mut requests = Vec::new();
+        let icon = slint::Image::from_rgb8(slint::SharedPixelBuffer::new(1, 1));
+        let mut image = |path: &str, size| {
+            requests.push((path.to_string(), size));
+            if path == "icon" {
+                icon.clone()
+            } else {
+                Default::default()
+            }
+        };
+        let pending = cover(3, &game, None, &mut image).unwrap();
+        assert_eq!(pending.task_percent, "0%");
+        assert!(cover(3, &game, Some(&pending), &mut image).is_none());
+        assert_eq!(
+            &requests[..2],
+            &[("icon".into(), Size::Icon), ("".into(), Size::Cover)]
+        );
+        assert_eq!(requests[..2], requests[2..]);
+        game.task = None;
+        let promoted = cover(3, &game, Some(&pending), |_, _| Default::default()).unwrap();
+        assert!(promoted.task_percent.is_empty() && !promoted.task_meter);
+        assert!(promoted.task_status.is_empty() && promoted.task_icon.is_empty());
+        game.art.cover = "new".into();
+        let loaded = cover(3, &game, Some(&promoted), |path, size| {
+            assert_eq!((path, size), ("new", Size::Cover));
+            icon.clone()
+        })
+        .unwrap();
+        assert_eq!(loaded.pix.size().width, 1);
+        let cleared = cover(3, &game, Some(&loaded), |_, _| Default::default()).unwrap();
+        assert_eq!(cleared, promoted);
+        game.id = "replacement".into();
+        let other = cover(3, &game, Some(&cleared), |_, _| Default::default()).unwrap();
+        assert_eq!(other.id, "replacement");
+        game.state.starting = true;
+        let starting = cover(3, &game, Some(&other), |_, _| Default::default()).unwrap();
+        assert!(starting.starting);
+        game.favorite = true;
+        assert!(
+            cover(3, &game, Some(&starting), |_, _| Default::default())
+                .unwrap()
+                .favorite
+        );
     }
 
     #[test]

@@ -1,14 +1,15 @@
 mod applications;
 mod library;
+mod tiles;
 use applications::{AppGrid, CELL_WIDTH, HEADING_HEIGHT, ROW_HEIGHT};
 use library::{can_stop, Gesture, HeroAction, Library, FILTERS, SORTS};
 use std::time::Instant;
+use tiles::Slots;
 use wdeck_protocol::*;
-use wdeck_ui::game_grid::{cover, grid_slots};
+use wdeck_ui::game_grid::cover;
 use wdeck_ui::slint::{Model, SharedString};
 use wdeck_ui::{
-    hints, operation_hints, scroll::Surface, sync_rows, Action, Context, Cover, Line,
-    OperationHint, Panel, Size,
+    hints, operation_hints, scroll::Surface, Action, Context, Cover, OperationHint, Panel, Size,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -687,35 +688,37 @@ impl Home {
         } else {
             w.set_grid_task(status.into());
         }
-        let mut tile = |index, idx: usize| cover(c, index, &l.games[idx]);
+        let mut tile = |index, idx: usize, old: Option<&Cover>| {
+            cover(index, &l.games[idx], old, |path, size| c.image(path, size))
+        };
         if n != 2 {
-            sync_rows(
+            Slots::Linear.sync(
                 w.get_featured(),
-                l.featured_window()
-                    .map(|i| {
-                        l.featured.get(i).map_or_else(
-                            || Cover {
-                                index: i as i32,
-                                title: "游戏库".into(),
-                                detail: format!("{} 款游戏", l.grid.len()).into(),
-                                ..Default::default()
-                            },
-                            |&idx| tile(i as i32, idx),
-                        )
-                    })
-                    .collect(),
+                l.featured_window(),
+                |i, old| match l.featured.get(i) {
+                    Some(&idx) => tile(i as i32, idx, old),
+                    None => {
+                        let entry = Cover {
+                            index: i as i32,
+                            title: "游戏库".into(),
+                            detail: format!("{} 款游戏", l.grid.len()).into(),
+                            ..Default::default()
+                        };
+                        (old != Some(&entry)).then_some(entry)
+                    }
+                },
                 |rows| w.set_featured(rows),
             );
         }
         let window = l.window();
         w.set_library_grid_first(window.start as i32);
-        let rows = grid_slots(window, |i| tile(i as i32, l.grid[i]));
+        let project = |i: usize, old: Option<&Cover>| tile(i as i32, l.grid[i], old);
         if n == 2 {
-            sync_rows(w.get_favorite_grid(), rows, |rows| {
+            Slots::Grid.sync(w.get_favorite_grid(), window, project, |rows| {
                 w.set_favorite_grid(rows)
             });
         } else {
-            sync_rows(w.get_grid(), rows, |rows| w.set_grid(rows));
+            Slots::Grid.sync(w.get_grid(), window, project, |rows| w.set_grid(rows));
         }
         operation_hints(
             &w,
@@ -766,20 +769,13 @@ impl Home {
         w.set_application_heading_height(HEADING_HEIGHT);
         let window = self.app_grid.window();
         w.set_application_first(window.start as i32);
-        sync_rows(
+        Slots::Linear.sync(
             w.get_application_items(),
-            window
-                .map(|i| {
-                    let tile = &self.app_grid.tiles[i];
-                    Line {
-                        id: tile.id.as_str().into(),
-                        title: tile.title.as_str().into(),
-                        icon: tile.glyph.into(),
-                        pix: c.image(&tile.icon, Size::Icon),
-                        ..Default::default()
-                    }
-                })
-                .collect(),
+            window,
+            |i, old| {
+                let tile = &self.app_grid.tiles[i];
+                tile.line(old, c.image(&tile.icon, Size::Icon))
+            },
             |rows| w.set_application_items(rows),
         );
     }

@@ -176,7 +176,7 @@ impl Management {
                     target: Some(entry),
                 });
             }
-        } else if c.management_can_return(revision) {
+        } else if c.prepare_management_return(revision) {
             if let Some(cmd) = instance.back(self.kind, revision) {
                 c.send(cmd);
             }

@@ -478,16 +478,8 @@ impl Context {
                 return;
             }
         }
-        if let Command::Field { key, .. } = &cmd {
-            if let Some(panel) = &mut self.remote {
-                if let Some(editor) = &mut panel.editor {
-                    if panel.page.field(key).is_some_and(|f| {
-                        matches!(f.control, Control::Toggle(_) | Control::Choice { .. })
-                    }) {
-                        editor.waiting = true;
-                    }
-                }
-            }
+        if let Some(panel) = &mut self.remote {
+            panel.tune_submitted(&cmd);
         }
         if self.role == Role::Home {
             let task = match &cmd {
@@ -1006,6 +998,9 @@ impl Context {
                     }
                 }
             }
+            if let Some(cancel) = panel.take_transfer_cancel() {
+                self.send(cancel);
+            }
         } else {
             self.remote = None;
         }
@@ -1436,7 +1431,7 @@ impl Runtime {
         }
         let c = &mut self.c;
         if matches!(event, Action::WindowBlur | Action::Resize) {
-            c.cancel_tune();
+            c.interrupt_tune(matches!(event, Action::WindowBlur));
         }
         if matches!(event, Action::WindowBlur | Action::Resize | Action::Dismiss) {
             c.cancel_order();
@@ -1675,6 +1670,7 @@ impl Runtime {
                 let Some(panel) = c.remote.as_mut() else {
                     return;
                 };
+                let reset = state.reset;
                 let feedback_only = !state.reset
                     && panel
                         .editor
@@ -1695,6 +1691,9 @@ impl Runtime {
                         c.w.set_data(data);
                         return;
                     }
+                }
+                if reset {
+                    c.invalidate_dialog_press();
                 }
                 event = Action::Render;
             }

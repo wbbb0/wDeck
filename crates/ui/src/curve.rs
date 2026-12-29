@@ -63,19 +63,30 @@ struct Gesture {
     last: Option<Instant>,
     pending: bool,
 }
+/// A projection belongs only to the input owner that submitted it. The
+/// authorized Page remains the sole source of acknowledged draft values.
+#[derive(Clone, Copy)]
+enum Pending {
+    Draft(usize, Value),
+    Discrete,
+    Back,
+    Returning,
+}
 #[derive(Default)]
 pub(crate) struct Editor {
     pub state: PreviewState,
-    pub waiting: bool,
+    pending: Option<Pending>,
     serial: u64,
     gesture: Option<Gesture>,
-    confirmed: Option<(usize, Value)>,
     simulation: Option<(String, i32)>,
     points: [usize; 16],
     point: usize,
     fine: Option<usize>,
     plot: Plot,
-    preview_key: Option<String>,
+    audition: bool,
+    // A blur or resize can race a submitted edit. Its accepted projection
+    // may have transferred the preview before the old cancellation arrived.
+    cancel_on_grant: bool,
 }
 
 impl Editor {
@@ -107,12 +118,12 @@ impl Editor {
         if same {
             editor.fine = previous.fine;
             editor.simulation = previous.simulation;
-            editor.preview_key = previous.preview_key;
+            editor.audition = previous.audition;
+            editor.cancel_on_grant = previous.cancel_on_grant && new.revision > old.revision;
             editor.state.active = previous.state.active;
             if new.revision == old.revision {
                 editor.serial = previous.serial;
                 editor.state = previous.state;
-                editor.waiting = previous.waiting;
             }
         }
         if let Some(curve) = new.fields.iter().find_map(|f| {
@@ -143,7 +154,10 @@ impl Editor {
         self.gesture
             .as_ref()
             .map(|g| (g.index, g.value))
-            .or(self.confirmed)
+            .or(match self.pending {
+                Some(Pending::Draft(index, value)) => Some((index, value)),
+                _ => None,
+            })
             .filter(|&(index, _)| index == i)
             .map(|(_, value)| value)
     }
@@ -200,7 +214,8 @@ impl Editor {
             return;
         };
         let key = page.fields[g.index].key.clone();
-        self.preview_key = Some(key.clone());
+        self.audition = true;
+        self.cancel_on_grant = false;
         self.serial += 1;
         out.push(Command::Preview {
             revision: page.revision,
@@ -239,8 +254,7 @@ impl Editor {
                 self.simulation = Some((field.key.clone(), n));
             }
         } else if changed {
-            self.waiting = true;
-            self.confirmed = Some((g.index, g.value));
+            self.pending = Some(Pending::Draft(g.index, g.value));
             out.push(Command::Field {
                 revision: page.revision,
                 key: field.key.clone(),
@@ -253,20 +267,34 @@ impl Editor {
         self.simulation = None;
         self.state.marker = None;
         self.state.text.clear();
-        let key = self.preview_key.take()?;
+        if !std::mem::take(&mut self.audition) {
+            return None;
+        }
+        Some(self.revoke_command(page))
+    }
+    fn revoke_command(&mut self, page: &Page) -> Command {
         self.serial += 1;
-        Some(Command::Preview {
+        Command::Preview {
             revision: page.revision,
             serial: self.serial,
-            key,
+            key: String::new(),
             value: String::new(),
             phase: PreviewPhase::Cancel,
-        })
+        }
+    }
+    fn interrupt(&mut self, page: &Page, blur: bool) -> Option<Command> {
+        let submitted = matches!(self.pending, Some(Pending::Draft(..) | Pending::Discrete));
+        if blur {
+            self.pending = None;
+        }
+        let cmd = self.cancel(page)?;
+        self.cancel_on_grant = submitted;
+        Some(cmd)
     }
     fn receive(&mut self, state: PreviewState) -> bool {
         if state.serial == u64::MAX
             || state.serial < self.state.serial
-            || (!state.reset && state.serial < self.serial)
+            || state.serial < self.serial
             || state.text.len() > 512
         {
             return false;
@@ -274,7 +302,7 @@ impl Editor {
         if state.reset {
             self.simulation = None;
             self.gesture = None;
-            self.preview_key = None;
+            self.audition = false;
         }
         self.serial = self.serial.max(state.serial);
         self.state = state;
@@ -432,7 +460,7 @@ impl Editor {
         p.index = index;
     }
     fn input(&mut self, p: &mut Panel, epoch: u64, event: &Action, out: &mut Vec<Command>) -> bool {
-        if self.waiting {
+        if self.pending.is_some() {
             return true;
         }
         match event {
@@ -456,10 +484,49 @@ impl Editor {
 }
 
 impl Panel {
+    pub(crate) fn tune_submitted(&mut self, cmd: &Command) {
+        if self.editor.is_none() {
+            return;
+        }
+        let pending = match cmd {
+            Command::Back => Pending::Back,
+            Command::Field { key, .. }
+                if self
+                    .footer(Nav::B)
+                    .is_some_and(|(field, _)| field.key == *key) =>
+            {
+                Pending::Back
+            }
+            Command::Field { key, .. }
+                if self.page.field(key).is_some_and(|f| {
+                    matches!(f.control, Control::Toggle(_) | Control::Choice { .. })
+                }) =>
+            {
+                Pending::Discrete
+            }
+            Command::SettingsReturn { revision, .. } if *revision == self.page.revision => {
+                Pending::Returning
+            }
+            _ => return,
+        };
+        let editor = self.editor.as_mut().unwrap();
+        if matches!(pending, Pending::Discrete) {
+            editor.audition = true;
+        }
+        editor.cancel_on_grant = false;
+        editor.pending = Some(pending);
+    }
+    pub(crate) fn take_transfer_cancel(&mut self) -> Option<Command> {
+        let e = self.editor.as_mut()?;
+        if !std::mem::take(&mut e.cancel_on_grant) {
+            return None;
+        }
+        Some(e.revoke_command(&self.page))
+    }
     pub(crate) fn tune_busy(&self) -> bool {
         self.editor
             .as_ref()
-            .is_some_and(|e| e.waiting || e.adjusting())
+            .is_some_and(|e| e.pending.is_some() || e.adjusting())
     }
     pub(crate) fn tune_preview(&mut self, state: PreviewState) -> bool {
         state.revision == self.page.revision
@@ -468,9 +535,42 @@ impl Panel {
 }
 
 impl Context {
+    /// A matching service back request ends local-only input before the
+    /// management host reads its return target. Ignore a duplicate handshake.
+    pub(crate) fn finish_tune_for_return(&mut self) -> bool {
+        if let Some(editor) = self.remote.as_mut().and_then(|p| p.editor.as_mut()) {
+            if matches!(editor.pending, Some(Pending::Returning)) {
+                return false;
+            }
+            editor.pending = None;
+            editor.gesture = None;
+            editor.simulation = None;
+            editor.audition = false;
+            if self.local.as_ref().is_some_and(|p| p.choice.is_some()) {
+                self.local = None;
+            }
+            self.invalidate_dialog_press();
+        }
+        true
+    }
     pub(crate) fn cancel_tune(&mut self) {
         if let Some(panel) = &mut self.remote {
-            if let Some(cmd) = panel.editor.as_mut().and_then(|e| e.cancel(&panel.page)) {
+            if let Some(cmd) = panel.editor.as_mut().and_then(|e| {
+                e.pending = None;
+                e.cancel_on_grant = false;
+                e.cancel(&panel.page)
+            }) {
+                self.send(cmd);
+            }
+        }
+    }
+    pub(crate) fn interrupt_tune(&mut self, blur: bool) {
+        if let Some(panel) = &mut self.remote {
+            if let Some(cmd) = panel
+                .editor
+                .as_mut()
+                .and_then(|e| e.interrupt(&panel.page, blur))
+            {
                 self.send(cmd);
             }
         }

@@ -22,6 +22,8 @@ pub struct PreviewState {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RangeEdit {
     Deferred,
+    /// A deferred range controlling the sole curve's band in X units.
+    Band,
     Preview(Box<[String]>),
 }
 
@@ -184,6 +186,10 @@ impl Field {
         self.range_edit = Some(RangeEdit::Deferred);
         self
     }
+    pub fn deferred_band(mut self) -> Self {
+        self.range_edit = Some(RangeEdit::Band);
+        self
+    }
     pub fn preview_ticks(mut self, labels: Vec<String>) -> Self {
         self.range_edit = Some(RangeEdit::Preview(labels.into_boxed_slice()));
         self
@@ -224,6 +230,7 @@ impl Field {
                     && (min..=max).contains(&value)
                     && match edit {
                         RangeEdit::Deferred => true,
+                        RangeEdit::Band => *min >= 0,
                         RangeEdit::Preview(ticks) => {
                             *min == 0
                                 && *step == 1
@@ -246,6 +253,7 @@ impl Page {
     }
     pub fn valid_layout(&self) -> bool {
         let mut curves = 0;
+        let mut bands = 0;
         self.primary_fields.len() <= 16
             && self.primary_fields.iter().enumerate().all(|(i, key)| {
                 !key.is_empty()
@@ -256,11 +264,15 @@ impl Page {
                 if matches!(f.control, Control::Curve(_)) {
                     curves += 1;
                 }
+                if matches!(f.range_edit, Some(RangeEdit::Band)) {
+                    bands += 1;
+                }
                 curves <= 1
                     && f.valid_edit()
                     && (!matches!(f.control, Control::Curve(_))
                         || self.primary_fields.contains(&f.key))
             })
+            && bands <= curves
     }
 }
 

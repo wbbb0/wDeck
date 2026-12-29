@@ -4,6 +4,7 @@ from pathlib import Path
 import runpy
 import sys
 import tempfile
+import time
 
 smoke = runpy.run_path(str(Path(__file__).resolve().parents[3] / "tools/ui-smoke.py"))
 read, send = (smoke[k] for k in ("read", "send"))
@@ -22,7 +23,7 @@ def page(revision):
             dict(row, key="input", label="模拟温度", range_edit={"Preview": labels},
                  control={"Range": dict(min=0, max=17, step=1, value=0)}),
             dict(row, key="stop", label="低温停转", control={"Toggle": True}),
-            dict(row, key="gap", label="滞回区间 (°C)", range_edit="Deferred",
+            dict(row, key="gap", label="滞回区间 (°C)", range_edit="Band",
                  control={"Range": dict(min=0, max=5, step=1, value=4)})]
     for key, title in (("rise", "升速响应"), ("fall", "降速响应")):
         rows.append(dict(row, key=key, label=title,
@@ -36,7 +37,7 @@ def page(revision):
                 settings_navigation=dict(route="fan_curve", movement="replay"))
 
 
-def exercise(link, tmp):
+def exercise(link, tmp, task):
     def command():
         return read(link)["command"]
 
@@ -100,12 +101,73 @@ def exercise(link, tmp):
         assert command() == {"Field": dict(key="shape", value=end["value"], revision=3)}
         fence()
 
+    # Lose the input generation between submitting a draft and receiving
+    # its answer. The session drops the stale Field and replays the same grant.
+    draft = dict(page(4), cursor="shape", cursor_request=42)
+    send(link, {"Page": draft})
+    if frame.size == (1280, 720):
+        assert command()["Preview"]["phase"] == "Cancel"
+    fence()
+    nav("a", "up", "a")
+    assert command()["Preview"]["phase"] == "Update"
+    assert command()["Preview"]["phase"] == "End"
+    assert command()["Field"]["revision"] == 4
+    smoke["activate_client"](link, task, 2, active=False)
+    cancel = command()["Preview"]
+    assert cancel["phase"] == "Cancel"
+    smoke["activate_client"](link, task, 3, page=draft)
+    nav("b", "a", "right", "b", "y")
+    send(link, {"Ping": 24})
+    actual = command()
+    assert actual == {"Field": dict(key="b", revision=4, value="")}, actual
+    assert command() == {"Pong": 24}
+    send(link, {"SettingsBack": dict(revision=4)})
+    assert "SettingsReturn" in command()
+    send(link, {"SettingsBack": dict(revision=4)})
+    fence()
+
+    # A normal toggle starts an audition without an explicit Preview command.
+    toggle = dict(page(5), cursor="stop", cursor_request=43)
+    send(link, {"Page": toggle})
+    nav("a")
+    assert command() == {"Field": dict(key="stop", revision=5, value="false")}
+    smoke["activate_client"](link, task, 4, active=False)
+    cancel = command()["Preview"]
+    assert cancel["phase"] == "Cancel" and not cancel["key"], cancel
+    smoke["activate_client"](link, task, 5, page=toggle)
+    nav("a")
+    assert command() == {"Field": dict(key="stop", revision=5, value="false")}
+    send(link, {"Page": toggle})
+    nav("down", "a", "right")
+    assert command()["Preview"]["value"] == "5"
+    # Service-initiated return cannot remain blocked behind local adjustment.
+    send(link, {"SettingsBack": dict(revision=5)})
+    assert "SettingsReturn" in command()
+    fence()
+
+    # A discard confirmation sends the return handshake from the dialog.
+    modal = dict(page(6), id="discard", style="Confirm", tabs=False, steps=[], step=0,
+                 cursor="cancel", primary_fields=[], settings_navigation=None)
+    menu = modal["fields"]
+    modal["fields"] = [dict(menu[-1], key="cancel"), dict(menu[-2], key="discard")]
+    modal["fields"][1]["footer"]["emphasis"] = "Warning"
+    send(link, {"Page": modal})
+    fence()
+    # Let the shared confirmation guard expire after the previous Y press.
+    time.sleep(0.5)
+    nav("y")
+    assert command() == {"Field": dict(key="discard", revision=6, value="")}
+    send(link, {"SettingsBack": dict(revision=6)})
+    assert "SettingsReturn" in command()
+    fence()
+
 
 if __name__ == "__main__":
     if os.environ.get("WD_ISOLATED") != "1":
         raise SystemExit("Use a private Xvfb display")
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
+        task = smoke["management_task"]()
         with smoke["client"](str(Path(sys.argv[1]).resolve()), {"app": "settings"}, tmp,
-                             page=page(1)) as (sock, _):
-            exercise(sock, tmp)
+                             page=page(1), task=task) as (sock, _):
+            exercise(sock, tmp, task)

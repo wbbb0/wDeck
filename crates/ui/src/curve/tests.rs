@@ -212,6 +212,160 @@ fn hit_test_shares_graph_coordinates_and_cancel_revokes_the_preview() {
 }
 
 #[test]
+fn envelope_jumps_at_first_bound_and_intersects_affine_segments() {
+    let pg = page(0, 1);
+    let Control::Curve(mut c) = pg.field("shape").unwrap().control.clone() else {
+        unreachable!()
+    };
+    c.points = vec![(30, 16), (33, 16), (36, 16), (39, 16)];
+    c.lower_bound = vec![(77, 38), (90, 64)];
+    let mut path = Vec::new();
+    plot::envelope(&c, &c.points, |x, y| path.push((x, y)));
+    assert!(path.windows(2).any(|w| w == [(30., 0.), (30., 16.)]));
+    assert!(path
+        .windows(3)
+        .any(|w| w == [(39., 16.), (77., 16.), (77., 38.)]));
+    c.baseline = false;
+    c.lower_bound = vec![(50, 6), (70, 36)];
+    path.clear();
+    plot::envelope(&c, &c.points, |x, y| path.push((x, y)));
+    assert_eq!(path[0], (0., 16.));
+    assert!(path
+        .iter()
+        .any(|&(x, y)| (x - 56.6666667).abs() < 1e-6 && y == 16.));
+    c.points = vec![(20, 10), (80, 70)];
+    c.lower_bound = vec![(30, 40), (70, 40)];
+    path.clear();
+    plot::envelope(&c, &c.points, |x, y| path.push((x, y)));
+    assert!(path
+        .windows(3)
+        .any(|w| w == [(30., 20.), (30., 40.), (50., 40.)]));
+    assert!(path.contains(&(70., 60.)));
+}
+
+#[test]
+fn band_tracks_the_held_range_and_reverts_without_an_authoritative_edit() {
+    let mut pg = page(0, 1);
+    pg.fields[0] = Field::new("width", "").range(0, 5, 1, 4).deferred_band();
+    let mut p = Panel::new(pg.clone());
+    p.locate("width");
+    let mut m = Metrics::new(&p.page, 960., false, true);
+    m.measure_primary(&p.page, 366.);
+    let band = |p: &mut Panel| {
+        let chart = p
+            .editor
+            .as_mut()
+            .unwrap()
+            .render(&p.page, m, Default::default());
+        (chart.band * 100. / (chart.right - chart.left)).round() as i32
+    };
+    assert_eq!(band(&mut p), 4);
+    let mut out = Vec::new();
+    nav(&mut p, Nav::A, &mut out);
+    nav(&mut p, Nav::Left, &mut out);
+    assert_eq!(band(&mut p), 3);
+    nav(&mut p, Nav::B, &mut out);
+    assert_eq!(band(&mut p), 3);
+    assert!(p.tune_busy());
+    p.replace(pg);
+    assert_eq!(band(&mut p), 4);
+    assert!(!p.tune_busy());
+}
+
+#[test]
+fn discrete_changes_cancel_by_grant_even_after_the_original_control_disappears() {
+    let mut pg = page(0, 3);
+    pg.fields.push(Field::new("mode", "").toggle(false));
+    let mut p = Panel::new(pg);
+    p.tune_submitted(&Command::Field {
+        key: "mode".into(),
+        value: "true".into(),
+        revision: 3,
+    });
+    assert!(p.tune_busy());
+    p.replace(page(0, 4));
+    assert!(!p.tune_busy());
+    let editor = p.editor.as_mut().unwrap();
+    assert!(
+        matches!(editor.cancel(&p.page),Some(Command::Preview{revision:4,key,value,phase:PreviewPhase::Cancel,..}) if key.is_empty() && value.is_empty())
+    );
+    assert!(editor.cancel(&p.page).is_none());
+}
+
+#[test]
+fn interrupt_cancels_both_sides_of_an_in_flight_handoff_only_once() {
+    for blur in [true, false] {
+        let mut draft = page(0, 5);
+        let mut p = Panel::new(draft.clone());
+        let mut out = Vec::new();
+        for n in [Nav::A, Nav::Down, Nav::A] {
+            nav(&mut p, n, &mut out);
+        }
+        assert!(p.tune_busy());
+        let editor = p.editor.as_mut().unwrap();
+        assert!(
+            matches!(editor.interrupt(&p.page,blur),Some(Command::Preview{revision:5,phase:PreviewPhase::Cancel,key,..}) if key.is_empty())
+        );
+        assert_eq!(p.tune_busy(), !blur);
+        assert_eq!(p.editor.as_ref().unwrap().value(0).is_none(), blur);
+        let Control::Curve(c) = &mut draft.fields[2].control else {
+            unreachable!()
+        };
+        c.points[0].1 = 14;
+        draft.revision = 6;
+        p.replace(draft);
+        assert!(!p.tune_busy());
+        assert!(matches!(
+            p.take_transfer_cancel(),
+            Some(Command::Preview {
+                revision: 6,
+                serial: 1,
+                phase: PreviewPhase::Cancel,
+                ..
+            })
+        ));
+        assert!(p.take_transfer_cancel().is_none());
+        nav(&mut p, Nav::A, &mut out);
+        assert_eq!(
+            p.editor.as_ref().unwrap().value(0),
+            Some(Value::Point(0, 10, 14))
+        );
+    }
+}
+
+#[test]
+fn a_late_reset_cannot_cancel_newer_input_and_new_grants_cannot_finish_old_drags() {
+    let mut p = Panel::new(page(0, 7));
+    let mut out = Vec::new();
+    let token = p.range_token(&p.page.fields[1], 1).unwrap();
+    let drag = |op: &str| Action::Gesture(format!("tune:{op}:{token}"), 1., 0.);
+    input(&mut p, drag("down"), &mut out);
+    input(&mut p, drag("move"), &mut out);
+    p.editor
+        .as_mut()
+        .unwrap()
+        .update(&p.page, Instant::now(), &mut out);
+    assert!(!p.tune_preview(PreviewState {
+        revision: 7,
+        serial: 0,
+        reset: true,
+        ..Default::default()
+    }));
+    assert!(p.tune_busy());
+    p.replace(page(0, 8));
+    assert!(p.tune_preview(PreviewState {
+        revision: 8,
+        serial: 0,
+        reset: true,
+        ..Default::default()
+    }));
+    input(&mut p, drag("move"), &mut out);
+    input(&mut p, drag("up"), &mut out);
+    assert_eq!(out.len(), 1);
+    assert!(!p.tune_busy());
+}
+
+#[test]
 fn real_sheet_captures_handles_and_scales_into_a_single_column() {
     use slint::platform::{
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType},

@@ -567,6 +567,15 @@ pub enum PhysicalEvent {
         at: std::time::Instant,
         sample: DeviceSample,
     },
+    /// The calibrated Instant is for focus/banner evidence. Only subtract
+    /// raw monotonic evdev stamps to classify a chassis hold.
+    #[doc(hidden)]
+    QuickEdge {
+        device: u64,
+        at: std::time::Instant,
+        stamp: std::time::Duration,
+        pressed: bool,
+    },
     #[doc(hidden)]
     MappedFrameStart {
         device: u64,

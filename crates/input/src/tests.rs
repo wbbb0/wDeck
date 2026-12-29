@@ -4,6 +4,8 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
+mod gestures;
+
 #[cfg(target_os = "linux")]
 pub(crate) mod x11 {
     use std::{

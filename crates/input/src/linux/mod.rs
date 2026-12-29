@@ -302,6 +302,9 @@ impl Backend for LinuxBackend {
         Ok(())
     }
 
+    fn retire_reports(&mut self) {
+        self.devices.retire_reports();
+    }
     fn idle_tracking(&mut self, enabled: bool) {
         self.observe_activity = enabled;
         let enabled = enabled && self.authorized();

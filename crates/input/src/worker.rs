@@ -138,6 +138,7 @@ pub(crate) trait Backend: Send + 'static {
     ) -> Result<(), OutputLoss> {
         Ok(())
     }
+    fn retire_reports(&mut self) {}
     fn idle_tracking(&mut self, _enabled: bool) {}
     fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>>;
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss>;
@@ -293,6 +294,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                             if retired.contains(&info.id) => {}
                         Ok(
                             PhysicalEvent::Timed { device, .. }
+                            | PhysicalEvent::QuickEdge { device, .. }
                             | PhysicalEvent::Button { device, .. }
                             | PhysicalEvent::Axis { device, .. }
                             | PhysicalEvent::NativeControl { device, .. }
@@ -324,6 +326,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         }
                         Ok(
                             event @ (PhysicalEvent::Timed { .. }
+                            | PhysicalEvent::QuickEdge { .. }
                             | PhysicalEvent::Button { .. }
                             | PhysicalEvent::Axis { .. }),
                         ) if frame_device.is_some() => {
@@ -622,6 +625,7 @@ fn handle(
             keyboard_capture,
             ..
         } if engine.pending && generation == engine.generation => {
+            backend.retire_reports();
             let confirmed = preset
                 .validate()
                 .map_err(|error| error.to_string().into())
@@ -651,6 +655,7 @@ fn handle(
                 return;
             }
             let target = engine.target;
+            backend.retire_reports();
             engine.close_gate();
             sync_gamepad(engine, backend, now, false)
                 .and_then(|()| drain(engine, backend, events))
@@ -723,6 +728,14 @@ fn handle(
             Ok(())
         }
         other => {
+            if matches!(
+                other,
+                InputCommand::SetMainAwake(_)
+                    | InputCommand::StartObservation { .. }
+                    | InputCommand::StopObservation(_)
+            ) {
+                backend.retire_reports();
+            }
             engine.configure(other, now);
             Ok(())
         }

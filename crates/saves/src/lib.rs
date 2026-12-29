@@ -10,6 +10,7 @@ mod lock_tests;
 pub mod player;
 mod restore;
 mod snapshot;
+pub mod sync;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

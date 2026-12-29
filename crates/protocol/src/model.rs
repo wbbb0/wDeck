@@ -633,6 +633,7 @@ pub enum Control {
     },
     Image(String),
     Color(u8),
+    Curve(Box<crate::Curve>),
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Emphasis {
@@ -721,6 +722,8 @@ pub struct Field {
     /// Allow pointer motion to submit intermediate range values when the writer can merge them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub live_range: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_edit: Option<crate::RangeEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_value: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1003,10 +1006,11 @@ impl Field {
             && matches!(self.control, Control::Action | Control::Link)
     }
     pub fn checked(&self, value: &str) -> bool {
-        if self.disabled {
+        if self.disabled || matches!(self.range_edit, Some(crate::RangeEdit::Preview(_))) {
             return false;
         }
         match &self.control {
+            Control::Curve(curve) => curve.edit(value).is_some(),
             Control::Read | Control::Path | Control::Progress { .. } => false,
             Control::Choice { .. } => self.choice_index(value).is_some(),
             Control::Range { min, max, step, .. } => value.parse::<i32>().is_ok_and(|x| {
@@ -1134,6 +1138,7 @@ impl SettingsDevice {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingsRoute {
+    FanCurve,
     Category(SettingsCategory),
     Device(SettingsDevice),
     Theme,
@@ -1153,7 +1158,7 @@ impl SettingsRoute {
             Self::Device(SettingsDevice::Wifi | SettingsDevice::Bluetooth) | Self::Proxy => Network,
             Self::Device(SettingsDevice::Display) | Self::Hud => Display,
             Self::Device(SettingsDevice::Audio) => Audio,
-            Self::Device(SettingsDevice::Power) | Self::Idle => Power,
+            Self::Device(SettingsDevice::Power) | Self::Idle | Self::FanCurve => Power,
             Self::Theme | Self::QuickLayout => Appearance,
             Self::HudEditor => return Some(Self::Hud),
             Self::SaveSync => Storage,
@@ -1374,6 +1379,8 @@ pub enum ExeFeedback {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Page {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primary_fields: Vec<String>,
     /// Stable across updates. Revision changes on every new authorization.
     pub id: String,
     pub revision: u64,
@@ -1708,6 +1715,9 @@ impl Page {
                 == 1
     }
     pub fn accepts(&self, revision: u64, key: &str, value: &str) -> bool {
+        if !self.primary_fields.is_empty() && !self.valid_layout() {
+            return false;
+        }
         if key == "notices.dismiss" {
             return self.revision == revision
                 && self.style == Style::Feed

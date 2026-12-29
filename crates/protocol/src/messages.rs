@@ -221,6 +221,13 @@ pub enum Command {
         revision: u64,
         key: String,
     },
+    Preview {
+        revision: u64,
+        serial: u64,
+        key: String,
+        value: String,
+        phase: crate::PreviewPhase,
+    },
     Adjust {
         revision: u64,
         control_generation: u64,
@@ -396,6 +403,7 @@ pub struct TaskMemory {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
+    Preview(crate::PreviewState),
     Hud(Option<Box<crate::HudView>>),
     PrepareFrame(FrameTarget),
     PresentFrame(Frame),

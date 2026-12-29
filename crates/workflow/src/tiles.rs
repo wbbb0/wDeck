@@ -5,16 +5,37 @@ use crate::{
     pages, Workflow,
 };
 use wdeck_protocol::{Game, GameTask, GameTaskKind};
-use wdeck_storage::ImportMode;
+use wdeck_storage::{ImportMode, OperationKind};
 
 impl Workflow {
-    fn tile_source(&self, key: &str) -> Option<&Task> {
+    fn tile_source(&self, key: &str) -> Option<(&Task, GameTask)> {
         let t = self.tasks.get(key)?;
-        (self.has_card(key) && !self.operations.contains_key(key) && t.has_tile()).then_some(t)
+        if !self.has_card(key) || !t.has_tile() {
+            return None;
+        }
+        // The operation owns the page from authorization through registration
+        // and any retry. After a restart even a retirement can be in Review.
+        let state = if let Some(view) = self.operations.get(key) {
+            if view.intent.kind() == OperationKind::Retire {
+                return None;
+            }
+            GameTask {
+                kind: if view.is_reviewing() {
+                    GameTaskKind::ImportFailed
+                } else {
+                    GameTaskKind::Importing
+                },
+                detail: view.subtitle().into(),
+                percent: None,
+            }
+        } else {
+            t.tile_task(self.storage_status(key, t))
+        };
+        Some((t, state))
     }
 
     pub fn import_tile(&self, key: &str) -> Option<Game> {
-        let t = self.tile_source(key)?;
+        let (t, state) = self.tile_source(key)?;
         Some(Game {
             // Publication commits the same UUID. No command uses it to launch
             // until the real installation is registered.
@@ -28,14 +49,13 @@ impl Workflow {
             runner: t.runner,
             category: t.category.clone(),
             art: t.art.clone(),
-            task: Some(t.tile_task(self.storage_status(key, t))),
+            task: Some(state),
             ..Default::default()
         })
     }
 
     pub fn import_tile_task(&self, key: &str) -> Option<GameTask> {
-        let t = self.tile_source(key)?;
-        Some(t.tile_task(self.storage_status(key, t)))
+        self.tile_source(key).map(|(_, state)| state)
     }
 }
 
@@ -51,13 +71,15 @@ impl Task {
                     | Step::Metadata
                     | Step::Artwork
                     | Step::Confirm
+                    | Step::ReplaceConfirm
                     | Step::Publishing
                     | Step::Review
             )
     }
 
     fn tile_task(&self, queued: Option<&str>) -> GameTask {
-        let failed = self.import_failed() || self.step == Step::Review;
+        let failed =
+            self.import_failed() || matches!(self.step, Step::Review | Step::ReplaceConfirm);
         let mut percent = None;
         let detail = if failed {
             self.issue
@@ -91,5 +113,38 @@ impl Task {
             detail,
             percent,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task_key;
+    use wdeck_protocol::GameAction;
+
+    #[test]
+    fn replacement_confirmation_stays_on_the_original_import() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("library");
+        let db = rusqlite::Connection::open_in_memory()?;
+        let mut w = Workflow::open(&db, root.clone(), dir.path().join("art"))?;
+        for mode in [ImportMode::Copy, ImportMode::ExtractRar] {
+            let mut task = Task::new(root.clone());
+            task.mode = mode;
+            task.step = Step::ReplaceConfirm;
+            let key = task_key(task.id);
+            w.tasks.insert(key.clone(), task);
+            let tile = w.import_tile(&key).unwrap();
+            assert_eq!(tile.primary_action(), GameAction::ImportTask);
+            let status = tile.task.unwrap();
+            assert_eq!(status.kind, GameTaskKind::ImportFailed);
+            assert_eq!(status.detail, "目标已存在");
+            assert_eq!(status.percent, None);
+            assert_eq!(w.page(&key).unwrap().title, "替换整个目标目录？");
+            w.back(&db, &key)?;
+            assert_eq!(w.tasks[&key].step, Step::Confirm);
+            assert_eq!(w.import_tile(&key).unwrap().id, tile.id);
+        }
+        Ok(())
     }
 }

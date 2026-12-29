@@ -203,8 +203,9 @@ fn keyboard_uses_chassis_policy_instead_of_game_fn_and_keeps_physical_hold() {
     quick(&mut engine, true, 0, now, now);
     assert!(engine.keyboard_capture(1, 2));
     take(&mut engine);
-    timed(&mut engine, 2, Button::Extra, true, now);
-    timed(&mut engine, 2, Button::Extra, false, now);
+    let fresh = Instant::now();
+    timed(&mut engine, 2, Button::Extra, true, fresh);
+    timed(&mut engine, 2, Button::Extra, false, fresh);
     quick(&mut engine, false, 400_000, at(now, 400), at(now, 400));
     assert!(matches!(
         take(&mut engine).0.as_slice(),

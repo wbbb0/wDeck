@@ -258,7 +258,7 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                     break;
                 }
                 let read_started = Instant::now();
-                let batch = backend.poll(now);
+                let batch = backend.poll(read_started);
                 // A device edge can arrive during poll. Validate against the
                 // end of this read, never against the preceding wakeup.
                 let now = Instant::now();
@@ -314,6 +314,7 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                             if retired.contains(&info.id) => {}
                         Ok(
                             PhysicalEvent::Timed { device, .. }
+                            | PhysicalEvent::Buffered { device, .. }
                             | PhysicalEvent::QuickEdge { device, .. }
                             | PhysicalEvent::Button { device, .. }
                             | PhysicalEvent::Axis { device, .. }
@@ -346,6 +347,7 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                         }
                         Ok(
                             event @ (PhysicalEvent::Timed { .. }
+                            | PhysicalEvent::Buffered { .. }
                             | PhysicalEvent::QuickEdge { .. }
                             | PhysicalEvent::Button { .. }
                             | PhysicalEvent::Axis { .. }),
@@ -695,7 +697,11 @@ fn handle(
         }
         InputCommand::SetRoutes { generation, routes } => {
             let previous = engine.foreground_instance();
-            engine.configure(InputCommand::SetRoutes { generation, routes }, now);
+            // Other commands in this batch may have waited for the output fence.
+            engine.configure(
+                InputCommand::SetRoutes { generation, routes },
+                Instant::now(),
+            );
             if engine.private_route.wanted && engine.foreground_instance() != previous {
                 // A private pad names a particular application, even if the XID is shared.
                 engine.private_route.wanted = false;
@@ -929,8 +935,8 @@ fn drain(
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 if *gesture == 0 {
-                    let Ok(serial) = NEXT
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    let Ok(serial) =
+                        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     else {
                         continue;
                     };

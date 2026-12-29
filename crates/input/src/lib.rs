@@ -571,6 +571,14 @@ pub enum PhysicalEvent {
         at: std::time::Instant,
         sample: DeviceSample,
     },
+    /// First read of an untimed managed report. Can disqualify a delayed
+    /// edge after a handoff, but never be used as the physical press time.
+    #[doc(hidden)]
+    Buffered {
+        device: u64,
+        at: std::time::Instant,
+        sample: DeviceSample,
+    },
     /// The calibrated Instant is for focus/banner evidence. Only subtract
     /// raw monotonic evdev stamps to classify a chassis hold.
     #[doc(hidden)]
@@ -633,6 +641,35 @@ pub enum PhysicalEvent {
         raw: i32,
         normalized: f32,
     },
+}
+
+impl PhysicalEvent {
+    fn sample(&self) -> Option<(u64, DeviceSample)> {
+        Some(match *self {
+            Self::Timed { device, sample, .. } | Self::Buffered { device, sample, .. } => {
+                (device, sample)
+            }
+            Self::Button {
+                device,
+                button,
+                pressed,
+            } => (device, DeviceSample::Button { button, pressed }),
+            Self::Axis {
+                device,
+                axis,
+                raw,
+                normalized,
+            } => (
+                device,
+                DeviceSample::Axis {
+                    axis,
+                    raw,
+                    normalized,
+                },
+            ),
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

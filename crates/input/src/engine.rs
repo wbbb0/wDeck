@@ -565,6 +565,9 @@ impl Engine {
             return false;
         }
         if token == 0 {
+            if self.keyboard_captured() || self.keyboard_pending_until.is_some() {
+                self.routing.capture_changed(Instant::now());
+            }
             self.end_keyboard_request();
             self.clear_keyboard_capture(false);
             return true;
@@ -578,6 +581,7 @@ impl Engine {
         if !self.can_start_keyboard_capture(self.target, token) {
             return false;
         }
+        self.routing.capture_changed(Instant::now());
         self.start_keyboard_capture(token);
         true
     }
@@ -1081,8 +1085,13 @@ impl Engine {
                 );
                 self.quick_stamp = None;
             }
-            PhysicalEvent::Timed { device, at, sample } => {
-                self.source_time = (at <= now).then_some(at);
+            PhysicalEvent::Timed { device, at, sample }
+            | PhysicalEvent::Buffered { device, at, sample } => {
+                if self.consume_old_sample(&event) {
+                    return;
+                }
+                self.source_time =
+                    (matches!(event, PhysicalEvent::Timed { .. }) && at <= now).then_some(at);
                 self.physical(
                     match sample {
                         DeviceSample::Button { button, pressed } => PhysicalEvent::Button {

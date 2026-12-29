@@ -172,6 +172,23 @@ pub(crate) fn status(code: u16) -> Error {
 pub(crate) fn request(
     easy: &mut Easy,
     custom_headers: &[(&str, &str)],
+    receive: impl FnMut(&Headers, Option<&[u8]>) -> Result<bool>,
+) -> Result<Headers> {
+    transfer(easy, custom_headers, None, receive)
+}
+
+pub(crate) fn put_temporary(easy: &mut Easy, bytes: &[u8]) -> Result<Headers> {
+    easy.upload(true).map_err(error)?;
+    easy.in_filesize(bytes.len() as u64).map_err(error)?;
+    transfer(easy, &[("If-None-Match", "*")], Some(bytes), |_, data| {
+        Ok(data.is_none())
+    })
+}
+
+fn transfer(
+    easy: &mut Easy,
+    custom_headers: &[(&str, &str)],
+    upload: Option<&[u8]>,
     mut receive: impl FnMut(&Headers, Option<&[u8]>) -> Result<bool>,
 ) -> Result<Headers> {
     let mut headers = List::new();
@@ -185,6 +202,16 @@ pub(crate) fn request(
     let receive = RefCell::new(&mut receive);
     let performed = {
         let mut transfer = easy.transfer();
+        if let Some(mut bytes) = upload {
+            transfer
+                .read_function(move |out| {
+                    let len = out.len().min(bytes.len());
+                    out[..len].copy_from_slice(&bytes[..len]);
+                    bytes = &bytes[len..];
+                    Ok(len)
+                })
+                .map_err(error)?;
+        }
         transfer
             .header_function(|line| {
                 let mut state = state.borrow_mut();

@@ -15,6 +15,9 @@ use std::{
 };
 use wdeck_protocol::{Endpoint, NetworkProtocol, RemoteItem};
 
+mod saves;
+use saves::SaveOps;
+
 type Ptr = *mut c_void;
 type Auth = unsafe extern "C" fn(
     *const c_char,
@@ -114,6 +117,7 @@ pub struct Smb {
     seek: Option<Seek>,
     close: Close,
     stat: Stat,
+    saves: Option<SaveOps>,
 }
 fn last_error() -> Error {
     smb_error(std::io::Error::last_os_error().raw_os_error())
@@ -208,6 +212,17 @@ impl Smb {
                         .ok_or(Error::Unavailable)?
                 };
             }
+            // Missing write support must not disable ordinary browsing.
+            let saves = (|| -> Result<SaveOps> {
+                Ok(SaveOps {
+                    write: method!("getFunctionWrite", saves::Write),
+                    mkdir: method!("getFunctionMkdir", saves::Mkdir),
+                    unlink: method!("getFunctionUnlink", saves::Unlink),
+                    rename: method!("getFunctionRename", saves::Rename),
+                    share_mode: symbol!("setOptionOpenShareMode", Set),
+                })
+            })()
+            .ok();
             Ok(Self {
                 ctx,
                 root,
@@ -232,6 +247,7 @@ impl Smb {
                 },
                 close: method!("getFunctionClose", Close),
                 stat: method!("getFunctionFstat", Stat),
+                saves,
             })
         }
     }
@@ -428,6 +444,19 @@ fn omission(attrs: u16) -> Option<Omission> {
 }
 
 impl Provider for Smb {
+    fn make_save_directory(&mut self, dir: &crate::SaveDirectory) -> Result<()> {
+        self.mkdir_save(dir)
+    }
+
+    fn publish_save(
+        &mut self,
+        target: &crate::SaveTarget,
+        data: &[u8],
+        commit: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        self.write_save(target, data, commit)
+    }
+
     fn list(&mut self, path: &[String]) -> Result<DirectoryListing> {
         let shares = self.root.is_empty() && path.is_empty();
         let url = self.url(path)?;

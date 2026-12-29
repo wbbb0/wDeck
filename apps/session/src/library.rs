@@ -4,6 +4,7 @@ use run::{Start, Update};
 use wdeck_workflow::Outcome;
 
 pub(super) mod intent;
+mod tiles;
 use intent::{LaunchIntent, Step};
 
 pub(super) fn same_published_root(
@@ -205,6 +206,10 @@ impl Core {
         game
     }
 
+    // The save coordinator owns freshness, concurrency and all I/O. A
+    // selection can only hint at a read, never commit a launch.
+    pub(super) fn prefetch_game(&mut self, _install: uuid::Uuid) {}
+
     pub(super) fn apply_maker_aliases(&self, game: &mut Game) {
         for maker in &mut game.makers {
             if let Some(aliases) = self.maker_aliases.get(&maker.id) {
@@ -214,8 +219,13 @@ impl Core {
     }
 
     pub(super) fn library(&mut self) {
+        self.refresh_import_tiles();
+        self.emit_library();
+    }
+
+    fn emit_library(&mut self) {
         self.patch_picker.invalidate_games();
-        let games: Vec<_> = self
+        let mut games: Vec<_> = self
             .games
             .iter()
             .map(|r| {
@@ -226,6 +236,7 @@ impl Core {
                 game
             })
             .collect();
+        games.extend(self.monitor.home_imports.values().cloned());
         self.monitor.home_runs.clear();
         self.monitor.home_runs.extend(
             games
@@ -969,6 +980,9 @@ impl Core {
         action: GameAction,
         continuation: Option<LaunchIntent>,
     ) -> Result<()> {
+        if action == GameAction::ImportTask {
+            return self.open_import_tile(id);
+        }
         let Ok(mut r) = self.game(id) else {
             self.inform("游戏已不可用，请重新选择");
             return Ok(());
@@ -1020,6 +1034,7 @@ impl Core {
             return Ok(());
         }
         match action {
+            GameAction::ImportTask => return Ok(()),
             GameAction::Stop => return self.confirm_background_exit(home, id),
             GameAction::Runner(_) | GameAction::Prepare => {
                 let expected = if action == GameAction::Prepare {
@@ -1940,6 +1955,7 @@ impl Core {
     ) -> Result<()> {
         // A byte counter never changes a page's controls or authorization.
         if let [Outcome::Progress(key)] = items.as_slice() {
+            self.import_tile_progress(key);
             if self
                 .focus
                 .displayed_page()
@@ -2009,6 +2025,9 @@ impl Core {
         }
         if refresh_notices {
             self.update_notices()?;
+        }
+        if self.refresh_import_tiles() {
+            self.emit_library();
         }
         self.cards();
         self.refresh_import()

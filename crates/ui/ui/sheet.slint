@@ -1,6 +1,6 @@
 import { EditorTabs } from "editor-tabs.slint";
 import { SourceRail, SearchHeading, MetadataValue, ArtworkCard, PreviewGame, PreviewValue } from "metadata.slint";
-import {Curves, Palette,Label,Glyph,Line,SheetData,HintTone,Hint,ButtonPrompt} from "theme.slint";
+import {Curves, Palette,Label,Glyph,Line,SheetData,HintTone,Hint,ButtonPrompt,MeterFill} from "theme.slint";
 
 import {FocusRing} from "focus.slint";
 import {ScrollViewport, ScrollSurface} from "scroll.slint";
@@ -207,22 +207,10 @@ component ItemRow inherits Rectangle {
     if meter : Rectangle {
         x:root.margin;y:parent.height - 13*Palette.u;width:root.width - 2*self.x;height:4*Palette.u;
         background:Palette.line;border-radius:self.height/2;
-        if !root.indeterminate : Rectangle {x:0px;width:parent.width*root.fraction;background:root.hot ? Palette.on-accent : Palette.accent;border-radius:parent.border-radius;}
-        if root.indeterminate : Rectangle {
-            width:parent.width;height:parent.height;
-            property <int> active-part;
-            Timer {
-                interval:180ms;
-                running:root.interactive && !Palette.reduced;
-                triggered=>{parent.active-part=mod(parent.active-part+1,5);}
-            }
-            for part in 5 : Rectangle {
-                x:part*parent.width/5;
-                width:max(0px,parent.width/5 - 3*Palette.u);
-                height:parent.height;
-                border-radius:self.height/2;
-                background:Palette.accent.with-alpha(part==parent.active-part ? 0.88 : 0.3);
-            }
+        MeterFill {
+            width:parent.width;height:parent.height;border-radius:parent.border-radius;
+            fraction:root.fraction;indeterminate:root.indeterminate;moving:root.interactive;
+            ink:root.hot && !root.indeterminate ? Palette.on-accent : Palette.accent;
         }
         if root.data.kind=="range" : Rectangle {x:parent.width*root.fraction - self.width/2; y:(parent.height - self.height)/2;
             width:13*Palette.u; height:self.width;border-radius:self.width/2; background:root.hot ? Palette.on-accent : Palette.accent;}

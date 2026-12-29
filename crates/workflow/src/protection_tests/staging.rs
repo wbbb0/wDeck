@@ -87,6 +87,7 @@ fn catalog_refresh_during_download_keeps_the_payload_and_editor() -> Result<()> 
             let task = w.task(&key)?;
             task.entry = Some("first.exe".into());
             task.name = "已编辑".into();
+            task.art.cover = "/synthetic/card.png".into();
             fs::create_dir_all(&other)?;
             w.set_protected_roots(vec![steam.clone(), other.clone()])?;
             assert!(!token.is_cancelled());
@@ -108,6 +109,10 @@ fn catalog_refresh_during_download_keeps_the_payload_and_editor() -> Result<()> 
                 },
             )?;
             assert_eq!(w.tasks[&key].progress.unwrap().bytes, 1048576);
+            let tile = w.import_tile(&key).unwrap();
+            assert_eq!(tile.art.cover, "/synthetic/card.png");
+            assert_eq!(tile.name, "已编辑");
+            assert_eq!(tile.task.unwrap().percent, None);
             sink.file(Path::new("second.bin"), |write| write(b"ok"))?;
             Ok(())
         },
@@ -192,6 +197,15 @@ fn real_download_error_is_not_swallowed_by_catalog_refresh() -> Result<()> {
         Some(wdeck_protocol::NetworkError::Invalid)
     );
     assert!(w.tasks[&key].import_failed());
+    let game = w.import_tile(&key).unwrap();
+    assert_eq!(
+        game.primary_action(),
+        wdeck_protocol::GameAction::ImportTask
+    );
+    assert_eq!(
+        game.task.unwrap().kind,
+        wdeck_protocol::GameTaskKind::ImportFailed
+    );
     Ok(())
 }
 

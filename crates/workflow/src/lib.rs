@@ -20,6 +20,7 @@ mod operations;
 mod pages;
 mod previews;
 mod progress;
+mod tiles;
 mod worker;
 
 pub use lifecycle::ClosePolicy;

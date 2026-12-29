@@ -183,6 +183,10 @@ pub enum Command {
     Exit,
     Back,
     Refresh,
+    /// Read-ahead hint only. Never authorizes a launch or a local write.
+    PrefetchGame {
+        id: String,
+    },
     Game {
         id: String,
         action: GameAction,
@@ -300,6 +304,7 @@ pub enum Touch {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum GameAction {
+    ImportTask,
     Patch,
     Runner(crate::RunnerReadiness),
     Prepare,
@@ -477,6 +482,10 @@ pub enum Event {
     GameState {
         id: String,
         state: GameState,
+    },
+    GameTask {
+        id: String,
+        task: Option<GameTask>,
     },
     /// A verified handoff to this game, independent of the playtime counter.
     GameVisited {

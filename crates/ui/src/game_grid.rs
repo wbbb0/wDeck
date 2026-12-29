@@ -2,7 +2,7 @@
 //! logical coordinates. Owners retain their own ordered IDs and actions.
 use crate::{scroll::Axis, Context, Cover, GridViewport, Size};
 use std::ops::Range;
-use wdeck_protocol::{Game, Nav, PlatformId};
+use wdeck_protocol::{Game, GameTask, GameTaskKind, Nav, PlatformId};
 
 #[derive(Default)]
 pub struct GameGrid {
@@ -160,8 +160,30 @@ pub fn grid_slots<T>(window: std::ops::Range<usize>, item: impl FnMut(usize) -> 
     slots
 }
 
+fn task_badge(tile: &mut Cover, task: &GameTask) {
+    use GameTaskKind::*;
+    tile.task_status = task.label().into();
+    tile.task_icon = match task.kind {
+        Idle => return,
+        Syncing => "update",
+        Uploading => "dpad-up",
+        Downloading => "dpad-down",
+        PendingUpload => "pending",
+        Conflict => "conflict",
+        Failed | ImportFailed => "failure",
+        Importing => "package",
+    }
+    .into();
+    tile.task_meter = matches!(task.kind, Importing | Syncing | Uploading | Downloading);
+    if let Some(p) = task.percent.filter(|_| tile.task_meter) {
+        let p = p.min(100);
+        tile.task_percent = format!("{p}%").into();
+        tile.task_fraction = f32::from(p) / 100.;
+    }
+}
+
 pub fn cover(c: &mut Context, index: i32, game: &Game) -> Cover {
-    Cover {
+    let mut tile = Cover {
         index,
         id: game.id.as_str().into(),
         title: game.name.as_str().into(),
@@ -177,12 +199,65 @@ pub fn cover(c: &mut Context, index: i32, game: &Game) -> Cover {
         running: game.state.running,
         starting: game.state.starting,
         paused: game.state.paused,
+        ..Default::default()
+    };
+    if let Some(task) = &game.task {
+        task_badge(&mut tile, task);
     }
+    tile
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_badges_do_not_own_running_or_platform_fields() {
+        use GameTaskKind::*;
+        for (kind, icon, meter) in [
+            (Idle, "", false),
+            (Uploading, "dpad-up", true),
+            (Downloading, "dpad-down", true),
+            (Syncing, "update", true),
+            (PendingUpload, "pending", false),
+            (Conflict, "conflict", false),
+            (Failed, "failure", false),
+            (Importing, "package", true),
+            (ImportFailed, "failure", false),
+        ] {
+            let mut tile = Cover {
+                favorite: true,
+                paused: true,
+                platform: "system".into(),
+                ..Default::default()
+            };
+            task_badge(
+                &mut tile,
+                &GameTask {
+                    kind,
+                    detail: "状态".into(),
+                    percent: None,
+                },
+            );
+            assert_eq!(tile.task_status, "状态");
+            assert_eq!(tile.task_icon, icon);
+            assert_eq!(tile.task_meter, meter);
+            assert!(tile.task_percent.is_empty());
+            assert!(tile.favorite && tile.paused && tile.platform == "system");
+            if meter {
+                task_badge(
+                    &mut tile,
+                    &GameTask {
+                        kind,
+                        detail: "处理".into(),
+                        percent: Some(58),
+                    },
+                );
+                assert_eq!(tile.task_percent, "58%");
+                assert_eq!(tile.task_status, "处理 · 58%");
+            }
+        }
+    }
 
     #[test]
     fn grid_reuses_overlap_without_reusing_the_wrong_cover() {

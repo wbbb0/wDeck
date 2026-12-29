@@ -48,6 +48,7 @@ export component FeaturedHero inherits Rectangle {
     in property <bool> paused;
     in property <bool> stoppable;
     in property <bool> library-entry;
+    in property <bool> importing;
     in property <bool> interactive;
     in property <image> icon;
     in property <image> logo;
@@ -97,7 +98,7 @@ export component FeaturedHero inherits Rectangle {
         height:root.title-height;text:root.name;font-size:(root.name.character-count > 32 ? 28 : 40)*Palette.u;color:Palette.ink;font-weight:800;}
     play-btn:=Pill {interactive:root.interactive;x:root.left;y:root.title-top + root.title-height + root.action-gap;primary:true;
         press-target:root.play + "/" + root.press-id;prompt:"A";icon:root.paused ? "play" : "";label:root.play;hit=>{root.action("HeroPlay");}}
-    more-btn:=Pill {interactive:root.interactive;visible:!root.library-entry;x:play-btn.x + play-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;
+    more-btn:=Pill {interactive:root.interactive && !root.importing;visible:!root.library-entry && !root.importing;x:play-btn.x + play-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;
         press-target:root.press-id;prompt:"Y";label:"更多操作";hit=>{root.action("HeroOptions");}}
     stop-btn:=Pill {interactive:root.interactive && root.stoppable;visible:root.stoppable;
         x:more-btn.x + more-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;
@@ -145,6 +146,8 @@ export component Library inherits Rectangle {
     in property <bool> paused;
     in property <bool> stoppable;
     in property <string> hero-focus;
+    in property <bool> hero-import;
+    in property <string> grid-task;
     in property <image> icon;
     in property <image> logo;
     in property <image> logo-shade;
@@ -193,7 +196,7 @@ export component Library inherits Rectangle {
             x:0px;y:0px;width:parent.width;height:parent.height - root.th - 36*Palette.u;
             left:root.side + 14*Palette.u;interactive:root.interactive;input-context:root.input-context;
             game-id:root.game-id;name:root.name;info:root.info;play:root.play;paused:root.paused;stoppable:root.stoppable;
-            library-entry:root.library-entry;icon:root.icon;logo:root.logo;logo-shade:root.logo-shade;
+            library-entry:root.library-entry;importing:root.hero-import;icon:root.icon;logo:root.logo;logo-shade:root.logo-shade;
             action(name)=>{root.action(name);}
         }
         featured-view:=ScrollViewport {
@@ -236,8 +239,14 @@ export component Library inherits Rectangle {
             width:(root.hero-focus!="" ? root.hero-width : root.tw) + 8*Palette.u,
             height:(root.hero-focus!="" ? stage.play-height : root.th) + 8*Palette.u,
         } : self.card-focus;
-        Label {x:root.side; y:0px;width:max(0px,row.x - root.side - 8*Palette.u); height:68*Palette.u; font-weight:750;font-size:19*Palette.u;
+        heading:=Label {x:root.side; y:0px;width:max(0px,row.x - root.side - 8*Palette.u);
+            height:(root.grid-task=="" ? 68 : 41)*Palette.u; font-weight:750;font-size:19*Palette.u;
             text:(root.favorites ? "收藏" : "全部游戏") + "   " + root.count + (root.query=="" ? "" : "    “" + root.query + "”");}
+        if root.grid-task!="" : Label {
+            x:heading.x;y:37*Palette.u;width:heading.width;height:22*Palette.u;
+            color:Palette.ink;font-size:14*Palette.u;font-weight:600;text:root.grid-task;
+            accessible-role:text;accessible-label:root.grid-task;
+        }
         row:=HorizontalLayout {x:parent.width - root.side - self.width; y:12*Palette.u;spacing:9*Palette.u;
             width:self.preferred-width;height:43*Palette.u;
             Pill {square:true; icon:"search";label:"搜索"; hit=>{root.action("Search");}}

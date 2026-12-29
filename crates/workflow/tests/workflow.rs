@@ -890,6 +890,7 @@ fn independent_drafts_multiple_jobs_and_copy_publish() -> Result<()> {
     let other = shown(wizard.add_from(&fixture.db, folder(fixture.library.clone()))?);
     assert_ne!(other, draft_key);
     assert_eq!(wizard.cards().len(), 2);
+    assert!(wizard.import_tile(&draft_key).is_none());
     let page = wizard.page(&draft_key).unwrap();
     let source = page
         .fields
@@ -910,6 +911,13 @@ fn independent_drafts_multiple_jobs_and_copy_publish() -> Result<()> {
     field(&mut wizard, &fixture, &draft_key, "mode", "1")?;
     let key = shown(field(&mut wizard, &fixture, &draft_key, "start", "")?);
     assert_eq!(key, draft_key);
+    let tile = wizard.import_tile(&key).expect("copy task");
+    assert_eq!(
+        tile.primary_action(),
+        wdeck_protocol::GameAction::ImportTask
+    );
+    assert!(!tile.available);
+    assert_eq!(fixture.count()?, 0);
     let blank = shown(wizard.add(&fixture.db)?);
     assert_eq!(wizard.cards().len(), 3);
     reach_confirm(&mut wizard, &fixture, &key)?;
@@ -926,6 +934,8 @@ fn independent_drafts_multiple_jobs_and_copy_publish() -> Result<()> {
     assert_eq!(installation.root, fixture.library.join("OTHER/作品"));
     assert_eq!(installation.entry, Path::new("起動.exe"));
     assert!(installation.managed_location());
+    assert_eq!(tile.id, installation.id.to_string());
+    assert!(wizard.import_tile(&key).is_none());
     assert!(fixture.source.join("起動.exe").is_file());
     assert_eq!(fixture.count()?, 1);
     assert!(wizard.page(&blank).is_some());
@@ -1103,7 +1113,9 @@ fn cancelling_before_worker_completion_does_not_publish() -> Result<()> {
     let mut wizard = fixture.open()?;
     let key = start_copy(&mut wizard, &fixture)?;
     assert!(wizard.busy());
+    assert!(wizard.import_tile(&key).is_some());
     wizard.cancel(&fixture.db, &key)?;
+    assert!(wizard.import_tile(&key).is_none());
     assert!(wizard.busy());
     for _ in 0..10 {
         if !wizard.busy() {
@@ -1355,6 +1367,9 @@ fn single_file_progress_has_a_total_without_preflight_and_no_stale_actions() -> 
             let header = page.import.unwrap();
             assert_eq!(header.total, Some(bytes));
             assert!(header.done.is_some_and(|n| n > 0 && n <= bytes));
+            let delta = w.import_tile_task(key).unwrap();
+            assert_eq!(delta.percent, header.done.map(|n| (n * 100 / bytes) as u8));
+            assert_eq!(Some(delta), w.import_tile(key).unwrap().task);
             received = true;
         }
     }

@@ -55,7 +55,10 @@ export struct Line {
     left: float, width: float, height: float, binding-style: string,
     danger: bool, animate-row: bool, can-drag: bool,
 }
-export struct Cover { platform: string, icon: image, index: int, id: string, title: string, detail: string, pix: image, favorite: bool, running: bool, starting: bool, paused: bool, }
+export struct Cover {
+    task-icon: string, task-status: string, task-percent: string, task-meter: bool,
+    task-fraction: float,
+    platform: string, icon: image, index: int, id: string, title: string, detail: string, pix: image, favorite: bool, running: bool, starting: bool, paused: bool, }
 export enum SidebarFocus { content, tab, power }
 export struct ShelfItem { id: string, title: string, icon: string, }
 export struct OrderView {
@@ -100,6 +103,31 @@ export component Label inherits Text {
     color: Palette.ink; font-size: 14*Palette.u; font-weight: 500;
     overflow: elide; vertical-alignment: center;
 }
+// Idle covers use static segments. Only a foreground sheet advances a timer.
+export component MeterFill inherits Rectangle {
+    in property <bool> moving;
+    in property <bool> indeterminate;
+    in property <float> fraction;
+    in property <color> ink: Palette.accent;
+    if !root.indeterminate : Rectangle {x:0px;width:parent.width*root.fraction;background:root.ink;border-radius:parent.border-radius;}
+    if root.indeterminate : Rectangle {
+        width:parent.width;height:parent.height;
+        property <int> active-part;
+        Timer {
+            interval:180ms;
+            running:root.moving && !Palette.reduced;
+            triggered=>{parent.active-part=mod(parent.active-part+1,5);}
+        }
+        for part in 5 : Rectangle {
+            x:part*parent.width/5;
+            width:max(0px,parent.width/5 - 3*Palette.u);
+            height:parent.height;
+            border-radius:self.height/2;
+            background:root.ink.with-alpha(!root.moving || Palette.reduced || part==parent.active-part ? 0.88 : 0.3);
+        }
+    }
+}
+
 export component Glyph inherits Rectangle {
     in property <string> kind;
     in property <angle> turn;
@@ -115,6 +143,10 @@ export component Glyph inherits Rectangle {
         root.kind=="gamepad" ? @image-url("tabler/device-gamepad-2.svg") :
         root.kind=="folder" ? @image-url("tabler/folder.svg") :
         root.kind=="update" ? @image-url("tabler/refresh.svg") :
+        root.kind=="pending" ? @image-url("pending.svg") :
+        root.kind=="conflict" ? @image-url("conflict.svg") :
+        root.kind=="failure" ? @image-url("failure.svg") :
+        root.kind=="package" ? @image-url("package.svg") :
         root.kind=="settings" ? @image-url("tabler/settings.svg") :
         root.kind=="wifi" ? @image-url("tabler/wifi.svg") :
         root.kind=="bluetooth" ? @image-url("tabler/bluetooth.svg") :

@@ -88,6 +88,7 @@ impl Record {
             available: self.available,
             last_played: self.last_played,
             added: self.added,
+            task: None,
             state: wdeck_protocol::GameState {
                 running,
                 ..Default::default()

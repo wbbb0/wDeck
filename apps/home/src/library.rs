@@ -312,7 +312,9 @@ impl Library {
     }
 
     fn adjust_hero(&mut self) {
-        if self.hero == Some(HeroAction::Stop) && !self.select().is_some_and(can_stop) {
+        if self.hero.is_some() && self.select().is_some_and(Game::importing) {
+            self.hero = Some(HeroAction::Play);
+        } else if self.hero == Some(HeroAction::Stop) && !self.select().is_some_and(can_stop) {
             self.hero = Some(HeroAction::Options);
         }
     }
@@ -693,6 +695,8 @@ impl Library {
                     } else {
                         HeroAction::Play
                     });
+                }
+                Nav::Right if self.hero.is_some() && self.select().is_some_and(Game::importing) => {
                 }
                 Nav::Right if self.hero.is_some() => {
                     self.hero = Some(
@@ -1240,6 +1244,34 @@ mod tests {
                 assert_eq!(l.featured, refreshed.featured);
             }
         }
+    }
+
+    #[test]
+    fn changing_task_during_touch_drag_keeps_the_anchor_and_motion() {
+        let mut home = crate::Home {
+            lib: lib(40),
+            favorites: lib(40),
+            ..Default::default()
+        };
+        home.lib.gesture("down", 630., 320.);
+        home.lib.gesture("move", 430., 320.);
+        let id = home.lib.select().unwrap().id.clone();
+        let shift = home.lib.shift;
+        assert!(home.lib.dragged && shift > 0.);
+        for percent in 0..=100 {
+            home.update_task(
+                id.clone(),
+                Some(wdeck_protocol::GameTask {
+                    kind: wdeck_protocol::GameTaskKind::Uploading,
+                    detail: "上传中".into(),
+                    percent: Some(percent),
+                }),
+            );
+        }
+        assert!(home.lib.dragged && home.lib.shift == shift);
+        assert_eq!(home.lib.select().unwrap().id, id);
+        home.lib.gesture("move", 330., 320.);
+        assert!(home.lib.shift > shift);
     }
 
     #[test]

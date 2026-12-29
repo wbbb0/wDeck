@@ -226,6 +226,9 @@ export component Deck inherits Window {
     in property <string> query;
     in property <bool> condition;
     in property <string> hero-game-id;
+    in property <bool> hero-import;
+    in property <string> grid-task;
+    in property <string> favorite-task;
     in property <string> name;
     in property <string> info;
     in property <string> play;
@@ -589,7 +592,8 @@ export component Deck inherits Window {
         scroll:root.scroll;shift:root.shift;displacement:root.displacement;sort:root.sort;filter:root.filter;
         query:root.query;condition:root.condition;
         name:root.name;info:root.info;play:root.play;paused:root.game-paused;icon:root.game-icon;logo:root.game-logo;logo-shade:root.logo-shade;
-        game-id:root.hero-game-id;hero-focus:root.hero-focus;stoppable:root.game-stoppable;library-entry:root.library-entry;
+        game-id:root.hero-game-id;hero-import:root.hero-import;grid-task:root.grid-task;
+        hero-focus:root.hero-focus;stoppable:root.game-stoppable;library-entry:root.library-entry;
         focus-direct:root.library-focus-direct;
         focus-active:root.show-focus && !root.modal && !root.editing && !root.page && root.tab==1 && !root.launch-visible;
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
@@ -605,6 +609,7 @@ export component Deck inherits Window {
         focus-active:root.show-focus && !root.modal && !root.editing && !root.page && root.tab==2 && !root.launch-visible;
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
         input-context:root.dialog-context;
+        grid-task:root.favorite-task;
         grid:root.favorite-grid;count:root.favorite-count;columns:root.favorite-columns;current:root.favorite-current;
         grid-first:root.library-grid-first;
         grid-launch-source:root.launch-visible && root.launch-source-kind==HomeEntry.favorites ? root.launch-source : "";

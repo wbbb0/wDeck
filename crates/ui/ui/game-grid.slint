@@ -1,4 +1,4 @@
-import {Palette, Label, Cover, EntryBounds} from "theme.slint";
+import {Palette, Label, Cover, EntryBounds, Glyph, MeterFill} from "theme.slint";
 import {ScrollViewport, ScrollSurface} from "scroll.slint";
 import {FocusRing} from "focus.slint";
 
@@ -8,6 +8,11 @@ export component Tile inherits Rectangle {
     private property <bool> has-status:root.data.running || root.data.starting || root.data.paused;
     private property <bool> status-icon:root.data.paused || root.data.starting;
     private property <bool> has-badge:root.data.favorite || root.has-status;
+    private property <bool> has-task:root.data.task-icon!="";
+    accessible-role:text;
+    accessible-label:root.data.title + (root.data.favorite ? "，已收藏" : "")
+        + (root.data.paused ? "，已暂停" : root.data.starting ? "，正在启动" : root.data.running ? "，运行中" : "")
+        + (root.data.task-status!="" ? "，" + root.data.task-status : "");
     border-radius:11*Palette.u;
     Rectangle {border-radius:parent.border-radius;clip:true;background:Palette.paper;
         if root.data.pix.width > 0 : Image {x:0px;y:0px;width:parent.width;height:parent.height;source:root.data.pix;image-fit:cover;}
@@ -19,24 +24,37 @@ export component Tile inherits Rectangle {
                 source:root.data.icon; image-fit:contain;
             }
             Label {x:12*Palette.u;width:parent.width - self.x*2;
-                y:root.data.icon.width > 0 ? parent.height * 0.62 : (root.has-badge ? 34 : 11)*Palette.u;
+                y:root.data.icon.width > 0 ? parent.height * 0.62 : (root.has-badge || root.has-task ? 34 : 11)*Palette.u;
                 height:max(0px,parent.height - self.y - 35*Palette.u);
                 opacity:root.details-opacity;
                 wrap:word-wrap; font-size:16*Palette.u; font-weight:750; text:root.data.title;vertical-alignment:top;}
-            if root.data.platform == "" : Label {x:12*Palette.u;width:parent.width - self.x*2; y:parent.height - 34*Palette.u;height:24*Palette.u;
+            if root.data.platform == "" && root.data.task-percent == "" : Label {x:12*Palette.u;width:parent.width - self.x*2; y:parent.height - 34*Palette.u;height:24*Palette.u;
                 opacity:root.details-opacity;
                 font-size:12*Palette.u; color:Palette.subtle; text:root.data.detail;}
         }
-        if root.data.platform != "" : Rectangle {
-            private property <bool> compact: root.width < 90*Palette.u;
-            x:(compact ? 4 : 6)*Palette.u; y:parent.height - self.height - self.x;
-            width:min(parent.width - 2*self.x, platform-name.preferred-width + (compact ? 8 : 16)*Palette.u);
-            height:(compact ? 18 : 22)*Palette.u; border-radius:8*Palette.u; background:#000b;
+        if root.has-task : Rectangle {
+            x:parent.width - self.width - 6*Palette.u;y:6*Palette.u;
+            width:23*Palette.u;height:self.width;border-radius:self.width/2;
             opacity:root.details-opacity;
-            platform-name := Label {
-                x:(parent.compact ? 4 : 8)*Palette.u; width:parent.width - 2*self.x; height:parent.height;
-                text:root.data.platform; color:#fff; font-size:(parent.compact ? 10.5 : 12)*Palette.u; font-weight:650;
+            background:root.data.task-icon=="failure" ? Palette.danger
+                : root.data.task-icon=="conflict" ? Palette.warning : #000c;
+            Glyph {
+                x:4*Palette.u;y:self.x;width:parent.width - 2*self.x;
+                kind:root.data.task-icon;
+                ink:root.data.task-icon=="failure" || root.data.task-icon=="conflict" ? Palette.on-alert : #fff;
             }
+        }
+        if root.data.task-percent!="" : Rectangle {
+            x:parent.width - self.width - 6*Palette.u;y:parent.height - self.height - 9*Palette.u;
+            width:percentage.preferred-width + 12*Palette.u;height:21*Palette.u;
+            background:#000c;border-radius:self.height/2;opacity:root.details-opacity;
+            percentage:=Label {text:root.data.task-percent;color:#fff;
+                font-size:12*Palette.u;font-weight:750;horizontal-alignment:center;}
+        }
+        if root.data.task-meter : MeterFill {
+            x:0px;y:parent.height - self.height;width:parent.width;height:4*Palette.u;
+            background:#000b;opacity:root.details-opacity;
+            indeterminate:root.data.task-percent=="";fraction:root.data.task-fraction;
         }
         if root.has-badge : Rectangle {
             x:6*Palette.u; y:self.x; height:22*Palette.u; width:(root.data.favorite && root.has-status ? 49 : 24)*Palette.u;

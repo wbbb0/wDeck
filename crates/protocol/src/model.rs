@@ -284,6 +284,45 @@ pub struct GameState {
     pub stoppable: bool,
 }
 
+/// A task is independent of the process state. Idle carries only an optional
+/// description for the current selection. No task means no sync hints either.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameTaskKind {
+    Idle,
+    Syncing,
+    Uploading,
+    Downloading,
+    PendingUpload,
+    Conflict,
+    Failed,
+    Importing,
+    ImportFailed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GameTask {
+    pub kind: GameTaskKind,
+    pub detail: String,
+    pub percent: Option<u8>,
+}
+
+impl GameTask {
+    pub fn importing(&self) -> bool {
+        matches!(
+            self.kind,
+            GameTaskKind::Importing | GameTaskKind::ImportFailed
+        )
+    }
+
+    pub fn label(&self) -> String {
+        match self.percent {
+            Some(p) => format!("{} · {}%", self.detail, p.min(100)),
+            None => self.detail.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Game {
@@ -308,9 +347,15 @@ pub struct Game {
     pub added: i64,
     #[serde(flatten)]
     pub state: GameState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<GameTask>,
     pub profile: String,
 }
 impl Game {
+    pub fn importing(&self) -> bool {
+        self.task.as_ref().is_some_and(GameTask::importing)
+    }
+
     pub fn search_index(&self) -> crate::SearchIndex {
         crate::SearchIndex::new(
             [self.name.as_str(), &self.developer]
@@ -334,7 +379,10 @@ impl Game {
         if self.state.running || self.state.starting || self.state.paused {
             return crate::GameAction::Play;
         }
-        if !self.available && (self.runner == Runner::Steam || self.runner.platform().is_some()) {
+        if self.importing() {
+            return crate::GameAction::ImportTask;
+        }
+        if !self.available {
             return crate::GameAction::Details;
         }
         if self.runner.platform().is_some() {
@@ -355,7 +403,16 @@ impl Game {
             "切回"
         } else {
             match self.primary_action() {
-                crate::GameAction::Details => "查看详情",
+                crate::GameAction::ImportTask => "查看导入",
+                crate::GameAction::Details => "安装管理",
+                crate::GameAction::Play
+                    if self
+                        .task
+                        .as_ref()
+                        .is_some_and(|t| t.kind == GameTaskKind::Conflict) =>
+                {
+                    "选择进度"
+                }
                 crate::GameAction::Runner(state) => state.label(),
                 _ => "启动游戏",
             }

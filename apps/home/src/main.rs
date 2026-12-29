@@ -66,6 +66,8 @@ struct Home {
     pending: String,
     layout: String,
     maker_choices: Vec<(String, String)>,
+    task_rows: std::collections::HashMap<String, usize>,
+    prefetch: Prefetch,
 }
 impl Default for Home {
     fn default() -> Self {
@@ -103,10 +105,87 @@ impl Default for Home {
             pending: String::new(),
             layout: String::new(),
             maker_choices: Vec::new(),
+            task_rows: Default::default(),
+            prefetch: Default::default(),
         }
     }
 }
+fn prefetchable(g: &Game) -> bool {
+    g.task.is_some()
+        && !g.importing()
+        && g.runner != Runner::Steam
+        && g.available
+        && !g.hidden
+        && !g.state.running
+        && !g.state.starting
+        && !g.state.paused
+}
+
+#[derive(Default)]
+struct Prefetch {
+    selected: String,
+    due: Option<Instant>,
+    timer: wdeck_ui::slint::Timer,
+}
+impl Prefetch {
+    fn clear(&mut self) {
+        if !self.selected.is_empty() {
+            self.timer.stop();
+            self.selected.clear();
+            self.due = None;
+        }
+    }
+
+    fn observe(&mut self, c: &mut Context, target: Option<&str>) {
+        use wdeck_ui::slint::TimerMode;
+        let Some(id) = target else {
+            self.clear();
+            return;
+        };
+        let now = Instant::now();
+        if self.selected != id {
+            self.selected.clear();
+            self.selected.push_str(id);
+            self.due = Some(now + std::time::Duration::from_millis(350));
+            self.timer.stop();
+        }
+        if let Some(due) = self.due {
+            if now >= due {
+                self.due = None;
+                c.send(Command::PrefetchGame { id: id.into() });
+            } else if !self.timer.running() {
+                self.timer
+                    .start(TimerMode::SingleShot, due - now, wdeck_ui::request_render);
+            }
+        }
+    }
+}
+
 impl Home {
+    /// Both libraries use the same underlying order; only their index
+    /// projections differ. No sort, search reset, gesture or frame revocation.
+    fn update_task(&mut self, id: String, task: Option<GameTask>) {
+        let Some(index) = self
+            .task_rows
+            .get(&id)
+            .copied()
+            .or_else(|| self.lib.games.iter().position(|g| g.id == id))
+        else {
+            return;
+        };
+        // Only a full Library event may promote an import to an installation.
+        if self.lib.games[index].importing() != task.as_ref().is_some_and(GameTask::importing) {
+            return;
+        }
+        if task.is_some() {
+            self.task_rows.insert(id, index);
+        } else {
+            self.task_rows.remove(&id);
+        }
+        self.lib.games[index].task = task.clone();
+        self.favorites.games[index].task = task;
+    }
+
     fn current(&mut self) -> &mut Library {
         if self.tab == 2 {
             &mut self.favorites
@@ -149,7 +228,7 @@ impl Home {
     fn options(&mut self, c: &mut Context) {
         let l = self.current();
         l.cancel();
-        let Some(g) = l.select().cloned() else {
+        let Some(g) = l.select().filter(|g| !g.importing()).cloned() else {
             return;
         };
         let stoppable = can_stop(&g);
@@ -639,16 +718,20 @@ impl Home {
                 w.set_play(g.action().into());
                 w.set_game_paused(g.state.paused);
                 w.set_game_stoppable(can_stop(g));
-                w.set_info(if g.developer.is_empty() {
+                w.set_info(if let Some(task) = g.task.as_ref() {
+                    format!("{}   ·   {}", task.label(), g.origin()).into()
+                } else if g.developer.is_empty() {
                     SharedString::from(g.origin())
                 } else {
                     format!("{}   ·   {}", g.developer, g.origin()).into()
                 });
+                w.set_hero_import(g.importing());
                 w.set_game_icon(c.image(&g.art.icon, Size::Icon));
                 let (logo, shade) = c.game_logo(g);
                 w.set_logo_shade(shade);
                 w.set_game_logo(logo);
             } else {
+                w.set_hero_import(false);
                 w.set_name("游戏库".into());
                 w.set_play("打开游戏库".into());
                 w.set_game_paused(false);
@@ -663,6 +746,23 @@ impl Home {
             update_backdrop(c, &w, featured.map_or(&blank, |g| &g.art), false);
             let grid = l.grid.get(l.view.index).map(|&i| &l.games[i]);
             update_backdrop(c, &w, grid.map_or(&blank, |g| &g.art), true);
+        }
+        let status = l
+            .grid
+            .get(l.view.index)
+            .and_then(|&i| {
+                let game = &l.games[i];
+                Some(format!(
+                    "{}   ·   {}",
+                    game.task.as_ref()?.label(),
+                    game.name
+                ))
+            })
+            .unwrap_or_default();
+        if n == 2 {
+            w.set_favorite_task(status.into());
+        } else {
+            w.set_grid_task(status.into());
         }
         let mut tile = |index, idx: usize| cover(c, index, &l.games[idx]);
         if n != 2 {
@@ -708,7 +808,10 @@ impl Home {
                 .visible(l.can_jump_featured()),
                 OperationHint::new(Nav::B, "清除条件").visible(l.filtered() && !l.grid.is_empty()),
                 OperationHint::new(Nav::X, "游戏库菜单"),
-                OperationHint::new(Nav::Y, "游戏菜单").visible(l.select().is_some() && !l.top),
+                OperationHint::new(Nav::Y, "游戏菜单")
+                    .visible(l.select().is_some_and(|g| !g.importing()) && !l.top),
+                OperationHint::new(Nav::A, l.select().map_or("", Game::action))
+                    .visible(!l.top && l.select().is_some_and(|g| g.task.is_some())),
                 OperationHint::new(Nav::Select, "停止游戏")
                     .visible(!l.top && l.select().is_some_and(can_stop)),
             ],
@@ -803,6 +906,12 @@ impl wdeck_ui::Application for Home {
                 blurred_apps,
             }) => {
                 c.sync_logo_assets(&games);
+                self.task_rows = games
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| g.task.is_some())
+                    .map(|(i, g)| (g.id.clone(), i))
+                    .collect();
                 let library_interrupted = self.lib.reconcile(Some(games.clone()));
                 let favorites_interrupted = self.favorites.reconcile(Some(games));
                 self.apps = apps;
@@ -818,6 +927,7 @@ impl wdeck_ui::Application for Home {
                     _ => {}
                 }
             }
+            Action::Receive(Event::GameTask { id, task }) => self.update_task(id, task),
             Action::Receive(Event::GameState { id, state }) => {
                 self.lib.set_state(&id, state);
                 self.favorites.set_state(&id, state);
@@ -841,6 +951,7 @@ impl wdeck_ui::Application for Home {
             }
             Action::Receive(Event::Activation { active: false, .. } | Event::Page(_))
             | Action::WindowBlur => {
+                self.prefetch.clear();
                 self.current().cancel();
             }
             Action::Nav(n) => self.nav(c, n),
@@ -925,12 +1036,151 @@ impl wdeck_ui::Application for Home {
             }
             _ => self.draw_library(c),
         }
+        let selected = match self.tab {
+            1 => Some(&self.lib),
+            2 => Some(&self.favorites),
+            _ => None,
+        };
+        let target = selected
+            .filter(|l| !l.dragged && w.get_game_grid_active())
+            .and_then(Library::select)
+            .filter(|g| prefetchable(g))
+            .map(|g| g.id.as_str());
+        self.prefetch.observe(c, target);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_deltas_do_not_reorder_or_interrupt_the_libraries() {
+        let mut home = Home::default();
+        let games = (0..1024)
+            .map(|i| Game {
+                id: i.to_string(),
+                name: format!("item-{i:04}"),
+                added: 1024 - i,
+                favorite: true,
+                available: true,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        home.lib.reconcile(Some(games.clone()));
+        home.favorites.reconcile(Some(games));
+        home.lib.dragged = true;
+        home.lib.shift = 2.25;
+        let grid = home.lib.grid.as_ptr();
+        let featured = home.lib.featured.as_ptr();
+        let task = |kind, percent| {
+            Some(GameTask {
+                kind,
+                percent,
+                detail: "同步".into(),
+            })
+        };
+        for n in 0..=100 {
+            home.update_task("0".into(), task(GameTaskKind::Syncing, Some(n)));
+        }
+        assert_eq!(home.lib.grid.as_ptr(), grid);
+        assert_eq!(home.lib.featured.as_ptr(), featured);
+        assert!(home.lib.dragged && home.lib.shift == 2.25);
+        assert_eq!(
+            home.lib.select().unwrap().task.as_ref().unwrap().percent,
+            Some(100)
+        );
+        assert_eq!(home.lib.select(), home.favorites.select());
+        assert_eq!(home.task_rows.len(), 1);
+        assert!(prefetchable(home.lib.select().unwrap()));
+        home.update_task("0".into(), task(GameTaskKind::Conflict, None));
+        assert_eq!(home.lib.select().unwrap().action(), "选择进度");
+        for state in [
+            GameState {
+                starting: true,
+                ..Default::default()
+            },
+            GameState {
+                running: true,
+                ..Default::default()
+            },
+            GameState {
+                running: true,
+                paused: true,
+                ..Default::default()
+            },
+        ] {
+            home.lib.set_state("0", state);
+            let g = home.lib.select().unwrap();
+            assert_ne!(g.action(), "选择进度");
+            assert_eq!(g.primary_action(), GameAction::Play);
+            assert!(!prefetchable(g));
+        }
+        home.update_task("0".into(), None);
+        assert!(home.task_rows.is_empty());
+        assert!(!prefetchable(home.favorites.select().unwrap()));
+    }
+
+    #[test]
+    fn import_promotion_requires_a_new_library_and_preserves_the_installation() {
+        let mut home = Home::default();
+        let importing = Game {
+            id: "new".into(),
+            name: "A".into(),
+            added: 42,
+            task: Some(GameTask {
+                kind: GameTaskKind::Importing,
+                percent: Some(56),
+                detail: "复制中".into(),
+            }),
+            ..Default::default()
+        };
+        let other = Game {
+            id: "other".into(),
+            name: "B".into(),
+            added: 27,
+            ..Default::default()
+        };
+        let games = vec![importing.clone(), other.clone()];
+        home.lib.reconcile(Some(games.clone()));
+        home.favorites.reconcile(Some(games));
+        home.update_task("new".into(), None);
+        let game = home.lib.select().unwrap();
+        assert!(game.importing());
+        assert_eq!(game.primary_action(), GameAction::ImportTask);
+        assert!(!prefetchable(game));
+        home.lib.nav(Nav::Up);
+        home.lib.nav(Nav::Right);
+        assert_eq!(home.lib.hero_action(), Some(HeroAction::Play));
+        home.lib.reconcile(Some(vec![
+            other,
+            Game {
+                task: None,
+                available: true,
+                ..importing
+            },
+        ]));
+        assert_eq!(home.lib.select().unwrap().id, "new");
+        assert_eq!(
+            home.lib.select().unwrap().primary_action(),
+            GameAction::Play
+        );
+        home.update_task(
+            "new".into(),
+            Some(GameTask {
+                kind: GameTaskKind::ImportFailed,
+                percent: None,
+                detail: "失败".into(),
+            }),
+        );
+        assert!(!home.lib.select().unwrap().importing());
+        let missing = Game {
+            runner: Runner::Native,
+            ..Default::default()
+        };
+        assert_eq!(missing.primary_action(), GameAction::Details);
+        assert_eq!(missing.action(), "安装管理");
+    }
 
     #[test]
     fn shared_program_accepts_only_its_registered_roles() {
@@ -948,7 +1198,7 @@ mod tests {
             runner: Runner::Steam,
             ..Default::default()
         };
-        assert_eq!(g.action(), "查看详情");
+        assert_eq!(g.action(), "安装管理");
         let command = g.primary_action();
         g.available = true;
         assert_eq!(command, GameAction::Details);

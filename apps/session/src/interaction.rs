@@ -361,6 +361,9 @@ impl Core {
                 self.workers.queue(Work::Scan);
                 self.workers.queue(Work::Apps);
             }
+            Command::PrefetchGame { id } if r == Role::Home && self.pages.view(r).is_none() => {
+                self.prefetch_selection(&id);
+            }
             Command::Game { id, action } if r == Role::Home && self.pages.view(r).is_none() => {
                 self.game_action(&id, action)?
             }

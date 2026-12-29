@@ -211,6 +211,7 @@ struct Monitoring {
     game_launches: HashMap<String, library::GameLaunch>,
     launch_intent: Option<library::intent::LaunchIntent>,
     home_runs: HashMap<String, GameState>,
+    home_imports: std::collections::BTreeMap<String, Game>,
     last_scan: Option<Instant>,
     catalog: catalog::ScanState,
     legacy: legacy::LegacyView,

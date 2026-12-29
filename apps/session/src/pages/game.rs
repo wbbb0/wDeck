@@ -355,6 +355,72 @@ impl Core {
         menu
     }
 
+    pub(crate) fn menu_running(&self) -> Option<bool> {
+        let (id, _) = self.open_game_menu()?;
+        Some(self.monitor.home_runs.contains_key(id))
+    }
+
+    // Compare the actual offer, not just the previous broadcast: Home can
+    // open a menu between process notifications. Pausing alone changes no row.
+    pub(crate) fn sync_game_menu_run(&mut self, was_running: Option<bool>) {
+        let Some(was_running) = was_running else {
+            return;
+        };
+        let Some((id, page)) = self.open_game_menu() else {
+            return;
+        };
+        let run = self.monitor.home_runs.get(id);
+        let stop_changed = page.field("stop").is_some() != run.is_some_and(|s| s.stoppable);
+        if !stop_changed && was_running == run.is_some() {
+            return;
+        }
+        let changed = stop_changed
+            || self
+                .menu_record(id)
+                .is_some_and(|record| self.conditional_menu_changed(record, page));
+        if changed && self.render_page(Role::Home).is_err() {
+            self.inform("游戏状态已变化，请重新打开菜单");
+        }
+    }
+
+    fn open_game_menu(&self) -> Option<(&str, &Page)> {
+        let View::GameMenu(id) = self.pages.view_ref(Role::Home)? else {
+            return None;
+        };
+        let permit = self.pages.permits.get(&Role::Home)?;
+        permit.wire.field("favorite")?; // Exclude expired and power progress pages.
+        Some((id, &permit.wire))
+    }
+
+    fn menu_record(&self, id: &str) -> Option<&Record> {
+        let install = uuid::Uuid::parse_str(id).ok()?;
+        self.games
+            .iter()
+            .find(|r| r.install.id == install && !r.hidden)
+    }
+
+    fn conditional_menu_changed(&self, record: &Record, page: &Page) -> bool {
+        if record.steam.is_some() {
+            return page.field("patch") != self.patch_field_for_game(record).as_ref();
+        }
+        record.install.runner.platform().is_some()
+            && (page.field("prepare").is_some()
+                != (self.library_game(record).primary_action()
+                    == GameAction::Runner(RunnerReadiness::Prepare)))
+    }
+
+    pub(crate) fn refresh_steam_menu(&mut self) -> Result<()> {
+        let Some((id, page)) = self.open_game_menu() else {
+            return Ok(());
+        };
+        if self.menu_record(id).is_some_and(|record| {
+            record.steam.is_some() && self.conditional_menu_changed(record, page)
+        }) {
+            self.render_page(Role::Home)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn game_menu_field(&mut self, id: &str, key: &str) -> Result<()> {
         let action = match key {
             "favorite" => GameAction::Favorite,
@@ -1026,6 +1092,27 @@ mod tests {
             .game_page(&emu, GameTab::Install)
             .field("runner")
             .is_some());
+        press(&mut core, "hide")?;
+        core.go(Role::Home.task())?;
+        present_actor(&mut core, Role::Home)?;
+        core.go(&task)?;
+        present_actor(&mut core, GAME)?;
+        assert_eq!(core.pages.view(GAME), Some(View::Remove(id.clone())));
+        let stale = core.game_permit_for_test().revision;
+        core.go(Role::Home.task())?;
+        present_actor(&mut core, Role::Home)?;
+        core.game_action(&id, GameAction::Menu)?;
+        let menu = core.pages.permits[&Role::Home].wire.revision;
+        core.field(Role::Home, menu, "settings", String::new())?;
+        assert_eq!(present_actor(&mut core, GAME)?, task);
+        assert_eq!(
+            core.pages.view(GAME),
+            Some(View::Game(id.clone(), GameTab::Run))
+        );
+        assert!(core.pages.at_tool_root(GAME));
+        core.field(GAME, stale, "remove", String::new())?;
+        assert!(!core.game(&id)?.hidden);
+        press(&mut core, "step-2")?;
         press(&mut core, "hide")?;
         assert!(!core.game(&id)?.hidden);
         press(&mut core, "back")?;

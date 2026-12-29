@@ -71,6 +71,14 @@ impl Binding {
         id: u64,
         staging: bool,
     ) -> Result<()> {
+        // These prompts have no children or independent drafts. A new
+        // destination replaces them. Plain task resume only replays the
+        // existing step and never enters this path.
+        let prompt = self.role == GAME
+            && matches!(
+                self.top(),
+                Some(View::Remove(_) | View::MoveGame(_) | View::SteamInstall { .. })
+            );
         let link = self.role == UPDATES && movement == SettingsMove::Open;
         let replacing = self
             .steps
@@ -80,13 +88,14 @@ impl Binding {
         // screen buried below the user's current work.
         // Tabs project one business step. Their revisions still revoke
         // controls from the old tab without giving it a Back entry.
-        let reuse = self.steps.iter().position(|step| {
+        let retained = self.steps.len() - usize::from(prompt);
+        let reuse = self.steps[..retained].iter().position(|step| {
             let same_game = matches!((&step.view, &view),
                 (View::Game(old, _), View::Game(new, _)) if self.role == GAME && old == new);
             !link && (step.view == view || same_game)
         });
         ensure!(
-            self.steps.len() < 32 || reuse.is_some() || (link && replacing),
+            retained < 32 || reuse.is_some() || (link && replacing),
             "too many views"
         );
         if replacing {
@@ -120,7 +129,17 @@ impl Binding {
             }
         }
         let parent = self.steps.iter().rev().nth(1).map(|step| step.id);
+        self.steps.truncate(retained);
         let id = reuse.map_or(id, |index| self.steps.remove(index).id);
+        if prompt {
+            // Mirror the discarded step in the client. Back restores the
+            // parent snapshot, Category replaces only the current route.
+            movement = if parent == Some(id) {
+                SettingsMove::Back
+            } else {
+                SettingsMove::Category
+            };
+        }
         if self.role == STORAGE {
             let before = self.steps.len();
             if reuse.is_some() {
@@ -693,6 +712,54 @@ mod tests {
         assert_eq!(tool.steps.len(), 3);
         tool.back = Some(2);
         assert!(tool.accept_return(2, Some(original)));
+    }
+
+    #[test]
+    fn explicit_game_entry_replaces_the_prompt_without_losing_older_drafts() {
+        for dialog in [
+            View::Remove("g".into()),
+            View::MoveGame("g".into()),
+            View::SteamInstall {
+                id: "g".into(),
+                app: "1".into(),
+                position: 3,
+                root: None,
+            },
+        ] {
+            let mut pages = Pages::default();
+            let draft = View::Repair(uuid::Uuid::new_v4());
+            pages.bind_tool(GAME, "app:g", None);
+            let parent = push(&mut pages, GAME, draft.clone(), SettingsMove::Push);
+            let install = View::Game("g".into(), GameTab::Install);
+            let run = View::Game("g".into(), GameTab::Run);
+            let root = push(&mut pages, GAME, install, SettingsMove::Push);
+            let prompt = push(&mut pages, GAME, dialog.clone(), SettingsMove::Push);
+            pages.grant(GAME, dialog.clone(), Page::new("prompt", "确认"));
+
+            // A task switch only binds and replays the existing step.
+            pages.bind_tool(GAME, "app:g", None);
+            assert_eq!(pages.view(GAME), Some(dialog.clone()));
+            assert_eq!(pages.take_movement(GAME), SettingsMove::Replay);
+
+            for commit in [false, true] {
+                pages.bind_tool(GAME, "app:g", Some(7));
+                assert_eq!(
+                    push(&mut pages, GAME, run.clone(), SettingsMove::Push),
+                    root
+                );
+                assert_eq!(pages.take_movement(GAME), SettingsMove::Back);
+                assert!(!pages.contains_view(GAME, &dialog));
+                assert!(pages.contains_view(GAME, &draft));
+                pages.finish_tool_frame(7, commit);
+                assert!(!pages.permits.contains_key(&GAME));
+                assert_eq!(pages.contains_view(GAME, &dialog), !commit);
+            }
+            let tool = pages.tool_mut(GAME).unwrap();
+            tool.back = Some(9);
+            assert!(!tool.accept_return(9, Some(prompt)));
+            tool.back = Some(10);
+            assert!(tool.accept_return(10, Some(parent)));
+        }
     }
 
     #[test]

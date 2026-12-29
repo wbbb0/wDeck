@@ -356,6 +356,20 @@ mod tests {
         let new = db::get(&db, &new.id())?.unwrap();
         publication(&db, &new)?;
         let store = SaveStore::open(&paths.saves)?;
+        let location = new.install.root.join("save");
+        let preserved = new.install.root.join("hold");
+        fs::rename(&location, &preserved)?;
+        fs::write(&location, b"resource")?;
+        assert!(verify_attachment(&paths, &old, &new, &[]).is_err());
+        fs::remove_file(&location)?;
+        fs::rename(&preserved, &location)?;
+        let mut collision = new.clone();
+        collision.install.entry = "save/game.exe".into();
+        let nested = location.join("game.exe");
+        fs::copy(new.install.root.join("bin/play.exe"), &nested)?;
+        assert!(verify_attachment(&paths, &old, &collision, &[]).is_err());
+        fs::remove_file(&nested)?;
+        assert!(db::get(&db, &new.id())?.is_some() && db::detached_get(&db, &old.id())?.is_some());
         let roots = new.roots(&paths);
         let lock = store.lock_for(new.install.id, &roots, new.install.origin.as_ref())?;
         let seed = store.player(&lock, &roots)?.prepare(&Default::default())?;
@@ -387,6 +401,22 @@ mod tests {
         drop(lock);
         let op = Uninstall::new(&restored)?;
         assert!(prepare(&paths, &op, &[]).is_err());
+        use wdeck_saves::player::Edit;
+        let lock = store.lock_for(old.install.id, &roots, restored.install.origin.as_ref())?;
+        let player = store.player(&lock, &roots)?;
+        player.edit(
+            Edit::KeepLocal(data.conflicts[0].clone()),
+            &Default::default(),
+        )?;
+        let excluded = player.edit(Edit::Exclude("save".into()), &Default::default())?;
+        assert_eq!(excluded.excluded.len(), 1);
+        fs::write(roots.game.join("save/slot.sav"), b"unprotected progress")?;
+        drop(lock);
+        assert!(prepare(&paths, &op, &[]).is_err());
+        assert_eq!(
+            fs::read(roots.game.join("save/slot.sav"))?,
+            b"unprotected progress"
+        );
         assert!(restored.install.root.exists());
         Ok(())
     }

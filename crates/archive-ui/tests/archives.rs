@@ -128,6 +128,9 @@ fn player_picker_rejects_stale_tickets() -> Result<()> {
     f.press("discover")?;
     f.finish()?;
     assert!(f.page().field("usage").unwrap().detail.contains("2 处"));
+    f.press("include-0")?;
+    f.finish()?;
+    assert!(f.page().field("usage").unwrap().detail.contains("3 处"));
     f.press("clear")?;
     assert_eq!(f.page().cursor, "cancel");
     if let Some(dir) = std::env::var_os("WD_PLAYER_FIXTURE") {

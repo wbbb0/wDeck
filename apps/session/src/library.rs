@@ -1852,7 +1852,8 @@ impl Core {
                     .player_settled(&task, run, result.is_err());
                 self.pending_player.remove(&task);
                 if let Ok(install) = uuid::Uuid::parse_str(&task) {
-                    self.archives.close_view(install);
+                    let changed = self.archives.after_play(install);
+                    self.save_result(changed)?;
                     self.refresh_save_summary(install)?;
                 }
                 self.player_complete(&task, result)?;

@@ -142,7 +142,9 @@ impl View {
                 .note(format!("{} 处 · {} 字节", data.locations.len(), data.bytes))
                 .readonly(),
         );
-        if !data.conflicts.is_empty() && self.message.is_empty() {
+        if data.unprotected {
+            p.note = "有未独立保存的进度，卸载前请恢复管理已排除的位置，并核对游戏目录。".into();
+        } else if !data.conflicts.is_empty() && self.message.is_empty() {
             p.note = "发现不同的导入存档，游戏优先使用本机进度。请选择要保留的版本。".into();
         }
         for (i, loc) in data
@@ -184,10 +186,20 @@ impl View {
                 p.push(Field::new(format!("exclude-{i}"), label).action());
             }
         }
+        for (i, sel) in data.excluded.iter().enumerate() {
+            if (i + data.locations.len()) / PAGE == self.page {
+                p.push(
+                    Field::new(format!("include-{i}"), "恢复管理")
+                        .section("已排除")
+                        .note(sel.relative.display().to_string())
+                        .action(),
+                );
+            }
+        }
         if self.page > 0 {
             p.push(Field::new("previous", "上一页").action());
         }
-        if (self.page + 1) * PAGE < data.locations.len() {
+        if (self.page + 1) * PAGE < data.locations.len() + data.excluded.len() {
             p.push(Field::new("next", "下一页").action());
         }
         if self
@@ -413,6 +425,18 @@ impl Archives {
             view.message = "无法启动存档操作，请稍后重试";
         }
     }
+    /// Invalidate data but keep a parked management instance responsive.
+    pub fn after_play(&mut self, id: Uuid) -> Vec<Outcome> {
+        let Some(view) = self.views.get_mut(&id).filter(|v| !v.running) else {
+            return vec![];
+        };
+        view.report = None;
+        view.confirm = None;
+        view.listing = None;
+        view.message = "游戏已结束，请重新检查最新的存档位置与用量。";
+        view.changed()
+    }
+
     pub fn close_view(&mut self, id: Uuid) {
         self.views.remove(&id);
         if let Some((_, cancel)) = self.jobs.get(&id) {
@@ -438,13 +462,24 @@ impl Archives {
             v.message = "";
             match event.result {
                 Ok(Reply::Data(data)) => {
-                    v.page = v.page.min(data.locations.len().saturating_sub(1) / PAGE);
+                    v.page = v
+                        .page
+                        .min((data.locations.len() + data.excluded.len()).saturating_sub(1) / PAGE);
                     v.report = Some(data);
                 }
                 Ok(Reply::Directory(list)) => v.listing = Some(list),
-                Err(_) => {
+                Err(error) => {
+                    use wdeck_saves::SaveIssue::*;
                     v.report = None;
-                    v.message = "请检查目录权限、位置变化或重复选择，再重新检查存档。";
+                    v.message = match wdeck_saves::issue(&error) {
+                        Busy => "存档正在使用，请稍后重试。",
+                        Limit => "存档文件数量、目录层级或容量超出限制。",
+                        Changed => "存档或目录已变化，请重新核对后操作。",
+                        NoSpace => "本机空间不足，请释放空间后重试。",
+                        RecoveryNeeded => "上次存档操作中断，请核对原目录后重试。",
+                        UnsafePath => "位置不安全或与其他存档重叠，请核对目录。",
+                        _ => "请检查目录权限、位置变化或重复选择，再重新检查存档。",
+                    };
                 }
             }
             out.extend(v.changed());
@@ -506,6 +541,16 @@ impl Archives {
                 }
                 "add" => Job::List(PathBuf::new(), false),
                 "discover" => Job::Edit(Edit::Rediscover, expected, None),
+                _ if key.starts_with("include-") => {
+                    let Some(sel) = key[8..]
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| data.excluded.get(i))
+                    else {
+                        return Ok(vec![]);
+                    };
+                    Job::Edit(Edit::Include(sel.clone()), expected, None)
+                }
                 "clear" => {
                     v.confirm=Some((format!("将删除此游戏的本机进度（{} 字节），无法撤销。游戏本体与原始来源将保留。",data.bytes),Edit::Clear(expected)));
                     return Ok(v.changed());

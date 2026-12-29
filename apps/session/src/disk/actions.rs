@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use wdeck_saves::{InstallGuard, SaveStore};
 use wdeck_storage::{fs::Dir, uninstall::Verified, PathWatch};
 
-const UNINSTALL_REVIEW_REQUIRED: &str = "请先在存档管理中处理与本机进度不同的导入存档";
+const UNINSTALL_REVIEW_REQUIRED: &str = "请先在存档管理中核对未保护的位置与导入进度";
 impl Intent {
     pub(super) fn page(&self) -> Page {
         let mut page = Page::new("disk.confirm", "");
@@ -92,15 +92,23 @@ pub(super) fn verify_attachment(
         "安装类型不匹配"
     );
     let store = SaveStore::open(&paths.saves)?;
-    let original = store.lock(old.install.id)?;
     let roots = new.roots(paths);
-    let replacement = store.lock_for(i.id, &roots, Some(origin))?;
+    let mut replacement = store.lock_for(i.id, &roots, Some(origin))?;
     ensure!(
         store
             .player(&replacement, &roots)?
             .is_seed_only(&Default::default())?,
         "新安装已有独立存档或自定义位置"
     );
+    let mut prospective = old.clone();
+    prospective.install.root = i.root.clone();
+    prospective.install.entry = i.entry.clone();
+    let retained = prospective.roots(paths);
+    let original =
+        store.lock_for_attachment(old.install.id, &retained, origin, &mut replacement)?;
+    let preview = store
+        .player(&original, &retained)?
+        .preview_attachment(&Default::default())?;
     let prefix = paths.prefixes.join(new.id());
     let archive = paths.saves.join(new.id());
     let entry = i.root.join(i.relative_entry()?);
@@ -115,6 +123,16 @@ pub(super) fn verify_attachment(
     let mut watched: Vec<&std::path::Path> = vec![&entry, &working, &prefix, &player];
     if let Some(private) = &roots.emulator {
         watched.push(private);
+    }
+    for bind in &preview.binds {
+        ensure!(
+            !entry.starts_with(&bind.target) && !working.starts_with(&bind.target),
+            "存档位置覆盖新安装的启动目录"
+        );
+        watched.push(&bind.target);
+        if bind.source.exists() {
+            watched.push(&bind.source);
+        }
     }
     let watch = PathWatch::new(&watched)?;
     if let Some(private) = &roots.emulator {
@@ -161,7 +179,10 @@ pub(super) fn prepare(
     let roots = r.roots(paths);
     let guard = store.lock_for(r.install.id, &roots, Some(op.target().origin))?;
     let report = store.player(&guard, &roots)?.prepare(&Default::default())?;
-    ensure!(report.conflicts.is_empty(), UNINSTALL_REVIEW_REQUIRED);
+    ensure!(
+        !report.unprotected && report.conflicts.is_empty(),
+        UNINSTALL_REVIEW_REQUIRED
+    );
     Ok((proof, guard))
 }
 

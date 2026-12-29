@@ -13,10 +13,14 @@ pub(super) fn isolate(
     node: Option<&Path>,
     input: Option<(&File, &Path)>,
     hide_input: bool,
-    mounts: &[super::SaveMount<'_>],
+    mounts: Vec<super::projection::Mount>,
 ) -> Result<Command> {
-    let path =
-        executable(Path::new("/usr/bin/bwrap")).map_err(|_| LauncherError::ControllerIsolation)?;
+    let program = Path::new("/usr/bin/bwrap").to_path_buf();
+    #[cfg(test)]
+    let program = std::env::var_os("WDECK_TEST_BWRAP")
+        .map(std::path::PathBuf::from)
+        .unwrap_or(program);
+    let path = executable(&program).map_err(|_| LauncherError::ControllerIsolation)?;
     Ok(wrap(&path, inner, node, input, hide_input, mounts))
 }
 
@@ -26,15 +30,13 @@ fn wrap(
     node: Option<&Path>,
     input: Option<(&File, &Path)>,
     hide_input: bool,
-    mounts: &[super::SaveMount<'_>],
+    mounts: Vec<super::projection::Mount>,
 ) -> Command {
     let mut command = bwrap_command(path, &["--dev-bind", "/", "/"], input);
     if hide_input {
         command.args(["--tmpfs", "/dev/input"]);
     }
-    for mount in mounts {
-        command.arg("--bind").arg(mount.source).arg(mount.target);
-    }
+    super::projection::apply(&mut command, mounts);
     if let Some(device) = node {
         command.arg("--dev-bind").arg(device).arg(device);
     }
@@ -99,36 +101,6 @@ impl LaunchedGame {
 mod tests {
     use super::*;
     #[test]
-    fn player_paths_are_separate_literal_arguments_before_the_game() {
-        let mount = super::super::SaveMount {
-            source: Path::new("/private/slot A"),
-            target: Path::new("/game/--save"),
-            directory: true,
-        };
-        let cmd = wrap(
-            Path::new("/usr/bin/bwrap"),
-            Command::new("/game/start"),
-            None,
-            None,
-            false,
-            &[mount],
-        );
-        assert_eq!(
-            cmd.get_args().collect::<Vec<_>>(),
-            [
-                "--dev-bind",
-                "/",
-                "/",
-                "--bind",
-                "/private/slot A",
-                "/game/--save",
-                "--",
-                "/game/start"
-            ]
-        );
-    }
-
-    #[test]
     fn isolated_view_preserves_runner_argv_and_environment() {
         let mut inner = Command::new("/games/a b");
         inner
@@ -141,7 +113,7 @@ mod tests {
             Some(Path::new("/dev/input/event99")),
             None,
             true,
-            &[],
+            vec![],
         );
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),
@@ -173,7 +145,7 @@ mod tests {
             None,
             None,
             true,
-            &[],
+            vec![],
         );
         assert_eq!(
             empty.get_args().collect::<Vec<_>>(),

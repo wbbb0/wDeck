@@ -403,6 +403,7 @@ pub(super) fn deliver_inner_close() -> anyhow::Result<()> {
 pub(crate) fn reason(e: launch::LauncherError) -> &'static str {
     use launch::LauncherError::*;
     match e {
+        SaveIsolation => "无法安全映射存档，请检查目录中的链接、特殊文件或同级文件数量",
         ControllerIsolation => "无法建立独立手柄环境，请检查 Bubblewrap",
         RuntimeUnavailable if launch::gamescope_x86() => {
             "未找到完整的 Proton 和 Steam Linux Runtime，请在运行器检查中查看"

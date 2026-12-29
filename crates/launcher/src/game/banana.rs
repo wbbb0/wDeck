@@ -456,7 +456,7 @@ echo ok
                 command = wrapper;
             }
             let result =
-                super::super::pad::isolate(command, None, Some((&file, &mount)), true, &[])
+                super::super::pad::isolate(command, None, Some((&file, &mount)), true, vec![])
                     .unwrap()
                     .output()
                     .unwrap();

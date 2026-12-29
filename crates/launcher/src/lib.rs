@@ -85,6 +85,7 @@ pub enum LauncherError {
     PrefixUnavailable,
     InstallBusy,
     ControllerIsolation,
+    SaveIsolation,
     CgroupUnavailable,
     LaunchFailed,
     ProcessUnavailable,
@@ -123,6 +124,7 @@ impl fmt::Display for LauncherError {
                 "The installation's independent Proton prefix is unavailable"
             }
             Self::InstallBusy => "This installation is already using its Proton prefix",
+            Self::SaveIsolation => "The local save directory cannot be isolated safely",
             Self::ControllerIsolation => "The game controller isolation tool is unavailable",
             Self::CgroupUnavailable => "The requested game process scope is unavailable",
             Self::LaunchFailed => "The game launch process could not start",

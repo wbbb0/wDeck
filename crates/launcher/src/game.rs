@@ -19,6 +19,8 @@ const SLR4: &str = "SteamLinuxRuntime_4-arm64";
 
 #[cfg(target_os = "linux")]
 pub mod banana;
+#[cfg(target_os = "linux")]
+mod projection;
 mod runtime;
 pub use runtime::{
     resolve_runtime_choice, runtime_diagnostic, RuntimeCandidate, RuntimeChoice, RuntimeDiagnostic,
@@ -680,7 +682,8 @@ fn launch_with(
             pad.as_ref().map(|p| p.device.node()),
             lock.as_ref().zip(input_mount.as_deref()),
             input_wrapper,
-            mounts,
+            projection::plan(spec.install_id, &root, mounts)
+                .map_err(|_| LauncherError::SaveIsolation)?,
         )?;
         pad
     } else {
@@ -731,7 +734,7 @@ fn launch_with(
             return Err(LauncherError::RuntimeChanged);
         }
     }
-    validate_mounts(&root, pfx.as_deref(), mounts)?;
+    validate_mounts(&root, pfx.as_deref(), mounts).map_err(|_| LauncherError::SaveIsolation)?;
     let mut child = command.spawn().map_err(|_| LauncherError::LaunchFailed)?;
     drop(command);
     #[cfg(target_os = "linux")]
@@ -1003,17 +1006,40 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("game");
-        let player = tmp.path().join("player");
+        let id = Uuid::new_v4();
+        let player_root = tmp.path().join(id.to_string()).join("player/game");
+        let player = player_root.join("save data");
+        let loose = player_root.join("Save01.dat");
+        let original = root.join("Save01.dat");
         let dest = root.join("save data");
         fs::create_dir_all(&dest)?;
-        fs::create_dir(&player)?;
+        fs::create_dir_all(&player)?;
+        fs::write(&loose, b"local")?;
+        fs::write(&original, b"seed")?;
+        fs::write(root.join("resource"), b"asset")?;
+        fs::write(root.join("excluded.sav"), b"untouched")?;
         fs::write(dest.join("slot"), b"seed")?;
         fs::write(player.join("slot"), b"local")?;
         let script = root.join("play");
-        fs::write(&script, "#!/bin/sh\nset -e\ncd \"$(dirname \"$0\")/save data\"\ntest \"$(cat slot)\" = \"$1\"\nprintf '%s' \"$2\" > new\nmv new slot\n")?;
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -e
+cd "$(dirname "$0")"
+test "$(cat resource)" = asset
+test "$(cat excluded.sav)" = untouched
+test "$(cat Save01.dat)" = "$1"
+printf '%s' "$2" > save.tmp
+mv save.tmp Save01.dat
+cd "save data"
+test "$(cat slot)" = "$1"
+printf '%s' "$2" > new
+mv new slot
+"#,
+        )?;
         fs::set_permissions(script, fs::Permissions::from_mode(0o700))?;
         let mut spec = LaunchSpec {
-            install_id: Uuid::new_v4(),
+            install_id: id,
             install_root: root,
             working_dir: None,
             entry: "play".into(),
@@ -1026,15 +1052,25 @@ mod tests {
         };
         for (before, after) in [("local", "play1"), ("play1", "play2")] {
             spec.args = vec![before.into(), after.into()];
-            let mounts = [SaveMount {
-                source: &player,
-                target: &dest,
-                directory: true,
-            }];
+            let mounts = [
+                SaveMount {
+                    source: &loose,
+                    target: &original,
+                    directory: false,
+                },
+                SaveMount {
+                    source: &player,
+                    target: &dest,
+                    directory: true,
+                },
+            ];
             let mut child = launch_with(&spec, None, &mounts, || Ok(())).unwrap();
             assert!(child.wait().unwrap().success());
             assert_eq!(fs::read_to_string(player.join("slot"))?, after);
             assert_eq!(fs::read(dest.join("slot"))?, b"seed");
+            assert_eq!(fs::read_to_string(&loose)?, after);
+            assert_eq!(fs::read(&original)?, b"seed");
+            assert_eq!(fs::read(spec.install_root.join("resource"))?, b"asset");
         }
         Ok(())
     }

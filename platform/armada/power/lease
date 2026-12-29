@@ -203,7 +203,8 @@ def write_overlay(settings):
     for section, values in settings.items():
         if not config.has_section(section):
             config.add_section(section)
-        config.remove_option(section, "gpu_min_mhz")
+        if section.startswith("profile."):
+            config.remove_option(section, "gpu_min_mhz")
         config[section].update(values)
     with (STATE / "profiles.conf").open("x", encoding="utf-8") as output:
         config.write(output)

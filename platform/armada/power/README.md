@@ -20,6 +20,12 @@ sudo install -o root -g root -m 0755 platform/armada/power/lease \
 
 助手只用设备已有的非交互 sudo 权限。安装不新增授权规则、启动服务或替换 Armada 文件。用户安装包不会激活助手。服务使用 Python pidfd 和 systemd；只在正式会话申请租约后启动。启用需要 root 管理且已存在的 `/etc/armada/power-profiles.conf`、Armada 电源服务与 PID 1 共用的挂载命名空间、可用的同步 Reload，以及目前支持的 SELinux 禁用部署。
 
+## 自动风扇
+
+临时配置用同一个机型下限生成三档曲线的低温段和 `[fan].min_pwm`。Odin 3 为 40，Pocket DS 为 32。调速仍由 Armada 执行，助手不直接写风扇节点。量化、升降速度、平滑、充电、休眠和失温保护沿用系统设置。两台样机的 `[suspend].fan_low_pwm` 均独立设为 51。若发行版省略此项，需先核实休眠是否会继承运行下限。
+
+更新时同步安装 `profiles.py` 和 `lease`。退出会话后按下文的恢复流程重新加载原配置。助手校验风扇管理模式，具体 PWM 仍需在转速稳定后复核。测量条件及限制见[低温风扇曲线](../../../docs/validation/power-profiles.md#低温风扇曲线)。
+
 ## CPU 加速
 
 正式会话控制中心的「系统」页在性能预设下方显示「CPU 加速」。每次进入默认自动，选择只保留到本次会话结束。关闭限制大核上限，自动只在低温且出现负载时短时提高，持续允许较高上限但仍按温度回落。性能档已使用最高实测上限，自动和持续在该档均保持原值。具体上限和验收见[性能验证](../../../docs/validation/power-profiles.md)。
@@ -45,4 +51,4 @@ python3 -I -B platform/armada/power/test_lease.py
 python3 -I -B platform/armada/power/test_profiles.py
 ```
 
-测试覆盖个人配置保留、CPU/GPU 校验、恢复失败保留记录、拒绝旧所有者和外部挂载、pidfd 退出通知。实机仍需核对三档切换的有效上限、温度下的风扇响应，以及正常退出和监督进程异常退出后的原厂状态。
+测试覆盖临时风扇下限、三档插值和量化后的顺序、高温点、个人配置保留、CPU/GPU 校验、恢复失败保留记录、拒绝旧所有者和外部挂载、pidfd 退出通知。实机仍需核对三档切换的有效上限、温度下的风扇响应，以及正常退出和监督进程异常退出后的原厂状态。

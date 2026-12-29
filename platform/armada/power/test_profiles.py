@@ -12,11 +12,18 @@ cpu = runpy.run_path(str(Path(__file__).with_name("cpu.py")))
 OFF, AUTO, SUSTAINED = cpu["OFF"], cpu["AUTO"], cpu["SUSTAINED"]
 
 
+def interpolate(points, temperature):
+    for (start, low), (end, high) in zip(points, points[1:]):
+        if temperature <= end:
+            return low + (temperature - start) * (high - low) / (end - start)
+    return points[-1][1]
+
+
 class ProfileTest(unittest.TestCase):
-    def test_policy_shape_limits_and_fan_protection(self):
+    def test_policy_shape_and_limits(self):
         for board, policies in (("ayn,odin3", (0, 6)), ("ayaneo,pocketds", (0, 3, 7))):
             sections = for_board(board)
-            self.assertEqual(set(sections), {"profile.eco", "profile.balanced", "profile.performance"})
+            self.assertEqual(set(sections), {"fan", "profile.eco", "profile.balanced", "profile.performance"})
             previous = None
             for name in ("eco", "balanced", "performance"):
                 with self.subTest(board=board, profile=name):
@@ -31,13 +38,51 @@ class ProfileTest(unittest.TestCase):
                         self.assertTrue(all(a <= b for a, b in zip(previous, limits)))
                         self.assertLess(previous[-1], limits[-1])
                     previous = limits
-                    points = [tuple(map(int, pair.split(":"))) for pair in values["fan_curve"].split(",")]
-                    self.assertEqual(points[0], (0, 51))
-                    self.assertEqual(points[-1][1], 255)
-                    self.assertLessEqual(points[-1][0], 90 if name == "performance" else 96)
+
+    def test_fan_floor_hot_points_and_order_before_and_after_quantization(self):
+        for board, floor, joins in (
+                ("ayn,odin3", 40, ["80:104", "77:96,80:112", "78:112"]),
+                ("ayaneo,pocketds", 32, ["75:80,78:104", "75:80,78:104", "74:80,78:104"])):
+            settings = for_board(board)
+            self.assertEqual(settings["fan"], {"min_pwm": str(floor)})
+            previous = None
+            for name, join in zip(("eco", "balanced", "performance"), joins):
+                with self.subTest(board=board, profile=name):
+                    curve = settings["profile." + name]["fan_curve"]
+                    hot = "82:153,86:204,90:255" if name == "performance" else "84:153,90:204,96:255"
+                    self.assertTrue(curve.endswith(f",{join},{hot}"), curve)
+                    points = [tuple(map(int, pair.split(":"))) for pair in curve.split(",")]
+                    self.assertEqual(points[0], (0, floor))
                     for (a, low), (b, high) in zip(points, points[1:]):
                         self.assertLess(a, b)
                         self.assertLessEqual(low, high)
+                    # Check every integer degree used by Armada, including all
+                    # breakpoints. Rounding to 8 can hide a crossing at 75°C.
+                    raw = [interpolate(points, t) for t in range(101)]
+                    targets = [max(floor, min(255, round(pwm / 8) * 8)) for pwm in raw]
+                    self.assertEqual(targets[36], floor)
+                    self.assertEqual(targets, sorted(targets))
+                    if previous:
+                        old_raw, old_targets = previous
+                        for t in range(len(raw)):
+                            self.assertLessEqual(old_raw[t], raw[t], f"raw at {t}°C")
+                            self.assertLessEqual(old_targets[t], targets[t], f"quantized at {t}°C")
+                    previous = raw, targets
+
+    def test_fan_tuning_preserves_cpu_and_gpu_ceilings(self):
+        for board, expected in (
+                ("ayn,odin3", [(1785600, 1958400, 734), (2227200, 2246400, 900),
+                               (2400000, 2649600, 967)]),
+                ("ayaneo,pocketds", [(1344000, 1785600, 1843200, 615),
+                                      (1555200, 1920000, 1977600, 719),
+                                      (1555200, 1920000, 2092800, 794)])):
+            settings = for_board(board)
+            for name, limits in zip(("eco", "balanced", "performance"), expected):
+                with self.subTest(board=board, profile=name):
+                    section = settings["profile." + name]
+                    keys = sorted(key for key in section if key.startswith("cpu_max_policy"))
+                    self.assertEqual(tuple(int(section[k]) for k in [*keys, "gpu_max_mhz"]), limits)
+                    self.assertEqual(section["cpu_governor"], "schedutil")
 
     def test_unsupported_board_never_uses_another_boards_limits(self):
         with self.assertRaises(KeyError):

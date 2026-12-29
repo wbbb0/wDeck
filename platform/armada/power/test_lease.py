@@ -5,6 +5,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ loader.exec_module(lease)
 cpu_loader = SourceFileLoader("cpu", str(Path(__file__).with_name("cpu.py")))
 cpu = module_from_spec(spec_from_loader(cpu_loader.name, cpu_loader))
 cpu_loader.exec_module(cpu)
+for_board = runpy.run_path(str(Path(__file__).with_name("profiles.py")))["for_board"]
 
 OWNER = [1000, 123, 456]
 SETTINGS = {
@@ -75,6 +77,44 @@ class LeaseTest(unittest.TestCase):
         self.assertNotIn("gpu_min_mhz", config["profile.balanced"])
         self.assertEqual(config["profile.eco"]["gpu_min_mhz"], "400")
         self.assertEqual(self.override.read_text(encoding="utf-8"), self.contents)
+
+    def test_new_fan_section_only_supplies_the_board_minimum(self):
+        lease.write_overlay(for_board("ayaneo,pocketds"))
+        config = ConfigParser(interpolation=None)
+        config.read(self.state / "profiles.conf")
+        self.assertEqual(dict(config["fan"]), {"min_pwm": "32"})
+        self.assertFalse(config.has_section("suspend"))
+        self.assertEqual(self.override.read_text(encoding="utf-8"), self.contents)
+
+    def test_fan_floor_overlay_preserves_controller_and_restores_original_configuration(self):
+        self.factory.write_text(
+            "[fan]\nmin_pwm=51\nmax_pwm=255\nramp_up=36\nramp_down=6\nsmoothing=0.5\n"
+            "pwm_quantum=8\ncharging_pwm=0\n[suspend]\nfan_low_pwm=51\n"
+            "fan_safe_pwm=128\nfan_safe_above=55\n", encoding="utf-8")
+        self.override.write_text(self.contents + "[fan]\nmin_pwm=64\ncharging_pwm=72\ngpu_min_mhz=300\n"
+                                 "[suspend]\nfan_safe_above=54\n", encoding="utf-8")
+        sources = (self.factory.read_bytes(), self.override.read_bytes())
+        original = ConfigParser(interpolation=None)
+        original.read([self.factory, self.override])
+        lease.save_record({"owner": OWNER, "before": ORIGINAL,
+                           "original": lease.original_config()})
+        settings = for_board("ayn,odin3")
+        lease.write_overlay(settings)
+        applied = ConfigParser(interpolation=None)
+        applied.read([self.factory, self.state / "profiles.conf"])
+        self.assertEqual(dict(applied["fan"]), {**original["fan"], "min_pwm": "40"})
+        self.assertEqual(dict(applied["suspend"]), dict(original["suspend"]))
+        for name in ("profile.eco", "profile.balanced", "profile.performance"):
+            self.assertEqual(applied[name]["fan_curve"], settings[name]["fan_curve"])
+            self.assertNotIn("gpu_min_mhz", applied[name])
+        with patch.multiple(lease, unmount_overlay=Mock(), run=Mock(),
+                            daemon_pid=Mock(return_value=91), overlay_mounts=Mock(return_value=[]),
+                            status=Mock(side_effect=[APPLIED, ORIGINAL])):
+            lease.restore(OWNER)
+            lease.run.assert_called_once_with(lease.ARMADA_POWER, "reload")
+        self.assertIsNone(lease.record())
+        self.assertFalse((self.state / "profiles.conf").exists())
+        self.assertEqual((self.factory.read_bytes(), self.override.read_bytes()), sources)
 
     def test_checks_actual_current_limits_and_keeps_manual_clock(self):
         lease.check_applied(SETTINGS, ORIGINAL, APPLIED)

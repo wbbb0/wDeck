@@ -68,7 +68,13 @@ class Theme(unittest.TestCase):
         on_accent = re.search(rf"on-accent:\s*{HEX}", SOURCE).group(1)
         capacity = (UI / "capacity.slint").read_text(encoding="utf-8")
         weights = re.search(r"self.chosen \? (\d+)% : (\d+)%", capacity)
-        layer = 100 * float(re.search(r"background:.*\.with-alpha\(([\d.]+)\);", capacity).group(1))
+        overlay, opacity = re.search(
+            r"background:\(parent.highlighted \? Palette\.(\w+) : [^)]+\)\.with-alpha\(([\d.]+)\)",
+            capacity).groups()
+        layer = 100 * float(opacity)
+        sheet = (UI / "sheet.slint").read_text(encoding="utf-8")
+        disabled = 100 * float(re.search(
+            r"accent\.with-alpha\(root.data.disabled \? ([\d.]+) : 1\)", sheet).group(1))
         pick = int(re.search(r"pick:\s*fill\.mix\(surface,\s*(\d+)%\)", SOURCE).group(1))
         surfaces = {name: (light, dark) for name, light, dark in re.findall(
             rf"(\w+)\s*[:=]\s*bright\s*\?\s*{HEX}\s*:\s*{HEX}", SOURCE)}
@@ -84,10 +90,13 @@ class Theme(unittest.TestCase):
                         for text in (colors["ink"], colors["subtle"], colors["low"], dark if mode else ink):
                             self.assertGreaterEqual(contrast(text, bg), 4.5, (text, bg))
                     self.assertGreaterEqual(contrast(on_accent, fill), 4.5)
+                    for bg in backgrounds:
+                        self.assertGreaterEqual(contrast(on_accent, mix(fill, bg, disabled)), 4.5)
                     # CapacityMap uses stronger hover and selected blends.
                     for weight in map(int, weights.groups()):
                         bg = mix(fill, paper, weight)
-                        for surface in (bg, mix(paper, bg, layer)):
+                        part = paper if overlay == "paper" else colors[overlay]
+                        for surface in (bg, mix(part, bg, layer)):
                             backgrounds.append(surface)
                             for text in (colors["ink"], colors["subtle"]):
                                 self.assertGreaterEqual(contrast(text, surface), 4.5, (text, surface))

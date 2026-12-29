@@ -135,7 +135,11 @@ impl Workflow {
     }
 
     pub(crate) fn reap_interrupted_stages(&self, db: &Connection) -> Result<()> {
-        let mut query = db.prepare("SELECT id FROM workflow_art_stages LIMIT 64")?;
+        let mut query = db.prepare(
+            "SELECT s.id FROM workflow_art_stages s WHERE NOT EXISTS(
+                SELECT 1 FROM workflow_tasks t WHERE t.task_key=s.owner AND instr(t.data,s.id)>0
+            ) ORDER BY s.rowid LIMIT 64",
+        )?;
         let ids = query
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;

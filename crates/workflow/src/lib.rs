@@ -1192,12 +1192,15 @@ impl Workflow {
     {
         let WorkerEvent { key, completion } = event;
         let completion = match completion {
-            Completion::DiscardedArt(id) => {
-                // A crash before cleanup leaves the claim for the next open.
-                let _ = db.execute(
-                    "DELETE FROM workflow_art_stages WHERE id=?",
-                    [id.to_string()],
-                );
+            Completion::DiscardedArt(id, removed) => {
+                // Failed claims stay recoverable. Defer them to the next open
+                // behind other work, without keeping an import busy.
+                let sql = if removed {
+                    "DELETE FROM workflow_art_stages WHERE id=?"
+                } else {
+                    "UPDATE workflow_art_stages SET rowid=(SELECT max(rowid)+1 FROM workflow_art_stages) WHERE id=?"
+                };
+                db.execute(sql, [id.to_string()])?;
                 return Ok(vec![]);
             }
             Completion::RemotePlan(token, generation, digest) => {

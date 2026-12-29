@@ -192,7 +192,7 @@ impl DraftCache {
         &self,
         cache: &Path,
         selected: &[String],
-        mut batch: Option<(&Dir, &mut stage::Receipt)>,
+        batch: Option<(&Dir, Uuid)>,
     ) -> Result<Vec<String>> {
         let authorized = self
             .folder
@@ -229,10 +229,16 @@ impl DraftCache {
             );
         }
         if !pairs.is_empty() {
-            let target = match &batch {
-                Some((dir, _)) => dir.clone_handle()?,
-                None => Dir::open(cache)?,
-            };
+            if let Some((dir, id)) = batch {
+                stage::write_batch(
+                    dir,
+                    id,
+                    &self.folder.directory,
+                    pairs.values().flat_map(|pair| pair.iter()),
+                )?;
+                return Ok(output);
+            }
+            let target = Dir::open(cache)?;
             target.check_private()?;
             // Serialize publishers, never the UI or decoders. A failed batch
             // may retract its own new files without racing a second draft
@@ -243,35 +249,32 @@ impl DraftCache {
                 for asset in pairs.values().flat_map(|pair| pair.iter()) {
                     if let Some(file) = asset.publish(&self.folder.directory, &target)? {
                         created.push((&asset.name, file));
-                        if let Some((_, receipt)) = &mut batch {
-                            receipt.add(asset, &created.last().unwrap().1)?;
-                        }
-                    } else {
-                        ensure!(batch.is_none(), "unexpected existing staged image");
                     }
-                }
-                if let Some((_, receipt)) = batch {
-                    receipt.save(&target)?;
                 }
                 target.sync()?;
                 Ok(())
             })();
             if result.is_err() {
                 for (name, file) in created {
-                    let Ok(info) = file.metadata() else { continue };
-                    if target
-                        .read(name)
-                        .and_then(|f| f.metadata())
-                        .is_ok_and(|m| m.ino() == info.ino() && m.dev() == info.dev())
-                    {
-                        let _ = target.unlink(name, false);
-                    }
+                    retract(&target, name, &file);
                 }
                 let _ = target.sync();
             }
             result?;
         }
         Ok(output)
+    }
+}
+
+fn retract(dir: &Dir, name: &OsStr, file: &File) {
+    let Ok(info) = file.metadata() else { return };
+    if info.nlink() == 1
+        && dir
+            .read(name)
+            .and_then(|f| f.metadata())
+            .is_ok_and(|m| m.ino() == info.ino() && m.dev() == info.dev())
+    {
+        let _ = dir.unlink(name, false);
     }
 }
 
@@ -353,6 +356,28 @@ impl Drop for Folder {
 }
 
 impl Asset {
+    fn copy(&self, source: &Dir, output: &mut File) -> Result<()> {
+        let mut input = source.read(&self.name)?.take(self.bytes + 1);
+        let mut data = [0; 64 * 1024];
+        let mut hash = Sha256::new();
+        let mut bytes = 0;
+        loop {
+            let len = input.read(&mut data)?;
+            if len == 0 {
+                break;
+            }
+            output.write_all(&data[..len])?;
+            hash.update(&data[..len]);
+            bytes += len as u64;
+        }
+        ensure!(
+            bytes == self.bytes && <[u8; 32]>::from(hash.finalize()) == self.digest,
+            "selected image changed"
+        );
+        output.sync_all()?;
+        Ok(())
+    }
+
     fn publish(&self, source: &Dir, target: &Dir) -> Result<Option<File>> {
         let verify = || -> Result<Option<File>> {
             let file = target.read(&self.name)?;
@@ -369,24 +394,7 @@ impl Asset {
         let tmp = OsString::from(format!(".publish-{}", Uuid::new_v4()));
         let mut output = target.create_file(&tmp, 0o600)?;
         let result = (|| -> Result<Option<File>> {
-            let mut input = source.read(&self.name)?.take(self.bytes + 1);
-            let mut data = [0; 64 * 1024];
-            let mut hash = Sha256::new();
-            let mut bytes = 0;
-            loop {
-                let len = input.read(&mut data)?;
-                if len == 0 {
-                    break;
-                }
-                output.write_all(&data[..len])?;
-                hash.update(&data[..len]);
-                bytes += len as u64;
-            }
-            ensure!(
-                bytes == self.bytes && <[u8; 32]>::from(hash.finalize()) == self.digest,
-                "selected image changed"
-            );
-            output.sync_all()?;
+            self.copy(source, &mut output)?;
             match target.rename_noreplace(&tmp, target, &self.name) {
                 Ok(()) => Ok(Some(output)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => verify(),

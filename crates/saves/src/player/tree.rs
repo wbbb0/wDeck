@@ -146,34 +146,122 @@ pub(super) fn separate(path: &Path, other: &Path) -> Result<()> {
     Ok(())
 }
 
-// Untracked siblings are not owned by a save location. Refuse to exchange
-// the active root rather than silently dropping a user's additional file.
-pub(super) fn check_locations(root: &Dir, rows: &[Row], cancel: &Cancellation) -> Result<()> {
+// Loose saves use a private projection of their parent, allowing a game to
+// atomically rename a temporary file over a slot. Only explicit positions
+// can join sync. Unclassified local siblings survive profile exchanges.
+pub(super) fn check_locations(
+    root: &Dir,
+    rows: &mut Vec<Row>,
+    roots: &SaveRoots,
+    limits: SaveLimits,
+    cancel: &Cancellation,
+) -> Result<Tree> {
     use std::collections::BTreeSet;
     let mut parents = BTreeMap::<PathBuf, BTreeSet<std::ffi::OsString>>::new();
+    let mut loose = BTreeSet::new();
+    let mut inactive = BTreeSet::new();
     parents
         .entry(PathBuf::new())
         .or_default()
         .insert(INDEX.into());
-    for row in rows {
+    for row in rows.iter() {
         let path = wire(&row.selection);
-        for name in path.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
-            parents
-                .entry(name.parent().ok_or_else(unsafe_path)?.to_owned())
-                .or_default()
-                .insert(name.file_name().ok_or_else(unsafe_path)?.to_owned());
+        let physical = stored(&path, row.disabled);
+        if row.disabled {
+            inactive.insert(path.clone());
+        }
+        let mut paths = vec![physical.as_path()];
+        if row.selection.base == SaveBase::Game && !row.directory {
+            let folder = path.parent().ok_or_else(unsafe_path)?;
+            loose.insert(folder.to_owned());
+            parents.entry(folder.to_owned()).or_default();
+            paths.push(folder);
+        }
+        for item in paths {
+            for name in item.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
+                parents
+                    .entry(name.parent().ok_or_else(unsafe_path)?.to_owned())
+                    .or_default()
+                    .insert(name.file_name().ok_or_else(unsafe_path)?.to_owned());
+            }
         }
     }
+    let mut private = Tree::default();
     for (path, names) in parents {
         check_cancel(cancel)?;
         let dir = if path.as_os_str().is_empty() {
             root.clone_handle()?
+        } else if let Some(file) = optional(root.read_path(&path))? {
+            Dir::from_file(file)?
         } else {
-            Dir::from_file(root.read_path(&path)?)?
+            continue;
         };
-        if dir.entries(names.len())?.into_iter().ne(names) {
-            return Err(changed());
+        for name in dir.entries(if loose.contains(&path) {
+            limits.max_files
+        } else {
+            names.len()
+        })? {
+            if names.contains(&name) {
+                continue;
+            }
+            if !loose.contains(&path) {
+                return Err(changed());
+            }
+            let logical = path.join(&name);
+            let file = dir.read(&name)?;
+            let metadata = file.metadata()?;
+            let rel = logical.strip_prefix("game").map_err(|_| unsafe_path())?;
+            // A sibling bind may leave an empty mount point behind. It is
+            // not a new slot. Never promote a disabled or unrecognized file.
+            if !inactive.contains(&logical)
+                && metadata.is_file()
+                && metadata.len() > 0
+                && name.to_str().is_some_and(rules::loose)
+                && optional(Dir::open(&roots.game)?.read_path(rel))?.is_none()
+            {
+                if rows.len() >= MAX_ROOTS {
+                    return Err(fail(SaveIssue::Limit, "too many loose saves"));
+                }
+                rows.push(Row {
+                    selection: rules::portable(rel.to_owned()),
+                    source: Source::Automatic,
+                    directory: false,
+                    seed: None,
+                    disabled: false,
+                    masked: false,
+                });
+            } else {
+                private.scan(file, &logical, limits, cancel)?;
+            }
         }
     }
-    Ok(())
+    Ok(private)
+}
+
+impl State {
+    pub(super) fn copy_private(&self, next: &Dir, cancel: &Cancellation) -> Result<()> {
+        for (path, content) in &self.private.entries {
+            if self
+                .slots
+                .iter()
+                .any(|s| !s.row.disabled && path.starts_with(s.path()))
+            {
+                // Replacing an empty sibling mount point is safe, but an
+                // unrecognized nonempty file is never implicitly discarded.
+                if content.is_some_and(|c| c.bytes > 0) {
+                    return Err(changed());
+                }
+                continue;
+            }
+            copy(
+                self.dir.as_ref().ok_or_else(changed)?,
+                path,
+                next,
+                path,
+                *content,
+                cancel,
+            )?;
+        }
+        Ok(())
+    }
 }

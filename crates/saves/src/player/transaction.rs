@@ -14,12 +14,27 @@ const RESERVATION: &str = "player-reservation";
 const CLEAN: &str = "player-clean";
 const INTENT: &str = "intent";
 const DONE: &str = "done";
+pub(super) const LOCAL_CLEAR: &str = "player-local-clear";
+
+pub(super) fn mark_clear(room: &Dir, clear: bool) -> Result<()> {
+    match (room.has_name(LOCAL_CLEAR.as_ref())?, clear) {
+        (false, true) => write_record(room, LOCAL_CLEAR, &true)?,
+        (true, false) => {
+            room.unlink(LOCAL_CLEAR.as_ref(), false)?;
+            room.sync()?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Reservation {
     key: Uuid,
     stage: RootIdentity,
     parent: RootIdentity,
+    #[serde(default)]
+    local_clear: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +124,9 @@ pub(super) fn recover(room: &Dir, host: &Dir, emulator: bool) -> Result<()> {
                 if read_record::<Uuid>(&stage, DONE)? != record.key {
                     return Err(changed());
                 }
+                if let Some(setting) = record.local_clear {
+                    mark_clear(room, setting)?;
+                }
             } else if stage.has_name(INTENT.as_ref())? {
                 let items: Vec<Item> = read_record(&stage, INTENT)?;
                 if items.len() > MAX_ROOTS || items.iter().any(|item| !valid(&item.name, emulator))
@@ -153,6 +171,7 @@ pub(super) fn publish(
     room: &Dir,
     host: &Dir,
     emulator: bool,
+    local_clear: Option<bool>,
     cancel: &Cancellation,
     prepare: impl FnOnce(&Dir) -> Result<Vec<String>>,
     verify: impl FnOnce() -> Result<()>,
@@ -164,6 +183,7 @@ pub(super) fn publish(
         key,
         stage: RootIdentity::from_dir(&stage)?,
         parent: RootIdentity::from_dir(host)?,
+        local_clear,
     };
     write_record(room, RESERVATION, &record)?;
     let result = (|| {

@@ -214,12 +214,65 @@ pub(super) fn check_manual(root: &Dir, path: &Path, entry: Option<&Path>) -> Res
     Ok(())
 }
 
-fn recognized(dir: &Dir, name: &str, close: bool) -> Result<bool> {
+pub(super) fn portable(path: PathBuf) -> SaveSelection {
+    SaveSelection {
+        base: SaveBase::Game,
+        relative: path,
+    }
+}
+
+pub(super) fn loose(name: &str) -> bool {
+    !extra(name) && save_file(name, false)
+}
+
+fn limit() -> anyhow::Error {
+    fail(SaveIssue::Limit, "player discovery was incomplete")
+}
+
+fn entries(dir: &Dir, budget: &mut usize, per_dir: usize) -> Result<Vec<std::ffi::OsString>> {
+    let names = dir.entries(per_dir.min(*budget)).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData {
+            limit()
+        } else {
+            e.into()
+        }
+    })?;
+    *budget -= names.len();
+    Ok(names)
+}
+
+fn folder(root: &Dir, name: &OsStr) -> Result<Option<Dir>> {
+    match root.child(name) {
+        Ok(child) => Ok(Some(child)),
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn profile(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["profile", "user", "slot", "player"].iter().any(|p| {
+        name.strip_prefix(p).is_some_and(|s| {
+            let digits = s.trim_start_matches(['_', '-']);
+            digits.len() <= 8 && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+    }) || (name.len() <= 8 && name.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn recognized(
+    dir: &Dir,
+    name: &str,
+    close: bool,
+    depth: usize,
+    budget: &mut usize,
+    cancel: &Cancellation,
+) -> Result<bool> {
     let mut evidence = false;
     let mut any = false;
-    for child in dir.entries(16_384)? {
+    for child in entries(dir, budget, 16_384)? {
+        check_cancel(cancel)?;
         let Some(leaf) = child.to_str() else {
-            return Ok(false);
+            return Err(unsafe_path());
         };
         if asset(leaf) {
             return Ok(false);
@@ -229,7 +282,14 @@ fn recognized(dir: &Dir, name: &str, close: bool) -> Result<bool> {
         }
         any = true;
         if save_file(leaf, true) {
-            evidence = true;
+            evidence |= dir.read(&child)?.metadata()?.is_file();
+        } else if profile(leaf) || leaf.eq_ignore_ascii_case("profiles") {
+            if let Some(sub) = folder(dir, &child)? {
+                if depth >= 4 {
+                    return Err(limit());
+                }
+                evidence |= recognized(&sub, leaf, false, depth + 1, budget, cancel)?;
+            }
         }
     }
     let simple = ["save", "saves", "savedata", "savegames", "savegame"]
@@ -238,124 +298,92 @@ fn recognized(dir: &Dir, name: &str, close: bool) -> Result<bool> {
     Ok(evidence || (close && simple && !any))
 }
 
-pub(super) fn portable(path: PathBuf) -> SaveSelection {
-    SaveSelection {
-        base: SaveBase::Game,
-        relative: path,
-    }
+struct Scan<'a> {
+    cancel: &'a Cancellation,
+    entry: Option<&'a Path>,
+    remaining: usize,
+    dirs: usize,
+    selected: BTreeSet<SaveSelection>,
 }
 
-fn detect(
-    root: &Dir,
-    here: &Path,
-    entry: Option<&Path>,
-    budget: &mut usize,
-    depth: usize,
-    cancel: &Cancellation,
-    out: &mut BTreeSet<SaveSelection>,
-) -> Result<()> {
-    check_cancel(cancel)?;
-    let close = here.as_os_str().is_empty() || Some(here) == entry;
-    let mut children = Vec::new();
-    let Ok(names) = root.entries(8192) else {
-        return Ok(());
-    };
-    for name in &names {
-        let Some(text) = name.to_str() else {
-            continue;
-        };
-        if extra(text) {
-            continue;
+impl Scan<'_> {
+    fn detect(&mut self, root: &Dir, here: &Path, depth: usize) -> Result<()> {
+        check_cancel(self.cancel)?;
+        if self.dirs == 0 || depth > 5 {
+            return Err(limit());
         }
-        let rel = here.join(name);
-        if entry.is_some_and(|e| e.starts_with(&rel)) {
-            continue;
-        }
-        if bucket(text) {
-            if let Ok(child) = root.child(name) {
-                if recognized(&child, text, close)? {
-                    out.insert(portable(rel));
-                    continue;
+        self.dirs -= 1;
+        let close = here.as_os_str().is_empty() || Some(here) == self.entry;
+        for name in entries(root, &mut self.remaining, 32_768)? {
+            check_cancel(self.cancel)?;
+            let Some(text) = name.to_str() else {
+                continue;
+            };
+            if extra(text) {
+                continue;
+            }
+            let rel = here.join(&name);
+            if self.entry.is_some_and(|e| e.starts_with(&rel)) {
+                continue;
+            }
+            if bucket(text) {
+                if let Some(child) = folder(root, &name)? {
+                    if recognized(&child, text, close, 0, &mut self.remaining, self.cancel)? {
+                        self.selected.insert(portable(rel));
+                    } else {
+                        self.detect(&child, &rel, depth + 1)?;
+                    }
                 }
-                children.push(name);
-            }
-        } else if save_file(text, false) && close {
-            if root
-                .read(name)
-                .is_ok_and(|f| f.metadata().is_ok_and(|m| m.is_file()))
+            } else if loose(text) {
+                if root.read(&name)?.metadata()?.is_file() {
+                    self.selected.insert(portable(rel));
+                }
+            } else if [
+                "www", "data", "game", "userdata", "system", "user", "content", "renpy",
+                "profiles", "bin", "local",
+            ]
+            .iter()
+            .any(|n| text.eq_ignore_ascii_case(n))
+                || profile(text)
+                || text.to_ascii_lowercase().ends_with("_data")
             {
-                out.insert(portable(rel));
+                if let Some(child) = folder(root, &name)? {
+                    self.detect(&child, &rel, depth + 1)?;
+                }
             }
-        } else if depth < 3
-            && (text.eq_ignore_ascii_case("www")
-                || text.eq_ignore_ascii_case("data")
-                || text.eq_ignore_ascii_case("game")
-                || text.eq_ignore_ascii_case("userdata")
-                || text.eq_ignore_ascii_case("system")
-                || text.eq_ignore_ascii_case("user")
-                || text.eq_ignore_ascii_case("content")
-                || text.eq_ignore_ascii_case("renpy")
-                || text.eq_ignore_ascii_case("profile")
-                || text.eq_ignore_ascii_case("profiles")
-                || text.eq_ignore_ascii_case("bin")
-                || text.eq_ignore_ascii_case("local")
-                || text.to_ascii_lowercase().ends_with("_data"))
-        {
-            children.push(name);
+            if self.selected.len() > MAX_ROOTS {
+                return Err(limit());
+            }
         }
-        if out.len() > MAX_ROOTS {
-            return Err(fail(SaveIssue::Limit, "too many save locations"));
-        }
+        Ok(())
     }
-    if depth < 3 {
-        for name in children {
-            if *budget == 0 {
-                break;
-            }
-            if let Ok(sub) = root.child(name) {
-                *budget -= 1;
-                detect(
-                    &sub,
-                    &here.join(name),
-                    entry,
-                    budget,
-                    depth + 1,
-                    cancel,
-                    out,
-                )?;
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn discover(
     roots: &SaveRoots,
     cancel: &Cancellation,
 ) -> Result<BTreeSet<SaveSelection>> {
-    let mut selected = BTreeSet::new();
     let game = Dir::open(&roots.game)?;
-    let mut budget = 48;
     let entry = roots
         .entry_dir
         .as_deref()
         .filter(|p| !p.as_os_str().is_empty());
-    detect(
-        &game,
-        Path::new(""),
-        entry,
-        &mut budget,
-        0,
+    let mut scan = Scan {
         cancel,
-        &mut selected,
-    )?;
+        entry,
+        remaining: 65_536,
+        dirs: 96,
+        selected: BTreeSet::new(),
+    };
+    scan.detect(&game, Path::new(""), 0)?;
     if let Some(path) = entry {
         portable(path.to_path_buf()).validate()?;
         if !path.iter().any(|n| extra(&n.to_string_lossy())) {
             let folder = Dir::from_file(game.read_path(path)?)?;
-            detect(&folder, path, entry, &mut budget, 0, cancel, &mut selected)?;
+            scan.detect(&folder, path, 0)?;
         }
     }
+    let mut selected = scan.selected;
     if let Some(prefix) = &roots.prefix {
         for path in BUCKETS {
             selected.insert(SaveSelection {
@@ -367,11 +395,8 @@ pub(super) fn discover(
             if let Some(program) = optional(dir.read_path(Path::new(PROGRAM)))? {
                 let program = Dir::from_file(program)?;
                 let mut budget = 8192;
-                for vendor in program.entries(4096)? {
+                for vendor in entries(&program, &mut budget, 4096)? {
                     check_cancel(cancel)?;
-                    if budget == 0 {
-                        break;
-                    }
                     let Some(name) = vendor.to_str() else {
                         continue;
                     };
@@ -394,13 +419,10 @@ pub(super) fn discover(
                     }
                     // Only a known save leaf with recognizable slots. Never the
                     // vendor's entire directory or ProgramData itself.
-                    let Ok(dir) = program.child(&vendor) else {
+                    let Some(dir) = folder(&program, &vendor)? else {
                         continue;
                     };
-                    let Ok(leaves) = dir.entries(budget) else {
-                        break;
-                    };
-                    budget -= leaves.len();
+                    let leaves = entries(&dir, &mut budget, 8192)?;
                     for leaf in leaves {
                         let Some(n) = leaf.to_str() else {
                             continue;
@@ -408,8 +430,8 @@ pub(super) fn discover(
                         if !bucket(n) {
                             continue;
                         }
-                        if let Ok(child) = dir.child(&leaf) {
-                            if recognized(&child, n, false)? {
+                        if let Some(child) = folder(&dir, &leaf)? {
+                            if recognized(&child, n, false, 0, &mut budget, cancel)? {
                                 selected.insert(SaveSelection {
                                     base: SaveBase::Prefix,
                                     relative: Path::new(PROGRAM).join(&vendor).join(&leaf),

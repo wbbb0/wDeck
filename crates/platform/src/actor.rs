@@ -365,12 +365,14 @@ impl Actor {
                         changes.mapped.push(e.window)
                     }
                     XEvent::UnmapNotify(e) if e.event == root && e.response_type & 0x80 == 0 => {
+                        self.display.retire_display_id(e.window);
                         changes.retire(e.window)
                     }
                     XEvent::DestroyNotify(e) if e.event == root && e.response_type & 0x80 == 0 => {
                         changes.retire(e.window)
                     }
                     XEvent::ReparentNotify(e) if e.event == root && e.response_type & 0x80 == 0 => {
+                        self.display.retire_display_id(e.window);
                         changes.retire(e.window)
                     }
                     _ => (),

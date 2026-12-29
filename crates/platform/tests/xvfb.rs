@@ -589,6 +589,153 @@ fn x11_focus_layer_close_and_shortcut() {
 
 #[test]
 #[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
+fn gamescope_untagged_windows_borrow_only_a_display_identity() {
+    use wdeck_platform::{spawn_with_focus, FocusControl};
+    let server = Server::start();
+    let (c, root) = server.connect();
+    let game = b"STEAM_GAME";
+    let app = b"GAMESCOPECTRL_BASELAYER_APPID";
+    let win = b"GAMESCOPECTRL_BASELAYER_WINDOW";
+    let home = window(&c, root, b"home", true);
+    let first = window(&c, root, b"first", true);
+    let second = window(&c, root, b"second", true);
+    let third = window(&c, root, b"third", true);
+    c.change_property32(
+        PropMode::REPLACE,
+        first,
+        atom(&c, b"_NET_WM_WINDOW_TYPE"),
+        AtomEnum::ATOM,
+        &[atom(&c, b"_NET_WM_WINDOW_TYPE_NORMAL")],
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    set(&c, home, game, &[0x4000_0000]);
+    set(&c, root, b"GAMESCOPE_FOCUSED_WINDOW", &[home]);
+    set(&c, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[0x4000_0000]);
+    focus(&c, home);
+    let platform =
+        spawn_with_focus(Some(server.display.clone()), FocusControl::SessionOwner).unwrap();
+    wait_event(
+        &platform,
+        |e| matches!(e, Event::Windows(w) if w.len() == 4),
+    );
+    let switch = |generation, window, app_id| {
+        platform
+            .commands
+            .send(Command::Focus {
+                generation,
+                window,
+                app_id,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while get(&c, root, win) != [window] || app_id != 0 && get(&c, root, app) != [app_id] {
+            assert!(Instant::now() < deadline, "no base request for {window}");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let display_id = get(&c, window, game)[0];
+        assert_ne!(display_id, 0);
+        assert_eq!(get(&c, root, app), [display_id]);
+        set(&c, root, b"GAMESCOPE_FOCUSED_WINDOW", &[window]);
+        set(&c, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[display_id]);
+        focus(&c, window);
+        wait_event(&platform, |e| *e == Event::Focused { generation, window });
+        platform
+            .commands
+            .send(Command::VerifyFocus { generation })
+            .unwrap();
+        wait_event(&platform, |e| {
+            matches!(e, Event::FocusVerified {generation:g, windows}
+            if *g == generation && windows[0].app_id == app_id)
+        });
+        display_id
+    };
+    let a = switch(1, first, 0);
+    assert_ne!(a, 0x4000_0000);
+    let b = switch(2, second, 0);
+    assert_ne!(a, b);
+    assert_eq!(switch(3, first, 0), a);
+    platform.commands.send(Command::Scan).unwrap();
+    wait_event(&platform, |e| {
+        matches!(e, Event::Windows(w)
+        if w.iter().filter(|w| [first, second].contains(&w.window) && w.app_id == 0).count() == 2)
+    });
+
+    // A late launch census supplies a real task ID. No temporary ID may
+    // be mistaken for a conflicting Steam game in either inventory.
+    assert_eq!(switch(4, first, 42), 42);
+    c.unmap_window(second).unwrap().check().unwrap();
+    wait_event(&platform, |e| {
+        matches!(e, Event::WindowChanges {changes, ..}
+        if changes.retired.contains(&second))
+    });
+    assert!(get(&c, second, game).is_empty());
+    c.map_window(second).unwrap().check().unwrap();
+    wait_event(&platform, |e| {
+        matches!(e, Event::WindowChanges {changes, ..}
+        if changes.mapped.contains(&second))
+    });
+    switch(5, second, 0);
+    set(&c, second, game, &[98]);
+    wait_event(&platform, |e| {
+        matches!(e, Event::Windows(w)
+        if w.iter().any(|w| w.window == second && w.app_id == 98))
+    });
+    platform
+        .commands
+        .send(Command::Focus {
+            generation: 6,
+            window: second,
+            app_id: 99,
+        })
+        .unwrap();
+    wait_event(&platform, |e| {
+        matches!(e, Event::Failed { generation: 6, .. })
+    });
+    assert_eq!(get(&c, second, game), [98]);
+    switch(7, third, 0);
+    platform.commands.send(Command::Shutdown).unwrap();
+    platform.thread.join().unwrap();
+    assert!(get(&c, first, game).is_empty());
+    assert_eq!(get(&c, second, game), [98]);
+    assert!(get(&c, third, game).is_empty());
+}
+
+#[test]
+#[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
+fn gamescope_never_labels_shared_or_unverified_windows() {
+    use wdeck_platform::{spawn_with_focus, FocusControl};
+    for control in [FocusControl::Shared, FocusControl::SessionOwner] {
+        let server = Server::start();
+        let (c, root) = server.connect();
+        let target = window(&c, root, b"target", true);
+        set(&c, root, b"GAMESCOPE_FOCUSED_WINDOW", &[target]);
+        focus(&c, target);
+        if control == FocusControl::SessionOwner {
+            set(&c, target, b"_NET_WM_PID", &[std::process::id() + 1]);
+        }
+        let platform = spawn_with_focus(Some(server.display.clone()), control).unwrap();
+        platform
+            .commands
+            .send(Command::Focus {
+                generation: 1,
+                window: target,
+                app_id: 0,
+            })
+            .unwrap();
+        wait_event(&platform, |e| match control {
+            FocusControl::Shared => matches!(e, Event::Focused { generation: 1, .. }),
+            FocusControl::SessionOwner => matches!(e, Event::Failed { generation: 1, .. }),
+        });
+        assert!(get(&c, target, b"STEAM_GAME").is_empty());
+        platform.commands.send(Command::Shutdown).unwrap();
+        platform.thread.join().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
 fn gamescope_base_requests_can_only_be_reacquired_by_session_owner() {
     use wdeck_platform::{spawn_with_focus, FocusControl};
     for control in [FocusControl::Shared, FocusControl::SessionOwner] {

@@ -86,6 +86,10 @@ impl WindowInfo {
 
     /// The caller must have verified that this is a registered local game.
     pub fn previewable_with_implicit(&self, allow_implicit_normal: bool) -> bool {
+        self.verified_main_window() && (allow_implicit_normal || self.kind == WindowKind::Normal)
+    }
+
+    fn verified_main_window(&self) -> bool {
         self.pid_verified
             && self.pid != 0
             && self.start_time.is_some()
@@ -94,8 +98,7 @@ impl WindowInfo {
             && !self.override_redirect
             && !self.dialog()
             && self.transient_for.is_none()
-            && (self.kind == WindowKind::Normal
-                || (allow_implicit_normal && self.kind == WindowKind::ImplicitNormal))
+            && matches!(self.kind, WindowKind::Normal | WindowKind::ImplicitNormal)
     }
 
     pub fn ephemeral(&self) -> bool {

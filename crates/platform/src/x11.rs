@@ -73,6 +73,8 @@ struct Property {
 struct Lease {
     original: Option<Property>,
     written: Property,
+    // A missing STEAM_GAME can be filled in for the compositor alone.
+    display_only: bool,
 }
 
 struct Layer {
@@ -194,6 +196,9 @@ impl Display {
     ) -> Option<crate::Activation> {
         let base = actual.base.filter(|&id| id > 1 && id != window)?;
         let app_id = actual.app_id.filter(|&id| id != 0)?;
+        if self.temporary_id(base) == Some(app_id) {
+            return None;
+        }
         // The keyboard may briefly sit on the root while the popup retires.
         // Its absence never satisfies matches_focus or grants input.
         if let Some(keyboard) = actual.keyboard {
@@ -472,7 +477,16 @@ impl Display {
             pid_verified,
             class,
             title,
-            app_id: Self::read_word(app_id).unwrap_or(0),
+            // A temporary compositor ID is not evidence of task ownership.
+            // This also applies to the smaller focus verification snapshot.
+            app_id: if self
+                .temporary_id(window)
+                .is_some_and(|id| Self::optional_cardinal(&app_id) == Some(id))
+            {
+                0
+            } else {
+                Self::read_word(app_id).unwrap_or(0)
+            },
             transient_for: Self::read_word(transient_for).filter(|&parent| parent != 0),
             kind: if implicit_normal {
                 WindowKind::ImplicitNormal
@@ -685,7 +699,28 @@ impl Display {
     }
 
     fn steam_identity(&mut self, window: Window, requested: u32) -> Result<u32, String> {
-        let existing = self.word(window, self.atoms.STEAM_GAME).unwrap_or(0);
+        let atom = self.atoms.STEAM_GAME;
+        let property = self.property(window, atom)?;
+        let existing = property
+            .as_ref()
+            .and_then(|p| p.values.first())
+            .copied()
+            .unwrap_or(0);
+        if requested == 0
+            && property.is_none()
+            && self.focus_control == crate::FocusControl::SessionOwner
+        {
+            return self.borrow_display_id(window);
+        }
+        if requested != 0 && self.temporary_id(window) == Some(existing) {
+            // A process census may have identified the real task since Map.
+            self.with_server_grab(|display| display.write_leased(window, atom, &[requested]))?;
+            self.leases
+                .get_mut(&(window, atom))
+                .expect("temporary ID lease")
+                .display_only = false;
+            return Ok(requested);
+        }
         match (requested, existing) {
             (0, _) => Ok(existing),
             (requested, 0) => {
@@ -696,6 +731,86 @@ impl Display {
             (_, existing) => Err(format!(
                 "window {window} already belongs to Gamescope app {existing}"
             )),
+        }
+    }
+
+    fn temporary_id(&self, window: Window) -> Option<u32> {
+        let lease = self.leases.get(&(window, self.atoms.STEAM_GAME))?;
+        lease.display_only.then(|| lease.written.values[0])
+    }
+
+    fn borrow_display_id(&mut self, window: Window) -> Result<u32, String> {
+        let windows = self.windows.as_deref().unwrap_or_default();
+        let live = self.window_info(window, self.ensure_window(window, true)?)?;
+        let eligible = |w: &WindowInfo| {
+            w.verified_main_window() && w.supports_delete && !w.title.is_empty() && w.app_id == 0
+        };
+        if !eligible(&live)
+            || !windows.iter().any(|w| {
+                w.window == window
+                    && w.pid == live.pid
+                    && w.start_time == live.start_time
+                    && eligible(w)
+            })
+        {
+            return Err(format!("unverified external window {window}"));
+        }
+        // Keep clear of wDeck's roles, managed task IDs and Steam shortcuts.
+        // Reuse the lease table instead of retaining a second ID registry.
+        let used: BTreeSet<_> = windows
+            .iter()
+            .map(|w| w.app_id)
+            .chain(
+                self.leases
+                    .iter()
+                    .filter(|((_, atom), _)| *atom == self.atoms.STEAM_GAME)
+                    .flat_map(|(_, lease)| lease.written.values.iter().copied()),
+            )
+            .collect();
+        let id = (0x4000_0000..0x8000_0000)
+            .find(|id| !used.contains(id))
+            .ok_or("no free display ID")?;
+        let atom = self.atoms.STEAM_GAME;
+        self.with_server_grab(|display| {
+            if display.pid(window) != (live.pid, true) || display.property(window, atom)?.is_some()
+            {
+                return Err("external window identity changed".into());
+            }
+            display.write_leased(window, atom, &[id])?;
+            display
+                .leases
+                .get_mut(&(window, atom))
+                .expect("new display ID lease")
+                .display_only = true;
+            Ok(id)
+        })
+    }
+
+    // X11 has no conditional property write. Serialize only the final X
+    // requests, never the process lookup, inventory scan or focus wait.
+    fn with_server_grab<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.connection
+            .grab_server()
+            .map_err(xerror)?
+            .ignore_error();
+        let result = change(self);
+        self.connection
+            .ungrab_server()
+            .map_err(xerror)?
+            .check()
+            .map_err(xerror)?;
+        result
+    }
+
+    pub(super) fn retire_display_id(&mut self, window: Window) {
+        if self.temporary_id(window).is_some() {
+            let atom = self.atoms.STEAM_GAME;
+            let _ = self.with_server_grab(|display| display.restore_lease(window, atom));
+            // A destroyed client or an outside writer ends our lease too.
+            self.leases.remove(&(window, atom));
         }
     }
 
@@ -1303,6 +1418,7 @@ impl Display {
             .or_insert(Lease {
                 original: current,
                 written,
+                display_only: false,
             });
         Ok(())
     }
@@ -1364,20 +1480,13 @@ impl Drop for Display {
                 };
             }
         }
-        for ((window, atom), lease) in std::mem::take(&mut self.leases) {
-            if self.property(window, atom).ok().flatten().as_ref() != Some(&lease.written) {
-                continue;
-            }
-            if let Some(original) = lease.original {
-                let _ = self.connection.change_property32(
-                    PropMode::REPLACE,
-                    window,
-                    atom,
-                    original.kind,
-                    &original.values,
-                );
+        // Wait for the last restore too. Flushing the final write and
+        // disconnecting can leave the property on a surviving client.
+        for (window, atom) in self.leases.keys().copied().collect::<Vec<_>>() {
+            if atom == self.atoms.STEAM_GAME && self.temporary_id(window).is_some() {
+                self.retire_display_id(window);
             } else {
-                let _ = self.connection.delete_property(window, atom);
+                let _ = self.restore_lease(window, atom);
             }
         }
         let _ = self.connection.flush();

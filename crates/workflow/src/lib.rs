@@ -1668,11 +1668,17 @@ impl Workflow {
             prior.id == old.id && (prior.submitted() || prior.retained_metadata.is_some()),
             "missing confirmed metadata"
         );
-        if old.entry == prior.entry && old.runner == prior.runner {
+        let pick = old.step == Step::Entry
+            || old.entry_needs_review()
+            || old
+                .submission
+                .as_ref()
+                .is_some_and(|s| s.review == Some(Issue::SourceChanged));
+        if !pick && old.entry == prior.entry && old.runner == prior.runner {
             draft.entry.clone_from(&old.entry);
             draft.runner = old.runner;
         }
-        draft.inherit_metadata(prior);
+        draft.inherit_metadata(prior, pick);
         draft.query.clone_from(&draft.name);
         let draft_key = task_key(draft.id);
         save(&tx, &draft_key, &draft)?;
@@ -2441,6 +2447,9 @@ impl Workflow {
                     // It never authorizes publication without a new confirmation.
                     prior.review = Some(Issue::Review);
                     prior.executable = None;
+                }
+                if let Some(retained) = &mut task.retained_metadata {
+                    retained.entry_check = None;
                 }
                 task.select_entry(path, kind);
                 task.check_icon_size();
@@ -3483,7 +3492,10 @@ fn advance_entry(task: &mut Task, prepared: &storage::Prepared) -> Result<(), Is
         } else {
             task.editor.step()
         };
-    } else if task.entry.is_none() && prepared.entries.len() == 1 {
+    } else if task.entry.is_none()
+        && task.retained_entry_check().is_none()
+        && prepared.entries.len() == 1
+    {
         let entry = &prepared.entries[0];
         task.select_entry(entry.path.clone(), Some(entry.kind));
         task.step = task.editor.step();
@@ -3540,7 +3552,9 @@ fn choose_source(
     } else {
         path.file_name().map(PathBuf::from)
     };
-    if let Some(entry) = hinted.filter(|p| task.entry.as_ref() != Some(p)) {
+    if let Some(entry) =
+        hinted.filter(|p| task.retained_entry_check().is_none() && task.entry.as_ref() != Some(p))
+    {
         if let Some(kind) = storage::EntryKind::from_name(&entry) {
             task.select_entry(entry, Some(kind));
         }

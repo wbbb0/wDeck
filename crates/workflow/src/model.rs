@@ -167,10 +167,20 @@ pub(crate) struct PeInspection {
     pub stamp: wdeck_storage::fs::Stamp,
 }
 
-/// Source-independent values from the last confirmation. Keep this snapshot
-/// separate from editable fields, which are scrubbed on every draft save.
+/// A reopened draft retains only the outstanding check, never the old
+/// publication grant. Explicitly picking an entry retires either check.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) enum EntryCheck {
+    Pick,
+    Verify(wdeck_metadata::PeBinding),
+}
+
+/// Values from the last confirmation, separate from editable fields which
+/// are scrubbed on every draft save.
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct RetainedMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_check: Option<EntryCheck>,
     name: String,
     maker: String,
     destination_name: String,
@@ -489,18 +499,30 @@ impl Task {
         }
     }
 
-    pub fn inherit_metadata(&mut self, prior: Self) {
-        self.retained_metadata = prior.retained_metadata.or_else(|| {
-            Some(Box::new(RetainedMetadata {
+    pub fn inherit_metadata(&mut self, prior: Self, pick_entry: bool) {
+        let mut retained = prior.retained_metadata.unwrap_or_else(|| {
+            Box::new(RetainedMetadata {
+                entry_check: prior
+                    .submission
+                    .and_then(|s| s.executable)
+                    .map(EntryCheck::Verify),
                 name: prior.name,
                 maker: prior.maker,
                 destination_name: prior.destination_name,
                 category: prior.category,
                 details: prior.details,
                 art: prior.art,
-            }))
+            })
         });
+        if pick_entry {
+            retained.entry_check = Some(EntryCheck::Pick);
+        }
+        self.retained_metadata = Some(retained);
         self.restore_metadata();
+    }
+
+    pub fn retained_entry_check(&self) -> Option<&EntryCheck> {
+        self.retained_metadata.as_ref()?.entry_check.as_ref()
     }
 
     pub fn restore_metadata(&mut self) {

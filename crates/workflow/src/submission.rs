@@ -332,6 +332,10 @@ impl Workflow {
                 .submission
                 .as_ref()
                 .and_then(|prior| prior.executable.clone())
+                .or_else(|| match task.retained_entry_check() {
+                    Some(model::EntryCheck::Verify(binding)) => Some(binding.clone()),
+                    _ => None,
+                })
                 .or_else(|| task.pe.as_ref().map(|pe| pe.evidence.binding.clone())),
             images: vec![],
             generation: job.generation,

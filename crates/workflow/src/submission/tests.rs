@@ -308,6 +308,67 @@ fn changed_entry_never_selects_the_only_remaining_program_even_after_restart() -
 }
 
 #[test]
+fn reopened_changed_entry_requires_an_explicit_pick_even_for_one_candidate() -> Result<()> {
+    for early in [false, true] {
+        let mut f = Import::new()?;
+        f.submit()?;
+        fs::write(f.job.plan.source.join("one.exe"), b"changed")?;
+        f.complete(f.prepared())?;
+        assert_eq!(f.w.tasks[&f.key].step, Step::Entry);
+        let out = f.field("reopen-plan")?;
+        let [Outcome::Dismiss(_), Outcome::Show(key)] = out.as_slice() else {
+            panic!("expected a new draft");
+        };
+        f.key = key.clone();
+        f.drain()?;
+        f.restart()?;
+        assert!(!f.w.submitted(&f.key));
+        if early {
+            f.field("pick-source")?;
+            f.w.select(
+                &f.db,
+                &f.key,
+                Pick::Source,
+                PickedPath {
+                    path: f.job.plan.source.clone(),
+                    directory: true,
+                    entry_hint: Some("one.exe".into()),
+                },
+            )?;
+            assert!(f.w.tasks[&f.key].entry.is_none());
+        }
+        f.field("start")?;
+        if early {
+            let task = f.w.task(&f.key)?;
+            task.add_early_entries(
+                [storage::EntryCandidate {
+                    path: "one.exe".into(),
+                    kind: storage::EntryKind::WindowsExe,
+                }],
+                1,
+            );
+            assert!(!task.in_editor());
+            f.field("entry-file-0")?;
+        }
+        f.drain()?;
+        f.restart()?;
+        f.w.resume_submissions(&f.db)?;
+        f.drain()?;
+        assert_eq!(f.count()?, 0);
+        if !early {
+            assert_eq!(f.w.tasks[&f.key].step, Step::Entry);
+            assert!(f.w.tasks[&f.key].entry.is_none());
+            f.field("entry-file-0")?;
+        }
+        assert!(f.w.tasks[&f.key].in_editor());
+        f.submit()?;
+        f.drain()?;
+        assert_eq!(f.count()?, 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn reopen_transfers_confirmed_art_without_publication_authority() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     for action in ["keep", "replace", "cancel"] {
@@ -956,11 +1017,13 @@ fn changed_preview_redirects_confirmation_to_entry_selection() -> Result<()> {
 
 #[test]
 fn a_preview_of_different_bytes_requires_review_before_registration() -> Result<()> {
-    for (seen, reconfirm) in [
-        (b"old", false),
-        (b"one", false),
-        (b"old", true),
-        (b"one", true),
+    for (seen, reconfirm, reopen) in [
+        (b"old", false, false),
+        (b"one", false, false),
+        (b"old", true, false),
+        (b"one", true, false),
+        (b"old", true, true),
+        (b"one", true, true),
     ] {
         let mut f = Import::new()?;
         let binding = serde_json::from_value(serde_json::json!({
@@ -983,6 +1046,19 @@ fn a_preview_of_different_bytes_requires_review_before_registration() -> Result<
             assert_eq!(f.w.tasks[&f.key].step, Step::Confirm);
             f.restart()?;
             f.w.resume_submissions(&f.db)?;
+            if reopen {
+                let out = f.field("reopen-plan")?;
+                let [Outcome::Dismiss(_), Outcome::Show(key)] = out.as_slice() else {
+                    panic!("expected a new draft");
+                };
+                f.key = key.clone();
+                f.drain()?;
+                f.restart()?;
+                f.field("start")?;
+                f.drain()?;
+                f.restart()?;
+                assert!(!f.w.submitted(&f.key) && f.w.tasks[&f.key].in_editor());
+            }
             f.submit()?;
         }
         f.drain()?;

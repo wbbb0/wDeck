@@ -303,7 +303,7 @@ impl Task {
     /// Only a fresh selection acknowledges a changed executable. Retrying a
     /// decoder or changing tabs must not implicitly confirm that replacement.
     pub fn entry_needs_review(&self) -> bool {
-        self.icons.review
+        self.icons.review || matches!(self.retained_entry_check(), Some(model::EntryCheck::Pick))
     }
 
     pub(crate) fn clear_icon_frames(&mut self) {

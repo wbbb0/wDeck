@@ -15,6 +15,7 @@ import stat
 import struct
 import subprocess
 import sys
+import time
 
 
 HELPER = "/var/usrlocal/libexec/wdeck-power-session"
@@ -263,6 +264,34 @@ def is_core(client, owner):
         return False
 
 
+@contextmanager
+def fan_grant(owner, board, pid):
+    """Hold a separate, live grant to the original powerd. No polling or CPU dependency."""
+    connection = None
+    if board == "ayn,odin3":
+        try:
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            connection.settimeout(.25)
+            connection.connect(f"\0wdeck-armada-fan-v1-{pid}")
+            peer, uid, _ = struct.unpack("3i", connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            require(peer == pid and uid == 0, "unexpected fan adapter")
+            saved = record()
+            require(saved["owner"] == owner, "fan owner changed")
+            save_record({**saved, "watch": os.getpid()})
+            connection.sendall(b"F1")
+            require(connection.recv(8) == b"F1", "fan adapter unavailable")
+        except (OSError, Refused):
+            if connection is not None:
+                connection.close()
+                connection = None
+    try:
+        yield
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 def current_profile():
     # Same GetStatus as armada-power, without starting its Python client.
     # A timer and a queued request can each need a lookup and a sysfs
@@ -391,25 +420,25 @@ def watch(owner):
                 "Armada power environment changed during reload")
         check_applied(settings, before, status())
         require(not event.poll(0), "owner exited during reload")
-        control = cpu_listener(owner, board)
-        if control is None:
-            notify_ready()
-            event.poll()
-            return
-        listener, cpu = control
-        from cpu import UnconfirmedCpuWrite
-        with listener:
-            daemon = os.pidfd_open(pid)
-            try:
-                event.register(daemon, select.POLLIN)
-                notify_ready()
-                serve_cpu(event, owner, listener, cpu)
-            except UnconfirmedCpuWrite:
-                # Neither the pre-write value nor a delayed return to native
-                # proves that a submitted request has been withdrawn.
-                raise Refused("CPU write unconfirmed; restoring Armada profiles") from None
-            finally:
-                os.close(daemon)
+        daemon = os.pidfd_open(pid)
+        try:
+            event.register(daemon, select.POLLIN)
+            with fan_grant(owner, board, pid):
+                control = cpu_listener(owner, board)
+                if control is None:
+                    notify_ready()
+                    event.poll()
+                    return
+                listener, cpu = control
+                from cpu import UnconfirmedCpuWrite
+                with listener:
+                    notify_ready()
+                    try:
+                        serve_cpu(event, owner, listener, cpu)
+                    except UnconfirmedCpuWrite:
+                        raise Refused("CPU write unconfirmed; restoring Armada profiles") from None
+        finally:
+            os.close(daemon)
 
 
 def restore(owner):
@@ -433,6 +462,11 @@ def restore(owner):
             require(all(after[key] == baseline[key] for key in
                         ("cpu_underclock", "cpu_caps", "gpu_auto_max")),
                     "Armada did not restore the original profile limits")
+    # The controller removes this marker only after hand-back and readback.
+    until = time.monotonic() + 1
+    while (STATE / "fan-active").exists():
+        require(time.monotonic() < until, "fan restoration unconfirmed; recovery pending")
+        time.sleep(.02)
     source.unlink(missing_ok=True)
     (STATE / "lease").unlink()
 

@@ -2,6 +2,11 @@
 
 # Armada clamps all curves on the board to the same running minimum.
 _FAN_MIN_PWM = {"ayn,odin3": 40, "ayaneo,pocketds": 32}
+_ODIN_GUARDS = {
+    "eco": "80:104,84:153,90:204,96:255",
+    "balanced": "77:96,80:112,84:153,90:204,96:255",
+    "performance": "78:112,82:153,86:204,90:255",
+}
 
 # CPU maxima (kHz), automatic GPU ceiling (MHz), end of the idle plateau
 # (°C), then the remaining temperature-to-PWM points.
@@ -9,11 +14,11 @@ _FAN_MIN_PWM = {"ayn,odin3": 40, "ayaneo,pocketds": 32}
 _PROFILES = {
     "ayn,odin3": {
         "eco": ({0: 1785600, 6: 1958400}, 734, 46,
-                "55:48,65:56,74:72,80:104,84:153,90:204,96:255"),
+                "55:48,65:56,74:72," + _ODIN_GUARDS["eco"]),
         "balanced": ({0: 2227200, 6: 2246400}, 900, 43,
-                     "50:48,55:56,65:64,72:80,77:96,80:112,84:153,90:204,96:255"),
+                     "50:48,55:56,65:64,72:80," + _ODIN_GUARDS["balanced"]),
         "performance": ({0: 2400000, 6: 2649600}, 967, 39,
-                        "45:48,52:56,62:72,70:80,74:88,78:112,82:153,86:204,90:255"),
+                        "45:48,52:56,62:72,70:80,74:88," + _ODIN_GUARDS["performance"]),
     },
     "ayaneo,pocketds": {
         "eco": ({0: 1344000, 3: 1785600, 7: 1843200}, 615, 46,
@@ -48,3 +53,20 @@ def for_board(board: str) -> dict[str, dict[str, str]]:
 def cpu_limits(board):
     """All big-cluster limits and signatures come from the measured presets."""
     return {name: caps.copy() for name, (caps, *_) in _PROFILES[board].items()}
+
+
+def fan_capabilities(stop):
+    """Only the Odin adapter publishes editable data. Keep the stock overlay intact."""
+    board = "ayn,odin3"
+    defaults, guards = {}, {}
+    for name, (second, third, last) in {
+            "eco": ([65, 23], [80, 41], 92),
+            "balanced": ([65, 26], [77, 38], 92),
+            "performance": ([62, 29], [78, 45], 88),
+    }.items():
+        first = _PROFILES[board][name][2]
+        defaults[name] = dict(points=[[first, 16], second, third, [last, 100]],
+                              stop=stop, h=3, up=1, down=1)
+        guards[name] = [list(map(int, pair.split(":"))) for pair in _ODIN_GUARDS[name].split(",")]
+    return dict(board=board, stop=stop, min_pwm=_FAN_MIN_PWM[board], quantum=8,
+                max_restart=51, defaults=defaults, guards=guards)

@@ -44,11 +44,62 @@ sudo install -o root -g root -m 0755 platform/armada/power/lease \
 
 移除或更新助手前，先退出 wDeck 并核对临时服务已停止、绑定已移除且恢复记录已清空。此后可删除 `/var/usrlocal/libexec/wdeck-power-session` 和 `/var/usrlocal/libexec/wdeck-armada-power` 中上面安装的三个 Python 文件。
 
+## Odin 3 可选风扇控制
+
+只给已核验的 Odin 3 安装以下扩展。Pocket DS、旧助手或未安装扩展时继续使用上面的静态曲线。普通安装包不包含特权接管动作，旧核心无需连接新接口。不要单独运行第二个风扇服务。
+
+### 安装前核对
+
+1. 在 wDeck 会话外，确认无人使用掌机、供电正常、温度平稳、没有待恢复租约和绑定挂载。记录两个配置文件的摘要、原始单元及所有 drop-in、服务状态、原助手文件和权限，在受信的管理员目录中备份。确保可以现场撤回改动。先完成隔离验证，再安排受控重启。
+2. 核对实际单元为 root、原始 `ExecStart` 仅运行下列脚本、自动重启和 15 秒看门狗有效，原 `--fan-safe` 退出保障保留。若路径、参数、沙箱权限或摘要不同，继续使用原厂服务。不要放宽单元权限。核实内核板名、pwmfan 驱动、唯一正确的 hwmon 来源、`pwm1_enable=3`、量化 8 和上限 255。脚本的原厂摘要为 `aaabfa35b90ac325838c59118e41fb43294f197201cec1477d1429e589e30129`。
+3. 复核上述基础助手和新增文件来自同一审核版本。只从 root 控制的暂存目录安装，勿从可被普通用户编辑的检出目录执行。以下单元片段需使用未占用的文件名。
+
+```sh
+systemctl cat armada-powerd.service
+systemctl show armada-powerd.service -p ExecStart -p ExecStopPost -p MainPID -p User -p WatchdogUSec -p Restart
+sha256sum /usr/libexec/armada/armada-powerd /etc/armada/power-profiles.conf /usr/share/armada/power-profiles.conf
+sha256sum platform/armada/power/{fan-service,fan_adapter.py,fan_hardware.py,fan_policy.py,50-wdeck-fan.conf}
+D=/var/usrlocal/libexec/wdeck-armada-power
+sudo install -o root -g root -m 0644 platform/armada/power/{fan-service,fan_adapter.py,fan_hardware.py,fan_policy.py} "$D/"
+sudo install -D -o root -g root -m 0644 platform/armada/power/50-wdeck-fan.conf /etc/systemd/system/armada-powerd.service.d/50-wdeck-fan.conf
+sudo systemctl daemon-reload
+sudo systemctl restart armada-powerd.service
+systemctl status armada-powerd.service
+```
+
+单元先检查 `/run/wdeck-fan-fallback`，再按摘要加载同版本的 `fan-service`。启动器缺失、损坏或载入异常时直接在同一个 PID 执行原厂程序。修改启动器后需同步更新单元中的 SHA-256。启动器在导入适配代码前独占创建熔断文件，核验 root 管理的代码、机型和实际脚本摘要，仅在匹配时为原厂进程选择控制器子类。参数调用（包括 `--fan-safe`）及版本不符均转原厂程序。正常退出移除熔断文件，适配载入失败、异常退出或控制故障会保留，防止同一启动周期反复尝试。先核验无租约的自动调节、看门狗连续正常、原厂退出保障和原配置摘要，异常立即回退。
+
+### 授权、读回与保护
+
+- 租约服务对照 systemd 主 PID 和 root 对端，一次握手后持有独立连接。电源服务审查 root 对端和当前登记的 watcher，复核监督者 UID、进程和启动时刻，监听 pidfd。仅在此期间为监督者的直属 `wdeck-session` 开放独立抽象套接字 `wdeck-fan-v1-<监督者 PID>`。CPU v1 通道和定时采样保持独立。核心死亡、连接断开、租约撤销或 Reload 时取消自定义，立即重采样、恢复自动输出、核实回读。断开后重连必须重新握手并发完整三档。
+- 按行收发不超过 4096 字节的 UTF-8 JSON，单次一问一答。仅支持 hello、status、apply、preview、renew、cancel。应用绑定能力版本、连接代次和递增序号，三档一起验证。accepted 为接收的配置修订，applied 仅在实际档成功写入或确认保持并核实 PWM 后成立。没有可信测速时只报告 PWM。服务不接受自定义路径、直接写占空比或更改传感器的命令。
+- 真实控制温度沿用最高三个有效温区的整数均值和原厂滤波。独立用未平滑热点与控制温度的较高者检查原高温段，保留充电下限。缺温区、温区身份变化、读取超过 500 ms、读数异常或供电不明时撤试听，立即取 128、现有输出、可用热点与充电保护的最大值。睡眠走原厂分支。升降档分别按每 3 秒 18/36/60 与 3/6/12 PWM 限速，过期不补写。
+- 试听只改目标计算。0 为实时，1–17 为 20–100°C 的 5°C 步进。真实散热需求限制试听下界，模拟与实际回差分开。正常历史仍按原周期演算。试听升降每 300 ms 最多 24 PWM，稳定后只保留失效截止。前台续约失联 1.8 秒或 30 秒无新动作自动撤销，撤销、切实际档、睡眠和故障都会让旧试听代次失效。
+- 已认证且序号有效的旧代次试听或续约只返回当前状态，保留三档配置，不延长新试听。logind 的 `PrepareForSleep` 和原厂独立的 Suspend/Resume 都会使旧试听失效。仅有 logind 通知时，入睡前撤试听、交回自动目标，唤醒后重新采样。CPU/GPU 和原厂独立睡眠分支不变。
+- 受控输出或上报异常时关闭适配通道。核实风扇身份后，安全输出至少取原厂故障值、最后确认值、待确认目标、当前读数、热点和充电下限中的最大值，独立回读成功后交还原厂。读数不可信且节点身份仍可靠时尝试 255。身份或输出无法确认时保留标志并以失败状态退出，交原单元的退出保障及自动重启恢复。现场应核对重启后的原厂主进程、真实输出与日志，不能用自动重启代替恢复确认。
+- 临时标志 `/run/wdeck-armada-power/fan-active` 表示尚未确认归还。恢复未核实会保留租约记录。先查服务日志、温区、供电、实际节点和原厂配置，核对主 PID 和绑定挂载。若断电或原服务故障导致无法核实，先恢复受信服务，现场确认正输出及真实转动并保留故障证据，按原租约恢复流程处理。不要用删除标志或清空记录绕过未确认的恢复。
+
+### 低温停转与撤销
+
+从零起转先给 128，热保护或充电要求更高时立即取高值。自确认非零输出起至少 3 秒保持不低于 128，试听更高目标随后按短斜坡上升。撤销、连续操作、切档、断开重连均不能提前解除保持。保留原厂独立睡眠策略。
+
+默认不允许停转。PWM 40 为非零下限，缺少可靠转速读数，不能由 PWM 回读推断真实复起。仅在管理员已在同机、同内核和同硬件配置下完成独立物理验证后才允许启用。需有外部可核验的转动证据，覆盖多轮冷机和热机、供电变化、三档从零以 PWM 128 起转并持续至少一个原控制周期、降至 40 后稳定运转、睡眠唤醒、断线及异常恢复。不得在运行中的服务旁增设写者、冒险停转或故意升温。条件不满足时保持未启用。
+
+通过上述验收后，在会话外用 root 受信目录创建仅对当前内核有效的确认文件，随后按安装时的条件重启并核验。该文件不随包分发，不复制到其他设备。启用后能力默认开启，已有用户显式覆盖仍按保存值。撤销停转时在会话外移走此文件并重启核验。
+
+```sh
+printf 'odin3-v1 %s 128\n' "$(uname -r)" | sudo install -o root -g root -m 0600 /dev/stdin /var/usrlocal/libexec/wdeck-armada-power/restart-verified
+sudo systemctl restart armada-powerd.service
+```
+
+撤销整个适配时先退出 wDeck 并核对真实自动输出和恢复记录。仅移出本次部署的 `50-wdeck-fan.conf`，再执行 `systemctl daemon-reload` 和受控重启。核对原始单元、原厂可执行文件、看门狗、自动风扇、两个配置摘要和无挂载后，才能移除新增适配文件及确认文件，按需恢复备份助手。若适配崩溃后需重新试用，先在原厂服务运行时排除原因、保留日志并核实旧适配进程已退出，再由管理员移走遗留的启动熔断文件。
+
 ## 验证
 
 ```sh
 python3 -I -B platform/armada/power/test_lease.py
 python3 -I -B platform/armada/power/test_profiles.py
+python3 -I -B platform/armada/power/test_fan.py
 ```
 
-测试覆盖临时风扇下限、三档插值和量化后的顺序、高温点、个人配置保留、CPU/GPU 校验、恢复失败保留记录、拒绝旧所有者和外部挂载、pidfd 退出通知。实机仍需核对三档切换的有效上限、温度下的风扇响应，以及正常退出和监督进程异常退出后的原厂状态。
+测试覆盖临时风扇下限、三档插值和量化后的顺序、高温点、个人配置保留、CPU/GPU 校验、恢复失败保留记录、拒绝旧所有者和外部挂载、pidfd 退出通知。风扇适配测试使用临时节点，真实套接字测试需要 PyGObject 和 GLib，缺少时会显示跳过。实机仍需核对三档切换的有效上限、温度下的风扇响应，以及正常退出和监督进程异常退出后的原厂状态。

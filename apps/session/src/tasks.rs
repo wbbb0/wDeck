@@ -295,6 +295,14 @@ impl Tasks {
             .filter(|w| w.window != parent && w.dialog() && w.transient_for == Some(parent))
             .map(|w| w.window)
     }
+    // Candidate for foreground handoff only. The update guard must still
+    // detect blocking dialogs even when they cannot receive input.
+    pub(super) fn direct_confirmation(&self, task: &str, parent: u32, w: &WindowInfo) -> bool {
+        w.window != parent
+            && w.transient_for == Some(parent)
+            && application(w)
+            && self.candidate(w) == Some(task)
+    }
     pub fn ephemeral(&self, window: &WindowInfo) -> bool {
         window.ephemeral() || self.ephemeral.contains(&WindowIdentity::from(window))
     }

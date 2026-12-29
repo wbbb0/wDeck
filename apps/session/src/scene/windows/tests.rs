@@ -74,6 +74,14 @@ fn snapshot(
     })
 }
 
+fn present(core: &mut Core, scene: Scene) {
+    core.focus.request(scene);
+    core.focus.commands();
+    core.focus.phase = Phase::Verify;
+    let scene = core.focus.commit(core.focus.compositor).unwrap();
+    core.remember_window(&scene.base);
+}
+
 // The actor receives synthetic inventories. Complete only the candidate the
 // session actually requested, using the normal verification/commit boundary.
 fn finish(core: &mut Core, window: u32) -> Result<()> {
@@ -135,6 +143,144 @@ fn automatic_launch_filters_before_ranking_without_changing_manual_selection() {
     assert_eq!(tasks.target("steam", |_| false).unwrap().window, 70);
 }
 
+fn close_menu(core: &mut Core, windows: &[WindowInfo]) -> Result<u64> {
+    let generation = core.focus.compositor;
+    let mut with_menu = windows.to_vec();
+    with_menu.push(WindowInfo {
+        override_redirect: true,
+        kind: WindowKind::Menu,
+        ..window(130)
+    });
+    core.display(X::Windows(with_menu))?;
+    core.display(X::ExternalFocus { window: Some(130) })?;
+    assert!(core.focus_guard.menu_active(core.focus.epoch));
+    snapshot(core, windows, &[], &[130])?;
+    assert_eq!(core.map_generations(), Some(generation..=generation));
+    assert_ne!(core.focus.compositor, generation);
+    Ok(generation)
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_confirmations_and_layer_returns_keep_the_last_real_dialog() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"));
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+    pages::present_actor(&mut core, Role::Home)?;
+    core.managed = true;
+    core.theme.reduced = true;
+    let task = "app:fixture";
+    let parent = window(40);
+    let mut windows = vec![parent.clone()];
+    core.tasks.windows = windows.clone();
+    core.tasks.groups.insert(
+        task.into(),
+        vec![wdeck_launcher::ProcessIdentity {
+            pid: parent.pid,
+            start_ticks: parent.start_time.unwrap(),
+        }],
+    );
+    let base = core.tasks.target(task, |_| false).unwrap();
+    present(&mut core, Scene { base, layer: None });
+    let close = |core: &mut Core| {
+        core.send_close(
+            crate::library::CloseRequest::Window {
+                task: task.into(),
+                window: parent.window,
+                pid: parent.pid,
+                start_time: parent.start_time.unwrap(),
+            },
+            true,
+        )
+    };
+    let dialog = |xid| WindowInfo {
+        kind: WindowKind::Dialog,
+        transient_for: Some(parent.window),
+        ..window(xid)
+    };
+    close(&mut core)?;
+    windows.extend([
+        WindowInfo {
+            kind: WindowKind::Other,
+            modal: true,
+            ..dialog(119)
+        },
+        WindowInfo {
+            override_redirect: true,
+            ..dialog(118)
+        },
+        WindowInfo {
+            transient_for: Some(999),
+            ..dialog(117)
+        },
+    ]);
+    snapshot(&mut core, &windows, &[119, 118, 117], &[])?;
+    assert!(core.focus.target.is_none());
+    assert!(core.activity.closing(task));
+    windows.extend([dialog(90), dialog(70)]);
+    let epoch = core.focus.epoch;
+    snapshot(&mut core, &windows, &[90, 70], &[])?;
+    assert_eq!(core.focus.epoch, epoch + 1);
+    finish(&mut core, 70)?;
+    assert!(!core.activity.closing(task));
+    assert_eq!(core.focus.closing, None);
+    windows.retain(|w| w.window < 100);
+    snapshot(&mut core, &windows, &[], &[117, 118, 119])?;
+    assert_eq!(core.tasks.target(task, |_| false).unwrap().window, 90);
+
+    // Both a menu and a sidebar must reveal the same dialog even though
+    // ordinary task selection would pick the older, larger XID.
+    close_menu(&mut core, &windows)?;
+    core.display(X::Windows(windows.clone()))?;
+    finish(&mut core, 70)?;
+    let base = core.focus.base().unwrap().clone();
+    present(
+        &mut core,
+        Scene {
+            base,
+            layer: Some(Layer::new(Role::Shell, 999, false)),
+        },
+    );
+    core.return_from_layer()?;
+    finish(&mut core, 70)?;
+
+    // There was no new compositor command between menu suspension and
+    // recovery. A second batch from the original source is still current.
+    let generation = close_menu(&mut core, &windows)?;
+    windows.push(dialog(50));
+    core.display(X::WindowChanges {
+        changes: WindowChanges {
+            generation,
+            mapped: vec![50],
+            ..Default::default()
+        },
+        windows: windows.clone(),
+        request: None,
+    })?;
+    finish(&mut core, 50)?;
+    for (removed, next) in [(50, 70), (70, 90), (90, 40)] {
+        windows.retain(|w| w.window != removed);
+        snapshot(&mut core, &windows, &[], &[removed])?;
+        finish(&mut core, next)?;
+    }
+
+    // A scan without map order may identify one direct prompt, never pick
+    // between two candidates by window number.
+    close(&mut core)?;
+    windows.extend([dialog(90), dialog(70)]);
+    core.display(X::Windows(windows.clone()))?;
+    assert!(core.focus.target.is_none());
+    windows.retain(|w| w.window != 90);
+    core.display(X::Windows(windows.clone()))?;
+    finish(&mut core, 70)?;
+    windows.retain(|w| w.window != 70);
+    snapshot(&mut core, &windows, &[], &[70])?;
+    finish(&mut core, 40)?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
 fn frame_actor_windows_merge_explicit_activations_with_maps_before_revoking_focus() -> Result<()> {
@@ -166,15 +312,9 @@ fn frame_actor_windows_merge_explicit_activations_with_maps_before_revoking_focu
         (1, true, true, 31, 30),
     ] {
         core.focus_guard.windows = Visits::default();
-        core.focus.epoch += 1;
-        core.focus.compositor += 2;
-        core.focus.phase = Phase::Idle;
-        core.focus.confirmed = true;
-        core.focus.target = None;
         core.tasks.windows = vec![main.clone(), settings.clone()];
         let base = core.tasks.mapped_target(&main, |_| false).unwrap();
-        core.remember_window(&base);
-        core.focus.current = Some(Scene { base, layer: None });
+        present(&mut core, Scene { base, layer: None });
         let mut windows = core.tasks.windows.clone();
         windows.push(if late {
             WindowInfo {
@@ -230,9 +370,14 @@ fn frame_actor_windows_return_in_map_order_across_tasks_and_overlapping_handoffs
         window(100),
     ];
     core.managed = true;
-    core.focus.compositor = 2;
     core.display(X::Windows(windows.clone()))?;
-    core.remember_window(&home);
+    present(
+        &mut core,
+        Scene {
+            base: home.clone(),
+            layer: None,
+        },
+    );
     assert!(
         core.focus.target.is_none(),
         "do not focus initial inventory"
@@ -374,10 +519,21 @@ fn frame_actor_windows_return_in_map_order_across_tasks_and_overlapping_handoffs
     // or a layer change is not a new map.
     windows.push(window(90));
     snapshot(&mut core, &windows, &[90], &[])?;
+    let previous = core.focus.compositor;
     core.go("home")?;
     windows.push(window(91));
     snapshot(&mut core, &windows, &[91], &[])?;
     finish(&mut core, home.window)?;
+    core.display(X::WindowChanges {
+        changes: WindowChanges {
+            generation: previous,
+            mapped: vec![91],
+            ..Default::default()
+        },
+        windows: windows.clone(),
+        request: None,
+    })?;
+    assert!(core.focus.target.is_none());
     core.display(X::Windows(windows.clone()))?;
     assert!(core.focus.target.is_none());
     core.focus.current.as_mut().unwrap().layer = Some(Layer::keyboard(123));

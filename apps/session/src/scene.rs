@@ -44,10 +44,13 @@ struct NativeMenu {
 }
 struct Recovery {
     epoch: u64,
+    // Suspending input retires acknowledgements without sending a new X
+    // command. Keep the actual source, including a suspended menu's source.
+    source: u64,
     scene: Scene,
     // The X actor can report a sibling activation after the output worker
     // has already retired focus. Only the first recovery scan may use it.
-    activation: Option<(u64, tasks::WindowIdentity)>,
+    activation: Option<tasks::WindowIdentity>,
     attempts: u8,
     scans: u8,
     menu: Option<tasks::WindowIdentity>,
@@ -186,6 +189,18 @@ impl FocusGuard {
     pub(super) fn menu_active(&self, epoch: u64) -> bool {
         self.menu.as_ref().is_some_and(|m| m.epoch == epoch)
     }
+    fn suspended_source(&self, epoch: u64) -> Option<u64> {
+        self.menu
+            .as_ref()
+            .filter(|m| m.epoch == epoch)
+            .map(|m| m.source)
+            .or_else(|| {
+                self.recovery
+                    .as_ref()
+                    .filter(|r| r.epoch == epoch && r.scans == 0)
+                    .map(|r| r.source)
+            })
+    }
     pub(super) fn cancel(&mut self) {
         self.menu = None;
         self.recovery = None;
@@ -293,8 +308,8 @@ fn requested_sibling(
         let recovery = guard.recovery.as_ref()?;
         if recovery.epoch != focus.epoch
             || focus.current.as_ref() != Some(&recovery.scene)
-            || recovery.activation
-                != Some((request.generation, tasks::WindowIdentity::from(parent)))
+            || recovery.source != request.generation
+            || recovery.activation != Some(tasks::WindowIdentity::from(parent))
             || child.dialog()
         {
             return None;
@@ -523,8 +538,7 @@ impl Core {
                 .window_for(role)
                 .map(|w| Target::ui(role, w, task.clone())),
             Some(_) => None,
-            None if task.starts_with("window:") => self.tasks.target(task, |w| self.ui.owns(w)),
-            None => self.tasks.launch_target(task),
+            None => self.resume_window(&recovery.scene),
         }
         .filter(|base| self.focus.closing != Some(base.window));
         recovery.scans += 1;
@@ -663,7 +677,7 @@ impl Core {
     fn recover_from(
         &mut self,
         scene: Scene,
-        activation: Option<(u64, tasks::WindowIdentity)>,
+        activation: Option<tasks::WindowIdentity>,
     ) -> Result<()> {
         self.cancel_launch_intent();
         self.cancel_frame();
@@ -702,6 +716,10 @@ impl Core {
             .as_ref()
             .map(|m| m.identity)
             .or_else(|| self.focus_guard.recovery.as_ref().and_then(|r| r.menu));
+        let source = self
+            .focus_guard
+            .suspended_source(self.focus.epoch)
+            .unwrap_or(self.focus.compositor);
         self.focus_guard.cancel();
         self.exchange_focus_to(None)?;
         self.stop_layout_observation()?;
@@ -712,6 +730,7 @@ impl Core {
         self.focus.since = None;
         self.focus_guard.recovery = Some(Recovery {
             epoch: self.focus.epoch,
+            source,
             scene,
             activation,
             attempts,
@@ -1287,17 +1306,6 @@ impl Core {
                 if let Some(scene) = self.focus.scene_to_validate().cloned() {
                     if !owns_scene(&self.ui, &self.tasks, &scene, &self.tasks.windows) {
                         self.recover_scene(scene)?;
-                    } else if self.focus.phase == Phase::Idle
-                        && scene.layer.as_ref().is_none_or(Layer::passthrough)
-                        && scene.base.role.is_none()
-                        && self.focus.closing == Some(scene.base.window)
-                        && self
-                            .tasks
-                            .close_dialog(&scene.base.task, scene.base.window)
-                            .is_some()
-                    {
-                        self.focus.closing = None;
-                        self.go(&scene.base.task)?;
                     }
                 }
                 self.cards();
@@ -1801,7 +1809,7 @@ impl Core {
                                 .windows
                                 .iter()
                                 .find(|w| w.window == scene.base.window)
-                                .map(|w| (self.focus.compositor, tasks::WindowIdentity::from(w)))
+                                .map(tasks::WindowIdentity::from)
                         } else {
                             None
                         };
@@ -2737,6 +2745,15 @@ mod tests {
         let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
         pages::present_actor(&mut core, Role::Home)?;
         core.managed = true;
+        let home = core.focus.base().unwrap().clone();
+        let process = core.ui.fixture_window(Role::Home, home.window);
+        let home_window = WindowInfo {
+            window: home.window,
+            app_id: home.app_id,
+            pid: process.pid,
+            start_time: Some(process.start_ticks),
+            ..tasks::tests::window()
+        };
         let task = "app:fixture";
         let mut parent = tasks::tests::window();
         parent.app_id = 42;
@@ -2750,7 +2767,7 @@ mod tests {
         };
         for case in ["current", "gone", "old", "reused", "late", "seat"] {
             core.tasks.groups.insert(task.into(), vec![owner]);
-            core.tasks.windows = vec![parent.clone(), child.clone()];
+            core.tasks.windows = vec![parent.clone(), child.clone(), home_window.clone()];
             core.tasks.select(task, parent.window);
             core.focus_guard.cancel();
             core.focus.epoch += 1;
@@ -2758,10 +2775,10 @@ mod tests {
             core.focus.phase = Phase::Idle;
             core.focus.confirmed = true;
             core.focus.target = None;
-            core.focus.current = Some(Scene {
-                base: core.tasks.target(task, |_| false).unwrap(),
-                layer: None,
-            });
+            let base = core.tasks.target(task, |_| false).unwrap();
+            core.remember_window(&home);
+            core.remember_window(&base);
+            core.focus.current = Some(Scene { base, layer: None });
             let mut request = platform::Activation {
                 generation: core.focus.compositor,
                 base: parent.window,
@@ -2783,7 +2800,7 @@ mod tests {
                 "old" => request.generation -= 1,
                 "reused" => {
                     core.tasks.groups.get_mut(task).unwrap()[0].start_ticks += 1;
-                    for w in &mut core.tasks.windows {
+                    for w in &mut core.tasks.windows[..2] {
                         w.start_time = Some(owner.start_ticks + 1);
                     }
                 }
@@ -2798,10 +2815,11 @@ mod tests {
                 request,
                 windows: core.tasks.windows.clone(),
             })?;
-            let expected = if case == "current" {
-                child.window
-            } else {
-                parent.window
+            let expected = match case {
+                "current" => child.window,
+                // Neither of the original identities survived the census.
+                "reused" => home.window,
+                _ => parent.window,
             };
             assert_eq!(
                 core.focus.target.as_ref().unwrap().base.window,

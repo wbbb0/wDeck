@@ -696,6 +696,16 @@ impl Core {
         if let Some(next) = self.keyboard_return_scene(destination) {
             return self.request_focus(next);
         }
+        if let Some(scene) = self.focus.current.as_ref().filter(|scene| {
+            scene.sidebar_host().is_some()
+                && scene.base.role.is_none()
+                && scene.base.task == destination
+        }) {
+            let Some(base) = self.resume_window(scene) else {
+                return self.go("home");
+            };
+            return self.request_focus(focus::Scene { base, layer: None });
+        }
         self.go(destination)
     }
     pub(super) fn finish_motion(&mut self) -> Result<()> {

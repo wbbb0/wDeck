@@ -345,11 +345,15 @@ impl Focus {
     pub fn accepts_press(&self, at: Instant) -> bool {
         self.input_started.is_some_and(|start| at >= start)
     }
+    /// Passive layers advance the compositor without changing the input owner.
+    pub(super) fn compositor_generations(&self) -> Option<std::ops::RangeInclusive<u64>> {
+        self.first_compositor.map(|first| first..=self.compositor)
+    }
     pub fn accepts_shortcut(&self, source: u64, at: Instant) -> bool {
         self.accepts_press(at)
             && self
-                .first_compositor
-                .is_some_and(|first| (first..=self.compositor).contains(&source))
+                .compositor_generations()
+                .is_some_and(|generations| generations.contains(&source))
     }
 
     pub fn request(&mut self, target: Scene) -> u64 {

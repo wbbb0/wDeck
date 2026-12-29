@@ -28,6 +28,7 @@ pub(crate) enum Work {
     Create(ImportPlan, Option<storage::SourceKind>),
     Prepare(Job, Vec<Arc<SessionPassword>>),
     Recheck(Box<Job>, Box<Prepared>, u8),
+    Promote(Box<crate::submission::Promotion>),
     Verify(Job),
     SuggestFolder(Job, String),
     Replace(Job, Box<storage::Replacement>),
@@ -102,6 +103,12 @@ pub(crate) enum Completion {
     Cleanup(Box<Job>, Result<()>),
     Metadata(u64, Result<Metadata>),
     Submission(u64, Result<Box<crate::submission::Saved>>),
+    DiscardedArt(uuid::Uuid),
+    Promoted(
+        u64,
+        Option<u64>,
+        Result<(wdeck_protocol::Artwork, Vec<Stamp>)>,
+    ),
 }
 
 pub(crate) enum Action {
@@ -455,6 +462,7 @@ pub(crate) fn dispatch(
                     .ok()
                     .flatten(),
             ),
+            Work::Promote(batch) => batch.run(&cancel),
             Work::Verify(job) => {
                 let result = job
                     .check_roots(&protected, &cancel, download.is_some())

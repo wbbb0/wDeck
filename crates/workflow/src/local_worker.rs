@@ -16,7 +16,7 @@ use wdeck_metadata::{
 use wdeck_proxy::Route;
 use wdeck_storage::fs::{remove_child, Dir};
 mod draft;
-pub(crate) use draft::{DraftCache, PreviewFile};
+pub(crate) use draft::{promote, reap, stage_id, DraftCache, PreviewFile};
 
 const IMAGE_INPUT_MAX: u64 = 24 * 1024 * 1024;
 use wdeck_metadata::PE_INPUT_MAX;

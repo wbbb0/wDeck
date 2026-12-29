@@ -5,7 +5,13 @@ use wdeck_storage::{
     LocationState, OperationIntent, OperationKind, OperationOutcome, OperationReport,
 };
 
+struct MakerReview {
+    credits: Vec<wdeck_protocol::Maker>,
+    accepted: bool,
+}
+
 pub(super) struct OperationView {
+    makers: Option<MakerReview>,
     pub intent: OperationIntent,
     report: Option<OperationReport>,
     issue: Option<Issue>,
@@ -124,6 +130,24 @@ impl OperationView {
         } else {
             if self.working.is_none() {
                 page.push(Field::new("operation-check", "重新核对").action());
+                if let Some(review) = &self.makers {
+                    page.note="文件已就位，制作组关联有变化。确认下列关联后再核对文件并登记，不会再次移动文件。".into();
+                    for (index, maker) in review.credits.iter().enumerate() {
+                        let binding = if maker.id.is_empty() {
+                            "新建制作组"
+                        } else {
+                            &maker.id
+                        };
+                        page.push(
+                            Field::new(format!("current-maker-{index}"), &maker.name)
+                                .value(binding)
+                                .readonly(),
+                        );
+                    }
+                    page.push(
+                        Field::new("operation-accept-makers", "确认制作组关联并登记").action(),
+                    );
+                }
                 if self.can_restore() {
                     page.push(Field::new("operation-review-restore", "还原回收的原件…").action());
                 }
@@ -187,6 +211,7 @@ impl Workflow {
             key.clone(),
             OperationView {
                 intent,
+                makers: None,
                 report: None,
                 issue: None,
                 working: Some(working),
@@ -221,7 +246,10 @@ impl Workflow {
             "operation-review-restore" if view.can_restore() => view.confirm = true,
             "operation-prev" => view.page = view.page.saturating_sub(1),
             "operation-next" => view.page += 1,
-            "operation-check" if view.working.is_none() => {
+            "operation-check" | "operation-accept-makers" if view.working.is_none() => {
+                if let Some(review) = &mut view.makers {
+                    review.accepted = field == "operation-accept-makers";
+                }
                 view.working = Some("正在核对文件位置");
                 let work = Work::Inspect(view.intent.clone());
                 if let Some(task) = self.tasks.get_mut(key) {
@@ -246,6 +274,7 @@ impl Workflow {
             view.revision = self.token;
             view.current_protection = false;
             view.confirm = false;
+            view.makers = None;
         }
     }
 
@@ -385,6 +414,7 @@ impl Workflow {
         view.issue = report.issue();
         view.report = Some(report.clone());
         view.working = None;
+        let accepted = view.makers.take().filter(|r| r.accepted);
         view.current_protection = !stale;
         view.confirm = false;
         view.page = 0;
@@ -396,6 +426,7 @@ impl Workflow {
             ]);
         }
         let task = self.tasks.get(key).cloned();
+        let mut review = None;
         let result = storage::finish_operation(db, &report, |tx, published| {
             let task = task
                 .as_ref()
@@ -410,10 +441,20 @@ impl Workflow {
             );
             self.check_reservation(key, &job.plan)?;
             if let Some(approval) = &task.submission {
-                ensure!(
-                    task.approved_selection() && approval.matches_makers(tx, task)?,
-                    "已确认的资料或制作组关联已变化"
-                );
+                ensure!(task.approved_selection(), "已确认的资料已变化");
+                if accepted.is_some() || !approval.matches_makers(tx, task)? {
+                    let credits = makers::resolved_credits(tx, &task.maker, &task.details)?;
+                    if accepted
+                        .as_ref()
+                        .is_none_or(|grant| grant.credits != credits)
+                    {
+                        review = Some(MakerReview {
+                            credits,
+                            accepted: false,
+                        });
+                        anyhow::bail!("制作组关联已变化");
+                    }
+                }
             }
             register(
                 tx,
@@ -428,6 +469,15 @@ impl Workflow {
                 None,
                 "需要核对原位置与处理结果",
             )),
+            Err(_) if review.is_some() => {
+                let view = self.operations.get_mut(key).unwrap();
+                view.makers = review;
+                view.issue = None;
+                Ok(vec![self.operation_notice(
+                    key,
+                    "文件已就位，请核对制作组关联后登记",
+                )])
+            }
             Err(error) => {
                 let issue = storage::issue(&error);
                 self.operations.get_mut(key).unwrap().issue = Some(issue);

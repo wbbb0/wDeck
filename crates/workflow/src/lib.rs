@@ -108,7 +108,7 @@ pub struct Workflow {
     pending: VecDeque<(String, Work)>,
     active: Option<Active>,
     metadata_workers: BTreeMap<String, u64>,
-    saving: BTreeMap<String, u64>,
+    saving: BTreeMap<String, (u64, Option<Uuid>)>,
     inspection: Option<u64>,
     foreground_import: Option<String>,
     discovery: discovery::Discovery,
@@ -163,6 +163,7 @@ impl Workflow {
             "CREATE TABLE IF NOT EXISTS workflow_tasks(
             task_key TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS workflow_art_stages(id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL);
         CREATE VIEW IF NOT EXISTS network_transfers AS
         SELECT task_key, json_extract(data,'$.id') AS job_id,
           json_extract(data,'$.remote.location.key') AS connection_id,
@@ -310,6 +311,7 @@ impl Workflow {
                 result.request_discovery(&key);
             }
         }
+        result.reap_interrupted_stages(db)?;
         result.dispatch();
         result.inspect_next();
         Ok(result)
@@ -1190,6 +1192,14 @@ impl Workflow {
     {
         let WorkerEvent { key, completion } = event;
         let completion = match completion {
+            Completion::DiscardedArt(id) => {
+                // A crash before cleanup leaves the claim for the next open.
+                let _ = db.execute(
+                    "DELETE FROM workflow_art_stages WHERE id=?",
+                    [id.to_string()],
+                );
+                return Ok(vec![]);
+            }
             Completion::RemotePlan(token, generation, digest) => {
                 if self.network.active.as_ref().is_some_and(|active| {
                     active.live(&key, self.protection_epoch) && active.cancel.same_work(&token)
@@ -1504,11 +1514,15 @@ impl Workflow {
     }
 
     fn erase(&mut self, db: &Connection, key: &str) -> Result<()> {
+        let previous = self.previous_art(db, key);
         db.execute("DELETE FROM workflow_tasks WHERE task_key = ?1", [key])?;
         self.stop_discovery(key);
         self.cancel_icon(key);
         if let Some(task) = self.tasks.remove(key) {
             self.approved_moves.remove(&task.id);
+        }
+        if let Some(art) = previous {
+            self.release_art(db, &art);
         }
         self.network.credentials.remove(key);
         self.previews.invalidate(key);
@@ -2103,7 +2117,7 @@ impl Workflow {
             } else {
                 self.active = active
             }
-            let download = if matches!(work, Work::Recheck(..)) {
+            let download = if matches!(work, Work::Recheck(..) | Work::Promote(_)) {
                 None
             } else {
                 self.download(&key)
@@ -2856,6 +2870,9 @@ impl Workflow {
             };
         }
         match completion {
+            Completion::Promoted(revision, epoch, result) => {
+                self.art_promoted(db, key, revision, epoch, result)
+            }
             Completion::Create(plan, result) => self.finish_creation(db, key, &plan, result),
             Completion::Prepare(job, _, result) => {
                 let mut next = task.clone();

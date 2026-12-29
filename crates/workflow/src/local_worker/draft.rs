@@ -11,6 +11,9 @@ use std::sync::{
     Arc, Mutex, Once, Weak,
 };
 
+mod stage;
+pub(crate) use stage::{promote, reap, stage_id};
+
 const MAX_PAIRS: usize = 64;
 const DRAFT_BYTES: u64 = 96 * 1024 * 1024;
 const POOL_BYTES: u64 = 256 * 1024 * 1024;
@@ -182,6 +185,15 @@ impl DraftCache {
     /// Materialize only the exact pairs requested by an approved edit. Files
     /// are copied from pinned directory handles, verified, and never replaced.
     pub(crate) fn publish(&self, cache: &Path, selected: &[String]) -> Result<Vec<String>> {
+        self.publish_into(cache, selected, None)
+    }
+
+    fn publish_into(
+        &self,
+        cache: &Path,
+        selected: &[String],
+        mut batch: Option<(&Dir, &mut stage::Receipt)>,
+    ) -> Result<Vec<String>> {
         let authorized = self
             .folder
             .pairs
@@ -217,7 +229,10 @@ impl DraftCache {
             );
         }
         if !pairs.is_empty() {
-            let target = Dir::open(cache)?;
+            let target = match &batch {
+                Some((dir, _)) => dir.clone_handle()?,
+                None => Dir::open(cache)?,
+            };
             target.check_private()?;
             // Serialize publishers, never the UI or decoders. A failed batch
             // may retract its own new files without racing a second draft
@@ -228,7 +243,15 @@ impl DraftCache {
                 for asset in pairs.values().flat_map(|pair| pair.iter()) {
                     if let Some(file) = asset.publish(&self.folder.directory, &target)? {
                         created.push((&asset.name, file));
+                        if let Some((_, receipt)) = &mut batch {
+                            receipt.add(asset, &created.last().unwrap().1)?;
+                        }
+                    } else {
+                        ensure!(batch.is_none(), "unexpected existing staged image");
                     }
+                }
+                if let Some((_, receipt)) = batch {
+                    receipt.save(&target)?;
                 }
                 target.sync()?;
                 Ok(())

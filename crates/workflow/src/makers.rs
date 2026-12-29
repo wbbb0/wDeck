@@ -170,18 +170,30 @@ impl super::Workflow {
                         || self.operations.contains_key(*k)
                         || t.relocation.as_ref().is_some_and(|g| g.managed.is_some()))
             })
-            .flat_map(|(_, t)| &t.details.makers);
+            .flat_map(|(_, t)| credits(&t.maker, &t.details))
+            .collect::<Vec<_>>();
         let mut checked = Vec::new();
-        for entry in &self.tasks[key].details.makers {
-            let current = match canonicalize(db, entry.clone()) {
+        let task = &self.tasks[key];
+        for entry in credits(&task.maker, &task.details) {
+            if entry.name.trim().is_empty() {
+                continue;
+            }
+            let current = match canonicalize(db, entry) {
                 Ok(maker) => maker,
                 Err(error) if error.is::<rusqlite::Error>() || error.is::<serde_json::Error>() => {
                     return Err(error)
                 }
                 Err(_) => return Ok(false),
             };
-            if pending.clone().any(|other| conflicts(&current, other))
-                || checked.iter().any(|other| conflicts(&current, other))
+            // save() also resolves a plain developer string by exact name.
+            // While that spelling is reserved, another write could add the
+            // first match or make an existing single match ambiguous.
+            if pending.iter().any(|other| {
+                conflicts(&current, other)
+                    || (other.id.is_empty()
+                        && other.sources.is_empty()
+                        && name_key(&current.name) == name_key(&other.name))
+            }) || checked.iter().any(|other| conflicts(&current, other))
             {
                 return Ok(false);
             }
@@ -198,10 +210,21 @@ pub(super) fn bindings(
     developer: &str,
     details: &GameDetails,
 ) -> Result<Vec<String>> {
+    Ok(resolved_credits(db, developer, details)?
+        .into_iter()
+        .map(|maker| maker.id)
+        .collect())
+}
+
+pub(super) fn resolved_credits(
+    db: &Connection,
+    developer: &str,
+    details: &GameDetails,
+) -> Result<Vec<Maker>> {
     credits(developer, details)
         .into_iter()
         .filter(|m| !m.name.trim().is_empty())
-        .map(|m| Ok(canonicalize(db, m)?.id))
+        .map(|m| canonicalize(db, m))
         .collect()
 }
 
@@ -345,6 +368,8 @@ mod tests {
         let mut y = maker("B", "VNDB", "p10");
         x.id = Uuid::new_v4().to_string();
         y.id = Uuid::new_v4().to_string();
+        a.maker = x.name.clone();
+        b.maker = y.name.clone();
         a.details.makers = vec![x.clone()];
         b.details.makers = vec![y.clone()];
         a.step = Step::Publishing;

@@ -345,9 +345,8 @@ fn filesystem_key(file: &File, mount: &Mount) -> io::Result<String> {
     if mount.filesystem == "btrfs" {
         // Btrfs statfs incorporates the subvolume ID. Use the superblock ID
         // so separately mounted subvolumes share one set of capacity figures.
-        if let Ok(id) = btrfs_id(file) {
-            let hex: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
-            return Ok(format!("btrfs:{hex}"));
+        if let Ok(id) = crate::fs::filesystem_uuid(file) {
+            return Ok(format!("btrfs:{}", id.simple()));
         }
         if let Some(source) = &mount.block_source {
             use std::os::unix::fs::FileTypeExt;
@@ -364,22 +363,6 @@ fn filesystem_key(file: &File, mount: &Mount) -> io::Result<String> {
         "{}:{}:{}",
         mount.filesystem, mount.device.0, mount.device.1
     ))
-}
-
-fn btrfs_id(file: &File) -> io::Result<[u8; 16]> {
-    // BTRFS_IOC_FS_INFO is _IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)
-    // on supported Linux targets. The 1 KiB ABI begins with two u64 fields
-    // followed by the filesystem UUID. Use a descriptor to the verified inode.
-    const FS_INFO: libc::c_ulong = 0x8400_941f;
-    let opened = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-    let mut info = [0_u64; 128];
-    if unsafe { libc::ioctl(opened.as_raw_fd(), FS_INFO, info.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut id = [0_u8; 16];
-    id[..8].copy_from_slice(&info[2].to_ne_bytes());
-    id[8..].copy_from_slice(&info[3].to_ne_bytes());
-    Ok(id)
 }
 
 fn capacity(file: &File, key: String, label: &str) -> io::Result<Volume> {

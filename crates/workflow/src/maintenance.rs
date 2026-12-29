@@ -46,12 +46,14 @@ impl Workflow {
                 "仅登记了单个文件，不能移动它所在的整个目录。",
             )]);
         }
+        let current = storage::current_directory_proof(db, game.id)?;
         ensure!(
             original.state == JobState::Published
-                && original
-                    .published
-                    .as_ref()
-                    .is_some_and(|p| Some(&p.origin) == game.origin.as_ref()),
+                && original.published.as_ref().is_some_and(|p| match current {
+                    Some((position, ref proof)) =>
+                        position <= game.position_version && Some(proof) == game.origin.as_ref(),
+                    None => Some(&p.origin) == game.origin.as_ref(),
+                }),
             "登记记录与当前目录身份不一致"
         );
         let mut task = Task::new(self.root.clone());

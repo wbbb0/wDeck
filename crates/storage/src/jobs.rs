@@ -23,6 +23,11 @@ pub fn install_schema(db: &Connection) -> Result<()> {
             published       TEXT,
             issue           TEXT,
             target_root     TEXT
+        );
+        CREATE TABLE IF NOT EXISTS current_directory_proofs (
+            installation TEXT PRIMARY KEY NOT NULL,
+            position INTEGER NOT NULL,
+            data TEXT NOT NULL
         );",
     )?;
     let mut columns = db.prepare("PRAGMA table_info(storage_jobs)")?;
@@ -251,6 +256,25 @@ pub fn load(db: &Connection, id: JobId) -> Result<Option<Job>> {
         [id.to_string()],
         job_row,
     ).optional()?)
+}
+
+/// A later verified location supersedes the original publication. Keep
+/// historical jobs immutable, including the scope of file-only imports.
+pub fn current_directory_proof(db: &Connection, id: Uuid) -> Result<Option<(u64, RootIdentity)>> {
+    Ok(db
+        .query_row(
+            "SELECT position,data FROM current_directory_proofs WHERE installation=?1",
+            [id.to_string()],
+            |row| {
+                let position: i64 = row.get(0)?;
+                Ok((
+                    u64::try_from(position)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, position))?,
+                    decode(1, &row.get::<_, String>(1)?)?,
+                ))
+            },
+        )
+        .optional()?)
 }
 
 /// Read registration scope without deserializing a large prepared manifest on

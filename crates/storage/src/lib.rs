@@ -27,8 +27,8 @@ mod work;
 pub use jobs::{
     abandon_unmoved, begin_attempt, bind_source_kind, check_abandon_unmoved, check_legacy_recovery,
     create, create_idempotent, create_move_idempotent, create_prepared_idempotent,
-    directory_registration, finish_abandon_unmoved, finish_cleanup, finish_legacy_recovery,
-    finish_recovery, install_schema, list, load, prepare_job_creation,
+    current_directory_proof, directory_registration, finish_abandon_unmoved, finish_cleanup,
+    finish_legacy_recovery, finish_recovery, install_schema, list, load, prepare_job_creation,
     prepare_job_creation_with_source_kind, publish, publish_verified, recheck_move, record_failure,
     record_prepared, recover, request_cancel, set_destination, AbandonProof, LegacyRecovery,
     PreparedJobCreation, Recovery, RecoveryCheck,

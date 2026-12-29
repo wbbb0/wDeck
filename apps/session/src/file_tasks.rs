@@ -32,12 +32,7 @@ pub(super) fn install_schema(db: &rusqlite::Connection) -> Result<()> {
             data TEXT NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS active_library_transfer
-            ON library_transfers(installation) WHERE settled=0;
-        CREATE TABLE IF NOT EXISTS current_directory_proofs (
-            installation TEXT PRIMARY KEY NOT NULL,
-            position INTEGER NOT NULL,
-            data TEXT NOT NULL
-        );",
+            ON library_transfers(installation) WHERE settled=0;",
     )?;
     Ok(())
 }

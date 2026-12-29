@@ -1242,6 +1242,8 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("{}", run::reason(e)));
         }
         Some("--check-runtime") => return catalog::check_runtime(),
+        Some("--check-btrfs-origins") => return db::origins::run(false),
+        Some("--repair-btrfs-origins") => return db::origins::run(true),
         _ => {}
     }
     let managed = enabled("WDECK_MANAGED");

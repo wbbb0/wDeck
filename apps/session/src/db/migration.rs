@@ -16,7 +16,7 @@ pub(super) const VERSION: i64 = 8;
 fn version(db: &Connection) -> Result<i64> {
     Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
-fn check_schema(db: &Connection) -> Result<i64> {
+pub(super) fn check_schema(db: &Connection) -> Result<i64> {
     let current = version(db)?;
     ensure!(
         (0..=VERSION).contains(&current),
@@ -62,7 +62,7 @@ fn check_schema(db: &Connection) -> Result<i64> {
     Ok(current)
 }
 
-fn backup(path: &Path, current: i64) -> Result<(String, String)> {
+pub(super) fn backup(path: &Path, current: i64) -> Result<(String, String)> {
     let dir_path = path.parent().context("library directory missing")?;
     let dir = Dir::open(dir_path)?;
     dir.check_private()?;

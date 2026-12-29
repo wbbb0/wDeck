@@ -9,6 +9,7 @@ pub mod exchange;
 mod lock_tests;
 mod restore;
 mod snapshot;
+pub mod sync;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

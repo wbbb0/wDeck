@@ -1,0 +1,725 @@
+use super::*;
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::{symlink, PermissionsExt},
+    path::PathBuf,
+};
+
+#[derive(Default, Clone)]
+struct Memory {
+    data: BTreeMap<Vec<String>, Vec<u8>>,
+    puts: usize,
+    downloads: usize,
+    fail: Option<String>,
+    lost: bool,
+    race: Option<BTreeMap<Vec<String>, Vec<u8>>>,
+}
+
+impl Store for Memory {
+    fn list(&mut self, path: &[String]) -> Result<Vec<String>> {
+        let mut names = std::collections::BTreeSet::new();
+        for key in self.data.keys() {
+            if key.starts_with(path) && key.len() > path.len() {
+                names.insert(key[path.len()].clone());
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    fn get(&mut self, path: &[String], max: usize) -> Result<Option<Vec<u8>>> {
+        if path[2] == "chunks" {
+            self.downloads += 1;
+        }
+        let data = self.data.get(path).cloned();
+        if data.as_ref().is_some_and(|v| v.len() > max) {
+            return Err(limit());
+        }
+        Ok(data)
+    }
+
+    fn put(&mut self, path: &[String], data: &[u8]) -> Result<bool> {
+        if self.fail.as_ref() == Some(&path[2]) {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into());
+        }
+        if self.data.contains_key(path) {
+            return Ok(false);
+        }
+        if path[2] == "chunks" {
+            self.puts += 1;
+        }
+        self.replace(path, data)?;
+        if path[2] == "versions" {
+            if let Some(branch) = self.race.take() {
+                self.data.extend(branch);
+            }
+            if std::mem::take(&mut self.lost) {
+                return Err(changed());
+            }
+        }
+        Ok(true)
+    }
+
+    fn replace(&mut self, path: &[String], data: &[u8]) -> Result<()> {
+        assert!(path.len() <= 4 && data.len() <= BLOCK);
+        for p in path {
+            assert!(
+                !p.is_empty()
+                    && p.len() <= 64
+                    && p.bytes().all(|b| b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || b"._-".contains(&b))
+            );
+        }
+        self.data.insert(path.to_vec(), data.to_vec());
+        Ok(())
+    }
+}
+
+struct Client {
+    _root: tempfile::TempDir,
+    game: Uuid,
+    device: Device,
+    local: Option<PathBuf>,
+    base: Option<Baseline>,
+    now: u64,
+}
+fn private(path: &Path) -> Result<()> {
+    fs::create_dir(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+impl Client {
+    fn new(game: Uuid) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        Ok(Self {
+            _root: root,
+            game,
+            device: Device {
+                id: Uuid::new_v4(),
+                name: "设备".into(),
+            },
+            local: None,
+            base: None,
+            now: 100,
+        })
+    }
+    fn path(&self) -> &Path {
+        self.local.as_deref().unwrap()
+    }
+    fn write(&mut self, value: &str) -> Result<()> {
+        if self.local.is_none() {
+            let path = self._root.path().join(Uuid::new_v4().to_string());
+            private(&path)?;
+            self.local = Some(path);
+        }
+        fs::write(self.path().join("slot"), value)?;
+        Ok(())
+    }
+    fn launch(&mut self) -> Result<()> {
+        self.base = Some(launch_base(
+            self.game,
+            self.local.as_deref(),
+            self.base.as_ref(),
+            &Cancellation::default(),
+        )?);
+        Ok(())
+    }
+    fn do_run(&mut self, store: &mut Memory, operation: Operation) -> Result<Outcome> {
+        let output = self._root.path().join(Uuid::new_v4().to_string());
+        let result = run(
+            store,
+            Request {
+                game: self.game,
+                device: &self.device,
+                local: self.local.as_deref(),
+                output: &output,
+                base: self.base.as_ref(),
+                operation,
+                now_ms: self.now,
+            },
+            &Cancellation::default(),
+            |_, _| {},
+        )?;
+        if result.status == Status::Downloaded {
+            self.local = Some(output);
+        }
+        if result.status == Status::Deleted {
+            self.local = None;
+        }
+        self.base = result.base.clone();
+        Ok(result)
+    }
+}
+
+#[test]
+fn handoff_is_incremental_and_preserves_empty_directories_and_slot_removal() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    let mut b = Client::new(game)?;
+    let mut store = Memory::default();
+    a.write("one")?;
+    fs::create_dir(a.path().join("空"))?;
+    fs::write(a.path().join("other"), "same")?;
+    fs::write(a.path().join("copy"), "same")?;
+    fs::write(a.path().join("blank"), "")?;
+    assert_eq!(
+        a.do_run(&mut store, Operation::Sync)?.status,
+        Status::Uploaded
+    );
+    assert_eq!(store.puts, 2);
+    assert_eq!(games(&mut store)?, vec![game]);
+    store.downloads = 0;
+    assert_eq!(
+        b.do_run(&mut store, Operation::Sync)?.status,
+        Status::Downloaded
+    );
+    assert_eq!(store.downloads, 2);
+    assert!(b.path().join("空").is_dir());
+    assert_eq!(fs::read(b.path().join("blank"))?, b"");
+    b.write("two")?;
+    fs::remove_file(b.path().join("other"))?;
+    assert_eq!(
+        b.do_run(&mut store, Operation::Upload)?.status,
+        Status::Uploaded
+    );
+    assert_eq!(store.puts, 3);
+    store.downloads = 0;
+    assert_eq!(
+        a.do_run(&mut store, Operation::Sync)?.status,
+        Status::Downloaded
+    );
+    assert_eq!(store.downloads, 1);
+    assert_eq!(fs::read(a.path().join("slot"))?, b"two");
+    assert!(!a.path().join("other").exists());
+    assert_eq!(
+        a.do_run(&mut store, Operation::Sync)?.status,
+        Status::Current
+    );
+    Ok(())
+}
+
+#[test]
+fn offline_forks_third_writer_stale_choice_merge_and_undo() -> Result<()> {
+    let mut store = Memory::default();
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    let mut b = Client::new(game)?;
+    let mut c = Client::new(game)?;
+    a.write("root")?;
+    let root = a.do_run(&mut store, Operation::Sync)?.heads[0].id.clone();
+    b.do_run(&mut store, Operation::Sync)?;
+    c.do_run(&mut store, Operation::Sync)?;
+    b.write("offline before launch")?;
+    b.launch()?;
+    let start = b.base.clone().unwrap().start;
+    a.write("first")?;
+    let selected = a.do_run(&mut store, Operation::Upload)?.heads[0].id.clone();
+    b.write("second")?;
+    let conflict = b.do_run(&mut store, Operation::Upload)?;
+    assert_eq!(conflict.status, Status::Conflict);
+    assert_eq!(conflict.heads.len(), 2);
+    let second = conflict
+        .heads
+        .iter()
+        .find(|v| v.device == b.device)
+        .unwrap()
+        .id
+        .clone();
+    let record: history::Commit =
+        serde_json::from_slice(&store.data[key(game, "versions", &second).as_slice()])?;
+    assert_eq!(record.parents, vec![root]);
+    assert_eq!(record.start, Some(start));
+    c.write("third")?;
+    c.do_run(&mut store, Operation::Upload)?;
+    let old = b.do_run(
+        &mut store,
+        Operation::Choose {
+            ticket: conflict.ticket,
+            version: Some(selected.clone()),
+        },
+    )?;
+    assert_eq!(old.status, Status::Stale);
+    assert_eq!(old.heads.len(), 3);
+    let merged = b.do_run(
+        &mut store,
+        Operation::Choose {
+            ticket: old.ticket,
+            version: Some(selected),
+        },
+    )?;
+    assert_eq!(merged.status, Status::Downloaded);
+    assert_eq!(merged.heads[0].parents.len(), 3);
+    assert_eq!(fs::read(b.path().join("slot"))?, b"first");
+    assert_eq!(merged.undo.len(), 3);
+    b.now += 24 * 60 * 60 * 1000;
+    assert!(b.do_run(&mut store, Operation::Inspect)?.undo.is_empty());
+    b.now = 101;
+    let undone = b.do_run(
+        &mut store,
+        Operation::Undo {
+            ticket: merged.ticket,
+            version: second,
+        },
+    )?;
+    assert_eq!(undone.status, Status::Downloaded);
+    assert!(undone.undo.is_empty());
+    assert_eq!(fs::read(b.path().join("slot"))?, b"second");
+    assert_eq!(
+        c.do_run(&mut store, Operation::Sync)?.status,
+        Status::Downloaded
+    );
+    assert_eq!(fs::read(c.path().join("slot"))?, b"second");
+    Ok(())
+}
+
+#[test]
+fn first_association_requires_confirmation_and_protects_unpublished_choice() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut store = Memory::default();
+    let mut a = Client::new(game)?;
+    let mut b = Client::new(game)?;
+    a.write("remote")?;
+    a.do_run(&mut store, Operation::Sync)?;
+    b.write("local")?;
+    let conflict = b.do_run(&mut store, Operation::Sync)?;
+    assert_eq!(conflict.status, Status::Conflict);
+    assert_eq!(store.puts, 1);
+    b.write("new local")?;
+    let selected = Some(conflict.heads[0].id.clone());
+    let stale = b.do_run(
+        &mut store,
+        Operation::Choose {
+            ticket: conflict.ticket,
+            version: selected.clone(),
+        },
+    )?;
+    assert_eq!(stale.status, Status::Stale);
+    let merged = b.do_run(
+        &mut store,
+        Operation::Choose {
+            ticket: stale.ticket,
+            version: selected,
+        },
+    )?;
+    assert_eq!(merged.status, Status::Downloaded);
+    let prior = merged
+        .undo
+        .iter()
+        .find(|v| v.device == b.device)
+        .unwrap()
+        .id
+        .clone();
+    b.do_run(
+        &mut store,
+        Operation::Undo {
+            ticket: merged.ticket,
+            version: prior,
+        },
+    )?;
+    assert_eq!(fs::read(b.path().join("slot"))?, b"new local");
+    Ok(())
+}
+
+#[test]
+fn global_tombstone_never_swallows_offline_changes() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut store = Memory::default();
+    let mut a = Client::new(game)?;
+    let mut b = Client::new(game)?;
+    let mut c = Client::new(game)?;
+    a.write("old")?;
+    let published = a.do_run(&mut store, Operation::Sync)?;
+    b.do_run(&mut store, Operation::Sync)?;
+    c.do_run(&mut store, Operation::Sync)?;
+    a.local = None;
+    assert_eq!(
+        a.do_run(&mut store, Operation::Upload)?.status,
+        Status::Behind
+    );
+    assert_eq!(
+        a.do_run(
+            &mut store,
+            Operation::Delete {
+                ticket: published.ticket
+            }
+        )?
+        .status,
+        Status::Stale
+    );
+    let view = a.do_run(&mut store, Operation::Inspect)?;
+    let deleted = a.do_run(
+        &mut store,
+        Operation::Delete {
+            ticket: view.ticket,
+        },
+    )?;
+    assert!(deleted.heads[0].deleted);
+    assert_eq!(
+        b.do_run(&mut store, Operation::Sync)?.status,
+        Status::Deleted
+    );
+    c.write("offline")?;
+    assert_eq!(
+        c.do_run(&mut store, Operation::Sync)?.status,
+        Status::Conflict
+    );
+    let own = c.do_run(&mut store, Operation::Upload)?;
+    assert_eq!(own.heads.len(), 2);
+    let resolved = c.do_run(
+        &mut store,
+        Operation::Choose {
+            ticket: own.ticket,
+            version: None,
+        },
+    )?;
+    assert_eq!(resolved.status, Status::Uploaded);
+    assert_eq!(
+        b.do_run(&mut store, Operation::Sync)?.status,
+        Status::Downloaded
+    );
+    assert_eq!(fs::read(b.path().join("slot"))?, b"offline");
+    Ok(())
+}
+
+#[test]
+fn interrupted_publication_retries_orphans_and_lost_receipt_without_extra_branch() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    let mut store = Memory::default();
+    a.write("started")?;
+    store.fail = Some("trees".into());
+    assert_eq!(
+        crate::issue(&a.do_run(&mut store, Operation::Sync).unwrap_err()),
+        SaveIssue::NoSpace
+    );
+    assert!(games(&mut store)?.is_empty());
+    store.fail = Some("versions".into());
+    assert!(a.do_run(&mut store, Operation::Sync).is_err());
+    assert!(games(&mut store)?.is_empty());
+    store.fail = None;
+    store.lost = true;
+    assert!(a.do_run(&mut store, Operation::Sync).is_err());
+    assert!(a.base.is_none());
+    let retry = a.do_run(&mut store, Operation::Sync)?;
+    assert_eq!(retry.status, Status::Current);
+    assert_eq!(store.puts, 1);
+    assert_eq!(store.list(&namespace(game, "versions"))?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn concurrent_publish_never_overwrites_or_fast_forwards_an_unseen_head() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    let mut b = Client::new(game)?;
+    let mut store = Memory::default();
+    a.write("root")?;
+    a.do_run(&mut store, Operation::Sync)?;
+    b.do_run(&mut store, Operation::Sync)?;
+    a.write("left")?;
+    b.write("right")?;
+    let mut racing = store.clone();
+    b.do_run(&mut racing, Operation::Upload)?;
+    store.race = Some(racing.data);
+    let result = a.do_run(&mut store, Operation::Upload)?;
+    assert_eq!(result.status, Status::Conflict);
+    assert_eq!(result.heads.len(), 2);
+    assert_eq!(result.heads[0].parents, result.heads[1].parents);
+    assert_eq!(fs::read(a.path().join("slot"))?, b"left");
+    // A third device adds a branch during confirmation itself.
+    let mut c = Client::new(game)?;
+    c.launch()?;
+    c.write("third")?;
+    let mut other = store.clone();
+    c.do_run(&mut other, Operation::Upload)?;
+    store.race = Some(other.data);
+    let conflict = a.do_run(
+        &mut store,
+        Operation::Choose {
+            ticket: result.ticket,
+            version: None,
+        },
+    )?;
+    assert_eq!(conflict.status, Status::Conflict);
+    assert_eq!(conflict.heads.len(), 2);
+    assert_eq!(fs::read(a.path().join("slot"))?, b"left");
+    Ok(())
+}
+
+#[test]
+fn missing_ancestor_missing_content_and_corruption_do_not_advance_local_state() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    let mut b = Client::new(game)?;
+    let mut store = Memory::default();
+    a.write("old")?;
+    let root = a.do_run(&mut store, Operation::Sync)?.heads[0].id.clone();
+    b.do_run(&mut store, Operation::Sync)?;
+    let base = b.base.clone();
+    a.write("new")?;
+    a.do_run(&mut store, Operation::Upload)?;
+    let chunk = key(game, "chunks", &digest(b"new")).to_vec();
+    for i in 0..4 {
+        let mut bad = store.clone();
+        match i {
+            0 => {
+                bad.data.remove(key(game, "versions", &root).as_slice());
+            }
+            1 => {
+                bad.data.remove(&chunk);
+            }
+            2 => {
+                bad.data.insert(chunk.clone(), b"bad".to_vec());
+            }
+            _ => {
+                bad.data.retain(|k, _| k[2] != "trees");
+            }
+        }
+        assert!(b.do_run(&mut bad, Operation::Sync).is_err());
+        assert_eq!(base, b.base);
+        assert_eq!(fs::read(b.path().join("slot"))?, b"old");
+        assert_eq!(b._root.path().read_dir()?.count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_during_transfer_and_occupied_output_are_safe() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    let mut store = Memory::default();
+    a.write("content")?;
+    fs::write(a.path().join("later"), "other")?;
+    let output = a._root.path().join("new");
+    let request = |local| Request {
+        game,
+        device: &a.device,
+        local,
+        output: &output,
+        base: None,
+        operation: Operation::Sync,
+        now_ms: 20,
+    };
+    let cancel = Cancellation::default();
+    assert_eq!(
+        crate::issue(
+            &run(&mut store, request(a.local.as_deref()), &cancel, |_, _| {
+                cancel.cancel()
+            })
+            .unwrap_err()
+        ),
+        SaveIssue::Cancelled
+    );
+    assert!(games(&mut store)?.is_empty());
+    run(
+        &mut store,
+        request(a.local.as_deref()),
+        &Cancellation::default(),
+        |_, _| {},
+    )?;
+    let cancel = Cancellation::default();
+    assert_eq!(
+        crate::issue(&run(&mut store, request(None), &cancel, |_, _| cancel.cancel()).unwrap_err()),
+        SaveIssue::Cancelled
+    );
+    assert!(!output.exists());
+    assert_eq!(a._root.path().read_dir()?.count(), 1);
+    fs::write(&output, b"occupied")?;
+    assert!(run(
+        &mut store,
+        request(None),
+        &Cancellation::default(),
+        |_, _| {}
+    )
+    .is_err());
+    assert_eq!(fs::read(&output)?, b"occupied");
+    Ok(())
+}
+
+#[test]
+fn empty_tree_and_missing_local_after_clear_are_distinct() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    let mut b = Client::new(game)?;
+    let mut store = Memory::default();
+    a.write("")?;
+    fs::remove_file(a.path().join("slot"))?;
+    let empty = a.do_run(&mut store, Operation::Sync)?;
+    assert!(!empty.heads[0].deleted);
+    assert_eq!(
+        b.do_run(&mut store, Operation::Sync)?.status,
+        Status::Downloaded
+    );
+    assert_eq!(b.path().read_dir()?.count(), 0);
+    b.local = None;
+    b.launch()?;
+    b.write("new start")?;
+    let fork = b.do_run(&mut store, Operation::Upload)?;
+    assert_eq!(fork.status, Status::Conflict);
+    assert!(fork.heads.iter().all(|v| v.parents.is_empty()));
+    Ok(())
+}
+
+#[test]
+fn rejects_unsafe_trees_and_foreign_game_baselines() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut store = Memory::default();
+    let mut a = Client::new(game)?;
+    a.write("x")?;
+    let path = a.path().join("link");
+    symlink(a.path().join("slot"), &path)?;
+    assert!(a.do_run(&mut store, Operation::Sync).is_err());
+    fs::remove_file(&path)?;
+    fs::hard_link(a.path().join("slot"), &path)?;
+    assert!(a.do_run(&mut store, Operation::Sync).is_err());
+    fs::remove_file(&path)?;
+    fs::write(a.path().join("SLOT"), b"x")?;
+    assert!(a.do_run(&mut store, Operation::Sync).is_err());
+    assert!(store.data.is_empty());
+    fs::remove_file(a.path().join("SLOT"))?;
+    a.do_run(&mut store, Operation::Sync)?;
+    a.game = Uuid::new_v4();
+    assert!(a.do_run(&mut store, Operation::Sync).is_err());
+    for path in [
+        "../escape",
+        "/outside",
+        "sub/missing-parent",
+        "a//b",
+        "bad\\name",
+    ] {
+        let data = serde_json::to_vec(
+            &serde_json::json!({"entries":[{"path":path,"size":0,"chunks":[]}]}),
+        )?;
+        let id = publish(&mut store, game, "trees", &data)?;
+        assert!(payload::Tree::fetch(&mut store, game, &id, 0).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn activity_excludes_self_expired_stopped_and_future_hints() -> Result<()> {
+    let game = Uuid::new_v4();
+    let a = Client::new(game)?;
+    let b = Client::new(game)?;
+    let mut store = Memory::default();
+    heartbeat(&mut store, game, &a.device, 100, true)?;
+    heartbeat(&mut store, game, &b.device, 100, true)?;
+    assert_eq!(
+        active_devices(&mut store, game, a.device.id, 101)?,
+        vec![b.device.clone()]
+    );
+    for now in [50, 90_100] {
+        assert!(active_devices(&mut store, game, a.device.id, now)?.is_empty());
+    }
+    heartbeat(&mut store, game, &b.device, 105, false)?;
+    assert!(active_devices(&mut store, game, a.device.id, 110)?.is_empty());
+    assert!(games(&mut store)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn change_in_last_chunk_transfers_only_the_changed_range() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    let mut b = Client::new(game)?;
+    let mut store = Memory::default();
+    a.write("")?;
+    let mut file = vec![7; BLOCK + 1];
+    fs::write(a.path().join("slot"), &file)?;
+    a.do_run(&mut store, Operation::Sync)?;
+    b.do_run(&mut store, Operation::Sync)?;
+    assert_eq!(store.puts, 2);
+    file[BLOCK] = 9;
+    fs::write(a.path().join("slot"), &file)?;
+    a.do_run(&mut store, Operation::Upload)?;
+    assert_eq!(store.puts, 3);
+    store.downloads = 0;
+    b.do_run(&mut store, Operation::Sync)?;
+    assert_eq!(store.downloads, 1);
+    assert_eq!(fs::read(b.path().join("slot"))?, file);
+    Ok(())
+}
+
+#[test]
+fn local_change_during_upload_cannot_publish_a_stale_capture() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    let mut store = Memory::default();
+    a.write("before")?;
+    let output = a._root.path().join("output");
+    let error = run(
+        &mut store,
+        Request {
+            game,
+            device: &a.device,
+            local: a.local.as_deref(),
+            output: &output,
+            base: None,
+            operation: Operation::Sync,
+            now_ms: 20,
+        },
+        &Cancellation::default(),
+        |_, _| {
+            fs::write(a.path().join("slot"), b"after").unwrap();
+        },
+    )
+    .unwrap_err();
+    assert_eq!(crate::issue(&error), SaveIssue::Changed);
+    assert!(games(&mut store)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn long_offline_client_can_fast_forward_but_not_replace_newer_data() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    let mut b = Client::new(game)?;
+    let mut store = Memory::default();
+    a.write("base")?;
+    a.do_run(&mut store, Operation::Sync)?;
+    b.do_run(&mut store, Operation::Sync)?;
+    b.launch()?;
+    let old = b.base.clone();
+    for n in 1..=20 {
+        a.now = 100 - n;
+        a.write(&format!("save-{n}"))?;
+        a.do_run(&mut store, Operation::Upload)?;
+    }
+    assert_eq!(
+        b.do_run(&mut store, Operation::Sync)?.status,
+        Status::Downloaded
+    );
+    assert_eq!(fs::read(b.path().join("slot"))?, b"save-20");
+    b.base = old;
+    b.write("offline progress")?;
+    let fork = b.do_run(&mut store, Operation::Upload)?;
+    assert_eq!(fork.status, Status::Conflict);
+    assert_eq!(fork.heads.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn invalid_resolution_cannot_invent_a_deletion_or_replace_a_parent() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut a = Client::new(game)?;
+    let mut store = Memory::default();
+    a.write("good")?;
+    let root = a.do_run(&mut store, Operation::Sync)?;
+    let fake = history::Commit {
+        game,
+        device: a.device.clone(),
+        parents: vec![root.heads[0].id.clone()],
+        tree: None,
+        bytes: 0,
+        start: None,
+        time_ms: 101,
+        kind: history::Kind::Resolve,
+    };
+    publish(&mut store, game, "versions", &serde_json::to_vec(&fake)?)?;
+    assert!(a.do_run(&mut store, Operation::Sync).is_err());
+    assert_eq!(fs::read(a.path().join("slot"))?, b"good");
+    Ok(())
+}

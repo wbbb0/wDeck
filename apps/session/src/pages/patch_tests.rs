@@ -167,7 +167,20 @@ fn isolated_game_wizard() -> Result<()> {
     assert!(install.field("library-transfer").is_none() && install.field("repair-entry").is_none());
     core.game_action(&id, GameAction::Menu)?;
     let revision = core.pages.permits[&Role::Home].wire.revision;
-    core.field(Role::Home, revision, "patch", String::new())?;
+    core.refresh_steam_details()?;
+    assert_eq!(core.pages.permits[&Role::Home].wire.revision, revision);
+    core.runtime(crate::run::Update::LocalCensusLost(true))?;
+    assert!(
+        core.pages.permits[&Role::Home]
+            .wire
+            .field("patch")
+            .unwrap()
+            .disabled
+    );
+    core.runtime(crate::run::Update::LocalCensusLost(false))?;
+    let renewed = core.pages.permits[&Role::Home].wire.revision;
+    assert_ne!(renewed, revision);
+    core.field(Role::Home, renewed, "patch", String::new())?;
     present_actor(&mut core, GAME)?;
     assert_eq!(
         core.game_menu(&record).field("patch").unwrap().label,

@@ -1053,8 +1053,19 @@ fn storage_actor_external_game_routes_a_move_without_authorizing_publication() -
     };
     press(&mut core, "library-transfer")?;
     assert!(core.game_permit_for_test().field("move-other").is_some());
+    let stale = core.game_permit_for_test().revision;
     press(&mut core, "move-default")?;
-    core.pop(GAME)?;
+    core.go(HOME.task())?;
+    present_actor(&mut core, HOME)?;
+    core.game_action(&game.id(), GameAction::Settings)?;
+    present_actor(&mut core, GAME)?;
+    assert!(core.pages.at_tool_root(GAME));
+    assert_eq!(
+        core.pages.view(GAME),
+        Some(View::Game(game.id(), GameTab::Run))
+    );
+    core.field(GAME, stale, "move-other", String::new())?;
+    press(&mut core, "step-2")?;
     let late = core.transfers.reports.recv_timeout(WAIT)?;
     core.transfer_report(late)?;
     assert!(core.waiting.is_none());

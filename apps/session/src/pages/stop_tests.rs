@@ -55,7 +55,22 @@ fn stop_actor_authorizes_only_the_current_run_and_waits_for_thaw() -> Result<()>
     core.tasks.groups.insert("steam".into(), steam.clone());
     core.fixture_paused_game(&game, first);
 
+    core.tasks.stoppable.remove(&game);
     core.game_action(&game, GameAction::Menu)?;
+    let initial = core.pages.permits[&home].wire.revision;
+    assert!(core.pages.permits[&home].wire.field("stop").is_none());
+    core.runtime(crate::run::Update::StopOffer(game.clone(), Some(first)))?;
+    let stopping = core.pages.permits[&home].wire.revision;
+    assert_ne!(stopping, initial);
+    assert!(core.pages.permits[&home].wire.field("stop").is_some());
+    core.runtime(crate::run::Update::StopOffer(game.clone(), Some(first)))?;
+    core.runtime(crate::run::Update::StopOffer("unrelated".into(), None))?;
+    assert_eq!(core.pages.permits[&home].wire.revision, stopping);
+    core.runtime(crate::run::Update::StopOffer(game.clone(), None))?;
+    assert!(core.pages.permits[&home].wire.field("stop").is_none());
+    core.field(home, stopping, "stop", String::new())?;
+    assert_eq!(core.pages.view(home), Some(View::GameMenu(game.clone())));
+    core.runtime(crate::run::Update::StopOffer(game.clone(), Some(first)))?;
     let menu = &core.pages.permits[&home].wire;
     assert!(menu.field("stop").is_some_and(|field| field.danger));
     core.field(home, menu.revision, "stop", String::new())?;

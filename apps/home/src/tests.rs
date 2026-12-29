@@ -84,6 +84,55 @@ fn interrupted_switch_keeps_each_instances_draft_until_its_own_projection() {
 }
 
 #[test]
+fn explicit_game_reentry_drops_the_prompt_only_when_the_frame_commits() {
+    let kind = ManagementKind::Game;
+    let mut state = Instance::<&str>::default();
+    state.project(
+        kind,
+        A,
+        &sheet(A, 1, 10, Move::Push),
+        false,
+        false,
+        || unreachable!(),
+    );
+    state.project(kind, A, &sheet(A, 2, 11, Move::Push), false, false, || {
+        "install"
+    });
+    for commit in [false, true] {
+        state.park(false, || "prompt");
+        assert!(matches!(
+            state.project(
+                kind,
+                A,
+                &sheet(A, 3, 10, Move::Back),
+                true,
+                false,
+                || unreachable!()
+            ),
+            Projection::Restore(Some("install"))
+        ));
+        assert_eq!(state.finish(commit, || "install"), !commit);
+        if !commit {
+            assert!(matches!(
+                state.project(
+                    kind,
+                    A,
+                    &sheet(A, 2, 11, Move::Replay),
+                    false,
+                    false,
+                    || unreachable!()
+                ),
+                Projection::Restore(Some("prompt"))
+            ));
+        }
+    }
+    assert!(matches!(
+        state.back(kind, 3),
+        Some(Command::ManagementReturn { target: None, .. })
+    ));
+}
+
+#[test]
 fn only_the_service_projection_applies_a_return_to_a_parked_page() {
     for kind in [
         ManagementKind::Game,

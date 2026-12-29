@@ -226,6 +226,7 @@ impl Core {
                 game
             })
             .collect();
+        let menu_running = self.menu_running();
         self.monitor.home_runs.clear();
         self.monitor.home_runs.extend(
             games
@@ -233,6 +234,7 @@ impl Core {
                 .filter(|game| game.state.running)
                 .map(|game| (game.id.clone(), game.state)),
         );
+        self.sync_game_menu_run(menu_running);
         let mut apps: Vec<_> = self
             .apps
             .iter()
@@ -274,7 +276,8 @@ impl Core {
     /// Send only changed runs, never a full library for a process or pause
     /// update. A missing group means this install has finished.
     pub(super) fn sync_home_runs(&mut self) {
-        if !self.ui.alive(Role::Home) {
+        let menu_running = self.menu_running();
+        if menu_running.is_none() && !self.ui.alive(Role::Home) {
             return;
         }
         self.monitor.home_runs.retain(|id, _| {
@@ -308,6 +311,7 @@ impl Core {
                 );
             }
         }
+        self.sync_game_menu_run(menu_running);
     }
 
     pub(super) fn set_preview_blur(&mut self, id: &str, blurred: bool) -> Result<()> {
@@ -1599,6 +1603,7 @@ impl Core {
             Update::LocalCensusLost(lost) => {
                 self.tasks.local_census_lost = lost;
                 self.cards();
+                self.refresh_steam_menu()?;
                 return self.refresh_activity();
             }
             Update::SteamProofLost { isolation_lost } => {
@@ -1608,6 +1613,7 @@ impl Core {
                     self.pause.verify_windows(&self.tasks);
                 }
                 self.cards();
+                self.refresh_steam_menu()?;
                 return self.refresh_activity();
             }
             Update::Controller(task, binding) => {

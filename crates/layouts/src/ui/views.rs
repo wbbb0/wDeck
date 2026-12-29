@@ -364,7 +364,15 @@ impl Layouts {
             let origin = if layout.preset.fn_button == Some(button) {
                 source(&layout, |patch| patch.fn_button.is_some()).into()
             } else {
-                let base = source(&layout, |patch| patch.bindings.contains_key(&button));
+                let base = if self
+                    .system_keys()
+                    .default_action(button, Some((&layout.preset, false)))
+                    .is_some()
+                {
+                    "机身默认"
+                } else {
+                    source(&layout, |patch| patch.bindings.contains_key(&button))
+                };
                 let layer = layout
                     .preset
                     .fn_bindings
@@ -377,7 +385,7 @@ impl Layouts {
                     format!("layout.effective.{button:?}"),
                     self.device_button_name(button),
                 )
-                .value(button_value(&layout.preset, button))
+                .value(button_value(self.system_keys(), &layout.preset, button))
                 .note(origin)
                 .readonly(),
             );
@@ -535,8 +543,16 @@ impl Layouts {
                 format!("layout.preview.{button:?}"),
                 self.device_button_name(button),
             )
-            .value(button_value(&preset, button))
+            .value(button_value(self.system_keys(), &preset, button))
             .readonly();
+            let show_default = defaults.contains(&button)
+                || self.system_keys().default_action(button, None).is_some()
+                || matches!(
+                    preset.bindings.get(&button),
+                    Some(Binding::System {
+                        action: SystemAction::Screenshot
+                    })
+                );
             if let Some((lower, _, patch)) = &comparison {
                 let base_override = patch.bindings.contains_key(&button);
                 let layer_override = patch.fn_bindings.contains_key(&button);
@@ -545,15 +561,15 @@ impl Layouts {
                     && !layer_override
                     && !modifier
                     && !preset.fn_bindings.contains_key(&button)
-                    && !defaults.contains(&button)
+                    && !show_default
                 {
                     continue;
                 }
                 field = field.note(difference(
                     base_override || layer_override || (modifier && patch.fn_button.is_some()),
-                    || button_value(lower, button),
+                    || button_value(self.system_keys(), lower, button),
                 ));
-            } else if !defaults.contains(&button)
+            } else if !show_default
                 && preset.fn_button != Some(button)
                 && !preset.fn_bindings.contains_key(&button)
             {
@@ -640,10 +656,17 @@ impl Layouts {
             )
             .value(state)
             .readonly();
-            if button.reserved() {
+            let keys = if device.path == "inputplumber:keyboard" {
+                self.system_keys()
+            } else {
+                wdeck_input::SystemKeys::Generic
+            };
+            if button == Button::QuickAccess && keys.quick_hold() {
+                field = field.note("短按仍可用，测试期间不识别长按截图");
+            } else if button.reserved() {
                 field = field.note("系统快捷键仍可用");
             } else if let Some(preset) = &self.live.preset {
-                field = field.note(format!("布局输出：{}", button_value(preset, button)));
+                field = field.note(format!("布局输出：{}", button_value(keys, preset, button)));
             }
             model.page.push(field);
         }
@@ -796,12 +819,16 @@ fn with_fn(base: impl Into<String>, layer: Option<impl std::fmt::Display>) -> St
     }
 }
 
-fn button_value(preset: &Preset, button: Button) -> String {
+fn button_value(keys: wdeck_input::SystemKeys, preset: &Preset, button: Button) -> String {
     if preset.fn_button == Some(button) {
         "Fn 修饰键".into()
     } else {
         with_fn(
-            binding_name(&preset.binding(button)),
+            keys.default_action(button, Some((preset, false)))
+                .map_or_else(
+                    || binding_name(&preset.binding(button)),
+                    |action| system_name(action).into(),
+                ),
             preset.fn_bindings.get(&button).map(binding_name),
         )
     }

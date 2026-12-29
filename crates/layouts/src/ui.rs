@@ -351,6 +351,17 @@ impl Layouts {
         self.device = device;
         self
     }
+    pub fn system_keys(&self) -> wdeck_input::SystemKeys {
+        crate::system_keys(self.device)
+    }
+    fn button_binding(&self, preset: &Preset, button: Button, layer: bool) -> Binding {
+        self.system_keys()
+            .default_action(button, Some((preset, layer)))
+            .map_or_else(
+                || preset.binding_for_layer(button, layer),
+                |action| Binding::System { action },
+            )
+    }
     pub fn needs_choice(&self, db: &Connection, owner: &str) -> Result<bool> {
         let owner = store::owner_id(owner)?;
         Ok(store::choice(db, &owner)?.is_none() && store::assigned_id(db, Some(&owner))?.is_none())

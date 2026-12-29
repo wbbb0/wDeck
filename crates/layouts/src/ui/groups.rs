@@ -57,13 +57,13 @@ impl BindingSource {
         }
     }
 
-    pub(super) fn binding(self, preset: &Preset, fn_layer: bool) -> Binding {
+    pub(super) fn binding(self, layouts: &Layouts, preset: &Preset, fn_layer: bool) -> Binding {
         match self {
             Self::Direction(GroupSource::Stick(right), direction) => {
                 preset.directions_for_layer(usize::from(right), fn_layer)[direction.index()].clone()
             }
             _ => self.button().map_or(Binding::Disabled, |button| {
-                preset.binding_for_layer(button, fn_layer)
+                layouts.button_binding(preset, button, fn_layer)
             }),
         }
     }
@@ -535,7 +535,11 @@ impl Layouts {
             }
             model.add(
                 Field::new(key, source.title(self))
-                    .value(binding_name(&source.binding(&effective, draft.fn_layer)))
+                    .value(binding_name(&source.binding(
+                        self,
+                        &effective,
+                        draft.fn_layer,
+                    )))
                     .action(),
                 Action::Open(View::Binding(
                     source,

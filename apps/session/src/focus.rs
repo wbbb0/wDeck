@@ -197,6 +197,7 @@ pub struct Focus {
     pub phase: Phase,
     pub compositor: u64,
     input_started: Option<Instant>,
+    confirmed_at: Option<Instant>,
     first_compositor: Option<u64>,
     passive_request: Option<(u64, Option<Layer>)>,
     pub overlay: Option<Layer>,
@@ -328,6 +329,7 @@ impl Focus {
         self.revoke_mapped_audio();
         self.epoch += 1;
         self.input_started = Some(Instant::now());
+        self.confirmed_at = None;
         self.first_compositor = None;
         self.confirmed = false;
     }
@@ -344,6 +346,11 @@ impl Focus {
 
     pub fn accepts_press(&self, at: Instant) -> bool {
         self.input_started.is_some_and(|start| at >= start)
+    }
+    /// Unlike a sidebar request, a screenshot cannot be queued while the
+    /// first frame or compositor owner is still being verified.
+    pub fn accepts_confirmed_press(&self, at: Instant) -> bool {
+        self.confirmed && self.confirmed_at.is_some_and(|start| at >= start)
     }
     /// Passive layers advance the compositor without changing the input owner.
     pub(super) fn compositor_generations(&self) -> Option<std::ops::RangeInclusive<u64>> {
@@ -497,6 +504,7 @@ impl Focus {
         }
         self.current = Some(scene.clone());
         self.confirmed = true;
+        self.confirmed_at = Some(Instant::now());
         self.phase = Phase::Idle;
         self.since = None;
         Some(scene)

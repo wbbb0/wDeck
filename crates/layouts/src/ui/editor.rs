@@ -123,6 +123,7 @@ impl Layouts {
             } else {
                 difference(overridden, || {
                     part.value(
+                        self,
                         if draft.fn_layer {
                             &preset
                         } else {
@@ -134,7 +135,7 @@ impl Layouts {
             };
             model.add(
                 Field::new(&key, label)
-                    .value(part.map_value(&preset, draft.fn_layer))
+                    .value(part.map_value(self, &preset, draft.fn_layer))
                     .note(note)
                     .action(),
                 Action::Open(view),
@@ -142,7 +143,7 @@ impl Layouts {
             items.push(MapItem {
                 key,
                 reset,
-                other: part.map_value(&preset, !draft.fn_layer),
+                other: part.map_value(self, &preset, !draft.fn_layer),
                 inherited: !modifier && !part.has_fn_override(&preset),
             });
         }
@@ -284,8 +285,8 @@ impl Layouts {
         };
         let (old_value, restored_value) = match part {
             MapPart::Button(_) => (
-                part.map_value(&current, draft.fn_layer),
-                part.map_value(&restored, draft.fn_layer),
+                part.map_value(self, &current, draft.fn_layer),
+                part.map_value(self, &restored, draft.fn_layer),
             ),
             MapPart::Stick(right) => {
                 let index = usize::from(right);
@@ -344,7 +345,7 @@ impl Layouts {
     pub(super) fn binding_page(&self, source: BindingSource, tab: BindingTab) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let preset = draft.effective()?;
-        let current = source.binding(&preset, draft.fn_layer);
+        let current = source.binding(self, &preset, draft.fn_layer);
         let mut model = Model::page("layout.binding", format!("{}的绑定", source.title(self)));
         model.page.note = format!(
             "{} · 当前：{}",
@@ -352,6 +353,7 @@ impl Layouts {
             binding_name(&current),
         );
         let inherited = source.binding(
+            self,
             if draft.fn_layer {
                 &preset
             } else {
@@ -677,17 +679,17 @@ impl MapPart {
         matches!(self, Self::Button(button) if preset.fn_button == Some(button))
     }
 
-    fn map_value(self, preset: &Preset, fn_layer: bool) -> String {
+    fn map_value(self, layouts: &Layouts, preset: &Preset, fn_layer: bool) -> String {
         if self.is_fn_source(preset) {
             "Fn 修饰键".into()
         } else {
-            self.value(preset, fn_layer)
+            self.value(layouts, preset, fn_layer)
         }
     }
 
-    fn value(self, preset: &Preset, fn_layer: bool) -> String {
+    fn value(self, layouts: &Layouts, preset: &Preset, fn_layer: bool) -> String {
         match self {
-            Self::Button(button) => binding_name(&preset.binding_for_layer(button, fn_layer)),
+            Self::Button(button) => binding_name(&layouts.button_binding(preset, button, fn_layer)),
             Self::Stick(right) => stick_layer_value(preset, right, fn_layer),
         }
     }
@@ -886,7 +888,7 @@ const SYSTEM_TARGETS: &[&[SystemAction]] = {
         &[VolumeUp, VolumeDown, Mute],
         &[BrightnessUp, BrightnessDown, DoNotDisturb],
         &[Home, Previous, Switcher, Sidebar, PowerMenu],
-        &[ToggleKeyboard],
+        &[ToggleKeyboard, Screenshot],
     ]
 };
 

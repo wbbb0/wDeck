@@ -105,6 +105,9 @@ pub(super) struct Overlays {
     editor: Option<EditorBounds>,
     rejected: Option<u64>,
     last_gesture: [u64; 2],
+    pub(super) screenshot_hint: Option<Instant>,
+    #[cfg(test)]
+    pub(super) received_screenshots: Vec<wdeck_input::ScreenshotPress>,
     promotion: Option<(u64, Arc<Notice>)>,
 }
 
@@ -123,6 +126,9 @@ impl Overlays {
             editor: None,
             rejected: None,
             last_gesture: [0; 2],
+            screenshot_hint: None,
+            #[cfg(test)]
+            received_screenshots: Vec::new(),
             promotion: None,
         }
     }
@@ -150,11 +156,18 @@ impl Overlays {
     fn claim(&mut self, press: &SidebarPress) -> bool {
         // The device worker numbers QuickAccess and mappings together. X
         // request serials form their own monotonically increasing sequence.
-        let slot = usize::from(matches!(press.source, SidebarSource::XShortcut { .. }));
-        if press.gesture <= self.last_gesture[slot] {
+        self.claim_terminal(
+            press.gesture,
+            matches!(press.source, SidebarSource::XShortcut { .. }),
+        )
+    }
+
+    pub(super) fn claim_terminal(&mut self, gesture: u64, shortcut: bool) -> bool {
+        let slot = usize::from(shortcut);
+        if gesture <= self.last_gesture[slot] {
             return false;
         }
-        self.last_gesture[slot] = press.gesture;
+        self.last_gesture[slot] = gesture;
         true
     }
 }
@@ -505,6 +518,8 @@ impl Core {
 
     pub(super) fn sidebar_gesture(&mut self, press: SidebarPress, fn_held: bool) -> Result<()> {
         if !self.overlays.claim(&press)
+            || !press.current()
+            || self.switching.blocks_commands()
             || press.generation != self.focus.epoch
             || !self.monitor.seat.accepts_input()
             || self.control.leaving.is_some()
@@ -560,6 +575,7 @@ impl Core {
 
     pub(super) fn execute_sidebar(&mut self, press: SidebarPress) -> Result<()> {
         if press.generation != self.focus.epoch
+            || !press.current()
             || !self.monitor.seat.accepts_input()
             || !self.monitor.interactive(self.managed)
             || self.control.idle.input_blocked()
@@ -577,19 +593,7 @@ impl Core {
                 wdeck_input::SystemAction::Sidebar,
             ),
             SidebarSource::Mapping { request: None, .. } => {
-                self.managed
-                    && self.monitor.route.epoch() != Some(press.generation)
-                    && self
-                        .focus
-                        .game_target(press.generation)
-                        .is_some_and(|target| {
-                            crate::scene::owns_target(
-                                &self.ui,
-                                &self.tasks,
-                                target,
-                                &self.tasks.windows,
-                            )
-                        })
+                self.accepts_layout_system(press.generation)
             }
             SidebarSource::XShortcut {
                 source_generation, ..

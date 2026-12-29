@@ -1,0 +1,243 @@
+"""Bounded Odin fan policy. No file or device I/O."""
+import math
+
+from profiles import fan_capabilities
+
+
+class Invalid(ValueError):
+    pass
+
+
+def check(condition, reason="invalid"):
+    if not condition:
+        raise Invalid(reason)
+
+
+def integer(n, low=0, high=2**63 - 1):
+    check(type(n) is int and low <= n <= high)
+    return n
+
+
+def interpolate(points, temp):
+    if temp <= points[0][0]:
+        return points[0][1]
+    for (a, y), (b, z) in zip(points, points[1:]):
+        if temp <= b:
+            return y + (z - y) * (temp - a) / (b - a)
+    return points[-1][1]
+
+
+def floor_at(guards, temp):
+    return 0 if temp < guards[0][0] else interpolate(guards, temp)
+
+
+def validate(caps, name, curve):
+    check(type(name) is str and name in caps["defaults"])
+    check(type(curve) is dict and curve.keys() == {"points", "h", "stop", "up", "down"})
+    check(type(curve["stop"]) is bool and (caps["stop"] or not curve["stop"]))
+    integer(curve["up"], 0, 2)
+    integer(curve["down"], 0, 2)
+    h = integer(curve["h"], 0, 5)
+    points, guards = curve["points"], caps["guards"][name]
+    check(type(points) is list and len(points) == 4)
+    x, y = 27, math.ceil(caps["min_pwm"] * 100 / 255)
+    for i, point in enumerate(points):
+        check(type(point) is list and len(point) == 2)
+        x = integer(point[0], x + 3, guards[-1][0] if i else min(48, caps["max_restart"] - h))
+        y = integer(point[1], max(y, math.ceil(floor_at(guards, x) * 100 / 255)), 100)
+
+
+def target(caps, name, curve, temp, stopped):
+    """Evaluate hysteresis first. Quantize only the target, never a ramp step."""
+    threshold = curve["points"][0][0] + (curve["h"] if stopped else 0)
+    if curve["stop"] and temp < threshold:
+        return 0
+    quantum = caps["quantum"]
+    requested = interpolate(curve["points"], temp) * 255 / 100
+    return max(caps["min_pwm"], min(255, round(requested / quantum) * quantum),
+               math.ceil(floor_at(caps["guards"][name], temp)))
+
+
+def ramp(current, wanted, up, down):
+    if not current or not wanted:
+        return wanted
+    return max(current - down, min(wanted, current + up))
+
+
+class Policy:
+    """One policy per authenticated connection. Times are CLOCK_BOOTTIME ms."""
+    def __init__(self, stop, profile):
+        self.caps = fan_capabilities(stop)
+        self.profile = profile
+        self.accepted = self.applied = self.profiles = None
+        self.epoch = 1
+        self.preview = None
+        self.last_action = -1
+        self.preview_off = False
+        self.deadline = self.next_step = self.last_step = None
+        self.normal = self.last_tick = self.filtered = None
+        self.kick_until = 0
+        self.reason = "automatic"
+        self.target = self.pwm = None
+
+    def status(self):
+        return dict(profile=self.profile, epoch=self.epoch, accepted=self.accepted,
+                    applied=self.applied, pwm=self.pwm, target=self.target,
+                    temp_mc=None if self.filtered is None else round(self.filtered * 1000),
+                    preview=self.preview and self.preview["profile"], reason=self.reason)
+
+    def cancel(self):
+        if self.preview is not None:
+            self.next_step = 0
+        self.epoch += 1
+        self.preview = self.deadline = None
+
+    def reset(self, profile, reason):
+        self.cancel()
+        self.profile, self.reason = profile, reason
+        self.applied = self.filtered = self.normal = self.last_tick = self.target = None
+        self.next_step = self.last_step = None
+        self.kick_until = 0
+
+    def switch(self, profile):
+        # A fast return must use the real shadow, not inherit the last
+        # audition PWM as a new several-minute normal ramp.
+        returning = self.preview is not None or self.next_step is not None
+        previous, last_tick = self.normal, self.last_tick
+        self.reset(profile, "automatic")
+        self.last_tick = last_tick
+        if returning:
+            self.normal = previous
+            self.next_step = 0
+
+    def expire(self, now):
+        if self.deadline is not None and now >= self.deadline:
+            self.cancel()
+            return True
+        return False
+
+    def command(self, request, now):
+        """True requests a fresh sample and plan, even between periodic ticks."""
+        op = request["op"]
+        fields = request.keys() - {"v", "lease", "seq", "op"}
+        if op == "status":
+            check(not fields)
+            return False
+        if op == "cancel":
+            check(not fields)
+            active = self.preview is not None
+            self.cancel()
+            return active
+        if op == "apply":
+            check(fields == {"rev", "profiles"})
+            rev, profiles = integer(request["rev"]), request["profiles"]
+            check(type(profiles) is dict and profiles.keys() == self.caps["defaults"].keys())
+            for name, curve in profiles.items():
+                validate(self.caps, name, curve)
+            if self.accepted == rev:
+                check(self.profiles == profiles, "stale")
+                if self.preview is None:
+                    return False
+                self.cancel()
+                return True
+            check(self.accepted is None or rev > self.accepted, "stale")
+            self.cancel()
+            self.profiles, self.accepted, self.applied = profiles, rev, None
+            return True
+        check(op in ("renew", "preview") and "epoch" in fields)
+        check(integer(request["epoch"], 1) == self.epoch, "stale")
+        if op == "renew":
+            check(fields == {"epoch"})
+            check(self.preview is not None, "stale")
+            self.deadline = min(now + 1800, self.last_action + 30000)
+            return False
+        check(fields == {"epoch", "rev", "profile", "curve", "step", "at_ms"})
+        check(self.accepted == integer(request["rev"]), "stale")
+        check(self.reason not in ("sleep", "power", "sensor", "fault"), "unavailable")
+        validate(self.caps, request["profile"], request["curve"])
+        integer(request["step"], 0, 17)
+        at = integer(request["at_ms"])
+        check(self.last_action < at and 0 <= now - at <= 1000, "stale")
+        if self.preview is None:
+            self.preview_off = self.pwm == 0
+        else:
+            check(self.preview["profile"] == request["profile"], "stale")
+        self.preview, self.last_action = request, at
+        self.deadline = at + 1800
+        return True
+
+    def plan(self, now, regular, current, temps, online, charging_pwm, smoothing):
+        """temps is (top-three mean °C or None, unsmoothed peak °C)."""
+        mean, peak = temps
+        charge = charging_pwm if online is not False else 0
+        guards = self.caps["guards"][self.profile]
+        if mean is None or online is None:
+            guard = math.ceil(floor_at(guards, max(peak, self.filtered or 0)))
+            self.reset(self.profile, "sensor" if mean is None else "power")
+            self.target = max(128, guard, current, charge)
+            return self.target
+        if self.filtered is None:
+            self.filtered = mean
+        elif regular:
+            self.filtered = self.filtered * smoothing + mean * (1 - smoothing)
+        temp = int(self.filtered)
+        guard = math.ceil(floor_at(guards, max(peak, self.filtered)))
+        safety = max(guard, charge)
+        curve = self.profiles[self.profile]
+        if self.normal is None:
+            self.normal = current
+        was_off = self.normal == 0
+        wanted = target(self.caps, self.profile, curve, temp, was_off)
+        if not wanted and peak >= curve["points"][0][0] + (curve["h"] if was_off else 0):
+            wanted = self.caps["min_pwm"]
+        # Real history advances only on the original timer. A delayed tick
+        # grants at most one step. Extra preview redraws never earn a step.
+        if regular or self.last_tick is None:
+            elapsed = 3000 if self.last_tick is None else min(3000, now - self.last_tick)
+            up = round((18, 36, 60)[curve["up"]] * elapsed / 3000)
+            down = round((3, 6, 12)[curve["down"]] * elapsed / 3000)
+            self.normal = ramp(self.normal, wanted, up, down)
+            self.last_tick = now
+        elif not wanted or not self.normal:
+            self.normal = wanted
+        self.normal = max(self.normal, safety)
+        if was_off and self.normal:
+            self.normal = max(self.normal, 128)
+        self.target = wanted
+        self.reason = "normal"
+        goal = self.normal
+        if self.preview:
+            draft, name, step = (self.preview[key] for key in ("curve", "profile", "step"))
+            simulated = 15 + 5 * step if step else temp
+            self.target = target(self.caps, name, draft, simulated, self.preview_off)
+            self.preview_off = self.target == 0
+            demand = (target(self.caps, name, draft, temp, current == 0)
+                      if name == self.profile else wanted)
+            effective = draft if name == self.profile else curve
+            if not demand and peak >= effective["points"][0][0] + (effective["h"] if not current else 0):
+                demand = self.caps["min_pwm"]
+            goal = max(demand, self.target)
+            self.reason = "demand" if demand > self.target else "preview"
+        if guard:
+            self.reason = "hot"
+        elif charge:
+            self.reason = "charging"
+        goal = max(safety, goal)
+        if self.preview or self.next_step is not None:
+            if self.last_step is None or now - self.last_step >= 300:
+                self.last_step = now
+                output = ramp(current, goal, 24, 24)
+            else:
+                output = current if goal and current else goal
+            output = max(safety, output)
+            self.next_step = self.last_step + 300 if output != goal else None
+            if self.preview is None and self.next_step is None:
+                self.last_step = None
+        else:
+            output = goal
+        if not output:
+            self.kick_until = 0
+            return 0
+        if not current:
+            self.kick_until = now + 3000
+        return max(output, self.caps["min_pwm"], 128 if now < self.kick_until else 0)

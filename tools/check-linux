@@ -19,7 +19,7 @@ for suite in tools/test-handoff.py tests/updates/test_guard.py tests/updates/tes
     tests/session-launch/test_device_status.py tests/session-launch/test_stage_armada.py \
     tests/buttons/test_buttons.py tests/buttons/test_odin_controller.py tests/buttons/test_ally_controller.py \
     tests/notifications/test_notifications.py tests/session-launch/test_session_launch.py \
-    platform/armada/power/test_lease.py platform/armada/power/test_profiles.py \
+    platform/armada/power/test_lease.py platform/armada/power/test_profiles.py platform/armada/power/test_fan.py \
     tests/session-launch/test_focus_guard.py crates/device/tests/platform_test.py; do
     python3 -I -B "$suite"
 done

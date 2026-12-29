@@ -1,0 +1,77 @@
+#!/usr/bin/python3 -IB
+"""Optional, digest-pinned entry point for the installed Armada power service."""
+from hashlib import sha256
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import os
+from pathlib import Path
+import stat
+import sys
+
+
+DAEMON = Path("/usr/libexec/armada/armada-powerd")
+DIGEST = "aaabfa35b90ac325838c59118e41fb43294f197201cec1477d1429e589e30129"
+DATA = Path("/var/usrlocal/libexec/wdeck-armada-power")
+HELPER = DATA.parent / "wdeck-power-session"
+
+
+def trusted(path):
+    if path.resolve(strict=True) != path:
+        raise ValueError("unexpected service path")
+    for parent in (*path.parents, path):
+        info = parent.lstat()
+        if info.st_uid or info.st_mode & 0o022:
+            raise ValueError("untrusted service path")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("expected service file")
+
+
+def load(name, path, source=None):
+    loader = SourceFileLoader(name, str(path))
+    module = module_from_spec(spec_from_loader(name, loader))
+    if source is None:
+        loader.exec_module(module)
+    else:
+        # Execute exactly the verified bytes, without consulting bytecode caches.
+        exec(loader.source_to_code(source, str(path)), module.__dict__)
+    return module
+
+
+def configure():
+    for path in (DAEMON, HELPER, *(DATA / file for file in (
+            "fan_adapter.py", "fan_hardware.py", "fan_policy.py", "profiles.py", "handheld.py"))):
+        trusted(path)
+    installed = DAEMON.read_bytes()
+    if sha256(installed).hexdigest() != DIGEST:
+        raise ValueError("unsupported power service")
+    sys.path.insert(0, str(DATA))
+    import handheld
+    if handheld.detect() != handheld.ODIN_3:
+        raise ValueError("unsupported board")
+    import fan_adapter
+    lease = load("wdeck_power_lease", HELPER)
+    service = load("armada_powerd", DAEMON, installed)
+    service.ArmadaPower = fan_adapter.adapted_class(service, lease)
+    return service, fan_adapter.FUSE
+
+
+def main():
+    sys.argv[0] = str(DAEMON)
+    if len(sys.argv) == 1:
+        try:
+            service, fuse = configure()
+            # A crash, watchdog kill or adapter fault leaves a boot-local
+            # latch. The next invocation runs the unmodified vendor daemon.
+            with fuse.open("x") as marker:
+                marker.write(f"{os.getpid()}\n")
+            service.main()
+            if not service.ArmadaPower.failed:
+                fuse.unlink()
+            return
+        except Exception:
+            print("wDeck fan integration unavailable; starting Armada", file=sys.stderr)
+    os.execv(DAEMON, sys.argv)
+
+
+if __name__ == "__main__":
+    main()

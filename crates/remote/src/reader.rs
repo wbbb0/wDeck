@@ -1,5 +1,6 @@
 use super::*;
 use crate::private_io::{Secret, Sensitive};
+use crate::save::{Action, SavePath};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -8,6 +9,19 @@ use std::{
 };
 
 pub trait Provider {
+    fn make_save_directory(&mut self, _dir: &SaveDirectory) -> Result<()> {
+        Err(NetworkError::Invalid)
+    }
+
+    fn publish_save(
+        &mut self,
+        _target: &SaveTarget,
+        _data: &[u8],
+        _commit: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        Err(NetworkError::Invalid)
+    }
+
     fn list(&mut self, path: &[String]) -> Result<DirectoryListing>;
     fn stat(&mut self, path: &[String]) -> std::result::Result<FileDetails, ReadFailure>;
     fn stream(
@@ -68,6 +82,8 @@ pub(super) enum Request {
     Stat(Vec<String>),
     Read(Vec<String>, ReadSpec),
     Resume(bool),
+    SaveDirectory(SavePath),
+    Publish(SavePath, Action, usize),
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Reply {
@@ -78,6 +94,8 @@ pub(super) enum Reply {
     Probe(usize),
     Chunk(usize),
     Restart,
+    Prepared,
+    Published(bool),
     Error(NetworkError),
     ReadError(ReadFailure),
 }
@@ -116,12 +134,31 @@ fn run(
             .to_owned(),
     )?;
     drop(bytes);
-    let mut provider = connect(endpoint, pass)?;
+    let mut provider = connect(endpoint.clone(), pass)?;
     reply(out, &Reply::Ok)?;
     out.flush().map_err(|_| NetworkError::Offline)?;
     while let Ok(request) = wdeck_protocol::receive(&mut input, wdeck_protocol::REQUEST_LIMIT) {
         match request {
             Request::Connect(..) | Request::Resume(..) => return Err(NetworkError::Invalid),
+            Request::SaveDirectory(path) => {
+                provider.make_save_directory(&path.directory(&endpoint)?)?;
+                reply(out, &Reply::Ok)?;
+            }
+            Request::Publish(path, action, len) => {
+                let target = path.target(&endpoint, action, len)?;
+                let mut data = vec![0; len];
+                input
+                    .read_exact(&mut data)
+                    .map_err(|_| NetworkError::Offline)?;
+                let published = provider.publish_save(&target, &data, &mut || {
+                    reply(out, &Reply::Prepared)?;
+                    match wdeck_protocol::receive(&mut input, wdeck_protocol::REQUEST_LIMIT) {
+                        Ok(Request::Resume(true)) => Ok(()),
+                        _ => Err(NetworkError::Cancelled),
+                    }
+                })?;
+                reply(out, &Reply::Published(published))?;
+            }
             Request::List(parts) => reply(out, &Reply::List(provider.list(&parts)?))?,
             Request::Stat(parts) => match provider.stat(&parts) {
                 Ok(stamp) => reply(out, &Reply::Stamp(stamp))?,

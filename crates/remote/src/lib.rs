@@ -7,6 +7,7 @@ mod pool;
 mod private_io;
 mod read_failure;
 mod reader;
+mod save;
 mod smb;
 mod vault;
 
@@ -14,9 +15,11 @@ pub use attributes::{strong_etag, FileDetails, FileVersion, ModificationTime};
 pub use listing::{DirectoryListing, ListedVersion, Omission, OmittedEntry};
 pub use pool::{
     ClearConnection, Client, DiscoveryReader, LoginRevision, NewConnection, Pool, Reader,
+    SaveRemote,
 };
 pub use read_failure::{FileStamp, ReadFailure, ReadPhase};
 pub use reader::{reader_main, reader_main_with, Provider, ReadEvent, ReadSpec};
+pub use save::{SaveDirectory, SaveTarget};
 use wdeck_protocol::{
     checked_network_name, ConnectionInfo, Endpoint, NetworkError, NetworkProtocol, NetworkSummary,
     RemotePath,

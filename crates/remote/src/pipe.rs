@@ -160,6 +160,41 @@ impl Pipe {
                 .unwrap_or(NetworkError::Offline)),
         }
     }
+    pub fn make_save_directory(
+        &mut self,
+        path: crate::save::SavePath,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        self.send(&Request::SaveDirectory(path), stop)?;
+        match self.read(stop)? {
+            Reply::Ok => Ok(()),
+            _ => Err(NetworkError::Invalid),
+        }
+    }
+
+    pub fn publish_save(
+        &mut self,
+        path: crate::save::SavePath,
+        action: crate::save::Action,
+        bytes: &[u8],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        self.send(&Request::Publish(path, action, bytes.len()), stop)?;
+        Deadline::new(IO_TIME, stop).write(&mut self.stdin, bytes)?;
+        match self.read(stop)? {
+            Reply::Published(false) => return Ok(false),
+            Reply::Prepared => (),
+            _ => return Err(NetworkError::Invalid),
+        }
+        // Recheck cancellation and the exact login after the slow upload,
+        // immediately before the provider publishes the staged object.
+        self.send(&Request::Resume(true), stop)?;
+        match self.read(stop)? {
+            Reply::Published(created) => Ok(created),
+            _ => Err(NetworkError::Invalid),
+        }
+    }
+
     pub fn list(&mut self, path: &[String], stop: &dyn Fn() -> bool) -> Result<DirectoryListing> {
         let stage = if self.server_root && path.is_empty() {
             "shares"

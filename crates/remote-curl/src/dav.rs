@@ -9,6 +9,8 @@ use wdeck_remote::{
     ReadSpec, Result,
 };
 
+mod saves;
+
 const PROPERTIES: &[u8] = br#"<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getetag/></d:prop></d:propfind>"#;
 
 pub(crate) struct WebDav(Transport);
@@ -73,6 +75,19 @@ impl WebDav {
 }
 
 impl Provider for WebDav {
+    fn make_save_directory(&mut self, dir: &wdeck_remote::SaveDirectory) -> Result<()> {
+        self.mkdir_save(dir)
+    }
+
+    fn publish_save(
+        &mut self,
+        target: &wdeck_remote::SaveTarget,
+        data: &[u8],
+        commit: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        self.write_save(target, data, commit)
+    }
+
     fn list(&mut self, path: &[String]) -> Result<DirectoryListing> {
         let url = self.0.url(path, true)?;
         let easy = self.0.request(path, true, true)?;

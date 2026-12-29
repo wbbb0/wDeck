@@ -232,20 +232,13 @@ impl Core {
         )
     }
     pub(super) fn task_identity(&self, id: &str) -> (String, String) {
-        if let Some(game) = self.games.iter().find(|r| r.id() == id) {
-            return (game.install.name.clone(), game.install.art.cover.clone());
+        use tasks::Identity;
+        match Identity::resolve(id, &self.games, &self.apps) {
+            Identity::Steam => ("Steam".into(), String::new()),
+            Identity::Desktop(app) => (app.title.clone(), app.icon.clone()),
+            Identity::Game(game) => (game.install.name.clone(), game.install.art.cover.clone()),
+            Identity::Unknown => ("应用".into(), String::new()),
         }
-        if let Some(app) = self
-            .apps
-            .iter()
-            .find(|app| Some(app.id.as_str()) == id.strip_prefix("app:"))
-        {
-            return (app.title.clone(), app.icon.clone());
-        }
-        (
-            if id == "steam" { "Steam" } else { "应用" }.into(),
-            String::new(),
-        )
     }
     pub(super) fn background_exit(&self, id: &str) -> Option<tasks::BackgroundExit> {
         if self.activity.closing(id)

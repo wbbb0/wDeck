@@ -206,6 +206,23 @@ impl Home {
     fn applications(&mut self) -> bool {
         self.app_grid.replace(&self.apps, self.all)
     }
+    fn update_applications(
+        &mut self,
+        c: &mut Context,
+        apps: Vec<Application>,
+        blurred_apps: Vec<String>,
+    ) {
+        self.apps = apps;
+        self.blurred_apps = blurred_apps;
+        if self.applications() && self.tab == 0 {
+            c.cancel_scroll(Surface::Applications);
+            // A tile can move away and back between press and release.
+            // Leave any foreground settings sheet or dialog alone.
+            if !c.w.get_subpage() && !c.w.get_modal() {
+                c.w.set_dialog_context(c.w.get_dialog_context().wrapping_add(1));
+            }
+        }
+    }
     fn library_menu(&mut self, c: &mut Context) {
         let l = self.current();
         l.cancel();
@@ -833,11 +850,8 @@ impl wdeck_ui::Application for Home {
                     .collect();
                 let library_interrupted = self.lib.reconcile(Some(games.clone()));
                 let favorites_interrupted = self.favorites.reconcile(Some(games));
-                self.apps = apps;
-                self.blurred_apps = blurred_apps;
-                let applications_changed = self.applications();
+                self.update_applications(c, apps, blurred_apps);
                 match self.tab {
-                    0 if applications_changed => c.cancel_scroll(Surface::Applications),
                     1 if library_interrupted => {
                         c.cancel_scroll(Surface::LibraryGrid);
                         c.cancel_scroll(Surface::LibraryFeatured);
@@ -845,6 +859,9 @@ impl wdeck_ui::Application for Home {
                     2 if favorites_interrupted => c.cancel_scroll(Surface::LibraryGrid),
                     _ => {}
                 }
+            }
+            Action::Receive(Event::Applications { apps, blurred_apps }) => {
+                self.update_applications(c, apps, blurred_apps);
             }
             Action::Receive(Event::GameTask { id, task }) => self.update_task(id, task),
             Action::Receive(Event::GameState { id, state }) => {

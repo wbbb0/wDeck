@@ -242,6 +242,8 @@ def client(app, role, tmp, *, task=None, page=None, standby=False, before_show=N
 
 def exercise_frame_gate(app, tmp):
     with client(app, "home", tmp) as (link, window):
+        write(link, {"Library": dict(games=[], apps=[])})
+
         def blocked(serial):
             write(link, {"Navigate": "x"})
             write(link, {"Ping": serial})
@@ -254,8 +256,9 @@ def exercise_frame_gate(app, tmp):
             write(link, {"Activation": dict(generation=generation, active=True,
                                              visible=True, task="home")})
             write(link, {"HomeTab": "system"})
+            write(link, {"Applications": dict(apps=[], blurred_apps=[])})
             blocked(generation)
-            frame = dict(target=target, content=1)
+            frame = dict(target=target, content=2)
             write(link, {"PresentFrame": frame})
             frame_reply(link, "FrameReady", frame)
             if generation == 2:
@@ -3018,6 +3021,10 @@ def exercise_game_launch(app, out, tmp):
             raise AssertionError(f"The expanding stage did not paint an intermediate width: {widths}")
 
         rect = play()
+        # Updating applications cannot retire the active game's entry.
+        send(link, {"Applications": dict(apps=[], blurred_apps=[":steam"])})
+        send(link, {"Ping": 74})
+        assert read(link, anchors=True)["command"] == {"Pong": 74}
         phase(launch, rect)
         send(link, {"GameState": dict(id=game["id"], state=dict(running=True, starting=True))})
         wait_for_expansion(rect)
@@ -3109,14 +3116,31 @@ def exercise_home_anchors(app, tmp):
         for nav in ["right", "right"]:
             send(link, {"Navigate": nav})
 
-        def launch(id):
-            send(link, {"Navigate": "a"})
+        def launched(id):
             anchor = read(link, anchors=True)["command"]["LaunchAnchor"]
             assert anchor["task"] == f"app:{id}" and anchor["rect"], anchor
             assert read(link, anchors=True)["command"] == {"Application": {"id": id, "pin": False}}
             return anchor["rect"]
 
+        def launch(id):
+            send(link, {"Navigate": "a"})
+            return launched(id)
+
         alpha = launch("alpha")
+        # Reorder and restore before release. Matching the final id alone
+        # would let the old press launch the application again.
+        screen = ImageGrab.grab()
+        x = round((alpha["x"] + alpha["width"] / 2) * screen.width / 1000)
+        y = round((alpha["y"] + alpha["height"] / 2) * screen.height / 1000)
+        xd("mousemove", x, y, "mousedown", 1, "sleep", .04)
+        for items in (apps[::-1], apps):
+            send(link, {"Applications": dict(apps=items, blurred_apps=[])})
+        assert read(link, anchors=True)["command"] == {"LaunchAnchor": {"task": "app:alpha", "rect": None}}
+        xd("mouseup", 1)
+        send(link, {"Ping": 75})
+        assert read(link, anchors=True)["command"] == {"Pong": 75}
+        xd("click", 1)
+        assert launched("alpha") == alpha
         send(link, {"Navigate": "right"})
         beta = launch("beta")
         assert alpha["x"] + alpha["width"] <= beta["x"] and alpha["y"] == beta["y"], (alpha, beta)
@@ -3182,10 +3206,11 @@ def exercise_home_anchors(app, tmp):
         send(link, {"Navigate": "right"})
         launch("beta")
         send(link, {"Activation": dict(generation=2, active=False, visible=False, task="home")})
-        send(link, {"Library": dict(games=[], apps=[application("gamma"), apps[1]])})
+        send(link, {"Applications": dict(apps=[application("gamma"), apps[1]], blurred_apps=[])})
         anchor = read(link, anchors=True)
         assert anchor["generation"] == 2
         assert anchor["command"] == {"LaunchAnchor": {"task": "app:alpha", "rect": None}}, anchor
+        send(link, {"Library": dict(games=[], apps=[application("gamma"), apps[1]])})
         send(link, {"Ping": 73})
         assert read(link, anchors=True)["command"] == {"Pong": 73}, "unchanged Beta entry was revoked"
         send(link, {"Activation": dict(generation=3, active=True, visible=True, task="home")})

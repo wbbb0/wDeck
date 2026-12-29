@@ -480,6 +480,12 @@ pub enum Event {
         #[serde(default)]
         blurred_apps: Vec<String>,
     },
+    /// Replace only Home's desktop applications and preview policy.
+    /// A new Home client always receives Library first.
+    Applications {
+        apps: Vec<Application>,
+        blurred_apps: Vec<String>,
+    },
     GameState {
         id: String,
         state: GameState,
@@ -569,7 +575,8 @@ impl Event {
             | Self::Pick { .. }
             | Self::OpenPath(_)
             | Self::RestoreFileTab(_)
-            | Self::Library { .. } => previous + 1,
+            | Self::Library { .. }
+            | Self::Applications { .. } => previous + 1,
             _ => previous,
         }
     }

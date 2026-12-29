@@ -227,6 +227,7 @@ impl Action {
                     | Event::Tabs { .. }
                     | Event::HomeTab(_)
                     | Event::Library { .. }
+                    | Event::Applications { .. }
                     | Event::GameState { .. }
                     | Event::GameVisited { .. }
                     | Event::Tasks(_)
@@ -1424,6 +1425,7 @@ impl Runtime {
                 event,
                 Action::Receive(
                     Event::Library { .. }
+                        | Event::Applications { .. }
                         | Event::GameState { .. }
                         | Event::GameVisited { .. }
                         | Event::HomeTab(_)

@@ -3103,7 +3103,7 @@ def exercise_game_launch(app, out, tmp):
 
 
 def exercise_home_anchors(app, tmp):
-    with client(app, "home", tmp) as (link, _):
+    with client(app, "home", tmp) as (link, win):
         icon = tmp / "application-icon.png"
         Image.new("RGB", (96, 96), "#ea219a").save(icon)
 
@@ -3132,15 +3132,36 @@ def exercise_home_anchors(app, tmp):
         screen = ImageGrab.grab()
         x = round((alpha["x"] + alpha["width"] / 2) * screen.width / 1000)
         y = round((alpha["y"] + alpha["height"] / 2) * screen.height / 1000)
-        xd("mousemove", x, y, "mousedown", 1, "sleep", .04)
-        for items in (apps[::-1], apps):
-            send(link, {"Applications": dict(apps=items, blurred_apps=[])})
-        assert read(link, anchors=True)["command"] == {"LaunchAnchor": {"task": "app:alpha", "rect": None}}
-        xd("mouseup", 1)
-        send(link, {"Ping": 75})
-        assert read(link, anchors=True)["command"] == {"Pong": 75}
-        xd("click", 1)
-        assert launched("alpha") == alpha
+        revoked_alpha = {"LaunchAnchor": {"task": "app:alpha", "rect": None}}
+
+        def check_release():
+            send(link, {"Ping": 75})
+            reply = read(link, anchors=True)["command"]
+            assert reply == {"Pong": 75}, reply
+            xd("click", 1)
+            assert launched("alpha") == alpha
+
+        with browser_press(link, win, x, y):
+            for items in (apps[::-1], apps):
+                send(link, {"Applications": dict(apps=items, blurred_apps=[])})
+            assert read(link, anchors=True)["command"] == revoked_alpha
+        check_release()
+
+        # A local filter change removes the unpinned tile and puts it back
+        # before any reply to Refresh. It must also retire the original press.
+        send(link, {"Navigate": "x"})
+        assert read(link)["command"] == "Refresh"
+        unpinned = [dict(item, pinned=False) for item in apps]
+        send(link, {"Applications": dict(apps=unpinned, blurred_apps=[])})
+        browse_applied(link)
+        with browser_press(link, win, x, y):
+            send(link, {"Navigate": "x"})
+            assert read(link, anchors=True)["command"] == revoked_alpha
+            send(link, {"Navigate": "x"})
+            assert read(link)["command"] == "Refresh"
+        check_release()
+        send(link, {"Applications": dict(apps=apps, blurred_apps=[])})
+        send(link, {"Navigate": "x"})
         send(link, {"Navigate": "right"})
         beta = launch("beta")
         assert alpha["x"] + alpha["width"] <= beta["x"] and alpha["y"] == beta["y"], (alpha, beta)

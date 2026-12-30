@@ -427,7 +427,7 @@ def exercise(app,dir,tmp):
         click(240)
         assert_brand(screenshot(dir,"applications"), brand, True)
         key("Return")
-        assert read(link)["command"] == {"Open": {"Files": None}}
+        assert read(link)["command"] == {"Open": "Steam"}
         click(520)
         key("Return")
         assert read(link)["command"] == {"Open": "Layouts"}
@@ -3364,10 +3364,6 @@ def exercise_home_anchors(app, tmp):
         apps = [application("alpha", str(icon)), application("beta")]
         send(link, {"Library": dict(games=[], apps=apps)})
         send(link, {"HomeTab": "apps"})
-        for nav in ["right", "right"]:
-            send(link, {"Navigate": nav})
-        send(link, {"Navigate": "a"})
-        assert read(link, anchors=True)["command"] == {"Open": "Gallery"}
         send(link, {"Navigate": "right"})
 
         def launched(id):
@@ -3465,7 +3461,6 @@ def exercise_home_anchors(app, tmp):
         # Native Steam uses the same waiting surface even without a decoded icon.
         send(link, {"HomeTab": "apps"})
         send(link, {"Navigate": "left"})
-        send(link, {"Navigate": "left"})
         send(link, {"Navigate": "a"})
         anchor = read(link, anchors=True)["command"]["LaunchAnchor"]
         assert anchor["task"] == "steam" and anchor["rect"], anchor
@@ -3477,7 +3472,6 @@ def exercise_home_anchors(app, tmp):
         switcher_motion(link, 1)
         time.sleep(.25)
 
-        send(link, {"Navigate": "right"})
         send(link, {"Navigate": "right"})
         alpha = launch("alpha")
         send(link, {"Navigate": "right"})
@@ -3537,7 +3531,7 @@ def exercise_dialog_handoff(app, tmp):
         send(link, {"Page": None})
         fence(77)
         xd("click", 1)
-        assert read(link)["command"] == {"Open": {"Files": None}}, "retiring dialog swallowed an immediate tap"
+        assert read(link)["command"] == {"Open": "Steam"}, "retiring dialog swallowed an immediate tap"
         xd("mousedown", 1)
         send(link, {"Navigate": "y"})
         fence(78)
@@ -3547,7 +3541,7 @@ def exercise_dialog_handoff(app, tmp):
         time.sleep(.035)
         fence(80)
         xd("click", 1)
-        assert read(link)["command"] == {"Open": {"Files": None}}, "fresh tap did not reach the app grid"
+        assert read(link)["command"] == {"Open": "Steam"}, "fresh tap did not reach the app grid"
         print("Dialog replacement dropped old pointer presses and closing restored pointer input")
 
 

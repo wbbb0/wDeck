@@ -1,4 +1,4 @@
-"""Exercise both Home entries for Gallery on a private Xvfb display."""
+"""Exercise Home system entries and the application grid on a private Xvfb display."""
 import os
 from pathlib import Path
 import runpy
@@ -39,6 +39,8 @@ def exercise(link, out):
     nav("a")
     fence()
     smoke["activate_client"](link, "home", 3)
+    # X11 input and socket events are independent. Wait for CommitFrame.
+    fence()
     key("Return")
     opened("Gallery")
     for light in (False, True):
@@ -61,11 +63,34 @@ def exercise(link, out):
         key("Down", "Return")
         opened("Gallery")
 
-    nav("b", "lb", "right", "right", "a")
-    opened("Gallery")
-    nav("y")
+    # Neither system shortcut has a context menu. A still opens the same tool.
+    for point, route in [((720, 400), "Gallery"), ((250, 280), {"Files": None})]:
+        if route != "Gallery":
+            nav("up", "left")
+        nav("y")
+        fence()
+        x, y = smoke["header_coordinates"](frame, point)
+        xd("mousemove", x, y, "click", 3)
+        fence()
+        nav("a")
+        opened(route)
+    nav("b", "lb")
+    for all_apps in (False, True):
+        if all_apps:
+            nav("x")
+            assert read(link)["command"] == "Refresh"
+        nav("right", "right")
+        fence()
+        smoke["screenshot"](out, "all-apps" if all_apps else "pinned-apps")
+        nav("a")
+        assert read(link)["command"] == {"Open": "Steam"}
+    nav("y", "a")
+    assert read(link)["command"] == {"PreviewBlur": dict(id=":steam", blurred=True)}
+    nav("rb", "rb", "rb")
     fence()
-    nav("rb", "rb", "rb", "a")
+    nav("a")
+    opened({"Files": None})
+    nav("right", "down", "a")
     opened("Gallery")
     nav("x")
     opened("Power")

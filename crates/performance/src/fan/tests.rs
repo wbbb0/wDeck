@@ -110,8 +110,14 @@ fn linked_requests_remain_valid_for_strict_v1_readers_after_projection() {
 }
 
 #[test]
-fn negotiate_boost_only_on_hello_and_retry_an_explicit_legacy_rejection_once() {
-    for legacy in [true, false] {
+fn negotiate_complete_fan_capabilities_or_retry_an_explicit_legacy_rejection_once() {
+    for (legacy, boost, linked) in [
+        (true, false, false),
+        (false, true, true),
+        (false, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
         let (mut client, server) = UnixStream::pair().unwrap();
         let peer = thread::spawn(move || {
             let mut reader = io::BufReader::new(server);
@@ -119,7 +125,7 @@ fn negotiate_boost_only_on_hello_and_retry_an_explicit_legacy_rejection_once() {
             reader.read_line(&mut line).unwrap();
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&line).unwrap(),
-                json!({"op":"hello","v":1,"boost":true})
+                json!({"op":"hello","v":1,"boost":true,"linked":true})
             );
             if legacy {
                 writeln!(
@@ -140,8 +146,10 @@ fn negotiate_boost_only_on_hello_and_retry_an_explicit_legacy_rejection_once() {
                 "caps":{"board":c.board,"stop":false,"min_pwm":40,"quantum":8,"max_restart":51,
                 "defaults":c.defaults,"guards":c.guards},
                 "status":{"profile":"balanced","reason":"automatic","epoch":1}});
-            if !legacy {
+            if boost {
                 reply["caps"]["boost"] = true.into();
+            }
+            if linked {
                 reply["caps"]["linked"] = true.into();
             }
             writeln!(reader.get_mut(), "{reply}").unwrap();
@@ -153,9 +161,13 @@ fn negotiate_boost_only_on_hello_and_retry_an_explicit_legacy_rejection_once() {
                 lease: 0,
                 ticket: 1,
             },
-        )
-        .unwrap();
+        );
         peer.join().unwrap();
+        if boost != linked || boost == legacy {
+            assert_eq!(state.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            continue;
+        }
+        let state = state.unwrap();
         let caps = state.caps.unwrap();
         assert_eq!(caps.boost, !legacy);
         assert_eq!(caps.linked, !legacy);

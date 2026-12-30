@@ -115,8 +115,11 @@ def evaluate(caps, name, curve, temp, stopped):
     quantum = caps["quantum"]
     requested = interpolate(curve["points"], temp) * 255 / 100
     guard = math.ceil(floor_at(caps["guards"][name], temp))
-    value = max(caps["min_pwm"], min(255, round(requested / quantum) * quantum), guard)
-    reason = "hot" if requested < guard else "minimum" if requested < caps["min_pwm"] else None
+    quantized = min(255, round(requested / quantum) * quantum)
+    value = max(caps["min_pwm"], quantized, guard)
+    reason = None
+    if value > quantized:
+        reason = "hot" if guard == value else "minimum"
     return value, reason
 
 
@@ -279,25 +282,27 @@ class Policy:
         self.target = wanted
         self.reason = "normal"
         goal = self.normal
+        required = wanted
         if self.preview:
             draft, name, step = (self.preview[key] for key in ("curve", "profile", "step"))
             simulated = 15 + 5 * step if step else temp
-            self.target, limited = evaluate(self.caps, name, draft, simulated, self.preview_off)
+            self.target, preview_limit = evaluate(self.caps, name, draft, simulated, self.preview_off)
             self.preview_off = self.target == 0
-            demand = (target(self.caps, name, draft, temp, current == 0)
-                      if name == self.profile else wanted)
+            demand, demand_limit = (evaluate(self.caps, name, draft, temp, current == 0)
+                                    if name == self.profile else (wanted, limited))
             effective = draft if name == self.profile else curve
             if not demand and peak >= effective["points"][0][0] + (effective["h"] if not current else 0):
                 demand = self.caps["min_pwm"]
-            goal = max(demand, self.target)
+            goal = required = max(demand, self.target)
             self.reason = "demand" if demand > self.target else "preview"
-        if guard:
-            self.reason = "hot"
-        elif charge:
-            self.reason = "charging"
-        elif self.caps.get("linked") and self.reason != "demand":
+            limited = demand_limit if demand > self.target else preview_limit
+        # Compare against the requested target, before the ramp and safety
+        # floors. A connected charger or a warm sensor alone is not a limit.
+        if safety > required:
+            self.reason = "hot" if guard == safety else "charging"
+        elif self.caps.get("linked") or limited == "hot":
             self.reason = limited or self.reason
-        if self.caps.get("linked") and self.motion.floor(now) > max(safety, goal):
+        if self.caps.get("linked") and self.motion.floor(now) > max(safety, goal, required):
             self.reason = "boost"
         safety = max(safety, self.motion.floor(now))
         goal = max(safety, goal)

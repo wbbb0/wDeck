@@ -334,6 +334,7 @@ fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<State> {
     body["v"] = 1.into();
     if hello {
         body["boost"] = true.into();
+        body["linked"] = true.into();
     } else {
         body["lease"] = request.lease.into();
         body["seq"] = request.ticket.into();
@@ -343,10 +344,10 @@ fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<State> {
     let mut bytes = round_trip(stream, &body, deadline, &mut buffer)?;
     // Original v1 keeps the connection in the handshake state when it
     // rejects an unknown hello field. Never retry commands or lost replies.
-    if hello
+    let legacy = hello
         && serde_json::from_slice::<serde_json::Value>(bytes)?
-            == serde_json::json!({"ok":false,"error":"invalid"})
-    {
+            == serde_json::json!({"ok":false,"error":"invalid"});
+    if legacy {
         bytes = round_trip(
             stream,
             &serde_json::json!({"op":"hello","v":1}),
@@ -363,7 +364,11 @@ fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<State> {
         || s.applied.is_some() && s.applied != s.accepted
         || s.accepted.is_some_and(|v| v > i64::MAX as u64)
         || if hello {
-            state.seq.is_some() || !state.caps.as_ref().is_some_and(|c| c.valid())
+            state.seq.is_some()
+                || !state
+                    .caps
+                    .as_ref()
+                    .is_some_and(|c| c.valid() && c.boost != legacy && c.linked != legacy)
         } else {
             state.lease != request.lease
                 || state.seq != Some(request.ticket)

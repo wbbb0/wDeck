@@ -55,6 +55,43 @@ def step(p, now, current, temp=36, peak=None, regular=True, online=False, charge
 
 
 class PolicyTest(unittest.TestCase):
+    def test_only_the_highest_floor_that_raises_the_target_is_reported(self):
+        for requested, mean, peak, charging, boost, expected in (
+                (100, 36, 36, 51, 0, (255, "normal")),
+                (100, 77, 96, 188, 100, (255, "normal")),
+                (0, 77, 77, 188, 0, (188, "charging")),
+                (0, 36, 77, 188, 0, (188, "charging")),
+                (0, 36, 90, 188, 0, (204, "hot")),
+                (0, 36, 90, 188, 100, (255, "boost")),
+                (0, 36, 77, 188, 50, (188, "charging")),
+                (0, 36, 36, 32, 0, (40, "minimum")),
+                (0, 36, 36, 0, 0, (40, "minimum"))):
+            with self.subTest(requested=requested, mean=mean, peak=peak,
+                              charging=charging, boost=boost):
+                p = applied()
+                p.caps["linked"] = True
+                c = p.profiles["balanced"]
+                c["points"] = [[x, requested] for x in (20, 40, 60, 100)]
+                c["boost"] = dict(enabled=bool(boost), strength=boost or 50)
+                for now in (0, 100):
+                    output = step(p, now, p.pwm or 0, mean, peak, regular=False,
+                                  online=True, charge=charging)
+                    self.assertEqual((output, p.reason), expected)
+
+    def test_preview_distinguishes_real_demand_hotspot_and_charging_from_high_request(self):
+        p = applied()
+        p.caps["linked"] = True
+        step(p, 0, 40, 60)
+        for now, tick, peak, charge, expected in (
+                (100, 17, 90, 188, "preview"),
+                (200, 1, 60, 51, "demand"),
+                (300, 1, 77, 188, "charging"),
+                (400, 1, 90, 188, "hot")):
+            p.command(preview(p, now, tick), now)
+            step(p, now, p.pwm, 60, peak, regular=False, online=True, charge=charge)
+            self.assertEqual(p.reason, expected)
+            self.assertGreaterEqual(p.pwm, charge)
+
     def test_linked_requests_do_not_replace_the_nonzero_floor_or_hot_guards(self):
         p = applied()
         p.caps["linked"] = True
@@ -609,7 +646,7 @@ class AdapterTest(unittest.TestCase):
         self.sock.connect(f"\0wdeck-fan-v1-{self.pid}")
         self.pump()
         self.seq, self.token = 0, None
-        reply = self.ask("hello", **({"boost": True} if boost else {}))
+        reply = self.ask("hello", **({"boost": True, "linked": True} if boost else {}))
         self.assertTrue(reply["caps"]["stop"])
         self.assertEqual(reply["caps"].get("boost", False), boost)
         self.assertEqual(reply["caps"].get("linked", False), boost)
@@ -690,6 +727,19 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(self.ask("apply", rev=1, profiles=self.profiles)["error"], "invalid")
         del c["boost"]
         self.assertEqual(self.ask("apply", rev=1, profiles=self.profiles)["status"]["pwm"], 128)
+
+    def test_partial_capabilities_do_not_negotiate_the_extended_protocol(self):
+        self.start()
+        self.sock = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        self.sock.settimeout(.5)
+        self.sock.connect(f"\0wdeck-fan-v1-{self.pid}")
+        self.pump()
+        self.token = None
+        for fields in (dict(boost=True), dict(linked=True), dict(boost=True, linked=1)):
+            self.assertEqual(self.ask("hello", **fields), dict(ok=False, error="invalid"))
+        caps = self.ask("hello")["caps"]
+        self.assertNotIn("boost", caps)
+        self.assertNotIn("linked", caps)
 
     def test_three_profiles_stop_start_apply_power_and_recovery(self):
         self.start()

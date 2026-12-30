@@ -199,8 +199,8 @@ class Adapter:
         policy = self.policy
         reply = dict(ok=True, v=1, lease=self.token)
         if self.seq < 0:
-            if request.get("boost") is True:
-                check(request == {"v": 1, "op": "hello", "boost": True})
+            if request.get("boost") is True and request.get("linked") is True:
+                check(request == {"v": 1, "op": "hello", "boost": True, "linked": True})
                 policy.caps["boost"] = True
                 policy.caps["linked"] = True
             else:

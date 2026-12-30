@@ -1,22 +1,11 @@
 use std::ops::Range;
-use wdeck_protocol::{Application, ManagementKind, Nav, Role, Route};
+use wdeck_protocol::{Application, Nav};
 use wdeck_ui::scroll::Axis;
 use wdeck_ui::{slint::Image, Line};
 
 pub const CELL_WIDTH: f32 = 100.;
 pub const ROW_HEIGHT: f32 = 92.;
 pub const HEADING_HEIGHT: f32 = 49.;
-pub const GALLERY_TITLE: &str = Role::App(ManagementKind::Gallery).caption();
-pub const GALLERY_ICON: &str = "gallery";
-
-pub fn builtin_route(key: &str) -> Option<Route> {
-    match key {
-        "files" => Some(Route::Files(None)),
-        "gallery" => Some(Route::Gallery),
-        "steam" => Some(Route::Steam),
-        _ => None,
-    }
-}
 
 pub struct AppTile {
     pub id: String,
@@ -26,11 +15,6 @@ pub struct AppTile {
 }
 
 impl AppTile {
-    pub fn has_menu(&self) -> bool {
-        // Management windows do not participate in application previews.
-        self.id != ":gallery"
-    }
-
     pub fn line(&self, old: Option<&Line>, pix: Image) -> Option<Line> {
         if old.is_some_and(|v| {
             v.id == self.id.as_str()
@@ -49,12 +33,12 @@ impl AppTile {
         })
     }
 
-    fn builtin(id: &str, title: &str, glyph: &'static str) -> Self {
+    fn steam() -> Self {
         Self {
-            id: id.into(),
-            title: title.into(),
+            id: ":steam".into(),
+            title: "Steam".into(),
             icon: String::new(),
-            glyph,
+            glyph: "steam",
         }
     }
 }
@@ -83,11 +67,7 @@ impl Default for AppGrid {
 
 impl AppGrid {
     pub fn replace(&mut self, apps: &[Application], all: bool) -> bool {
-        let mut tiles = vec![
-            AppTile::builtin(":files", "文件管理", "folder"),
-            AppTile::builtin(":steam", "Steam", "steam"),
-            AppTile::builtin(":gallery", GALLERY_TITLE, GALLERY_ICON),
-        ];
+        let mut tiles = vec![AppTile::steam()];
         tiles.extend(
             apps.iter()
                 .filter(|app| all || app.pinned)
@@ -219,7 +199,7 @@ mod tests {
 
     #[test]
     fn application_tiles_only_reuse_current_identity_title_glyph_and_icon() {
-        let mut app = AppTile::builtin(":files", "文件管理", "folder");
+        let mut app = AppTile::steam();
         let first = app.line(None, Image::default()).unwrap();
         assert!(app.line(Some(&first), Image::default()).is_none());
         app.id = "new".into();
@@ -247,11 +227,10 @@ mod tests {
         grid.replace(&apps, false);
         assert_eq!(grid.tile().unwrap().id, "app-6");
         assert!(!grid.locate("app-7"));
-        assert_eq!(grid.tiles[1].id, ":steam");
-        assert!(grid.locate(":gallery"));
-        assert!(!grid.tile().unwrap().has_menu());
+        assert_eq!(grid.tiles[0].id, ":steam");
+        assert!(grid.locate(":steam"));
         grid.replace(&apps, true);
-        assert_eq!(grid.tile().unwrap().id, ":gallery");
+        assert_eq!(grid.tile().unwrap().id, ":steam");
     }
 
     #[test]
@@ -268,7 +247,7 @@ mod tests {
         assert!(!grid.replace(&apps, false));
         assert_eq!(grid.scroll, scroll);
         assert_eq!(grid.tile().unwrap().id, selected);
-        assert_eq!(grid.tiles[3].title, "Updated");
+        assert_eq!(grid.tiles[1].title, "Updated");
 
         apps.swap(0, 1);
         assert!(grid.replace(&apps, false));

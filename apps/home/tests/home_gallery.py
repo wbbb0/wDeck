@@ -1,4 +1,4 @@
-"""Exercise both Home entries for Gallery on a private Xvfb display."""
+"""Exercise Home system entries and the application grid on a private Xvfb display."""
 import os
 from pathlib import Path
 import runpy
@@ -61,11 +61,37 @@ def exercise(link, out):
         key("Down", "Return")
         opened("Gallery")
 
-    nav("b", "lb", "right", "right", "a")
-    opened("Gallery")
     nav("y")
     fence()
-    nav("rb", "rb", "rb", "a")
+    nav("up", "left", "y")
+    fence()
+    smoke["screenshot"](out, "files-menu")
+    nav("a")
+    assert read(link)["command"] == {"PreviewBlur": dict(id=":files", blurred=True)}
+    send(link, {"Applications": dict(apps=[], blurred_apps=[":files"])})
+    nav("right")
+    fence()
+    x, y = smoke["header_coordinates"](frame, (250, 280))
+    xd("mousemove", x, y, "click", 3)
+    key("Return")
+    assert read(link)["command"] == {"PreviewBlur": dict(id=":files", blurred=False)}
+    nav("b", "lb")
+    for all_apps in (False, True):
+        if all_apps:
+            nav("x")
+            assert read(link)["command"] == "Refresh"
+        nav("right", "right")
+        fence()
+        smoke["screenshot"](out, "all-apps" if all_apps else "pinned-apps")
+        nav("a")
+        assert read(link)["command"] == {"Open": "Steam"}
+    nav("y", "a")
+    assert read(link)["command"] == {"PreviewBlur": dict(id=":steam", blurred=True)}
+    nav("rb", "rb", "rb")
+    fence()
+    nav("a")
+    opened({"Files": None})
+    nav("right", "down", "a")
     opened("Gallery")
     nav("x")
     opened("Power")

@@ -55,6 +55,51 @@ def step(p, now, current, temp=36, peak=None, regular=True, online=False, charge
 
 
 class PolicyTest(unittest.TestCase):
+    def test_linked_requests_do_not_replace_the_nonzero_floor_or_hot_guards(self):
+        p = applied()
+        p.caps["linked"] = True
+        for name in p.profiles:
+            for points in ([[20, 0], [21, 0], [22, 0], [23, 0]],
+                           [[97, 0], [98, 0], [99, 0], [100, 0]]):
+                curve = dict(p.profiles[name], points=points)
+                validate(p.caps, name, curve)
+                for t in range(20, 101):
+                    for off in (True, False):
+                        value = target(p.caps, name, curve, t, off)
+                        self.assertGreaterEqual(value, 40)
+                        self.assertGreaterEqual(value, floor_at(p.caps["guards"][name], t))
+                self.assertEqual(target(p.caps, name, curve, 100, True), 255)
+            for points in ([[19, 0], [21, 1], [22, 1], [23, 2]],
+                           [[20, 1], [21, 2], [22, 1], [23, 2]],
+                           [[20, 0], [21, 1], [21, 1], [23, 2]],
+                           [[20, 0], [21, 1], [22, 1], [101, 2]]):
+                with self.assertRaises(Invalid):
+                    validate(p.caps, name, dict(curve, points=points))
+            with self.assertRaises(Invalid):
+                validate(p.caps, name, dict(curve, stop=True))
+            curve.update(stop=True, points=[[48, 0], [49, 0], [99, 0], [100, 0]])
+            validate(p.caps, name, curve)
+            self.assertEqual(target(p.caps, name, curve, 50, True), 0)
+            self.assertEqual(target(p.caps, name, curve, 51, True), 40)
+            with self.assertRaises(Invalid):
+                validate(p.caps, name, dict(curve, h=4))
+
+    def test_linked_low_request_reports_limiter_and_protects_live_heat(self):
+        p = applied()
+        p.caps["linked"] = True
+        profiles = deepcopy(p.profiles)
+        profiles["balanced"]["points"] = [[20, 0], [21, 0], [22, 0], [100, 0]]
+        p.command(dict(op="apply", rev=2, profiles=profiles), 0)
+        self.assertEqual(step(p, 0, 40), 40)
+        self.assertEqual(p.reason, "minimum")
+        p.command(preview(p, 100, step=1), 100)
+        self.assertEqual(step(p, 100, 40, regular=False), 40)
+        self.assertEqual(p.reason, "minimum")
+        self.assertEqual(step(p, 200, 40, 35, 100, regular=False), 255)
+        self.assertEqual(p.reason, "hot")
+        self.assertGreaterEqual(step(p, 300, 255, 35, 35, online=True, charge=188), 188)
+        self.assertEqual(p.reason, "charging")
+
     def test_short_preview_expires_without_advancing_normal_clock_or_restarting(self):
         p = applied(True)
         self.assertEqual(step(p, 0, 40), 0)
@@ -567,6 +612,7 @@ class AdapterTest(unittest.TestCase):
         reply = self.ask("hello", **({"boost": True} if boost else {}))
         self.assertTrue(reply["caps"]["stop"])
         self.assertEqual(reply["caps"].get("boost", False), boost)
+        self.assertEqual(reply["caps"].get("linked", False), boost)
         self.token = reply["lease"]
         self.profiles = reply["caps"]["defaults"]
         for curve in self.profiles.values():

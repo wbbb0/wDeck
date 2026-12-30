@@ -16,6 +16,7 @@ fn caps() -> Capabilities {
         board: "ayn,odin3".into(),
         stop: false,
         boost: false,
+        linked: false,
         min_pwm: 40,
         quantum: 8,
         max_restart: 51,
@@ -81,6 +82,34 @@ fn guard_interpolation_and_restart_constraints_are_exact() {
 }
 
 #[test]
+fn linked_requests_remain_valid_for_strict_v1_readers_after_projection() {
+    let old = caps();
+    let mut linked = old.clone();
+    linked.linked = true;
+    linked.boost = true;
+    linked.stop = true;
+    for &profile in Profile::ALL {
+        let mut curve = linked.defaults[profile];
+        for x in 20..=97 {
+            for y in 0..=100 {
+                curve.points = [(x, y), (x + 1, y), (x + 2, y), (x + 3, y)];
+                for stop in [true, false] {
+                    curve.stop = stop;
+                    assert_eq!(linked.allows(profile, &curve), !stop || x <= 48);
+                    let projected = linked.legacy(profile, curve);
+                    assert!(old.allows(profile, &projected));
+                    assert_eq!(old.legacy(profile, projected), projected);
+                }
+            }
+        }
+        curve.points = [(20, 0), (20, 0), (21, 0), (100, 100)];
+        assert!(!linked.allows(profile, &curve));
+        curve.points = [(20, 1), (21, 0), (22, 0), (100, 100)];
+        assert!(!linked.allows(profile, &curve));
+    }
+}
+
+#[test]
 fn negotiate_boost_only_on_hello_and_retry_an_explicit_legacy_rejection_once() {
     for legacy in [true, false] {
         let (mut client, server) = UnixStream::pair().unwrap();
@@ -113,6 +142,7 @@ fn negotiate_boost_only_on_hello_and_retry_an_explicit_legacy_rejection_once() {
                 "status":{"profile":"balanced","reason":"automatic","epoch":1}});
             if !legacy {
                 reply["caps"]["boost"] = true.into();
+                reply["caps"]["linked"] = true.into();
             }
             writeln!(reader.get_mut(), "{reply}").unwrap();
         });
@@ -128,6 +158,7 @@ fn negotiate_boost_only_on_hello_and_retry_an_explicit_legacy_rejection_once() {
         peer.join().unwrap();
         let caps = state.caps.unwrap();
         assert_eq!(caps.boost, !legacy);
+        assert_eq!(caps.linked, !legacy);
         let mut curve = caps.defaults[Profile::Eco];
         assert!(curve.boost.is_default());
         assert_eq!(curve.boost.duration_ms, 1000);

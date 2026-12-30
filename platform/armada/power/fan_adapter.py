@@ -202,6 +202,7 @@ class Adapter:
             if request.get("boost") is True:
                 check(request == {"v": 1, "op": "hello", "boost": True})
                 policy.caps["boost"] = True
+                policy.caps["linked"] = True
             else:
                 check(request == {"v": 1, "op": "hello"})
             self.seq = 0

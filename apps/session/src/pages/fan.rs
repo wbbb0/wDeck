@@ -6,6 +6,7 @@ use perf::{
     fan::{Capabilities, Curve, Profiles},
     Profile,
 };
+use wdeck_protocol::RangeFormat;
 
 mod controller;
 pub(crate) use controller::Controller;
@@ -60,6 +61,9 @@ impl Editor {
                 *draft = after[p];
                 continue;
             }
+            if draft.points == before[p].points {
+                draft.points = after[p].points;
+            }
             // A lease can hide stop or boost while the user edits an
             // unrelated field. Do not persist the temporary projection.
             if draft.stop == before[p].stop || !caps.stop {
@@ -85,10 +89,13 @@ impl Editor {
                 let Control::Curve(model) = &field.control else {
                     return None;
                 };
-                let (i, x, y) = model.edit(value)?;
-                *c.points.get_mut(i)? = (x.try_into().ok()?, y.try_into().ok()?);
+                let points: [(i32, i32); 4] = model.edited(value)?.try_into().ok()?;
+                c.points = points.map(|(x, y)| (x as u8, y as u8));
             }
-            "stop" => c.stop = value.parse().ok()?,
+            "stop" => {
+                c.stop = value.parse().ok()?;
+                c.points[0].0 = c.points[0].0.min(caps.limits(self.profile, &c)[0].1);
+            }
             "boost" => c.boost.enabled = value.parse().ok()?,
             "strength" => c.boost.strength = value.parse().ok()?,
             "duration" => c.boost.duration_ms = value.parse().ok()?,
@@ -134,6 +141,11 @@ impl Editor {
         }
         let c = self.drafts[p];
         let (t, y) = c.points[0];
+        let gap_max = if c.stop {
+            5.min(caps.max_restart.saturating_sub(t))
+        } else {
+            5
+        };
         let mut labels = vec!["实时".to_string()];
         labels.extend((20..=100).step_by(5).map(|x| format!("{x}°C")));
         let response = ["缓慢", "标准", "快速"];
@@ -158,27 +170,25 @@ impl Editor {
                     .note(if c.stop {
                         format!("低于 {t}°C 停转，{}°C 起转", t + c.h)
                     } else {
-                        format!("低温维持 {y}%")
+                        format!("低温维持 {}%", y.max(caps.minimum()))
                     })
                     .unavailable_if(!caps.stop, "请更新电源助手"),
-                Field::new("gap", "滞回区间 (°C)")
-                    .range(
-                        0,
-                        5.min(i32::from(caps.max_restart) - i32::from(t)),
-                        1,
-                        c.h.into(),
-                    )
+                Field::new("gap", "滞回区间")
+                    .range(0, gap_max.max(1).into(), 1, c.h.into())
+                    .range_format(RangeFormat::Celsius)
                     .deferred_band()
+                    .unavailable_if(gap_max == 0, "起转温度已达上限")
                     .unavailable_if(!c.stop, "低温停转已关闭"),
                 Field::new("boost", "起转增压")
                     .toggle(c.boost.enabled)
                     .unavailable_if(!caps.boost, "请更新电源助手"),
-                Field::new("strength", "增压强度 (%)")
+                Field::new("strength", "增压强度")
                     .range(20, 100, 5, c.boost.strength.into())
+                    .range_format(RangeFormat::Percent)
                     .deferred()
                     .unavailable_if(!caps.boost, "请更新电源助手")
                     .unavailable_if(!c.boost.enabled, "起转增压已关闭"),
-                Field::new("duration", "增压时长 (ms)")
+                Field::new("duration", "增压时长")
                     .range(
                         200,
                         3000,
@@ -189,6 +199,7 @@ impl Editor {
                             3000
                         },
                     )
+                    .range_format(RangeFormat::Seconds)
                     .deferred()
                     .unavailable_if(!caps.boost, "请更新电源助手")
                     .unavailable_if(!c.boost.enabled, "起转增压已关闭"),
@@ -250,9 +261,6 @@ impl Editor {
 
 fn model(c: Curve, caps: &Capabilities, p: Profile) -> wdeck_protocol::Curve {
     let guard = &caps.guards[p];
-    let last = guard.last().unwrap().0;
-    let mut limits = vec![(30, i32::from(last)); 4];
-    limits[0].1 = i32::from(48.min(caps.max_restart.saturating_sub(c.h)));
     wdeck_protocol::Curve {
         x: CurveAxis {
             min: 20,
@@ -272,12 +280,17 @@ fn model(c: Curve, caps: &Capabilities, p: Profile) -> wdeck_protocol::Curve {
             .map(|(x, y)| (i32::from(x), i32::from(y)))
             .collect(),
         minimum: caps.minimum().into(),
-        limits,
-        gap: 3,
+        limits: caps
+            .limits(p, &c)
+            .into_iter()
+            .map(|(a, b)| (a.into(), b.into()))
+            .collect(),
+        gap: caps.gap().into(),
         monotone: true,
+        linked: caps.linked,
         baseline: c.stop,
         band: if c.stop { c.h.into() } else { 0 },
-        lower_bound: (guard[0].0..=last)
+        lower_bound: (guard[0].0..=100)
             .map(|x| (i32::from(x), i32::from(caps.floor(p, x))))
             .collect(),
     }

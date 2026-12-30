@@ -32,14 +32,11 @@ impl Overrides {
     }
 }
 
-// Original v1 rejects an entire set if any profile requests an unsupported
-// stop. Keep its projection usable even when both core and helper roll back.
-fn legacy(curve: Curve) -> Curve {
-    Curve {
-        stop: false,
-        boost: Boost::default(),
-        ..curve
-    }
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Extensions {
+    original: Overrides,
+    projected: Overrides,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,7 +47,7 @@ struct Saved {
     profiles: Overrides,
     // Older cores reject unknown curve fields, so keep the v1 row unchanged.
     #[serde(skip)]
-    extended: Overrides,
+    extended: Extensions,
 }
 impl Default for Saved {
     fn default() -> Self {
@@ -58,7 +55,7 @@ impl Default for Saved {
             version: 1,
             revision: 0,
             profiles: Overrides::default(),
-            extended: Overrides::default(),
+            extended: Extensions::default(),
         }
     }
 }
@@ -76,8 +73,9 @@ impl Saved {
         // independently drop or replace any override without updating it.
         Some(
             self.extended
+                .original
                 .value(p)
-                .filter(|v| legacy(*v) == base)
+                .filter(|_| self.extended.projected.value(p) == Some(base))
                 .unwrap_or(base),
         )
     }
@@ -92,6 +90,9 @@ impl Saved {
                 // Only project onto this lease's capabilities. The saved
                 // preferences survive a downgrade and later reconnection.
                 curve.stop &= c.stop;
+                if !c.linked {
+                    curve.points = self.profiles.value(p)?.points;
+                }
                 if !c.boost {
                     curve.boost = Boost::default();
                 }
@@ -120,22 +121,36 @@ impl Saved {
             if profile == p {
                 value = curve;
                 if let (Some(v), Some(old)) = (&mut value, prior) {
+                    if !c.linked
+                        && self
+                            .profiles
+                            .value(p)
+                            .is_some_and(|base| v.points == base.points)
+                    {
+                        v.points = old.points;
+                    }
                     if !c.stop {
                         v.stop = old.stop;
                     }
                     if !c.boost {
                         v.boost = old.boost;
                     }
+                    if v.stop {
+                        v.points[0].0 = v.points[0].0.min(c.max_restart.saturating_sub(v.h));
+                    }
                 }
             }
-            *next.profiles.slot(profile) = value.map(legacy);
-            *next.extended.slot(profile) = value.filter(|v| *v != legacy(*v));
+            let projected = value.map(|v| c.legacy(profile, v));
+            *next.profiles.slot(profile) = projected;
+            let extended = value != projected;
+            *next.extended.original.slot(profile) = value.filter(|_| extended);
+            *next.extended.projected.slot(profile) = projected.filter(|_| extended);
         }
         ensure!(next.resolve(c).is_some());
         let transaction = db.unchecked_transaction()?;
         ensure!(Self::read(&transaction)? == *self, "风扇配置已更改");
         db::set(&transaction, KEY, &next)?;
-        if next.extended == Overrides::default() {
+        if next.extended == Extensions::default() {
             transaction.execute("DELETE FROM preferences WHERE name=?1", [EXTENDED_KEY])?;
         } else {
             db::set(&transaction, EXTENDED_KEY, &next.extended)?;
@@ -459,6 +474,8 @@ impl Controller {
         }
         match s.reason {
             Reason::Demand => labels.push("当前散热需要".into()),
+            Reason::Minimum => labels.push("运行下限".into()),
+            Reason::Boost => labels.push("起转增压".into()),
             Reason::Hot => labels.push("高温保护".into()),
             Reason::Charging => labels.push("充电保护".into()),
             Reason::Sleep => labels.push("休眠".into()),

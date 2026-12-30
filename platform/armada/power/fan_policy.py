@@ -84,6 +84,14 @@ def validate(caps, name, curve):
     h = integer(curve["h"], 0, 5)
     points, guards = curve["points"], caps["guards"][name]
     check(type(points) is list and len(points) == 4)
+    if caps.get("linked"):
+        x, y = 19, 0
+        for i, point in enumerate(points):
+            check(type(point) is list and len(point) == 2)
+            limit = caps["max_restart"] - h if i == 0 and curve["stop"] else 100
+            x = integer(point[0], x + 1, limit)
+            y = integer(point[1], y, 100)
+        return
     x, y = 27, math.ceil(caps["min_pwm"] * 100 / 255)
     for i, point in enumerate(points):
         check(type(point) is list and len(point) == 2)
@@ -99,15 +107,21 @@ def start_floor(curve):
     return Start(pwm, boost.get("duration_ms", 1000))
 
 
-def target(caps, name, curve, temp, stopped):
+def evaluate(caps, name, curve, temp, stopped):
     """Evaluate hysteresis first. Quantize only the target, never a ramp step."""
     threshold = curve["points"][0][0] + (curve["h"] if stopped else 0)
     if curve["stop"] and temp < threshold:
-        return 0
+        return 0, None
     quantum = caps["quantum"]
     requested = interpolate(curve["points"], temp) * 255 / 100
-    return max(caps["min_pwm"], min(255, round(requested / quantum) * quantum),
-               math.ceil(floor_at(caps["guards"][name], temp)))
+    guard = math.ceil(floor_at(caps["guards"][name], temp))
+    value = max(caps["min_pwm"], min(255, round(requested / quantum) * quantum), guard)
+    reason = "hot" if requested < guard else "minimum" if requested < caps["min_pwm"] else None
+    return value, reason
+
+
+def target(caps, name, curve, temp, stopped):
+    return evaluate(caps, name, curve, temp, stopped)[0]
 
 
 def ramp(current, wanted, up, down):
@@ -243,9 +257,10 @@ class Policy:
         safety = max(guard, charge)
         curve = self.profiles[self.profile]
         was_off = (current if self.normal is None else self.normal) == 0
-        wanted = target(self.caps, self.profile, curve, temp, was_off)
+        wanted, limited = evaluate(self.caps, self.profile, curve, temp, was_off)
         if not wanted and peak >= curve["points"][0][0] + (curve["h"] if was_off else 0):
             wanted = self.caps["min_pwm"]
+            limited = "demand"
         if self.normal is None:
             # A reconnect can observe the previous lease's elevated output.
             # The temporary floor must never seed the slow normal ramp.
@@ -267,7 +282,7 @@ class Policy:
         if self.preview:
             draft, name, step = (self.preview[key] for key in ("curve", "profile", "step"))
             simulated = 15 + 5 * step if step else temp
-            self.target = target(self.caps, name, draft, simulated, self.preview_off)
+            self.target, limited = evaluate(self.caps, name, draft, simulated, self.preview_off)
             self.preview_off = self.target == 0
             demand = (target(self.caps, name, draft, temp, current == 0)
                       if name == self.profile else wanted)
@@ -280,6 +295,10 @@ class Policy:
             self.reason = "hot"
         elif charge:
             self.reason = "charging"
+        elif self.caps.get("linked") and self.reason != "demand":
+            self.reason = limited or self.reason
+        if self.caps.get("linked") and self.motion.floor(now) > max(safety, goal):
+            self.reason = "boost"
         safety = max(safety, self.motion.floor(now))
         goal = max(safety, goal)
         # Keep the boost out of the normal ramp history. Only the hardware
@@ -291,6 +310,8 @@ class Policy:
                 self.normal = max(self.normal, wanted)
                 goal = max(goal, wanted)
             boost = start_floor(self.preview["curve"] if self.preview else curve)
+            if self.caps.get("linked") and boost.pwm > goal:
+                self.reason = "boost"
             self.next_step = None
             return max(goal, boost.pwm, self.caps["min_pwm"]), boost
         if self.preview or self.next_step is not None:

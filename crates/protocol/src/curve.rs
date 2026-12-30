@@ -20,6 +20,14 @@ pub struct PreviewState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RangeFormat {
+    Percent,
+    Celsius,
+    /// Milliseconds rendered with one decimal place.
+    Seconds,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RangeEdit {
     Deferred,
     /// A deferred range controlling the sole curve's band in X units.
@@ -65,6 +73,10 @@ pub struct Curve {
     pub minimum: i32,
     pub gap: i32,
     pub monotone: bool,
+    /// Linked points express requests. The minimum and lower envelope apply
+    /// to the resulting output, not to the editable coordinates.
+    #[serde(default)]
+    pub linked: bool,
     pub baseline: bool,
     pub band: i32,
     /// Monotone minimum envelope, starting at the first specified abscissa.
@@ -98,7 +110,7 @@ impl Curve {
                         && (lo..=hi).contains(&x)
                         && self.x.tick(x)
                         && self.y.tick(y)
-                        && y >= self.floor(x)
+                        && (self.linked || y >= self.floor(x))
                 })
             && self
                 .points
@@ -120,13 +132,35 @@ impl Curve {
         let rise = (i64::from(x - left) * i64::from(high - low) + width - 1) / width;
         self.y.snap_up(self.minimum.max(low + rise as i32))
     }
-    /// Clamp a drag without pushing neighbours. An axis-only move preserves
-    /// the other coordinate, including when the minimum envelope is active.
+    fn stride(&self) -> i32 {
+        self.x.snap_up(self.x.min + self.gap) - self.x.min
+    }
+    /// Fit the selected point. Reserve enough ticks for all displaced
+    /// neighbours, including those with a narrower individual range.
     pub fn fit(&self, index: usize, x: i32, y: i32, lock_y: bool) -> Option<(i32, i32)> {
         if !self.valid() {
             return None;
         }
         let &(mut lo, mut hi) = self.limits.get(index)?;
+        if index == 0 {
+            hi = hi.min(self.x.max - self.band);
+        }
+        if self.linked {
+            let stride = self.stride();
+            for (i, &(left, right)) in self.limits.iter().enumerate() {
+                if i < index {
+                    lo = lo.max(left + (index - i) as i32 * stride);
+                } else if i > index {
+                    hi = hi.min(right - (i - index) as i32 * stride);
+                }
+            }
+            let y = if lock_y {
+                self.points[index].1
+            } else {
+                self.y.snap_down(y.clamp(self.y.min, self.y.max))
+            };
+            return Some((self.x.snap_down(x.clamp(lo, hi)), y));
+        }
         let mut ymin = self.minimum;
         let mut ymax = self.y.max;
         if let Some(&(a, b)) = index.checked_sub(1).and_then(|i| self.points.get(i)) {
@@ -140,9 +174,6 @@ impl Curve {
             if self.monotone {
                 ymax = ymax.min(b);
             }
-        }
-        if index == 0 {
-            hi = hi.min(self.x.max - self.band);
         }
         if lock_y {
             ymax = self.points[index].1;
@@ -175,11 +206,49 @@ impl Curve {
             && value == format!("{index},{x},{y}"))
         .then_some((index, x, y))
     }
+    /// Replay a canonical command against this grant's unchanged snapshot.
+    pub fn edited(&self, value: &str) -> Option<Vec<(i32, i32)>> {
+        let (index, x, y) = self.edit(value)?;
+        Some(self.project(index, x, y))
+    }
+    /// Local preview of the same operation without a string round trip.
+    pub fn projected(&self, index: usize, x: i32, y: i32) -> Option<Vec<(i32, i32)>> {
+        let (x, y) = self.fit(index, x, y, false)?;
+        Some(self.project(index, x, y))
+    }
+    fn project(&self, index: usize, x: i32, y: i32) -> Vec<(i32, i32)> {
+        let mut points = self.points.clone();
+        points[index] = (x, y);
+        if self.linked {
+            let stride = self.stride();
+            for (i, (a, b)) in points.iter_mut().enumerate() {
+                // Reach each neighbour from the selected point, never from
+                // an intermediate frame. Moving back restores the snapshot.
+                let edge = x + (i as i32 - index as i32) * stride;
+                if i < index {
+                    *a = (*a).min(edge);
+                    if self.monotone {
+                        *b = (*b).min(y);
+                    }
+                } else if i > index {
+                    *a = (*a).max(edge);
+                    if self.monotone {
+                        *b = (*b).max(y);
+                    }
+                }
+            }
+        }
+        points
+    }
 }
 
 impl Field {
     pub fn curve(mut self, curve: Curve) -> Self {
         self.control = Control::Curve(Box::new(curve));
+        self
+    }
+    pub fn range_format(mut self, format: RangeFormat) -> Self {
+        self.range_format = Some(format);
         self
     }
     pub fn deferred(mut self) -> Self {
@@ -295,6 +364,7 @@ mod tests {
             minimum: 4,
             gap: 5,
             monotone: true,
+            linked: false,
             baseline: true,
             band: 6,
             lower_bound: vec![(40, 20), (80, 60), (100, 100)],
@@ -327,6 +397,68 @@ mod tests {
         invalid = c;
         invalid.y.step = 0;
         assert!(!invalid.valid());
+    }
+
+    #[test]
+    fn linked_edits_cascade_on_each_axis_and_reserve_edge_ticks() {
+        let mut c = example();
+        c.linked = true;
+        c.x.min = 20;
+        c.x.step = 1;
+        c.y.step = 1;
+        c.points = vec![(30, 0), (50, 25), (60, 30), (80, 50)];
+        c.limits = vec![(20, 100); 4];
+        c.gap = 1;
+        c.band = 0;
+        c.baseline = false;
+        assert!(c.valid());
+        for (command, expected) in [
+            ("0,97,99", [(97, 99), (98, 99), (99, 99), (100, 99)]),
+            ("3,23,0", [(20, 0), (21, 0), (22, 0), (23, 0)]),
+            ("1,72,9", [(30, 0), (72, 9), (73, 30), (80, 50)]),
+            ("2,28,77", [(26, 0), (27, 25), (28, 77), (80, 77)]),
+            ("2,90,0", [(30, 0), (50, 0), (90, 0), (91, 50)]),
+        ] {
+            let points = c.edited(command).unwrap();
+            assert_eq!(points, expected);
+            assert!(Curve {
+                points,
+                ..c.clone()
+            }
+            .valid());
+        }
+        for bad in ["0,98,99", "3,22,0", "2,90,-1", "3,100,101", "4,100,0"] {
+            assert!(c.edited(bad).is_none());
+        }
+        c.baseline = true;
+        c.band = 4;
+        c.limits[0].1 = 47;
+        assert_eq!(c.fit(0, 100, 10, false), Some((47, 10)));
+        assert!(c.edited("0,48,10").is_none());
+        assert_eq!(c.fit(1, 100, 0, true), Some((98, 25)));
+    }
+
+    #[test]
+    fn linked_projection_matches_wire_replay_for_off_grid_gaps_and_limits() {
+        let mut c = example();
+        c.linked = true;
+        c.limits = vec![(8, 36), (10, 100), (30, 92)];
+        for i in 0..c.points.len() {
+            for x in -10..=110 {
+                for y in [i32::MIN, 14, 21, 44, 91, i32::MAX] {
+                    let (a, b) = c.fit(i, x, y, false).unwrap();
+                    let points = c.projected(i, x, y).unwrap();
+                    assert_eq!(points, c.edited(&format!("{i},{a},{b}")).unwrap());
+                    assert!(Curve {
+                        points,
+                        ..c.clone()
+                    }
+                    .valid());
+                }
+            }
+        }
+        assert_eq!(c.fit(1, 100, 0, false), Some((86, 0)));
+        assert_eq!(c.fit(1, 0, 0, false), Some((14, 0)));
     }
 
     #[test]

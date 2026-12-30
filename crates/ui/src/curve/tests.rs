@@ -16,6 +16,7 @@ fn page(tab: usize, revision: u64) -> Page {
         minimum: 5,
         gap: 2,
         monotone: true,
+        linked: false,
         points: vec![(10, 15), (12, 15), (55, 38), (80, 70)],
         limits: vec![(0, 100); 4],
         baseline: true,

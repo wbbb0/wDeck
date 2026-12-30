@@ -755,6 +755,8 @@ pub struct Field {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range_edit: Option<crate::RangeEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_format: Option<crate::RangeFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_value: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub default_label: String,

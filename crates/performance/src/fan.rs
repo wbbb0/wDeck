@@ -96,6 +96,8 @@ pub struct Capabilities {
     pub stop: bool,
     #[serde(default)]
     pub boost: bool,
+    #[serde(default)]
+    pub linked: bool,
     pub min_pwm: u8,
     pub quantum: u8,
     pub max_restart: u8,
@@ -141,11 +143,50 @@ impl Capabilities {
         100
     }
 
+    fn legacy_limits(&self, p: Profile, h: u8) -> [(u8, u8); 4] {
+        let mut limits = [(30, self.guards[p].last().map_or(0, |g| g.0)); 4];
+        limits[0].1 = 48.min(self.max_restart.saturating_sub(h));
+        limits
+    }
+
+    pub fn limits(&self, p: Profile, c: &Curve) -> [(u8, u8); 4] {
+        if !self.linked {
+            return self.legacy_limits(p, c.h);
+        }
+        let mut limits = [(20, 100); 4];
+        if c.stop {
+            limits[0].1 = self.max_restart.saturating_sub(c.h);
+        }
+        limits
+    }
+
+    pub fn gap(&self) -> u8 {
+        if self.linked {
+            1
+        } else {
+            3
+        }
+    }
+
+    /// Project only for old v1 readers. Reserve space for all remaining
+    /// points before applying the original nonzero and thermal floors.
+    pub fn legacy(&self, p: Profile, mut curve: Curve) -> Curve {
+        curve.stop = false;
+        curve.boost = Boost::default();
+        let limits = self.legacy_limits(p, curve.h);
+        let (mut left, mut low) = (30, 0);
+        for (i, (x, y)) in curve.points.iter_mut().enumerate() {
+            let right = limits[i].1.min(limits[3].1 - 3 * (3 - i as u8));
+            *x = (*x).clamp(left, right);
+            *y = (*y).max(low).max(self.floor(p, *x));
+            left = *x + 3;
+            low = *y;
+        }
+        curve
+    }
+
     pub fn allows(&self, p: Profile, c: &Curve) -> bool {
-        let t = c.points[0].0;
-        (30..=48).contains(&t)
-            && c.h <= 5
-            && t + c.h <= self.max_restart
+        c.h <= 5
             && (!c.stop || self.stop)
             && (self.boost || c.boost.is_default())
             && (20..=100).contains(&c.boost.strength)
@@ -154,13 +195,16 @@ impl Capabilities {
             && c.boost.duration_ms.is_multiple_of(100)
             && c.up <= 2
             && c.down <= 2
-            && self.guards[p].last().is_some_and(|g| c.points[3].0 <= g.0)
+            && !self.guards[p].is_empty()
             && c.points
                 .windows(2)
-                .all(|w| w[1].0.saturating_sub(w[0].0) >= 3 && w[1].1 >= w[0].1)
+                .all(|w| w[1].0.saturating_sub(w[0].0) >= self.gap() && w[1].1 >= w[0].1)
             && c.points
                 .iter()
-                .all(|&(x, y)| (self.floor(p, x)..=100).contains(&y))
+                .zip(self.limits(p, c))
+                .all(|(&(x, y), (lo, hi))| {
+                    (lo..=hi).contains(&x) && y <= 100 && (self.linked || y >= self.floor(p, x))
+                })
     }
 }
 
@@ -169,6 +213,8 @@ impl Capabilities {
 pub enum Reason {
     Automatic,
     Normal,
+    Minimum,
+    Boost,
     Preview,
     Demand,
     Hot,

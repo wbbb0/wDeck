@@ -32,6 +32,7 @@ fn fixture() -> Controller {
         board: "ayn,odin3".into(),
         stop: true,
         boost: true,
+        linked: true,
         min_pwm: 40,
         quantum: 8,
         max_restart: 51,
@@ -72,7 +73,7 @@ fn only_the_selected_override_is_written_and_newer_or_failed_writes_are_preserve
     let stored = db::preference::<serde_json::Value>(&db, KEY)?.unwrap();
     assert_eq!(
         stored,
-        json!({"version":1,"revision":1,"profiles":{"eco":legacy(c)}})
+        json!({"version":1,"revision":1,"profiles":{"eco":fan.caps.as_ref().unwrap().legacy(Eco,c)}})
     );
     let mut stale = fixture();
     assert!(stale.save(&db, Balanced, Some(c)).is_err());
@@ -103,6 +104,7 @@ fn saved_boost_survives_legacy_edits_and_profiles_restore_independently() -> Res
     let db = database()?;
     let mut fan = fixture();
     let defaults = fan.baseline().unwrap();
+    let caps = fan.caps.clone().unwrap();
     let mut eco = defaults[Eco];
     eco.boost.strength = 75;
     eco.boost.duration_ms = 200;
@@ -117,10 +119,13 @@ fn saved_boost_survives_legacy_edits_and_profiles_restore_independently() -> Res
     fan.save(&db, Performance, Some(fast))?;
     // A core with strict v1 decoding can still read and rewrite the main row.
     let mut main = db::preference::<serde_json::Value>(&db, KEY)?.unwrap();
-    assert_eq!(main["profiles"]["eco"], json!(legacy(defaults[Eco])));
+    assert_eq!(
+        main["profiles"]["eco"],
+        json!(caps.legacy(Eco, defaults[Eco]))
+    );
     assert_eq!(main["profiles"]["performance"]["stop"], false);
     assert!(main["profiles"]["performance"].get("boost").is_none());
-    main["profiles"]["balanced"] = json!(legacy(defaults[Balanced]));
+    main["profiles"]["balanced"] = json!(caps.legacy(Balanced, defaults[Balanced]));
     main["profiles"]["balanced"]["up"] = 2.into();
     main["revision"] = 3.into();
     db::set(&db, KEY, &main)?;
@@ -135,11 +140,13 @@ fn saved_boost_survives_legacy_edits_and_profiles_restore_independently() -> Res
     assert_eq!(fan.baseline().unwrap()[Performance], defaults[Performance]);
     assert_eq!(
         db::preference::<serde_json::Value>(&db, EXTENDED_KEY)?.unwrap(),
-        json!({"eco":eco})
+        json!({"original":{"eco":eco},"projected":{"eco":caps.legacy(Eco,eco)}})
     );
     let mut stale = fan.saved.clone();
     main = db::preference::<serde_json::Value>(&db, KEY)?.unwrap();
-    db::set(&db, EXTENDED_KEY, &json!({"eco":fast}))?;
+    let mut other = fan.saved.extended.clone();
+    other.original.eco = Some(fast);
+    db::set(&db, EXTENDED_KEY, &other)?;
     assert!(stale
         .commit(&db, Eco, None, fan.caps.as_ref().unwrap())
         .is_err());
@@ -153,7 +160,7 @@ fn saved_boost_survives_legacy_edits_and_profiles_restore_independently() -> Res
     db::set(&db, KEY, &main)?;
     fan.saved = Saved::read(&db)?;
     assert_eq!(fan.baseline().unwrap()[Eco], defaults[Eco]);
-    main["profiles"]["eco"] = json!(legacy(eco));
+    main["profiles"]["eco"] = json!(caps.legacy(Eco, eco));
     main["profiles"]["eco"]["up"] = 2.into();
     main["revision"] = 6.into();
     db::set(&db, KEY, &main)?;
@@ -174,6 +181,7 @@ fn legacy_lease_projects_only_unsupported_fields_and_reconnect_restores_them() -
     let current = fan.caps.clone().unwrap();
     let mut old = current.clone();
     old.boost = false;
+    old.linked = false;
     old.stop = false;
     for &p in Profile::ALL {
         old.defaults[p].stop = false;
@@ -228,6 +236,98 @@ fn legacy_lease_projects_only_unsupported_fields_and_reconnect_restores_them() -
 }
 
 #[test]
+fn linked_edits_project_once_and_keep_the_saved_request_across_legacy_leases() -> Result<()> {
+    let db = database()?;
+    let mut fan = fixture();
+    let caps = fan.caps.clone().unwrap();
+    let mut editor = Editor::new(&fan).unwrap();
+    let p = Balanced;
+    let page = editor.page(&fan, &caps);
+    let field = page.field("curve").unwrap();
+    for (value, expected) in [
+        ("3,23,0", [(20, 0), (21, 0), (22, 0), (23, 0)]),
+        ("1,98,100", [(43, 16), (98, 100), (99, 100), (100, 100)]),
+        ("2,78,5", [(43, 5), (65, 5), (78, 5), (92, 100)]),
+        ("0,48,100", [(48, 100), (65, 100), (77, 100), (92, 100)]),
+        ("1,65,26", editor.drafts[p].points),
+    ] {
+        assert!(field.preview_checked(value));
+        assert_eq!(
+            editor.changed(field, value, &caps).unwrap().points,
+            expected
+        );
+    }
+    let changed = editor.changed(field, "3,23,0", &caps).unwrap();
+    assert!(editor.changed(field, "3,22,0", &caps).is_none());
+    fan.save(&db, p, Some(changed))?;
+    let Action::Apply { profiles, .. } = fan.next(0, false).unwrap().action else {
+        panic!()
+    };
+    assert_eq!(profiles[p], changed);
+    let stored = Saved::read(&db)?;
+    let mut old = caps.clone();
+    old.stop = false;
+    old.linked = false;
+    old.boost = false;
+    for &profile in Profile::ALL {
+        old.defaults[profile].stop = false;
+    }
+    let projected = stored.resolve(&old).unwrap();
+    assert_eq!(
+        projected[p].points,
+        [(30, 16), (33, 16), (36, 16), (39, 16)]
+    );
+    assert_eq!(stored.profiles.value(p), Some(projected[p]));
+    assert!(!projected[p].stop);
+    let mut legacy_edit = projected[p];
+    legacy_edit.down = 0;
+    fan.saved.commit(&db, p, Some(legacy_edit), &old)?;
+    let active = Saved::read(&db)?.resolve(&caps).unwrap();
+    assert_eq!(active[p].points, changed.points);
+    assert!(active[p].stop);
+    assert_eq!(active[p].down, 0);
+    editor.drafts = projected;
+    editor.drafts[p].up = 0;
+    assert!(!editor.rebase(projected, active, &caps));
+    assert_eq!(editor.drafts[p].points, changed.points);
+    assert_eq!(editor.drafts[p].up, 0);
+    Ok(())
+}
+
+#[test]
+fn enabling_stop_repositions_only_the_first_point_and_allows_the_full_graph_again() {
+    let fan = fixture();
+    let caps = fan.caps.as_ref().unwrap();
+    let mut editor = Editor::new(&fan).unwrap();
+    for h in 0..=5 {
+        let c = &mut editor.drafts[Balanced];
+        c.stop = false;
+        c.h = h;
+        c.points = [(97, 0), (98, 0), (99, 0), (100, 0)];
+        let page = editor.page(&fan, caps);
+        assert!(page.valid_layout());
+        assert!(page.field("gap").unwrap().disabled);
+        let updated = editor
+            .changed(page.field("stop").unwrap(), "true", caps)
+            .unwrap();
+        assert_eq!(updated.points, [(51 - h, 0), (98, 0), (99, 0), (100, 0)]);
+        editor.drafts[Balanced] = updated;
+        let page = editor.page(&fan, caps);
+        assert!(page.valid_layout());
+        assert_eq!(page.field("gap").unwrap().disabled, h == 0);
+        assert!(!page.field("curve").unwrap().preview_checked("0,97,0"));
+        editor.drafts[Balanced] = editor
+            .changed(page.field("stop").unwrap(), "false", caps)
+            .unwrap();
+        assert!(editor
+            .page(&fan, caps)
+            .field("curve")
+            .unwrap()
+            .preview_checked("0,97,0"));
+    }
+}
+
+#[test]
 fn boost_strength_is_a_deferred_percentage_and_preserved_when_disabled() {
     let fan = fixture();
     let caps = fan.caps.as_ref().unwrap();
@@ -274,7 +374,7 @@ fn power_entry_and_permit_cover_only_managed_profiles_and_atomic_edits() {
     );
     assert!(page.valid_layout());
     assert!(page.accepts(page.revision, "curve", "0,48,16"));
-    for v in ["0,49,16", "1,44,26", "2,77,37", "3,96,99", "4,60,90", ""] {
+    for v in ["0,49,16", "1,20,26", "2,77,101", "3,101,99", "4,60,90", ""] {
         assert!(!page.accepts(page.revision, "curve", v));
     }
     assert!(page.field("preview_input").unwrap().preview_checked("17"));
@@ -578,6 +678,7 @@ fn sidebar_actor_fan_page_rejects_old_edits_and_revokes_on_apply() -> Result<()>
     };
     assert_eq!(hello.action, Action::Hello);
     let mut caps = core.control.fan.caps.clone().unwrap();
+    caps.linked = false;
     caps.guards[Performance][0] = (77, 104);
     caps.defaults[Performance].points[2] = (77, 41);
     let mut reply = ack(hello.ticket, 28, 1);

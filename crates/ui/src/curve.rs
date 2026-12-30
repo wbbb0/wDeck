@@ -581,6 +581,49 @@ impl Context {
             }
         }
     }
+    // A pointer move changes just the numeric row and, for hysteresis,
+    // the width of the band. Focus and the footer change on down/up.
+    pub(crate) fn repaint_held_tick(&self) -> bool {
+        use slint::Model;
+        let Some(panel) = self.panel() else {
+            return false;
+        };
+        let Some(editor) = &panel.editor else {
+            return false;
+        };
+        let Some(Gesture {
+            index,
+            pointer: Some(token),
+            value: Value::Tick(tick),
+            ..
+        }) = &editor.gesture
+        else {
+            return false;
+        };
+        let mut view = self.w.get_data();
+        let Some(i) = index.checked_sub(view.offset as usize) else {
+            return false;
+        };
+        let Some(mut line) = view
+            .lines
+            .row_data(i)
+            .filter(|row| row.range_token.as_str() == token)
+        else {
+            return false;
+        };
+        let field = &panel.page.fields[*index];
+        let sample = super::panel::range_sample(field, Some(*tick));
+        if line.fraction != sample.fraction || line.value != sample.value {
+            line.fraction = sample.fraction;
+            line.value = sample.value;
+            view.lines.set_row_data(i, line);
+            if matches!(field.range_edit, Some(RangeEdit::Band)) {
+                editor.update_band(&panel.page, &mut view.curve);
+                self.w.set_data(view);
+            }
+        }
+        true
+    }
     pub(crate) fn tune_input(&mut self, event: &Action) -> bool {
         if self.local.is_some()
             || self.edit.is_some()

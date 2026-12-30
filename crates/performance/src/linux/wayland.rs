@@ -1,4 +1,4 @@
-//! Narrow, synchronous registry and `gamescope_control` v6 transport.
+//! Narrow, synchronous registry and `gamescope_control` v3/v6 transport.
 use crate::FrameSample;
 use std::{
     io::{BufReader, Read, Write},
@@ -36,6 +36,14 @@ impl Limiter {
     }
 
     pub(super) fn bind(stream: UnixStream, timeout: Duration) -> Result<Self, String> {
+        Self::bind_version(stream, timeout, 6)
+    }
+
+    pub(super) fn bind_version(
+        stream: UnixStream,
+        timeout: Duration,
+        required: u32,
+    ) -> Result<Self, String> {
         stream.set_write_timeout(Some(timeout)).map_err(io_error)?;
         let mut client = Self::new(stream);
         client.send_word(1, 1, 2)?;
@@ -55,19 +63,50 @@ impl Limiter {
                     .ok_or("invalid Wayland registry name size")?;
                 let version_at = name_end.next_multiple_of(4);
                 if payload.get(8..name_end) == Some(b"gamescope_control\0")
-                    && word(payload, version_at).is_some_and(|version| version >= 6)
+                    && word(payload, version_at).is_some_and(|version| version >= required)
                 {
                     control = Some(payload[..version_at].to_vec());
                 }
             }
         }
         let Some(mut binding) = control else {
-            return Err("gamescope_control v6 is unavailable".into());
+            return Err(format!("gamescope_control v{required} is unavailable"));
         };
-        binding.extend(words(&[6, CONTROL]));
+        binding.extend(words(&[required, CONTROL]));
         client.send(2, 0, &binding)?;
         client.sync(Instant::now() + timeout)?;
         Ok(client)
+    }
+
+    pub(super) fn screenshot(
+        &mut self,
+        path: &Path,
+        mode: u32,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let name = path.to_str().ok_or("invalid screenshot name")?.as_bytes();
+        if !path.is_absolute() || name.contains(&0) || name.len() >= 4096 {
+            return Err("invalid screenshot path".into());
+        }
+        let len = name.len() + 1;
+        let mut payload = words(&[len as u32]);
+        payload.extend_from_slice(name);
+        payload.resize(4 + len.next_multiple_of(4), 0);
+        let end = payload.len();
+        payload.extend(words(&[mode, 0]));
+        self.send(CONTROL, 2, &payload)?;
+        // screenshot_taken is broadcast to all control connections. Never
+        // open another client's path or let an unrelated reply reset time.
+        loop {
+            let (object, opcode, data) = self.event(deadline)?;
+            if object == CONTROL
+                && opcode == 2
+                && data.len() == end
+                && data[..4 + len] == payload[..4 + len]
+            {
+                return Ok(());
+            }
+        }
     }
 
     pub fn set(&mut self, fps: u32) -> Result<(), String> {
@@ -323,6 +362,72 @@ mod tests {
                 assert_eq!(recv(&mut peer), (CONTROL, 6, words(&[27])));
             }
         }
+    }
+
+    #[test]
+    fn screenshot_only_binds_v3_and_declines_older_compositors() {
+        for version in [2, 3, 7] {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+                assert_eq!(recv(&mut peer), (1, 1, words(&[2])));
+                let mut global = words(&[12, 18]);
+                global.extend(b"gamescope_control\0");
+                global.resize(28, 0);
+                global.extend(words(&[version]));
+                send(&mut peer, 2, 0, &global);
+                reply_to_sync(&mut peer);
+                if version >= 3 {
+                    global.splice(28..32, words(&[3, CONTROL]));
+                    assert_eq!(recv(&mut peer), (2, 0, global));
+                    reply_to_sync(&mut peer);
+                }
+            });
+            assert_eq!(
+                Limiter::bind_version(socket, TIMEOUT, 3).is_ok(),
+                version >= 3
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn screenshot_requires_exact_broadcast_path_even_after_sync() {
+        for mode in [1, 3] {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            let mut wire = Limiter::new(socket);
+            let path = Path::new("/private/opaque.png");
+            let server = std::thread::spawn(move || {
+                let (object, opcode, mut payload) = recv(&mut peer);
+                assert_eq!((object, opcode), (CONTROL, 2));
+                assert_eq!(word(&payload, 0), Some(20));
+                assert_eq!(&payload[4..24], b"/private/opaque.png\0");
+                assert_eq!(payload.split_off(24), words(&[mode, 0]));
+                let mut other = payload.clone();
+                other[5] ^= 1;
+                send(&mut peer, CONTROL, 2, &other);
+                send(&mut peer, 1, 1, &words(&[CALLBACK]));
+                send(&mut peer, CONTROL, 2, &payload);
+            });
+            wire.screenshot(path, mode, Instant::now() + TIMEOUT)
+                .unwrap();
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn screenshot_missing_matching_receipt_times_out() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let mut wire = Limiter::new(socket);
+        send(&mut peer, CONTROL, 2, &words(&[u32::MAX]));
+        send(&mut peer, 1, 1, &words(&[CALLBACK]));
+        assert!(wire
+            .screenshot(
+                Path::new("/private/opaque.png"),
+                1,
+                Instant::now() + Duration::from_millis(20),
+            )
+            .is_err());
     }
 
     #[test]

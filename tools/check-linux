@@ -87,6 +87,8 @@ WD_PLAYER_FIXTURE="$scratch/out/save-fixture" cargo test --locked -p wdeck-archi
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/home-hero-smoke.py "$bin/wdeck-home" "$scratch/out/hero"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/home-tasks-smoke.py "$bin/wdeck-home" "$scratch/out/tasks"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/management.py "$bin/wdeck-home"
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/gallery.py "$bin/wdeck-home" "$scratch/out/gallery"
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/shell/tests/gallery_notice.py "$bin/wdeck-shell" "$scratch/out/gallery-notice"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/curve.py "$bin/wdeck-home"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B crates/ui/tests/hud.py "$bin"
 # Exercise physical pointer coordinates on a high-DPI X11 output. Only the

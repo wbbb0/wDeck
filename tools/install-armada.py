@@ -182,7 +182,9 @@ def check_idle(db, expected):
     if expected >= 6:
         check({"file_actions", "library_transfers", "current_directory_proofs"} <= tables,
               "missing filesystem operation tables")
-        for table in ("file_actions", "library_transfers"):
+        for table in ("file_actions", "library_transfers", "media_batches"):
+            if table not in tables:
+                continue
             check(db.execute(f"SELECT 1 FROM {table} WHERE settled=0 LIMIT 1").fetchone() is None,
                   "an unfinished file action or library transfer needs review")
     for table in ("workflow_tasks", "storage_operation_intents", "library_uninstalls"):

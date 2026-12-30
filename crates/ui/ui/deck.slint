@@ -5,7 +5,9 @@ export {TransferView, PreviewView}
 import {MemoryBar} from "memory.slint";
 export {MemoryBar}
 import {Library, LibraryBackdrop, LibraryView} from "library.slint";
-import {GameGrid, GridViewport} from "game-grid.slint";
+import {GameGrid, GridViewport, MediaTile} from "game-grid.slint";
+import {MediaViewer, ViewerData} from "gallery.slint";
+export {MediaTile, ViewerData}
 export {LibraryView}
 export {GridViewport}
 import {AppGrid} from "appgrid.slint";
@@ -131,6 +133,18 @@ export component Deck inherits Window {
     in property <bool> favorite-focus-direct;
     in property <int> library-grid-first;
     in property <LibraryView> painted-library;
+    out property <float> gallery-scale:Palette.u/1px;
+    in property <bool> gallery;
+    in property <bool> gallery-marking;
+    in property <string> gallery-title;
+    in property <string> gallery-detail;
+    in property <string> gallery-note;
+    in property <[MediaTile]> gallery-items;
+    in property <GridViewport> painted-gallery;
+    in property <bool> gallery-touch;
+    in property <ViewerData> viewer;
+    in property <image> viewer-picture;
+    public pure function gallery-view() -> GridViewport {return media-grid.viewport();}
     in property <bool> picker;
     in property <bool> picker-games;
     in property <string> picker-title;
@@ -207,7 +221,10 @@ export component Deck inherits Window {
     in property <float> measure-width;
     out property <float> document-height:ruler.height/Palette.u;
     out property <float> notice-body-height:notice-ruler.height/Palette.u;
+    in property <bool> measure-picture;
+    in property <image> banner-image;
     notice-ruler:=NoticeBody {
+        has-picture:root.measure-picture;
         visible:false;width:max(1px,root.measure-width*Palette.u);content:root.measure-body;
     }
     out property <float> sidebar-width:Palette.sidebar-content/Palette.u;
@@ -276,6 +293,12 @@ export component Deck inherits Window {
     in property <float> application-heading-height:49;
     public function show-message(text:string) {feedback.show-message(text);}
     public function expire-message() {feedback.expire();}
+    out property <bool> capture-covered: active && (feedback.open || feedback.showing
+        || notification.open || notification.slide > 0 || volume-visible || modal || dialog-progress > 0
+        || editing || keyboard-progress > 0 || dropdown || progress-open || wide-editor
+        || launch-visible || motion-busy);
+    callback capture-cover-changed();
+    changed capture-covered=>{root.capture-cover-changed();}
     public function cancel-popups() {feedback.cancel();notification.cancel();}
     out property <bool> pending-popup:feedback.pending || notification.pending;
     public function present-popups() {feedback.presented();notification.presented();}
@@ -445,6 +468,16 @@ export component Deck inherits Window {
             }
             if root.editing {return reject;}
             if e.repeat && (e.text==Key.Return || e.text==" " || e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10)) {return accept;}
+            if root.gallery && !root.modal && !root.dropdown {
+                if e.text==Key.Tab {
+                    root.action(e.modifiers.shift ? "GalleryPrevious" : "GalleryNext");
+                    return accept;
+                }
+                if e.modifiers.control && (e.text=="a" || e.text=="A") {
+                    if !e.repeat && root.gallery-marking {root.action("RB");}
+                    return accept;
+                }
+            }
             if e.text==Key.Return {root.action("A");return accept;}
             if e.text==" " {root.action("X");return accept;}
             if e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10) {root.menu-key();return accept;}
@@ -569,7 +602,7 @@ export component Deck inherits Window {
         x:0px;y:0px;width:parent.width;height:root.head;
         show-brand:root.role=="home" && !root.subpage && root.tabs.length>0;
         subpage:root.subpage || root.wide-editor;
-        page-title:root.settings-page && !root.settings-wide && !root.categories-focused
+        page-title:root.gallery ? root.gallery-title : root.settings-page && !root.settings-wide && !root.categories-focused
             ? root.setting-category-title : root.data.title;
         back=>{root.action("B");}
         if root.transfer.visible : ImportSteps {
@@ -585,6 +618,28 @@ export component Deck inherits Window {
         input-context:root.dialog-context;
         open-warnings=>{root.open-warnings();}
         select(index)=>{root.select(index);}
+    }
+    media-grid:=GameGrid {
+        visible:root.gallery && !root.viewer.open;
+        interactive:self.visible && root.active && !root.modal && !root.motion-busy;
+        x:0px;y:root.head;width:root.width;height:root.content;
+        landscape:true;media:root.gallery-items;marking:root.gallery-marking;
+        columns:root.columns;first:root.library-grid-first;current:root.current;count:root.count;
+        scroll:root.scroll;dragging:root.dragging;input-context:root.dialog-context;
+        focus-active:root.show-focus && !root.modal;
+        gesture(op,px,py)=>{root.gesture(op,px,py);}
+        wheel(dx,dy)=>{root.wheel(dx,dy);}
+        if root.count==0 : Label {
+            x:24*Palette.u;width:parent.width - 2*self.x;height:parent.height;
+            color:Palette.subtle;font-size:17*Palette.u;horizontal-alignment:center;
+            text:root.gallery-note=="" ? "暂无截图或视频" : root.gallery-note;
+        }
+    }
+    if root.gallery && root.viewer.open : MediaViewer {
+        x:0px;y:0px;width:root.width;height:root.height;
+        data:root.viewer;picture:root.viewer-picture;input-context:root.dialog-context;footer:root.foot;
+        interactive:root.active && !root.modal && !root.motion-busy;
+        gesture(op,x,y)=>{root.gesture(op,x,y);}
     }
     library:=Library {
         opacity:root.home-chrome;
@@ -900,7 +955,7 @@ export component Deck inherits Window {
     if progress-open : TransferDetails {
         x:0px;y:0px;width:parent.width;height:parent.height - root.foot;data:root.transfer;
     }
-    if (!picker || modal || dropdown) && !editing && show-focus && (!closing || role=="switcher" || role=="home")
+    if (!gallery || !viewer.hidden || modal) && (!picker || modal || dropdown) && !editing && show-focus && (!closing || role=="switcher" || role=="home")
         && (role!="switcher" || (switcher-visible && !resume-from-home && motion-mode!=MotionPhase.shrink-home && motion-mode!=MotionPhase.hold-task))
         && (dropdown || !modal || !dialog-buttons || editing) && (foot>0px || (sidebar-view && modal)) : Footer {
         visible:root.home-chrome>0;
@@ -913,6 +968,8 @@ export component Deck inherits Window {
         context:root.footer-context;interactive:root.active;
         hit(id,context)=>{root.footer-action(id,context);}
         memory:root.role=="switcher" && !root.nested-sidebar && !root.modal ? root.memory : {};
+        detail:root.gallery && !root.modal && !root.viewer.open ? root.gallery-detail : "";
+        transparent-bar:root.gallery && root.viewer.open && !root.modal;
     }
     if root.role=="home" && !root.launch-visible && !root.launch-handoff
         && ((root.motion-mode==MotionPhase.expand-from-home && root.motion-busy) || root.motion-mode==MotionPhase.launch-waiting) : HomeTaskArt {
@@ -941,7 +998,7 @@ export component Deck inherits Window {
         enter:root.banner-enter;input-context:root.dialog-context;
         hit=>{root.open-banner();}
         if root.toast-visible : NoticeContent {
-            data:root.toast;prompt:1;
+            data:root.toast;prompt:1;picture:root.banner-image;
             wave:root.banner-enter && !Palette.reduced ? clamp(1 - abs(root.ripple-target - root.ripple),0,1) : 1;
         }
     }
@@ -954,6 +1011,7 @@ export component Deck inherits Window {
         height:Palette.notice-height + (root.data.lines[0].height*Palette.u - Palette.notice-height)*t;
         x:root.width - self.width - Palette.notice-margin - (pad - Palette.notice-margin)*t;
         y:Palette.notice-margin + (target-y - Palette.notice-margin)*t;
+        picture:root.data.notice-thumbnail;
         data:root.data.lines[0];prompt:1 - t;expanded:true;selected:root.data.focus==0;
     }
     if volume-visible : Rectangle {

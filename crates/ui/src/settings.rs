@@ -540,6 +540,8 @@ mod tests {
         let expanded = menu(Appearance, &SettingsCategory::ALL);
         cats.refresh(&expanded);
         assert!(cats.rail.step(Nav::Down));
+        assert_eq!(cats.destination(&expanded).unwrap().0, Capture);
+        assert!(cats.rail.step(Nav::Down));
         assert_eq!(cats.destination(&expanded).unwrap().0, Developer);
         cats.selected = Developer;
         cats.preview = Some(Panel::default());

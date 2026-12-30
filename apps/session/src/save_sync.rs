@@ -378,6 +378,7 @@ impl Core {
         }
         state.notified = true;
         let toast = self.notices.push(Toast {
+            thumbnail: String::new(),
             id: format!("save-sync:{id}"),
             title: game.install.name.clone(),
             body: detail.into(),

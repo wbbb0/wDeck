@@ -8,7 +8,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::counters::{CounterDelta, CounterSelection, Reading};
 #[cfg(target_os = "linux")]
-pub use linux::observe::FrameReader;
+pub use linux::observe::{FrameReader, Screenshot, ScreenshotCancel, ScreenshotMode};
 #[cfg(target_os = "linux")]
 mod worker;
 

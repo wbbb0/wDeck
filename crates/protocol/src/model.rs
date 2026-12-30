@@ -70,6 +70,7 @@ hosts! {
         Storage: 902621, "storage", "存储管理", Singleton;
         Updates: 902622, "updates", "更新中心", Singleton;
         SteamList: 902623, "steam_list", "Steam 清单", Singleton;
+        Gallery: 902624, "gallery", "截图库", Singleton;
     }
 }
 
@@ -194,6 +195,9 @@ pub struct Status {
     pub auto_keyboard: bool,
     pub bottom_keyboard: bool,
     pub keyboard_routing: bool,
+    /// The session participates in the public-frame and editor handshake.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub capture_guard: bool,
     /// Report the editor's occupied edge even when input routing is disabled.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hud_enabled: bool,
@@ -590,6 +594,8 @@ pub struct Card {
 }
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Toast {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thumbnail: String,
     pub id: String,
     pub title: String,
     pub body: String,
@@ -1069,10 +1075,11 @@ pub enum SettingsCategory {
     Power,
     Storage,
     Appearance,
+    Capture,
     Developer,
 }
 impl SettingsCategory {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Network,
         Self::Display,
         Self::Audio,
@@ -1080,6 +1087,7 @@ impl SettingsCategory {
         Self::Power,
         Self::Storage,
         Self::Appearance,
+        Self::Capture,
         Self::Developer,
     ];
 
@@ -1092,6 +1100,7 @@ impl SettingsCategory {
             Self::Power => "power",
             Self::Storage => "storage",
             Self::Appearance => "appearance",
+            Self::Capture => "capture",
             Self::Developer => "developer",
         }
     }
@@ -1113,6 +1122,7 @@ impl SettingsCategory {
             Self::Power => "电源",
             Self::Storage => "游戏",
             Self::Appearance => "个性化",
+            Self::Capture => "屏幕捕获",
             Self::Developer => "开发者",
         }
     }
@@ -1126,6 +1136,7 @@ impl SettingsCategory {
             Self::Power => "power",
             Self::Storage => "storage",
             Self::Appearance => "palette",
+            Self::Capture => "gallery",
             Self::Developer => "settings",
         }
     }
@@ -1411,6 +1422,10 @@ pub enum ExeFeedback {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Page {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gallery: Option<Box<crate::GalleryWindow>>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notice_thumbnail: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub primary_fields: Vec<String>,
     /// Stable across updates. Revision changes on every new authorization.
@@ -2107,7 +2122,7 @@ mod tests {
             };
             assert_eq!(role.instance_policy(), expected);
         }
-        assert_eq!(ids.len(), 13);
+        assert_eq!(ids.len(), 14);
         assert!(!Role::reserved_app_id(0));
     }
 
@@ -2121,6 +2136,7 @@ mod tests {
             "storage",
             "updates",
             "steam_list",
+            "gallery",
         ]
         .into_iter()
         .enumerate()

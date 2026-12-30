@@ -122,6 +122,17 @@ pub enum Privacy {
     End(u64),
     Cleared(PreviewShield),
     Presented(FilesPresentation),
+    CaptureChecked {
+        ticket: u64,
+        public: bool,
+    },
+    /// A change in local navigation, editor or overlay visibility. A
+    /// positive report only allows the actor to ask for a fresh draw.
+    Visibility {
+        serial: u64,
+        content: u64,
+        public: bool,
+    },
 }
 
 /// A private channel identifies the client incarnation. The focus generation
@@ -200,6 +211,7 @@ pub enum Command {
         blurred: bool,
     },
     Open(Route),
+    Gallery(crate::GalleryCommand),
     Switch {
         id: String,
     },
@@ -332,6 +344,7 @@ pub enum GameAction {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Route {
     Add,
+    Gallery,
     Files(Option<PathBuf>),
     Layouts,
     Updates,
@@ -403,6 +416,13 @@ pub struct TaskMemory {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
+    GalleryThumb {
+        snapshot: u64,
+        id: String,
+        thumbnail: String,
+        duration_ms: u64,
+        error: String,
+    },
     Preview(crate::PreviewState),
     Hud(Option<Box<crate::HudView>>),
     PrepareFrame(FrameTarget),
@@ -521,6 +541,10 @@ pub enum Event {
     ShieldPreview(PreviewShield),
     PreviewShielded(u64),
     PresentFilesPreview(FilesPresentation),
+    CheckCapture {
+        ticket: u64,
+        proof: FilesPresentation,
+    },
     TaskMemory(Vec<TaskMemory>),
     /// Cosmetic only. The session still validates every input and focus handoff.
     Transition {

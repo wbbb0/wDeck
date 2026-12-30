@@ -1,10 +1,9 @@
 mod applications;
 mod library;
-mod tiles;
 use applications::{AppGrid, CELL_WIDTH, HEADING_HEIGHT, ROW_HEIGHT};
 use library::{can_stop, Gesture, HeroAction, Library, FILTERS, SORTS};
 use std::time::Instant;
-use tiles::Slots;
+use wdeck_home::tiles::Slots;
 use wdeck_protocol::*;
 use wdeck_ui::game_grid::cover;
 use wdeck_ui::slint::{Model, SharedString};
@@ -501,6 +500,9 @@ impl Home {
             };
             let key = tile.id.as_str();
             if context {
+                if !tile.has_menu() {
+                    return;
+                }
                 self.layout = "app".into();
                 self.pending = key.into();
                 let mut page = Page::new("app", &tile.title).style(Style::Dialog);
@@ -525,6 +527,9 @@ impl Home {
             } else if key == ":files" {
                 self.draw_apps(c);
                 c.send(Command::Open(Route::Files(None)));
+            } else if key == ":gallery" {
+                self.draw_apps(c);
+                c.send(Command::Open(Route::Gallery));
             } else if key == ":steam" {
                 self.draw_apps(c);
                 c.send(Command::Open(Route::Steam));
@@ -965,7 +970,14 @@ impl wdeck_ui::Application for Home {
                                 "所有应用"
                             },
                         ),
-                        (Nav::Y, "管理"),
+                        (
+                            Nav::Y,
+                            if self.app_grid.tile().is_some_and(|tile| tile.has_menu()) {
+                                "管理"
+                            } else {
+                                ""
+                            },
+                        ),
                     ],
                 );
             }

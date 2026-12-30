@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 wdeck-remote.workspace = true
 anyhow.workspace = true
+image.workspace = true
 wdeck-protocol.workspace = true
 wdeck-input.workspace = true
 wdeck-archive-ui.workspace = true
@@ -32,4 +33,5 @@ uuid.workspace = true
 shlex = "1.3"
 
 wdeck-storage.workspace = true
+wdeck-video.workspace = true
 tempfile.workspace = true

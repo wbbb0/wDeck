@@ -66,16 +66,8 @@ fn fit(width: u16, height: u16) -> Option<(u16, u16)> {
     ))
 }
 
-/// Called off the UI thread. A private connection owns and releases all server
-/// resources even on partial failure. Unsupported formats fall back to artwork.
-pub fn capture_preview(
-    window: u32,
-    pid: u32,
-    start_time: u64,
-    allow_implicit_normal: bool,
-) -> Option<PreviewPixels> {
-    let started = Instant::now();
-    let display = parse_display(None).ok()?;
+fn private_display(name: Option<&str>, started: Instant) -> Option<(Display, mpsc::Sender<()>)> {
+    let display = parse_display(name).ok()?;
     // Use the same transport and authority lookup as RustConnection::connect,
     // retaining the socket before the server's setup reply can block.
     let (stream, (family, address)) = display
@@ -87,8 +79,49 @@ pub fn capture_preview(
         .flatten()
         .unwrap_or_default();
     let index = display.screen.into();
-    let (connection, _guard) = handshake(stream, index, auth, started)?;
-    let d = Display::from_connection(connection, index).ok()?;
+    let (connection, guard) = handshake(stream, index, auth, started)?;
+    Some((Display::from_connection(connection, index).ok()?, guard))
+}
+
+/// Read-only check on the capture worker. Focus properties alone cannot
+/// distinguish two processes reusing the same XID or application ID.
+pub fn screenshot_matches(
+    display: Option<&str>,
+    window: u32,
+    app_id: u32,
+    pid: u32,
+    start_time: u64,
+) -> bool {
+    let started = Instant::now();
+    let Some((d, _guard)) = private_display(display, started) else {
+        return false;
+    };
+    let info = d.attributes(window).and_then(|a| d.window_info(window, a));
+    info.is_ok_and(|w| {
+        w.pid_verified
+            && w.mapped
+            && !w.overlay
+            && !w.override_redirect
+            && !w.dialog()
+            && w.pid == pid
+            && w.start_time == Some(start_time)
+            && w.app_id == app_id
+            && app_id != 0
+    }) && d.focus_signature().is_ok_and(|focus| {
+        focus.base == Some(window) && focus.keyboard == Some(window) && focus.app_id == Some(app_id)
+    }) && started.elapsed() < TIMEOUT
+}
+
+/// Called off the UI thread. A private connection owns and releases all server
+/// resources even on partial failure. Unsupported formats fall back to artwork.
+pub fn capture_preview(
+    window: u32,
+    pid: u32,
+    start_time: u64,
+    allow_implicit_normal: bool,
+) -> Option<PreviewPixels> {
+    let started = Instant::now();
+    let (d, _guard) = private_display(None, started)?;
     let c = &d.connection;
     if window == d.root || c.setup().image_byte_order != ImageOrder::LSB_FIRST {
         return None;

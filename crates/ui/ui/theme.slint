@@ -159,7 +159,7 @@ export struct SheetData {
     scroll: float, extent: float, ease: bool, row-height: float, gap: float, pad: float, head: float, foot: float,
     image: image, logo: image, lines: [Line], focus: int, offset: int, total: int, steps: [string], step: int, tabs: bool, metadata-editor: bool, editing: bool,
     marked: string, binding: bool,
-    notice-body-top: float, notice-body-height: float, notice-extra: float,
+    notice-thumbnail: image, notice-body-top: float, notice-body-height: float, notice-extra: float,
     mouse-left: float, mouse-top: float, mouse-width: float, mouse-height: float,
 }
 
@@ -236,6 +236,7 @@ export component Glyph inherits Rectangle {
         root.kind=="sun" ? @image-url("tabler/sun.svg") :
         root.kind=="palette" ? @image-url("tabler/palette.svg") :
         root.kind=="gamepad" ? @image-url("tabler/device-gamepad-2.svg") :
+        root.kind=="gallery" ? @image-url("gallery.svg") :
         root.kind=="folder" ? @image-url("tabler/folder.svg") :
         root.kind=="update" ? @image-url("tabler/refresh.svg") :
         root.kind=="pending" ? @image-url("pending.svg") :

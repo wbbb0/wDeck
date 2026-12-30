@@ -18,6 +18,52 @@ pub struct FrameReader {
     wire: Limiter,
 }
 
+/// One v3 request on a private connection. This endpoint never binds the
+/// performance feedback version or exposes the display's write controls.
+pub struct Screenshot(Limiter);
+
+/// Cancellation cannot issue a second request or change display settings.
+pub struct ScreenshotCancel(UnixStream);
+
+impl ScreenshotCancel {
+    pub fn cancel(&self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ScreenshotMode {
+    BasePlane = 1,
+    FullComposition = 3,
+}
+
+impl Screenshot {
+    pub fn open() -> Option<Self> {
+        let path = Options::main_socket()?;
+        let info = compositor_socket(&path).ok()?;
+        let socket = connect(&path).ok()?;
+        let (uid, _, _) = compositor_peer(&path, &info, &socket).ok()?;
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        if uid != unsafe { libc::geteuid() } {
+            return None;
+        }
+        Limiter::bind_version(socket, WAIT, 3).ok().map(Self)
+    }
+
+    pub fn interrupt(&self) -> io::Result<ScreenshotCancel> {
+        self.0.stream().try_clone().map(ScreenshotCancel)
+    }
+
+    pub fn take(
+        mut self,
+        path: &Path,
+        mode: ScreenshotMode,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        self.0.screenshot(path, mode as u32, deadline)
+    }
+}
+
 impl FrameReader {
     pub fn open(app: u32) -> Option<Self> {
         if app == 0 {

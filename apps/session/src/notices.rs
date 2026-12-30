@@ -78,6 +78,7 @@ pub(crate) enum Clear {
 pub enum Effect {
     List,
     Task(String),
+    Gallery(String),
 }
 
 #[derive(Clone, Copy)]
@@ -110,6 +111,7 @@ impl NativeNotice {
 
 enum Source {
     Local,
+    Media(Option<String>),
     Task(Option<String>),
     System(NativeNotice),
 }
@@ -137,6 +139,43 @@ pub struct Notices {
 }
 
 impl Notices {
+    pub(crate) fn media(&mut self, id: &str, body: String) -> Toast {
+        self.store(
+            "截图已保存".into(),
+            body,
+            Source::Media(Some(id.to_owned())),
+        )
+    }
+    pub(crate) fn media_ids(&self) -> impl Iterator<Item = &String> {
+        self.history.iter().filter_map(|n| match &n.source {
+            Source::Media(Some(id)) => Some(id),
+            _ => None,
+        })
+    }
+    pub(crate) fn contains_media(&self, id: &str) -> bool {
+        self.history
+            .iter()
+            .any(|n| matches!(&n.source,Source::Media(Some(key)) if key==id))
+    }
+    pub(crate) fn invalidate_media(&mut self, ids: &[String]) {
+        for n in &mut self.history {
+            if matches!(&n.source,Source::Media(Some(key)) if ids.contains(key)) {
+                n.source = Source::Media(None);
+                n.toast.thumbnail.clear();
+            }
+        }
+    }
+    pub(crate) fn media_thumbnail(&mut self, id: &str, path: String) -> Option<Toast> {
+        let n = self
+            .history
+            .iter_mut()
+            .find(|n| matches!(&n.source,Source::Media(Some(key)) if key==id))?;
+        if n.toast.thumbnail == path {
+            return None;
+        }
+        n.toast.thumbnail = path;
+        Some(n.popup())
+    }
     pub fn open(script: PathBuf, managed: bool) -> Self {
         let (sender, events) = bounded(EVENT_LIMIT);
         let live = Arc::new(AtomicBool::new(false));
@@ -406,7 +445,7 @@ impl Notices {
     pub fn task(&self, id: &str) -> Option<String> {
         self.get(id).and_then(|notice| match &notice.source {
             Source::Task(task) => task.clone(),
-            Source::Local | Source::System(_) => None,
+            Source::Local | Source::Media(_) | Source::System(_) => None,
         })
     }
 
@@ -455,6 +494,7 @@ impl Notices {
         }
         let item = Notice {
             toast: Toast {
+                thumbnail: String::new(),
                 id: format!("notice-{}", Uuid::new_v4()),
                 title,
                 body,
@@ -498,7 +538,7 @@ impl Notice {
     fn active(&self, owned: bool) -> bool {
         !self.closed
             && match &self.source {
-                Source::Local | Source::Task(_) => true,
+                Source::Local | Source::Task(_) | Source::Media(_) => true,
                 Source::System(native) => owned && native.active(),
             }
     }
@@ -510,6 +550,7 @@ impl Notice {
     fn source_label(&self) -> &str {
         match &self.source {
             Source::Local => "wDeck",
+            Source::Media(_) => "截图库",
             Source::Task(_) => "任务通知",
             Source::System(native) if !native.app.is_empty() => &native.app,
             Source::System(_) => "系统通知",
@@ -822,6 +863,7 @@ mod tests {
 
     fn task_notice(task: &str) -> Toast {
         Toast {
+            thumbnail: String::new(),
             id: task.into(),
             title: "任务完成".into(),
             body: "存档\n校验通过".into(),

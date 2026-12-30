@@ -19,6 +19,9 @@ fn sample_presentation(w: &Deck) {
     if w.get_game_grid_active() || w.get_painted_library().valid {
         w.set_painted_library(w.invoke_library_view());
     }
+    if w.get_gallery() && !w.get_viewer().open {
+        w.set_painted_gallery(w.invoke_gallery_view());
+    }
     if w.get_picker() && w.get_picker_games() {
         w.set_painted_picker(w.invoke_picker_view());
     }
@@ -106,6 +109,18 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     let app = factory(role)?;
     let w = Deck::new()?;
     w.on_hud_position(hud::place);
+    if matches!(role, Role::Home | Role::App(ManagementKind::Settings)) {
+        w.on_capture_cover_changed(|| {
+            RT.with(|slot| {
+                // A change during dispatch is already covered by its epilogue.
+                if let Ok(mut rt) = slot.try_borrow_mut() {
+                    if let Some(rt) = rt.as_mut() {
+                        rt.c.report_visibility();
+                    }
+                }
+            });
+        });
+    }
     w.set_role(role.task().into());
     w.set_awake(role != Role::Bottom);
     w.set_caption(role.caption().into());
@@ -242,7 +257,11 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
                         if let Some(w) = weak.upgrade() {
                             cancel_slider(&w);
                             let data = w.get_data();
-                            if data.tunable {
+                            if w.get_gallery() {
+                                w.set_footer_context(w.get_footer_context().wrapping_add(1));
+                                w.set_dialog_context(w.get_dialog_context().wrapping_add(1));
+                                dispatch(Action::Gesture("cancel".into(), 0., 0.));
+                            } else if data.tunable {
                                 dispatch(Action::Gesture("tune:cancel-native".into(), 0., 0.));
                             } else if data.order.active {
                                 dispatch(Action::Gesture("order:cancel".into(), 0., 0.));
@@ -253,6 +272,9 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
             } else if touch.phase == TouchPhase::Started
                 && keyboard_contact.get().is_none()
                 && weak.upgrade().is_some_and(|w| {
+                    if w.get_gallery() && !w.get_modal() {
+                        return true;
+                    }
                     let data = if w.get_modal() {
                         w.get_dialog_data()
                     } else if w.get_page() {
@@ -294,6 +316,11 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
                 phase: TouchPhase::Started,
                 ..
             }) => {
+                if role == Role::App(ManagementKind::Gallery) {
+                    if let Some(w) = weak.upgrade() {
+                        w.set_gallery_touch(matches!(event, WindowEvent::Touch(_)));
+                    }
+                }
                 dispatch(Action::ScrollPress);
             }
             WindowEvent::MouseInput {

@@ -29,6 +29,7 @@ wdeck-ui = { path = "crates/ui" }
 wdeck-input = { path = "crates/input" }
 wdeck-metadata = { path = "crates/metadata" }
 wdeck-storage = { path = "crates/storage" }
+wdeck-video = { path = "crates/video" }
 wdeck-archive-ui = { path = "crates/archive-ui" }
 wdeck-browse = { path = "crates/browse" }
 wdeck-device = { path = "crates/device" }

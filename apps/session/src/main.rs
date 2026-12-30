@@ -466,6 +466,7 @@ struct Core {
     patches: patches::Patches,
     transfers: library_transfer::Transfers,
     steam_list: steam_list::State,
+    gallery: pages::gallery::State,
     disk: disk::State,
     layouts: wdeck_layouts::Layouts,
     notices: notices::Notices,
@@ -519,6 +520,7 @@ impl Core {
         let status = Status {
             auto_keyboard: keyboard.auto,
             keyboard_routing: managed,
+            capture_guard: managed,
             hud_enabled: hud.enabled,
             clock,
             weekday,
@@ -633,6 +635,7 @@ impl Core {
             sync: save_sync::State::open(&db)?,
             patch_jobs: patch_jobs::Jobs::open(&db)?,
             steam_list: steam_list::State::new(&paths.data, paths.home.clone()),
+            gallery: pages::gallery::State::new(&paths, &db)?,
             paths,
             managed,
             pause: pause::State::new(db::preference(&db, "game-pause")?.unwrap_or_default()),
@@ -777,6 +780,7 @@ impl Core {
             .sidebar_minutes(&self.focus, Instant::now());
         s.auto_keyboard = self.control.keyboard.auto;
         s.keyboard_routing = self.managed;
+        s.capture_guard = self.managed;
         s.hud_enabled = self.hud_enabled();
         s.bottom_keyboard =
             self.control.keyboard.auto_bottom() && self.ui.window(Role::Bottom).is_some();
@@ -956,6 +960,7 @@ impl Core {
         let picker_reports = self.patch_picker.reports.clone();
         let transfer_reports = self.transfers.reports.clone();
         let steam_list_reports = self.steam_list.reports.clone();
+        let gallery_reports = self.gallery.reports.clone();
         let system = self.notices.events().clone();
         let exits = self.ui.exits.clone();
         let mut diagnostics = clients::diagnostics::Server::open(self);
@@ -968,6 +973,8 @@ impl Core {
                 .filter(|scene| self.focus.confirmed && scene.active_host() == Some(Role::Import))
                 .map(|scene| scene.base.task.as_str());
             self.workflow.set_foreground_import(foreground);
+            self.gallery_tick()?;
+            self.refresh_capture();
             let pause_due = self.pause.timer.as_ref().unwrap_or(&never);
             let preview = self.monitor.preview_timer.as_ref().unwrap_or(&never);
             let launched = self.monitor.launch_timer.as_ref().unwrap_or(&never);
@@ -975,6 +982,7 @@ impl Core {
             let keyboard = self.control.keyboard.events();
             let keyboard_exit = self.control.keyboard.exit.as_ref().unwrap_or(&never);
             crossbeam_channel::select! {
+                recv(self.overlays.capture.events)->event=>self.capture_report(event.ok())?,
                 recv(self.disk.scan)->report=>self.disk_report(report.ok())?,
                 recv(self.disk.work)->event=>self.disk_completion(event.ok())?,
                 recv(keyboard)->event=>self.keyboard_hint(event.ok())?,
@@ -1053,6 +1061,7 @@ impl Core {
                 recv(picker_reports)->ev=>self.patch_query_result(ev?)?,
                 recv(transfer_reports)->ev=>self.transfer_report(ev?)?,
                 recv(steam_list_reports)->ev=>self.steam_list_report(ev?)?,
+                recv(gallery_reports)->ev=>self.gallery_report(ev?)?,
                 recv(system)->ev=>self.system_notice(ev?)?,
             }
             if self.monitor.route.epoch().is_some() {
@@ -1307,6 +1316,7 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
         core.attach_handoff(start, lock.try_clone()?)?;
     }
     let result = core.serve_until_exit(rx, clients);
+    core.shutdown_capture();
     core.monitor.playtime.finish(&core.db, Instant::now());
     core.notices.shutdown();
     *action = result?;

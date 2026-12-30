@@ -717,12 +717,18 @@ impl Panel {
             metrics.pad = 12.;
         }
         let expanded = p.style == Style::Feed && !p.notice_expanded.is_empty();
+        let notice_thumbnail = if expanded {
+            cache.get(&p.notice_thumbnail, Size::Thumbnail)
+        } else {
+            Default::default()
+        };
         if p.style == Style::Reader || expanded {
             w.set_measure_width(width - 2. * metrics.pad);
             if w.get_measure_body().as_str() != p.body {
                 w.set_measure_body(p.body.as_str().into());
             }
             if expanded {
+                w.set_measure_picture(notice_thumbnail.size().width > 0);
                 metrics.notice_body_height = w.get_notice_body_height().ceil();
             } else {
                 w.set_measure_title(p.title.as_str().into());
@@ -990,6 +996,7 @@ impl Panel {
                 p.body.as_str().into()
             },
             marked: p.notice_expanded.as_str().into(),
+            notice_thumbnail,
             notice_body_top: self.flow.notice_body_top(),
             notice_body_height: metrics.notice_body_height,
             notice_extra: self.flow.notice_extra(),

@@ -76,6 +76,17 @@ pub struct ScreenshotPress {
 }
 
 impl ScreenshotPress {
+    /// The triggering edge, independent of worker or actor queueing. A
+    /// mapped button never inherits the chassis hold interval.
+    pub fn due_at(&self) -> Instant {
+        match (self.source, self.control) {
+            (ScreenshotSource::Chassis, SystemControl::Button(Button::QuickAccess)) => {
+                self.pressed_at + SystemKeys::HOLD
+            }
+            _ => self.pressed_at,
+        }
+    }
+
     pub fn current(&self) -> bool {
         self.lease.current()
     }

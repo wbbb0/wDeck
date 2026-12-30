@@ -4,6 +4,7 @@ mod control_center;
 #[cfg(test)]
 mod disk_tests;
 pub(crate) mod fan;
+pub(crate) mod gallery;
 mod game;
 pub(super) use game::GameTab;
 pub(super) mod hud;
@@ -49,6 +50,7 @@ pub(super) const STORAGE: Role = Role::App(ManagementKind::Storage);
 pub(super) const SAVES: Role = Role::App(ManagementKind::Saves);
 pub(super) const LAYOUTS: Role = Role::App(ManagementKind::Layouts);
 pub(super) const GAME: Role = Role::App(ManagementKind::Game);
+pub(super) const GALLERY: Role = Role::App(ManagementKind::Gallery);
 use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
 
@@ -66,7 +68,13 @@ pub(super) fn fixture_paths(home: &std::path::Path) -> Result<Paths> {
         home: home.to_path_buf(),
         data,
     };
-    for path in [&paths.prefixes, &paths.saves, &paths.art, &paths.runtime] {
+    for path in [
+        &paths.data,
+        &paths.prefixes,
+        &paths.saves,
+        &paths.art,
+        &paths.runtime,
+    ] {
         fs::create_dir_all(path)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
@@ -214,6 +222,7 @@ pub(super) enum View {
         root: Option<wdeck_launcher::SteamRoot>,
     },
     SteamList,
+    Gallery,
     Saves(String),
     LaunchSync(uuid::Uuid),
     Layout(Option<String>),
@@ -251,6 +260,7 @@ impl View {
             View::Saves(_) => role == SAVES,
             View::SaveSync | View::FanCurve => role == SETTINGS,
             View::SteamList => role == STEAM_LIST,
+            View::Gallery => role == GALLERY,
             View::Storage
             | View::Disk(_)
             | View::Legacy
@@ -258,7 +268,7 @@ impl View {
             | View::PatchReview(_) => role == STORAGE,
             View::UpdateTarget(_) => false,
             view if view.update_view() => role == UPDATES,
-            _ => !matches!(role, SAVES | STEAM_LIST | STORAGE | UPDATES),
+            _ => !matches!(role, SAVES | STEAM_LIST | STORAGE | UPDATES | GALLERY),
         }
     }
 }
@@ -959,6 +969,9 @@ impl Core {
         if role == STEAM_LIST {
             self.steam_list.close();
         }
+        if role == GALLERY {
+            self.gallery.close();
+        }
         if matches!(role, Role::Home | Role::App(ManagementKind::Game)) {
             self.transfers.revoke_route();
         }
@@ -1001,6 +1014,10 @@ impl Core {
             "wrong hidden games host"
         );
         ensure!(view.update_view() == (role == UPDATES), "wrong update host");
+        ensure!(
+            (view == View::Gallery) == (role == GALLERY),
+            "wrong gallery host"
+        );
         // A rejected Saves handoff must not revoke the current installation's
         // grant. Validate before changing the step, and again on live refresh.
         if let View::Saves(id) = &view {
@@ -1216,6 +1233,7 @@ impl Core {
                 self.pop_back(role)
             }
             Some(View::SteamList) => self.steam_list_back(),
+            Some(View::Gallery) => self.gallery_back(),
             Some(View::Patch(install, request)) => self.patch_back(install, request),
             Some(View::Hidden) if role == Role::Home => self.leave_hidden_games(),
             Some(View::Import(ref id)) => {
@@ -1264,6 +1282,10 @@ impl Core {
                 self.open_management(ManagementKind::SteamList, None, first)
             }
             Route::SteamList => Ok(()),
+            Route::Gallery if r == Role::Home && self.pages.view(r).is_none() => {
+                self.open_gallery(None)
+            }
+            Route::Gallery => Ok(()),
             Route::Disk if r == Role::Home && self.pages.view(r).is_none() => self.open_management(
                 ManagementKind::Storage,
                 None,
@@ -1371,6 +1393,7 @@ impl Core {
             View::Remove(id) => self.remove_page(&self.game(id)?),
             View::SteamInstall { id, .. } => self.steam_install_page(&self.game(id)?),
             View::SteamList => self.steam_list_page(),
+            View::Gallery => self.gallery_page(),
             View::Device(section) => {
                 let ticket = self.pages.next();
                 self.pages.retire_device(r);
@@ -2203,6 +2226,7 @@ impl Core {
             }
             View::Shelf(ShelfTab::Notices) => match self.notices.action(inner, key)? {
                 notices::Effect::Task(id) if self.openable_task(&id) => self.visit_task(&id),
+                notices::Effect::Gallery(id) => self.open_gallery(Some(id)),
                 notices::Effect::Task(_) | notices::Effect::List => self.update_notices(),
             },
             View::GameMenu(id) => self.game_menu_field(id, key),
@@ -2214,6 +2238,7 @@ impl Core {
             View::Patch(install, request) => self.patch_field(*install, *request, key, value),
             View::LibraryTransfer(id) => self.transfer_field(*id, key, value),
             View::SteamList => self.steam_list_field(key, &value),
+            View::Gallery => self.gallery_field(key),
             _ => self.system_field(r, view, key, value),
         }
     }

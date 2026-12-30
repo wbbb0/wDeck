@@ -19,6 +19,10 @@ pub(super) struct FilesPreview {
 }
 
 impl FilesPreview {
+    pub(super) fn shielded(&self) -> bool {
+        self.private
+    }
+
     fn begin(&mut self, request: PreviewShield, switcher: Option<u64>) -> bool {
         if request.token == 0 || (request.client == self.client && request.token <= self.token) {
             return false;
@@ -198,6 +202,9 @@ impl Core {
         change: Privacy,
     ) {
         match (role, change) {
+            (Role::Home | pages::SETTINGS, change) => {
+                self.capture_privacy(role, epoch, generation, change);
+            }
             (Role::Files, Privacy::Begin(token)) => {
                 let request = PreviewShield {
                     client: epoch,

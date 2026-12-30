@@ -7,7 +7,10 @@ mod shortcuts;
 #[cfg(unix)]
 mod x11;
 #[cfg(unix)]
-pub use x11::{capture::capture_preview, popup::MenuScope};
+pub use x11::{
+    capture::{capture_preview, screenshot_matches},
+    popup::MenuScope,
+};
 
 pub struct PreviewPixels {
     pub width: u32,

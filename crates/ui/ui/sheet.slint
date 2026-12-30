@@ -621,7 +621,7 @@ export component Sheet inherits Rectangle {
                             x:0px;y:root.data.notice-body-top*Palette.u + root.notice-shift(root.data.notice-body-top);
                             width:list.width;clip:true;
                             height:root.data.notice-body-height*root.reveal*Palette.u;
-                            NoticeBody {x:0px;y:0px;width:parent.width;content:root.data.body;reveal:root.reveal;}
+                            NoticeBody {x:0px;y:0px;width:parent.width;content:root.data.body;picture:root.data.notice-thumbnail;reveal:root.reveal;}
                         }
                         for entry[i] in root.data.lines : Rectangle {
                             property <length> inset:root.notice-inset(entry.top);

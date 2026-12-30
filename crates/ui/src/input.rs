@@ -765,6 +765,9 @@ impl Context {
             self.send(Command::Home);
             return None;
         }
+        if self.gallery_page() && self.local.is_none() {
+            return (!self.remote_suspended()).then_some(event);
+        }
         if self.panel().is_none() || self.picker.is_some() && self.local.is_none() {
             return Some(event);
         }

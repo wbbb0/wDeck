@@ -77,7 +77,7 @@ pub(crate) fn timed(engine: &mut Engine, device: u64, button: Button, pressed: b
 fn exact_hold_uses_evdev_microseconds_even_across_clock_samples() {
     let now = Instant::now();
     for keys in [SystemKeys::PocketDs, SystemKeys::Odin3, SystemKeys::Generic] {
-        for us in [399_999, 400_000, 400_001] {
+        for us in [399_000, 399_999, 400_000, 400_001, 401_000] {
             let mut engine = handheld(now, UI, Preset::desktop());
             engine.keys = keys;
             // Deliberately bias the two independent conversions in opposite directions.
@@ -92,7 +92,8 @@ fn exact_hold_uses_evdev_microseconds_even_across_clock_samples() {
             let events = take(&mut engine).0;
             if keys.quick_hold() && us >= 400_000 {
                 assert!(matches!(&events[..], [InputEvent::Screenshot(press)]
-                    if press.source == ScreenshotSource::Chassis && press.pressed_at == now));
+                    if press.source == ScreenshotSource::Chassis && press.pressed_at == now
+                        && press.due_at() == at(now, 400)));
             } else {
                 assert!(
                     matches!(&events[..], [InputEvent::SidebarGesture { press, .. }]
@@ -300,7 +301,7 @@ fn stick_screenshot_uses_the_crossing_and_never_repeats() {
             engine.tick_game_output(at(now, ms));
         }
         assert!(
-            matches!(&take(&mut engine).0[..],[InputEvent::Screenshot(press)] if press.pressed_at == now
+            matches!(&take(&mut engine).0[..],[InputEvent::Screenshot(press)] if press.pressed_at == now && press.due_at() == now
             && press.control == SystemControl::Stick {side:StickSide::Left,direction:Navigation::Up})
         );
     }

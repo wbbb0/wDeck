@@ -316,6 +316,7 @@ impl Core {
                     .readonly(),
             ],
             Developer => developer_fields(&self.control.debug_dark),
+            Capture => self.capture_fields(),
         }
     }
 
@@ -838,6 +839,9 @@ impl Core {
         value: String,
     ) -> Result<()> {
         match (&v, key) {
+            (View::System(SettingsCategory::Capture), _) if r == SETTINGS => {
+                return self.capture_field(key, &value);
+            }
             (View::System(SettingsCategory::Appearance), "quick_layout") => {
                 return self.push(r, View::QuickLayout)
             }

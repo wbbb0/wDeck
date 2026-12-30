@@ -35,6 +35,24 @@ impl Ticket {
         cancel.check()
     }
 
+    /// A crash can leave the verified .trashinfo alone. It authorizes no
+    /// move. Preserve it, and only conclude that the original stayed put
+    /// after verifying both locations and the original content.
+    pub(super) fn receipt_only(&self, original: &Object, cancel: &Cancellation) -> Result<()> {
+        let trash = self.object.at.open()?;
+        self.object.at.require_empty(&trash)?;
+        let info = self.info.location.open()?;
+        self.info
+            .check(self.info.location.read(&info)?.ok_or_else(changed)?)?;
+        payload::verify(original, false, cancel)?;
+        self.object.at.validate_handle(&trash)?;
+        self.info.location.validate_handle(&info)?;
+        self.info
+            .check(self.info.location.read(&info)?.ok_or_else(changed)?)?;
+        self.object.at.require_empty(&trash)?;
+        cancel.check()
+    }
+
     pub(super) fn info_path(&self) -> &Path {
         &self.info.location.path
     }

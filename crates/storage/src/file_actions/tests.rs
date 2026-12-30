@@ -1191,3 +1191,38 @@ fn direct_retirement_retry_does_not_replace_a_partially_committed_trash_ticket()
     assert_eq!(fs::read(target.path().join("copy"))?, b"verified old copy");
     Ok(())
 }
+
+#[test]
+fn media_recovery_accepts_only_a_verified_orphan_receipt_and_intact_source() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = fixture.first.path().join("shot.png");
+    fs::write(&original, b"fixture")?;
+    let source = row(&fixture.first, "shot.png")?;
+    let mut intent = review(
+        Request {
+            kind: Kind::Trash,
+            source: Some(&source),
+            target: None,
+        },
+        &[],
+        &fixture.cancel,
+    )?;
+    let ticket = recycle::prepare(
+        fixture.host.path(),
+        intent.source.as_ref().unwrap(),
+        &[],
+        &fixture.cancel,
+    )?;
+    intent.retirement = Some(ticket.record.clone());
+    ticket.publish_info()?;
+    let mut reopened: Intent = serde_json::from_str(&serde_json::to_string(&intent)?)?;
+    reopened.inspect_media_retirement(&fixture.cancel)?;
+    assert_eq!(reopened.phase, Phase::KeptBoth);
+    assert!(!reopened.admits_undo());
+    assert!(ticket.record.info_path().exists());
+    assert_eq!(fs::read(&original)?, b"fixture");
+    fs::write(ticket.record.info_path(), b"other")?;
+    assert!(intent.inspect_media_retirement(&fixture.cancel).is_err());
+    assert!(!intent.complete());
+    Ok(())
+}

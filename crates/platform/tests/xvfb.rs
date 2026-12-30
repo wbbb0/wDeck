@@ -795,6 +795,44 @@ fn gamescope_base_requests_can_only_be_reacquired_by_session_owner() {
 
 #[test]
 #[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
+fn screenshot_rechecks_base_window_process_and_both_focus_properties() {
+    let server = Server::start();
+    let (c, root) = server.connect();
+    let game = window(&c, root, b"game", true);
+    let other = window(&c, root, b"other", true);
+    set(&c, game, b"STEAM_GAME", &[10]);
+    set(&c, root, b"GAMESCOPE_FOCUSED_WINDOW", &[game]);
+    set(&c, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[10]);
+    focus(&c, game);
+    let platform = spawn(Some(server.display.clone())).unwrap();
+    let Event::Windows(windows) = wait_event(
+        &platform,
+        |event| matches!(event, Event::Windows(windows) if windows.len() == 2),
+    ) else {
+        unreachable!()
+    };
+    let info = windows.iter().find(|w| w.window == game).unwrap();
+    let start = info.start_time.unwrap();
+    let check = |pid, ticks| {
+        wdeck_platform::screenshot_matches(Some(&server.display), game, 10, pid, ticks)
+    };
+    assert!(check(info.pid, start));
+    assert!(!check(info.pid + 1, start));
+    assert!(!check(info.pid, start + 1));
+    focus(&c, other);
+    assert!(!check(info.pid, start));
+    focus(&c, game);
+    set(&c, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[20]);
+    assert!(!check(info.pid, start));
+    set(&c, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[10]);
+    set(&c, root, b"GAMESCOPE_FOCUSED_WINDOW", &[other]);
+    assert!(!check(info.pid, start));
+    platform.commands.send(Command::Shutdown).unwrap();
+    platform.thread.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
 fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
     let server = Server::start();
     let (connection, root) = server.connect();

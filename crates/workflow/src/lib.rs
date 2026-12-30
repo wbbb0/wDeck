@@ -3347,6 +3347,7 @@ impl Workflow {
     fn notice(&self, key: &str, body: &str) -> Outcome {
         let task = &self.tasks[key];
         Outcome::Notify(Toast {
+            thumbnail: String::new(),
             id: key.into(),
             title: task.title(),
             body: body.into(),
@@ -3366,6 +3367,7 @@ impl Workflow {
             .filter(|issue| pages::task_issue(task, *issue) != body)
             .map(|_| body.into());
         Outcome::ImportFailed(Toast {
+            thumbnail: String::new(),
             id: key.into(),
             title: if task.submitted() {
                 task.title()

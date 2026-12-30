@@ -33,6 +33,9 @@ pub(super) struct Gate {
     setup: Vec<Command>,
     management_editor: Option<(u64, String, u64)>,
     opening_add: Option<(u64, u64)>,
+    visibility: Option<(u64, u64, i32, bool)>,
+    serial: u64,
+    deferred: Option<FilesPresentation>,
 }
 
 impl Gate {
@@ -179,18 +182,88 @@ impl Context {
             && window::window_id(&self.w).ok() == Some(frame.target.window)
     }
 
-    fn public_files(&self, proof: FilesPresentation) -> bool {
-        self.role == Role::Files
-            && self.active
-            && self.task == "files"
+    pub(super) fn screenshot_host(&self) -> bool {
+        matches!(self.role, Role::Home | Role::App(ManagementKind::Settings))
+            && self.status.capture_guard
+    }
+
+    fn public_page(&self) -> bool {
+        self.active
+            && !self.frame.pending()
+            && self.edit.is_none()
+            && self.pending_secret.is_none()
+            && self.local.is_none()
+            && self.picker.is_none()
+            && !self.w.get_secret()
+            && !self.w.get_capture_covered()
+            && match self.role {
+                Role::Home => self.remote.is_none(),
+                Role::App(ManagementKind::Settings) => {
+                    !self.remote_suspended()
+                        && !self.settings_waiting()
+                        && self
+                            .remote
+                            .as_ref()
+                            .is_some_and(|p| p.page.settings.is_some())
+                }
+                _ => false,
+            }
+    }
+
+    pub(super) fn report_visibility(&mut self) {
+        if !self.screenshot_host() || !self.active || self.frame.pending() {
+            self.frame.visibility = None;
+            return;
+        }
+        let public = self.public_page();
+        let state = (
+            self.link.generation,
+            self.frame.content,
+            self.w.get_tab(),
+            public,
+        );
+        if self.frame.visibility == Some(state) {
+            return;
+        }
+        self.frame.visibility = Some(state);
+        self.frame.serial = self.frame.serial.wrapping_add(1).max(1);
+        self.link.send(Command::PrivateSurface(Privacy::Visibility {
+            serial: self.frame.serial,
+            content: self.frame.content,
+            public,
+        }));
+    }
+
+    fn public_frame(&self, proof: FilesPresentation) -> bool {
+        self.active
             && !self.frame.pending()
             && self.link.generation == proof.frame.generation
             && self.frame.content == proof.frame.content
-            && self.editor_token == proof.frame.privacy
             && proof.frame.privacy != 0
             && self.pending_secret.is_none()
             && !self.w.get_secret()
             && window::window_id(&self.w).ok() == Some(proof.window)
+            && match self.role {
+                Role::Files => self.task == "files" && self.editor_token == proof.frame.privacy,
+                _ => {
+                    self.screenshot_host()
+                        && self.frame.serial == proof.frame.privacy
+                        && self.public_page()
+                }
+            }
+    }
+
+    fn present_public(&mut self, proof: FilesPresentation) {
+        if !self.public_frame(proof) {
+            return;
+        }
+        let tx = self.frame.worker.get_or_insert_with(start_worker);
+        // Keep one slot for focus and coalesce superseded page updates.
+        if tx.is_empty() {
+            let _ = tx.try_send(Submission::Public(proof));
+        } else {
+            self.frame.deferred = Some(proof);
+        }
     }
 
     pub(super) fn frame_event(&mut self, event: &Event, app: &mut dyn Application) -> bool {
@@ -226,13 +299,14 @@ impl Context {
                 self.link.send(Command::FramePrepared(target.clone()));
             }
             Event::PresentFilesPreview(proof) => {
-                if self.public_files(*proof) {
-                    let tx = self.frame.worker.get_or_insert_with(start_worker);
-                    // A preview is optional. Keep a slot for the next focus handoff.
-                    if tx.is_empty() {
-                        let _ = tx.try_send(Submission::Public(*proof));
-                    }
-                }
+                self.present_public(*proof);
+            }
+            Event::CheckCapture { ticket, proof } => {
+                self.link
+                    .send(Command::PrivateSurface(Privacy::CaptureChecked {
+                        ticket: *ticket,
+                        public: self.screenshot_host() && self.public_frame(*proof),
+                    }));
             }
             Event::PresentFrame(frame) if self.matches_frame(frame) => {
                 self.frame.ready = None;
@@ -322,7 +396,7 @@ fn start_worker() -> Sender<Submission> {
                 Submission::First(frame) => present(frame),
                 Submission::Public(proof) => {
                     let ticket = *proof;
-                    present_window(ticket.window, move |c| c.public_files(ticket))
+                    present_window(ticket.window, move |c| c.public_frame(ticket))
                 }
             }
             .is_ok();
@@ -334,9 +408,12 @@ fn start_worker() -> Sender<Submission> {
                     let frame = match submission {
                         Submission::First(frame) => frame,
                         Submission::Public(proof) => {
-                            if presented && c.public_files(proof) {
+                            if presented && c.public_frame(proof) {
                                 c.link
                                     .send(Command::PrivateSurface(Privacy::Presented(proof)));
+                            }
+                            if let Some(next) = c.frame.deferred.take() {
+                                c.present_public(next);
                             }
                             return;
                         }

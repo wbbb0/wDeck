@@ -1,0 +1,62 @@
+import {Palette, Label} from "theme.slint";
+import {ScrollSurface} from "scroll.slint";
+
+export struct ViewerData {
+    open:bool, video:bool, original:bool, hidden:bool,
+    offset-x:float, offset-y:float, fraction:float, time:string, message:string,
+}
+
+export component MediaViewer inherits Rectangle {
+    in property <ViewerData> data;
+    in property <image> picture;
+    in property <int> input-context;
+    in property <bool> interactive;
+    in property <length> footer;
+    private property <length> rail-height:data.video && data.time!="" ? 46*Palette.u : 0px;
+    private property <length> available:data.original || data.hidden ? self.height : max(1px,self.height - footer - rail-height);
+    callback gesture(string,float,float);
+    background:#000;
+    clip:true;
+    if root.picture.width>0 : Image {
+        source:root.picture;image-fit:contain;
+        width:root.data.original ? root.picture.width*1px : parent.width;
+        height:root.data.original ? root.picture.height*1px : root.available;
+        x:(parent.width - self.width)/2 + root.data.offset-x*1px;
+        y:(root.available - self.height)/2 + root.data.offset-y*1px;
+    }
+    if root.data.message!="" : Label {
+        x:24*Palette.u;width:parent.width - self.x*2;height:parent.height;
+        horizontal-alignment:center;wrap:word-wrap;color:#fff;
+        text:root.data.message;font-size:17*Palette.u;
+    }
+    ScrollSurface {
+        raw:true;enabled:root.interactive;input-context:root.input-context;
+        gesture(op,x,y)=>{root.gesture(op,x,y);}
+    }
+    if root.data.video && !root.data.hidden && root.data.time!="" : Rectangle {
+        x:0px;y:parent.height - self.height - root.footer;
+        width:parent.width;height:root.rail-height;background:#000b;
+        times:=Label {
+            x:22*Palette.u;width:self.preferred-width;height:parent.height;
+            color:#fff;text:root.data.time; font-size:13*Palette.u;
+        }
+        rail:=Rectangle {
+            x:times.x + times.width + 22*Palette.u;
+            y:(parent.height - self.height)/2;
+            width:max(1px,parent.width - self.x - 30*Palette.u);height:4*Palette.u;
+            border-radius:2*Palette.u;background:#fff6;
+            Rectangle {width:parent.width*root.data.fraction;background:Palette.accent;border-radius:parent.border-radius;}
+            Rectangle {
+                width:14*Palette.u;height:self.width;border-radius:self.width/2;
+                background:Palette.accent;
+                x:parent.width*root.data.fraction - self.width/2;
+                y:(parent.height - self.height)/2;
+            }
+        }
+        ScrollSurface {
+            x:rail.x - 10*Palette.u;width:rail.width + 20*Palette.u;height:parent.height;
+            raw:true;enabled:root.interactive;input-context:root.input-context;
+            gesture(op,px,py)=>{root.gesture("seek-" + op,clamp((px - 10)*Palette.u/rail.width,0,1),0);}
+        }
+    }
+}

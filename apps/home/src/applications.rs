@@ -15,6 +15,11 @@ pub struct AppTile {
 }
 
 impl AppTile {
+    pub fn has_menu(&self) -> bool {
+        // Management windows do not participate in application previews.
+        self.id != ":gallery"
+    }
+
     pub fn line(&self, old: Option<&Line>, pix: Image) -> Option<Line> {
         if old.is_some_and(|v| {
             v.id == self.id.as_str()
@@ -70,6 +75,7 @@ impl AppGrid {
         let mut tiles = vec![
             AppTile::builtin(":files", "文件管理", "folder"),
             AppTile::builtin(":steam", "Steam", "steam"),
+            AppTile::builtin(":gallery", "截图库", "gallery"),
         ];
         tiles.extend(
             apps.iter()
@@ -231,6 +237,10 @@ mod tests {
         assert_eq!(grid.tile().unwrap().id, "app-6");
         assert!(!grid.locate("app-7"));
         assert_eq!(grid.tiles[1].id, ":steam");
+        assert!(grid.locate(":gallery"));
+        assert!(!grid.tile().unwrap().has_menu());
+        grid.replace(&apps, true);
+        assert_eq!(grid.tile().unwrap().id, ":gallery");
     }
 
     #[test]
@@ -247,7 +257,7 @@ mod tests {
         assert!(!grid.replace(&apps, false));
         assert_eq!(grid.scroll, scroll);
         assert_eq!(grid.tile().unwrap().id, selected);
-        assert_eq!(grid.tiles[2].title, "Updated");
+        assert_eq!(grid.tiles[3].title, "Updated");
 
         apps.swap(0, 1);
         assert!(grid.replace(&apps, false));

@@ -105,7 +105,7 @@ pub(super) struct Overlays {
     editor: Option<EditorBounds>,
     rejected: Option<u64>,
     last_gesture: [u64; 2],
-    pub(super) screenshot_hint: Option<Instant>,
+    pub(super) capture: scene::screenshot::Capture,
     #[cfg(test)]
     pub(super) received_screenshots: Vec<wdeck_input::ScreenshotPress>,
     promotion: Option<(u64, Arc<Notice>)>,
@@ -126,7 +126,7 @@ impl Overlays {
             editor: None,
             rejected: None,
             last_gesture: [0; 2],
-            screenshot_hint: None,
+            capture: scene::screenshot::Capture::default(),
             #[cfg(test)]
             received_screenshots: Vec::new(),
             promotion: None,
@@ -143,6 +143,31 @@ impl Overlays {
 
     pub(super) fn live(&self) -> Option<&Notice> {
         self.banner.as_ref().map(|b| b.notice.as_ref())
+    }
+
+    /// Picture delivery does not replace a message or rearm its hit target.
+    /// Always update the retained copy, including while a host is detaching.
+    fn refresh_picture(
+        &mut self,
+        toast: &Toast,
+        now: Instant,
+    ) -> Option<Option<(Host, NoticeBanner)>> {
+        let banner = self.banner.as_mut()?;
+        if banner.toast.id != toast.id
+            || banner.toast.generation != toast.generation
+            || banner.toast.title != toast.title
+            || banner.toast.body != toast.body
+        {
+            return None;
+        }
+        if banner.toast.thumbnail == toast.thumbnail {
+            return Some(None);
+        }
+        banner.toast.thumbnail.clone_from(&toast.thumbnail);
+        Some(
+            self.toast_host
+                .map(|host| (host, banner.present(self.banner_ticket, now))),
+        )
     }
 
     fn evidence(&self, visible: bool) -> SidebarBanner {
@@ -232,7 +257,25 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn toast(&mut self, t: Toast) {
+    pub(super) fn toast(&mut self, mut t: Toast) {
+        let now = Instant::now();
+        if !t.thumbnail.is_empty()
+            && (!self.allows_notice_thumbnail()
+                || self.theme.quiet
+                || self.control.leaving.is_some()
+                || !self.notices.active(&t.id, t.generation)
+                || self.overlays.live().is_none_or(|n| n.visible_until <= now))
+        {
+            t.thumbnail.clear();
+        }
+        // In particular, a privacy revocation must get through even after a
+        // new banner could no longer be opened on this surface.
+        if let Some(update) = self.overlays.refresh_picture(&t, now) {
+            if let Some((host, banner)) = update {
+                self.emit_host(host, Event::Toast(Some(banner)));
+            }
+            return;
+        }
         if self.control.leaving.is_some()
             || self.theme.quiet
             || self
@@ -744,6 +787,43 @@ mod tests {
             assert!(!editor.clone().cover(&base, &other, 41));
             assert!(!editor.clone().cover(&different, &covered, 41));
         }
+    }
+
+    #[test]
+    fn thumbnail_replacement_keeps_host_ticket_and_deadline_and_can_clear_between_hosts() {
+        let now = Instant::now();
+        let mut overlay = Overlays::new(now);
+        let mut toast = Toast {
+            id: "image".into(),
+            generation: 3,
+            ..Default::default()
+        };
+        let mut banner = Banner::new(toast.clone(), now);
+        banner.present(11, now);
+        overlay.banner = Some(banner);
+        let host = Host {
+            role: Role::Shell,
+            epoch: 5,
+        };
+        overlay.toast_host = Some(host);
+        overlay.banner_ticket = 11;
+        let original = overlay.evidence(true);
+        toast.thumbnail = "thumbnail".into();
+        let (to, updated) = overlay
+            .refresh_picture(&toast, now + Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(to, host);
+        assert_eq!(updated.ticket, 11);
+        assert!(!updated.enter);
+        assert_eq!(updated.remaining_ms, 3000);
+        assert_eq!(overlay.evidence(true), original);
+        overlay.toast_host = None;
+        toast.thumbnail.clear();
+        assert!(matches!(overlay.refresh_picture(&toast, now), Some(None)));
+        assert!(overlay.banner.as_ref().unwrap().toast.thumbnail.is_empty());
+        toast.generation += 1;
+        assert!(overlay.refresh_picture(&toast, now).is_none());
     }
 
     #[test]

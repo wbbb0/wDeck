@@ -3229,6 +3229,9 @@ def exercise_home_anchors(app, tmp):
         send(link, {"HomeTab": "apps"})
         for nav in ["right", "right"]:
             send(link, {"Navigate": nav})
+        send(link, {"Navigate": "a"})
+        assert read(link, anchors=True)["command"] == {"Open": "Gallery"}
+        send(link, {"Navigate": "right"})
 
         def launched(id):
             anchor = read(link, anchors=True)["command"]["LaunchAnchor"]
@@ -3325,6 +3328,7 @@ def exercise_home_anchors(app, tmp):
         # Native Steam uses the same waiting surface even without a decoded icon.
         send(link, {"HomeTab": "apps"})
         send(link, {"Navigate": "left"})
+        send(link, {"Navigate": "left"})
         send(link, {"Navigate": "a"})
         anchor = read(link, anchors=True)["command"]["LaunchAnchor"]
         assert anchor["task"] == "steam" and anchor["rect"], anchor
@@ -3336,6 +3340,7 @@ def exercise_home_anchors(app, tmp):
         switcher_motion(link, 1)
         time.sleep(.25)
 
+        send(link, {"Navigate": "right"})
         send(link, {"Navigate": "right"})
         alpha = launch("alpha")
         send(link, {"Navigate": "right"})
@@ -4559,7 +4564,7 @@ def exercise_settings_categories(app, out, tmp):
         # A wheel on the inactive rail must not move or dispatch the body.
         confirmed["revision"] = 17
         confirmed["settings"]["categories"] = categories + [
-            (name, []) for name in ("audio", "power", "storage", "appearance", "developer")
+            (name, []) for name in ("audio", "power", "storage", "appearance", "capture", "developer")
         ]
         send(link, {"Page": confirmed})
         fence()

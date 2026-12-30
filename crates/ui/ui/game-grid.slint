@@ -95,7 +95,57 @@ export struct GridFocus {
     shift-x:length, shift-y:length,
 }
 
+export struct MediaTile {
+    index:int,id:string,title:string,pix:image,video:bool,duration:string,
+    checked:bool,problem:string,
+}
+
+component Thumbnail inherits Rectangle {
+    in property <MediaTile> data;
+    in property <bool> marking;
+    accessible-role:text;
+    accessible-label:root.data.title + (root.data.checked ? "，已选中" : "");
+    border-radius:9*Palette.u;
+    background:Palette.paper;
+    clip:true;
+    if data.pix.width>0 : Image {
+        width:parent.width;height:parent.height;source:root.data.pix;image-fit:contain;
+    }
+    if data.pix.width==0 : Glyph {
+        x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
+        kind:root.data.problem!="" ? "failure" : root.data.video ? "play" : "gallery";
+        width:28*Palette.u;ink:Palette.subtle;
+    }
+    if data.video : Rectangle {
+        x:parent.width - self.width - 7*Palette.u;y:parent.height - self.height - 7*Palette.u;
+        width:duration.preferred-width + 29*Palette.u;height:21*Palette.u;
+        border-radius:5*Palette.u;background:#000c;
+        Glyph {x:6*Palette.u;y:4*Palette.u;width:13*Palette.u;kind:"play";ink:#fff;}
+        duration:=Label {
+            x:22*Palette.u;width:self.preferred-width;height:parent.height;
+            text:root.data.duration;color:#fff;font-size:12*Palette.u;font-weight:700;
+        }
+    }
+    if root.marking && root.data.checked : Rectangle {
+        border-radius:parent.border-radius;border-width:2*Palette.u;border-color:Palette.accent;
+        background:Palette.accent.with-alpha(0.10);
+    }
+    if root.marking : Rectangle {
+        x:parent.width - self.width - 7*Palette.u;y:7*Palette.u;width:21*Palette.u;height:self.width;
+        border-radius:self.height/2;border-width:1.6*Palette.u;
+        border-color:root.data.checked ? Palette.accent : #fff;
+        background:root.data.checked ? Palette.accent : #0008;
+        if root.data.checked : Label {
+            width:parent.width;height:parent.height;text:"✓";horizontal-alignment:center;
+            font-size:15*Palette.u;font-weight:850;color:Palette.on-accent;
+        }
+    }
+}
+
 export component GameGrid inherits Rectangle {
+    in property <bool> landscape;
+    in property <[MediaTile]> media;
+    in property <bool> marking;
     in property <[Cover]> items;
     in property <int> first;
     in property <int> count;
@@ -118,9 +168,9 @@ export component GameGrid inherits Rectangle {
     private property <length> gap:16*Palette.u;
     out property <length> pitch:(self.width - self.side*2 + self.gap)/max(1,self.columns);
     out property <length> tw:self.pitch - self.gap;
-    out property <length> th:min(self.tw*1.48,self.height*0.346);
+    out property <length> th:landscape ? self.tw*9/16 : min(self.tw*1.48,self.height*0.346);
     private property <length> line:self.th + self.gap;
-    private property <float> grid-inset:69;
+    private property <float> grid-inset:landscape ? 9 : 69;
     pure function card-x(index:int, outline:bool) -> length {
         return self.side + mod(index,max(1,self.columns))*self.pitch - (outline ? 4*Palette.u : 0px);
     }
@@ -142,7 +192,7 @@ export component GameGrid inherits Rectangle {
             width:self.width/Palette.u, height:self.height/Palette.u,
             pitch:self.pitch/Palette.u, line:self.line/Palette.u, tw:self.tw/Palette.u, th:self.th/Palette.u,
             x:grid.x/Palette.u, y:grid.y/Palette.u, clip-y:(self.pane-y + grid-view.y)/Palette.u,
-            first:self.first, count:self.items.length,
+            first:self.first, count:self.landscape ? self.media.length : self.items.length,
         };
     }
     Rectangle {
@@ -150,6 +200,10 @@ export component GameGrid inherits Rectangle {
         grid-view:=ScrollViewport {
             y:root.grid-inset*Palette.u;width:parent.width;height:parent.height - self.y;
             top:root.line*root.scroll;direct:root.dragging || !root.shown;
+            for item in root.media : Thumbnail {
+                x:root.card-x(item.index,false);y:root.card-y(item.index,false);
+                width:root.tw;height:root.th;data:item;marking:root.marking;
+            }
             for item in root.items : Tile {
                 x:root.card-x(item.index,false);y:root.card-y(item.index,false);
                 width:root.tw;height:root.th;data:item;
@@ -176,8 +230,8 @@ export component GameGrid inherits Rectangle {
         }
     }
     ScrollSurface {
-        surface:"library";y:root.pane-y + 68*Palette.u;
-        raw:true;origin-y:self.y;width:root.width;height:root.height - 68*Palette.u;
+        surface:"library";y:root.pane-y + (root.grid-inset - 1)*Palette.u;
+        raw:true;origin-y:self.y;width:root.width;height:root.height - (root.grid-inset - 1)*Palette.u;
         enabled:root.interactive && root.count>0;input-context:root.input-context;
         gesture(op,px,py)=>{root.gesture(op,px,py);}
         wheel(dx,dy)=>{root.wheel(dx,dy);}

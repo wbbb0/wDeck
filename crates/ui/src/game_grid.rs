@@ -6,7 +6,8 @@ use std::ops::Range;
 use wdeck_protocol::{Game, GameTask, GameTaskKind, Nav, PlatformId};
 
 #[derive(Default)]
-pub struct GameGrid {
+pub struct TileGrid {
+    landscape: bool,
     pub index: usize,
     pub column: usize,
     pub scroll: f32,
@@ -15,14 +16,33 @@ pub struct GameGrid {
     pub height: f32,
 }
 
-impl GameGrid {
+/// Existing cover grids retain their portrait dimensions.
+pub type GameGrid = TileGrid;
+
+impl TileGrid {
     pub fn resize(&mut self, width: f32, height: f32) -> bool {
-        if (self.width - width).abs() < 0.1 && (self.height - height).abs() < 0.1 {
+        self.layout(width, height, false)
+    }
+
+    pub fn resize_media(&mut self, width: f32, height: f32) -> bool {
+        self.layout(width, height, true)
+    }
+
+    fn layout(&mut self, width: f32, height: f32, landscape: bool) -> bool {
+        if self.landscape == landscape
+            && (self.width - width).abs() < 0.1
+            && (self.height - height).abs() < 0.1
+        {
             return false;
         }
         self.width = width;
         self.height = height;
-        self.columns = ((width - 56.) / 124.).floor().clamp(4., 10.) as usize;
+        self.landscape = landscape;
+        self.columns = if landscape {
+            ((width - 56.) / 216.).round().clamp(2., 8.) as usize
+        } else {
+            ((width - 56.) / 124.).floor().clamp(4., 10.) as usize
+        };
         true
     }
 
@@ -35,7 +55,11 @@ impl GameGrid {
     }
 
     pub fn tile_height(&self) -> f32 {
-        ((self.pitch() - 16.) * 1.48).min(self.height * 0.346)
+        if self.landscape {
+            (self.pitch() - 16.) * 9. / 16.
+        } else {
+            ((self.pitch() - 16.) * 1.48).min(self.height * 0.346)
+        }
     }
 
     pub fn line(&self) -> f32 {
@@ -43,7 +67,8 @@ impl GameGrid {
     }
 
     fn rows(&self, total: usize) -> Axis {
-        let visible = ((self.height - 68.) / self.line()).max(1.);
+        let inset = if self.landscape { 8. } else { 68. };
+        let visible = ((self.height - inset) / self.line()).max(1.);
         Axis::new(total.div_ceil(self.cols()), visible)
     }
 
@@ -140,6 +165,39 @@ impl GameGrid {
             return None;
         }
         Some((item, item % count))
+    }
+}
+
+/// Sparse selection over a fixed snapshot. Selecting all is constant time
+/// and does not require every page to have been displayed.
+#[derive(Default)]
+pub struct Selection {
+    pub all: bool,
+    pub exceptions: std::collections::HashSet<String>,
+}
+
+impl Selection {
+    pub fn contains(&self, id: &str) -> bool {
+        self.all != self.exceptions.contains(id)
+    }
+
+    pub fn toggle(&mut self, id: &str) {
+        if !self.exceptions.remove(id) {
+            self.exceptions.insert(id.to_owned());
+        }
+    }
+
+    pub fn count(&self, total: usize) -> usize {
+        if self.all {
+            total.saturating_sub(self.exceptions.len())
+        } else {
+            self.exceptions.len()
+        }
+    }
+
+    pub fn toggle_all(&mut self, total: usize) {
+        self.all = self.count(total) != total;
+        self.exceptions.clear();
     }
 }
 
@@ -246,6 +304,34 @@ pub fn cover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landscape_uses_common_tail_navigation_with_bounded_windows() {
+        let mut grid = TileGrid::default();
+        grid.resize_media(960., 426.);
+        assert_eq!(grid.cols(), 4);
+        assert_eq!(grid.tile_height(), (grid.pitch() - 16.) * 9. / 16.);
+        grid.focus(10_001, 9999);
+        grid.navigate(10_001, Nav::Down);
+        grid.reveal(10_001);
+        assert_eq!(grid.index, 10_000);
+        assert!(grid.window(10_001).contains(&10_000));
+        assert!(grid.window(10_001).len() < 40);
+        grid.navigate(10_001, Nav::Up);
+        assert_eq!(grid.index, 9999);
+        let mut set = Selection::default();
+        set.toggle("id-2");
+        assert_eq!(set.count(10_001), 1);
+        set.toggle_all(10_001);
+        assert!(set.contains("different-page"));
+        assert!(set.exceptions.is_empty());
+        set.toggle("id-42");
+        assert_eq!(set.count(10_001), 10_000);
+        assert!(!set.contains("id-42"));
+        set.toggle_all(10_001);
+        set.toggle_all(10_001);
+        assert_eq!(set.count(10_001), 0);
+    }
 
     #[test]
     fn task_badges_do_not_own_running_or_platform_fields() {

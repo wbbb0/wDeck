@@ -33,7 +33,7 @@ fn desktop_uses_the_same_mouse_speed_for_both_sticks() {
     }
 }
 
-const SCREENSHOT: &str = "截图（仅识别按键）";
+const SCREENSHOT: &str = "截图";
 const SCREENSHOT_KEY: &str = "layout.binding.system.Screenshot";
 
 #[test]

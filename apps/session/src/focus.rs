@@ -277,6 +277,14 @@ impl Focus {
     pub fn valid(&self, epoch: u64, role: Role) -> bool {
         self.epoch == epoch && self.active().is_some_and(|t| t.role == Some(role))
     }
+    pub(super) fn unobstructed(&self) -> bool {
+        self.confirmed
+            && self.phase == Phase::Idle
+            && self.passive_request.is_none()
+            && self.overlay.is_none()
+            && self.current.as_ref().is_some_and(|s| s.layer.is_none())
+    }
+
     pub fn passive_shell_visible(&self) -> bool {
         self.confirmed
             && self.passive_request.is_none()
@@ -617,6 +625,25 @@ mod tests {
             .return_to_keyboard()
             .is_none());
     }
+    #[test]
+    fn screenshots_require_a_completed_hide_even_without_an_input_handoff() {
+        let mut f = Focus::default();
+        focus(&mut f, scene("home", 42));
+        assert!(f.unobstructed());
+        let epoch = f.epoch;
+        for mode in [LayerMode::Passthrough, LayerMode::Keyboard] {
+            f.passive_layer(50, mode).unwrap();
+            assert!(!f.unobstructed());
+            assert_eq!(f.ack_banner(f.compositor, 42), Some(true));
+            assert!(!f.unobstructed());
+            f.banner(50, false).unwrap();
+            assert!(!f.unobstructed());
+            assert_eq!(f.ack_banner(f.compositor, 42), Some(false));
+            assert!(f.unobstructed());
+            assert_eq!(f.epoch, epoch);
+        }
+    }
+
     #[test]
     fn keyboard_is_pointer_only_and_cannot_survive_a_task_switch() {
         let mut f = Focus::default();

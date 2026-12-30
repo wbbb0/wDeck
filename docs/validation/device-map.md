@@ -6,7 +6,7 @@
 
 Pocket DS 的配置链为 BTN7 → QuickAccess2 → F19（189）→ Extra，BTN2 为 Share。配置和模拟事件不能证明实际键帽。实机需分别记录两个键的机身位置、来源节点与按放信号，并检查外接同码键不会触发机型默认值。Odin 3 和 Pocket DS 均需复核机身侧栏键的短按与 400 毫秒长按。
 
-用 `cargo test --locked -p wdeck-input -p wdeck-layouts` 检查微秒边界、配对报告、默认值与覆盖。隔离 X11 下运行 `frame_actor_screenshot` 和 `sidebar_actor_keeps_one_banner`，检查先按住侧栏键、再按放 Extra 的交错操作，核对接收次数、来源、顺序和原横幅期限。保持游戏按压、摇杆和震动时另查原样与混合转发。仅验证按键识别，不以产生图片为验收条件。
+用 `cargo test --locked -p wdeck-input -p wdeck-layouts` 检查微秒边界、配对报告、默认值与覆盖。隔离 X11 下运行 `frame_actor_screenshot` 和 `sidebar_actor_keeps_one_banner`，检查先按住侧栏键、再按放 Extra 的交错操作，核对接收次数、来源、顺序和原横幅期限。保持游戏按压、摇杆和震动时另查原样与混合转发。按键识别与实际保存分开核实，另跑[主屏截图与截图库](gallery.md)的回归。
 
 ## wd-map-06 肩键提示与 Pocket DS 正面
 

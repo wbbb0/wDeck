@@ -404,6 +404,7 @@ impl Core {
             Command::Application { id, pin } if r == Role::Home && self.pages.view(r).is_none() => {
                 self.application(&id, pin)?
             }
+            Command::Gallery(request) if r == pages::GALLERY => self.gallery_request(request)?,
             Command::Open(route)
                 if r == Role::Home
                     || (r == Role::Shell && route == Route::Power)

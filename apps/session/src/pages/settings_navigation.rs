@@ -81,6 +81,25 @@ fn settings_view(route: SettingsRoute) -> View {
 }
 
 impl Pages {
+    /// Only the ordinary category projection is public. Deep links, prompts
+    /// and stale device pages must not inherit a previous category's proof.
+    pub(crate) fn capture_page(&self, role: Role) -> bool {
+        match role {
+            Role::Home => self.view_ref(role).is_none() && !self.permits.contains_key(&role),
+            SETTINGS => {
+                self.pending_settings.is_none()
+                    && self.settings_back.is_none()
+                    && self.permits.get(&role).is_some_and(|p| {
+                        p.wire.settings.is_some()
+                            && !p.wire.dialog()
+                            && self.view_ref(role) == Some(&p.view)
+                            && p.scope.as_ref().is_none_or(|scope| scope.live())
+                    })
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn begin_settings_frame(&mut self, generation: u64) {
         let source = self
             .pending_settings

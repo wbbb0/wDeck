@@ -11,7 +11,15 @@ export component NoticeContent inherits Rectangle {
     in property <float> wave:1;
     in property <float> disclosure: expanded ? 1 - prompt : 0;
     private property <bool> show-new:data.notice-new && !selected && !expanded;
-    private property <length> inset:(13 + 19*prompt)*Palette.u;
+    in property <image> picture;
+    private property <length> picture-width:picture.width>0 ? 92*prompt*Palette.u : 0px;
+    private property <length> inset:(13 + 19*prompt)*Palette.u + picture-width;
+    if root.picture-width>0px : Image {
+        x:root.inset - root.picture-width;
+        y:(parent.height - self.height)/2;
+        width:root.picture-width*0.9;height:self.width*9/16;
+        source:root.picture;image-fit:contain;opacity:root.prompt;
+    }
     private property <length> text-width:max(1px,self.width - inset - (13 + 52*prompt)*Palette.u);
     clip:true;
     background:Palette.raised.mix(Palette.paper, (1 - disclosure)*100%);
@@ -77,9 +85,16 @@ export component NoticeBody inherits Rectangle {
     // Leave the sheet visible behind the text. Fade the ink directly so
     // a long paragraph does not need a translucent off-screen layer.
     in property <float> reveal:1;
-    height:content=="" ? 0px : paragraph.height + 20*Palette.u;
+    in property <image> picture;
+    in property <bool> has-picture:picture.width>0;
+    private property <length> image-height:has-picture ? min(146*Palette.u,max(1px,self.width - 26*Palette.u)*9/16) + 12*Palette.u : 0px;
+    height:image-height + (content=="" ? 0px : paragraph.height + 20*Palette.u);
+    if picture.width>0 : Image {
+        x:13*Palette.u;y:0px;width:max(1px,parent.width - 2*self.x);height:root.image-height - 12*Palette.u;
+        source:root.picture;image-fit:contain;opacity:root.reveal;
+    }
     paragraph:=Text {
-        x:13*Palette.u;y:3*Palette.u;width:max(1px,parent.width - 2*self.x);
+        x:13*Palette.u;y:root.image-height + 3*Palette.u;width:max(1px,parent.width - 2*self.x);
         height:self.preferred-height;wrap:char-wrap;font-size:14*Palette.u;
         color:Palette.ink.with-alpha(root.reveal);text:root.content;
     }

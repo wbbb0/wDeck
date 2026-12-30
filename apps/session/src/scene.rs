@@ -6,7 +6,7 @@ use wdeck_input::{
 };
 
 mod routes;
-mod screenshot;
+pub(crate) mod screenshot;
 mod windows;
 pub(crate) use routes::Routes;
 

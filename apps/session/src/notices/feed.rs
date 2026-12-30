@@ -289,6 +289,12 @@ impl Notices {
             .iter()
             .position(|n| self.feed.expanded == Some(n.arrival))
             .ok_or_else(|| anyhow!("这条通知已不在历史中"))?;
+        if key == "notices.gallery" {
+            if let Source::Media(Some(id)) = &self.history[index].source {
+                return Ok(Effect::Gallery(id.clone()));
+            }
+            return Ok(Effect::List);
+        }
         if key == "notices.task" {
             let task = self
                 .expanded_task()
@@ -488,6 +494,14 @@ impl Notice {
                     _ => "查看任务",
                 };
                 page.push(Field::new("notices.task", label).action());
+            }
+            Source::Media(target) => {
+                page.notice_thumbnail.clone_from(&self.toast.thumbnail);
+                page.push(
+                    Field::new("notices.gallery", "在图库中查看")
+                        .action()
+                        .off(target.is_none()),
+                );
             }
             Source::Local | Source::Task(_) => {}
             Source::System(native) => {

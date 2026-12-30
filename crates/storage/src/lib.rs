@@ -7,6 +7,7 @@
 /// Descriptor-relative Linux filesystem operations shared with the save store.
 pub mod file_actions;
 pub mod fs;
+pub mod media;
 pub mod uninstall;
 pub use fs::RootIdentity;
 mod flush;

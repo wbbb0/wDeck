@@ -15,6 +15,7 @@ mod logo;
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
 pub enum Size {
+    Thumbnail,
     Cover,
     Wide,
     Backdrop,
@@ -369,6 +370,7 @@ fn decode(p: &Path, size: Size) -> Option<Pixels> {
     reader.limits(limits);
     let source = reader.decode().ok()?;
     let (max_w, max_h) = match size {
+        Size::Thumbnail => (480, 270),
         Size::Cover => (288, 424),
         Size::Wide if source.width() <= source.height() => return backdrop::render(&source),
         Size::Backdrop => return backdrop::render(&source),

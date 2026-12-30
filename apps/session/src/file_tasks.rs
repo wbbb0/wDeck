@@ -1,3 +1,5 @@
+mod media;
+
 use super::*;
 use crate::{
     library_transfer::{acknowledgement, ControlRequest},
@@ -25,6 +27,19 @@ pub(super) fn install_schema(db: &rusqlite::Connection) -> Result<()> {
             data TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS file_action_age ON file_actions(settled, updated);
+        CREATE TABLE IF NOT EXISTS media_batches (
+            id TEXT PRIMARY KEY NOT NULL,
+            updated INTEGER NOT NULL,
+            settled INTEGER NOT NULL CHECK (settled IN (0,1)),
+            data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS file_action_members (
+            owner TEXT NOT NULL REFERENCES media_batches(id) ON DELETE CASCADE,
+            restore INTEGER NOT NULL DEFAULT 0 CHECK (restore IN (0,1,2)),
+            media TEXT NOT NULL,
+            data TEXT NOT NULL,
+            PRIMARY KEY(owner, media)
+        );
         CREATE TABLE IF NOT EXISTS library_transfers (
             id TEXT PRIMARY KEY NOT NULL,
             installation TEXT NOT NULL,
@@ -39,6 +54,7 @@ pub(super) fn install_schema(db: &rusqlite::Connection) -> Result<()> {
 
 #[derive(Clone)]
 struct Record {
+    cost: usize,
     intent: Intent,
     updated: i64,
     settled: bool,
@@ -94,6 +110,7 @@ struct Running {
 }
 
 pub(super) enum Report {
+    Media(Box<media::Update>),
     Reviewed(u64, Result<Intent>),
     Progress(uuid::Uuid, wdeck_storage::Progress),
     Checkpoint(uuid::Uuid, ControlRequest, Intent, Sender<bool>),
@@ -112,6 +129,7 @@ pub(super) struct FileTasks {
     running: Option<Running>,
     records: std::collections::BTreeMap<uuid::Uuid, Record>,
     markers: wdeck_storage::fs::Dir,
+    media_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub reports: Receiver<Report>,
     send: Sender<Report>,
 }
@@ -133,24 +151,46 @@ impl FileTasks {
             "unfinished game migrations must have verified startup reservations"
         );
         let (send, reports) = bounded(8);
-        let mut load = db.prepare(
-            "SELECT data, updated, settled FROM file_actions ORDER BY updated DESC LIMIT 129",
-        )?;
-        let mut rows = load.query([])?;
+        // A v8 rollback can fill the ordinary ledger without seeing our
+        // batches. Bound each on load and admit new work against their sum.
         let mut records = std::collections::BTreeMap::new();
-        let mut size = 0;
-        while let Some(row) = rows.next()? {
-            let data: String = row.get(0)?;
-            size += data.len();
-            ensure!(
-                records.len() < MAX_HISTORY && size <= MAX_HISTORY_BYTES,
-                "file operation journal exceeds limit"
-            );
-            let intent = serde_json::from_str::<Intent>(&data)?;
-            let settled = row.get(2)?;
-            records.insert(
-                intent.id(),
-                Record {
+        for (media, query) in [
+            (
+                false,
+                "SELECT data,updated,settled FROM file_actions LIMIT 129",
+            ),
+            (
+                true,
+                "SELECT data,updated,settled FROM media_batches LIMIT 129",
+            ),
+        ] {
+            let mut load = db.prepare(query)?;
+            let mut rows = load.query([])?;
+            let mut size = 0usize;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                let data: String = row.get(0)?;
+                let intent = serde_json::from_str::<Intent>(&data)?;
+                ensure!(intent.batch.is_some() == media, "misplaced file action");
+                let mut cost = data.len();
+                if let Some(batch) = &intent.batch {
+                    ensure!(
+                        (1..=wdeck_storage::media::MAX_BATCH).contains(&batch.total)
+                            && batch.reserved <= MAX_HISTORY_BYTES,
+                        "invalid media batch"
+                    );
+                    cost += batch.reserved;
+                }
+                size += cost;
+                count += 1;
+                ensure!(
+                    count <= MAX_HISTORY && size <= MAX_HISTORY_BYTES,
+                    "file operation journal exceeds limit"
+                );
+                let settled = row.get(2)?;
+                let id = intent.id();
+                let record = Record {
+                    cost,
                     intent,
                     updated: row.get(1)?,
                     settled,
@@ -159,8 +199,12 @@ impl FileTasks {
                     } else {
                         "上次操作已中断，请核对磁盘状态".into()
                     },
-                },
-            );
+                };
+                ensure!(
+                    records.insert(id, record).is_none(),
+                    "duplicate file action"
+                );
+            }
         }
         let root = wdeck_storage::fs::Dir::open(data)?;
         let markers = root.ensure_child(std::ffi::OsStr::new("filesystem-operations"), 0o700)?;
@@ -172,6 +216,7 @@ impl FileTasks {
                 .context("invalid filesystem operation marker")?;
             let id = name
                 .strip_prefix("file-")
+                .or_else(|| name.strip_prefix("media-"))
                 .and_then(|id| uuid::Uuid::parse_str(id).ok());
             if let Some(id) = id {
                 let record = records
@@ -202,6 +247,7 @@ impl FileTasks {
             reports,
             send,
             markers,
+            media_epoch: Arc::default(),
         };
         for record in state.records.values().filter(|record| !record.settled) {
             state.marker(record.intent.id(), false)?;
@@ -316,17 +362,35 @@ impl FileTasks {
     }
 
     fn forget_record(&mut self, db: &rusqlite::Connection, id: uuid::Uuid) -> Result<()> {
+        let record = self.records.get(&id).context("missing file action")?;
+        ensure!(record.settled, "cannot forget unsettled action");
         self.marker(id, true)?;
-        db.execute(
-            "DELETE FROM file_actions WHERE id=?1 AND settled=1",
-            [id.to_string()],
-        )?;
+        let tx = db.unchecked_transaction()?;
+        if record.intent.batch.is_some() {
+            tx.execute(
+                "DELETE FROM file_action_members WHERE owner=?1",
+                [id.to_string()],
+            )?;
+            tx.execute(
+                "DELETE FROM media_batches WHERE id=?1 AND settled=1",
+                [id.to_string()],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM file_actions WHERE id=?1 AND settled=1",
+                [id.to_string()],
+            )?;
+        }
+        tx.commit()?;
         self.records.remove(&id);
         Ok(())
     }
 
-    fn trim_history(&mut self, db: &rusqlite::Connection, max: usize) -> Result<()> {
+    fn trim_history(&mut self, db: &rusqlite::Connection, max: usize, needed: usize) -> Result<()> {
         loop {
+            let pressure = self.records.len() >= max
+                || self.records.values().map(|r| r.cost).sum::<usize>() + needed
+                    > MAX_HISTORY_BYTES;
             let now = db::now();
             let oldest = self
                 .records
@@ -347,8 +411,7 @@ impl FileTasks {
                     let expired = now.saturating_sub(record.updated) > MAX_AGE;
                     let dispensable =
                         !record.intent.admits_undo() || inverse.is_some_and(|r| r.settled);
-                    inverse.is_none_or(|r| r.settled)
-                        && (expired || (self.records.len() >= max && dispensable))
+                    inverse.is_none_or(|r| r.settled) && (expired || (pressure && dispensable))
                 })
                 .min_by_key(|record| record.updated)
                 .map(|record| record.intent.id());
@@ -360,7 +423,16 @@ impl FileTasks {
     }
 
     fn marker(&self, id: uuid::Uuid, settled: bool) -> Result<()> {
-        let name = format!("file-{id}");
+        let prefix = if self
+            .records
+            .get(&id)
+            .is_some_and(|r| r.intent.batch.is_some())
+        {
+            "media"
+        } else {
+            "file"
+        };
+        let name = format!("{prefix}-{id}");
         let name = std::ffi::OsStr::new(&name);
         if self.markers.has_name(name)? {
             ensure!(
@@ -380,46 +452,77 @@ impl FileTasks {
     fn record(
         &mut self,
         db: &rusqlite::Connection,
-        intent: Intent,
+        mut intent: Intent,
         settled: bool,
         note: String,
     ) -> Result<()> {
         let id = intent.id();
+        let release = settled && !intent.admits_undo() && intent.batch.is_some();
+        if let Some(batch) = intent.batch.as_mut().filter(|_| release) {
+            batch.reserved = 0;
+        }
         let data = serde_json::to_string(&intent)?;
+        let cost = data.len() + intent.batch.as_ref().map_or(0, |b| b.reserved);
         if !self.records.contains_key(&id) {
             let max = if intent.undo_of().is_some() {
                 MAX_HISTORY
             } else {
                 MAX_HISTORY - 1
             };
-            self.trim_history(db, max)?;
-            ensure!(self.records.len() < max, "file operation journal is full");
+            let needed = cost + if settled { 0 } else { RECOVERY_RECORD_HEADROOM };
+            ensure!(
+                needed <= MAX_HISTORY_BYTES,
+                "file operation journal is full"
+            );
+            self.trim_history(db, max, needed)?;
+            ensure!(
+                self.records.len() < max
+                    && self.records.values().map(|r| r.cost).sum::<usize>() + needed
+                        <= MAX_HISTORY_BYTES,
+                "file operation journal is full"
+            );
+        } else {
+            // A recovery must still fit its own ledger even after v8 has
+            // independently used all ordinary slots during a rollback.
+            let other = self
+                .records
+                .values()
+                .filter(|r| {
+                    r.intent.id() != id && r.intent.batch.is_some() == intent.batch.is_some()
+                })
+                .map(|r| r.cost)
+                .sum::<usize>();
+            ensure!(
+                other + cost <= MAX_HISTORY_BYTES,
+                "file operation journal is full"
+            );
         }
-        let other_bytes: i64 = db.query_row(
-            "SELECT COALESCE(SUM(length(CAST(data AS BLOB))), 0) FROM file_actions WHERE id!=?1",
-            [id.to_string()],
-            |r| r.get(0),
-        )?;
-        ensure!(
-            other_bytes as usize
-                + data.len()
-                + if !settled && !self.records.contains_key(&id) {
-                    RECOVERY_RECORD_HEADROOM
-                } else {
-                    0
-                }
-                <= MAX_HISTORY_BYTES,
-            "file operation journal is full"
-        );
         let updated = db::now();
-        db.execute(
-            "INSERT INTO file_actions(id, updated, settled, data) VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,settled=excluded.settled,data=excluded.data",
+        let tx = db.unchecked_transaction()?;
+        let sql = if intent.batch.is_some() {
+            "INSERT INTO media_batches(id,updated,settled,data) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,settled=excluded.settled,data=excluded.data"
+        } else {
+            "INSERT INTO file_actions(id,updated,settled,data) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,settled=excluded.settled,data=excluded.data"
+        };
+        tx.execute(
+            sql,
             rusqlite::params![id.to_string(), updated, settled, data],
         )?;
+        if release {
+            tx.execute(
+                "DELETE FROM file_action_members WHERE owner=?1",
+                [id.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        self.media_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.records.insert(
             id,
             Record {
+                cost,
                 intent,
                 updated,
                 settled,
@@ -468,11 +571,13 @@ impl FileTasks {
                 if intent.cross_volume() && intent.kind == Kind::Move {
                     page.note = "校验副本后再处理旧源。回收站的文件仍占用原盘空间。".into();
                 }
-                page.push(
-                    Field::new("organize-size", "预计范围")
-                        .value(format!("{} 项，{} 字节", intent.entries, intent.bytes))
-                        .readonly(),
-                );
+                if intent.batch.is_none() {
+                    page.push(
+                        Field::new("organize-size", "预计范围")
+                            .value(format!("{} 项，{} 字节", intent.entries, intent.bytes))
+                            .readonly(),
+                    );
+                }
                 if !intent.reversible && intent.undo_of().is_none() {
                     page.push(
                         Field::new("organize-no-undo", "此操作完成后不可从记录撤销").readonly(),
@@ -480,6 +585,10 @@ impl FileTasks {
                 }
                 if intent.undo_of().is_some() {
                     page.note = "先核对现有文件。遇到同名文件或内容变化时会保留当前内容。".into();
+                }
+                if let Some(batch) = &intent.batch {
+                    page.title = "整体恢复图库媒体？".into();
+                    page.note = format!("将核对并恢复整组 {} 项。目标已存在时不覆盖。", batch.done);
                 }
                 page.push(action("organize-confirm", "确认").confirm(Emphasis::Warning));
             }
@@ -509,6 +618,9 @@ impl FileTasks {
             View::Details(id) => {
                 if let Some(record) = self.records.get(id) {
                     let intent = &record.intent;
+                    if let Some(batch) = &intent.batch {
+                        return self.media_details(page, record, batch);
+                    }
                     page.title = intent_label(intent).into();
                     page.note = state_label(record).into();
                     if let Some(path) = intent.source() {
@@ -636,6 +748,14 @@ impl FileTasks {
                 if self
                     .records
                     .get(id)
+                    .is_some_and(|record| record.intent.batch.is_some())
+                {
+                    page.title = "结束无法核实项的核对？".into();
+                    page.note =
+                        "当前位置和回收站内容都将保留。只有已确认回收的媒体还能从记录撤销。".into();
+                } else if self
+                    .records
+                    .get(id)
                     .is_some_and(|record| record.intent.can_preserve_interrupted_copy())
                 {
                     page.title = "保留暂存并结束？".into();
@@ -726,6 +846,13 @@ fn action(key: impl Into<String>, label: impl Into<String>) -> Field {
 }
 
 fn intent_label(intent: &Intent) -> &'static str {
+    if let Some(batch) = &intent.batch {
+        return if batch.restoring {
+            "恢复图库媒体"
+        } else {
+            "图库批量回收"
+        };
+    }
     match (intent.undo_of(), intent.kind, intent.destination()) {
         (Some(_), Kind::Trash, Some(_)) => "从回收站恢复",
         (Some(_), Kind::Trash, None) => "撤销新建或复制",
@@ -955,7 +1082,10 @@ impl Core {
             }
             ("organize-plan", Some(View::Name(choice))) => return self.review_file_action(*choice),
             ("organize-confirm", Some(View::Confirm(intent))) => {
-                return self.run_file_action(*intent, RunKind::Execute)
+                if intent.batch.is_some() {
+                    return self.resume_media(*intent, true);
+                }
+                return self.run_file_action(*intent, RunKind::Execute);
             }
             ("organize-history", _) => self.files_tasks.view = Some(View::History(0)),
             ("organize-prev", Some(View::History(at))) => {
@@ -981,6 +1111,27 @@ impl Core {
                     .context("file action is unavailable")?
                     .intent
                     .clone();
+                if let Some(batch) = &intent.batch {
+                    if !self.files_tasks.busy()
+                        && intent.phase == Phase::Prepared
+                        && batch.pending > 0
+                        && !batch.restoring
+                    {
+                        let mut finished = intent.clone();
+                        finished.phase = Phase::Done;
+                        finished.reversible = batch.done > 0;
+                        self.files_tasks.record(
+                            &self.db,
+                            finished,
+                            true,
+                            "已保留无法核实的文件".into(),
+                        )?;
+                        self.update_file_claims()?;
+                    }
+                    self.files_tasks.view = Some(View::Details(id));
+                    self.files_tasks.present(&self.ui);
+                    return Ok(());
+                }
                 let kind = if intent.can_preserve_interrupted_copy() {
                     RunKind::PreserveCopy
                 } else {
@@ -1025,13 +1176,17 @@ impl Core {
                 return self.run_file_action(intent, RunKind::RestoreName);
             }
             ("organize-undo", Some(View::Details(id))) => {
-                let intent = self
+                let intent = &self
                     .files_tasks
                     .records
                     .get(&id)
                     .context("file action is unavailable")?
-                    .intent
-                    .reverse()?;
+                    .intent;
+                let intent = if intent.batch.is_some() {
+                    intent.clone()
+                } else {
+                    intent.reverse()?
+                };
                 self.files_tasks.view = Some(View::Confirm(Box::new(intent)));
             }
             ("organize-retire", Some(View::Details(id))) => {
@@ -1067,6 +1222,9 @@ impl Core {
                     .context("file action is unavailable")?
                     .intent
                     .clone();
+                if intent.batch.is_some() {
+                    return self.resume_media(intent, false);
+                }
                 return self.run_file_action(
                     intent,
                     if key == "organize-recheck" {
@@ -1208,6 +1366,7 @@ impl Core {
 
     pub(super) fn file_report(&mut self, report: Report) -> Result<()> {
         match report {
+            Report::Media(update) => return self.media_report(*update),
             Report::Reviewed(request, result) => {
                 if self
                     .files_tasks
@@ -1423,7 +1582,7 @@ mod tests {
         assert!(record.settled);
         assert_eq!(record.intent.preserved_stage_path(), Some(path.clone()));
         record.updated = db::now() - MAX_AGE - 1;
-        reboot.trim_history(&db, 0)?;
+        reboot.trim_history(&db, 0, 0)?;
         assert!(reboot.records.contains_key(&id));
         assert_eq!(std::fs::read(path.join("payload"))?, b"unverified");
         std::fs::remove_file(path.join("payload"))?;

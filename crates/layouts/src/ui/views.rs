@@ -965,7 +965,7 @@ pub(super) fn system_name(action: SystemAction) -> &'static str {
         SystemAction::Previous => "上一应用",
         SystemAction::Switcher => "后台",
         SystemAction::Sidebar => "侧栏",
-        SystemAction::Screenshot => "截图（仅识别按键）",
+        SystemAction::Screenshot => "截图",
         SystemAction::PowerMenu => "电源菜单",
         SystemAction::ToggleKeyboard => "显示或收起主屏键盘",
     }

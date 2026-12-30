@@ -167,6 +167,8 @@ component Action inherits Rectangle {
 export component Footer inherits Rectangle {
     in property <[Hint]> actions;
     in property <bool> show-keys:true;
+    in property <string> detail;
+    in property <bool> transparent-bar;
     in property <MemoryBar> memory;
     in property <bool> interactive:true;
     in property <int> context;
@@ -177,7 +179,7 @@ export component Footer inherits Rectangle {
     in property <bool> dragging;
     private property <float> progress:art-progress;
     animate progress {duration:root.dragging ? 0ms : Palette.smooth;easing:Curves.navigation;}
-    background:over-art ? Palette.paper.with-alpha(progress) : Palette.paper;
+    background:transparent-bar ? Palette.paper.with-alpha(0.84) : over-art ? Palette.paper.with-alpha(progress) : Palette.paper;
     Rectangle {y:0px;height:1px;background:root.over-art ? Palette.line.with-alpha(root.progress) : Palette.line;}
     private property <length> start: (compact ? 4 : 19)*Palette.u;
     private property <length> available: max(0px, self.width - 2*start);
@@ -231,6 +233,10 @@ export component Footer inherits Rectangle {
                 }
             }
         }
+    }
+    if root.detail!="" : Label {
+        x:parent.width - self.width - root.start;y:0px;width:root.free-space;height:parent.height;
+        text:root.detail;color:Palette.subtle;horizontal-alignment:right;
     }
     if root.memory.available!="" : MemoryMeter {
         visible:self.width <= root.free-space;

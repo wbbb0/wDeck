@@ -6,6 +6,8 @@ mod capacity;
 mod curve;
 mod device_map;
 mod frame;
+pub mod gallery_image;
+pub mod gallery_video;
 pub mod game_grid;
 mod hud;
 mod images;
@@ -238,9 +240,10 @@ impl Action {
         }
     }
 }
-// A pending prompt contains no initial value and has no text input target.
+// A pending prompt has no text input target. Secret fields never retain a value.
 struct PendingSecret {
     title: String,
+    initial: Option<String>,
     limit: usize,
     edit: Edit,
     pointer: bool,
@@ -463,7 +466,8 @@ impl Context {
             return;
         };
         // Cover pointer, footer, keyboard and pad submissions during a reread.
-        if let Command::Field { revision, .. }
+        if let Command::Gallery(GalleryCommand { revision, .. })
+        | Command::Field { revision, .. }
         | Command::Adjust { revision, .. }
         | Command::Preview { revision, .. }
         | Command::Details { revision, .. } = &cmd
@@ -672,12 +676,15 @@ impl Context {
             self.end_edit();
         }
         self.editor_token = self.editor_token.wrapping_add(1).max(1);
-        if self.role == Role::Files && secret {
+        if self.role == Role::Files && secret
+            || self.screenshot_host() && self.active && !self.frame.pending()
+        {
             if !self.active {
                 return;
             }
             self.pending_secret = Some(PendingSecret {
                 title: title.into(),
+                initial: (!secret).then(|| initial.into()),
                 limit,
                 edit,
                 pointer: self.pointer_action,
@@ -691,7 +698,8 @@ impl Context {
                     let c = &mut rt.c;
                     if c.editor_token == token && c.pending_secret.is_some() {
                         c.end_edit();
-                        c.message("未能暂停任务预览，请重新打开密码输入");
+                        c.message("未能保护输入，请重新打开编辑器");
+                        c.report_visibility();
                     }
                 });
             });
@@ -701,12 +709,21 @@ impl Context {
     }
 
     fn confirm_private_editor(&mut self, token: u64) {
-        if self.role != Role::Files || !self.active || self.editor_token != token {
+        if !(self.role == Role::Files || self.screenshot_host())
+            || !self.active
+            || self.editor_token != token
+        {
             return;
         }
         if let Some(pending) = self.pending_secret.take() {
             let pointer = std::mem::replace(&mut self.pointer_action, pending.pointer);
-            self.open_editor(&pending.title, "", pending.limit, true, pending.edit);
+            self.open_editor(
+                &pending.title,
+                pending.initial.as_deref().unwrap_or_default(),
+                pending.limit,
+                pending.initial.is_none(),
+                pending.edit,
+            );
             self.pointer_action = pointer;
         }
     }
@@ -799,7 +816,7 @@ impl Context {
             self.edit = None;
             return;
         }
-        let private = self.role == Role::Files && self.w.get_secret();
+        let private = self.role == Role::Files && self.w.get_secret() || self.screenshot_host();
         self.edit = None;
         self.words.begin(&self.w, 0);
         self.w.set_value("".into());
@@ -1011,6 +1028,14 @@ impl Context {
             self.adjusting = None;
         }
     }
+    fn gallery_page(&self) -> bool {
+        self.role == Role::App(ManagementKind::Gallery)
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|p| p.page.gallery.is_some() && !p.page.dialog())
+    }
+
     pub fn panel(&self) -> Option<&Panel> {
         self.local.as_ref().or(self.remote.as_ref())
     }
@@ -1127,14 +1152,19 @@ fn dispatch(action: Action) {
         };
         if let Some(rt) = guard.as_mut() {
             rt.handle(action);
+            rt.c.report_visibility();
         }
     });
 }
 fn images_ready() {
     RT.with(|slot| {
         if let Some(rt) = slot.borrow_mut().as_mut() {
-            if rt.c.art.step() && (rt.c.active || rt.c.renders_underlay()) {
-                rt.render();
+            if rt.c.art.step() {
+                if rt.c.active || rt.c.renders_underlay() {
+                    rt.render();
+                } else if rt.c.notices.ticket != 0 {
+                    rt.c.refresh_banner_image();
+                }
             }
         }
     });
@@ -1315,6 +1345,11 @@ impl Runtime {
                     | Event::Pick { .. },
                 )
                 | Action::WindowBlur => self.c.end_edit(),
+                Action::Receive(Event::Page(_) | Event::SuspendPage { .. })
+                    if self.c.screenshot_host() =>
+                {
+                    self.c.end_edit()
+                }
                 Action::Receive(_) | Action::Render | Action::Resize => {}
                 _ => return,
             }
@@ -1848,6 +1883,7 @@ impl Runtime {
                                         c.w.set_grid_hero(Default::default());
                                         c.w.set_grid_previous(Default::default());
                                         c.w.set_grid(Default::default());
+                                        c.w.set_gallery_items(Default::default());
                                         c.w.set_favorite_grid(Default::default());
                                         c.w.set_application_items(Default::default());
                                         c.w.set_featured(Default::default());
@@ -1872,6 +1908,10 @@ impl Runtime {
                     c.cancel_order();
                     c.cancel_tune();
                     c.revoke_page(revision);
+                    if c.role == Role::App(ManagementKind::Gallery) {
+                        self.app
+                            .handle(c, Action::Receive(Event::SuspendPage { revision }));
+                    }
                     c.input_epoch = c.input_epoch.saturating_add(1);
                     c.invalidate_dialog_press();
                     c.cancel_scroll(Surface::Sheet);
@@ -2053,7 +2093,8 @@ impl Runtime {
         let map_visible = c.render_device_map();
         self.app.render_underlay(c);
         let compact = sidebar && !editor;
-        let mut footer = if !full || compact {
+        let gallery = c.role == Role::App(ManagementKind::Gallery) && c.remote.is_some();
+        let mut footer = if !full || compact || gallery {
             self.app.render(c);
             c.base_hints.take()
         } else {
@@ -2092,7 +2133,7 @@ impl Runtime {
             || c.panel()
                 .is_some_and(|p| p.editor.as_ref().is_some_and(|e| e.adjusting()));
         c.w.set_backed_dialog(c.underlay.is_some());
-        if let Some(parent) = c.underlay.as_mut().filter(|_| !map_visible) {
+        if let Some(parent) = c.underlay.as_mut().filter(|_| !map_visible && !gallery) {
             c.w.set_page(true);
             c.w.set_data(parent.render(&mut c.art, &c.w, compact, false, c.input_epoch));
         }
@@ -2101,7 +2142,7 @@ impl Runtime {
                 if !local_dialog {
                     c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true, c.input_epoch));
                 }
-            } else if !settings_preview && !map_visible {
+            } else if !settings_preview && !map_visible && !gallery {
                 c.w.set_page(true);
                 let mut data = p.render(
                     &mut c.art,
@@ -2178,7 +2219,7 @@ impl Runtime {
                 rows.push(hint(Nav::B, "退出调整", Emphasis::Normal, false));
             }
             footer = Some(rows);
-        } else if let Some(p) = c.panel() {
+        } else if let Some(p) = c.panel().filter(|_| !gallery || dialog) {
             let menu = p
                 .field()
                 .is_some_and(|f| !f.disabled && matches!(f.control, Control::Menu));
@@ -2350,6 +2391,7 @@ impl Runtime {
         c.render_picker();
         if c.role.is_layer() {
             c.notice_selection();
+            c.refresh_banner_image();
         }
         if c.role == Role::Home && !c.w.get_closing() {
             if c.game_launch.is_some() {

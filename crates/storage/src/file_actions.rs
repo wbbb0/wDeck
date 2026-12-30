@@ -45,8 +45,24 @@ struct Object {
     evidence: Evidence,
 }
 
+/// A batch has one history entry and reserves its entire root. Actual object
+/// evidence and trash tickets live in individually checkpointed child intents.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MediaBatch {
+    pub root: PathBuf,
+    pub total: usize,
+    pub done: usize,
+    pub failed: usize,
+    pub pending: usize,
+    pub restoring: bool,
+    pub restored: usize,
+    pub reserved: usize,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Intent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<Box<MediaBatch>>,
     id: Uuid,
     pub kind: Kind,
     pub phase: Phase,
@@ -69,6 +85,54 @@ pub struct Intent {
 }
 
 impl Intent {
+    pub fn media_batch(batch: MediaBatch, bytes: u64) -> Self {
+        Self {
+            entries: batch.total,
+            bytes,
+            batch: Some(Box::new(batch)),
+            id: Uuid::new_v4(),
+            kind: Kind::Trash,
+            phase: Phase::Approved,
+            source: None,
+            destination: None,
+            stage_room: None,
+            staged: None,
+            preservation: None,
+            result: None,
+            retirement: None,
+            restore_ticket: None,
+            case_intermediate: None,
+            cross_volume: false,
+            undo_of: None,
+            reversible: false,
+        }
+    }
+
+    pub fn inspect_media_retirement(&mut self, cancel: &Cancellation) -> Result<()> {
+        if self.kind != Kind::Trash || self.batch.is_some() || self.undo_of.is_some() {
+            return Err(changed());
+        }
+        if let Err(error) = self.keep_visible(cancel) {
+            let ticket = self.retirement.as_ref().ok_or(error)?;
+            ticket.receipt_only(self.source.as_ref().ok_or_else(changed)?, cancel)?;
+            self.phase = Phase::KeptBoth;
+            self.reversible = false;
+        }
+        Ok(())
+    }
+
+    /// Check the entire restore set before moving any member. Execution also
+    /// checks the name immediately before its no-replace rename.
+    pub fn review_trash_restore(&self, protected: &[PathBuf], cancel: &Cancellation) -> Result<()> {
+        let ticket = self.restore_ticket.as_ref().ok_or_else(changed)?;
+        let target = self.destination.as_ref().ok_or_else(changed)?;
+        if self.kind != Kind::Trash || !ticket.expected(cancel) {
+            return Err(changed());
+        }
+        check_protection(self, protected, cancel)?;
+        target.require_empty(&target.open()?)
+    }
+
     pub fn id(&self) -> Uuid {
         self.id
     }
@@ -104,6 +168,7 @@ impl Intent {
         self.source()
             .into_iter()
             .chain(self.destination())
+            .chain(self.batch.as_ref().map(|group| group.root.as_path()))
             .chain(self.case_intermediate.as_ref().map(|at| at.path.as_path()))
     }
 
@@ -205,6 +270,7 @@ pub fn review(
         ));
     }
     Ok(Intent {
+        batch: None,
         id: Uuid::new_v4(),
         kind,
         phase: Phase::Approved,
@@ -286,7 +352,7 @@ impl Intent {
         run: &Execution<'_>,
         mut checkpoint: impl FnMut(&Self) -> Result<()>,
     ) -> Result<()> {
-        if self.phase != Phase::Approved {
+        if self.batch.is_some() || self.phase != Phase::Approved {
             return Err(changed());
         }
         check_protection(self, run.protected, run.cancel)?;
@@ -378,7 +444,7 @@ impl Intent {
     }
 
     pub fn reverse(&self) -> Result<Self> {
-        if !self.admits_undo() {
+        if self.batch.is_some() || !self.admits_undo() {
             return Err(changed());
         }
         let id = Uuid::new_v4();

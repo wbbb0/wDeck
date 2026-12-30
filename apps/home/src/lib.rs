@@ -1,6 +1,8 @@
 //! One process can present several management instances. Only the active
 //! projection is installed in Context. Parked state is never dispatched.
+mod gallery;
 mod navigation;
+pub mod tiles;
 
 use navigation::{History, Route};
 use std::collections::HashMap;
@@ -9,6 +11,7 @@ use wdeck_ui::{Action, Application, Context, SettingsSnapshot};
 
 pub struct Management {
     kind: ManagementKind,
+    gallery: Option<Box<gallery::Gallery>>,
     live: HashMap<String, Instance<SettingsSnapshot>>,
 }
 
@@ -162,6 +165,7 @@ impl Management {
         Self {
             kind,
             live: HashMap::new(),
+            gallery: None,
         }
     }
 
@@ -194,6 +198,9 @@ impl Management {
 
 impl Application for Management {
     fn finish_frame(&mut self, c: &mut Context, committed: bool) {
+        if let Some(gallery) = &mut self.gallery {
+            gallery.finish(c, committed);
+        }
         let Some(state) = self.live.get_mut(&c.task) else {
             return;
         };
@@ -216,9 +223,20 @@ impl Application for Management {
             self.finish_frame(c, false);
         }
         self.park(c);
+        if let Some(gallery) = &mut self.gallery {
+            gallery.detach(c);
+        }
         c.clear_management();
         // A host name on initial, unbound Activation is not an instance.
         if next.starts_with("app:") {
+            if self.kind == ManagementKind::Gallery
+                && self
+                    .gallery
+                    .as_ref()
+                    .is_none_or(|gallery| gallery.task != next)
+            {
+                self.gallery = Some(Box::new(gallery::Gallery::new(next)));
+            }
             self.live.entry(next.to_owned()).or_default();
         }
     }
@@ -226,6 +244,9 @@ impl Application for Management {
     fn receive_page(&mut self, c: &mut Context, page: Option<Page>) {
         let Some(page) = page else {
             // Loss of a service projection does not close the task.
+            if let Some(gallery) = &mut self.gallery {
+                gallery.detach(c);
+            }
             self.park(c);
             c.clear_management();
             return;
@@ -242,7 +263,7 @@ impl Application for Management {
             c.settings_dirty(),
             || c.park_settings(),
         ) {
-            Projection::Reject => {}
+            Projection::Reject => return,
             Projection::Full => {
                 c.clear_management();
                 c.message("打开的页面过多，请先返回");
@@ -257,12 +278,18 @@ impl Application for Management {
                 c.restore_settings(state, Some(page));
             }
         }
+        if let Some(gallery) = &mut self.gallery {
+            gallery.receive(c);
+        }
     }
 
     fn handle(&mut self, c: &mut Context, event: Action) {
         debug_assert_eq!(c.role, Role::App(self.kind));
         match event {
             Action::Receive(Event::RetireManagement { task }) => {
+                if let Some(mut gallery) = self.gallery.take_if(|g| g.task == task) {
+                    gallery.detach(c);
+                }
                 self.live.remove(&task);
                 c.forget_management(&task);
             }
@@ -276,14 +303,28 @@ impl Application for Management {
             {
                 self.request_return(c, revision);
             }
-            Action::Nav(Nav::B) => c.send(Command::Back),
             Action::Custom(action) if action == "Exit" => c.send(Command::Exit),
+            event if self.gallery.is_some() => {
+                if let Some(gallery) = &mut self.gallery {
+                    gallery.handle(c, event);
+                }
+            }
+            Action::Nav(Nav::B) => c.send(Command::Back),
             _ => {}
         }
     }
 
+    fn scroll(&mut self, surface: wdeck_ui::scroll::Surface, delta: f32) -> bool {
+        self.gallery
+            .as_mut()
+            .is_some_and(|g| g.scroll(surface, delta))
+    }
+
     fn render(&mut self, c: &mut Context) {
         c.w.set_page(false);
+        if let Some(gallery) = &mut self.gallery {
+            gallery.render(c);
+        }
     }
 }
 

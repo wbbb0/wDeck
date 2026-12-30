@@ -107,7 +107,13 @@ fn reconcile(
         [],
         |row| row.get(0),
     )?;
-    ensure!(!pending, "请先完成或核实未结束的文件操作");
+    let media = tx.table_exists(None, "media_batches")?
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_batches WHERE NOT settled)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    ensure!(!pending && !media, "请先完成或核实未结束的文件操作");
     let mut digest = Sha256::new();
     digest.update(serde_json::to_vec(&(
         request.filesystem,

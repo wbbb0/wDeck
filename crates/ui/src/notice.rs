@@ -9,7 +9,8 @@ pub(super) fn header(key: &str) -> bool {
 }
 
 pub(super) fn action(key: &str) -> bool {
-    key.starts_with("notices.action.") || matches!(key, "notices.task" | "notices.close")
+    key.starts_with("notices.action.")
+        || matches!(key, "notices.task" | "notices.close" | "notices.gallery")
 }
 
 // A notice remains selected while reading its text or using any of its
@@ -68,6 +69,7 @@ pub(super) struct State {
     // the transfer, never the expired body or a second countdown.
     banner: Option<(String, u64)>,
     pub(super) ticket: u64,
+    thumbnail: String,
     exit: slint::Timer,
     moving: Option<(String, u64)>,
     pending: Option<View>,
@@ -146,8 +148,26 @@ impl State {
 
 impl Context {
     pub(super) fn set_notice_banner(&mut self, banner: Option<NoticeBanner>) {
+        if let Some(b) = &banner {
+            if b.ticket != 0
+                && b.ticket == self.notices.ticket
+                && b.remaining_ms != 0
+                && self.notices.thumbnail != b.toast.thumbnail
+                && self
+                    .notices
+                    .banner
+                    .as_ref()
+                    .is_some_and(|(id, gen)| id == &b.toast.id && *gen == b.toast.generation)
+            {
+                self.notices.thumbnail.clone_from(&b.toast.thumbnail);
+                self.refresh_banner_image();
+                return;
+            }
+        }
         self.notices.exit.stop();
         self.notices.ticket = 0;
+        self.notices.thumbnail.clear();
+        self.w.set_banner_image(Default::default());
         let Some(b) = banner.filter(|b| b.ticket != 0 && b.remaining_ms != 0) else {
             self.w.invoke_show_banner(Line::default(), false);
             return;
@@ -155,6 +175,8 @@ impl Context {
         self.notices.ticket = b.ticket;
         let t = b.toast;
         self.notices.banner = Some((t.id.clone(), t.generation));
+        self.notices.thumbnail = t.thumbnail;
+        self.refresh_banner_image();
         self.w.invoke_show_banner(
             Line {
                 id: t.id.into(),
@@ -177,6 +199,13 @@ impl Context {
                 }
             },
         );
+    }
+
+    pub(super) fn refresh_banner_image(&mut self) {
+        if !self.notices.thumbnail.is_empty() || self.w.get_banner_image().size().width != 0 {
+            self.w
+                .set_banner_image(self.art.get(&self.notices.thumbnail, Size::Thumbnail));
+        }
     }
 
     pub(super) fn open_banner(&mut self) {

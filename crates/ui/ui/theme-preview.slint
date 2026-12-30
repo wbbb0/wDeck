@@ -1,4 +1,4 @@
-import { Palette, ThemeColors, Glyph, Label, Toggle, RangeTrack } from "theme.slint";
+import { Palette, ThemeColors, Label, Toggle, RangeTrack } from "theme.slint";
 import { FocusRing } from "focus.slint";
 
 // A fixed illustration keeps the cover independent of the user's library.
@@ -52,8 +52,8 @@ export component ThemePreview inherits Rectangle {
     clip: true;
 
     cover := CoverArt {
-        x: root.pad + 4*root.u;
-        height: min(controls.y - 2*root.pad - 8*root.u, root.width*0.51);
+        x: (root.width - self.width)/2;
+        height: min(controls.y - 2*root.pad - 8*root.u, (root.width - 2*root.pad - 8*root.u)*1.5);
         width: self.height*2/3;
         y: (controls.y - self.height)/2;
     }
@@ -62,40 +62,6 @@ export component ThemePreview inherits Rectangle {
         x: cover.x - 4*root.u; y: cover.y - 4*root.u;
         width: cover.width + 8*root.u; height: cover.height + 8*root.u;
         radius: 15*root.u; border-color: root.colors.accent-edge;
-    }
-    Rectangle {
-        x: cover.x + cover.width + root.pad + 4*root.u;
-        width: root.width - self.x - root.pad;
-        height: title.height + detail.height + play.height + self.space;
-        y: (controls.y - self.height)/2;
-        private property <length> space: clamp(cover.height*0.12, 8*root.u, 26*root.u);
-        title := Label {
-            y: 0px; width: parent.width; height: self.font-size*1.45;
-            text: "暮色湖畔"; color: root.colors.ink;
-            font-size: clamp(cover.height*0.17, 19*root.u, 34*root.u); font-weight: 750;
-        }
-        detail := Label {
-            y: title.height; width: parent.width; height: self.font-size*1.6;
-            text: "已游玩 12 小时 36 分钟"; color: root.colors.subtle;
-            font-size: (root.compact ? 12 : 15)*root.u;
-        }
-        play := Rectangle {
-            x: 0px; y: parent.height - self.height;
-            width: min(parent.width, (root.compact ? 132 : 178)*root.u);
-            height: (root.compact ? 32 : 46)*root.u; border-radius: 10*root.u;
-            background: root.colors.accent;
-            Glyph {
-                kind: "play"; ink: Palette.on-accent;
-                width: parent.height*0.48;
-                x: (parent.width - self.width - caption.preferred-width - 7*root.u)/2;
-                y: (parent.height - self.height)/2;
-            }
-            caption := Label {
-                x: (parent.width + parent.height*0.48 + 7*root.u - self.preferred-width)/2;
-                width: self.preferred-width; text: "继续游戏"; color: Palette.on-accent;
-                font-weight: 750; font-size: (root.compact ? 14 : 17)*root.u;
-            }
-        }
     }
     controls := Rectangle {
         x: root.pad; width: root.width - 2*self.x;

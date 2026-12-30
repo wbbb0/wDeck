@@ -113,20 +113,28 @@ fn swatch_focus_hover_and_mode_candidates_only_recolor_the_sample() {
         window.draw_if_needed(|renderer| {
             renderer.render(&mut pixels, 960);
         });
-        let fill = palette.invoke_colors(tint, light).accent;
-        let expected = Rgb8Pixel::new(fill.red(), fill.green(), fill.blue());
-        // Only count the left pane. Its filled action is large even when the
-        // text or font fallback changes.
-        let count = pixels
-            .as_chunks::<960>()
-            .0
-            .iter()
-            .skip(80)
-            .take(380)
-            .flat_map(|row| &row[40..540])
-            .filter(|pixel| **pixel == expected)
-            .count();
-        assert!(count > 3500, "{tint} {light} {count}");
+        let colors = palette.invoke_colors(tint, light);
+        let rgb = |color: slint::Color| Rgb8Pixel::new(color.red(), color.green(), color.blue());
+        let rows = pixels.as_chunks::<960>().0;
+        // The picture and its frame are centered in the space above the controls.
+        let edge = rgb(colors.accent_edge);
+        let mid = &rows[218][40..540];
+        let left = mid.iter().position(|p| *p == edge).unwrap();
+        let right = mid.iter().rposition(|p| *p == edge).unwrap();
+        assert!((160..=168).contains(&(right - left)));
+        assert!((499..=505).contains(&(left + right)));
+        for row in &rows[110..330] {
+            assert!(row[45..200]
+                .iter()
+                .chain(&row[385..535])
+                .all(|p| *p == rgb(colors.bg)));
+        }
+        // Both sample controls still follow the candidate, not the saved theme.
+        for span in [190..252, 280..525] {
+            assert!(rows[380..435]
+                .iter()
+                .any(|row| row[span.clone()].contains(&rgb(colors.accent))));
+        }
     };
     let mut cache = Cache::new();
     for light in [true, false] {
@@ -251,6 +259,14 @@ fn swatch_focus_hover_and_mode_candidates_only_recolor_the_sample() {
     };
     assert!(p.locate("tint:0"));
     let committed = sample(&mut p);
+    let row = &committed.as_chunks::<380>().0[50];
+    let edge = palette.invoke_colors(0, false).accent_edge;
+    let edge = Rgb8Pixel::new(edge.red(), edge.green(), edge.blue());
+    assert!(row[155..165].contains(&edge) && row[215..225].contains(&edge));
+    assert!(row[20..150]
+        .iter()
+        .chain(&row[230..360])
+        .all(|p| *p == row[25]));
     w.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(145., 291.),
     });

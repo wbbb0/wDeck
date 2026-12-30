@@ -92,6 +92,7 @@ WD_PLAYER_FIXTURE="$scratch/out/save-fixture" cargo test --locked -p wdeck-archi
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/management.py "$bin/wdeck-home"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/gallery.py "$bin/wdeck-home" "$scratch/out/gallery"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/home_gallery.py "$bin/wdeck-home" "$scratch/out/home-gallery"
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/app_icons.py "$bin" "$scratch/out/app-icons"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/gallery_share.py "$bin/wdeck-home" "$scratch/out/gallery-share"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/shell/tests/gallery_notice.py "$bin/wdeck-shell" "$scratch/out/gallery-notice"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/curve.py "$bin/wdeck-home"

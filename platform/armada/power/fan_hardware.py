@@ -10,6 +10,7 @@ from profiles import fan_capabilities
 
 PWM_PARENT = Path("/sys/devices/platform/pwm-fan/hwmon")
 SUPPLIES = Path("/sys/class/power_supply")
+CONTROL_PREFIXES = ("cpu", "gpu", "video", "mem")
 
 
 def now_ms():
@@ -64,8 +65,8 @@ class Hardware:
         self.motion = motion or Motion()
         self.hwmon = identity(power)
         self.zones = [(temp, text(temp.parent / "type").lower()) for temp in power.temp_paths]
-        if (len({path for path, _ in self.zones}) < 3 or
-                not all(name.startswith(("cpu", "gpu", "video", "mem")) for _, name in self.zones) or
+        if (len(self.zones) < 3 or len(set(self.zones)) != len(self.zones) or
+                not all(name.startswith(CONTROL_PREFIXES) for _, name in self.zones) or
                 any(not any(name.startswith(group) for _, name in self.zones)
                     for group in ("cpu", "gpu"))):
             raise ValueError("incomplete thermal coverage")
@@ -79,15 +80,26 @@ class Hardware:
                 not 1 <= cfg["ramp_up"] <= 255 or not 1 <= cfg["ramp_down"] <= 255 or
                 self.confirmed != self.power.last_pwm):
             raise ValueError("unexpected fan configuration or output")
-        # The vendor supplies /sys/class/thermal/thermal_zone*/temp. Check
-        # bindings on every zone, including those not used as input sensors.
+        # Vendor discovery can silently miss an unreadable type. Reconcile
+        # once per grant, also checking fan bindings on non-control zones.
         thermal = self.zones[0][0].parent.parent
+        discovered = set()
         for zone in thermal.iterdir():
             if not zone.name.startswith("thermal_zone"):
                 continue
+            kind = text(zone / "type").lower()
+            if not kind:
+                raise ValueError("unknown thermal zone")
+            if kind.startswith(CONTROL_PREFIXES):
+                sensor = zone / "temp"
+                if not 1000 <= int(text(sensor)) <= 150000:
+                    raise ValueError("invalid thermal reading")
+                discovered.add((sensor, kind))
             for link in zone.iterdir():
                 if re.fullmatch(r"cdev[0-9]+", link.name) and text(link / "type") == "pwm-fan":
                     raise ValueError("kernel thermal zone controls pwm-fan")
+        if discovered != set(self.zones):
+            raise ValueError("thermal coverage changed")
 
     def read(self):
         if identity(self.power) != self.hwmon:

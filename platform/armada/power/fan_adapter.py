@@ -199,6 +199,10 @@ class Adapter:
             except OSError:
                 self.disconnect()
 
+    def vendor_filter(self):
+        value = self.power.smoothed_temp
+        return value if type(value) in (float, int) and 1 <= value <= 150 else None
+
     def request(self, request, now):
         policy = self.policy
         reply = dict(ok=True, v=1, lease=self.token)
@@ -220,7 +224,7 @@ class Adapter:
                 policy.reason = "sleep"
             else:
                 (mean, _), _ = self.io.sample()
-                policy.filtered = (self.power.smoothed_temp or mean) if mean else None
+                policy.filtered = (self.vendor_filter() or mean) if mean else None
         else:
             check(integer(request.get("lease"), 1) == self.token, "stale")
             seq = integer(request.get("seq"), 1)
@@ -240,7 +244,9 @@ class Adapter:
                 raise
             if changed or expired:
                 if initial:
-                    policy.filtered = None
+                    # Armada still owns the filter between hello and apply.
+                    # A sleep transition invalidates the pre-sleep history.
+                    policy.filtered = None if policy.reason == "sleep" else self.vendor_filter()
                     # An interrupted hand-back must survive watcher/daemon loss.
                     with self.marker.open("x") as mark:
                         self.active = True

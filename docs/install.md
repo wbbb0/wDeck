@@ -178,6 +178,10 @@ python3 -I -B tools/package-delivery.py arm64 wd-offline-36 dist/arm64
 
 扩展测试依赖合成文件、联网查公开条目、委派的 cgroup 或临时 ext4，按 [M1.5 验收记录](validation/m1.5.md)分组运行。`enter --trial` 启动隔离诊断库，使用 `~/.local/share/wdeck-diagnostics`。使用独立已校验的 ARM64 包试用时，可用该版本的 `platform/armada/arm trial` 预约一次诊断启动，无需改变 `current`。仅在明确设置 `WDECK_TRIAL=1` 且诊断目录、数据库和辅助文件与默认及自定义正式库隔离时，才允许从未选中的版本启动。正式会话仍核对当前版本与会话锁。诊断库仍然共享代理设置，能操作真实设备和用户选择的文件，必须只选可丢弃的测试目录。代码、合成夹具源码、匿名计数可以入库，账户、游戏、截图、凭据、诊断数据库和发布二进制保留在仓库外。
 
+## 可选的风扇控制
+
+普通安装包和前端更新不会安装特权助手。Odin 3 和 Pocket DS 的高温点调节需要同版本的[电源租约助手](../platform/armada/power/README.md#管理员安装)与[风扇适配](../platform/armada/power/README.md#可选风扇控制)。请先退出 wDeck，再由管理员按说明核对设备和原厂服务。要恢复原厂控制，请按[兼容与撤销](../platform/armada/power/README.md#兼容与撤销)操作。
+
 ## 可选的系统更新助手
 
 用户安装包不安装任何系统服务或授权规则。通过 wDeck 检查和展示更新只需要原厂工具。需要从更新中心变更 Armada 部署时，另见[助手安装、权限与移除](armada-update-helper.md)。旧版前端不认识运行中的助手任务，回退前端前需等系统任务结束。

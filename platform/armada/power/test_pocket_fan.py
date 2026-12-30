@@ -68,6 +68,7 @@ class PocketFanTest(ClientFixture):
                 io.check_grant()
         zone = self.root / "thermal_zone33"
         zone.mkdir()
+        (zone / "type").write_text("battery")
         device = self.root / "cooling_device7"
         device.mkdir()
         (zone / "cdev0").symlink_to(device)
@@ -79,6 +80,71 @@ class PocketFanTest(ClientFixture):
         with self.assertRaises(ValueError):
             io.commit(0, 34, None)
         self.vendor.write_text.assert_not_called()
+
+    def test_grant_rechecks_vendor_discovery_and_all_control_temperatures(self):
+        self.start(BOARD)
+        self.grant.close()
+        self.pump()
+        zone = self.root / "thermal_zone77"
+        zone.mkdir()
+        sensor = zone / "temp"
+        sensor.write_text("95000")
+        for kind in (None, "", "cpu7-middle-thermal"):
+            if kind is not None:
+                (zone / "type").write_text(kind)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as link:
+                link.settimeout(.5)
+                link.connect(f"\0wdeck-armada-fan-v1-{self.pid}")
+                link.sendall(b"F1")
+                self.pump()
+                self.assertEqual(link.recv(8), b"")
+                self.assertEqual(set(self.control.handles), {"root"})
+        self.vendor.write_text.assert_not_called()
+        self.power.temp_paths.append(sensor)
+        io = fixture.hw.Hardware(self.power, self.vendor, board=BOARD)
+        io.check_grant()
+        self.assertEqual(io.sample()[0][1], 95)
+        sensor.unlink()
+        with self.assertRaises((OSError, ValueError)):
+            io.check_grant()
+
+    def test_first_apply_inherits_live_filter_even_after_a_cooler_hello(self):
+        self.start(BOARD)
+        self.power.smoothed_temp = 88
+        self.assertEqual(self.connect_hot()["temp_mc"], 88000)
+        for path in self.power.temp_paths:
+            path.write_text("94000")
+        self.power.smoothed_temp = 97
+        self.power.fan_pwm.write_text("68")
+        self.power.last_pwm = 68
+        status = self.ask("apply", rev=1, profiles=self.profiles)["status"]
+        self.assertEqual((status["temp_mc"], status["pwm"]), (97000, 255))
+        self.power.temp_paths[0].unlink()
+        self.power.fan_tick()
+        self.assertIsNone(self.control.policy.filtered)
+        self.power.temp_paths[0].write_text("94000")
+        self.power.fan_tick()
+        self.assertEqual(self.control.policy.filtered, 94)
+
+    def test_unavailable_filter_is_not_replaced_with_a_stale_hello(self):
+        self.start(BOARD)
+        self.power.smoothed_temp = 97
+        self.assertEqual(self.connect_hot()["temp_mc"], 97000)
+        self.power.smoothed_temp = 0.0
+        status = self.ask("apply", rev=1, profiles=self.profiles)["status"]
+        self.assertEqual(status["temp_mc"], 34000)
+        self.assertLess(status["pwm"], 204)
+
+    def test_hello_before_sleep_cannot_restore_the_pre_sleep_filter(self):
+        self.start(BOARD)
+        self.power.smoothed_temp = 97
+        self.connect_hot()
+        for sleeping in (True, False):
+            self.power.handle_prepare_for_sleep(None, None, None, None, None,
+                                                self.glib.Variant("(b)", (sleeping,)))
+        status = self.ask("apply", rev=1, profiles=self.profiles)["status"]
+        self.assertEqual(status["temp_mc"], 34000)
+        self.assertLess(status["pwm"], 204)
 
     def test_wrong_board_or_old_watcher_never_opens_pocket_control(self):
         self.start(BOARD)

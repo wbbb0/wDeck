@@ -15,9 +15,33 @@ use std::{
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct Boost {
+    pub enabled: bool,
+    pub strength: u8,
+}
+
+impl Default for Boost {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            strength: 50,
+        }
+    }
+}
+
+impl Boost {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Curve {
     pub points: [(u8, u8); 4],
     pub stop: bool,
+    #[serde(default, skip_serializing_if = "Boost::is_default")]
+    pub boost: Boost,
     pub h: u8,
     pub up: u8,
     pub down: u8,
@@ -56,6 +80,8 @@ impl<T> std::ops::IndexMut<Profile> for Profiles<T> {
 pub struct Capabilities {
     pub board: String,
     pub stop: bool,
+    #[serde(default)]
+    pub boost: bool,
     pub min_pwm: u8,
     pub quantum: u8,
     pub max_restart: u8,
@@ -107,6 +133,9 @@ impl Capabilities {
             && c.h <= 5
             && t + c.h <= self.max_restart
             && (!c.stop || self.stop)
+            && (self.boost || c.boost.is_default())
+            && (20..=100).contains(&c.boost.strength)
+            && c.boost.strength.is_multiple_of(5)
             && c.up <= 2
             && c.down <= 2
             && self.guards[p].last().is_some_and(|g| c.points[3].0 <= g.0)
@@ -205,20 +234,16 @@ pub fn now_ms() -> Option<u64> {
         .then(|| t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000)
 }
 
-fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<State> {
-    let hello = request.action == Action::Hello;
-    let mut body = serde_json::to_value(request.action)?;
-    body["v"] = 1.into();
-    if !hello {
-        body["lease"] = request.lease.into();
-        body["seq"] = request.ticket.into();
-    }
-    let mut out = serde_json::to_vec(&body)?;
+fn round_trip<'a>(
+    stream: &mut UnixStream,
+    body: &serde_json::Value,
+    deadline: Instant,
+    bytes: &'a mut [u8; 4096],
+) -> io::Result<&'a [u8]> {
+    let mut out = serde_json::to_vec(body)?;
     out.push(b'\n');
-    let deadline = Instant::now() + Duration::from_millis(500);
-    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+    stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
     stream.write_all(&out)?;
-    let mut bytes = [0; 4096];
     let mut n = 0;
     loop {
         let timeout = deadline.saturating_duration_since(Instant::now());
@@ -238,7 +263,36 @@ fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<State> {
     if bytes[n - 1] != b'\n' {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let state: State = serde_json::from_slice(&bytes[..n])?;
+    Ok(&bytes[..n])
+}
+
+fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<State> {
+    let hello = request.action == Action::Hello;
+    let mut body = serde_json::to_value(request.action)?;
+    body["v"] = 1.into();
+    if hello {
+        body["boost"] = true.into();
+    } else {
+        body["lease"] = request.lease.into();
+        body["seq"] = request.ticket.into();
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut buffer = [0; 4096];
+    let mut bytes = round_trip(stream, &body, deadline, &mut buffer)?;
+    // Original v1 keeps the connection in the handshake state when it
+    // rejects an unknown hello field. Never retry commands or lost replies.
+    if hello
+        && serde_json::from_slice::<serde_json::Value>(bytes)?
+            == serde_json::json!({"ok":false,"error":"invalid"})
+    {
+        bytes = round_trip(
+            stream,
+            &serde_json::json!({"op":"hello","v":1}),
+            deadline,
+            &mut buffer,
+        )?;
+    }
+    let state: State = serde_json::from_slice(bytes)?;
     let s = &state.status;
     if !state.ok
         || state.v != 1

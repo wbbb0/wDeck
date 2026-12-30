@@ -47,6 +47,37 @@ impl Editor {
             .is_none_or(|profiles| self.drafts[p] != profiles[p])
     }
 
+    fn rebase(
+        &mut self,
+        before: Profiles<Curve>,
+        after: Profiles<Curve>,
+        caps: &Capabilities,
+    ) -> bool {
+        let mut lost = false;
+        for &p in Profile::ALL {
+            let draft = &mut self.drafts[p];
+            if *draft == before[p] {
+                *draft = after[p];
+                continue;
+            }
+            // A lease can hide stop or boost while the user edits an
+            // unrelated field. Do not persist the temporary projection.
+            if draft.stop == before[p].stop || !caps.stop {
+                lost |= draft.stop != before[p].stop;
+                draft.stop = after[p].stop;
+            }
+            if draft.boost == before[p].boost || !caps.boost {
+                lost |= draft.boost != before[p].boost;
+                draft.boost = after[p].boost;
+            }
+            if !caps.allows(p, draft) {
+                *draft = after[p];
+                lost = true;
+            }
+        }
+        lost
+    }
+
     fn changed(&self, field: &Field, value: &str, caps: &Capabilities) -> Option<Curve> {
         let mut c = self.drafts[self.profile];
         match field.key.as_str() {
@@ -58,6 +89,8 @@ impl Editor {
                 *c.points.get_mut(i)? = (x.try_into().ok()?, y.try_into().ok()?);
             }
             "stop" => c.stop = value.parse().ok()?,
+            "boost" => c.boost.enabled = value.parse().ok()?,
+            "strength" => c.boost.strength = value.parse().ok()?,
             "gap" => c.h = value.parse().ok()?,
             "up" => c.up = value.parse().ok()?,
             "down" => c.down = value.parse().ok()?,
@@ -73,7 +106,7 @@ impl Editor {
         match self.dialog {
             Some(Dialog::Reset) => {
                 return Page::new("fan.reset", format!("恢复{label}档的默认设置？"))
-                    .note("曲线、低温停转和响应参数将恢复默认。")
+                    .note("曲线、低温停转、起转增压和响应参数将恢复默认。")
                     .confirmation(
                         Field::new("cancel", "取消"),
                         Field::new("fan.restore", "恢复默认"),
@@ -126,7 +159,7 @@ impl Editor {
                     } else {
                         format!("低温维持 {y}%")
                     })
-                    .unavailable_if(!caps.stop, "尚未验证可靠复起"),
+                    .unavailable_if(!caps.stop, "请更新电源助手"),
                 Field::new("gap", "滞回区间 (°C)")
                     .range(
                         0,
@@ -136,6 +169,14 @@ impl Editor {
                     )
                     .deferred_band()
                     .unavailable_if(!c.stop, "低温停转已关闭"),
+                Field::new("boost", "起转增压")
+                    .toggle(c.boost.enabled)
+                    .unavailable_if(!caps.boost, "请更新电源助手"),
+                Field::new("strength", "增压强度 (%)")
+                    .range(20, 100, 5, c.boost.strength.into())
+                    .deferred()
+                    .unavailable_if(!caps.boost, "请更新电源助手")
+                    .unavailable_if(!c.boost.enabled, "起转增压已关闭"),
                 Field::new("up", "升速响应").choice(response, c.up.into()),
                 Field::new("down", "降速响应").choice(response, c.down.into()),
                 Field::new("fan.reset", "恢复默认")
@@ -369,11 +410,9 @@ impl Core {
             self.reset_fan_grant();
             return;
         }
-        let Some(field) = permit
-            .wire
-            .field(key)
-            .filter(|f| !f.disabled && matches!(key, "curve" | "gap" | "preview_input"))
-        else {
+        let Some(field) = permit.wire.field(key).filter(|f| {
+            !f.disabled && matches!(key, "curve" | "gap" | "strength" | "preview_input")
+        }) else {
             return;
         };
         if phase == PreviewPhase::Cancel || !field.preview_checked(value) {
@@ -475,7 +514,6 @@ impl Core {
                 return Ok(());
             }
             let next = (!restore).then_some(editor.drafts[p]);
-            self.cancel_fan_preview();
             let result = self.control.fan.save(&self.db, p, next);
             let editor = self.pages.fan.as_mut().unwrap();
             editor.dialog = None;
@@ -483,6 +521,7 @@ impl Core {
                 editor.drafts[p] = self.control.fan.baseline().unwrap()[p];
                 editor.saved = Some((p, revision));
             } else {
+                self.cancel_fan_preview();
                 self.inform("未能保存风扇曲线，草稿已保留");
             }
         } else {

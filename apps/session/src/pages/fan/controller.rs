@@ -1,14 +1,15 @@
 use super::*;
-use perf::fan::{now_ms, Action, Reason, Reply, Request, Status};
+use perf::fan::{now_ms, Action, Boost, Reason, Reply, Request, Status};
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 mod tests;
 
 const KEY: &str = "fan.ayn,odin3";
+const EXTENDED_KEY: &str = "fan.ayn,odin3.extended";
 const LIMIT: u64 = i64::MAX as u64;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Overrides {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -19,12 +20,25 @@ struct Overrides {
     performance: Option<Curve>,
 }
 impl Overrides {
-    fn get(&mut self, p: Profile) -> &mut Option<Curve> {
+    fn value(mut self, p: Profile) -> Option<Curve> {
+        *self.slot(p)
+    }
+    fn slot(&mut self, p: Profile) -> &mut Option<Curve> {
         match p {
             Profile::Eco => &mut self.eco,
             Profile::Balanced => &mut self.balanced,
             Profile::Performance => &mut self.performance,
         }
+    }
+}
+
+// Original v1 rejects an entire set if any profile requests an unsupported
+// stop. Keep its projection usable even when both core and helper roll back.
+fn legacy(curve: Curve) -> Curve {
+    Curve {
+        stop: false,
+        boost: Boost::default(),
+        ..curve
     }
 }
 
@@ -34,6 +48,9 @@ struct Saved {
     version: u8,
     revision: u64,
     profiles: Overrides,
+    // Older cores reject unknown curve fields, so keep the v1 row unchanged.
+    #[serde(skip)]
+    extended: Overrides,
 }
 impl Default for Saved {
     fn default() -> Self {
@@ -41,19 +58,43 @@ impl Default for Saved {
             version: 1,
             revision: 0,
             profiles: Overrides::default(),
+            extended: Overrides::default(),
         }
     }
 }
 
 impl Saved {
+    fn read(db: &rusqlite::Connection) -> Result<Self> {
+        let mut saved = db::preference::<Self>(db, KEY)?.unwrap_or_default();
+        saved.extended = db::preference(db, EXTENDED_KEY)?.unwrap_or_default();
+        Ok(saved)
+    }
+
+    fn curve(&self, p: Profile) -> Option<Curve> {
+        let base = self.profiles.value(p)?;
+        // The extension belongs to this exact base curve. A legacy core can
+        // independently drop or replace any override without updating it.
+        Some(
+            self.extended
+                .value(p)
+                .filter(|v| legacy(*v) == base)
+                .unwrap_or(base),
+        )
+    }
+
     fn resolve(&self, c: &Capabilities) -> Option<Profiles<Curve>> {
         if self.version != 1 || self.revision > LIMIT {
             return None;
         }
         let mut profiles = c.defaults;
-        let mut overrides = self.profiles.clone();
         for &p in Profile::ALL {
-            if let Some(curve) = *overrides.get(p) {
+            if let Some(mut curve) = self.curve(p) {
+                // Only project onto this lease's capabilities. The saved
+                // preferences survive a downgrade and later reconnection.
+                curve.stop &= c.stop;
+                if !c.boost {
+                    curve.boost = Boost::default();
+                }
                 if !c.allows(p, &curve) {
                     return None;
                 }
@@ -72,14 +113,33 @@ impl Saved {
         let mut next = self.clone();
         ensure!(next.revision < LIMIT);
         next.revision += 1;
-        *next.profiles.get(p) = curve;
+        ensure!(curve.is_none_or(|v| c.allows(p, &v)));
+        for &profile in Profile::ALL {
+            let prior = self.curve(profile);
+            let mut value = prior;
+            if profile == p {
+                value = curve;
+                if let (Some(v), Some(old)) = (&mut value, prior) {
+                    if !c.stop {
+                        v.stop = old.stop;
+                    }
+                    if !c.boost {
+                        v.boost = old.boost;
+                    }
+                }
+            }
+            *next.profiles.slot(profile) = value.map(legacy);
+            *next.extended.slot(profile) = value.filter(|v| *v != legacy(*v));
+        }
         ensure!(next.resolve(c).is_some());
         let transaction = db.unchecked_transaction()?;
-        ensure!(
-            db::preference::<Self>(&transaction, KEY)?.unwrap_or_default() == *self,
-            "风扇配置已更改"
-        );
+        ensure!(Self::read(&transaction)? == *self, "风扇配置已更改");
         db::set(&transaction, KEY, &next)?;
+        if next.extended == Overrides::default() {
+            transaction.execute("DELETE FROM preferences WHERE name=?1", [EXTENDED_KEY])?;
+        } else {
+            db::set(&transaction, EXTENDED_KEY, &next.extended)?;
+        }
         transaction.commit()?;
         *self = next;
         Ok(())
@@ -151,6 +211,10 @@ impl Controller {
         ensure!(self.connected() && !self.incompatible);
         self.saved
             .commit(db, p, curve, self.caps.as_ref().context("控制器未连接")?)?;
+        // Apply revokes the audition and installs the new curve in a single
+        // control step. A separate Cancel could briefly stop a running fan.
+        self.audition = None;
+        self.cancel = false;
         self.apply = true;
         Ok(self.saved.revision)
     }
@@ -411,6 +475,12 @@ impl Controller {
                 "正在保存".into()
             } else if s.accepted != Some(self.saved.revision) || s.profile.is_none() {
                 "已保存，等待应用".into()
+            } else if self
+                .saved
+                .curve(editor.profile)
+                .is_some_and(|v| v != editor.drafts[editor.profile])
+            {
+                "已保存，部分设置需更新电源助手".into()
             } else if s.profile != Some(editor.profile) {
                 format!("已保存，切到{}时生效", profile_label(editor.profile))
             } else if self.applied() {
@@ -428,8 +498,8 @@ impl Core {
     pub(crate) fn start_fan(&mut self) {
         let fan = &mut self.control.fan;
         fan.enabled = true;
-        match db::preference::<Saved>(&self.db, KEY) {
-            Ok(saved) => fan.saved = saved.unwrap_or_default(),
+        match Saved::read(&self.db) {
+            Ok(saved) => fan.saved = saved,
             Err(_) => fan.incompatible = true,
         }
         self.retry_fan();
@@ -565,16 +635,7 @@ impl Core {
                 if let (Some(before), Some(after), Some(caps)) =
                     (previous, fan.baseline(), fan.caps.as_ref())
                 {
-                    let mut lost = false;
-                    for &p in Profile::ALL {
-                        if editor.drafts[p] == before[p] {
-                            editor.drafts[p] = after[p];
-                        } else if !caps.allows(p, &editor.drafts[p]) {
-                            editor.drafts[p] = after[p];
-                            lost = true;
-                        }
-                    }
-                    if lost {
+                    if editor.rebase(before, after, caps) {
                         self.inform("控制器能力已变化，已重置不兼容的草稿");
                     }
                 }

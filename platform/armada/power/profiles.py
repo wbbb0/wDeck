@@ -55,7 +55,7 @@ def cpu_limits(board):
     return {name: caps.copy() for name, (caps, *_) in _PROFILES[board].items()}
 
 
-def fan_capabilities(stop):
+def fan_capabilities():
     """Only the Odin adapter publishes editable data. Keep the stock overlay intact."""
     board = "ayn,odin3"
     defaults, guards = {}, {}
@@ -66,7 +66,7 @@ def fan_capabilities(stop):
     }.items():
         first = _PROFILES[board][name][2]
         defaults[name] = dict(points=[[first, 16], second, third, [last, 100]],
-                              stop=stop, h=3, up=1, down=1)
+                              stop=True, h=3, up=1, down=1)
         guards[name] = [list(map(int, pair.split(":"))) for pair in _ODIN_GUARDS[name].split(",")]
-    return dict(board=board, stop=stop, min_pwm=_FAN_MIN_PWM[board], quantum=8,
+    return dict(board=board, stop=True, min_pwm=_FAN_MIN_PWM[board], quantum=8,
                 max_restart=51, defaults=defaults, guards=guards)

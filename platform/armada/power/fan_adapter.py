@@ -1,7 +1,6 @@
 """Optional fan grant on the power daemon's existing GLib loop."""
 import json
 import os
-from pathlib import Path
 import secrets
 import select
 import socket
@@ -14,16 +13,6 @@ from fan_hardware import Hardware, now_ms
 
 
 LIMIT = 4096
-RESTART = Path("/var/usrlocal/libexec/wdeck-armada-power/restart-verified")
-
-
-def restart_verified(lease):
-    try:
-        info = lease.regular_file(RESTART)
-        return (info.st_size < 256 and
-                RESTART.read_text().strip() == f"odin3-v1 {os.uname().release} 128")
-    except (OSError, ValueError, lease.Refused):
-        return False
 
 
 def unique(pairs):
@@ -63,7 +52,6 @@ class Adapter:
         self.power, self.vendor, self.lease = power, vendor, lease
         self.glib = vendor.GLib
         self.marker = lease.STATE / "fan-active"
-        self.stop = restart_verified(lease)
         self.handles = {}
         self.timer = self.policy = None
         self.failed = False
@@ -162,7 +150,7 @@ class Adapter:
         try:
             self.add("core", os.pidfd_open(credentials(client)[0]), self.disconnect)
             check(self.lease.is_core(client, self.owner))
-            self.policy = fan_policy.Policy(self.stop, self.power.profile, self.motion)
+            self.policy = fan_policy.Policy(self.power.profile, self.motion)
             self.token = secrets.randbelow(2**63 - 1) + 1
             self.buffer = bytearray()
             self.seq = -1
@@ -211,7 +199,11 @@ class Adapter:
         policy = self.policy
         reply = dict(ok=True, v=1, lease=self.token)
         if self.seq < 0:
-            check(request == {"v": 1, "op": "hello"})
+            if request.get("boost") is True:
+                check(request == {"v": 1, "op": "hello", "boost": True})
+                policy.caps["boost"] = True
+            else:
+                check(request == {"v": 1, "op": "hello"})
             self.seq = 0
             reply["caps"] = policy.caps
             policy.pwm = self.io.read()
@@ -258,7 +250,9 @@ class Adapter:
         if self.policy and self.policy.accepted is not None and self.policy.reason != "sleep":
             due = [t for t in (self.policy.deadline, self.policy.next_step) if t is not None]
             now = now_ms()
-            if self.motion.floor(now):
+            # Only a fresh plan consumes the deadline. A status request or
+            # readback that crosses it must still schedule the pending step.
+            if self.motion.until:
                 due.append(self.motion.until)
             if due:
                 self.timer = self.glib.timeout_add(max(1, min(due) - now), self.advance)
@@ -295,12 +289,12 @@ class Adapter:
             now = now_ms()
             policy.expire(now)
             cfg = power.fan_config
-            pwm = policy.plan(now, regular, current, temps, online,
-                              cfg["charging_pwm"], cfg["smoothing"])
+            pwm, boost = policy.plan(now, regular, current, temps, online,
+                                     cfg["charging_pwm"], cfg["smoothing"])
             if not self.alive():
                 self.disconnect()
                 return
-            self.io.commit(pwm, temps[0])
+            self.io.commit(pwm, temps[0], boost)
             if policy.next_step is not None:
                 policy.next_step = self.motion.next_ramp
             power.smoothed_temp = policy.filtered or 0.0

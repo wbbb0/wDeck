@@ -12,20 +12,28 @@ class OldEpoch(Invalid):
     """A well-formed audition lost a race with a controller transition."""
 
 
-START_PWM = 128
+SAFE_PWM = 128
 
 
 class Motion:
     """Physical limits survive a change of draft, profile or connection."""
     def __init__(self):
-        self.until = self.next_ramp = 0
+        self.until = self.next_ramp = self.boost = 0
 
-    def start(self, now):
-        self.until = now + 3000
+    def start(self, now, boost):
+        """Called once after a confirmed transition from zero."""
+        self.boost = boost
+        self.until = now + 3000 if boost else 0
         self.next_ramp = now + 300
 
     def floor(self, now):
-        return START_PWM if now < self.until else 0
+        return self.boost if now < self.until else 0
+
+    def consume(self, now):
+        pending = self.until != 0
+        if now >= self.until:
+            self.until = self.boost = 0
+        return pending
 
 
 def check(condition, reason="invalid"):
@@ -53,7 +61,11 @@ def floor_at(guards, temp):
 
 def validate(caps, name, curve):
     check(type(name) is str and name in caps["defaults"])
-    check(type(curve) is dict and curve.keys() == {"points", "h", "stop", "up", "down"})
+    check(type(curve) is dict and curve.keys() - {"boost"} == {"points", "h", "stop", "up", "down"})
+    if "boost" in curve:
+        boost = curve["boost"]
+        check(caps.get("boost") and type(boost) is dict and boost.keys() == {"enabled", "strength"})
+        check(type(boost["enabled"]) is bool and integer(boost["strength"], 20, 100) % 5 == 0)
     check(type(curve["stop"]) is bool and (caps["stop"] or not curve["stop"]))
     integer(curve["up"], 0, 2)
     integer(curve["down"], 0, 2)
@@ -65,6 +77,13 @@ def validate(caps, name, curve):
         check(type(point) is list and len(point) == 2)
         x = integer(point[0], x + 3, guards[-1][0] if i else min(48, caps["max_restart"] - h))
         y = integer(point[1], max(y, math.ceil(floor_at(guards, x) * 100 / 255)), 100)
+
+
+def start_floor(curve):
+    boost = curve.get("boost")
+    if boost is None:
+        return SAFE_PWM
+    return (boost["strength"] * 255 + 50) // 100 if boost["enabled"] else 0
 
 
 def target(caps, name, curve, temp, stopped):
@@ -86,8 +105,8 @@ def ramp(current, wanted, up, down):
 
 class Policy:
     """One policy per authenticated connection. Times are CLOCK_BOOTTIME ms."""
-    def __init__(self, stop, profile, motion=None):
-        self.caps = fan_capabilities(stop)
+    def __init__(self, profile, motion=None):
+        self.caps = fan_capabilities()
         self.profile = profile
         self.accepted = self.applied = self.profiles = None
         self.epoch = 1
@@ -125,8 +144,8 @@ class Policy:
         previous, last_tick = self.normal, self.last_tick
         self.reset(profile, "automatic")
         self.last_tick = last_tick
+        self.normal = previous
         if returning:
-            self.normal = previous
             self.next_step = 0
 
     def expire(self, now):
@@ -193,16 +212,15 @@ class Policy:
 
     def plan(self, now, regular, current, temps, online, charging_pwm, smoothing):
         """temps is (top-three mean °C or None, unsmoothed peak °C)."""
+        boosted = self.motion.consume(now)
         mean, peak = temps
         charge = charging_pwm if online is not False else 0
         guards = self.caps["guards"][self.profile]
         if mean is None or online is None:
             guard = math.ceil(floor_at(guards, max(peak, self.filtered or 0)))
             self.reset(self.profile, "sensor" if mean is None else "power")
-            self.target = max(START_PWM, guard, current, charge)
-            if not current:
-                self.motion.start(now)
-            return self.target
+            self.target = max(SAFE_PWM, guard, current, charge, self.motion.floor(now))
+            return self.target, SAFE_PWM
         if self.filtered is None:
             self.filtered = mean
         elif regular:
@@ -211,12 +229,14 @@ class Policy:
         guard = math.ceil(floor_at(guards, max(peak, self.filtered)))
         safety = max(guard, charge)
         curve = self.profiles[self.profile]
-        if self.normal is None:
-            self.normal = current
-        was_off = self.normal == 0
+        was_off = (current if self.normal is None else self.normal) == 0
         wanted = target(self.caps, self.profile, curve, temp, was_off)
         if not wanted and peak >= curve["points"][0][0] + (curve["h"] if was_off else 0):
             wanted = self.caps["min_pwm"]
+        if self.normal is None:
+            # A reconnect can observe the previous lease's elevated output.
+            # Its three-second floor must never seed the slow normal ramp.
+            self.normal = wanted if boosted else current
         # Real history advances only on the original timer. A delayed tick
         # grants at most one step. Extra preview redraws never earn a step.
         if regular or self.last_tick is None:
@@ -228,8 +248,6 @@ class Policy:
         elif not wanted or not self.normal:
             self.normal = wanted
         self.normal = max(self.normal, safety)
-        if was_off and self.normal:
-            self.normal = max(safety, START_PWM)
         self.target = wanted
         self.reason = "normal"
         goal = self.normal
@@ -249,11 +267,19 @@ class Policy:
             self.reason = "hot"
         elif charge:
             self.reason = "charging"
-        starting = current == 0 and max(goal, safety, self.motion.floor(now)) > 0
-        if starting:
-            self.motion.start(now)
         safety = max(safety, self.motion.floor(now))
         goal = max(safety, goal)
+        # Keep the boost out of the normal ramp history. Only the hardware
+        # readback starts its timer, and later edits cannot change that floor.
+        if current == 0 and goal:
+            if self.preview is None:
+                # A cold audition may have stopped the physical output while
+                # the normal ramp kept running on the previous curve.
+                self.normal = max(self.normal, wanted)
+                goal = max(goal, wanted)
+            boost = start_floor(self.preview["curve"] if self.preview else curve)
+            self.next_step = None
+            return max(goal, boost, self.caps["min_pwm"]), boost
         if self.preview or self.next_step is not None:
             if now >= self.motion.next_ramp:
                 self.motion.next_ramp = now + 300
@@ -263,5 +289,5 @@ class Policy:
             output = max(safety, output)
             self.next_step = self.motion.next_ramp if output != goal else None
         else:
-            output = safety if starting else goal
-        return max(output, self.caps["min_pwm"]) if output else 0
+            output = goal
+        return (max(output, self.caps["min_pwm"]) if output else 0), 0

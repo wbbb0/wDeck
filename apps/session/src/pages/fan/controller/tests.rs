@@ -22,6 +22,7 @@ fn fixture() -> Controller {
     let curve = Curve {
         points: [(43, 16), (65, 26), (77, 38), (92, 100)],
         stop: true,
+        boost: Boost::default(),
         h: 3,
         up: 1,
         down: 1,
@@ -30,6 +31,7 @@ fn fixture() -> Controller {
     let caps = Capabilities {
         board: "ayn,odin3".into(),
         stop: true,
+        boost: true,
         min_pwm: 40,
         quantum: 8,
         max_restart: 51,
@@ -70,7 +72,7 @@ fn only_the_selected_override_is_written_and_newer_or_failed_writes_are_preserve
     let stored = db::preference::<serde_json::Value>(&db, KEY)?.unwrap();
     assert_eq!(
         stored,
-        json!({"version":1,"revision":1,"profiles":{"eco":c}})
+        json!({"version":1,"revision":1,"profiles":{"eco":legacy(c)}})
     );
     let mut stale = fixture();
     assert!(stale.save(&db, Balanced, Some(c)).is_err());
@@ -94,6 +96,155 @@ fn only_the_selected_override_is_written_and_newer_or_failed_writes_are_preserve
         Some(unknown)
     );
     Ok(())
+}
+
+#[test]
+fn saved_boost_survives_legacy_edits_and_profiles_restore_independently() -> Result<()> {
+    let db = database()?;
+    let mut fan = fixture();
+    let defaults = fan.baseline().unwrap();
+    let mut eco = defaults[Eco];
+    eco.boost.strength = 75;
+    let mut fast = defaults[Performance];
+    fast.stop = false;
+    fast.boost = Boost {
+        enabled: false,
+        strength: 90,
+    };
+    fan.save(&db, Eco, Some(eco))?;
+    fan.save(&db, Performance, Some(fast))?;
+    // A core with strict v1 decoding can still read and rewrite the main row.
+    let mut main = db::preference::<serde_json::Value>(&db, KEY)?.unwrap();
+    assert_eq!(main["profiles"]["eco"], json!(legacy(defaults[Eco])));
+    assert_eq!(main["profiles"]["performance"]["stop"], false);
+    assert!(main["profiles"]["performance"].get("boost").is_none());
+    main["profiles"]["balanced"] = json!(legacy(defaults[Balanced]));
+    main["profiles"]["balanced"]["up"] = 2.into();
+    main["revision"] = 3.into();
+    db::set(&db, KEY, &main)?;
+    assert!(fan.save(&db, Eco, None).is_err());
+    fan.saved = Saved::read(&db)?;
+    let actual = fan.baseline().unwrap();
+    assert_eq!(actual[Eco], eco);
+    assert_eq!(actual[Performance], fast);
+    assert_eq!(actual[Balanced].up, 2);
+    assert!(actual[Balanced].boost.is_default());
+    fan.save(&db, Performance, None)?;
+    assert_eq!(fan.baseline().unwrap()[Performance], defaults[Performance]);
+    assert_eq!(
+        db::preference::<serde_json::Value>(&db, EXTENDED_KEY)?.unwrap(),
+        json!({"eco":eco})
+    );
+    let mut stale = fan.saved.clone();
+    main = db::preference::<serde_json::Value>(&db, KEY)?.unwrap();
+    db::set(&db, EXTENDED_KEY, &json!({"eco":fast}))?;
+    assert!(stale
+        .commit(&db, Eco, None, fan.caps.as_ref().unwrap())
+        .is_err());
+    assert_eq!(
+        db::preference::<serde_json::Value>(&db, KEY)?.unwrap(),
+        main
+    );
+    // An old core restoring Eco leaves a stale extension, never a new override.
+    main["profiles"].as_object_mut().unwrap().remove("eco");
+    main["revision"] = 5.into();
+    db::set(&db, KEY, &main)?;
+    fan.saved = Saved::read(&db)?;
+    assert_eq!(fan.baseline().unwrap()[Eco], defaults[Eco]);
+    main["profiles"]["eco"] = json!(legacy(eco));
+    main["profiles"]["eco"]["up"] = 2.into();
+    main["revision"] = 6.into();
+    db::set(&db, KEY, &main)?;
+    fan.saved = Saved::read(&db)?;
+    assert!(fan.baseline().unwrap()[Eco].boost.is_default());
+    assert!(!fan.baseline().unwrap()[Eco].stop);
+    fan.save(&db, Balanced, None)?;
+    assert!(db::preference::<serde_json::Value>(&db, EXTENDED_KEY)?.is_none());
+    fan.save(&db, Eco, None)?;
+    assert_eq!(fan.baseline().unwrap(), defaults);
+    Ok(())
+}
+
+#[test]
+fn legacy_lease_projects_only_unsupported_fields_and_reconnect_restores_them() -> Result<()> {
+    let db = database()?;
+    let mut fan = fixture();
+    let current = fan.caps.clone().unwrap();
+    let mut old = current.clone();
+    old.boost = false;
+    old.stop = false;
+    for &p in Profile::ALL {
+        old.defaults[p].stop = false;
+    }
+    let mut c = current.defaults[Balanced];
+    c.boost.strength = 95;
+    c.down = 2;
+    fan.save(&db, Balanced, Some(c))?;
+    let mut other = current.defaults[Performance];
+    other.stop = false;
+    other.up = 0;
+    fan.save(&db, Performance, Some(other))?;
+    let reconnect = |fan: &mut Controller, caps, lease| {
+        fan.disconnect(false);
+        fan.hello = true;
+        let hello = fan.next(0, false).unwrap();
+        let mut reply = ack(hello.ticket, lease, 1);
+        reply.state.as_mut().unwrap().caps = Some(caps);
+        assert!(fan.receive(reply));
+        assert!(!fan.incompatible);
+        let Action::Apply { profiles, .. } = fan.next(1, false).unwrap().action else {
+            panic!()
+        };
+        profiles
+    };
+    let projected = reconnect(&mut fan, old, 28);
+    assert_eq!(projected[Performance], other);
+    assert!(!projected[Balanced].stop);
+    assert_eq!(projected[Balanced].down, 2);
+    assert!(projected[Balanced].boost.is_default());
+    let mut editor = Editor::new(&fan).unwrap();
+    let page = editor.page(&fan, fan.caps.as_ref().unwrap());
+    for key in ["stop", "boost", "strength"] {
+        assert!(page.field(key).unwrap().disabled);
+    }
+    editor.drafts[Balanced].up = 2;
+    let mut edit = projected[Balanced];
+    edit.up = 2;
+    fan.save(&db, Balanced, Some(edit))?;
+    assert_eq!(fan.saved, Saved::read(&db)?);
+    c.up = 2;
+    let active = reconnect(&mut fan, current, 29);
+    assert_eq!(active[Performance], other);
+    assert_eq!(active[Balanced], c);
+    assert!(active[Eco].stop);
+    assert!(!editor.rebase(projected, active, fan.caps.as_ref().unwrap()));
+    assert_eq!(editor.drafts[Balanced], c);
+    fan.save(&db, Balanced, Some(editor.drafts[Balanced]))?;
+    assert_eq!(Saved::read(&db)?.curve(Balanced), Some(c));
+    Ok(())
+}
+
+#[test]
+fn boost_strength_is_a_deferred_percentage_and_preserved_when_disabled() {
+    let fan = fixture();
+    let caps = fan.caps.as_ref().unwrap();
+    let mut editor = Editor::new(&fan).unwrap();
+    editor.drafts[Balanced].stop = false;
+    let page = editor.page(&fan, caps);
+    let strength = page.field("strength").unwrap();
+    assert!(strength.preview_checked("20"));
+    assert!(strength.preview_checked("100"));
+    assert!(!strength.preview_checked("21"));
+    assert!(!strength.preview_checked("15"));
+    editor.drafts[Balanced] = editor.changed(strength, "75", caps).unwrap();
+    editor.drafts[Balanced] = editor
+        .changed(page.field("boost").unwrap(), "false", caps)
+        .unwrap();
+    let page = editor.page(&fan, caps);
+    assert!(!page.field("strength").unwrap().preview_checked("50"));
+    assert_eq!(editor.drafts[Balanced].boost.strength, 75);
+    assert!(page.field("boost").unwrap().checked("true"));
+    assert!(page.field("fan.save").unwrap().checked(""));
 }
 
 #[test]
@@ -302,7 +453,7 @@ fn accepted_is_not_applied_and_feedback_tracks_the_actual_profile() {
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
-fn sidebar_actor_fan_page_rejects_old_edits_and_revokes_before_apply() -> Result<()> {
+fn sidebar_actor_fan_page_rejects_old_edits_and_revokes_on_apply() -> Result<()> {
     use crate::focus::{Scene, Target};
     ensure!(enabled("WD_ISOLATED"), "isolated checks only");
     let temp = tempfile::tempdir()?;
@@ -393,11 +544,7 @@ fn sidebar_actor_fan_page_rejects_old_edits_and_revokes_before_apply() -> Result
     assert!(core.fan_has_edits());
     assert!(commands.try_recv().is_err());
     core.fan_reply(ack(preview.ticket, 27, 3))?;
-    let perf::Command::Fan(cancel) = commands.try_recv()? else {
-        panic!("missing revocation")
-    };
-    assert_eq!(cancel.action, Action::Cancel);
-    core.fan_reply(ack(cancel.ticket, 27, 4))?;
+    // One Apply cancels the audition without an intervening return to zero.
     let perf::Command::Fan(apply_req) = commands.try_recv()? else {
         panic!("missing policy")
     };

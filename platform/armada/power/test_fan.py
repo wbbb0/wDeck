@@ -32,8 +32,12 @@ service = load("fan-service")
 
 
 def applied(stop=False):
-    policy = Policy(stop, "balanced")
-    policy.command(dict(op="apply", rev=1, profiles=deepcopy(policy.caps["defaults"])), 0)
+    policy = Policy("balanced")
+    policy.caps["boost"] = True
+    profiles = deepcopy(policy.caps["defaults"])
+    for curve in profiles.values():
+        curve["stop"] = stop
+    policy.command(dict(op="apply", rev=1, profiles=profiles), 0)
     return policy
 
 
@@ -44,11 +48,75 @@ def preview(p, now, step=17, profile="balanced"):
 
 def step(p, now, current, temp=36, peak=None, regular=True, online=False, charge=0):
     p.expire(now)
-    p.pwm = p.plan(now, regular, current, (temp, peak or temp or 0), online, charge, .5)
+    p.pwm, boost = p.plan(now, regular, current, (temp, peak or temp or 0), online, charge, .5)
+    if not current and p.pwm:
+        p.motion.start(now, boost)
     return p.pwm
 
 
 class PolicyTest(unittest.TestCase):
+    def test_boost_is_only_a_starting_floor_never_a_ceiling_or_a_normal_step(self):
+        for enabled, strength, floor in ((False, 100, 0), (True, 20, 51),
+                                         (True, 50, 128), (True, 75, 191), (True, 100, 255)):
+            with self.subTest(enabled=enabled, strength=strength):
+                p = applied(True)
+                curve = p.profiles["balanced"]
+                curve["boost"] = dict(enabled=enabled, strength=strength)
+                self.assertEqual(step(p, 0, 40, 35), 0)
+                self.assertEqual(step(p, 100, 0, 45, regular=False), 0)
+                self.assertEqual(step(p, 200, 0, 46, regular=False), max(40, floor))
+                self.assertEqual(p.motion.floor(3199), floor)
+                self.assertEqual(p.normal, 40)
+                curve["boost"] = dict(enabled=True, strength=100)
+                self.assertEqual(step(p, 300, p.pwm, 45, regular=False), max(40, floor))
+                self.assertEqual(p.motion.floor(3200), 0)
+                self.assertEqual(step(p, 3200, p.pwm, 45, regular=False), 40)
+                self.assertEqual(step(p, 3300, p.pwm, 34, regular=False), 0)
+                self.assertEqual(step(p, 3400, 0, 46, regular=False), 255)
+                self.assertEqual(step(p, 3500, p.pwm, None), 255)
+                self.assertEqual(p.motion.until, 6400)
+
+        for enabled in (False, True):
+            p = applied()
+            c = p.profiles["balanced"]
+            c["boost"] = dict(enabled=enabled, strength=20)
+            c["points"] = [[30, 80], [45, 80], [60, 80], [90, 100]]
+            self.assertEqual(step(p, 0, 0), 208)
+            self.assertEqual(step(p, 100, p.pwm, 36, 100), 255)
+
+    def test_preview_start_uses_draft_then_returns_to_real_output(self):
+        p = applied(True)
+        self.assertEqual(step(p, 0, 40), 0)
+        q = preview(p, 100, step=7, profile="eco")
+        q["curve"]["boost"] = dict(enabled=True, strength=75)
+        p.command(q, 100)
+        self.assertEqual(step(p, 100, 0, regular=False), 191)
+        p.command({"op": "cancel"}, 150)
+        self.assertEqual(step(p, 150, p.pwm, regular=False), 191)
+        self.assertEqual(step(p, 3100, p.pwm, regular=False), 0)
+        q = preview(p, 3200)
+        q["curve"]["boost"] = dict(enabled=True, strength=20)
+        p.command(q, 3200)
+        self.assertEqual(step(p, 3200, 0, regular=False), 255)
+        self.assertEqual(p.motion.floor(3210), 51)
+        self.assertEqual(step(p, 6200, p.pwm, regular=False), 0)
+        self.assertIsNone(p.preview)
+
+    def test_apply_after_cold_preview_starts_at_new_curve_even_with_live_shadow(self):
+        p = applied()
+        self.assertEqual(step(p, 0, 40), 40)
+        q = preview(p, 100, step=1)
+        q["curve"]["stop"] = True
+        p.command(q, 100)
+        self.assertEqual(step(p, 100, 40, regular=False), 0)
+        self.assertEqual(p.normal, 40)
+        profiles = deepcopy(p.profiles)
+        profiles["balanced"].update(points=[[30, 80], [45, 80], [60, 80], [90, 100]],
+                                    boost=dict(enabled=True, strength=20))
+        p.command(dict(op="apply", rev=2, profiles=profiles), 200)
+        self.assertEqual(step(p, 200, 0, regular=False), 208)
+        self.assertEqual(step(p, 3200, p.pwm, regular=False), 208)
+
     def test_defaults_quantization_order_hot_floor_and_tail(self):
         for stop in (False, True):
             p = applied(stop)
@@ -73,7 +141,7 @@ class PolicyTest(unittest.TestCase):
     def test_start_hold_survives_cancel_apply_switch_and_rapid_preview(self):
         p = applied(True)
         self.assertEqual(step(p, 0, 40, 35), 0)
-        p.command(preview(p, 100), 100)
+        p.command(preview(p, 100, 7), 100)
         self.assertEqual(step(p, 100, 0, 35, regular=False), 128)
         p.command(dict(op="cancel"), 200)
         self.assertEqual(step(p, 200, p.pwm, 35, regular=False), 128)
@@ -209,7 +277,11 @@ class PolicyTest(unittest.TestCase):
 
     def test_validation_atomic_revision_and_malformed_input(self):
         p = applied()
-        for key, value in (("stop", 1), ("stop", True), ("up", 3), ("h", -1), ("h", 3.0),
+        for key, value in (("stop", 1), ("stop", None), ("up", 3), ("h", -1), ("h", 3.0),
+                           ("boost", True), ("boost", dict(enabled=True, strength=18)),
+                           ("boost", dict(enabled=1, strength=50)),
+                           ("boost", dict(enabled=True, strength=51)),
+                           ("boost", dict(enabled=False, strength=105)),
                            ("path", "/tmp"), ("points", [[30, 16]] * 4),
                            ("points", [[30, 16], [32, 19], [40, 60], [79, 100]]),
                            ("points", [[30, 16], [40, 19], [50, 60], [90, 70]]),
@@ -286,7 +358,6 @@ class AdapterTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(lease, "STATE", self.root))
-        self.enterContext(patch.object(adapter, "RESTART", self.root / "verified"))
         self.enterContext(patch.object(service, "FUSE", self.root / "fallback"))
         self.recover = self.enterContext(patch.object(adapter.Adapter, "recover_unit",
                                                       side_effect=SystemExit(1)))
@@ -313,7 +384,7 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(io.read(), 255)
         self.vendor.write_text.side_effect = lambda *_: True
         with self.assertRaises(OSError):
-            io.commit(40, 34)
+            io.commit(40, 34, 0)
         self.assertEqual(power.last_pwm, 255)
         for path, wrong in ((power.fan_enable, "1"), (power.fan_hwmon / "name", "other")):
             original = path.read_text()
@@ -325,13 +396,7 @@ class AdapterTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 hw.identity(power)
 
-    def test_cold_handover_arms_only_after_root_confirmation(self):
-        self.assertFalse(adapter.restart_verified(lease))
-        adapter.RESTART.write_text(f"odin3-v1 {os.uname().release} 128\n")
-        adapter.RESTART.chmod(0o600)
-        self.assertEqual(adapter.restart_verified(lease), os.getuid() == 0)
-        adapter.RESTART.chmod(0o666)
-        self.assertFalse(adapter.restart_verified(lease))
+    def test_cold_handover_returns_to_vendor_safe_output(self):
         power = FakePower(self.root)
         power.fan_pwm.write_text("0")
         hw.Hardware(power, self.vendor).restore(applied(True))
@@ -461,16 +526,20 @@ class AdapterTest(unittest.TestCase):
             if not context.iteration(False):
                 break
 
-    def connect(self):
+    def connect(self, stop=False, boost=True):
         self.sock = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
         self.sock.settimeout(.5)
         self.sock.connect(f"\0wdeck-fan-v1-{self.pid}")
         self.pump()
         self.seq, self.token = 0, None
-        reply = self.ask("hello")
-        self.assertEqual(reply["caps"]["stop"], self.control.stop)
+        reply = self.ask("hello", **({"boost": True} if boost else {}))
+        self.assertTrue(reply["caps"]["stop"])
+        self.assertEqual(reply["caps"].get("boost", False), boost)
         self.token = reply["lease"]
         self.profiles = reply["caps"]["defaults"]
+        for curve in self.profiles.values():
+            self.assertTrue(curve["stop"])
+            curve["stop"] = stop
         return reply["status"]
 
     def ask(self, op, **fields):
@@ -532,14 +601,72 @@ class AdapterTest(unittest.TestCase):
         self.assertIsNone(self.control.timer)
         self.assertFalse(self.control.marker.exists())
 
-    def test_verified_start_hold_survives_disconnect_and_reconnect(self):
+    def test_legacy_hello_gets_legacy_curves_and_fixed_start(self):
         self.start()
-        self.control.stop = True
+        self.connect(stop=True, boost=False)
+        for c in self.profiles.values():
+            self.assertEqual(c.keys(), {"points", "stop", "h", "up", "down"})
+        self.assertEqual(self.ask("apply", rev=0, profiles=self.profiles)["status"]["pwm"], 0)
+        c = self.profiles["balanced"]
+        c.update(stop=False, boost=dict(enabled=True, strength=100))
+        self.assertEqual(self.ask("apply", rev=1, profiles=self.profiles)["error"], "invalid")
+        del c["boost"]
+        self.assertEqual(self.ask("apply", rev=1, profiles=self.profiles)["status"]["pwm"], 128)
+
+    def test_three_profiles_stop_start_apply_power_and_recovery(self):
+        self.start()
         clock = self.enterContext(patch.object(adapter, "now_ms", return_value=100))
         self.enterContext(patch.object(hw, "now_ms", clock))
-        self.connect()
+        self.connect(stop=True)
+        self.power.fan_config = dict(self.power.fan_config, charging_pwm=175)
+        supply = self.root / "supply/usb/online"
+        for name, strength in (("eco", 20), ("balanced", 50), ("performance", 100)):
+            self.profiles[name]["boost"] = dict(enabled=True, strength=strength)
+        self.assertEqual(self.ask("apply", rev=1, profiles=self.profiles)["status"]["pwm"], 0)
+        rev = 1
+        for name, expected in (("eco", 51), ("balanced", 128), ("performance", 255)):
+            self.power.profile = name
+            self.power.apply_profile()
+            self.assertEqual(self.control.io.read(), 0)
+            rev += 1
+            c = self.profiles[name]
+            c["stop"] = False
+            status = self.ask("apply", rev=rev, profiles=self.profiles)["status"]
+            self.assertEqual((status["applied"], status["pwm"]), (rev, expected))
+            until = clock.return_value + 3000
+            self.assertEqual(self.control.motion.until, until)
+            clock.return_value += 100
+            self.assertTrue(self.ask("apply", rev=rev, profiles=self.profiles)["ok"])
+            c["boost"]["strength"] = 60
+            rev += 1
+            self.assertEqual(self.ask("apply", rev=rev, profiles=self.profiles)["status"]["pwm"], expected)
+            self.assertEqual(self.control.motion.until, until)
+            clock.return_value = until
+            self.control.update(False)
+            self.assertEqual(self.control.io.read(), 40)
+            c["stop"] = True
+            rev += 1
+            self.assertEqual(self.ask("apply", rev=rev, profiles=self.profiles)["status"]["pwm"], 0)
+        supply.write_text("1")
+        self.power.fan_tick()
+        self.assertEqual(self.control.io.read(), 175)
+        self.assertEqual(self.control.policy.reason, "charging")
+        supply.write_text("0")
+        clock.return_value += 3000
+        self.power.fan_tick()
+        self.assertEqual(self.control.io.read(), 0)
+        self.sock.close()
+        self.pump()
+        self.assertEqual(self.control.io.read(), 128)
+        self.assertFalse(self.control.marker.exists())
+
+    def test_start_hold_survives_disconnect_and_reconnect(self):
+        self.start()
+        clock = self.enterContext(patch.object(adapter, "now_ms", return_value=100))
+        self.enterContext(patch.object(hw, "now_ms", clock))
+        self.connect(stop=True)
         self.assertEqual(self.ask("apply", rev=0, profiles=self.profiles)["status"]["pwm"], 0)
-        self.assertEqual(self.ask(**preview(self.control.policy, 100))["status"]["pwm"], 128)
+        self.assertEqual(self.ask(**preview(self.control.policy, 100, 7))["status"]["pwm"], 128)
         clock.return_value = 200
         self.assertEqual(self.ask("cancel")["status"]["pwm"], 128)
         self.assertIsNotNone(self.control.timer)
@@ -547,12 +674,46 @@ class AdapterTest(unittest.TestCase):
         self.pump()
         self.assertEqual(self.control.io.read(), 128)
         self.assertIsNone(self.control.timer)
-        self.connect()
+        self.connect(stop=True)
         self.assertEqual(self.ask("apply", rev=1, profiles=self.profiles)["status"]["pwm"], 128)
         self.assertIsNotNone(self.control.timer)
         clock.return_value = 3100
         self.control.update(False)
         self.assertEqual(self.control.io.read(), 0)
+        self.assertIsNone(self.control.timer)
+
+    def test_boost_never_seeds_normal_after_switch_reconnect_or_raced_deadline(self):
+        self.start()
+        clock = self.enterContext(patch.object(adapter, "now_ms", return_value=100))
+        self.enterContext(patch.object(hw, "now_ms", clock))
+        self.connect(stop=True)
+        self.assertEqual(self.ask("apply", rev=1, profiles=self.profiles)["status"]["pwm"], 0)
+        for c in self.profiles.values():
+            c.update(stop=False, boost=dict(enabled=True, strength=100))
+        self.assertEqual(self.ask("apply", rev=2, profiles=self.profiles)["status"]["pwm"], 255)
+        clock.return_value = 1100
+        self.power.profile = "eco"
+        self.power.apply_profile()
+        self.assertEqual((self.control.policy.normal, self.control.io.read()), (40, 255))
+        self.sock.close()
+        self.pump()
+        self.connect()
+        self.assertEqual(self.ask("apply", rev=3, profiles=self.profiles)["status"]["pwm"], 255)
+        self.assertEqual(self.control.policy.normal, 40)
+        clock.return_value = 3099
+        commit = self.control.io.commit
+
+        def delayed_readback(*args):
+            commit(*args)
+            clock.return_value = 3100
+
+        with patch.object(self.control.io, "commit", side_effect=delayed_readback):
+            self.control.update(False)
+        self.assertIsNotNone(self.control.timer)
+        self.control.schedule()
+        self.assertIsNotNone(self.control.timer)
+        self.control.update(False)
+        self.assertEqual((self.control.policy.normal, self.control.io.read()), (40, 40))
         self.assertIsNone(self.control.timer)
 
     def test_logind_alone_invalidates_audition_without_switching_cpu_suspend(self):
@@ -769,7 +930,7 @@ finally:
         self.assertEqual(io.read(), 183)
         with patch.object(io, "read", side_effect=[183, OSError("readback")]):
             with self.assertRaises(OSError):
-                io.commit(255, 35)
+                io.commit(255, 35, 0)
         self.assertEqual(power.last_pwm, 183)
         power.fan_pwm.write_text("40")
         io.emergency()

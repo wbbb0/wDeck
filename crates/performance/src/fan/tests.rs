@@ -6,6 +6,7 @@ fn caps() -> Capabilities {
     let curve = Curve {
         points: [(43, 16), (65, 26), (77, 38), (92, 100)],
         stop: false,
+        boost: Boost::default(),
         h: 3,
         up: 1,
         down: 1,
@@ -14,6 +15,7 @@ fn caps() -> Capabilities {
     Capabilities {
         board: "ayn,odin3".into(),
         stop: false,
+        boost: false,
         min_pwm: 40,
         quantum: 8,
         max_restart: 51,
@@ -51,12 +53,82 @@ fn guard_interpolation_and_restart_constraints_are_exact() {
     c.stop = true;
     assert!(!caps.allows(p, &c));
     caps.stop = true;
+    c.boost.strength = 20;
+    assert!(!caps.allows(p, &c));
+    caps.boost = true;
+    for strength in 0..=u8::MAX {
+        c.boost.strength = strength;
+        assert_eq!(
+            caps.allows(p, &c),
+            (20..=100).contains(&strength) && strength % 5 == 0
+        );
+    }
+    c.boost.strength = 100;
     c.points[0].0 = 48;
     assert!(caps.allows(p, &c));
     c.h = 4;
     assert!(!caps.allows(p, &c));
     caps.guards[p].clear();
     assert!(!caps.valid());
+}
+
+#[test]
+fn negotiate_boost_only_on_hello_and_retry_an_explicit_legacy_rejection_once() {
+    for legacy in [true, false] {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let peer = thread::spawn(move || {
+            let mut reader = io::BufReader::new(server);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                json!({"op":"hello","v":1,"boost":true})
+            );
+            if legacy {
+                writeln!(
+                    reader.get_mut(),
+                    "{}",
+                    json!({"ok":false,"error":"invalid"})
+                )
+                .unwrap();
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                    json!({"op":"hello","v":1})
+                );
+            }
+            let c = caps();
+            let mut reply = json!({"ok":true,"v":1,"lease":1,
+                "caps":{"board":c.board,"stop":false,"min_pwm":40,"quantum":8,"max_restart":51,
+                "defaults":c.defaults,"guards":c.guards},
+                "status":{"profile":"balanced","reason":"automatic","epoch":1}});
+            if !legacy {
+                reply["caps"]["boost"] = true.into();
+            }
+            writeln!(reader.get_mut(), "{reply}").unwrap();
+        });
+        let state = exchange(
+            &mut client,
+            Request {
+                action: Action::Hello,
+                lease: 0,
+                ticket: 1,
+            },
+        )
+        .unwrap();
+        peer.join().unwrap();
+        let caps = state.caps.unwrap();
+        assert_eq!(caps.boost, !legacy);
+        let mut curve = caps.defaults[Profile::Eco];
+        assert!(curve.boost.is_default());
+        assert!(serde_json::to_value(curve).unwrap().get("boost").is_none());
+        curve.boost.enabled = false;
+        assert_eq!(
+            serde_json::to_value(curve).unwrap()["boost"],
+            json!({"enabled":false,"strength":50})
+        );
+    }
 }
 
 fn transact(request: Request, response: &[u8]) -> (Option<State>, serde_json::Value) {

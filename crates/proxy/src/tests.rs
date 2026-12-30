@@ -39,7 +39,7 @@ fn endpoint_requires_an_unambiguous_http_authority_and_explicit_port() {
 
 #[test]
 fn profile_identity_and_assignment_survive_reordering_and_rejection() -> io::Result<()> {
-    let mut s = Settings::default();
+    let mut s = Settings::legacy();
     let primary = s.put_profile(None, " Ｏffice ", "HTTP://Z.Example.:080")?;
     let other = s.put_profile(None, "旅行", "http://[::1]:1080")?;
     assert_eq!(s.profiles()[0].id, other);
@@ -61,9 +61,10 @@ fn profile_identity_and_assignment_survive_reordering_and_rejection() -> io::Res
         assert!(s.put_profile(None, name, url).is_err());
     }
     assert!(s.assign(Scope::Steam, Some("gone")).is_err());
-    assert!(s
-        .put_profile(Some("gone"), "test", "http://proxy:80")
-        .is_err());
+    assert!(
+        s.put_profile(Some("gone"), "test", "http://proxy:80")
+            .is_err()
+    );
     assert!(s.remove_profile(&primary).is_err());
     assert_eq!(s, before);
     assert_eq!(
@@ -89,10 +90,10 @@ fn profile_identity_and_assignment_survive_reordering_and_rejection() -> io::Res
 
 #[test]
 fn normalized_bypass_cannot_inject_or_shadow_entries() -> io::Result<()> {
-    let mut s = Settings::default();
+    let mut s = Settings::legacy();
     let host = s.put_bypass(None, " .EXAMPLE.org. ")?;
     assert_eq!(host, "example.org");
-    assert!(s.managed(Scope::Steam));
+    assert!(!s.managed(Scope::Steam));
     assert_eq!(s.put_bypass(None, "192.168.1.120/24")?, "192.168.1.0/24");
     assert_eq!(s.put_bypass(None, "2001:db8::1234/64")?, "2001:db8::/64");
     let before = s.clone();
@@ -136,7 +137,7 @@ fn normalized_bypass_cannot_inject_or_shadow_entries() -> io::Result<()> {
         1
     );
     s.put_bypass(None, "*")?;
-    for scope in SCOPES {
+    for scope in LEGACY_SCOPES {
         let route = s.route(scope)?;
         assert_eq!(route.no_proxy(), "*");
         assert!(route.bootstrap_proxy().is_none());
@@ -151,7 +152,7 @@ fn normalized_bypass_cannot_inject_or_shadow_entries() -> io::Result<()> {
 
 #[test]
 fn no_assignment_still_writes_both_bypass_variables() -> io::Result<()> {
-    let mut s = Settings::default();
+    let mut s = Settings::legacy();
     s.assign(Scope::System, None)?;
     assert!(s.managed(Scope::System) && s.managed(Scope::Steam));
     for item in rules::LOOPBACK {
@@ -178,7 +179,7 @@ fn no_assignment_still_writes_both_bypass_variables() -> io::Result<()> {
 
 #[test]
 fn list_limits_are_transactional() -> io::Result<()> {
-    let mut s = Settings::default();
+    let mut s = Settings::legacy();
     for i in 1..=MAX_PROFILES {
         s.put_profile(None, &format!("代理 {i}"), &format!("http://proxy:{i}"))?;
     }
@@ -196,7 +197,7 @@ fn list_limits_are_transactional() -> io::Result<()> {
 
 #[test]
 fn armada_has_its_own_v2_compatible_route_without_desktop_takeover() -> io::Result<()> {
-    let mut s = Settings::default();
+    let mut s = Settings::legacy();
     let legacy = serde_json::to_value(&s)?;
     assert!(legacy.get("armada_update_profile").is_none());
     let id = s.put_profile(None, "OS", "http://updates.example:7890")?;
@@ -217,6 +218,337 @@ fn armada_has_its_own_v2_compatible_route_without_desktop_takeover() -> io::Resu
     assert!(restored.route(Scope::Armada).is_err());
     assert!(restored.route(Scope::Steam)?.endpoint().is_none());
     restored.assign(Scope::Armada, None)?;
-    assert_eq!(restored, Settings::default());
+    assert_eq!(restored, Settings::legacy());
+    Ok(())
+}
+
+fn network_fixture(id: u128, kind: network::Kind, active: u8) -> network::Network {
+    network::Network {
+        kind,
+        uuid: Uuid::from_u128(id).to_string(),
+        name: "Same SSID".into(),
+        medium: "wifi".into(),
+        bus: "0123456789abcdef0123456789abcdef".into(),
+        owner: ":1.42".into(),
+        active: format!("/org/freedesktop/NetworkManager/ActiveConnection/{active}"),
+        path: format!("/org/freedesktop/NetworkManager/Settings/{active}"),
+        binding: String::new(),
+    }
+}
+
+fn resolved_url(
+    settings: &Settings,
+    scope: Scope,
+    network: &network::Primary,
+) -> io::Result<Option<String>> {
+    let PolicyRoute::Apply(route) = settings.resolve(scope, network)? else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    Ok(route.endpoint().map(|endpoint| endpoint.url().to_owned()))
+}
+
+#[test]
+fn network_resolution_uses_config_uuid_and_exact_active_identity() -> io::Result<()> {
+    use network::{Kind, Primary};
+
+    let first_url = "http://house.test:8010";
+    let second_url = "http://away.test:8011";
+    let mut settings = Settings {
+        temporary: Temporary::empty(),
+        ..Settings::default()
+    };
+    let first = settings.put_profile(None, "Home", first_url)?;
+    let second = settings.put_profile(None, "Away", second_url)?;
+    let home = network_fixture(1, Kind::Saved, 1);
+    let ethernet = network_fixture(2, Kind::Saved, 2);
+    let transient = network_fixture(3, Kind::Temporary, 3);
+    settings.select_network(&NetworkKey::from(&home), Some(&first))?;
+    settings.select_network(&NetworkKey::from(&ethernet), Some(&second))?;
+    settings.select_network(&NetworkKey::from(&transient), Some(&second))?;
+
+    assert_eq!(
+        resolved_url(&settings, Scope::Wdeck, &Primary::Unknown)?,
+        None
+    );
+    for scope in SCOPES {
+        settings.set_enabled(scope, true)?;
+    }
+    assert_eq!(
+        settings.resolve(Scope::System, &Primary::Unknown)?,
+        PolicyRoute::Inherit
+    );
+    settings.enable_integration();
+    for scope in SCOPES {
+        assert!(settings.needs_network(scope));
+        assert_eq!(
+            resolved_url(&settings, scope, &Primary::Known(home.clone()))?.as_deref(),
+            Some(first_url)
+        );
+        assert_eq!(
+            resolved_url(&settings, scope, &Primary::Known(ethernet.clone()))?.as_deref(),
+            Some(second_url)
+        );
+        assert_eq!(
+            resolved_url(&settings, scope, &Primary::Known(transient.clone()))?.as_deref(),
+            Some(second_url)
+        );
+        assert_eq!(
+            resolved_url(
+                &settings,
+                scope,
+                &Primary::Known(network_fixture(3, Kind::Temporary, 4))
+            )?,
+            None
+        );
+        assert_eq!(
+            resolved_url(
+                &settings,
+                scope,
+                &Primary::Known(network_fixture(4, Kind::Saved, 4))
+            )?,
+            None
+        );
+    }
+    assert_eq!(
+        settings
+            .resolve(Scope::Steam, &Primary::Offline)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotConnected,
+    );
+    assert_eq!(
+        settings
+            .resolve(Scope::Steam, &Primary::Unknown)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock,
+    );
+    let mut resumed = transient.clone();
+    resumed.owner = ":1.77".into();
+    assert_eq!(
+        resolved_url(&settings, Scope::Wdeck, &Primary::Known(resumed))?,
+        None
+    );
+    let mut roamed = home.clone();
+    roamed.active.push('9');
+    assert_eq!(
+        resolved_url(&settings, Scope::Wdeck, &Primary::Known(roamed))?.as_deref(),
+        Some(first_url)
+    );
+    settings.temporary = Temporary::Error;
+    assert!(
+        settings
+            .resolve(Scope::Wdeck, &Primary::Known(transient))
+            .is_err()
+    );
+    settings.replace_profile(&first, Some(&second)).unwrap_err();
+    Ok(())
+}
+
+#[test]
+fn migration_keeps_activation_explicit_and_does_not_bind_unselected_networks() -> io::Result<()> {
+    use network::{Kind, Primary};
+
+    let mut settings = Settings::legacy();
+    let home = settings.put_profile(None, "Home", "http://home.test:8080")?;
+    let work = settings.put_profile(None, "Work", "http://work.test:8080")?;
+    settings.assign(Scope::Wdeck, Some(&home))?;
+    settings.assign(Scope::Steam, Some(&work))?;
+    settings.armada_update_profile = Some(Uuid::new_v4().to_string());
+    let expected = settings.clone();
+    assert!(settings.migration_pending());
+    assert_eq!(
+        resolved_url(&settings, Scope::Wdeck, &Primary::Offline)?.as_deref(),
+        Some("http://home.test:8080")
+    );
+    let transient = network_fixture(4, Kind::Temporary, 1);
+    assert!(
+        settings
+            .migrate_to_network(Some((&NetworkKey::from(&transient), &home)))
+            .is_err()
+    );
+    assert!(settings.migrate_to_network(None).is_err());
+    assert_eq!(settings, expected);
+
+    let chosen = network_fixture(5, Kind::Saved, 1);
+    settings.migrate_to_network(Some((&NetworkKey::from(&chosen), &work)))?;
+    assert!(settings.is_per_network() && !settings.migration_pending());
+    assert_eq!(settings.profiles().len(), 2);
+    assert!(settings.managed(Scope::System));
+    assert!(!settings.enabled(Scope::System));
+    assert_eq!(
+        resolved_url(&settings, Scope::Steam, &Primary::Known(chosen))?.as_deref(),
+        Some("http://work.test:8080")
+    );
+    assert_eq!(
+        resolved_url(
+            &settings,
+            Scope::Wdeck,
+            &Primary::Known(network_fixture(6, Kind::Saved, 2))
+        )?,
+        None
+    );
+    assert!(settings.resolve(Scope::Armada, &Primary::Unknown).is_err());
+    settings.set_enabled(Scope::Armada, false)?;
+    assert_eq!(
+        resolved_url(&settings, Scope::Armada, &Primary::Unknown)?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_network_reference_stays_an_error_until_explicitly_unbound() -> io::Result<()> {
+    use network::{Kind, Primary};
+    let mut settings = Settings::default();
+    let id = settings.put_profile(None, "Home", "http://home.test:8080")?;
+    let network = network_fixture(8, Kind::Saved, 1);
+    let key = NetworkKey::from(&network);
+    settings.select_network(&key, Some(&id))?;
+    settings.set_enabled(Scope::Wdeck, true)?;
+    settings.profiles.clear();
+    settings.validate()?;
+    assert!(
+        settings
+            .resolve(Scope::Wdeck, &Primary::Known(network.clone()))
+            .is_err()
+    );
+    settings.select_network(&key, None)?;
+    assert_eq!(
+        resolved_url(&settings, Scope::Wdeck, &Primary::Known(network))?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn curl_uses_each_actual_proxy_and_does_not_fall_back_to_the_origin() -> io::Result<()> {
+    use network::{Kind, Primary};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        process::Command,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn serve_once(
+        listener: TcpListener,
+        marker: &'static str,
+    ) -> thread::JoinHandle<io::Result<String>> {
+        thread::spawn(move || {
+            listener.set_nonblocking(true)?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+                        socket.set_write_timeout(Some(Duration::from_secs(1)))?;
+                        let mut request = String::new();
+                        let mut reader = BufReader::new(&socket);
+                        reader.read_line(&mut request)?;
+                        for line in reader.lines() {
+                            if line?.is_empty() {
+                                break;
+                            }
+                        }
+                        write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{marker}",
+                            marker.len()
+                        )?;
+                        return Ok(request);
+                    }
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        })
+    }
+
+    let origin = TcpListener::bind("127.0.0.2:0")?;
+    let proxy_a = TcpListener::bind("127.0.0.1:0")?;
+    let proxy_b = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/probe", origin.local_addr()?);
+    let mut settings = Settings::default();
+    let first =
+        settings.put_profile(None, "Office", &format!("http://{}", proxy_a.local_addr()?))?;
+    let second =
+        settings.put_profile(None, "Mobile", &format!("http://{}", proxy_b.local_addr()?))?;
+    let office = network_fixture(61, Kind::Saved, 61);
+    let mobile = network_fixture(62, Kind::Saved, 62);
+    let direct = network_fixture(63, Kind::Saved, 63);
+    settings.set_enabled(Scope::Wdeck, true)?;
+    settings.select_network(&NetworkKey::from(&office), Some(&first))?;
+    settings.select_network(&NetworkKey::from(&mobile), Some(&second))?;
+    let request = |network| -> io::Result<std::process::Output> {
+        let PolicyRoute::Apply(route) = settings.resolve(Scope::Wdeck, &Primary::Known(network))?
+        else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let mut curl = Command::new("/usr/bin/curl");
+        curl.env_clear()
+            .args(["-q", "--silent", "--fail", "--max-time", "2", &url]);
+        route.apply(&mut curl);
+        curl.output()
+    };
+
+    let a = serve_once(proxy_a, "first proxy");
+    let b = serve_once(proxy_b, "second proxy");
+    assert_eq!(request(office.clone())?.stdout, b"first proxy");
+    assert_eq!(request(mobile)?.stdout, b"second proxy");
+    assert!(a.join().unwrap()?.starts_with(&format!("GET {url} ")));
+    assert!(b.join().unwrap()?.starts_with(&format!("GET {url} ")));
+
+    let fallback_probe = origin.try_clone()?;
+    let origin = serve_once(origin, "origin");
+    assert!(!request(office)?.status.success());
+    assert_eq!(request(direct)?.stdout, b"origin");
+    assert!(origin.join().unwrap()?.starts_with("GET /probe "));
+    fallback_probe.set_nonblocking(true)?;
+    assert_eq!(
+        fallback_probe.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[test]
+fn temporary_pruning_requires_proof_and_keeps_the_active_nonprimary_network() -> io::Result<()> {
+    use network::{Kind, Primary, Snapshot};
+    let mut settings = Settings {
+        temporary: Temporary::empty(),
+        ..Settings::default()
+    };
+    let id = settings.put_profile(None, "A", "http://proxy.test:80")?;
+    let first = network_fixture(70, Kind::Temporary, 1);
+    let second = network_fixture(71, Kind::Temporary, 2);
+    settings.select_network(&NetworkKey::from(&first), Some(&id))?;
+    settings.select_network(&NetworkKey::from(&second), Some(&id))?;
+    let mut facts = Snapshot {
+        primary: Primary::Known(network_fixture(72, Kind::Saved, 3)),
+        active: Vec::new(),
+        active_paths: None,
+        profile: None,
+        bus: first.bus.clone(),
+        owner: first.owner.clone(),
+    };
+    settings.prune_disconnected(&facts);
+    assert_eq!(settings.temporary_bindings().count(), 2);
+    // NM still owns this path, even though its configuration is currently invisible.
+    facts.active_paths = Some(vec![second.active.clone()]);
+    settings.prune_disconnected(&facts);
+    assert_eq!(settings.selected_network(&NetworkKey::from(&first)), None);
+    assert_eq!(
+        settings.selected_network(&NetworkKey::from(&second)),
+        Some(id.as_str())
+    );
+    facts.owner = ":1.99".into();
+    settings.prune_disconnected(&facts);
+    assert_eq!(settings.temporary_bindings().count(), 0);
     Ok(())
 }

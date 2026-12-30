@@ -1,7 +1,7 @@
 //! Generate literal, non-interpolated environment assignments. The only
 //! shell code below is static. No profile names or externally sourced commands.
-use super::{reject, CONFLICT, INVALID};
-use crate::{Route, PROXY_KEYS};
+use super::{CONFLICT, INVALID, reject};
+use crate::{PROXY_KEYS, Route};
 use std::{io, path::Path};
 
 pub(super) const LAUNCHER: &str = "/usr/libexec/armada/launch-steam";
@@ -77,6 +77,77 @@ pub(super) fn gamescope(wrapper: &str, steam: &Route) -> io::Result<String> {
     // An existing command-line wrapper might source this file on its own.
     text.push_str(&environment(steam, true)?);
     text.push_str("fi\nunset _wd_vendor _wd_wrapper\n");
+    Ok(text)
+}
+
+fn env_keys() -> impl Iterator<Item = &'static str> {
+    PROXY_KEYS.into_iter().chain(["no_proxy", "NO_PROXY"])
+}
+
+pub(super) fn login_environment(route: &Route) -> io::Result<String> {
+    // D-Bus activation only supports setting env values, including an empty value.
+    let endpoint = route.endpoint().map_or("", |endpoint| endpoint.url());
+    let mut body = String::new();
+    for key in env_keys() {
+        let value = if PROXY_KEYS.contains(&key) {
+            endpoint
+        } else {
+            route.no_proxy()
+        };
+        body.push_str(&format!("export {key}='{}'\n", literal(value)?));
+    }
+    Ok(body)
+}
+
+fn resolve(login: &str, config: &str, command: &str) -> String {
+    format!("XDG_CONFIG_HOME='{config}' /usr/bin/timeout 5s '{login}' --proxy-entry {command}")
+}
+
+pub(super) fn desktop_login(login: &str, config: &str) -> io::Result<String> {
+    let mut text = format!(
+        "if _wd_proxy=$({}); then\n  eval \"$_wd_proxy\"\nelse\n",
+        resolve(login, config, "login"),
+    );
+    text.push_str(&login_environment(&Route::Direct {
+        no_proxy: String::new(),
+    })?);
+    text.push_str("  printf '%s\\n' 'wDeck: network proxy was unavailable at login' >&2\nfi\nunset _wd_proxy\n");
+    // Plasma's hooks are sourced. Never block login if the session bus isn't ready.
+    text.push_str(&format!(
+        "if ! /usr/bin/timeout 3s /usr/bin/dbus-update-activation-environment --systemd {}; then\n  printf '%s\\n' 'wDeck: could not update the user-service proxy environment' >&2\nfi\n",
+        env_keys().collect::<Vec<_>>().join(" "),
+    ));
+    Ok(text)
+}
+
+pub(super) fn dynamic_launcher(login: &str, config: &str) -> String {
+    format!(
+        "if [ ! -x '{login}' ]; then\n  printf '%s\\n' 'wDeck: Steam proxy helper is missing, restore the managed proxy files or reinstall wDeck' >&2\n  exit 78\nfi\nexport XDG_CONFIG_HOME='{config}'\nexec '{login}' --proxy-entry steam \"$@\"\n",
+    )
+}
+
+pub(super) fn dynamic_gamescope(
+    wrapper: &str,
+    login: &str,
+    config: &str,
+    plasma_hook: &str,
+) -> io::Result<String> {
+    let mut text = format!(
+        "if [[ -r '{plasma_hook}' ]]; then\n  . '{plasma_hook}'\nfi\n_wd_vendor='{LAUNCHER}'\n_wd_wrapper='{wrapper}'\nif [[ \" ${{CLIENTCMD-}} \" == *\" $_wd_vendor \"* ]]; then\n  CLIENTCMD=\"${{CLIENTCMD/\"$_wd_vendor\"/\"$_wd_wrapper\"}}\"\nelif [[ -z ${{CLIENTCMD-}} ]]; then\n",
+    );
+    text.push_str(&format!(
+        "  if _wd_steam_proxy=$({}); then\n    eval \"$_wd_steam_proxy\"\n  else\n",
+        resolve(login, config, "steam-env"),
+    ));
+    text.push_str(&environment(
+        &Route::Direct {
+            no_proxy: String::new(),
+        },
+        true,
+    )?);
+    text.push_str(
+        "    printf '%s\\n' 'wDeck: Steam proxy could not be applied' >&2\n  fi\n  unset _wd_steam_proxy\nfi\nunset _wd_vendor _wd_wrapper\n",
+    );
     Ok(text)
 }
 

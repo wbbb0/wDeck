@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    os::unix::fs::{symlink, PermissionsExt},
+    os::unix::fs::{PermissionsExt, symlink},
     process::Command,
 };
 
@@ -16,7 +16,12 @@ impl Fixture {
         fs::create_dir(&home)?;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
         let vendor = tmp.path().join("steam.desktop");
-        fs::write(&vendor,format!("[Desktop Entry]\nType=Application\nName=Steam\nExec={LAUNCHER} --desktop %U\nActions=Friends;\n\n[Desktop Action Friends]\nName=Friends\nExec=steam steam://open/friends\n"))?;
+        fs::write(
+            &vendor,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Steam\nExec={LAUNCHER} --desktop %U\nActions=Friends;\n\n[Desktop Action Friends]\nName=Friends\nExec=steam steam://open/friends\n"
+            ),
+        )?;
         let paths = Paths {
             alias: None,
             config: home.join(".config"),
@@ -56,7 +61,7 @@ impl Fixture {
 }
 
 fn settings() -> io::Result<Settings> {
-    let mut s = Settings::default();
+    let mut s = Settings::legacy();
     let system = s.put_profile(None, "Office", "http://first.test:3128")?;
     let steam = s.put_profile(None, "Games", "http://[::1]:8181")?;
     s.assign(Scope::System, Some(&system))?;
@@ -117,12 +122,12 @@ fn ostree_links_are_accepted_only_for_read_only_vendor_files() -> io::Result<()>
 
 #[test]
 fn config_only_edits_have_no_external_side_effects() -> io::Result<()> {
-    let mut s = Settings::default();
+    let mut s = Settings::legacy();
     let id = s.put_profile(None, "Reserved", "http://example.test:3128")?;
     s.assign(Scope::Wdeck, Some(&id))?;
     let never = Path::new("relative/invalid");
     let mut commits = 0;
-    apply(never, None, &s, None, || {
+    apply(never, None, &s, None, None, || {
         commits += 1;
         Ok(())
     })?;
@@ -130,7 +135,7 @@ fn config_only_edits_have_no_external_side_effects() -> io::Result<()> {
     assert!(changed(None, &s)?);
     let mut revised = s.clone();
     revised.put_profile(Some(&id), "New name", "http://next.test:9000")?;
-    apply(never, Some(&s), &revised, None, || {
+    apply(never, Some(&s), &revised, None, None, || {
         commits += 1;
         Ok(())
     })?;
@@ -308,7 +313,7 @@ fn plasma_checks_all_literal_writes_without_running_scripts() -> io::Result<()> 
 #[test]
 fn empty_bypass_clears_inherited_values_even_in_shell_children() -> io::Result<()> {
     let f = Fixture::new()?;
-    let mut s = Settings::default();
+    let mut s = Settings::legacy();
     for rule in s.bypass().to_vec() {
         s.remove_bypass(&rule)?;
     }
@@ -344,7 +349,7 @@ fn reselect_after_interrupted_publication_repairs_only_stale_or_missing_files() 
     let original = fs::read(&wrapper)?;
     // Simulate termination after publishing a new wrapper and before
     // publishing proxy.json. Also recover an absent managed override.
-    let direct = Settings::default().route(Scope::Steam)?;
+    let direct = Settings::legacy().route(Scope::Steam)?;
     fs::write(&wrapper, seal(&launcher(&direct)?, true))?;
     fs::remove_file(&plasma)?;
     let mut retry = saved.clone();
@@ -378,9 +383,11 @@ fn interrupted_commit_rolls_back_all_overrides() -> io::Result<()> {
     let desktop = read(&p.home, &p.data.join(ENTRY))?;
     let edits = f.prepare(&s, false)?;
     let plan = edits.plan.clone();
-    assert!(edits
-        .install(&p.home, Some(&plan), || Err(io::Error::other("test")))
-        .is_err());
+    assert!(
+        edits
+            .install(&p.home, Some(&plan), || Err(io::Error::other("test")))
+            .is_err()
+    );
     assert_eq!(before, read(&p.home, &p.config.join(SESSION))?);
     assert_eq!(desktop, read(&p.home, &p.data.join(ENTRY))?);
     for file in [
@@ -426,5 +433,183 @@ fn unsupported_hooks_symlinks_and_edited_overrides_are_never_taken_over() -> io:
     let error = f.prepare(&s, true).err().unwrap();
     assert_eq!(message(&error), Some(MODIFIED));
     assert_eq!(fs::read_to_string(&file)?, altered);
+    Ok(())
+}
+
+#[test]
+fn migration_replaces_static_hooks_and_recovers_the_original_set() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let mut old = settings()?;
+    fixture.install(&old)?;
+    let old_contents = fs::read(fixture.paths.config.join(ENV))?;
+    let chosen = crate::NetworkKey::Saved("30bf198a-6cc0-4703-89eb-9e261bfb87d0".into());
+    let id = old.selected(Scope::System).unwrap().to_owned();
+    old.migrate_to_network(Some((&chosen, &id)))?;
+    let migration = fixture.prepare(&old, true)?;
+    assert_eq!(migration.changes.len(), 5);
+    let archive = recovery::entries(&fixture.paths, &migration.changes)?;
+    migration.install(&fixture.paths.home, None, || Ok(()))?;
+
+    let static_env = fs::read_to_string(fixture.paths.config.join(ENV))?;
+    assert!(!static_env.contains("first.test"));
+    assert!(static_env.contains("HTTP_PROXY=''"));
+    assert!(static_env.contains("# wDeck managed proxy v2 "));
+    let login = fs::read_to_string(fixture.paths.config.join(PLASMA))?;
+    assert!(login.contains("--proxy-entry login"));
+    assert!(login.contains("dbus-update-activation-environment --systemd http_proxy HTTP_PROXY"));
+    assert!(!login.contains("--all"));
+    let installed = fixture.paths.data.join(WRAPPER);
+    assert!(fs::read_to_string(&installed)?.contains("--proxy-entry steam \"$@\""));
+    assert!(
+        fs::read_to_string(fixture.paths.data.join(ENTRY))?
+            .contains("--desktop steam://open/friends")
+    );
+    for path in [
+        fixture.paths.config.join(PLASMA),
+        fixture.paths.config.join(SESSION),
+        installed,
+    ] {
+        assert!(
+            Command::new("/usr/bin/bash")
+                .arg("-n")
+                .arg(path)
+                .status()?
+                .success()
+        );
+    }
+
+    let (changes, _) = recovery::restore_hooks(&fixture.paths, &archive, None)?;
+    assert_eq!(changes.len(), 5);
+    let rollback = fixture.paths.config.join("wdeck/proxy-backups");
+    files::transaction(&fixture.paths.home, &rollback, changes, || Ok(()))?;
+    assert_eq!(fs::read(fixture.paths.config.join(ENV))?, old_contents);
+    Ok(())
+}
+
+#[test]
+fn steam_launch_uses_fixed_environment_and_preserves_desktop_argument_order() -> io::Result<()> {
+    use std::ffi::OsString;
+    let route = crate::Route::Http {
+        endpoint: "http://proxy.test:3128".parse().unwrap(),
+        no_proxy: "localhost".into(),
+    };
+    let mut desktop = Command::new(LAUNCHER);
+    entry::steam_command(
+        &mut desktop,
+        &route,
+        ["--desktop", "steam://rungameid/1"]
+            .map(OsString::from)
+            .into_iter(),
+    )?;
+    assert_eq!(
+        desktop.get_args().collect::<Vec<_>>(),
+        [
+            "--desktop",
+            "-bootstrapperproxy",
+            "proxy.test:3128",
+            "steam://rungameid/1"
+        ],
+    );
+    let mut game = Command::new(LAUNCHER);
+    entry::steam_command(
+        &mut game,
+        &route,
+        ["-gamepadui"].map(OsString::from).into_iter(),
+    )?;
+    assert_eq!(
+        game.get_args().collect::<Vec<_>>(),
+        ["-gamepadui", "-bootstrapperproxy", "proxy.test:3128"]
+    );
+    let bypass = crate::Route::Http {
+        endpoint: route.endpoint().unwrap().clone(),
+        no_proxy: ".steamstatic.com".into(),
+    };
+    let mut bypassed = Command::new(LAUNCHER);
+    entry::steam_command(
+        &mut bypassed,
+        &bypass,
+        ["--desktop"].map(OsString::from).into_iter(),
+    )?;
+    assert_eq!(bypassed.get_args().collect::<Vec<_>>(), ["--desktop"]);
+    Ok(())
+}
+
+#[test]
+fn restoring_absent_hooks_rolls_back_if_config_publication_fails() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let mut settings = settings()?;
+    let target = crate::NetworkKey::Saved("9c4af1a8-06ea-41a9-8c3b-559e088dd328".into());
+    let id = settings.selected(Scope::System).unwrap().to_owned();
+    settings.migrate_to_network(Some((&target, &id)))?;
+    let edits = fixture.prepare(&settings, true)?;
+    let archive = recovery::entries(&fixture.paths, &edits.changes)?;
+    edits.install(&fixture.paths.home, None, || Ok(()))?;
+    let wrapper = fixture.paths.data.join(WRAPPER);
+    let initial = fs::read(&wrapper)?;
+
+    let restore_once = |success| {
+        let (changes, _) = recovery::restore_hooks(&fixture.paths, &archive, None)?;
+        let backups = fixture.paths.config.join("wdeck/proxy-backups");
+        files::transaction(&fixture.paths.home, &backups, changes, || {
+            if success {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        })
+    };
+    assert_eq!(
+        restore_once(false).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(fs::read(&wrapper)?, initial);
+    restore_once(true)?;
+    assert!(!wrapper.exists());
+    assert!(!fixture.paths.config.join(ENV).exists());
+    Ok(())
+}
+
+#[test]
+fn missing_helper_clears_the_empty_client_branch_and_refuses_stale_steam_route() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let home = absolute(&fixture.paths.home)?;
+    let login = format!("{home}/missing-session");
+    let wrapper = format!("{home}/wrapper");
+    let plasma_hook = format!("{home}/missing-plasma.sh");
+    let gamescope = dynamic_gamescope(&wrapper, &login, home, &plasma_hook)?;
+    let command = format!(
+        "{gamescope}\nif /usr/bin/printenv http_proxy; then exit 31; else printf absent; fi"
+    );
+    let cleared = Command::new("/usr/bin/bash")
+        .env_clear()
+        .env("http_proxy", "http://old.test:80")
+        .args(["-eu", "-c", &command])
+        .output()?;
+    assert!(cleared.status.success());
+    assert_eq!(cleared.stdout, b"absent");
+    assert!(String::from_utf8_lossy(&cleared.stderr).contains("Steam proxy could not be applied"));
+
+    let replaced = format!("{gamescope}\nprintf '%s' \"$CLIENTCMD\"");
+    let output = Command::new("/usr/bin/bash")
+        .env_clear()
+        .env(
+            "CLIENTCMD",
+            format!("switcherooctl launch {LAUNCHER} -gamepadui"),
+        )
+        .args(["-eu", "-c", &replaced])
+        .output()?;
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("switcherooctl launch {wrapper} -gamepadui")
+    );
+
+    let startup = Command::new("/usr/bin/bash")
+        .env_clear()
+        .env("http_proxy", "http://old.test:80")
+        .args(["-eu", "-c", &dynamic_launcher(&login, home)])
+        .output()?;
+    assert_eq!(startup.status.code(), Some(78));
+    assert!(String::from_utf8_lossy(&startup.stderr).contains("Steam proxy helper is missing"));
     Ok(())
 }

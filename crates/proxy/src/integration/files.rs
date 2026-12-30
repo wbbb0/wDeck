@@ -1,6 +1,6 @@
 //! Restrict writes to the current user's private tree and pin each parent
 //! directory. Never follow links or replace an unobserved file in place.
-use super::{reject, CONFLICT, RECOVERY, STALE, UNSAFE};
+use super::{CONFLICT, RECOVERY, STALE, UNSAFE, reject};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CString, OsStr},
@@ -15,6 +15,7 @@ use std::{
 };
 
 const MAX_BYTES: u64 = 256 * 1024;
+const MAX_BACKUPS: usize = 32;
 pub(super) fn owner() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
@@ -154,7 +155,7 @@ pub(super) fn read(home: &Path, path: &Path) -> io::Result<Option<Snapshot>> {
 pub(super) struct Change {
     pub(super) path: PathBuf,
     pub(super) original: Option<Snapshot>,
-    pub(super) contents: Vec<u8>,
+    pub(super) contents: Option<Vec<u8>>,
     pub(super) mode: u32,
     pub(super) backup: Option<&'static str>,
 }
@@ -189,24 +190,28 @@ struct Written {
     path: PathBuf,
     temp: PathBuf,
     before: Option<Snapshot>,
-    after: Snapshot,
+    after: Option<Snapshot>,
 }
 impl Written {
     fn matches(&self) -> io::Result<bool> {
-        Ok(
-            Snapshot::take(&self.path, owner())?.as_ref() == Some(&self.after)
-                && Snapshot::take(&self.temp, owner())? == self.before,
-        )
+        Ok(Snapshot::take(&self.path, owner())? == self.after
+            && Snapshot::take(&self.temp, owner())? == self.before)
     }
     fn undo(self) -> io::Result<()> {
         if !self.matches()? {
             return Err(reject(RECOVERY));
         }
-        swap(&self.path, &self.temp, self.before.is_some())?;
-        if Snapshot::take(&self.temp, owner())?.as_ref() != Some(&self.after) {
+        if self.before.is_some() {
+            swap(&self.temp, &self.path, self.after.is_some())?;
+        } else {
+            swap(&self.path, &self.temp, false)?;
+        }
+        if Snapshot::take(&self.temp, owner())? != self.after {
             return Err(reject(RECOVERY));
         }
-        fs::remove_file(self.temp)?;
+        if self.after.is_some() {
+            fs::remove_file(self.temp)?;
+        }
         self.dir.sync()
     }
     fn finish(self) {
@@ -224,27 +229,41 @@ fn stage(home: &Path, change: Change, log: &mut Vec<Written>) -> io::Result<()> 
     let name = change.path.file_name().ok_or_else(|| reject(UNSAFE))?;
     let dir = Folder::at(home, parent, true)?.ok_or_else(|| reject(UNSAFE))?;
     let path = dir.path().join(name);
+    if Snapshot::take(&path, owner())? != change.original {
+        return Err(reject(STALE));
+    }
     let mut temp = tempfile::Builder::new()
         .prefix(".wd-proxy-")
         .tempfile_in(dir.path())?;
-    temp.write_all(&change.contents)?;
-    temp.as_file()
-        .set_permissions(fs::Permissions::from_mode(change.mode))?;
-    temp.as_file().sync_all()?;
-    let after = Snapshot::take(temp.path(), owner())?.ok_or_else(|| reject(STALE))?;
-    if after.bytes != change.contents
-        || after.mode != change.mode
-        || Snapshot::take(&path, owner())? != change.original
-    {
-        return Err(reject(STALE));
-    }
-    let (_, temp) = temp.keep()?;
-    if let Err(e) = swap(&temp, &path, change.original.is_some()) {
-        if Snapshot::take(&temp, owner())?.as_ref() == Some(&after) {
-            let _ = fs::remove_file(temp);
+    let (temp, after) = if let Some(contents) = change.contents {
+        temp.write_all(&contents)?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(change.mode))?;
+        temp.as_file().sync_all()?;
+        let after = Snapshot::take(temp.path(), owner())?.ok_or_else(|| reject(STALE))?;
+        if after.bytes != contents
+            || after.mode != change.mode
+            || Snapshot::take(&path, owner())? != change.original
+        {
+            return Err(reject(STALE));
         }
-        return Err(e);
-    }
+        let (_, temp) = temp.keep()?;
+        if let Err(e) = swap(&temp, &path, change.original.is_some()) {
+            if Snapshot::take(&temp, owner())?.as_ref() == Some(&after) {
+                let _ = fs::remove_file(temp);
+            }
+            return Err(e);
+        }
+        (temp, Some(after))
+    } else {
+        let name = temp.path().to_path_buf();
+        temp.close()?;
+        if Snapshot::take(&path, owner())? != change.original {
+            return Err(reject(STALE));
+        }
+        swap(&path, &name, false)?;
+        (name, None)
+    };
     let entry = Written {
         dir,
         path,
@@ -254,7 +273,7 @@ fn stage(home: &Path, change: Change, log: &mut Vec<Written>) -> io::Result<()> 
     };
     log.push(entry);
     let last = log.last().unwrap();
-    if !last.matches()? || read(home, &change.path)?.as_ref() != Some(&last.after) {
+    if !last.matches()? || read(home, &change.path)? != last.after {
         return Err(reject(STALE));
     }
     last.dir.sync()
@@ -273,6 +292,9 @@ pub(super) fn transaction(
             if let Some((name, source)) = change.backup.zip(change.original.as_ref()) {
                 if dir.is_none() {
                     let parent = Folder::at(home, backup, true)?.ok_or_else(|| reject(UNSAFE))?;
+                    if fs::read_dir(parent.path())?.take(MAX_BACKUPS).count() >= MAX_BACKUPS {
+                        return Err(reject("代理启动文件备份已满，请移出旧备份后重试"));
+                    }
                     let d = tempfile::Builder::new()
                         .prefix("before-")
                         .permissions(fs::Permissions::from_mode(0o700))

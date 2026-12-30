@@ -1,13 +1,16 @@
 //! User-scoped launch hooks. Saving profile names or wDeck-only preferences
 //! never takes ownership of system or Steam configuration. Inspection and
 //! commit independently build the same bounded snapshot, without sourcing it.
+mod entry;
 mod files;
+pub(crate) mod recovery;
 mod templates;
+pub use entry::proxy_entry;
 #[cfg(test)]
 mod tests;
 
-use crate::{settings_path, Scope, Settings};
-use files::{read, Change, Folder, Snapshot};
+use crate::{Scope, Settings, settings_path};
+use files::{Change, Folder, Snapshot, read};
 use sha2::{Digest, Sha256};
 use std::{
     env, fmt, fs, io,
@@ -23,7 +26,9 @@ const MODIFIED: &str = "代理启动文件已被外部修改，请先检查原�
 const APPROVE: &str = "需要先确认接管已有代理配置";
 const STALE: &str = "代理设置或启动文件已变化，请重新核对";
 const RECOVERY: &str = "启动文件在保存期间发生变化，请核对代理设置和备份";
-const MARK: &str = "# wDeck managed proxy v1 ";
+const MARK: &str = "# wDeck managed proxy ";
+const TEMPLATE_STATIC: &str = "v1 ";
+const TEMPLATE_DYNAMIC: &str = "v2 ";
 const BASH: &str = "#!/usr/bin/bash\n";
 
 #[derive(Debug)]
@@ -168,6 +173,12 @@ fn changed(old: Option<&Settings>, new: &Settings) -> io::Result<bool> {
     let Some(old) = old else {
         return Ok(true);
     };
+    if old.is_per_network() != new.is_per_network() {
+        return Ok(true);
+    }
+    if new.is_per_network() {
+        return Ok(old == new);
+    }
     // Re-selecting the current settings repairs missing or partially updated
     // hooks after an interruption before proxy.json was published. A genuine
     // edit confined to profile labels or wDeck still skips the integration.
@@ -186,11 +197,15 @@ pub fn inspect(settings: &Settings) -> io::Result<Plan> {
         return Ok(Plan::default());
     }
     let before = Settings::load()?;
-    if !changed(Some(&before), settings)? {
+    let mut settings = settings.clone();
+    if !settings.is_per_network() && !settings.migration_pending() && !before.migration_pending() {
+        settings.migrate_to_network(None)?;
+    }
+    if !changed(Some(&before), &settings)? {
         return Ok(Plan::default());
     }
     let paths = Paths::current(&settings_path()?)?;
-    Ok(prepare(&paths, settings, before.managed(Scope::System))?.plan)
+    Ok(prepare(&paths, &settings, before.managed(Scope::System))?.plan)
 }
 
 pub(crate) fn apply(
@@ -198,37 +213,56 @@ pub(crate) fn apply(
     old: Option<&Settings>,
     new: &Settings,
     approval: Option<&Plan>,
+    legacy: Option<&[u8]>,
     commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     if !external_hooks_supported() || !changed(old, new)? {
+        if let Some(legacy) = legacy {
+            recovery::capture(path, legacy, &[])?;
+        }
         return commit();
     }
     let paths = Paths::current(path)?;
     let edits = prepare(&paths, new, old.is_some_and(|s| s.managed(Scope::System)))?;
-    edits.install(&paths.home, approval, commit)
+    edits.check(approval)?;
+    if let Some(legacy) = legacy {
+        recovery::capture(path, legacy, &recovery::entries(&paths, &edits.changes)?)?;
+    }
+    files::transaction(&paths.home, &edits.backup, edits.changes, commit)
 }
 
 impl Edits {
-    fn install(
-        self,
-        home: &Path,
-        approval: Option<&Plan>,
-        commit: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
+    fn check(&self, approval: Option<&Plan>) -> io::Result<()> {
         if approval.is_some_and(|given| given != &self.plan) {
             return Err(reject(STALE));
         }
         if !self.plan.conflicts.is_empty() && approval.is_none() {
             return Err(reject(APPROVE));
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn install(
+        self,
+        home: &Path,
+        approval: Option<&Plan>,
+        commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.check(approval)?;
         files::transaction(home, &self.backup, self.changes, commit)
     }
 }
 
+#[cfg(test)]
 fn seal(body: &str, script: bool) -> Vec<u8> {
+    seal_version(body, script, TEMPLATE_STATIC)
+}
+
+fn seal_version(body: &str, script: bool, version: &str) -> Vec<u8> {
     let hash = Sha256::digest(body.as_bytes());
     let header = if script { BASH } else { "" };
-    format!("{header}{MARK}{hash:x}\n{body}").into_bytes()
+    format!("{header}{MARK}{version}{hash:x}\n{body}").into_bytes()
 }
 
 fn owned(file: &Snapshot, script: bool) -> io::Result<bool> {
@@ -243,8 +277,12 @@ fn owned(file: &Snapshot, script: bool) -> io::Result<bool> {
         }
         return Ok(false);
     };
-    let (_, body) = text.split_once('\n').ok_or_else(|| reject(MODIFIED))?;
-    if seal(body, script) != file.bytes {
+    let (marker, body) = text.split_once('\n').ok_or_else(|| reject(MODIFIED))?;
+    let version = [TEMPLATE_STATIC, TEMPLATE_DYNAMIC]
+        .into_iter()
+        .find(|version| marker.starts_with(version))
+        .ok_or_else(|| reject(MODIFIED))?;
+    if seal_version(body, script, version) != file.bytes {
         return Err(reject(MODIFIED));
     }
     Ok(true)
@@ -254,6 +292,7 @@ struct Builder<'a> {
     paths: &'a Paths,
     edits: Edits,
     hash: Sha256,
+    version: &'static str,
 }
 impl Builder<'_> {
     fn observe(&mut self, path: &Path, previous: Option<&Snapshot>) {
@@ -327,7 +366,7 @@ impl Builder<'_> {
     ) -> io::Result<()> {
         let prior = read(&self.paths.home, &path)?;
         self.observe(&path, prior.as_ref());
-        let contents = seal(&body, script);
+        let contents = seal_version(&body, script, self.version);
         self.hash.update(Sha256::digest(&contents));
         let mode = if script { 0o700 } else { 0o600 };
         let mut backup = None;
@@ -357,7 +396,7 @@ impl Builder<'_> {
         self.edits.changes.push(Change {
             path,
             original: prior,
-            contents,
+            contents: Some(contents),
             mode,
             backup,
         });
@@ -368,7 +407,6 @@ impl Builder<'_> {
         let paths = self.paths;
         let wrapper_path = paths.data.join(WRAPPER);
         let wrapper = absolute(&wrapper_path)?;
-        let route = settings.route(Scope::Steam)?;
         let home = absolute(&paths.home)?;
         let alias = paths.alias.as_deref().map(absolute).transpose()?;
         let system_file = Snapshot::vendor(vendor, uid)?.ok_or_else(|| reject(CONFLICT))?;
@@ -396,10 +434,27 @@ impl Builder<'_> {
         } else {
             desktop(system_file.text()?, wrapper, home, alias)?
         };
-        self.add(wrapper_path.clone(), launcher(&route)?, true, None)?;
+        let (launch, session) = if settings.is_per_network() {
+            let config = absolute(&paths.config)?;
+            let executable = proxy_executable(paths);
+            let login = absolute(&executable)?;
+            (
+                dynamic_launcher(login, config),
+                dynamic_gamescope(
+                    wrapper,
+                    login,
+                    config,
+                    absolute(&paths.config.join(PLASMA))?,
+                )?,
+            )
+        } else {
+            let route = settings.route(Scope::Steam)?;
+            (launcher(&route)?, gamescope(wrapper, &route)?)
+        };
+        self.add(wrapper_path.clone(), launch, true, None)?;
         self.add(
             paths.config.join(SESSION),
-            gamescope(wrapper, &route)?,
+            session,
             false,
             Some(("steam", "原版游戏模式已有 Steam 代理，将备份并接管")),
         )?;
@@ -416,17 +471,28 @@ impl Builder<'_> {
     }
 }
 
+fn proxy_executable(paths: &Paths) -> PathBuf {
+    // The install and activation tools use this path independently of XDG_DATA_HOME.
+    paths
+        .home
+        .join(".local/share/wdeck/current/bin/wdeck-session")
+}
+
 fn prepare(paths: &Paths, settings: &Settings, managed: bool) -> io::Result<Edits> {
     let mut builder = Builder {
         paths,
         hash: Sha256::new(),
+        version: if settings.is_per_network() {
+            TEMPLATE_DYNAMIC
+        } else {
+            TEMPLATE_STATIC
+        },
         edits: Edits {
             plan: Plan::default(),
             changes: Vec::new(),
             backup: paths.config.join("wdeck/proxy-backups"),
         },
     };
-    let system = settings.route(Scope::System)?;
     let env = paths.config.join(ENV);
     let kde = paths.config.join(PLASMA);
     builder.inspect_env(&env, !managed)?;
@@ -436,8 +502,21 @@ fn prepare(paths: &Paths, settings: &Settings, managed: bool) -> io::Result<Edit
     if let Some((vendor, uid)) = &paths.vendor {
         builder.steam(settings, vendor, *uid)?;
     }
-    builder.add(kde, environment(&system, true)?, false, None)?;
-    builder.add(env, environment(&system, false)?, false, None)?;
+    let (login, static_env) = if settings.is_per_network() {
+        let executable = proxy_executable(paths);
+        let direct = crate::Route::Direct {
+            no_proxy: String::new(),
+        };
+        (
+            desktop_login(absolute(&executable)?, absolute(&paths.config)?)?,
+            environment(&direct, false)?,
+        )
+    } else {
+        let system = settings.route(Scope::System)?;
+        (environment(&system, true)?, environment(&system, false)?)
+    };
+    builder.add(kde, login, false, None)?;
+    builder.add(env, static_env, false, None)?;
     builder.edits.plan.digest = builder.hash.finalize().into();
     Ok(builder.edits)
 }

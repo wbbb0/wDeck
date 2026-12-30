@@ -1,10 +1,15 @@
-use super::{integration, invalid, Scope, Settings};
+use super::{
+    Scope, Settings, integration, invalid,
+    policy::{Temporary, migration_required},
+    runtime::Runtime,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -59,7 +64,7 @@ struct Legacy {
 }
 
 fn migrate(old: Legacy) -> io::Result<Settings> {
-    if ["profiles", "bypass", "assignments", "managed"]
+    if ["profiles", "bypass", "assignments", "managed", "policy"]
         .iter()
         .any(|key| old.extra.contains_key(*key))
     {
@@ -67,7 +72,7 @@ fn migrate(old: Legacy) -> io::Result<Settings> {
     }
     let mut new = Settings {
         extra: old.extra,
-        ..Default::default()
+        ..Settings::legacy()
     };
     // Only migrate explicitly stored addresses, including dormant ones.
     // A process environment is not a durable source of user-defined profiles.
@@ -104,7 +109,7 @@ fn migrate(old: Legacy) -> io::Result<Settings> {
     Ok(new)
 }
 
-fn decode(bytes: &[u8]) -> io::Result<Settings> {
+pub(crate) fn decode(bytes: &[u8]) -> io::Result<Settings> {
     let malformed = || invalid("无法读取代理配置，请检查文件内容");
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| malformed())?;
     let mut settings = if value.get("proxy_schema").is_some() {
@@ -142,17 +147,31 @@ fn open(path: &Path, lock: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    read_bounded(path, LIMIT, false)
+}
+
+pub(crate) fn read_private(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    read_bounded(path, limit, true)
+}
+
+fn read_bounded(path: &Path, limit: u64, private: bool) -> io::Result<Option<Vec<u8>>> {
     let file = match open(path, false) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(invalid("无法打开代理配置文件")),
     };
+    if private {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.mode() & 0o7777 != 0o600 {
+            return Err(invalid("代理记录权限不安全"));
+        }
+    }
     let mut data = Vec::new();
-    file.take(LIMIT + 1)
+    file.take(limit + 1)
         .read_to_end(&mut data)
         .map_err(|_| invalid("无法读取代理配置文件"))?;
-    if data.len() as u64 > LIMIT {
+    if data.len() as u64 > limit {
         return Err(invalid("代理配置文件过大"));
     }
     Ok(Some(data))
@@ -165,84 +184,219 @@ fn changed() -> io::Error {
     )
 }
 
+fn decoded(before: Option<&[u8]>) -> io::Result<Settings> {
+    Ok(before.map(decode).transpose()?.unwrap_or_default())
+}
+
+fn encode(settings: &Settings) -> io::Result<Vec<u8>> {
+    let invalid_json = |_| invalid("无法生成代理配置");
+    let mut bytes = serde_json::to_vec_pretty(settings).map_err(invalid_json)?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > LIMIT {
+        bytes = serde_json::to_vec(settings).map_err(invalid_json)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(invalid("代理配置过大"));
+        }
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| invalid("找不到代理配置目录"))?;
+    let mut temp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|_| invalid("无法创建代理临时文件"))?;
+    temp.write_all(bytes)
+        .and_then(|_| {
+            temp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+        })
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|_| invalid("无法写入代理配置"))?;
+    if replace {
+        temp.persist(path)
+            .map_err(|_| invalid("无法替换代理配置文件"))?;
+    } else {
+        temp.persist_noclobber(path).map_err(|_| changed())?;
+    }
+    // Do not report an uncommitted transaction after the atomic rename.
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+pub(crate) struct ConfigLock(File);
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        // A concurrently forked worker can hold the description until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lock_settings(path: &Path) -> io::Result<ConfigLock> {
+    let parent = path.parent().ok_or_else(|| invalid("找不到代理配置目录"))?;
+    fs::create_dir_all(parent).map_err(|_| invalid("无法创建代理配置目录"))?;
+    if !parent.symlink_metadata()?.is_dir() {
+        return Err(invalid("代理目录不能是链接"));
+    }
+    let lock =
+        open(&parent.join("proxy.json.lock"), true).map_err(|_| invalid("无法锁定代理配置"))?;
+    lock.try_lock()
+        .map_err(|_| invalid("代理配置正在保存，请稍后重试"))?;
+    Ok(ConfigLock(lock))
+}
+
+fn temporary(runtime: Option<&Runtime>, bytes: Option<&[u8]>) -> (Temporary, bool) {
+    let Some(runtime) = runtime else {
+        return (Temporary::Disabled, false);
+    };
+    runtime.load(bytes).unwrap_or((Temporary::Error, false))
+}
+
 impl Settings {
     pub fn load() -> io::Result<Self> {
-        Ok(read(&settings_path()?)?
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .unwrap_or_default())
+        let path = settings_path()?;
+        let runtime = Runtime::current(&path).ok();
+        for _ in 0..3 {
+            let bytes = read(&path)?;
+            let mut settings = decoded(bytes.as_deref())?;
+            settings.temporary = temporary(runtime.as_ref(), bytes.as_deref()).0;
+            if runtime.is_none() || read(&path)? == bytes {
+                return Ok(settings);
+            }
+        }
+        Err(changed())
     }
+
     pub fn save(&self) -> io::Result<()> {
         self.save_with_approval(None)
     }
+
     pub fn save_if_unchanged(&self, expected: &Self) -> io::Result<()> {
         self.save_checked(expected, None)
     }
+
     pub fn save_with_approval(&self, approval: Option<&integration::Plan>) -> io::Result<()> {
-        self.store(&settings_path()?, None, approval)
+        let path = settings_path()?;
+        self.store(&path, None, approval, || Ok(()))
     }
+
     pub fn save_checked(
         &self,
         expected: &Self,
         approval: Option<&integration::Plan>,
     ) -> io::Result<()> {
-        self.store(&settings_path()?, Some(expected), approval)
+        self.save_checked_when(expected, approval, || Ok(()))
     }
+
+    pub fn save_checked_when(
+        &self,
+        expected: &Self,
+        approval: Option<&integration::Plan>,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.store(&settings_path()?, Some(expected), approval, check)
+    }
+
     fn store(
         &self,
         path: &Path,
         expected: Option<&Self>,
         approval: Option<&integration::Plan>,
+        check: impl Fn() -> io::Result<()>,
     ) -> io::Result<()> {
-        self.validate()?;
-        let mut bytes = serde_json::to_vec_pretty(self).map_err(|_| invalid("无法生成代理配置"))?;
-        bytes.push(b'\n');
-        if bytes.len() as u64 > LIMIT {
-            bytes = serde_json::to_vec(self).map_err(|_| invalid("无法生成代理配置"))?;
-            if bytes.len() as u64 > LIMIT {
-                return Err(invalid("代理配置过大"));
-            }
-        }
-        let parent = path.parent().ok_or_else(|| invalid("找不到代理配置目录"))?;
-        fs::create_dir_all(parent).map_err(|_| invalid("无法创建代理配置目录"))?;
-        if !parent.symlink_metadata()?.is_dir() {
-            return Err(invalid("代理目录不能是链接"));
-        }
-        let lock =
-            open(&parent.join("proxy.json.lock"), true).map_err(|_| invalid("无法锁定代理配置"))?;
-        lock.try_lock()
-            .map_err(|_| invalid("代理配置正在保存，请稍后重试"))?;
+        let _lock = lock_settings(path)?;
+        let runtime = Runtime::current(path).ok();
+        self.store_locked(path, runtime.as_ref(), expected, approval, check)
+    }
+
+    fn store_locked(
+        &self,
+        path: &Path,
+        runtime: Option<&Runtime>,
+        expected: Option<&Self>,
+        approval: Option<&integration::Plan>,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
         let before = read(path)?;
-        let old = before.as_deref().map(decode).transpose()?;
-        if old.as_ref().is_some_and(|s| s.managed) && !self.managed {
-            return Err(invalid("请在代理设置中解除分配后保存"));
-        }
-        if expected.is_some_and(|v| v != old.as_ref().unwrap_or(&Self::default())) {
+        let mut old = decoded(before.as_deref())?;
+        let (bindings, pending) = temporary(runtime, before.as_deref());
+        old.temporary = bindings;
+        if expected.is_some_and(|v| v != &old) {
             return Err(changed());
         }
-        let mut temp =
-            tempfile::NamedTempFile::new_in(parent).map_err(|_| invalid("无法创建代理临时文件"))?;
-        temp.write_all(&bytes)
-            .and_then(|_| temp.as_file().sync_all())
-            .map_err(|_| invalid("无法写入代理配置"))?;
-        integration::apply(path, old.as_ref(), self, approval, || {
-            if read(path)? != before {
-                return Err(changed());
+        let mut next = self.clone();
+        if !next.is_per_network() && !next.migration_pending() && !old.migration_pending() {
+            next.migrate_to_network(None)?;
+        }
+        if old.managed(Scope::System) && !next.managed(Scope::System) {
+            return Err(invalid("请在代理设置中解除分配后保存"));
+        }
+        if before.is_some() && old.is_per_network() && !next.is_per_network() {
+            return Err(migration_required());
+        }
+        if expected.is_none() && matches!(next.temporary, Temporary::Disabled) {
+            next.temporary = old.temporary.clone();
+        }
+
+        next.validate()?;
+        let temp_changed = next.temporary != old.temporary;
+        let persistent_changed = before.is_none()
+            || next.proxy_schema != old.proxy_schema
+            || encode(&next)? != encode(&old)?;
+        if persistent_changed {
+            if let Some(policy) = next.policy.as_mut() {
+                policy.revision = Some(Uuid::new_v4());
             }
-            if before.is_some() {
-                temp.persist(path)
-                    .map_err(|_| invalid("无法替换代理配置文件"))?;
-            } else {
-                temp.persist_noclobber(path).map_err(|_| changed())?;
-            }
-            // Do not report an uncommitted transaction after the atomic rename.
-            #[cfg(unix)]
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-            Ok(())
-        })
+        }
+        if temp_changed {
+            let Temporary::Ready { revision, .. } = &mut next.temporary else {
+                return Err(invalid("无法安全保存临时网络代理"));
+            };
+            *revision = Some(Uuid::new_v4());
+        }
+        let after = if persistent_changed {
+            Some(encode(&next)?)
+        } else {
+            before.clone()
+        };
+        let published = after.as_deref().filter(|_| persistent_changed);
+        let migration = !old.is_per_network() && next.is_per_network();
+        check()?;
+
+        integration::apply(
+            path,
+            before.as_deref().map(|_| &old),
+            &next,
+            approval,
+            if migration { before.as_deref() } else { None },
+            || {
+                if read(path)? != before || temporary(runtime, before.as_deref()).0 != old.temporary
+                {
+                    return Err(changed());
+                }
+                check()?;
+                let update_runtime = temp_changed || (persistent_changed && pending);
+                if update_runtime {
+                    let runtime = runtime.ok_or_else(|| invalid("无法安全保存临时网络代理"))?;
+                    runtime.stage(
+                        before.as_deref(),
+                        after.as_deref(),
+                        &old.temporary,
+                        &next.temporary,
+                    )?;
+                }
+                if let Some(bytes) = published {
+                    write_atomic(path, bytes, before.is_some())?;
+                    if update_runtime {
+                        // A failed compaction is recoverable from the published config.
+                        let _ = runtime.unwrap().settle(&next.temporary);
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 }
 
@@ -270,7 +424,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("proxy.json");
         fs::write(&path, raw)?;
-        s.store(&path, Some(&decode(raw)?), None)?;
+        s.store_locked(&path, None, Some(&decode(raw)?), None, || Ok(()))?;
         let reread = read(&path)?.unwrap();
         assert_eq!(s, decode(&reread)?);
         let saved: serde_json::Value = serde_json::from_slice(&reread)?;
@@ -302,7 +456,7 @@ mod tests {
         ] {
             assert!(decode(raw.as_bytes()).is_err());
         }
-        let mut good = Settings::default();
+        let mut good = Settings::legacy();
         good.put_profile(None, "one", "http://proxy:8080")?;
         let original = serde_json::to_value(&good)?;
         let mut broken = original.clone();
@@ -330,23 +484,31 @@ mod tests {
             dir.path().join(".config/wdeck/proxy.json")
         );
         let empty = Settings::default();
-        let mut current = empty.clone();
+        let mut current = Settings::legacy();
         let id = current.put_profile(None, "A", "http://proxy:80")?;
         current.assign(Scope::Wdeck, Some(&id))?;
-        current.store(&path, Some(&empty), None)?;
+        drop(lock_settings(&path)?);
+        current.store_locked(&path, None, Some(&empty), None, || Ok(()))?;
         assert_eq!(
-            empty.store(&path, Some(&empty), None).unwrap_err().kind(),
+            empty
+                .store_locked(&path, None, Some(&empty), None, || Ok(()))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::AlreadyExists
         );
         let saved = fs::read(&path)?;
         assert_eq!(decode(&saved)?, current);
         let lock = open(&path.with_file_name("proxy.json.lock"), true)?;
         lock.try_lock().unwrap();
-        assert!(empty.store(&path, Some(&current), None).is_err());
+        assert!(empty.store(&path, Some(&current), None, || Ok(())).is_err());
         drop(lock);
         assert_eq!(fs::read(&path)?, saved);
         fs::write(&path, b"{bad")?;
-        assert!(empty.store(&path, None, None).is_err());
+        assert!(
+            empty
+                .store_locked(&path, None, None, None, || Ok(()))
+                .is_err()
+        );
         assert_eq!(fs::read(&path)?, b"{bad");
         #[cfg(unix)]
         {
@@ -354,6 +516,145 @@ mod tests {
             std::os::unix::fs::symlink(&path, &symlink)?;
             assert!(read(&symlink).is_err());
         }
+        Ok(())
+    }
+    #[test]
+    fn releasing_the_config_guard_unlocks_an_inherited_file_description() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("proxy.json");
+        let lock = lock_settings(&path)?;
+        let inherited_fd = lock.0.try_clone()?;
+        assert!(lock_settings(&path).is_err());
+        drop(lock);
+        let next = lock_settings(&path)?;
+        drop(inherited_fd);
+        drop(next);
+        Ok(())
+    }
+
+    fn temporary_connection() -> crate::ActiveIdentity {
+        crate::ActiveIdentity {
+            bus_id: "0123456789abcdef0123456789abcdef".into(),
+            owner: ":1.10".into(),
+            active_path: "/org/freedesktop/NetworkManager/ActiveConnection/1".into(),
+            uuid: Uuid::from_u128(22).to_string(),
+        }
+    }
+
+    #[test]
+    fn cross_file_publication_uses_only_the_committed_config_version() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let path = dir.path().join("proxy.json");
+        let _lock = lock_settings(&path)?;
+        let runtime = Runtime::at(dir.path(), &path)?;
+        let temp_key = crate::NetworkKey::Temporary(temporary_connection());
+        let offline_key = crate::NetworkKey::Saved(Uuid::from_u128(7).to_string());
+        let mut both = Settings {
+            temporary: Temporary::empty(),
+            ..Settings::default()
+        };
+        let original = both.put_profile(None, "A", "http://first.test:8080")?;
+        let replacement = both.put_profile(None, "B", "http://second.test:8080")?;
+        both.select_network(&temp_key, Some(&original))?;
+        both.select_network(&offline_key, Some(&original))?;
+        both.store_locked(&path, Some(&runtime), None, None, || Ok(()))?;
+        let before = read(&path)?.unwrap();
+        let mut stored = decode(&before)?;
+        stored.temporary = runtime.load(Some(&before))?.0;
+        assert!(!String::from_utf8_lossy(&before).contains("ActiveConnection"));
+        assert_eq!(stored.selected_network(&temp_key), Some(original.as_str()));
+
+        let mut next = stored.clone();
+        next.replace_profile(&original, Some(&replacement))?;
+        assert_eq!(next.selected_network(&temp_key), Some(replacement.as_str()));
+        assert_eq!(
+            next.selected_network(&offline_key),
+            Some(replacement.as_str())
+        );
+
+        let attempts = std::cell::Cell::new(0);
+        assert!(
+            next.store_locked(&path, Some(&runtime), Some(&stored), None, || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 2 {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(read(&path)?.unwrap(), before);
+        assert_eq!(runtime.load(Some(&before))?.0, stored.temporary);
+
+        // Simulate exit on each side of the atomic proxy.json publication.
+        let after = encode(&next)?;
+        runtime.stage(
+            Some(&before),
+            Some(&after),
+            &stored.temporary,
+            &next.temporary,
+        )?;
+        assert_eq!(
+            runtime.load(Some(&before))?,
+            (stored.temporary.clone(), true)
+        );
+        assert_eq!(runtime.load(Some(&after))?, (next.temporary.clone(), true));
+        assert!(runtime.load(Some(b"an unrelated edit")).is_err());
+
+        // A retry using the old authoritative snapshot can replace the interrupted write.
+        next.store_locked(&path, Some(&runtime), Some(&stored), None, || Ok(()))?;
+        let latest = read(&path)?.unwrap();
+        let mut saved = decode(&latest)?;
+        saved.temporary = runtime.load(Some(&latest))?.0;
+        assert_eq!(
+            saved.selected_network(&temp_key),
+            Some(replacement.as_str())
+        );
+        assert_eq!(
+            saved.selected_network(&offline_key),
+            Some(replacement.as_str())
+        );
+        assert!(saved.find(&original).is_err());
+        assert_eq!(
+            next.store_locked(&path, Some(&runtime), Some(&stored), None, || Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_migration_writes_a_private_verified_copy_and_retains_v3_on_recovery() -> io::Result<()>
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("proxy.json");
+        let old = br#"{"wdeck_mode":"custom","wdeck_endpoint":"http://old.test:80","custom":{"extra":true}}"#;
+        fs::write(&path, old)?;
+        let baseline = decode(old)?;
+        let key = crate::NetworkKey::Saved(Uuid::from_u128(1).to_string());
+        let id = baseline.selected(Scope::Wdeck).unwrap();
+        let mut next = baseline.clone();
+        next.migrate_to_network(Some((&key, id)))?;
+        {
+            let _lock = lock_settings(&path)?;
+            next.store_locked(&path, None, Some(&baseline), None, || Ok(()))?;
+        }
+        let v3 = read(&path)?.unwrap();
+        assert!(decode(&v3)?.is_per_network());
+        let backup = path.with_file_name("proxy-v2-recovery.json");
+        assert_eq!(fs::metadata(&backup)?.mode() & 0o777, 0o600);
+        super::super::integration::recovery::verify(&path)?;
+        super::super::integration::recovery::restore(&path)?;
+        assert_eq!(read(&path)?.unwrap(), old);
+        let copy = path.with_file_name("proxy-v3-before-restore.json");
+        assert_eq!(fs::metadata(&copy)?.mode() & 0o777, 0o600);
+        assert!(String::from_utf8_lossy(&fs::read(copy)?).contains("proxy_schema"));
+        super::super::integration::recovery::restore(&path)?;
         Ok(())
     }
 }

@@ -1,7 +1,10 @@
 #![cfg(unix)]
 
 use std::{env, fs, path::Path, process::Command};
-use wdeck_proxy::{integration, Scope, Settings};
+use wdeck_proxy::{
+    NetworkKey, PolicyRoute, Scope, Settings, integration,
+    network::{Kind, Network, Primary},
+};
 
 const CASE: &str = "WDECK_TEST_ALLY_PROXY";
 const SEED: &[u8] = b"owned by the desktop fixture\n";
@@ -52,6 +55,20 @@ fn verify_store(root: &Path) {
         fs::write(path, SEED).unwrap();
     }
 
+    let original = Settings::load().unwrap();
+    let network = Network {
+        kind: Kind::Saved,
+        uuid: "c357ba7b-90c2-49f5-8eca-a8478ba92226".into(),
+        name: "fixture".into(),
+        medium: "wifi".into(),
+        bus: String::new(),
+        owner: String::new(),
+        active: String::new(),
+        path: String::new(),
+        binding: String::new(),
+    };
+    let key = NetworkKey::from(&network);
+    let primary = Primary::Known(network);
     let mut next = original.clone();
     let shared = next
         .put_profile(None, "Shared", "http://shared.test:8080")
@@ -59,8 +76,10 @@ fn verify_store(root: &Path) {
     let legacy = next
         .put_profile(None, "Imported", "http://imported.test:8080")
         .unwrap();
+    next.enable_integration();
+    next.select_network(&key, Some(&shared)).unwrap();
     for scope in [Scope::System, Scope::Steam, Scope::Wdeck] {
-        next.assign(scope, Some(&shared)).unwrap();
+        next.set_enabled(scope, true).unwrap();
     }
     assert!(next.managed(Scope::System) && next.managed(Scope::Steam));
     assert!(integration::inspect(&next).unwrap().conflicts().is_empty());
@@ -68,10 +87,10 @@ fn verify_store(root: &Path) {
     assert!(original.save_if_unchanged(&original).is_err());
     let saved = Settings::load().unwrap();
     for scope in [Scope::System, Scope::Steam, Scope::Wdeck] {
-        assert_eq!(
-            saved.route(scope).unwrap().endpoint().unwrap().url(),
-            "http://shared.test:8080"
-        );
+        let PolicyRoute::Apply(route) = saved.resolve(scope, &primary).unwrap() else {
+            panic!("expected explicit route");
+        };
+        assert_eq!(route.endpoint().unwrap().url(), "http://shared.test:8080");
     }
 
     let path = root.join("config/wdeck/proxy.json");
@@ -85,13 +104,9 @@ fn verify_store(root: &Path) {
         edited.route(Scope::Armada).unwrap_err().kind(),
         std::io::ErrorKind::Unsupported
     );
-    assert!(edited.assign(Scope::Armada, None).is_err());
-    assert!(edited
-        .remove_profile(&legacy)
-        .unwrap_err()
-        .to_string()
-        .contains("Armada"));
-    edited.assign(Scope::Wdeck, None).unwrap();
+    assert!(edited.set_enabled(Scope::Armada, false).is_err());
+    assert!(edited.remove_profile(&legacy).unwrap_err().kind() == std::io::ErrorKind::Unsupported);
+    edited.set_enabled(Scope::Wdeck, false).unwrap();
     edited.save_if_unchanged(&baseline).unwrap();
     assert_eq!(
         Settings::load().unwrap().selected(Scope::Armada),

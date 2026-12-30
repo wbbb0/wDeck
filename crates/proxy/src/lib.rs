@@ -1,12 +1,19 @@
 //! Shared proxy profiles. Applications resolve an explicit route for each new job.
 pub mod integration;
+pub mod network;
 mod persist;
+mod policy;
 mod rules;
+mod runtime;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use persist::settings_path;
-pub use rules::{Endpoint, InvalidEndpoint, Route, PROXY_KEYS};
+pub use policy::{
+    ActiveIdentity, MAX_NETWORK_BINDINGS, MAX_TEMPORARY_BINDINGS, NetworkKey, PolicyRoute,
+};
+use policy::{FORMAT, Policy, Temporary};
+pub use rules::{Endpoint, InvalidEndpoint, PROXY_KEYS, Route};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, io};
@@ -18,8 +25,9 @@ pub const MAX_PROFILES: usize = 64;
 pub const MAX_NAME_CHARS: usize = 48;
 pub const MAX_BYPASS: usize = 128;
 pub const MAX_BYPASS_CHARS: usize = 253;
-const FORMAT: u32 = 2;
-const SCOPES: [Scope; 3] = [Scope::Wdeck, Scope::System, Scope::Steam];
+const LEGACY_FORMAT: u32 = 2;
+const LEGACY_SCOPES: [Scope; 3] = [Scope::Wdeck, Scope::System, Scope::Steam];
+const SCOPES: [Scope; 4] = [Scope::Wdeck, Scope::System, Scope::Steam, Scope::Armada];
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -47,8 +55,13 @@ pub struct Settings {
     proxy_schema: u32,
     profiles: Vec<Profile>,
     bypass: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     assignments: BTreeMap<Scope, Option<String>>,
-    // Keep v2's closed assignment table readable by previous releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<Policy>,
+    #[serde(skip)]
+    temporary: Temporary,
+    // A missing legacy Armada reference can be carried into v3 until explicitly disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     armada_update_profile: Option<String>,
     managed: bool,
@@ -62,7 +75,9 @@ impl Default for Settings {
             proxy_schema: FORMAT,
             profiles: vec![],
             bypass: rules::LOOPBACK.map(String::from).into(),
-            assignments: SCOPES.into_iter().map(|s| (s, None)).collect(),
+            assignments: BTreeMap::new(),
+            policy: Some(Policy::default()),
+            temporary: Temporary::default(),
             armada_update_profile: None,
             managed: false,
             extra: Map::new(),
@@ -93,6 +108,20 @@ fn checked_name(value: &str) -> io::Result<&str> {
 }
 
 impl Settings {
+    /// Legacy format for compatibility fixtures and conversion of unversioned files.
+    #[doc(hidden)]
+    pub fn legacy() -> Self {
+        Self {
+            proxy_schema: LEGACY_FORMAT,
+            policy: None,
+            assignments: LEGACY_SCOPES
+                .into_iter()
+                .map(|scope| (scope, None))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     pub fn profiles(&self) -> &[Profile] {
         &self.profiles
     }
@@ -123,6 +152,9 @@ impl Settings {
 
     pub fn assign(&mut self, scope: Scope, id: Option<&str>) -> io::Result<()> {
         check_scope(scope)?;
+        if self.is_per_network() {
+            return Err(invalid("按网络选择代理后请使用网络绑定"));
+        }
         if let Some(id) = id {
             self.find(id)?;
         }
@@ -149,6 +181,11 @@ impl Settings {
             .map_err(|_| invalid("请输入无需认证的 HTTP 代理，例如 http://127.0.0.1:7890"))?;
         let index = id.map(|s| self.find(s)).transpose()?;
         let key = name_key(name);
+        if matches!(key.as_str(), "直连" | "添加代理")
+            && index.is_none_or(|index| self.profiles[index].name != name)
+        {
+            return Err(invalid("该名称已用于代理菜单，请换一个名称"));
+        }
         for other in self.profiles.iter().filter(|p| Some(p.id.as_str()) != id) {
             if name_key(&other.name) == key {
                 return Err(invalid("已存在同名代理"));
@@ -177,17 +214,21 @@ impl Settings {
         Ok(id)
     }
     pub fn remove_profile(&mut self, id: &str) -> io::Result<()> {
+        if self.is_per_network() {
+            if self.saved_bindings().values().any(|binding| binding == id)
+                || self.temporary_bindings().any(|(_, binding)| binding == id)
+            {
+                return Err(invalid("该代理仍有网络绑定，请先解除或替换"));
+            }
+            return self.replace_profile(id, None);
+        }
         let index = self.find(id)?;
         if self.selected(Scope::Armada) == Some(id) && !integration::external_hooks_supported() {
             return Err(invalid(
                 "该代理仍用于 Armada 更新，请先在 Armada 的代理页面解除分配",
             ));
         }
-        if SCOPES
-            .into_iter()
-            .chain([Scope::Armada])
-            .any(|s| self.selected(s) == Some(id))
-        {
+        if SCOPES.into_iter().any(|s| self.selected(s) == Some(id)) {
             return Err(invalid("该代理正在使用，请先解除所有分配"));
         }
         self.profiles.remove(index);
@@ -217,21 +258,26 @@ impl Settings {
             next.push(normalized.clone());
         }
         check_budget(&next)?;
-        if next != self.bypass {
-            self.bypass = next;
-            self.enable_integration();
-        }
+        self.bypass = next;
         Ok(normalized)
     }
     pub fn remove_bypass(&mut self, value: &str) -> io::Result<()> {
         self.bypass.remove(self.rule_index(value)?);
-        self.enable_integration();
         Ok(())
     }
 
     pub fn route(&self, scope: Scope) -> io::Result<Route> {
         check_scope(scope)?;
-        let Some(id) = self.selected(scope) else {
+        if self.needs_network(scope)
+            || (self.is_per_network() && scope == Scope::Armada && self.broken_armada())
+        {
+            return Err(invalid("代理解析需要当前网络身份"));
+        }
+        self.route_for(self.selected(scope))
+    }
+
+    fn route_for(&self, id: Option<&str>) -> io::Result<Route> {
+        let Some(id) = id else {
             return Ok(Route::Direct {
                 no_proxy: if self.bypass.iter().any(|item| item == "*") {
                     "*".into()
@@ -254,10 +300,16 @@ impl Settings {
         Ok(Route::Http { endpoint, no_proxy })
     }
     fn validate(&self) -> io::Result<()> {
-        if self.proxy_schema != FORMAT
-            || self.profiles.len() > MAX_PROFILES
-            || self.assignments.len() != SCOPES.len()
-            || self.assignments.contains_key(&Scope::Armada)
+        match (self.proxy_schema, &self.policy) {
+            (LEGACY_FORMAT, None)
+                if self.assignments.len() == LEGACY_SCOPES.len()
+                    && LEGACY_SCOPES
+                        .iter()
+                        .all(|scope| self.assignments.contains_key(scope)) => {}
+            (FORMAT, Some(policy)) if self.assignments.is_empty() => policy.validate()?,
+            _ => return Err(invalid("代理配置版本或内容无效")),
+        }
+        if self.profiles.len() > MAX_PROFILES
             || self
                 .armada_update_profile
                 .as_ref()
@@ -278,8 +330,12 @@ impl Settings {
                 return Err(invalid("代理编号、名称或地址重复或无效"));
             }
         }
-        for scope in SCOPES {
-            self.route(scope)?;
+        if !self.is_per_network() {
+            for scope in LEGACY_SCOPES {
+                if let Some(id) = self.selected(scope) {
+                    self.find(id)?;
+                }
+            }
         }
         check_budget(&self.bypass)?;
         let mut rules = std::collections::HashSet::new();

@@ -174,6 +174,61 @@ fn each_focus_path_reaches_fine_tuning_and_all_enabled_parameters() {
 }
 
 #[test]
+fn dense_handles_select_by_distance_and_taps_only_change_the_active_point() {
+    let mut pg = page(0, 1);
+    let Control::Curve(c) = &mut pg.fields[2].control else {
+        unreachable!()
+    };
+    c.x.min = 20;
+    c.gap = 3;
+    c.limits.fill((20, 100));
+    c.points = vec![(20, 15), (23, 15), (26, 15), (100, 100)];
+    assert!(c.valid());
+    let mut p = Panel::new(pg);
+    let mut out = Vec::new();
+    let mut m = Metrics::new(&p.page, 960., false, true);
+    m.measure_primary(&p.page, 366.);
+    let render = |p: &mut Panel| {
+        p.editor
+            .as_mut()
+            .unwrap()
+            .render(&p.page, m, Default::default())
+    };
+    let view = render(&mut p);
+    let points = view.points.iter().collect::<Vec<_>>();
+    assert_eq!(points[0].x, view.left);
+    assert_eq!((points[3].x, points[3].y), (view.right, view.top));
+    for pair in points[..3].windows(2) {
+        let distance = pair[1].x - pair[0].x;
+        assert!(distance < view.handle_size / 2.);
+        assert!((pair[0].diameter + pair[1].diameter) / 2. <= distance);
+    }
+    for index in [3, 2, 0, 1] {
+        let pos = &points[index];
+        for op in ["down", "up"] {
+            input(
+                &mut p,
+                Action::Gesture(format!("tune:{op}:shape"), pos.x, pos.y),
+                &mut out,
+            );
+        }
+        assert!(!p.tune_busy());
+        assert_eq!(render(&mut p).selected, index as i32);
+        assert!(out.is_empty());
+    }
+    nav(&mut p, Nav::A, &mut out);
+    nav(&mut p, Nav::Right, &mut out);
+    nav(&mut p, Nav::B, &mut out);
+    assert!(out.is_empty()); // boxed in at minimum spacing
+    nav(&mut p, Nav::Down, &mut out);
+    nav(&mut p, Nav::Right, &mut out);
+    assert_eq!(render(&mut p).fine, 1);
+    nav(&mut p, Nav::Up, &mut out);
+    assert_eq!(render(&mut p).fine, -1);
+    assert_eq!(render(&mut p).selected, 1);
+}
+
+#[test]
 fn hit_test_shares_graph_coordinates_and_cancel_revokes_the_preview() {
     let mut p = Panel::new(page(0, 1));
     let mut editor = p.editor.take().unwrap();

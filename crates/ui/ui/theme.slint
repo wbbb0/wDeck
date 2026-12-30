@@ -138,12 +138,12 @@ export struct TransferView {
 export struct PreviewView {
     visible: bool, tile: Cover, hero: image, logo: image, shade: image,
 }
-export struct PlotPoint {x:float,y:float}
+export struct PlotPoint {x:float,y:float,diameter:float}
 export struct CurveView {
     points:[PlotPoint], path:string, floor:string, status:string,
     left:float, top:float, right:float, bottom:float, band:float, baseline:bool,
     x-ticks:[string], y-ticks:[string], marker:PlotPoint, marked:bool,
-    values:[string], selected:int, fine:int,
+    values:[string], selected:int, fine:int, handle-size:float,
 }
 export struct SheetData {
     curve:CurveView, tunable:bool,

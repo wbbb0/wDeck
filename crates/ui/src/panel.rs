@@ -981,7 +981,12 @@ impl Panel {
             foot: footer,
             extent: self.flow.extent,
             scroll: self.flow.scroll,
-            ease: ease && !(expanded && w.get_notice_landing()),
+            ease: ease
+                && !(expanded && w.get_notice_landing())
+                && !self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.moving_point(self.index)),
             title: p.title.as_str().into(),
             note: p.note.as_str().into(),
             body: if expanded {

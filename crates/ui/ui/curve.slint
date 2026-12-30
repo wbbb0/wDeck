@@ -1,5 +1,18 @@
-import {Palette,Label,CurveView} from "theme.slint";
+import {Palette,Label,CurveView,PlotPoint} from "theme.slint";
 import {ScrollSurface,ScrollInput} from "scroll.slint";
+
+export struct CurveBounds {x:length,y:length,width:length,height:length,radius:length}
+export global CurveLayout {
+    public pure function fine(axis:int, width:length, height:length) -> CurveBounds {
+        return {x:axis*width/2 + 4*Palette.u,y:height - 46*Palette.u,
+            width:width/2 - 8*Palette.u,height:44*Palette.u,radius:10*Palette.u};
+    }
+    public pure function handle(point:PlotPoint) -> CurveBounds {
+        let size = point.diameter*Palette.u;
+        return {x:point.x*Palette.u - size/2,y:point.y*Palette.u - size/2,
+            width:size,height:size,radius:size/2};
+    }
+}
 
 export component CurveEditor inherits Rectangle {
     in property <CurveView> data;
@@ -26,13 +39,13 @@ export component CurveEditor inherits Rectangle {
     for name[i] in data.x-ticks : Rectangle {
         x:root.left + i*(root.right - root.left)/max(1,root.data.x-ticks.length - 1);
         y:root.top;width:root.u;height:root.bottom - root.top;background:Palette.line;
-        Label {x:-self.width/2;y:parent.height + 6*root.u;width:64*root.u;height:20*root.u;
+        Label {x:-self.width/2;y:parent.height + 20*root.u;width:64*root.u;height:20*root.u;
             text:name;color:Palette.subtle;horizontal-alignment:center;font-size:12*root.u;}
     }
     for name[i] in data.y-ticks : Rectangle {
         x:root.left;y:root.bottom - i*(root.bottom - root.top)/max(1,root.data.y-ticks.length - 1);
         height:root.u;width:root.right - root.left;background:Palette.line;
-        Label {x:-self.width - 6*root.u;y:-self.height/2;width:48*root.u;height:20*root.u;
+        Label {x:-self.width - 20*root.u;y:-self.height/2;width:48*root.u;height:20*root.u;
             text:name;color:Palette.subtle;horizontal-alignment:TextHorizontalAlignment.right;font-size:12*root.u;}
     }
     if data.baseline : Rectangle {
@@ -73,14 +86,18 @@ export component CurveEditor inherits Rectangle {
     }
     for point[i] in data.points : Rectangle {
         x:point.x*root.u - self.width/2;y:point.y*root.u - self.height/2;
-        width:44*root.u;height:self.width;
+        width:root.data.handle-size*root.u;height:self.width;
         Rectangle {
+            property <CurveBounds> bounds:CurveLayout.handle(point);
             property <bool> current:i==root.data.selected;
-            x:(parent.width - self.width)/2;y:self.x;
-            width:(self.current ? 28 : 21)*root.u;height:self.width;border-radius:self.width/2;
-            background:self.current ? Palette.accent : Palette.paper;
-            border-width:2*root.u;border-color:Palette.accent-edge;
-            Label {text:i+1;horizontal-alignment:center;font-weight:750;color:parent.current ? Palette.on-accent : Palette.ink;}
+            property <bool> adjusting:self.current && root.editing;
+            x:bounds.x - parent.x;y:bounds.y - parent.y;
+            width:bounds.width;height:bounds.height;border-radius:bounds.radius;
+            background:self.adjusting ? Palette.ink : self.current ? Palette.accent : Palette.paper;
+            border-width:(point.diameter<18 ? 1 : 2)*root.u;border-color:Palette.accent-edge;
+            Label {text:i+1;horizontal-alignment:center;font-weight:750;
+                font-size:min(14,point.diameter - 2)*root.u;
+                color:parent.adjusting ? Palette.paper : parent.current ? Palette.on-accent : Palette.ink;}
         }
         ScrollSurface {
             raw:true;enabled:root.interactive;input-context:root.input-context;identity:root.identity;
@@ -88,24 +105,10 @@ export component CurveEditor inherits Rectangle {
             wheel(dx,dy)=>{root.wheel(dy);}
         }
     }
-    for point[i] in data.points : Rectangle {
-        width:parent.width/max(1,root.data.points.length);height:44*root.u;
-        x:i*self.width;y:parent.height - 96*root.u;
-        Rectangle {
-            x:4*root.u;y:3*root.u;width:parent.width - 2*self.x;height:parent.height - 2*self.y;
-            background:root.data.selected==i ? Palette.accent : Palette.raised;border-radius:9*root.u;
-            Label {text:i+1;horizontal-alignment:center;font-weight:700;color:root.data.selected==i ? Palette.on-accent : Palette.ink;}
-        }
-        ScrollSurface {
-            enabled:root.interactive;input-context:root.input-context;identity:root.identity;surface:"sheet";
-            tap=>{ScrollInput.tune("select",root.identity,i,0);}
-            pan(op,dy)=>{root.pan(op,dy);}wheel(dx,dy)=>{root.wheel(dy);}
-        }
-    }
     for value[i] in data.values : Rectangle {
-        x:i*parent.width/2 + 4*root.u;y:parent.height - 46*root.u;
-        width:parent.width/2 - 8*root.u;height:44*root.u;
-        border-radius:10*root.u;background:Palette.raised;
+        property <CurveBounds> bounds:CurveLayout.fine(i,parent.width,parent.height);
+        x:bounds.x;y:bounds.y;width:bounds.width;height:bounds.height;
+        border-radius:bounds.radius;background:Palette.raised;
         Label {x:44*root.u;width:parent.width - 2*self.x;text:value;horizontal-alignment:center;font-weight:700;}
         for side in 2 : Rectangle {
             x:side*(parent.width - self.width);width:44*root.u;height:parent.height;

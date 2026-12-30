@@ -10,7 +10,7 @@ smoke = runpy.run_path(str(Path(__file__).resolve().parents[3] / "tools/ui-smoke
 read, send = (smoke[k] for k in ("read", "send"))
 
 
-def page(revision):
+def page(revision, boost=False):
     fixture = smoke["quick_page"](revision, 0, 0, 0, "editor", "")["Page"]
     row = dict(fixture["fields"][2], value="", icon="")
     axis = dict(min=20, max=100, step=1, unit="°C")
@@ -24,7 +24,10 @@ def page(revision):
                  control={"Range": dict(min=0, max=17, step=1, value=0)}),
             dict(row, key="stop", label="低温停转", control={"Toggle": True}),
             dict(row, key="gap", label="滞回区间 (°C)", range_edit="Band",
-                 control={"Range": dict(min=0, max=5, step=1, value=4)})]
+                 control={"Range": dict(min=0, max=5, step=1, value=4)}),
+            dict(row, key="boost", label="起转增压", control={"Toggle": boost}),
+            dict(row, key="strength", label="增压强度 (%)", disabled=not boost, range_edit="Deferred",
+                 control={"Range": dict(min=20, max=100, step=5, value=50)})]
     for key, title in (("rise", "升速响应"), ("fall", "降速响应")):
         rows.append(dict(row, key=key, label=title,
                          control={"Choice": dict(items=["缓慢", "标准", "快速"], index=1)}))
@@ -56,7 +59,24 @@ def exercise(link, tmp, task):
     preview(0)
     fence()
     frame = smoke["screenshot"](tmp, "curve")
-    nav("right", "a", "up")
+    first_point = (292, 398)
+    second_point = (381, 387)
+
+    def ring(image, point):
+        x, y = point
+        # Probe above the disc, clear of the line and the number.
+        return any(g > 210 and b < 140 for _, g, b in
+                   (image.getpixel((x, y - dy)) for dy in range(21, 25)))
+
+    if frame.size == (1280, 720):
+        assert ring(frame, first_point) and not ring(frame, second_point)
+    nav("right", "a")
+    if frame.size == (1280, 720):
+        editing = smoke["screenshot"](tmp, "editing")
+        assert ring(editing, second_point) and not ring(editing, first_point)
+        x, y = second_point
+        assert min(editing.getpixel((x - 10, y))) > 225
+    nav("up")
     initial = command()["Preview"]
     assert initial["phase"] == "Update" and initial["value"] == "1,55,25", initial
     preview(initial["serial"])
@@ -87,13 +107,15 @@ def exercise(link, tmp, task):
         send(link, {"Page": page(3)})
         fence()
         xd = smoke["xd"]
-        xd("mousemove", 278, 359, "mousedown", 1, "mousemove", 296, 354)
+        xd("mousemove", *second_point, "click", 1)
+        fence()
+        xd("mousemove", *first_point, "mousedown", 1, "mousemove", 310, 393)
         first = command()["Preview"]
         assert first["phase"] == "Update" and first["key"] == "shape", first
         send(link, {"Preview": dict(revision=3, serial=first["serial"], active=0,
                                     reset=False, marker=[50, 20], text="试听")})
         fence()
-        xd("mousemove", 325, 352, "mouseup", 1)
+        xd("mousemove", 339, 391, "mouseup", 1)
         end = command()["Preview"]
         if end["phase"] == "Update":
             end = command()["Preview"]
@@ -159,6 +181,24 @@ def exercise(link, tmp, task):
     assert command() == {"Field": dict(key="discard", revision=6, value="")}
     send(link, {"SettingsBack": dict(revision=6)})
     assert "SettingsReturn" in command()
+    fence()
+
+    # The taller parameter column scrolls independently. Skip the unavailable
+    # strength, then enable it and return to the selected chart point.
+    send(link, {"Page": dict(page(7), cursor="boost", cursor_request=44)})
+    nav("down", "up", "a")
+    assert command() == {"Field": dict(key="boost", revision=7, value="true")}
+    send(link, {"Page": page(8, boost=True)})
+    nav("down", "a", "right", "b")
+    for phase in ("Update", "End"):
+        data = command()["Preview"]
+        assert (data["phase"], data["key"], data["value"]) == (phase, "strength", "55"), data
+    assert command() == {"Field": dict(key="strength", revision=8, value="55")}
+    send(link, {"Page": page(9, boost=True)})
+    nav("down", "down", "left", "a", "up", "a")
+    assert command()["Preview"]["phase"] == "Update"
+    assert command()["Preview"]["phase"] == "End"
+    assert command()["Field"]["key"] == "shape"
     fence()
 
 

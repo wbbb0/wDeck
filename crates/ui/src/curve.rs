@@ -147,6 +147,9 @@ impl Editor {
     pub fn adjusting(&self) -> bool {
         self.gesture.is_some()
     }
+    pub fn moving_point(&self, index: usize) -> bool {
+        self.fine.is_none() && matches!(self.value(index), Some(Value::Point(..)))
+    }
     pub fn pad_edit(&self) -> bool {
         self.gesture.as_ref().is_some_and(|g| g.pointer.is_none())
     }
@@ -430,9 +433,6 @@ impl Editor {
             return;
         };
         match (&field.control, phase) {
-            (Control::Curve(c), "select") if (x as usize) < c.points.len() => {
-                self.select(&p.page, x as usize);
-            }
             (Control::Curve(_), "step") if (x == 0. || x == 1.) && y.abs() == 1. => {
                 self.fine = Some(x as usize);
                 if self.begin(&p.page, index, None, None) {

@@ -5,7 +5,7 @@ import {ThemePreview} from "theme-preview.slint";
 
 import {FocusRing} from "focus.slint";
 import {ScrollViewport, ScrollSurface, ScrollInput} from "scroll.slint";
-import {CurveEditor} from "curve.slint";
+import {CurveEditor,CurveBounds,CurveLayout} from "curve.slint";
 import {CapacitySummary, CapacityMap} from "capacity.slint";
 import {NoticeContent, NoticeBody} from "notice.slint";
 
@@ -377,30 +377,33 @@ export component Sheet inherits Rectangle {
     in property <bool> external-focus;
     out property <bool> has-focus-target:pointing;
     private property <length> cell:(list.width + root.gap)/max(1,root.target.columns);
-    private property <length> outset:(root.data.binding ? 3 : 4)*Palette.u;
+    private property <bool> curve:target.kind=="curve";
+    private property <CurveBounds> curve-target:!curve ? {x:0px,y:0px,width:0px,height:0px,radius:0px}
+        : data.curve.fine>=0 ? CurveLayout.fine(data.curve.fine,target-width,target.height*Palette.u)
+        : CurveLayout.handle(data.curve.points[data.curve.selected]);
+    private property <length> outset:(root.data.binding ? 3 : curve && curve-target.width<20*Palette.u ? 2 : 4)*Palette.u;
     private property <length> ring-inset:notice-inset(target.top)*reveal;
-    private property <bool> fine:target.kind=="curve" && data.curve.fine>=0;
     private property <length> target-width:target.width>0 ? target.width*Palette.u : cell - gap;
     private property <length> ring-left:(target.width>0 ? target.left*Palette.u : target.column*cell) - outset + ring-inset
-        + (fine ? data.curve.fine*target-width/2 + 4*Palette.u : 0px);
+        + curve-target.x;
     // Start on the selected card and land on its first action on the very
     // same frame that the gap reaches its final size.
     private property <float> from-card:notice-inset(target.top)>0px ? 1 - reveal : 0;
     private property <length> ring-top:(target.top - from-card*(target.top - open-gap.top + data.row-height))*Palette.u
         + notice-shift(target.top) - outset + (target.pinned ? scroll.offset-y : 0px)
-        + (fine ? (target.height - 46)*Palette.u : 0px);
+        + curve-target.y;
     out property <length> focus-x:canvas.x + body.x + list.x + ring-left;
     out property <length> focus-local-y:canvas.y + (header-focus ? pad - outset : viewport.y + ring-top);
     out property <length> focus-scroll:header-focus ? 0px : scroll.offset-y;
     out property <length> focus-y:focus-local-y - (header-focus ? 0px : reveal<1 ? focus-scroll : data.scroll*Palette.u);
-    out property <length> focus-width:(fine ? target-width/2 - 8*Palette.u : target-width) + 2*(outset - ring-inset);
-    out property <length> focus-height:(fine ? 44 : header-focus ? data.fixed - data.pad : target.height>0
-        ? target.height + from-card*(data.row-height - target.height) : data.row-height)*Palette.u + 2*outset;
+    out property <length> focus-width:(curve ? curve-target.width : target-width) + 2*(outset - ring-inset);
+    out property <length> focus-height:(curve ? curve-target.height : (header-focus ? data.fixed - data.pad : target.height>0
+        ? target.height + from-card*(data.row-height - target.height) : data.row-height)*Palette.u) + 2*outset;
     private property <length> control-card-radius:12*Palette.u;
     pure function is-control-card(kind:string) -> bool {
         return self.control-center && kind!="range";
     }
-    out property <length> focus-radius:header-focus || is-control-card(target.kind)
+    out property <length> focus-radius:curve ? curve-target.radius + outset : header-focus || is-control-card(target.kind)
         ? control-card-radius + outset : (data.binding ? 12 : feed && ring-inset==0px ? 15 : compact ? 13 + 2*from-card : tile ? 20 : 16)*Palette.u;
     in property <bool> compact;
     in property <bool> dropdown;

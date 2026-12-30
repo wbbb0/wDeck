@@ -6,7 +6,7 @@ use wdeck_protocol::{Control, Nav, Page, Style};
 
 const CONTROL_CARD_HEIGHT: f32 = 60.;
 // At Deck's 960 × 536 reference size the header, hints, tabs, note and
-// second primary row leave 250 logical pixels for the plot and buttons.
+// second primary row leave 250 logical pixels for the plot and fine controls.
 const COMPACT_PLOT: f32 = 246.;
 const PRIMARY_MIN_WIDTH: f32 = 830.;
 const PRIMARY_SHARE: f32 = 0.59;

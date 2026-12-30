@@ -3,6 +3,8 @@ use crate::{layout::Metrics, strings, sync_rows, CurveView, PlotPoint};
 use std::fmt::Write as _;
 use wdeck_protocol::{Control, Curve, CurveAxis, Page, RangeEdit};
 
+const HANDLE_SIZE: f32 = 44.;
+
 #[derive(Default, Clone, Copy)]
 pub(super) struct Plot {
     left: f32,
@@ -24,6 +26,7 @@ impl Plot {
         PlotPoint {
             x: self.left + fraction(&c.x, x.into()) * (self.right - self.left),
             y: self.bottom - fraction(&c.y, y.into()) * (self.bottom - self.top),
+            ..Default::default()
         }
     }
     pub(super) fn hit(self, c: &Curve, x: f32, y: f32, selected: usize) -> Option<usize> {
@@ -33,7 +36,7 @@ impl Plot {
             .filter_map(|(i, &(a, b))| {
                 let p = self.point(c, a, b);
                 let (dx, dy) = ((p.x - x).abs(), (p.y - y).abs());
-                (dx <= 22. && dy <= 22.).then_some((i, dx * dx + dy * dy))
+                (dx.max(dy) <= HANDLE_SIZE / 2.).then_some((i, dx * dx + dy * dy))
             })
             .min_by(|a, b| {
                 a.1.total_cmp(&b.1)
@@ -119,10 +122,10 @@ impl Editor {
         };
         let width = m.column(index).1;
         let plot = Plot {
-            left: 56.,
-            right: (width - 33.).max(57.),
-            top: 42.,
-            bottom: m.curve_height - 124.,
+            left: 70.,
+            right: (width - 33.).max(71.),
+            top: 54.,
+            bottom: m.curve_height - 92.,
         };
         self.plot = plot;
         let mut points = c.points.clone();
@@ -157,14 +160,24 @@ impl Editor {
         for &(a, b) in &c.lower_bound {
             add(&mut floor, a.into(), b.into());
         }
+        let mut projected: Vec<_> = points.iter().map(|&(a, b)| plot.point(c, a, b)).collect();
+        // Only the numbered discs shrink at close spacing. Their centres
+        // and full hit areas stay fixed, including during a captured drag.
+        for i in 0..projected.len() {
+            let p = &projected[i];
+            let mut diameter: f32 = if i == self.point { 28. } else { 21. };
+            for (j, q) in projected.iter().enumerate() {
+                if i != j {
+                    diameter = diameter.min((p.x - q.x).hypot(p.y - q.y) - 2.);
+                }
+            }
+            projected[i].diameter = diameter.max(12.);
+        }
         let mut handles = old.points;
-        sync_rows(
-            handles.clone(),
-            points.iter().map(|&(a, b)| plot.point(c, a, b)).collect(),
-            |updated| handles = updated,
-        );
+        sync_rows(handles.clone(), projected, |updated| handles = updated);
         let mut view = CurveView {
             points: handles,
+            handle_size: HANDLE_SIZE,
             path: path.into(),
             floor: floor.into(),
             left: plot.left,

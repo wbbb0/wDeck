@@ -1,25 +1,27 @@
 use super::{Editor, Value};
 use crate::{layout::Metrics, strings, sync_rows, CurveView, PlotPoint};
+use slint::{Model, ModelRc};
 use std::fmt::Write as _;
 use wdeck_protocol::{Control, Curve, CurveAxis, Page, RangeEdit};
 
 const HANDLE_SIZE: f32 = 44.;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 pub(super) struct Plot {
     left: f32,
     top: f32,
     right: f32,
     bottom: f32,
+    handles: ModelRc<PlotPoint>,
 }
 impl Plot {
-    pub(super) fn fraction(self, x: f32, y: f32) -> (f32, f32) {
+    pub(super) fn fraction(&self, x: f32, y: f32) -> (f32, f32) {
         (
             (x - self.left) / (self.right - self.left),
             (self.bottom - y) / (self.bottom - self.top),
         )
     }
-    pub(super) fn point(self, c: &Curve, x: impl Into<f64>, y: impl Into<f64>) -> PlotPoint {
+    pub(super) fn point(&self, c: &Curve, x: impl Into<f64>, y: impl Into<f64>) -> PlotPoint {
         let fraction = |a: &CurveAxis, v: f64| {
             ((v - f64::from(a.min)) / f64::from(a.max - a.min)).clamp(0., 1.) as f32
         };
@@ -31,22 +33,28 @@ impl Plot {
             ..Default::default()
         }
     }
-    fn handles(self, c: &Curve, points: &[(i32, i32)], selected: usize) -> Vec<PlotPoint> {
+    fn handles(&self, c: &Curve, points: &[(i32, i32)], selected: usize) -> Vec<PlotPoint> {
         let mut projected: Vec<_> = points.iter().map(|&(a, b)| self.point(c, a, b)).collect();
         // Keep exact X coordinates. Stagger only colliding numbers, with a
         // stem to the true point. Selection must not move a touch target.
         for i in 1..projected.len() {
-            let p = &projected[i];
-            let y = (0..=i)
-                .flat_map(|n| [p.anchor_y - n as f32 * 18., p.anchor_y + n as f32 * 18.])
-                .find(|&y| {
-                    (self.top..=self.bottom).contains(&y)
-                        && projected[..i]
-                            .iter()
-                            .all(|q| (p.x - q.x).hypot(y - q.y) >= 14.)
-                });
-            if let Some(y) = y {
-                projected[i].y = y;
+            let (placed, rest) = projected.split_at_mut(i);
+            let p = &mut rest[0];
+            let fits = |y: f32| {
+                (self.top..=self.bottom).contains(&y)
+                    && placed.iter().all(|q| (p.x - q.x).hypot(y - q.y) >= 14.)
+            };
+            if !fits(p.y) {
+                // Search the boundaries of occupied intervals. Even three
+                // full 32-unit intervals cannot fill the 100-unit plot.
+                if let Some(y) = placed
+                    .iter()
+                    .flat_map(|q| [q.y - 16., q.y + 16.])
+                    .filter(|&y| fits(y))
+                    .min_by(|a, b| (a - p.anchor_y).abs().total_cmp(&(b - p.anchor_y).abs()))
+                {
+                    p.y = y;
+                }
             }
         }
         for i in 0..projected.len() {
@@ -61,13 +69,15 @@ impl Plot {
         }
         projected
     }
-    pub(super) fn hit(self, c: &Curve, x: f32, y: f32, selected: usize) -> Option<usize> {
-        self.handles(c, &c.points, selected)
+    pub(super) fn hit(&self, x: f32, y: f32, selected: usize) -> Option<usize> {
+        // The exact model backing the numbered targets. Stems are visual
+        // guides and must not intercept a press inside a neighbour's disc.
+        self.handles
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
                 let dx = (p.x - x).abs();
-                let dy = (p.y - y).abs().min((p.anchor_y - y).abs());
+                let dy = (p.y - y).abs();
                 (dx.max(dy) <= HANDLE_SIZE / 2.).then_some((i, dx * dx + dy * dy))
             })
             .min_by(|a, b| {
@@ -161,7 +171,6 @@ impl Editor {
         }
     }
     pub(crate) fn update_band(&self, page: &Page, view: &mut CurveView) {
-        use slint::Model;
         view.band = 0.;
         let Some((_, c)) = curve(page).filter(|(_, c)| c.baseline) else {
             return;
@@ -186,13 +195,13 @@ impl Editor {
             return CurveView::default();
         };
         let width = m.column(index).1;
-        let plot = Plot {
+        let mut plot = Plot {
             left: 70.,
             right: (width - 33.).max(71.),
             top: 54.,
             bottom: m.curve_height - 92.,
+            handles: old.points,
         };
-        self.plot = plot;
         let projected = match self.value(index) {
             Some(Value::Point(i, x, y)) => c.projected(i, x, y),
             _ => None,
@@ -223,14 +232,13 @@ impl Editor {
                 add(&mut floor, a.into(), b.into());
             }
         }
-        let mut handles = old.points;
         sync_rows(
-            handles.clone(),
+            plot.handles.clone(),
             plot.handles(c, points, self.point),
-            |updated| handles = updated,
+            |updated| plot.handles = updated,
         );
         let mut view = CurveView {
-            points: handles,
+            points: plot.handles.clone(),
             linked: c.linked,
             handle_size: HANDLE_SIZE,
             path: path.into(),
@@ -247,6 +255,7 @@ impl Editor {
             values: strings([format!("{x}{}", c.x.unit), format!("{y}{}", c.y.unit)]),
             ..Default::default()
         };
+        self.plot = plot;
         self.update_band(page, &mut view);
         self.feedback(page, &mut view);
         view

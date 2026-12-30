@@ -445,8 +445,8 @@ impl Editor {
                     self.end(&p.page, out);
                 }
             }
-            (Control::Curve(c), "down") => {
-                let Some(i) = self.plot.hit(c, x, y, self.point) else {
+            (Control::Curve(_), "down") => {
+                let Some(i) = self.plot.hit(x, y, self.point) else {
                     return;
                 };
                 self.select(&p.page, i);

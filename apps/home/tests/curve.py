@@ -223,7 +223,7 @@ def exercise(link, tmp, task):
     if frame.size == (1280, 720):
         # All four requested points sit one degree apart at zero. The
         # protected output must still be visible above the numbered line.
-        for i, pos in enumerate(((292, 421), (299, 397), (306, 373), (313, 421))):
+        for i, pos in enumerate(((292, 421), (299, 400), (306, 379), (313, 421))):
             revision = 10 + i
             draft = page(revision)
             graph = draft["fields"][0]["control"]["Curve"]

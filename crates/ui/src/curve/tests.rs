@@ -308,13 +308,10 @@ fn linked_dense_handles_remain_distinct_and_fine_tuning_pushes_neighbors() {
         let mut out = Vec::new();
         let editor = p.editor.as_mut().unwrap();
         let view = editor.render(&p.page, m, Default::default());
-        let Control::Curve(c) = &p.page.fields[0].control else {
-            unreachable!()
-        };
         for (i, pos) in view.points.iter().enumerate() {
             assert!((view.top..=view.bottom).contains(&pos.y));
-            assert_eq!(editor.plot.hit(c, pos.x, pos.y, 0), Some(i));
-            assert_eq!(editor.plot.hit(c, pos.x, pos.anchor_y, 0), Some(i));
+            assert_eq!(editor.plot.hit(pos.x, pos.y, 0), Some(i));
+            assert_eq!(editor.plot.hit(pos.x + 4., pos.y, 0), Some(i));
             for prev in view.points.iter().take(i) {
                 assert!(
                     (pos.x - prev.x).hypot(pos.y - prev.y) >= (pos.diameter + prev.diameter) / 2.
@@ -334,6 +331,40 @@ fn linked_dense_handles_remain_distinct_and_fine_tuning_pushes_neighbors() {
             c.edited(value).unwrap(),
             [(21, y), (22, y), (23, y), (24, y)]
         );
+    }
+}
+
+#[test]
+fn staggered_numbers_fit_uneven_clusters_at_both_edges() {
+    let mut pg = page(0, 1);
+    let mut editor = Editor::default();
+    let mut m = Metrics::new(&pg, 575., false, true);
+    m.curve_height = 246.;
+    let levels = [0, 1, 5, 6, 14, 25, 50, 75, 86, 94, 95, 99, 100];
+    for a in levels {
+        for b in levels.into_iter().filter(|&x| x >= a) {
+            for d in levels.into_iter().filter(|&x| x >= b) {
+                for e in levels.into_iter().filter(|&x| x >= d) {
+                    let points = [(20, a), (21, b), (22, d), (23, e)];
+                    let Control::Curve(c) = &mut pg.fields[2].control else {
+                        unreachable!()
+                    };
+                    c.linked = true;
+                    c.gap = 1;
+                    c.points.copy_from_slice(&points);
+                    let view = editor.render(&pg, m, Default::default());
+                    for (i, p) in view.points.iter().enumerate() {
+                        assert!((view.top..=view.bottom).contains(&p.y));
+                        for q in view.points.iter().take(i) {
+                            assert!((p.x - q.x).hypot(p.y - q.y) >= 14., "{points:?}");
+                        }
+                        for dx in [-4., 0., 4.] {
+                            assert_eq!(editor.plot.hit(p.x + dx, p.y, 3), Some(i), "{points:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -364,12 +395,9 @@ fn hit_test_shares_graph_coordinates_and_cancel_revokes_the_preview() {
     let plot = editor.render(&p.page, m, Default::default());
     let a = plot.points.row_data(0).unwrap();
     let b = plot.points.row_data(1).unwrap();
-    let Control::Curve(c) = &p.page.fields[0].control else {
-        unreachable!()
-    };
-    assert_eq!(editor.plot.hit(c, b.x, b.y, 0), Some(1));
-    assert_eq!(editor.plot.hit(c, (a.x + b.x) / 2., b.y, 1), Some(1));
-    assert_eq!(editor.plot.hit(c, 10., 10., 1), None);
+    assert_eq!(editor.plot.hit(b.x, b.y, 0), Some(1));
+    assert_eq!(editor.plot.hit((a.x + b.x) / 2., b.y, 1), Some(1));
+    assert_eq!(editor.plot.hit(10., 10., 1), None);
     let mut out = Vec::new();
     editor.touch(&mut p, 1, "down:shape", b.x, b.y, &mut out);
     editor.touch(&mut p, 1, "move:shape", 9999., -9999., &mut out);

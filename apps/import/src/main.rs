@@ -263,7 +263,7 @@ impl Wizard {
                         self.dismiss(c);
                         c.send(Command::DismissPicker);
                     }
-                    Operation::None => {}
+                    Operation::ShareFiles | Operation::None => {}
                 }
             }
             Action::Nav(Nav::B) => c.send(Command::Back),

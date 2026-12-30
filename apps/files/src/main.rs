@@ -316,8 +316,7 @@ impl Files {
             c.message("已有 9 个标签页，请先关闭一个");
             return;
         }
-        let mut tab = Browser::default();
-        tab.path = path;
+        let mut tab = Browser::ordinary(path);
         tab.refresh(c);
         self.index = self.tabs.len();
         self.tabs.push(tab);
@@ -521,20 +520,6 @@ impl wdeck_ui::Application for Files {
             Action::Nav(Nav::New) => self.open(c, PathBuf::new(), true),
             Action::Nav(Nav::Close) => self.close(c, None),
             Action::Tab(i) if i < self.tabs.len() => self.index = i,
-            Action::Change(id, _) if id == "share-files" => {
-                if self.current_is_ordinary() {
-                    if let Some(tab) = self.tabs.get_mut(self.index).filter(|tab| {
-                        tab.picker.is_none()
-                            && tab.path.as_os_str().is_empty()
-                            && !tab.network_active()
-                    }) {
-                        tab.leave_connection_editor(c, true);
-                        let browser = tab.browser_ref().0;
-                        self.source_scope.dismiss();
-                        self.share.files(c, browser);
-                    }
-                }
-            }
             Action::Change(id, _) if id.starts_with("scope-") => {
                 if let Some(selection) = self.source_scope.accept(&id) {
                     c.send(Command::Select(selection));
@@ -575,6 +560,13 @@ impl wdeck_ui::Application for Files {
                     Operation::Menu => {
                         tab.menu_with_actions(c, tab.picker.is_none(), self.organize.menu(tab))
                     }
+                    Operation::ShareFiles => {
+                        let id = tab.browser_ref().0;
+                        if c.active && !c.picker_active() && self.link(id).is_none() {
+                            self.source_scope.dismiss();
+                            self.share.files(c, id);
+                        }
+                    }
                     Operation::Select(selection) => {
                         if tab.picker.is_some() {
                             self.close(c, Some(selection));
@@ -582,7 +574,7 @@ impl wdeck_ui::Application for Files {
                             self.send_to_import(c, selection);
                         }
                     }
-                    _ => {}
+                    Operation::None => {}
                 }
             }
         }
@@ -613,11 +605,7 @@ impl wdeck_ui::Application for Files {
         }
         c.w.set_tab(self.index as i32);
         c.tabs(&names);
-        if self.current_is_ordinary() {
-            self.tabs[self.index].render_ordinary(c);
-        } else {
-            self.tabs[self.index].render(c);
-        }
+        self.tabs[self.index].render(c);
         self.share.render(c);
     }
 }
@@ -628,7 +616,7 @@ mod tests {
 
     fn ordinary(files: &mut Files) -> u64 {
         assert!(files.has_ordinary_slot());
-        let mut browser = Browser::default();
+        let mut browser = Browser::ordinary(PathBuf::new());
         let id = browser.ensure_id();
         files.index = files.tabs.len();
         files.tabs.push(browser);

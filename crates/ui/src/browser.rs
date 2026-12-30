@@ -11,6 +11,7 @@ use std::{
 use wdeck_protocol::*;
 
 static SERIAL: AtomicU64 = AtomicU64::new(1);
+const SHARE_FILES: &str = "share-files";
 
 #[derive(Clone)]
 struct Bookmark {
@@ -37,6 +38,7 @@ impl Target {
 #[derive(Default)]
 pub struct Browser {
     net: network::Network,
+    ordinary: bool,
     layout: u64,
     pub path: PathBuf,
     pub entries: Vec<Item>,
@@ -65,10 +67,29 @@ pub struct Browser {
 pub enum Operation {
     Back,
     Menu,
+    ShareFiles,
     Select(PickedPath),
     None,
 }
 impl Browser {
+    /// Network delegates have no picker either. Only Files creates ordinary tabs.
+    pub fn ordinary(path: PathBuf) -> Self {
+        Self {
+            ordinary: true,
+            path,
+            ..Self::default()
+        }
+    }
+
+    fn share_location(&self) -> bool {
+        self.ordinary
+            && self.picker.is_none()
+            && self.path.as_os_str().is_empty()
+            && self.filter.is_empty()
+            && !self.loading
+            && !self.refresh_required
+    }
+
     pub(crate) fn target(&self) -> Target {
         let (layout, grant) = if self.net.active {
             self.net.target()
@@ -526,6 +547,13 @@ impl Browser {
                 Field::new("retry", "重新读取").action()
             });
         }
+        if self.share_location() {
+            page.push(
+                Field::new(SHARE_FILES, "远程文件管理")
+                    .glyph("wifi")
+                    .action(),
+            );
+        }
         page
     }
     pub fn up(&mut self, c: &mut Context) -> bool {
@@ -597,16 +625,15 @@ impl Browser {
             return None;
         }
         let context = matches!(event, Action::Context(_) | Action::Nav(Nav::Y));
-        if let Action::Context(id) = &event {
-            self.panel.locate(id);
+        if let Action::Click(id) | Action::Context(id) = &event {
+            if !self.panel.locate(id) {
+                return None;
+            }
         }
         if matches!(
             event,
             Action::Nav(Nav::A | Nav::Y) | Action::Click(_) | Action::Context(_)
         ) {
-            if let Action::Click(id) = &event {
-                self.panel.locate(id);
-            }
             if let Some(key) = self
                 .panel
                 .field()
@@ -623,18 +650,8 @@ impl Browser {
                 self.panel.pan(-dy, false);
                 return None;
             }
-            Action::Click(id) => {
-                if !self.panel.locate(&id) {
-                    return None;
-                }
-                Nav::A
-            }
-            Action::Context(id) => {
-                if !self.panel.locate(&id) {
-                    return None;
-                }
-                return Menu;
-            }
+            Action::Click(_) => Nav::A,
+            Action::Context(_) => return Menu,
             Action::Change(key, value) if key == "files.search" => {
                 self.search(c, value);
                 return None;
@@ -656,7 +673,9 @@ impl Browser {
             }
             Nav::A => {
                 let key = self.panel.field().map(|field| field.key.as_str());
-                if matches!(key, Some("previous-page" | "next-page")) {
+                if key == Some(SHARE_FILES) && self.share_location() {
+                    return ShareFiles;
+                } else if matches!(key, Some("previous-page" | "next-page")) {
                     self.turn_page(c, key == Some("next-page"));
                 } else if let Some(item) = self.selected() {
                     if item.directory {
@@ -815,30 +834,8 @@ impl Browser {
         }
         Operation::None
     }
-    pub fn render(&mut self, c: &mut Context) {
-        self.render_listing(c, false);
-    }
-
-    /// Only the Files host knows whether an unfiltered tab is delegated.
-    pub fn render_ordinary(&mut self, c: &mut Context) {
-        if !self.net.active
-            && self.picker.is_none()
-            && self.path.as_os_str().is_empty()
-            && self.panel.page.field("share-files").is_none()
-        {
-            let mut page = self.panel.page.clone();
-            page.push(
-                Field::new("share-files", "远程文件管理")
-                    .glyph("wifi")
-                    .action(),
-            );
-            self.panel.replace(page);
-        }
-        self.render_listing(c, true);
-    }
-
-    fn reusable_listing(&self, role: Role, ordinary: bool) -> Option<Target> {
-        (ordinary
+    fn reusable_listing(&self, role: Role) -> Option<Target> {
+        (self.ordinary
             && role == Role::Files
             && self.ready
             && self.id != 0
@@ -849,7 +846,7 @@ impl Browser {
         .then(|| self.target())
     }
 
-    fn render_listing(&mut self, c: &mut Context, ordinary: bool) {
+    pub fn render(&mut self, c: &mut Context) {
         if self.net.active {
             return self.net.render(c, self.picker.is_some());
         }
@@ -857,7 +854,7 @@ impl Browser {
             self.refresh(c);
         }
         c.w.set_page(true);
-        let content = if let Some(source) = self.reusable_listing(c.role, ordinary) {
+        let content = if let Some(source) = self.reusable_listing(c.role) {
             self.panel.render_pane(
                 &mut c.art,
                 &c.w,
@@ -1011,6 +1008,35 @@ impl SourceScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_ordinary_locations_page_offers_sharing() {
+        let offers = |tab: &Browser| tab.listing_page().field(SHARE_FILES).is_some();
+        let mut tab = Browser::ordinary(PathBuf::new());
+        assert!(offers(&tab));
+        assert!(!offers(&Browser::default())); // Unfiltered network delegate.
+        assert!(!offers(&Browser::ordinary("/local".into())));
+        tab.picker = Some(Pick::Source);
+        assert!(!offers(&tab));
+        tab.picker = None;
+        tab.filter = "game".into();
+        assert!(!offers(&tab));
+        tab.filter.clear();
+        tab.invalidate_locations();
+        assert!(!offers(&tab));
+        let Command::Browse(request) = tab.request(0, 0, None) else {
+            unreachable!()
+        };
+        assert!(!offers(&tab));
+        tab.receive(Listing {
+            browser: request.browser,
+            serial: request.serial,
+            error: "offline".into(),
+            ..Default::default()
+        });
+        assert!(tab.panel.page.field("retry").is_some());
+        assert!(tab.panel.page.field(SHARE_FILES).is_some());
+    }
 
     #[test]
     fn local_receipts_only_change_the_matching_local_target() {

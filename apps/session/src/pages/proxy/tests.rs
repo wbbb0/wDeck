@@ -40,7 +40,8 @@ fn closing_a_slow_save_drops_the_draft_and_approval_but_settles_its_ticket() {
         enter(&mut current, "profiles", "");
         enter(&mut current, "add", "");
         enter(&mut current, "name", "Old instance");
-        enter(&mut current, "url", "http://old.example:80");
+        enter(&mut current, "host-address", "old.example");
+        enter(&mut current, "port", "80");
         let Some(Request::Save(change)) = current.act("save", "").unwrap() else {
             panic!("expected a pending save")
         };
@@ -49,7 +50,7 @@ fn closing_a_slow_save_drops_the_draft_and_approval_but_settles_its_ticket() {
         current.release();
         assert!(!current.idle());
         assert!(!current.needs_load());
-        assert!(current.page().field("url").is_none());
+        assert!(current.page().field("host-address").is_none());
         assert!(current.settings.is_none());
         assert!(!current.exclusive());
         assert_eq!(current.complete(6, Reply::Error("late")), Completion::Stale);
@@ -75,12 +76,13 @@ fn closing_a_slow_save_drops_the_draft_and_approval_but_settles_its_ticket() {
             Completion::Current
         );
         assert!(current.page().field("profiles").is_some());
-        assert!(current.page().field("url").is_none());
+        assert!(current.page().field("host-address").is_none());
     }
 }
 
 fn network() -> Network {
     Network {
+        local: None,
         kind: Kind::Saved,
         uuid: "da56e6f9-3097-4da2-92d7-238c93120a21".into(),
         name: "Studio".into(),
@@ -102,7 +104,13 @@ fn chooser_and_feature_toggles_are_independent_and_follow_ids() {
     for (name, url) in [("Z", "http://z.example:80"), ("A", "http://a.example:81")] {
         enter(&mut state, "add", "");
         enter(&mut state, "name", name);
-        enter(&mut state, "url", url);
+        let (host, port) = url
+            .strip_prefix("http://")
+            .unwrap()
+            .rsplit_once(':')
+            .unwrap();
+        enter(&mut state, "host-address", host);
+        enter(&mut state, "port", port);
         save(&mut state, "save", "");
     }
     let key = state.page().cursor;
@@ -124,7 +132,8 @@ fn chooser_and_feature_toggles_are_independent_and_follow_ids() {
     assert_eq!(state.page().field("current").unwrap().value, "A");
     enter(&mut state, "profiles", "");
     enter(&mut state, &key, "");
-    enter(&mut state, "url", "http://zz.example:82");
+    enter(&mut state, "host-address", "zz.example");
+    enter(&mut state, "port", "82");
     save(&mut state, "save", "");
     assert_eq!(state.page().cursor, key);
     enter(&mut state, &key, "");
@@ -159,7 +168,8 @@ fn add_and_use_is_one_change_and_cancel_returns_to_selector() {
     assert_eq!(state.panel, Panel::Choose);
     enter(&mut state, "add", "");
     enter(&mut state, "name", "Local");
-    enter(&mut state, "url", "http://localhost:8080");
+    enter(&mut state, "host-address", "localhost");
+    enter(&mut state, "port", "8080");
     save(&mut state, "save", "");
     let stored = state.settings.as_ref().unwrap();
     assert_eq!(
@@ -376,9 +386,107 @@ fn invalid_values_stay_out_of_the_saved_catalog() {
     let mut state = state();
     enter(&mut state, "profiles", "");
     enter(&mut state, "add", "");
-    assert!(state.act("url", "http://name:secret@host:80").is_err());
-    assert!(state.page().field("url").unwrap().value.is_empty());
+    assert!(state
+        .act("host-address", "http://name:secret@host:80")
+        .is_err());
+    assert!(state.page().field("host-address").unwrap().value.is_empty());
     assert!(state.act("save", "").is_err());
     assert!(state.back());
     assert!(state.settings.unwrap().profiles().is_empty());
+}
+
+#[test]
+fn host_modes_keep_separate_drafts_name_and_port_and_omit_gateway_address() {
+    let mut state = state();
+    enter(&mut state, "profiles", "");
+    enter(&mut state, "add", "");
+    enter(&mut state, "name", "我的代理");
+    enter(&mut state, "host-address", "example.test");
+    enter(&mut state, "port", "3128");
+    enter(&mut state, "host-kind", "1");
+    assert_eq!(state.page().field("host-address").unwrap().value, "");
+    enter(&mut state, "host-address", "02:00:00:00:00:01");
+    enter(&mut state, "host-kind", "2");
+    assert!(state.page().field("host-address").is_none());
+    assert!(!state.page().candidate_action("host-pick"));
+    assert_eq!(state.page().field("name").unwrap().value, "我的代理");
+    assert_eq!(state.page().field("port").unwrap().value, "3128");
+    enter(&mut state, "host-kind", "0");
+    assert_eq!(
+        state.page().field("host-address").unwrap().value,
+        "example.test"
+    );
+    enter(&mut state, "host-kind", "1");
+    assert_eq!(
+        state.page().field("host-address").unwrap().value,
+        "02:00:00:00:00:01"
+    );
+    save(&mut state, "save", "");
+    let saved = &state.settings.as_ref().unwrap().profiles()[0];
+    assert!(matches!(saved.endpoint.host(), wdeck_proxy::Host::Mac(_)));
+    assert_eq!(saved.endpoint.port(), 3128);
+}
+
+#[test]
+fn split_port_rejects_invalid_values_without_altering_catalog() {
+    let mut state = state();
+    enter(&mut state, "profiles", "");
+    enter(&mut state, "add", "");
+    enter(&mut state, "name", "IPv6");
+    enter(&mut state, "host-address", "2001:db8::1");
+    for value in ["0", "65536", "x", ""] {
+        enter(&mut state, "port", value);
+        assert!(state.act("save", "").is_err());
+        assert!(state.settings.as_ref().unwrap().profiles().is_empty());
+    }
+    enter(&mut state, "port", "65535");
+    save(&mut state, "save", "");
+    let saved = &state.settings.as_ref().unwrap().profiles()[0];
+    assert_eq!(saved.endpoint.port(), 65535);
+}
+
+#[test]
+fn device_candidates_are_typed_cancelable_and_reject_expired_network() {
+    let mut state = state();
+    let mut network = network();
+    network.local = Some(Box::new(
+        serde_json::from_value(serde_json::json!({
+            "interface":"example0", "index":1, "addresses":["192.0.2.10"], "gateway":"192.0.2.1",
+            "neighbors":[
+                {"ip":"192.0.2.1","name":"设备","mac":"02:00:00:00:00:01","valid":true},
+                {"ip":"192.0.2.2","name":"设备","mac":"02:00:00:00:00:02","valid":true},
+                {"ip":"192.0.2.3","name":"","mac":null,"valid":true}
+            ]
+        }))
+        .unwrap(),
+    ));
+    state.facts.primary = Primary::Known(network);
+    enter(&mut state, "profiles", "");
+    enter(&mut state, "add", "");
+    let fixed = state.host_candidates();
+    assert_eq!(fixed.len(), 3);
+    assert!(fixed[0].1.contains("192.0.2.1") && fixed[0].1.ends_with("（网关）"));
+    assert_eq!(fixed[2].1, "192.0.2.3");
+    enter(&mut state, "host-address", "manual.test");
+    enter(&mut state, "host-pick", "");
+    assert!(state.back());
+    assert_eq!(
+        state.page().field("host-address").unwrap().value,
+        "manual.test"
+    );
+    enter(&mut state, "host-kind", "1");
+    assert_eq!(state.host_candidates().len(), 2);
+    enter(&mut state, "host-pick", "");
+    enter(&mut state, "host-choice-0", "");
+    assert_eq!(
+        state.page().field("host-address").unwrap().value,
+        "02:00:00:00:00:01"
+    );
+    enter(&mut state, "host-pick", "");
+    state.refresh_due = true;
+    assert!(state.act("host-choice-1", "").unwrap().is_none());
+    assert_eq!(
+        state.page().field("host-address").unwrap().value,
+        "02:00:00:00:00:01"
+    );
 }

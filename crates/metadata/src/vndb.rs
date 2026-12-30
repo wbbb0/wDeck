@@ -450,6 +450,7 @@ pub struct VndbClient {
     cache: Mutex<RequestCache>,
     route: Route,
     resolver: Option<fn() -> Result<Route>>,
+    proxy: Mutex<Option<(String, bool)>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -459,6 +460,12 @@ pub struct WorkPage {
 }
 
 impl VndbClient {
+    /// A catalogue worker owns one client per task. Only the last attempt
+    /// can report a connection, including when a retry changed the route.
+    pub fn into_proxy_evidence(self) -> Option<(String, bool)> {
+        self.proxy.into_inner().ok().flatten()
+    }
+
     pub fn with_resolver(resolver: fn() -> Result<Route>) -> Self {
         Self {
             resolver: Some(resolver),
@@ -646,11 +653,7 @@ impl VndbClient {
         limit: usize,
         kind: RequestKind,
     ) -> Result<Vec<u8>> {
-        let attempt = || {
-            let mut command = curl()?;
-            curl_arguments(&mut command, &self.route()?, url, kind, limit);
-            run_curl(command, body, limit)
-        };
+        let attempt = || self.perform(curl()?, url, kind, body, limit);
         let first = attempt();
         if matches!(
             first,
@@ -669,14 +672,13 @@ impl VndbClient {
     pub(crate) fn steam_search(&self, term: &str) -> Result<Vec<u8>> {
         let mut command = curl()?;
         command.args(["--disable", "--get", "--data-urlencode", "term@-"]);
-        curl_arguments(
-            &mut command,
-            &self.route()?,
+        self.perform(
+            command,
             "https://store.steampowered.com/api/storesearch/?l=schinese&cc=us",
             RequestKind::Get,
+            Some(term.as_bytes()),
             MAX_METADATA_BYTES,
-        );
-        run_curl(command, Some(term.as_bytes()), MAX_METADATA_BYTES)
+        )
     }
 
     /// Keep authorization headers in stdin only. The endpoint is fixed even
@@ -684,14 +686,41 @@ impl VndbClient {
     pub(crate) fn igdb_request(&self, config: &[u8]) -> Result<Vec<u8>> {
         let mut command = curl()?;
         command.args(["--disable", "--config", "-"]);
-        curl_arguments(
-            &mut command,
-            &self.route()?,
+        self.perform(
+            command,
             "https://api.igdb.com/v4/games",
             RequestKind::Get,
+            Some(config),
             MAX_METADATA_BYTES,
-        );
-        run_curl(command, Some(config), MAX_METADATA_BYTES)
+        )
+    }
+
+    fn perform(
+        &self,
+        mut command: Command,
+        url: &str,
+        kind: RequestKind,
+        body: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        if let Ok(mut previous) = self.proxy.lock() {
+            *previous = None;
+        }
+        let route = self.route()?;
+        curl_arguments(&mut command, &route, url, kind, limit);
+        run_curl(command, body, limit, |code, data| {
+            let Some((host, _)) = url.strip_prefix("https://").and_then(|s| s.split_once('/'))
+            else {
+                return;
+            };
+            if let (Some(ep), Some(connected)) =
+                (route.endpoint(), route.curl_evidence(host, code, data))
+            {
+                if let Ok(mut result) = self.proxy.lock() {
+                    *result = Some((ep.authority().to_owned(), connected));
+                }
+            }
+        })
     }
 }
 
@@ -778,7 +807,12 @@ fn curl_arguments(
     command.arg("--").arg(url);
 }
 
-fn run_curl(mut command: Command, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>> {
+fn run_curl(
+    mut command: Command,
+    body: Option<&[u8]>,
+    limit: usize,
+    observed: impl FnOnce(Option<i32>, &[u8]),
+) -> Result<Vec<u8>> {
     let mut child = command
         .stdin(if body.is_some() {
             Stdio::piped()
@@ -816,6 +850,7 @@ fn run_curl(mut command: Command, body: Option<&[u8]>, limit: usize) -> Result<V
         .wait()
         .map_err(|_| MetadataError::NetworkUnavailable)?
         .code();
+    observed(code, &bytes);
     // A rejected HTTPS CONNECT reports the proxy's status separately from
     // the origin status (often 000), even when curl itself exits with 56.
     if let Some(cut) = bytes.len().checked_sub(4) {
@@ -854,6 +889,51 @@ fn run_curl(mut command: Command, body: Option<&[u8]>, limit: usize) -> Result<V
 #[cfg(test)]
 mod proxy_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_last_explicit_catalogue_transfer_can_report_proxy_health() {
+        let client = || {
+            VndbClient::with_route(Route::Http {
+                endpoint: "http://proxy.test:3128".parse().unwrap(),
+                no_proxy: "localhost,example.test".into(),
+            })
+        };
+        let call = |c: &VndbClient, url: &str, script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.env_clear().args(["-c", script]);
+            c.perform(command, url, RequestKind::Get, None, 64)
+        };
+        let url = Endpoint::Work.url();
+        let failed = r"printf '\n000\n000'; exit 7";
+        let success = r"printf 'body\n200\n200'";
+        let c = client();
+        assert_eq!(
+            call(&c, url, failed),
+            Err(MetadataError::NetworkUnavailable)
+        );
+        assert_eq!(
+            c.into_proxy_evidence(),
+            Some(("proxy.test:3128".into(), false))
+        );
+        let c = client();
+        assert!(call(&c, url, failed).is_err());
+        assert_eq!(call(&c, url, success).unwrap(), b"body");
+        assert_eq!(
+            c.into_proxy_evidence(),
+            Some(("proxy.test:3128".into(), true))
+        );
+        let c = client();
+        assert!(call(&c, url, success).is_ok());
+        assert_eq!(
+            call(&c, url, r"printf '\n000\n407'; exit 56"),
+            Err(MetadataError::ProxyUnavailable)
+        );
+        assert_eq!(c.into_proxy_evidence(), None);
+        let c = client();
+        assert!(call(&c, "https://cdn.example.test/file", failed).is_err());
+        assert_eq!(c.into_proxy_evidence(), None);
+    }
 
     #[test]
     fn catalogue_queries_do_not_request_screenshots() {

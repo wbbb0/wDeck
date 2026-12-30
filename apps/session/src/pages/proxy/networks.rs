@@ -46,7 +46,7 @@ impl Target {
     pub(super) fn matches(&self, current: &Snapshot) -> bool {
         if self.primary {
             return self.epoch.as_ref().is_none_or(Epoch::current)
-                && matches!(&current.primary, Primary::Known(network) if network == &self.network);
+                && matches!(&current.primary, Primary::Known(network) if network.same_activation(&self.network));
         }
         match self.network.kind {
             Kind::Saved => current.profile.as_ref() == Some(&self.network),
@@ -209,7 +209,7 @@ pub(super) fn choices(settings: &Settings, n: &Network) -> Page {
         if selected {
             page.cursor.clone_from(&key);
         }
-        page.push(choice(key, &profile.name, selected).note(profile.endpoint.url()));
+        page.push(choice(key, &profile.name, selected).note(profile.endpoint.label()));
     }
     page.push(Field::new("add", "添加代理").action().glyph("add"));
     page
@@ -237,7 +237,7 @@ pub(super) fn replacement(settings: &Settings, facts: &Networks, id: &str) -> Pa
     for p in settings.profiles().iter().filter(|p| p.id != id) {
         page.push(
             Field::new(format!("use.{}", p.id), &p.name)
-                .note(p.endpoint.url())
+                .note(p.endpoint.label())
                 .action(),
         );
     }

@@ -1,9 +1,11 @@
 //! Settings owns the draft. Only a confirmed change reaches the serialized I/O lane.
 use super::*;
+mod hosts;
 mod migration;
 mod networks;
+use hosts::HostDraft;
 use networks::{references, Epoch, Networks, Target};
-use wdeck_proxy::{integration, Endpoint, Scope, Settings};
+use wdeck_proxy::{integration, Scope, Settings};
 use wdeck_proxy::{
     network::{Kind, Network, Primary},
     NetworkKey,
@@ -108,6 +110,7 @@ pub(super) struct State {
     settings: Option<Settings>,
     panel: Panel,
     pending: Option<u64>,
+    identity_refresh: bool,
     released: bool,
     approval: Option<Box<Change>>,
     error: String,
@@ -119,6 +122,8 @@ pub(super) struct State {
     migration: Migration,
     replacement: Option<String>,
     refresh_due: bool,
+    host_choices: Option<Vec<(String, String)>>,
+    host_choice_offset: usize,
 }
 
 #[derive(Default, PartialEq, Debug)]
@@ -156,7 +161,7 @@ enum Draft {
     Profile {
         id: Option<String>,
         name: String,
-        url: String,
+        host: HostDraft,
     },
     Bypass {
         old: Option<String>,
@@ -190,9 +195,9 @@ impl Draft {
         }
     }
 
-    fn page(&self, settings: &Settings) -> Page {
+    fn page(&self, settings: &Settings, candidates: bool) -> Page {
         let mut page = match self {
-            Self::Profile { id, name, url } => {
+            Self::Profile { id, name, host } => {
                 let mut page = Page::new(
                     "proxy.profile",
                     if id.is_some() {
@@ -201,17 +206,11 @@ impl Draft {
                         "添加代理"
                     },
                 )
-                .fields([
-                    Field::new("name", "名称")
-                        .value(name)
-                        .keep_edit()
-                        .edit(wdeck_proxy::MAX_NAME_CHARS),
-                    Field::new("url", "代理 URL")
-                        .value(url)
-                        .note("http://主机:端口")
-                        .keep_edit()
-                        .edit(Endpoint::MAX_LENGTH),
-                ]);
+                .fields([Field::new("name", "名称")
+                    .value(name)
+                    .keep_edit()
+                    .edit(wdeck_proxy::MAX_NAME_CHARS)]);
+                host.fields(&mut page, candidates);
                 if let Some(id) = id {
                     let hooks = integration::external_hooks_supported();
                     let mut delete = delete_action();
@@ -250,8 +249,8 @@ impl Draft {
             Self::Profile { id: Some(id), .. } if remove => settings.remove_profile(id)?,
             Self::Bypass { old: Some(old), .. } if remove => settings.remove_bypass(old)?,
             _ if remove => return Err(std::io::Error::other("该条目已不存在")),
-            Self::Profile { id, name, url } => {
-                settings.put_profile(id.as_deref(), name, url)?;
+            Self::Profile { id, name, host } => {
+                settings.put_target(id.as_deref(), name, host.target()?)?;
             }
             Self::Bypass { old, value } => {
                 settings.put_bypass(old.as_deref(), value)?;
@@ -335,7 +334,7 @@ fn list(settings: &Settings, bypass: bool) -> Page {
         p.push(Field::new("bypass", "绕过代理").value(format!("{} 项", settings.bypass().len())));
         for (index, profile) in settings.profiles().iter().enumerate() {
             let mut field = Field::new(format!("profile.{}", profile.id), &profile.name)
-                .note(profile.endpoint.url())
+                .note(profile.endpoint.label())
                 .value(format!(
                     "{} 个网络",
                     references(settings, &profile.id).count()
@@ -424,13 +423,52 @@ impl State {
         }
     }
 
+    pub(super) fn overview_visible(&self) -> bool {
+        self.settings.is_some() && !self.exclusive() && self.panel == Panel::Overview
+    }
+
     fn ready_to_refresh(&self) -> bool {
         self.idle()
             && self.approval.is_none()
-            && matches!(self.panel, Panel::Overview | Panel::Wired)
+            && matches!(
+                self.panel,
+                Panel::Overview | Panel::Wired | Panel::Editor(Draft::Profile { .. })
+            )
+    }
+
+    fn host_candidates(&self) -> Vec<(String, String)> {
+        if self.identity_refresh
+            || self.refresh_due
+            || self.epoch.as_ref().is_some_and(|epoch| !epoch.current())
+        {
+            return vec![];
+        }
+        let Panel::Editor(Draft::Profile { host, .. }) = &self.panel else {
+            return vec![];
+        };
+        hosts::candidates(&self.facts.primary, host.kind)
     }
 
     pub(super) fn page(&self) -> Page {
+        if let Some(choices) = &self.host_choices {
+            let mut page = Page::new("proxy.hosts", "选择局域网设备");
+            for (index, (_, label)) in choices
+                .iter()
+                .enumerate()
+                .skip(self.host_choice_offset)
+                .take(12)
+            {
+                page.push(Field::new(format!("host-choice-{index}"), label).action());
+            }
+            if self.host_choice_offset > 0 {
+                page.push(Field::new("host-previous", "上一页").action());
+            }
+            if self.host_choice_offset + 12 < choices.len() {
+                page.push(Field::new("host-next", "下一页").action());
+            }
+            page.push(Field::new("cancel", "取消").cancel());
+            return page;
+        }
         let Some(settings) = &self.settings else {
             let mut page = Page::new("proxy", "网络代理");
             if self.pending.is_some() {
@@ -478,7 +516,7 @@ impl State {
                 }
                 Panel::Profiles | Panel::Bypass => list(settings, self.panel == Panel::Bypass),
                 Panel::Editor(draft) => {
-                    let mut page = draft.page(settings);
+                    let mut page = draft.page(settings, !self.host_candidates().is_empty());
                     if self.target.is_some() {
                         if let Some(save) = page.fields.iter_mut().find(|f| f.key == "save") {
                             save.label = "保存并使用".into();
@@ -520,7 +558,13 @@ impl State {
         if page.field(&self.cursor).is_some() {
             page.cursor.clone_from(&self.cursor);
         }
-        if self.pending.is_some() {
+        if self.identity_refresh && matches!(self.panel, Panel::Editor(Draft::Profile { .. })) {
+            for f in &mut page.fields {
+                if !matches!(f.key.as_str(), "name" | "host-address" | "port") {
+                    f.disabled = true
+                }
+            }
+        } else if self.pending.is_some() {
             return page.waiting("正在核对代理设置");
         }
         if !self.error.is_empty() {
@@ -530,6 +574,10 @@ impl State {
     }
 
     pub(super) fn back(&mut self) -> bool {
+        if self.host_choices.take().is_some() {
+            self.cursor = "host-address".into();
+            return true;
+        }
         if self.pending.is_some() {
             return false;
         }
@@ -578,13 +626,49 @@ impl State {
         true
     }
     fn act(&mut self, key: &str, value: &str) -> std::io::Result<Option<Request>> {
-        if self.pending.is_some() {
+        if self.pending.is_some()
+            && !(self.identity_refresh && matches!(key, "name" | "host-address" | "port"))
+        {
             return Ok(None);
         }
         self.error.clear();
         self.cursor.clear();
         if key == "cancel" {
             self.back();
+            return Ok(None);
+        }
+        if self.host_choices.is_some() {
+            if key == "host-next" {
+                self.host_choice_offset += 12;
+            } else if key == "host-previous" {
+                self.host_choice_offset = self.host_choice_offset.saturating_sub(12);
+            } else if let Some(index) = key
+                .strip_prefix("host-choice-")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                let choices = self.host_choices.take().unwrap_or_default();
+                if let Some((value, _)) = choices
+                    .get(index)
+                    .filter(|choice| self.host_candidates().contains(choice))
+                {
+                    if let Panel::Editor(Draft::Profile { host, .. }) = &mut self.panel {
+                        match host.kind {
+                            0 => host.fixed.clone_from(value),
+                            1 => host.mac.clone_from(value),
+                            _ => {}
+                        }
+                    }
+                }
+                self.cursor = "host-address".into();
+            }
+            return Ok(None);
+        }
+        if key == "host-pick" {
+            let choices = self.host_candidates();
+            if !choices.is_empty() {
+                self.host_choices = Some(choices);
+                self.host_choice_offset = 0;
+            }
             return Ok(None);
         }
         if self.approval.is_some() {
@@ -718,7 +802,7 @@ impl State {
                 self.panel = Panel::Editor(Draft::Profile {
                     id: None,
                     name: String::new(),
-                    url: String::new(),
+                    host: HostDraft::default(),
                 })
             }
             (Panel::Bypass, "add") => {
@@ -736,7 +820,7 @@ impl State {
                     self.panel = Panel::Editor(Draft::Profile {
                         id: Some(profile.id.clone()),
                         name: profile.name.clone(),
-                        url: profile.endpoint.url().to_owned(),
+                        host: HostDraft::from_target(&profile.endpoint),
                     });
                 }
             }
@@ -753,11 +837,29 @@ impl State {
                 }
             }
             (Panel::Editor(Draft::Profile { name, .. }), "name") => value.clone_into(name),
-            (Panel::Editor(Draft::Profile { url, .. }), "url") => {
-                if value.contains('@') {
-                    return Err(std::io::Error::other("不支持包含凭据的代理地址"));
+            (Panel::Editor(Draft::Profile { host, .. }), "host-kind") => {
+                let kind = value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|kind| *kind <= 2)
+                    .ok_or_else(|| std::io::Error::other("请选择代理主机类型"))?;
+                host.kind = kind;
+                self.cursor = "host-kind".into();
+            }
+            (Panel::Editor(Draft::Profile { host, .. }), "host-address") => {
+                if value.contains('@') || value.contains("://") {
+                    return Err(std::io::Error::other(
+                        "请输入不含协议、端口或凭据的主机地址",
+                    ));
                 }
-                value.clone_into(url);
+                match host.kind {
+                    0 => value.clone_into(&mut host.fixed),
+                    1 => value.clone_into(&mut host.mac),
+                    _ => {}
+                }
+            }
+            (Panel::Editor(Draft::Profile { host, .. }), "port") => {
+                value.clone_into(&mut host.port)
             }
             (Panel::Editor(Draft::Bypass { value: entry, .. }), "address") => {
                 value.clone_into(entry)
@@ -781,12 +883,12 @@ impl State {
                     let Draft::Profile {
                         id: None,
                         name,
-                        url,
+                        host,
                     } = draft
                     else {
                         return Ok(None);
                     };
-                    let id = next.put_profile(None, name, url)?;
+                    let id = next.put_target(None, name, host.target()?)?;
                     if let Some(snapshot) = &self.facts.snapshot {
                         next.prune_disconnected(snapshot);
                     }
@@ -808,6 +910,7 @@ impl State {
             return Completion::Stale;
         }
         self.pending = None;
+        self.identity_refresh = false;
         if std::mem::take(&mut self.released) {
             return Completion::Released(match reply {
                 Reply::Error(message) => Some(message),
@@ -824,14 +927,15 @@ impl State {
                 self.settings = Some(value);
             }
             Reply::Facts(facts) => {
+                self.host_choices = None;
                 self.facts = *facts;
                 self.migration.network = 0;
             }
             Reply::Saved(value) => {
                 if let Panel::Editor(draft) = &self.panel {
                     self.cursor = match draft {
-                        Draft::Profile { url, .. } => url
-                            .parse::<Endpoint>()
+                        Draft::Profile { host, .. } => host
+                            .target()
                             .ok()
                             .and_then(|e| value.profiles().iter().find(|p| p.endpoint == e))
                             .map(|p| format!("profile.{}", p.id)),
@@ -926,11 +1030,16 @@ impl Core {
         self.push(SETTINGS, View::Proxy)
     }
 
+    pub(crate) fn proxy_overview_visible(&self) -> bool {
+        self.pages.view_ref(SETTINGS) == Some(&View::Proxy) && self.pages.proxy.overview_visible()
+    }
+
     pub(crate) fn proxy_network_changed(&mut self) -> Result<()> {
         for role in [SETTINGS, Role::Shell, Role::Home] {
             self.refresh_wifi_identity(role);
         }
         self.pages.proxy.refresh_due = true;
+        self.pages.proxy.host_choices = None;
         if self.pages.view(SETTINGS) == Some(View::Proxy) {
             self.resume_proxy()?;
         }
@@ -942,6 +1051,8 @@ impl Core {
         if state.refresh_due && state.ready_to_refresh() {
             let request = if state.panel == Panel::Wired {
                 Request::Batch(None)
+            } else if matches!(state.panel, Panel::Editor(Draft::Profile { .. })) {
+                Request::Identity
             } else {
                 Request::Refresh
             };
@@ -952,6 +1063,7 @@ impl Core {
 
     pub(super) fn proxy_request(&mut self, request: Request) {
         let ticket = self.pages.next();
+        let identity = matches!(request, Request::Identity);
         let refresh = !matches!(request, Request::Save(_));
         let snapshot = refresh.then(|| Epoch::new(self.network_epoch()));
         if self.workers.queue(Work::Proxy(ticket, request)) {
@@ -959,6 +1071,7 @@ impl Core {
                 self.pages.proxy.epoch = snapshot;
                 self.pages.proxy.refresh_due = false;
             }
+            self.pages.proxy.identity_refresh = identity;
             self.pages.proxy.pending = Some(ticket);
         } else {
             self.pages.proxy.error = "任务队列繁忙，请稍后重试".into();
@@ -968,6 +1081,12 @@ impl Core {
     pub(super) fn proxy_field(&mut self, role: Role, key: &str, value: &str) -> Result<()> {
         if !self.pages.settings_current(role, &View::Proxy) {
             return Ok(());
+        }
+        if let Some(generation) = key
+            .strip_prefix("health.retry.")
+            .and_then(|v| v.parse().ok())
+        {
+            return self.proxy_retry(generation);
         }
         if key == "later" {
             return self.request_settings_back();

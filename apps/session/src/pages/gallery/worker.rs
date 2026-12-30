@@ -32,6 +32,29 @@ pub(super) fn grant(e: &Entry, token: &Cancellation) -> Result<(File, GalleryVie
     Ok((file, v))
 }
 
+pub(super) fn decode(f: &File, expected: Option<ImageFormat>) -> Result<DynamicImage> {
+    ensure!(f.metadata()?.len() <= 64 * 1024 * 1024);
+    let mut reader = ImageReader::new(std::io::BufReader::new(f)).with_guessed_format()?;
+    ensure!(matches!(
+        reader.format(),
+        Some(ImageFormat::Png | ImageFormat::Jpeg)
+    ));
+    ensure!(expected.is_none() || reader.format() == expected);
+    let mut lim = Limits::default();
+    lim.max_image_width = Some(8192);
+    lim.max_image_height = Some(8192);
+    lim.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(lim);
+    use image::ImageDecoder;
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    ensure!(u64::from(w) * u64::from(h) <= 16_777_216);
+    let orientation = decoder.orientation()?;
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
 pub(super) fn thumbnail(e: &Entry, cache: &tempfile::TempDir, c: &Cancellation) -> Thumb {
     fn render(e: &Entry, cache: &tempfile::TempDir, c: &Cancellation) -> Result<Thumb> {
         let f = e.open()?;
@@ -49,25 +72,7 @@ pub(super) fn thumbnail(e: &Entry, cache: &tempfile::TempDir, c: &Cancellation) 
                 )
             }
             Kind::Image => {
-                ensure!(f.metadata()?.len() <= 64 * 1024 * 1024);
-                let mut reader =
-                    ImageReader::new(std::io::BufReader::new(f)).with_guessed_format()?;
-                ensure!(matches!(
-                    reader.format(),
-                    Some(ImageFormat::Png | ImageFormat::Jpeg)
-                ));
-                let mut lim = Limits::default();
-                lim.max_image_width = Some(8192);
-                lim.max_image_height = Some(8192);
-                lim.max_alloc = Some(128 * 1024 * 1024);
-                reader.limits(lim);
-                use image::ImageDecoder;
-                let mut decoder = reader.into_decoder()?;
-                let (w, h) = decoder.dimensions();
-                ensure!(u64::from(w) * u64::from(h) <= 16_777_216);
-                let orientation = decoder.orientation()?;
-                let mut img = DynamicImage::from_decoder(decoder)?;
-                img.apply_orientation(orientation);
+                let img = decode(&f, None)?;
                 (img.thumbnail(384, 216), 0)
             }
         };

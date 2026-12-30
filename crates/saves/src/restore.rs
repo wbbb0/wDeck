@@ -15,7 +15,7 @@ use std::io::Read;
 use uuid::Uuid;
 use wdeck_storage::fs::{remove_child, Dir};
 
-const ACTIVE: &str = "restore-active";
+pub(crate) const ACTIVE: &str = "restore-active";
 const INTENT: &str = "intent.json";
 const DONE: &str = "done.json";
 const SCRATCH_OWNER: &str = "owner.json";

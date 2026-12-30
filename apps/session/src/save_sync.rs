@@ -361,6 +361,15 @@ impl Core {
         self.request_sync(id, Kind::Upload);
         self.sync_refresh(id)
     }
+    pub(crate) fn shared_save_changed(&mut self, id: Uuid) -> Result<()> {
+        if self.sync_enabled(id) {
+            let mut track = self.track(id);
+            track.pair.pending = true;
+            self.save_track(id, track)?;
+        }
+        self.sync.details.remove(&id);
+        self.sync_refresh(id)
+    }
     pub(crate) fn sync_notice_game(&self, route: &str) -> Option<db::Record> {
         let id = route.strip_prefix("save-sync:")?.parse::<Uuid>().ok()?;
         self.games

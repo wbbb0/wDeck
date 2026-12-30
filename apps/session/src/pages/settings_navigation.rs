@@ -239,7 +239,7 @@ impl Pages {
                     | ("bluetooth", "device.bt.pin", true)
                     | ("display", "bottom.seconds", false)
             ),
-            View::Proxy => !secret && matches!(key, "name" | "url" | "address"),
+            View::Proxy => !secret && matches!(key, "name" | "host-address" | "port" | "address"),
             View::SaveSync => matches!((key, secret), ("device-name", false) | ("password", true)),
             _ => false,
         }
@@ -692,7 +692,8 @@ mod tests {
     fn proxy_pin_and_timeout_editors_cannot_exchange_field_types() {
         for (view, key, private) in [
             (View::Proxy, "name", false),
-            (View::Proxy, "url", false),
+            (View::Proxy, "host-address", false),
+            (View::Proxy, "port", false),
             (View::Proxy, "address", false),
             (View::SaveSync, "device-name", false),
             (View::SaveSync, "password", true),

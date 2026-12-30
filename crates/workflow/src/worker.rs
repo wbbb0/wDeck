@@ -101,7 +101,7 @@ pub(crate) enum Completion {
     Operation(Box<storage::OperationReport>),
     RestorePrepared(Result<Box<storage::PreparedRestore>>),
     Cleanup(Box<Job>, Result<()>),
-    Metadata(u64, Result<Metadata>),
+    Metadata(u64, Result<Metadata>, Option<(String, bool)>),
     Submission(u64, Result<Box<crate::submission::Saved>>),
     DiscardedArt(uuid::Uuid, bool),
     Promoted(
@@ -587,25 +587,24 @@ pub(crate) fn dispatch_metadata(
     std::thread::Builder::new()
         .name("wdeck-metadata".into())
         .spawn(move || {
-            let result = metadata(action, backend.as_ref());
+            let client = VndbClient::with_resolver(network_route);
+            let result = metadata(action, backend.as_ref(), &client);
             let _ = send.send(WorkerEvent {
                 key,
-                completion: Completion::Metadata(token, result),
+                completion: Completion::Metadata(token, result, client.into_proxy_evidence()),
             });
         })
         .map(drop)
 }
 
-fn metadata(action: Action, backend: Option<&LocalBackend>) -> Result<Metadata> {
+fn metadata(
+    action: Action,
+    backend: Option<&LocalBackend>,
+    client: &VndbClient,
+) -> Result<Metadata> {
     Ok(match action {
-        Action::Lookup(query, page) => Metadata::Works(
-            page,
-            VndbClient::with_resolver(network_route).lookup_page(&query, page)?,
-        ),
-        Action::Releases(work, page) => Metadata::Releases(
-            page,
-            VndbClient::with_resolver(network_route).releases(&work, page)?,
-        ),
+        Action::Lookup(query, page) => Metadata::Works(page, client.lookup_page(&query, page)?),
+        Action::Releases(work, page) => Metadata::Releases(page, client.releases(&work, page)?),
         Action::Local(slot, path, cache) => {
             let (parent, name) = storage::fs::Dir::follow_parent(&path)?;
             let file = parent.read_at(&name, true)?;

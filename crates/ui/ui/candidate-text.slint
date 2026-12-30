@@ -1,0 +1,54 @@
+import { Palette, Label, Glyph, Line } from "theme.slint";
+import { ScrollSurface } from "scroll.slint";
+
+export component CandidateText inherits Rectangle {
+    in property <Line> data;
+    in property <bool> selected;
+    in property <bool> interactive;
+    in property <int> input-context;
+    private property <bool> values:!data.disabled && (data.details || data.kind=="choice");
+    private property <bool> editable:!data.disabled && data.kind=="text";
+    private property <length> edit-width:editable ? 46*Palette.u : 0px;
+    callback click(string);
+    callback menu(string);
+    callback pan(string,float);
+    callback wheel(float);
+    Label {x:2*Palette.u;y:0px;width:parent.width*0.48;height:21*Palette.u;text:root.data.title;font-weight:700;}
+    Label {
+        x:parent.width*0.48;y:0px;width:parent.width - self.x - 2*Palette.u;height:21*Palette.u;
+        text:root.data.note;font-size:12*Palette.u;horizontal-alignment:right;color:Palette.subtle;
+    }
+    Rectangle {
+        x:0px;y:28*Palette.u;width:parent.width;height:parent.height - self.y;
+        background:root.selected || field.has-hover ? Palette.pick : Palette.paper;
+        border-width:1px;border-color:Palette.line;border-radius:11*Palette.u;
+        Label {
+            x:14*Palette.u;
+            width:parent.width - self.x - root.edit-width - (root.values ? 36 : 14)*Palette.u;
+            text:root.data.value;font-size:15*Palette.u;
+            color:root.data.disabled ? Palette.low : Palette.ink;
+        }
+        if root.values : Glyph {
+            x:parent.width - root.edit-width - self.width - 13*Palette.u;
+            y:(parent.height - self.height)/2;kind:"down";ink:Palette.subtle;
+        }
+        field:=ScrollSurface {
+            x:0px;y:0px;width:parent.width - root.edit-width;height:parent.height;
+            enabled:root.interactive;input-context:root.input-context;
+            surface:"sheet";identity:root.data.id;
+            tap=>{root.click(root.data.id);}menu=>{if root.editable {root.menu(root.data.id);}}
+            pan(phase,dy)=>{root.pan(phase,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+        }
+        if root.editable : Rectangle {
+            x:parent.width - self.width;y:0px;width:root.edit-width;height:parent.height;
+            background:edit.has-hover ? Palette.pick : transparent;
+            border-radius:11*Palette.u;
+            Glyph {x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;kind:"edit";ink:Palette.accent-ink;}
+            edit:=ScrollSurface {
+                enabled:root.interactive;input-context:root.input-context;surface:"sheet";identity:root.data.id;
+                tap=>{root.menu(root.data.id);}menu=>{root.menu(root.data.id);}
+                pan(phase,dy)=>{root.pan(phase,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+            }
+        }
+    }
+}

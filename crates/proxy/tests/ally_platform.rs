@@ -66,7 +66,8 @@ fn verify_store(root: &Path) {
         owner: String::new(),
         active: String::new(),
         path: String::new(),
-        binding: String::new(),
+        binding: Box::default(),
+        local: None,
     };
     let key = NetworkKey::from(&network);
     let primary = Primary::Known(network);

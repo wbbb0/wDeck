@@ -71,12 +71,53 @@ impl Fixture {
             &self.db,
             WorkerEvent {
                 key: key.into(),
-                completion: Completion::Metadata(token, result),
+                completion: Completion::Metadata(token, result, None),
             },
             |_, _, _| unreachable!("fixture does not publish"),
         )?;
         Ok(())
     }
+}
+
+#[test]
+fn metadata_transport_feedback_expires_with_the_business_request() -> Result<()> {
+    for stale in [false, true] {
+        let mut f = Fixture::new()?;
+        f.workflow.task(&f.key)?.editor.native_steam = Some(2492660);
+        f.field("tab-prev", "")?;
+        f.field("tab-prev", "")?;
+        f.field("library-assets", "")?;
+        let (token, _) = f.request();
+        if stale {
+            f.workflow
+                .network_epoch
+                .fetch_add(2, std::sync::atomic::Ordering::AcqRel);
+        }
+        let mut receipt = |token| {
+            f.workflow.handle(
+                &f.db,
+                WorkerEvent {
+                    key: f.key.clone(),
+                    completion: Completion::Metadata(
+                        token,
+                        Err(wdeck_metadata::MetadataError::NetworkUnavailable.into()),
+                        Some(("proxy.test:3128".into(), false)),
+                    ),
+                },
+                |_, _, _| unreachable!(),
+            )
+        };
+        assert!(receipt(token + 1)?.is_empty());
+        let returned = receipt(token)?;
+        if stale {
+            assert!(returned.is_empty());
+        } else {
+            assert!(matches!(returned.as_slice(),
+                [Outcome::ProxyEvidence(endpoint, false)] if endpoint == "proxy.test:3128"));
+        }
+        assert!(receipt(token)?.is_empty());
+    }
+    Ok(())
 }
 
 #[test]
@@ -173,7 +214,7 @@ fn stale_metadata_cannot_complete_a_pending_import_save() -> Result<()> {
     let private_error = || anyhow!("private data from an image helper");
     for completion in [
         Completion::Submission(2, Err(private_error())),
-        Completion::Metadata(3, Ok(Metadata::Committed(vec![String::new(); 4]))),
+        Completion::Metadata(3, Ok(Metadata::Committed(vec![String::new(); 4])), None),
     ] {
         let result = f.workflow.handle(
             &f.db,

@@ -318,6 +318,27 @@ impl Core {
                 game.install.position_version,
             )
         });
-        Ok(self.archives.view(Uuid::parse_str(id)?, attached, ready))
+        let install = Uuid::parse_str(id)?;
+        self.archives.view(install, attached, ready);
+        let candidate = self
+            .shared_candidates()?
+            .into_iter()
+            .find(|item| item.install == install)
+            .map(|item| wdeck_archive_ui::SharedCandidate {
+                id: item.id,
+                title: item.title,
+                changes: item
+                    .changes
+                    .into_iter()
+                    .map(|change| wdeck_archive_ui::SharedChange {
+                        before: change.before(),
+                        after: change.after(),
+                        name: change.name,
+                    })
+                    .collect(),
+            });
+        self.archives
+            .shared_candidate(install, candidate, self.share.saves.busy_for(install));
+        self.archives.page(install).context("missing save page")
     }
 }

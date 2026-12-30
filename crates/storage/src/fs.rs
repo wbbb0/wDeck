@@ -311,7 +311,8 @@ impl RootIdentity {
         Self::from_file(&dir.0)
     }
 
-    pub(crate) fn from_file(file: &File) -> io::Result<Self> {
+    /// Durable publication evidence for a pinned local file or directory.
+    pub fn from_file(file: &File) -> io::Result<Self> {
         let volume_uuid = with_mount(file, |mount| {
             match classify_filesystem(mount.filesystem) {
                 MountClass::Local => {}

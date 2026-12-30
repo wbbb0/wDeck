@@ -22,6 +22,7 @@ mod panel;
 mod picker;
 pub mod scroll;
 mod settings;
+pub mod share;
 mod transfer;
 mod transport;
 pub mod uri;
@@ -321,6 +322,7 @@ pub struct Context {
     edit: Option<Edit>,
     editor_limit: usize,
     editor_token: u64,
+    private_surface: Option<u64>,
     pending_secret: Option<PendingSecret>,
     pointer_action: bool,
     last_y: Option<Instant>,
@@ -655,6 +657,26 @@ impl Context {
         self.local = None;
         self.end_edit();
     }
+    pub fn next_surface_token(&mut self) -> u64 {
+        self.editor_token = self.editor_token.wrapping_add(1).max(1);
+        self.editor_token
+    }
+    pub fn begin_private_surface(&mut self) -> u64 {
+        self.clear();
+        if let Some(token) = self.private_surface.take() {
+            self.send(Command::PrivateSurface(Privacy::End(token)));
+        }
+        let token = self.next_surface_token();
+        self.private_surface = Some(token);
+        self.send(Command::PrivateSurface(Privacy::Begin(token)));
+        token
+    }
+    pub fn end_private_surface(&mut self, token: u64) {
+        if self.private_surface == Some(token) {
+            self.private_surface = None;
+            self.send(Command::PrivateSurface(Privacy::End(token)));
+        }
+    }
     pub fn busy(&self) -> bool {
         self.picker.is_some()
             || self.local.is_some()
@@ -669,7 +691,7 @@ impl Context {
         self.editor(title, initial, limit, secret, Edit::Custom(key.into()));
     }
     fn editor(&mut self, title: &str, initial: &str, limit: usize, secret: bool, edit: Edit) {
-        if self.sidebar() {
+        if self.sidebar() || self.private_surface.is_some() {
             return;
         }
         if self.pending_secret.is_some() || (self.role == Role::Files && self.edit.is_some()) {
@@ -1509,7 +1531,6 @@ impl Runtime {
             Action::Receive(Event::Hello { .. }) => return,
             Action::Receive(Event::PreviewShielded(token)) => {
                 c.confirm_private_editor(token);
-                event = Action::Render;
             }
             Action::Receive(Event::ShowSwitcher) => {
                 if c.role == Role::Switcher
@@ -2286,11 +2307,11 @@ impl Runtime {
                                 }
                             }
                         }
-                        let metadata = p.metadata_text(field);
+                        let metadata = p.candidate_text(field);
                         let caption = match &field.control {
                             Control::Curve(_) => Some("调整"),
                             Control::Toggle(_) if p.editor.is_some() => Some("切换"),
-                            Control::Text { .. } if p.metadata_candidates(field) => Some("选择"),
+                            Control::Text { .. } if p.text_candidates(field) => Some("选择"),
                             Control::Text { .. } => Some("编辑"),
                             Control::Choice { .. } => Some("选择"),
                             Control::Image(_) => Some("查看图片"),

@@ -170,3 +170,45 @@ fn warnings_actor_waits_for_cold_shell_and_drops_retargeted_requests() -> Result
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires isolated X11 and built Home and Shell"]
+fn warnings_actor_reissues_grants_even_when_same_named_targets_replace() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+    core.focus.current = Some(Scene {
+        base: Target::ui(SETTINGS, 1, "settings".into()),
+        layer: Some(Layer::new(Role::Shell, 2, false)),
+    });
+    core.focus.confirmed = true;
+    let proxy = |generation| warnings::ProxyWarning {
+        generation,
+        name: "同名代理".into(),
+        endpoint: "同一终点".into(),
+        reason: "无法连接代理服务器".into(),
+        checked_at: "刚刚".into(),
+        checking: false,
+        actions: vec![warnings::ProxyAction::Retry],
+    };
+    core.set_test_warning(true)?;
+    let history = core.notices.page(false);
+    core.set_proxy_warning(Some(proxy(1)))?;
+    core.push(Role::Shell, View::Warnings)?;
+    let first = core.pages.permits[&Role::Shell].wire.revision;
+    core.set_proxy_warning(Some(proxy(2)))?;
+    let next = core.pages.permits[&Role::Shell].wire.revision;
+    assert_ne!(first, next);
+    core.field(Role::Shell, first, "warnings.proxy.1.retry", String::new())?;
+    assert_eq!(core.pages.permits[&Role::Shell].wire.revision, next);
+    core.set_proxy_warning(None)?;
+    assert!(core.status.has_warnings);
+    assert!(core.pages.permits[&Role::Shell].wire.fields.is_empty());
+    core.set_test_warning(false)?;
+    assert!(!core.status.has_warnings);
+    assert_eq!(core.pages.permits[&Role::Shell].wire.body, "当前没有警告");
+    assert_eq!(core.notices.page(false), history);
+    Ok(())
+}

@@ -790,6 +790,8 @@ pub struct Field {
     /// Additional action declared by the page for this control.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub details: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub candidate_text: bool,
     #[serde(default, skip_serializing_if = "is_zero_span")]
     pub span: u8,
     /// Bind an action to the footer without changing its server-side authorization.
@@ -831,6 +833,10 @@ impl Field {
     }
     pub fn glyph(mut self, icon: impl Into<String>) -> Self {
         self.icon = icon.into();
+        self
+    }
+    pub fn candidate_text(mut self) -> Self {
+        self.candidate_text = true;
         self
     }
     pub fn details(mut self, key: impl Into<String>) -> Self {
@@ -1746,8 +1752,7 @@ impl Page {
     /// An editor field may declare a candidate picker. An ambiguous key or
     /// collision with another control must never authorize a second action.
     pub fn candidate_action(&self, key: &str) -> bool {
-        self.metadata_tab(1)
-            && !self.dialog()
+        !self.dialog()
             && !key.is_empty()
             && !self.fields.iter().any(|f| f.key == key)
             && self
@@ -1755,6 +1760,7 @@ impl Page {
                 .iter()
                 .filter(|f| {
                     !f.disabled
+                        && f.candidate_text
                         && f.details == key
                         && matches!(f.control, Control::Text { secret: false, .. })
                 })
@@ -1786,14 +1792,14 @@ impl Page {
                 && matches!(self.list, Some(EditableList::Catalog { .. }))
                 && self.hud_editor.as_ref().and_then(|e| e.tab(key)).is_some()
                 && !self.fields.iter().any(|field| field.key == key)
+                || value.is_empty() && self.candidate_action(key)
                 || self.tabs
                     && !self.dialog()
                     && value.is_empty()
-                    && (self.candidate_action(key)
-                        || key
-                            .strip_prefix("step-")
-                            .and_then(|n| n.parse::<usize>().ok())
-                            .is_some_and(|n| n < self.steps.len() && n != self.step)))
+                    && (key
+                        .strip_prefix("step-")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .is_some_and(|n| n < self.steps.len() && n != self.step)))
     }
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -2165,6 +2171,9 @@ mod tests {
         page.tabs = true;
         assert!(!page.accepts(9, "values-title", ""));
         page.metadata_editor = true;
+        assert!(!page.accepts(9, "values-title", ""));
+        let field = field.candidate_text();
+        page.fields[0] = field.clone();
         assert!(page.accepts(9, "values-title", ""));
         assert!(!page.accepts(8, "values-title", ""));
         assert!(!page.accepts(9, "values-title", "manual"));
@@ -2321,5 +2330,36 @@ mod list_tests {
             assert!(!p.accepts(4, id, value));
         }
         assert!(!p.accepts(3, "a", "disable"));
+    }
+}
+
+#[cfg(test)]
+mod candidate_text_tests {
+    use super::*;
+    #[test]
+    fn candidate_text_is_explicit_unique_nonsecret_and_revision_bound() {
+        let field = Field::new("host", "地址").edit(253).details("pick-host");
+        let mut page = Page::new("proxy", "代理").fields([field.clone()]);
+        page.revision = 7;
+        assert!(!page.accepts(7, "pick-host", ""));
+        page.fields[0] = field.clone().candidate_text();
+        assert!(page.accepts(7, "pick-host", ""));
+        assert!(!page.accepts(6, "pick-host", ""));
+        assert!(!page.accepts(7, "pick-host", "unexpected"));
+        page.fields.push(Field::new("pick-host", "碰撞").readonly());
+        assert!(!page.candidate_action("pick-host"));
+        page.fields.pop();
+        page.fields.push(
+            Field::new("second", "第二项")
+                .edit(10)
+                .candidate_text()
+                .details("pick-host"),
+        );
+        assert!(!page.candidate_action("pick-host"));
+        page.fields.pop();
+        page.fields[0] = field.clone().candidate_text().password();
+        assert!(!page.candidate_action("pick-host"));
+        page.fields[0] = field.candidate_text().off(true);
+        assert!(!page.candidate_action("pick-host"));
     }
 }

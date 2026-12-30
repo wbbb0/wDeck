@@ -186,7 +186,7 @@ impl State {
 }
 
 impl Core {
-    pub(super) fn disk_in_use(&self, r: &Record) -> bool {
+    pub(crate) fn disk_in_use(&self, r: &Record) -> bool {
         let id = r.id();
         self.tasks.present(&id)
             || self.preparing_game(r.install.id)

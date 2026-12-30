@@ -46,6 +46,21 @@ pub struct Prepared {
 }
 
 impl Library {
+    /// Serialize a single external file publication with capture and recovery.
+    /// Prepare and validate the file before entering this short critical section.
+    pub fn with_external_publish<T>(
+        &self,
+        cancel: &Cancellation,
+        publish: impl FnOnce(&Dir) -> T,
+    ) -> Result<T> {
+        cancel.check()?;
+        let store = self.open()?;
+        store.lock()?;
+        store.check_capacity(MAX_INDEX, cancel)?;
+        cancel.check()?;
+        Ok(publish(&store.root.open()?))
+    }
+
     pub fn prepare(
         &self,
         png: &Path,

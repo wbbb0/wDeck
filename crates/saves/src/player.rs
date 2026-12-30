@@ -117,6 +117,7 @@ impl Player<'_> {
 }
 
 mod rules;
+pub mod sharing;
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -770,7 +771,7 @@ impl Player<'_> {
             if original != revision || state.slots.iter().any(|s| !s.row.disabled && s.conflict) {
                 return Err(changed());
             }
-            return self.replace(state, None, original, cancel);
+            return self.replace(state, None, original, cancel, || Ok(()));
         }
         let selected = matches!(
             edit,
@@ -1048,4 +1049,105 @@ impl Player<'_> {
         self.validate()?;
         Ok(true)
     }
+}
+
+/// Read only the portable exclusion set. Browsing a published game must not
+/// acquire a launch lock, create a room, recover a journal or seed player data.
+pub fn game_exclusions(
+    store: &Path,
+    install: uuid::Uuid,
+    roots: &SaveRoots,
+    cancel: &Cancellation,
+) -> Result<Vec<PathBuf>> {
+    use wdeck_storage::fs::Stamp;
+    check_cancel(cancel)?;
+    let base = Dir::open(store)?;
+    base.check_private()?;
+    let name = install.to_string();
+    let room = optional(base.child(name.as_ref()))?;
+    let before = room
+        .as_ref()
+        .map(|dir| dir.metadata().map(|m| Stamp::of(&m)))
+        .transpose()?;
+    let mut paths = Vec::new();
+    if let Some(room) = room.as_ref() {
+        room.check_private()?;
+        for marker in [
+            crate::restore::ACTIVE,
+            transaction::RESERVATION,
+            transaction::CLEAN,
+        ] {
+            if room.has_name(marker.as_ref())? {
+                return Err(changed());
+            }
+        }
+        if let Some(active) = optional(room.child(ACTIVE.as_ref()))? {
+            active.check_private()?;
+            let rows: Vec<Row> = snapshot::read_record(&active, INDEX)?;
+            if rows.len() > MAX_ROOTS {
+                return Err(changed());
+            }
+            for row in rows {
+                check_cancel(cancel)?;
+                row.validate(false, roots.entry_dir.as_deref())?;
+                if row.selection.base == SaveBase::Game {
+                    // Disabled mappings still leave original files in the game.
+                    paths.push(row.selection.relative);
+                }
+            }
+        }
+    }
+    if roots.emulator.is_none() {
+        let mut portable = roots.clone();
+        portable.prefix = None;
+        paths.extend(
+            rules::discover(&portable, cancel)?
+                .into_iter()
+                .map(|sel| sel.relative),
+        );
+    }
+    let after = optional(base.child(name.as_ref()))?
+        .map(|dir| dir.metadata().map(|m| Stamp::of(&m)))
+        .transpose()?;
+    if before != after {
+        return Err(changed());
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    check_cancel(cancel)?;
+    Ok(paths)
+}
+
+#[cfg(test)]
+#[test]
+fn game_exclusions_do_not_seed_restore_or_forget_disabled_paths() -> Result<()> {
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("saves");
+    let store = SaveStore::open(&root)?;
+    let id = uuid::Uuid::new_v4();
+    let roots = SaveRoots {
+        game: temp.path().join("game"),
+        entry_dir: None,
+        prefix: None,
+        emulator: None,
+    };
+    fs::create_dir_all(roots.game.join("custom"))?;
+    fs::write(roots.game.join("custom/one.dat"), b"original")?;
+    let cancel = Cancellation::default();
+    game_exclusions(&root, id, &roots, &cancel)?;
+    let room = root.join(id.to_string());
+    assert!(!room.exists());
+    {
+        let guard = store.lock_for(id, &roots, None)?;
+        let player = store.player(&guard, &roots)?;
+        player.edit(Edit::Add("custom".into()), &cancel)?;
+        player.edit(Edit::Remove("custom".into()), &cancel)?;
+    }
+    assert!(game_exclusions(&root, id, &roots, &cancel)?.contains(&"custom".into()));
+    fs::write(room.join(transaction::RESERVATION), b"pending")?;
+    assert!(game_exclusions(&root, id, &roots, &cancel).is_err());
+    assert_eq!(fs::read(room.join(transaction::RESERVATION))?, b"pending");
+    assert_eq!(fs::read(roots.game.join("custom/one.dat"))?, b"original");
+    Ok(())
 }

@@ -18,6 +18,8 @@ pub use progress::{Phase, Watch};
 mod tests;
 
 const LIMIT: usize = 256 * 1024;
+const HOST: &str = "client-update.steamstatic.com";
+const TRAILER: usize = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Local {
@@ -126,13 +128,10 @@ fn request(local: &Local, route: &Route) -> Command {
         "--max-filesize",
         &LIMIT.to_string(),
         "--write-out",
-        "\n%{http_code}",
+        "\n%{http_code}\n%{http_connect}",
         "--",
     ])
-    .arg(format!(
-        "https://client-update.steamstatic.com/{}",
-        local.manifest
-    ))
+    .arg(format!("https://{HOST}/{}", local.manifest))
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
@@ -142,6 +141,21 @@ fn request(local: &Local, route: &Route) -> Command {
 /// The returned number is a hint from Valve's channel feed. Never consume
 /// package names, download URLs or commands from this manifest.
 pub fn check(local: &Local, route: &Route) -> Result<u64, String> {
+    check_observed(local, route).0
+}
+
+/// Transport evidence is independent of the contents of the manifest.
+pub fn check_observed(local: &Local, route: &Route) -> (Result<u64, String>, Option<bool>) {
+    match fetch(local, route) {
+        Ok((code, data)) => (
+            response(local, code, &data),
+            route.curl_evidence(HOST, code, &data),
+        ),
+        Err(error) => (Err(error), None),
+    }
+}
+
+fn fetch(local: &Local, route: &Route) -> Result<(Option<i32>, Vec<u8>), String> {
     let mut child = request(local, route)
         .spawn()
         .map_err(|_| "无法启动 Steam 更新检查")?;
@@ -150,16 +164,24 @@ pub fn check(local: &Local, route: &Route) -> Result<u64, String> {
         .stdout
         .take()
         .expect("piped stdout")
-        .take((LIMIT + 5) as u64)
+        .take((LIMIT + TRAILER + 1) as u64)
         .read_to_end(&mut data);
-    if read.is_err() || data.len() > LIMIT + 4 {
+    if read.is_err() || data.len() > LIMIT + TRAILER {
         let _ = child.kill();
         let _ = child.wait();
         return Err("Steam 更新清单读取失败".into());
     }
-    match child.wait().ok().and_then(|s| s.code()) {
+    Ok((child.wait().ok().and_then(|s| s.code()), data))
+}
+
+fn response(local: &Local, code: Option<i32>, data: &[u8]) -> Result<u64, String> {
+    match code {
         Some(0) => {
-            let body = data.strip_suffix(b"\n200").ok_or("Steam 更新服务不可用")?;
+            let [body @ .., b'\n', b'2', b'0', b'0', b'\n', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9'] =
+                data
+            else {
+                return Err("Steam 更新服务不可用".into());
+            };
             version(body, local.root.is_some()).ok_or_else(|| "无法识别 Steam 更新清单".into())
         }
         Some(28) => Err("Steam 更新检查超时".into()),

@@ -60,6 +60,7 @@ pub(super) struct Gallery {
     viewer: Viewer,
     offered: Option<String>,
     adjacent: Option<usize>,
+    share: wdeck_ui::share::Share,
 }
 
 fn item(window: &GalleryWindow, index: usize) -> Option<&GalleryItem> {
@@ -97,6 +98,7 @@ impl Gallery {
     }
 
     pub fn detach(&mut self, c: &mut Context) {
+        self.share.close(c);
         self.interrupt();
         self.viewer.release(c);
         self.pending = None;
@@ -281,6 +283,41 @@ impl Gallery {
         }
     }
 
+    fn share(&mut self, c: &mut Context) {
+        if self.pending.is_some() || self.view.busy || self.view.snapshot == 0 {
+            return;
+        }
+        let selection = if let Some(grant) = &self.view.viewer {
+            GallerySelection {
+                all: false,
+                exceptions: vec![grant.id.clone()],
+            }
+        } else if let Some(selected) = &self.selection {
+            if selected.count(self.view.total) == 0 {
+                return;
+            }
+            if selected
+                .exceptions
+                .iter()
+                .map(|id| id.len() + 3)
+                .sum::<usize>()
+                > REQUEST_LIMIT - 1024
+            {
+                c.message("选择项过多，请分批下载");
+                return;
+            }
+            GallerySelection {
+                all: selected.all,
+                exceptions: selected.exceptions.iter().cloned().collect(),
+            }
+        } else {
+            return;
+        };
+        self.interrupt();
+        self.share
+            .gallery(c, self.revision, self.view.snapshot, selection);
+    }
+
     fn trash(&mut self, c: &mut Context) {
         let selection = if let Some(selected) = &self.selection {
             let count = selected.count(self.view.total);
@@ -428,6 +465,12 @@ impl Gallery {
         if self.task != c.task {
             return;
         }
+        if matches!(&event, Action::Receive(Event::SuspendPage { .. })) {
+            self.share.close(c);
+        }
+        if self.share.handle(c, &event) {
+            return;
+        }
         match event {
             Action::Receive(Event::Activation { .. }) | Action::WindowBlur => {
                 self.interrupt();
@@ -543,6 +586,10 @@ impl Gallery {
                 self.send(c, GalleryAction::Freeze(false))
             }
             Action::Nav(Nav::B) => c.send(Command::Back),
+            Action::Nav(Nav::Lb) if self.view.viewer.is_none() && self.selection.is_some() => {
+                self.share(c)
+            }
+            Action::Nav(Nav::Y) if self.view.viewer.is_some() => self.share(c),
             Action::Nav(Nav::Y) if self.view.viewer.is_none() => self.trash(c),
             Action::Nav(nav @ (Nav::Lb | Nav::Rb)) if self.view.viewer.is_some() => {
                 self.adjacent(c, nav == Nav::Rb)
@@ -576,13 +623,13 @@ impl Gallery {
         c.w.set_gallery(true);
         let dialog = c.remote.as_ref().is_some_and(|p| p.page.dialog());
         let active = c.active && !c.staging_management();
-        if active {
+        if active && !self.share.active() {
             self.locate(c);
             if !dialog && self.view.locate.is_none() {
                 self.window(c);
             }
         }
-        let modal = dialog || c.local.is_some();
+        let modal = dialog || c.local.is_some() || self.share.active();
         if self.view.opening.is_some() {
             c.w.set_viewer(ViewerData {
                 open: true,
@@ -598,6 +645,7 @@ impl Gallery {
                 grant,
                 active && !modal && self.pending.is_none() && !self.view.busy,
             );
+            self.share.render(c);
             return;
         }
         let current = item(&self.view, self.grid.index);
@@ -670,6 +718,7 @@ impl Gallery {
             |items| w.set_gallery_items(items),
         );
         if modal {
+            self.share.render(c);
             return;
         }
         let checked = current.is_some_and(|v| selected.is_some_and(|set| set.contains(&v.id)));
@@ -685,6 +734,9 @@ impl Gallery {
         )];
         if !self.view.busy && total != 0 {
             if selected.is_some() {
+                let mut share = OperationHint::new(Nav::Lb, "扫码下载");
+                share.disabled = count == 0;
+                actions.push(share);
                 actions.push(OperationHint::new(
                     Nav::Rb,
                     if count == total { "清空" } else { "全选" },
@@ -712,6 +764,7 @@ impl Gallery {
             ));
         }
         wdeck_ui::operation_hints(&c.w, actions);
+        self.share.render(c);
     }
 }
 

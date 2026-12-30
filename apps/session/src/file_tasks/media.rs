@@ -164,6 +164,9 @@ impl Core {
         self.start_media(intent, Work::Trash(entries))
     }
 
+    pub(crate) fn media_token(&self) -> Option<Uuid> {
+        self.files_tasks.media_job().map(|(run, _)| run.run)
+    }
     pub(crate) fn cancel_media_trash(&self) {
         if let Some((job, _)) = self.files_tasks.media_job() {
             job.cancel.cancel();
@@ -325,7 +328,8 @@ impl Core {
                 };
                 let id = run.id;
                 let valid = (!mutation
-                    || (run.kind.writes()
+                    || (self.share.media_allowed(token)
+                        && run.kind.writes()
                         && !run.cancel.is_cancelled()
                         && run.protected == self.file_protected(Some(id))
                         && self.steam_mutations_allowed()))
@@ -347,17 +351,27 @@ impl Core {
                 let Some(run) = self.files_tasks.take_finished(token, id) else {
                     return Ok(());
                 };
+                let web = self.share.take_trash(token);
+                let all_done = result.is_ok()
+                    && !run.cancel.is_cancelled()
+                    && intent
+                        .batch
+                        .as_ref()
+                        .is_some_and(|b| b.done == b.total && b.pending == 0 && b.failed == 0);
                 let (settled, mut note, path) = settle_group(
                     &self.db,
                     &mut intent,
                     result.is_ok(),
                     run.cancel.is_cancelled(),
                 )?;
-                if self
+                let recorded = self
                     .files_tasks
                     .record(&self.db, intent, settled, note.clone())
-                    .is_err()
-                {
+                    .is_ok();
+                if let Some(web) = web {
+                    web.finish(recorded && settled && all_done, removed.len());
+                }
+                if !recorded {
                     note = "未能保存结果，请从文件操作记录重新核对".into();
                 }
                 self.update_file_claims()?;

@@ -373,6 +373,12 @@ impl Core {
             }
             return Ok(());
         }
+        if !self.share.allows_source(&path.path) {
+            if active {
+                self.inform("请在导入区内选择已传输完成的项目")
+            }
+            return Ok(());
+        }
         match receipt.apply(&mut self.workflow, &self.db, path) {
             Ok(items) => self.import_result(items, active)?,
             Err(_) => {

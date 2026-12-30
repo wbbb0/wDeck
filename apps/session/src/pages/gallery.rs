@@ -12,6 +12,35 @@ use wdeck_storage::{
 };
 
 mod worker;
+pub(crate) fn shared_thumbnail(e: &Entry, c: &Cancellation) -> Result<Vec<u8>> {
+    let temp = tempfile::tempdir()?;
+    let path = worker::thumbnail(e, &temp, c)
+        .image
+        .context("thumbnail unavailable")?;
+    c.check()?;
+    Ok(std::fs::read(&path)?)
+}
+pub(crate) fn verify_upload(
+    f: &File,
+    format: wdeck_share::MediaType,
+    c: &Cancellation,
+) -> Result<()> {
+    use wdeck_share::MediaType;
+    c.check()?;
+    match format {
+        MediaType::Mp4 => {
+            wdeck_video::probe(f, &|| c.is_cancelled())?;
+        }
+        MediaType::Jpeg => {
+            worker::decode(f, Some(image::ImageFormat::Jpeg))?;
+        }
+        MediaType::Png => {
+            worker::decode(f, Some(image::ImageFormat::Png))?;
+        }
+    }
+    c.check()?;
+    Ok(())
+}
 
 const HALF: usize = 48;
 const CAP: usize = 192;
@@ -55,7 +84,7 @@ pub(crate) struct State {
     scan_id: u64,
     work: Option<Cancellation>,
     listener: Option<worker::Watch>,
-    listing: Vec<Entry>,
+    listing: Arc<Vec<Entry>>,
     thumbs: VecDeque<(Entry, Thumb)>,
     pending: VecDeque<Entry>,
     notify: VecDeque<Entry>,
@@ -153,7 +182,7 @@ impl State {
             scan_id: 0,
             work: None,
             listener: None,
-            listing: vec![],
+            listing: Arc::default(),
             thumbs: VecDeque::new(),
             pending: VecDeque::new(),
             notify: VecDeque::new(),
@@ -189,7 +218,7 @@ impl State {
         self.center = 0;
         self.viewer = None;
         self.message.clear();
-        self.listing = Vec::new();
+        self.listing = Arc::default();
         self.snapshot += 1;
         self.thumbs
             .retain(|(e, _)| self.notify.iter().any(|n| n.id == e.id));
@@ -253,7 +282,7 @@ impl State {
         let mut blocked = 0;
         let mut names = vec![];
         let mut total = 0;
-        for item in &self.listing {
+        for item in self.listing.iter() {
             if sel.all != except.contains(&item.id) {
                 total += 1;
                 if !item.can_trash() {
@@ -342,6 +371,37 @@ impl State {
     }
 }
 impl Core {
+    pub(crate) fn gallery_busy(&self) -> bool {
+        self.gallery.batch.is_some() || self.media_trash_progress().is_some()
+    }
+    pub(crate) fn share_selection(
+        &self,
+        revision: u64,
+        snapshot: u64,
+        selection: GallerySelection,
+    ) -> Option<(Arc<Vec<Entry>>, GallerySelection)> {
+        let permit = self.pages.permits.get(&GALLERY)?;
+        let g = &self.gallery;
+        if !self.focus.valid(self.focus.epoch, GALLERY)
+            || permit.view != View::Gallery
+            || permit.wire.revision != revision
+            || snapshot != g.snapshot
+            || g.confirm.is_some()
+            || g.batch.is_some()
+            || g.viewing.is_some()
+            || g.locate.is_some()
+        {
+            return None;
+        }
+        if let Some((_, v)) = &g.viewer {
+            if selection.all || selection.exceptions.as_slice() != std::slice::from_ref(&v.id) {
+                return None;
+            }
+        } else if !g.frozen {
+            return None;
+        }
+        Some((g.listing.clone(), selection))
+    }
     pub(crate) fn media_library(&self) -> Library {
         self.gallery.library.clone()
     }
@@ -429,7 +489,7 @@ impl Core {
                 exceptions: ids.into_iter().collect(),
             });
             self.gallery.frozen = failed > 0;
-            self.gallery.listing.retain(|e| !removed.contains(&e.id));
+            Arc::make_mut(&mut self.gallery.listing).retain(|e| !removed.contains(&e.id));
             self.gallery.center = self
                 .gallery
                 .center
@@ -727,7 +787,7 @@ impl Core {
                             g.notify.retain(|e| !gone.contains(&e.id));
                             notices_changed = true;
                         }
-                        if g.listing != entries {
+                        if *g.listing != entries {
                             let old = g.listing.get(g.center);
                             if g.viewer.is_some()
                                 && !old.is_some_and(|e| entries.iter().any(|n| n.matches(e)))
@@ -740,7 +800,7 @@ impl Core {
                                 .and_then(|id| entries.iter().position(|e| e.id == id))
                                 .unwrap_or(g.center)
                                 .min(entries.len().saturating_sub(1));
-                            g.listing = entries;
+                            g.listing = Arc::new(entries);
                             g.snapshot += 1;
                             g.fill();
                         }
@@ -900,7 +960,8 @@ mod tests {
                 item.id = n.to_string();
                 item
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         c.gallery.center = 9989;
         assert_eq!(c.gallery.bounds(), 9904..10000);
         let selection = c.gallery.selection(GallerySelection {

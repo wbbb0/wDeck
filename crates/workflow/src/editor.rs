@@ -1423,7 +1423,11 @@ impl Workflow {
                     let result = cache.publish(&dst, &selected);
                     let _ = send.send(WorkerEvent {
                         key: k,
-                        completion: Completion::Metadata(token, result.map(Metadata::Committed)),
+                        completion: Completion::Metadata(
+                            token,
+                            result.map(Metadata::Committed),
+                            None,
+                        ),
                     });
                 })?;
             self.metadata_workers.insert(key.into(), token);

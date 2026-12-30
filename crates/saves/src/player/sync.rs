@@ -3,9 +3,9 @@ use crate::snapshot::Content;
 use std::collections::BTreeSet;
 
 pub(super) struct Incoming {
-    owned_game: bool,
-    directory: Dir,
-    tree: Tree,
+    pub(super) owned_game: bool,
+    pub(super) directory: Dir,
+    pub(super) tree: Tree,
 }
 
 fn live_path(path: &Path, emulator: bool) -> Result<&Path> {
@@ -97,6 +97,7 @@ impl Player<'_> {
             }),
             expected,
             cancel,
+            || Ok(()),
         )
     }
 
@@ -219,6 +220,7 @@ impl Player<'_> {
         incoming: Option<Incoming>,
         expected: Digest32,
         cancel: &Cancellation,
+        authorize: impl FnOnce() -> Result<()>,
     ) -> Result<Report> {
         let empty = Tree::default();
         let received = incoming.as_ref().map(|data| &data.tree).unwrap_or(&empty);
@@ -355,7 +357,8 @@ impl Player<'_> {
             },
             || {
                 self.verify_revision(expected, cancel)?;
-                preflight()
+                preflight()?;
+                authorize()
             },
         )?;
         self.report(&self.read(&Cancellation::default())?)

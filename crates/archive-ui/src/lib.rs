@@ -17,6 +17,9 @@ use wdeck_saves::{
     Cancellation, InstallGuard, RootIdentity, SaveBase, SaveRoots, SaveStore,
 };
 
+mod shared;
+pub use shared::{SharedCandidate, SharedChange};
+
 const WINDOW: usize = 48;
 const MAX_JOBS: usize = 4;
 const PAGE: usize = 12;
@@ -30,6 +33,12 @@ pub enum Outcome {
     Page(ViewRef, Box<Page>),
     Close(ViewRef),
     SummaryChanged(Uuid),
+    SharedRestore {
+        owner: ViewRef,
+        revision: u64,
+        id: Uuid,
+        apply: bool,
+    },
     Open(ViewRef, PathBuf),
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -97,6 +106,7 @@ struct View {
     page: usize,
     running: bool,
     message: &'static str,
+    shared: shared::Shared,
 }
 impl View {
     fn ticket(&self) -> PatchTicket {
@@ -107,6 +117,21 @@ impl View {
         }
     }
     fn render(&self) -> Page {
+        if let Some(page) = self
+            .shared
+            .page(self.owner, self.revision, self.binding.is_some())
+        {
+            return page;
+        }
+        let mut page = self.render_base();
+        if self.confirm.is_none() && self.listing.is_none() && !self.running {
+            if let Some(field) = self.shared.entry() {
+                page.fields.insert(0, field);
+            }
+        }
+        page
+    }
+    fn render_base(&self) -> Page {
         let mut p = Page::new(format!("saves:{}", self.owner.install), "存档管理");
         p.revision = self.revision;
         if self.binding.is_none() {
@@ -329,7 +354,7 @@ impl Archives {
             || self
                 .views
                 .get(&id)
-                .is_some_and(|v| v.confirm.is_some() || v.listing.is_some())
+                .is_some_and(|v| v.confirm.is_some() || v.listing.is_some() || v.shared.pending())
     }
     pub fn removal_guard(&self, id: Uuid) -> Result<InstallGuard> {
         ensure!(!self.busy_for_repair(id), "pending save operation");
@@ -342,6 +367,13 @@ impl Archives {
         self.views
             .get(&owner.install)
             .is_some_and(|v| v.owner == owner && v.revision == revision)
+    }
+    pub fn shared_candidate(&mut self, id: Uuid, candidate: Option<SharedCandidate>, busy: bool) {
+        if let Some(view) = self.views.get_mut(&id) {
+            if view.shared.update(candidate, busy) {
+                view.revision += 1;
+            }
+        }
     }
     pub fn page(&self, id: Uuid) -> Option<Page> {
         self.views.get(&id).map(View::render)
@@ -392,6 +424,7 @@ impl Archives {
                 listing: None,
                 page: 0,
                 running: false,
+                shared: shared::Shared::default(),
                 message: "退出游戏并完成文件操作后可重新检查存档。",
             },
         );
@@ -434,13 +467,20 @@ impl Archives {
     }
     /// Invalidate data but keep a parked management instance responsive.
     pub fn after_play(&mut self, id: Uuid) -> Vec<Outcome> {
+        self.invalidate_report(id, "游戏已结束，请重新检查最新的存档位置与用量。")
+    }
+    pub fn after_restore(&mut self, id: Uuid) -> Vec<Outcome> {
+        self.invalidate_report(id, "已恢复回传进度，请重新检查最新的存档位置与用量。")
+    }
+    fn invalidate_report(&mut self, id: Uuid, message: &'static str) -> Vec<Outcome> {
         let Some(view) = self.views.get_mut(&id).filter(|v| !v.running) else {
             return vec![];
         };
         view.report = None;
         view.confirm = None;
         view.listing = None;
-        view.message = "游戏已结束，请重新检查最新的存档位置与用量。";
+        view.shared.back();
+        view.message = message;
         view.changed()
     }
 
@@ -501,7 +541,7 @@ impl Archives {
         else {
             return vec![];
         };
-        if v.confirm.take().is_some() || v.listing.take().is_some() {
+        if v.shared.back() || v.confirm.take().is_some() || v.listing.take().is_some() {
             return v.changed();
         }
         vec![Outcome::Close(owner)]
@@ -523,6 +563,12 @@ impl Archives {
         };
         if !v.render().accepts(revision, key, &value) {
             return Ok(vec![]);
+        }
+        if key.starts_with("shared-") {
+            if let Some(outcome) = v.shared.edit(owner, revision, key) {
+                return Ok(vec![outcome]);
+            }
+            return Ok(v.changed());
         }
         if matches!(key, "cancel" | "back") {
             return Ok(self.back(owner));

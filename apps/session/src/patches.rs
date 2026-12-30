@@ -33,6 +33,11 @@ pub(super) struct Patches {
 }
 
 impl Patches {
+    pub(super) fn sources(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.drafts
+            .values()
+            .filter_map(|d| d.source.as_ref().map(|s| s.path().to_owned()))
+    }
     fn request(&mut self) -> Result<PatchTicket> {
         self.next = self
             .next

@@ -216,12 +216,12 @@ def exercise(link, directory, output):
     print("Source rail, independent transfer progress and stale task guard passed")
 
     category = {"Choice": dict(items=["ADV", "RPG", "ACT"], index=1)}
-    fields = [field("title", "游戏名称", text, value="星海漫游", details="title-values", keep_edit=True,
+    fields = [field("title", "游戏名称", text, candidate_text=True, value="星海漫游", details="title-values", keep_edit=True,
                     default_value="旧标题", detail="本地文件"),
               field("category", "分类", category, inline=True, keep_edit=True),
-              field("maker", "制作组", text, keep_edit=True),
-              field("date", "发行日期", text, inline=True, keep_edit=True),
-              field("alias", "别名", text, value="Stellar Tide", keep_edit=True)]
+              field("maker", "制作组", text, candidate_text=True, keep_edit=True),
+              field("date", "发行日期", text, candidate_text=True, inline=True, keep_edit=True),
+              field("alias", "别名", text, candidate_text=True, value="Stellar Tide", keep_edit=True)]
     basic = editor(1, 41, fields)
     show(link, dict(basic, revision=40))
     shot("text")

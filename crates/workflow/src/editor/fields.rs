@@ -78,6 +78,7 @@ fn metadata_field(t: &Task, key: &str) -> Field {
     };
     let mut field = Field::new(key, field_name(key))
         .edit(limit)
+        .candidate_text()
         .value(current)
         .note(hints.join(" · "))
         .keep_edit();

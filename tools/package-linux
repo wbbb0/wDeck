@@ -63,6 +63,16 @@ for package, (source, name) in licenses.items():
     target = destination / name
     shutil.copyfile(packages[package] / source, target)
     target.chmod(0o644)
+
+# The existing installer accepts a fixed set of network notice paths.
+with (destination / "curl.txt").open("a", encoding="utf-8") as notices:
+    for package, source in [("httparse", "LICENSE-MIT"), ("qrcodegen", "src/lib.rs")]:
+        notice = (packages[package] / source).read_text(encoding="utf-8")
+        if package == "qrcodegen":
+            notice, end, _ = notice.partition("*/")
+            assert end and "MIT License" in notice and "Permission is hereby granted" in notice
+            notice += end
+        notices.write(f"\n\n{package}\n{notice}\n")
 ' "$stage/licenses"
 install -m 755 "$tmp/unrar/libunrar.so" "$stage/bin/"
 for binary in "$stage/bin/"*; do

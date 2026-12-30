@@ -44,7 +44,7 @@ impl DeviceLane {
     fn for_work(work: &Work) -> Self {
         match work {
             Work::WifiScan { .. } => Self::WifiScan,
-            Work::WifiSubmit { .. } => Self::Wireless,
+            Work::WifiSubmit { .. } | Work::HotspotLease(_) => Self::Wireless,
             Work::Devices { section, .. } => Self::for_section(section),
             Work::Apply { lane, .. } => *lane,
             Work::Volume(_) | Work::VolumeStep { .. } => Self::Audio,
@@ -158,8 +158,8 @@ struct Worker {
     status_queued: Arc<AtomicBool>,
 }
 
-/// One join per adapter. Forget conflicts with every adapter, including
-/// those on which the profile is not visible in the current snapshot.
+/// One join per adapter. Forget and isolated AP transitions conflict with
+/// every adapter. An established hotspot does not retain this lease.
 #[derive(Default)]
 struct WifiSlots(HashMap<Option<String>, std::sync::Weak<()>>);
 
@@ -312,6 +312,15 @@ impl Worker {
                 }
                 let result = self.device.scan_wifi(automatic, || scan.live());
                 Update::WifiScanned { role, scan, result }
+            }
+            Work::HotspotLease(reply) => {
+                let grant = self
+                    .seat
+                    .clone()
+                    .ok_or(DeviceError::Inactive)
+                    .and_then(|seat| self.wifi.acquire(None).map(|lease| (seat, lease)));
+                let _ = reply.try_send(grant);
+                return None;
             }
             Work::WifiSubmit {
                 role,
@@ -556,6 +565,37 @@ fn reload_failed(device: &mut Device, section: &str, error: DeviceError) -> Page
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotspot_transition_uses_the_wireless_slot_and_releases_on_lost_reply() {
+        let mut worker = Worker::new(
+            DeviceLane::Wireless,
+            None,
+            bounded(1).0,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let request = |worker: &mut Worker| {
+            let (reply, result) = bounded(1);
+            let work = Work::HotspotLease(reply);
+            assert_eq!(DeviceLane::for_work(&work), DeviceLane::Wireless);
+            assert!(worker.apply(work, Path::new("")).is_none());
+            result.try_recv().unwrap()
+        };
+        assert_eq!(request(&mut worker), Err(DeviceError::Inactive));
+        worker.seat = Some("25".into());
+        let join = worker.wifi.acquire(Some("wifi0")).unwrap();
+        assert_eq!(request(&mut worker), Err(DeviceError::Busy));
+        drop(join);
+        let (seat, lease) = request(&mut worker).unwrap();
+        assert_eq!(seat, "25");
+        assert_eq!(worker.wifi.acquire(Some("wifi1")), Err(DeviceError::Busy));
+        assert_eq!(worker.wifi.acquire(None), Err(DeviceError::Busy));
+        drop(lease);
+        let (tx, rx) = bounded(1);
+        drop(rx);
+        worker.apply(Work::HotspotLease(tx), Path::new(""));
+        assert!(worker.wifi.acquire(Some("wifi0")).is_ok());
+    }
 
     #[test]
     fn wifi_leases_keep_cancellation_cleanup_exclusive_without_blocking_another_adapter() {

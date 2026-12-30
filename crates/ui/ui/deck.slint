@@ -14,6 +14,7 @@ import {AppGrid} from "appgrid.slint";
 import {OrderedList} from "ordered-list.slint";
 import {EditorTabs} from "editor-tabs.slint";
 import {Sheet,Document} from "sheet.slint";
+import {ShareSurface} from "share.slint";
 import {SettingsFocus} from "settings-focus.slint";
 import {Curves, Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar, KeyboardMotion} from "keyboard.slint";
@@ -210,6 +211,10 @@ export component Deck inherits Window {
     out property <bool> settings-wide: self.width*0.68 >= max(290px, 360*Palette.u);
     out property <float> category-width: settings-wide ? self.width*0.32/Palette.u : view-w;
     in property <SheetData> dialog-data;
+    in property <bool> share-open;
+    in property <image> share-code;
+    in property <float> share-scale:1;
+    in property <string> share-label;
     in property <bool> dropdown;
     in property <bool> dropdown-in-dialog;
     in property <SheetData> dropdown-data;
@@ -882,11 +887,26 @@ export component Deck inherits Window {
             hit(id,context)=>{root.footer-action(id,context);}
         }
     }
-    if modal || (root.active && !Palette.reduced && dialog-progress>0) : Sheet {
+    if !root.share-open && (modal || (root.active && !Palette.reduced && dialog-progress>0)) : Sheet {
         focus-active:root.show-focus && root.modal && !root.motion-busy && !root.editing && !root.dropdown;
         interactive:root.live-dialog && !root.dropdown;input-context:root.dialog-context;
         presentation:Palette.reduced ? (root.modal ? 1 : 0) : root.dialog-progress;
         x:0px;y:0px;width:parent.width;height:root.dialog-buttons ? root.height : root.height - root.dialog-foot;data:root.dialog-data;modal:true;
+        hit(key)=>{if root.live-dialog {root.action(key);}}
+        pan(phase,dy)=>{if root.live-dialog {root.scroll-input("sheet",phase,dy);}}
+        click(id)=>{if root.live-dialog {root.click(id);}}
+        menu(id)=>{if root.live-dialog {root.context(id);}}
+        amount(id,n)=>{if root.live-dialog {root.amount(id,n);}}
+        outside=>{if root.live-dialog {root.action("B");}}
+        wheel(n)=>{if root.live-dialog {root.wheel(0,n);}}
+    }
+    if root.share-open && root.modal : ShareSurface {
+        x:0px;y:0px;width:root.width;height:root.dialog-buttons ? root.height : root.height - root.dialog-foot;
+        code:root.share-code;pixel-scale:root.share-scale;code-label:root.share-label;data:root.dialog-data;
+        interactive:root.live-dialog && !root.dropdown;
+        focus-active:root.show-focus && !root.motion-busy && !root.editing && !root.dropdown;
+        input-context:root.dialog-context;
+        presentation:Palette.reduced ? 1 : root.dialog-progress;
         hit(key)=>{if root.live-dialog {root.action(key);}}
         pan(phase,dy)=>{if root.live-dialog {root.scroll-input("sheet",phase,dy);}}
         click(id)=>{if root.live-dialog {root.click(id);}}

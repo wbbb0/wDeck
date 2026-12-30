@@ -6,10 +6,14 @@ use wdeck_layouts::BuiltinLayout;
 
 const LAYOUTS: [BuiltinLayout; 2] = [BuiltinLayout::Xbox, BuiltinLayout::Desktop];
 const TEST_NOTIFICATION: &str = "developer.test-notification";
+const TEST_WARNING: &str = "developer.test-warning";
 const TEST_TOAST: &str = "developer.test-toast";
 
-fn developer_fields(debug_dark: &crate::workers::debug_dark::State) -> Vec<Field> {
-    let mut fields = Vec::with_capacity(3);
+fn developer_fields(
+    debug_dark: &crate::workers::debug_dark::State,
+    test_warning: bool,
+) -> Vec<Field> {
+    let mut fields = Vec::with_capacity(4);
     if debug_dark.supported() {
         fields.push(debug_dark.field(Setting::DebugDark.field()));
     }
@@ -21,6 +25,11 @@ fn developer_fields(debug_dark: &crate::workers::debug_dark::State) -> Vec<Field
             .action()
             .note("在系统设置中短暂显示，不加入通知列表"),
     ]);
+    fields.push(
+        Field::new(TEST_WARNING, "显示测试警告")
+            .toggle(test_warning)
+            .note("仅在本次 wDeck 会话中生效"),
+    );
     fields
 }
 
@@ -315,7 +324,10 @@ impl Core {
                     })
                     .readonly(),
             ],
-            Developer => developer_fields(&self.control.debug_dark),
+            Developer => developer_fields(
+                &self.control.debug_dark,
+                self.monitor.warnings.test_enabled(),
+            ),
             Capture => self.capture_fields(),
         }
     }
@@ -455,6 +467,7 @@ impl Core {
     // The switch executor owns its own shutdown and save receipts.
     pub(crate) fn update_conflict(&self) -> bool {
         self.disk.busy()
+            || self.share.busy()
             || self.updater.active()
             || self.updater.banana.writing()
             || self.run.steam_starting
@@ -683,7 +696,9 @@ impl Core {
     }
 
     fn queue_toggle(&mut self, setting: Setting, on: bool, scope: audio::Scope) -> Result<()> {
-        if setting == Setting::Wifi && !self.pages.wifi_jobs.is_empty() {
+        if setting == Setting::Wifi
+            && (self.share.hotspot.busy() || !self.pages.wifi_jobs.is_empty())
+        {
             self.inform("请等待当前网络操作完成");
             return Ok(());
         }
@@ -723,6 +738,9 @@ impl Core {
             self.pages
                 .quick_toggles
                 .insert(setting, (ticket, actual, scope));
+            if setting == Setting::Wifi {
+                self.supersede_hotspot();
+            }
             self.update_quick()?;
         } else {
             self.inform("设备正忙，请稍后重试");
@@ -855,6 +873,14 @@ impl Core {
             (View::System(SettingsCategory::Developer), key) if r == SETTINGS => {
                 match key {
                     crate::workers::debug_dark::SETTING => return self.debug_dark_field(&value),
+                    TEST_WARNING => {
+                        match value.as_str() {
+                            "true" => self.set_test_warning(true)?,
+                            "false" => self.set_test_warning(false)?,
+                            _ => return Ok(()),
+                        }
+                        return self.render_page(r);
+                    }
                     TEST_NOTIFICATION => self.local_banner(
                         "测试通知",
                         "这条通知来自开发者设置，可以在侧边栏展开查看或清空。",
@@ -1287,11 +1313,13 @@ mod tests {
     fn developer_test_actions_need_no_hardware_or_quick_control() {
         use crate::workers::debug_dark;
 
-        let actions = developer_fields(&debug_dark::State::default());
-        let supported = developer_fields(&debug_dark::State::missing_helper());
+        let actions = developer_fields(&debug_dark::State::default(), false);
+        let supported = developer_fields(&debug_dark::State::missing_helper(), false);
         assert_eq!(supported[0].key, debug_dark::SETTING);
         assert_eq!(&supported[1..], actions);
-        assert_eq!(actions.len(), 2);
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[2].key, TEST_WARNING);
+        assert_eq!(actions[2].control, Control::Toggle(false));
         for (field, key) in actions.iter().zip([TEST_NOTIFICATION, TEST_TOAST]) {
             assert_eq!(field.key, key);
             assert_eq!(field.control, Control::Action);

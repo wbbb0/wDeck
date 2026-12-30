@@ -406,7 +406,7 @@ impl Pages {
         Some(false)
     }
 
-    pub(super) fn view_ref(&self, role: Role) -> Option<&View> {
+    pub(crate) fn view_ref(&self, role: Role) -> Option<&View> {
         match self.tool(role) {
             Some(tool) => tool.top(),
             None => self.stacks.get(&role)?.last(),

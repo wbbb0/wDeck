@@ -82,6 +82,9 @@ fn check_uses_the_steam_route_and_constant_valve_url() {
         },
     ] {
         let cmd = request(&client, &route);
+        assert!(cmd
+            .get_args()
+            .any(|v| v == "\n%{http_code}\n%{http_connect}"));
         assert_eq!(cmd.get_args().next(), Some(OsStr::new("--disable")));
         assert_eq!(
             cmd.get_args().last(),
@@ -99,6 +102,22 @@ fn check_uses_the_steam_route_and_constant_valve_url() {
             route.endpoint().map(|v| OsStr::new(v.url()))
         );
     }
+}
+
+#[test]
+fn manifest_status_is_independent_of_proxy_connection_status() {
+    let home = tempfile::tempdir().unwrap();
+    installation(home.path());
+    let client = local(home.path()).unwrap();
+    for trailer in ["\n200\n000", "\n200\n200"] {
+        let data = format!("\"linuxarm64\" {{ \"version\" \"42\" }}{trailer}");
+        assert_eq!(response(&client, Some(0), data.as_bytes()), Ok(42));
+    }
+    for trailer in ["\n200", "\n200\n20", "\n503\n200", "\n403\n000"] {
+        let data = format!("\"linuxarm64\" {{ \"version\" \"42\" }}{trailer}");
+        assert!(response(&client, Some(0), data.as_bytes()).is_err());
+    }
+    assert!(response(&client, Some(7), b"\n000\n000").is_err());
 }
 
 #[test]

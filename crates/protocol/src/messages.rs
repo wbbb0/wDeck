@@ -155,6 +155,7 @@ pub struct Frame {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Command {
+    Share(crate::ShareCommand),
     FramePrepared(FrameTarget),
     FrameReady(Frame),
     FrameFailed {
@@ -416,6 +417,11 @@ pub struct TaskMemory {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
+    Share(crate::ShareView),
+    ShareChoices {
+        id: u64,
+        choices: Vec<(String, String, bool)>,
+    },
     GalleryThumb {
         snapshot: u64,
         id: String,

@@ -10,8 +10,8 @@ use crate::{
 use uuid::Uuid;
 use wdeck_storage::fs::{remove_child, Identity};
 
-const RESERVATION: &str = "player-reservation";
-const CLEAN: &str = "player-clean";
+pub(super) const RESERVATION: &str = "player-reservation";
+pub(super) const CLEAN: &str = "player-clean";
 const INTENT: &str = "intent";
 const DONE: &str = "done";
 pub(super) const LOCAL_CLEAR: &str = "player-local-clear";

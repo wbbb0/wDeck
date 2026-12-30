@@ -910,6 +910,11 @@ impl RunKind {
 
 impl Core {
     pub(super) fn file_protected(&self, owner: Option<uuid::Uuid>) -> Vec<PathBuf> {
+        let mut roots = self.file_protected_without_shares(owner);
+        roots.extend(self.share.claims());
+        roots
+    }
+    pub(super) fn file_protected_without_shares(&self, owner: Option<uuid::Uuid>) -> Vec<PathBuf> {
         let mut protected = self.workflow.protected_without_file_actions();
         protected.extend(self.transfers.claims());
         for record in self
@@ -931,6 +936,7 @@ impl Core {
                 .claims()
                 .into_iter()
                 .chain(self.transfers.claims())
+                .chain(self.share.claims())
                 .collect(),
         )
     }

@@ -306,7 +306,7 @@ impl Context {
         let value = match field.control {
             Control::Read | Control::Path | Control::Progress { .. } => return None,
             Control::Text { .. } => {
-                if remote && p.metadata_candidates(&field) {
+                if remote && p.text_candidates(&field) {
                     return self.submit(revision, field.details, String::new(), remote);
                 }
                 self.edit_text(&field, revision, remote);
@@ -405,7 +405,7 @@ impl Context {
         }
         let panel = self.panel()?;
         let field = panel.field()?;
-        if panel.metadata_text(field) {
+        if panel.candidate_text(field) {
             return None;
         }
         // The focus cursor is by index. Submission uses a unique field key.
@@ -461,7 +461,7 @@ impl Context {
         )
     }
 
-    fn edit_metadata(&mut self, key: Option<&str>) -> Option<Action> {
+    fn edit_candidate_text(&mut self, key: Option<&str>) -> Option<Action> {
         if self.remote_suspended() || self.local.is_some() {
             return None;
         }
@@ -471,7 +471,7 @@ impl Context {
         } else {
             panel.field()
         }
-        .filter(|field| panel.metadata_text(field))?
+        .filter(|field| panel.candidate_text(field))?
         .clone();
         let revision = panel.page.revision;
         panel.locate(&field.key);
@@ -868,12 +868,18 @@ impl Context {
             Action::Nav(Nav::X)
                 if self
                     .panel()
-                    .is_some_and(|p| p.field().is_some_and(|f| p.metadata_text(f))) =>
+                    .is_some_and(|p| p.field().is_some_and(|f| p.candidate_text(f))) =>
             {
-                return self.edit_metadata(None)
+                return self.edit_candidate_text(None)
             }
-            Action::Context(id) if self.panel()?.page.metadata_tab(1) => {
-                return self.edit_metadata(Some(id));
+            Action::Context(id)
+                if self
+                    .panel()?
+                    .page
+                    .field(id)
+                    .is_some_and(|f| self.panel().is_some_and(|p| p.candidate_text(f))) =>
+            {
+                return self.edit_candidate_text(Some(id));
             }
             Action::Nav(Nav::X) if self.reset_field().is_some() => return self.reset_focused(),
             Action::Context(id) => {

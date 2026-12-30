@@ -321,6 +321,12 @@ impl Flow {
                     .filter(|r| r.fields.len() < metrics.columns)
                 {
                     last.fields.end += 1;
+                    if f.candidate_text && matches!(f.control, Control::Text { secret: false, .. })
+                    {
+                        let height = last.height.max(78.);
+                        top += height - last.height;
+                        last.height = height;
+                    }
                     continue;
                 }
             }
@@ -343,6 +349,8 @@ impl Flow {
             let y = top + if f.section.is_empty() { 0. } else { 26. } + separation;
             let height = if matches!(f.control, Control::Curve(_)) {
                 metrics.curve_height
+            } else if f.candidate_text && matches!(f.control, Control::Text { secret: false, .. }) {
+                78.
             } else if image {
                 182.
             } else if p.style == Style::Feed && !crate::notice::header(&f.key) {

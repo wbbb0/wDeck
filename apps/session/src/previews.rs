@@ -19,6 +19,9 @@ pub(super) struct FilesPreview {
 }
 
 impl FilesPreview {
+    pub(super) fn authorized(&self, epoch: u64, id: u64) -> bool {
+        self.private && self.client == epoch && self.token == id && self.waiting_for.is_none()
+    }
     pub(super) fn shielded(&self) -> bool {
         self.private
     }

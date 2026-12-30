@@ -247,6 +247,7 @@ impl Viewer {
                 (Nav::Lb, "上一项"),
                 (Nav::Rb, "下一项"),
                 (Nav::X, "隐藏控件"),
+                (Nav::Y, "扫码下载"),
                 (Nav::A, action),
             ],
         );

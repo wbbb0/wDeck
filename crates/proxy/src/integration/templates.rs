@@ -87,12 +87,16 @@ fn env_keys() -> impl Iterator<Item = &'static str> {
 pub(super) fn login_environment(route: &Route) -> io::Result<String> {
     // D-Bus activation only supports setting env values, including an empty value.
     let endpoint = route.endpoint().map_or("", |endpoint| endpoint.url());
+    login_variables(endpoint, route.no_proxy())
+}
+
+pub(super) fn login_variables(endpoint: &str, bypass: &str) -> io::Result<String> {
     let mut body = String::new();
     for key in env_keys() {
         let value = if PROXY_KEYS.contains(&key) {
             endpoint
         } else {
-            route.no_proxy()
+            bypass
         };
         body.push_str(&format!("export {key}='{}'\n", literal(value)?));
     }

@@ -1,5 +1,6 @@
 //! The session actor owns SQLite, the navigation stacks and focus generations.
 //! Slow work reports back through private queues, never through a public socket.
+#![recursion_limit = "256"]
 mod absolute;
 mod activity;
 mod audio;
@@ -40,6 +41,7 @@ mod patches;
 mod pause;
 mod playtime;
 mod previews;
+mod proxy_health;
 mod repair;
 mod resources;
 mod routes;
@@ -47,6 +49,7 @@ mod run;
 mod save_settings;
 mod save_sync;
 mod scene;
+pub(crate) mod share;
 mod showcase;
 mod startup;
 mod steam_list;
@@ -444,6 +447,7 @@ struct Controls {
     bottom_disabled: bool,
 }
 struct Core {
+    health: proxy_health::State,
     paths: Paths,
     managed: bool,
     db: rusqlite::Connection,
@@ -466,6 +470,7 @@ struct Core {
     patches: patches::Patches,
     transfers: library_transfer::Transfers,
     steam_list: steam_list::State,
+    share: share::State,
     gallery: pages::gallery::State,
     disk: disk::State,
     layouts: wdeck_layouts::Layouts,
@@ -631,10 +636,12 @@ impl Core {
         workflow.set_network_epoch(services.networks.wdeck.clone());
         updater.frontend.gate_startup();
         let mut core = Self {
+            health: proxy_health::State::default(),
             save_config: save_settings::load(&db)?,
             sync: save_sync::State::open(&db)?,
             patch_jobs: patch_jobs::Jobs::open(&db)?,
             steam_list: steam_list::State::new(&paths.data, paths.home.clone()),
+            share: share::State::new(&paths),
             gallery: pages::gallery::State::new(&paths, &db)?,
             paths,
             managed,
@@ -791,6 +798,8 @@ impl Core {
         }
     }
     fn tick(&mut self) -> Result<()> {
+        self.share_ap_tick();
+        self.proxy_health_tick()?;
         self.fan_tick();
         self.monitor.playtime.checkpoint(&self.db, Instant::now());
         self.write_game_visits();
@@ -973,6 +982,7 @@ impl Core {
                 .filter(|scene| self.focus.confirmed && scene.active_host() == Some(Role::Import))
                 .map(|scene| scene.base.task.as_str());
             self.workflow.set_foreground_import(foreground);
+            self.check_share();
             self.gallery_tick()?;
             self.refresh_capture();
             let pause_due = self.pause.timer.as_ref().unwrap_or(&never);
@@ -982,6 +992,7 @@ impl Core {
             let keyboard = self.control.keyboard.events();
             let keyboard_exit = self.control.keyboard.exit.as_ref().unwrap_or(&never);
             crossbeam_channel::select! {
+                recv(self.share.events)->call=>(call?)(self),
                 recv(self.overlays.capture.events)->event=>self.capture_report(event.ok())?,
                 recv(self.disk.scan)->report=>self.disk_report(report.ok())?,
                 recv(self.disk.work)->event=>self.disk_completion(event.ok())?,

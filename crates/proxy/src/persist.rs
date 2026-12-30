@@ -79,7 +79,11 @@ fn migrate(old: Legacy) -> io::Result<Settings> {
     // A process environment is not a durable source of user-defined profiles.
     let mut add = |name: &str, endpoint: Option<super::Endpoint>| {
         endpoint.map(|endpoint| {
-            if let Some(old) = new.profiles.iter().find(|p| p.endpoint == endpoint) {
+            if let Some(old) = new
+                .profiles
+                .iter()
+                .find(|p| p.endpoint.fixed() == Some(&endpoint))
+            {
                 return old.id.clone();
             }
             // Stable across reads before the user first saves the conversion.
@@ -88,7 +92,7 @@ fn migrate(old: Legacy) -> io::Result<Settings> {
             new.profiles.push(super::Profile {
                 id: id.clone(),
                 name: name.into(),
-                endpoint,
+                endpoint: endpoint.into(),
             });
             id
         })

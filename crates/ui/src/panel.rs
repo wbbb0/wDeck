@@ -560,14 +560,14 @@ impl Panel {
         }
         Some((self.page.revision, field.key.clone()))
     }
-    pub(crate) fn metadata_text(&self, field: &Field) -> bool {
-        self.page.metadata_tab(1)
+    pub(crate) fn candidate_text(&self, field: &Field) -> bool {
+        field.candidate_text
             && !field.disabled
             && matches!(field.control, Control::Text { secret: false, .. })
     }
 
-    pub(crate) fn metadata_candidates(&self, field: &Field) -> bool {
-        self.metadata_text(field) && self.page.candidate_action(&field.details)
+    pub(crate) fn text_candidates(&self, field: &Field) -> bool {
+        self.candidate_text(field) && self.page.candidate_action(&field.details)
     }
 
     pub fn field(&self) -> Option<&Field> {
@@ -892,10 +892,14 @@ impl Panel {
                 }
                 .into();
             }
-            if p.metadata_editor && matches!(field.control, Control::Text { secret: false, .. }) {
+            item.candidate_text = field.candidate_text
+                && matches!(field.control, Control::Text { secret: false, .. });
+            if (p.metadata_editor || field.candidate_text)
+                && matches!(field.control, Control::Text { secret: false, .. })
+            {
                 item.value = field.value.as_str().into();
-                if p.step == 1 {
-                    item.details = self.metadata_candidates(field);
+                if field.candidate_text {
+                    item.details = self.text_candidates(field);
                 }
             }
             if item.value.is_empty() {

@@ -101,6 +101,10 @@ impl Core {
             }
             _ => {}
         }
+        if let Command::Share(ShareCommand::Close { id }) = &msg.command {
+            self.close_share(r, epoch, *id);
+            return Ok(());
+        }
         if r == Role::Files {
             if let Command::FileTab(command) = &msg.command {
                 if !matches!(command, FileTabCommand::Finish { .. }) {
@@ -408,8 +412,7 @@ impl Core {
             Command::Open(route)
                 if r == Role::Home
                     || (r == Role::Shell && route == Route::Power)
-                    || (matches!(r, Role::Shell | Role::Files | Role::Import)
-                        && route == Route::Warnings)
+                    || (warnings::opener(r) && route == Route::Warnings)
                     || (r == Role::Files && route == Route::Library) =>
             {
                 self.open(r, route)?
@@ -481,6 +484,7 @@ impl Core {
                     }
                 }
             }
+            Command::Share(command) => self.share_command(r, epoch, command)?,
             Command::FileAction(command) if r == Role::Files => self.file_action(epoch, command)?,
             Command::Browse(request) if matches!(r, Role::Import | Role::Files) => {
                 if r == Role::Import {

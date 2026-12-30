@@ -1,5 +1,6 @@
 pub mod armada;
 mod command;
+pub mod links;
 mod pairing;
 mod system;
 mod wifi_job;

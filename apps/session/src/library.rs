@@ -2031,8 +2031,10 @@ impl Core {
         self.move_guards
             .retain(|id, _| self.workflow.relocating(id));
         let mut refresh_notices = self.sync_import_views();
+        let mut proxy = None;
         for item in items {
             match item {
+                Outcome::ProxyEvidence(endpoint, connected) => proxy = Some((endpoint, connected)),
                 Outcome::Inform(message) => self.inform(message),
                 Outcome::Show(key)
                     if requested
@@ -2097,7 +2099,11 @@ impl Core {
             self.emit_library();
         }
         self.cards();
-        self.refresh_import()
+        self.refresh_import()?;
+        if let Some((endpoint, connected)) = proxy {
+            self.proxy_evidence(&endpoint, connected)?;
+        }
+        Ok(())
     }
     pub(super) fn open_saves(&mut self, game: &db::Record) -> Result<()> {
         if game.steam.is_some() {
@@ -2126,6 +2132,14 @@ impl Core {
                     if self.archive_visible(owner) {
                         self.back_from_app(pages::SAVES)?;
                     }
+                }
+                S::SharedRestore {
+                    owner,
+                    revision,
+                    id,
+                    apply,
+                } => {
+                    self.shared_restore(owner, revision, id, apply)?;
                 }
                 S::SummaryChanged(install) => self.refresh_save_summary(install)?,
                 S::Open(owner, path) => {

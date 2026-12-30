@@ -821,6 +821,19 @@ impl Browser {
 
     /// Only the Files host knows whether an unfiltered tab is delegated.
     pub fn render_ordinary(&mut self, c: &mut Context) {
+        if !self.net.active
+            && self.picker.is_none()
+            && self.path.as_os_str().is_empty()
+            && self.panel.page.field("share-files").is_none()
+        {
+            let mut page = self.panel.page.clone();
+            page.push(
+                Field::new("share-files", "远程文件管理")
+                    .glyph("wifi")
+                    .action(),
+            );
+            self.panel.replace(page);
+        }
         self.render_listing(c, true);
     }
 

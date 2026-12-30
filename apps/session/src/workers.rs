@@ -71,6 +71,7 @@ pub enum Work {
         scan: audio::Scope,
         automatic: bool,
     },
+    HotspotLease(Sender<crate::share::hotspot::Grant>),
     WifiSubmit {
         role: Role,
         ticket: u64,

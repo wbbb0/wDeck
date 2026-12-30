@@ -867,6 +867,7 @@ impl Core {
                 self.archives.busy()
                     || self.disk.busy()
                     || self.files_tasks.busy()
+                    || self.share.working()
                     || self.patch_jobs.has_work()
                     || self.transfers.busy()
                     || self.network.writing()

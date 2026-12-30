@@ -8,6 +8,7 @@
 pub mod file_actions;
 pub mod fs;
 pub mod media;
+pub mod publication;
 pub mod uninstall;
 pub use fs::RootIdentity;
 mod flush;

@@ -11,7 +11,7 @@ pub(super) struct Networks {
     pub(super) wdeck: Arc<AtomicU64>,
     queued: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
-    _watch: Option<std::os::unix::net::UnixStream>,
+    _watch: Option<wdeck_proxy::network::Watch>,
 }
 
 impl Networks {
@@ -36,11 +36,22 @@ impl Networks {
 }
 
 impl Core {
+    pub(crate) fn watch_proxy_target(
+        &self,
+        target: Option<(&str, u32, Option<std::net::Ipv4Addr>)>,
+    ) {
+        #[cfg(target_os = "linux")]
+        if let Some(watch) = &self.services.networks._watch {
+            watch.follow(target);
+        }
+    }
+
     pub(crate) fn network_epoch(&self) -> Arc<AtomicU64> {
         self.services.networks.epoch.clone()
     }
 
     pub(crate) fn proxy_routes_changed(&mut self, armada: bool, steam: bool, wdeck: bool) {
+        self.health.edited();
         if wdeck {
             self.services.networks.wdeck.fetch_add(1, Ordering::AcqRel);
         }
@@ -60,6 +71,7 @@ impl Core {
             .networks
             .queued
             .store(false, Ordering::Release);
+        self.health.network_change();
         self.invalidate_routes(true, true, true);
         self.proxy_network_changed()
     }

@@ -60,6 +60,7 @@ const SAVE_IMAGES_FAILED: &str = "保存图片失败，已保留选择，请检�
 #[derive(Clone, Debug)]
 pub enum Outcome {
     Progress(String),
+    ProxyEvidence(String, bool),
     Inform(&'static str),
     Show(String),
     Dismiss(String),
@@ -1304,7 +1305,7 @@ impl Workflow {
         if let Completion::Submission(token, result) = completion {
             return self.saved_submission(db, &key, token, result);
         }
-        if let Completion::Metadata(token, output) = completion {
+        if let Completion::Metadata(token, output, proxy) = completion {
             if self.inspection == Some(token) {
                 self.inspection = None;
                 self.inspected(&key, token, output);
@@ -1346,7 +1347,7 @@ impl Workflow {
                     .finish_apply(db, &key, register)
                     .or_else(|error| self.publication_start_failed(db, &key, error, None));
             }
-            return self.handle_metadata(db, &key, token, output);
+            return self.handle_metadata(db, &key, token, output, proxy);
         }
         if let Completion::Preview(ticket, epoch, preview) = completion {
             self.previews.retire(&key, ticket);
@@ -2257,6 +2258,19 @@ impl Workflow {
         Ok(())
     }
 
+    pub fn library_claims(&self) -> Vec<PathBuf> {
+        let mut roots = self.protected_roots.clone();
+        roots.push(self.root.clone());
+        roots.extend(self.tasks.values().map(|t| t.root.clone()));
+        roots
+    }
+    pub fn import_claims(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.tasks
+            .values()
+            .filter(|t| t.remote.is_none() && t.step != Step::Done)
+            .filter_map(|t| t.source.clone())
+    }
+
     pub fn protected_without_file_actions(&self) -> Vec<PathBuf> {
         self.active_protected_paths("", None)
     }
@@ -2718,6 +2732,7 @@ impl Workflow {
         key: &str,
         token: u64,
         result: Result<Metadata>,
+        proxy: Option<(String, bool)>,
     ) -> Result<Vec<Outcome>> {
         let Some(task) = self.tasks.get_mut(key) else {
             return Ok(Vec::new());
@@ -2949,7 +2964,14 @@ impl Workflow {
         if resume_gallery {
             self.load_gallery(key)?;
         }
-        Ok(Vec::new())
+        // Only catalogue requests made in this process have attributable
+        // transport results. Local files and sandboxed artwork do not.
+        Ok(match (pending.provider, pending.network_epoch, proxy) {
+            (Some(_), Some(_), Some((endpoint, connected))) => {
+                vec![Outcome::ProxyEvidence(endpoint, connected)]
+            }
+            _ => Vec::new(),
+        })
     }
 
     fn handle_storage<F>(

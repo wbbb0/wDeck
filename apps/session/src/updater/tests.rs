@@ -28,6 +28,7 @@ fn report(key: &str, online: Result<Option<u64>, String>) -> Report<u64, u64> {
         local: Some(1),
         key: key.into(),
         online,
+        proxy: None,
     }
 }
 #[test]
@@ -37,7 +38,7 @@ fn local_probe_does_not_consult_the_network() {
         || panic!(),
         |_| panic!(),
         Request::Local,
-        |_, _| Ok(()),
+        |_, _| (Ok(()), None),
     );
     assert_eq!(r.local, Some(42));
     assert!(matches!(r.online, Ok(None)));
@@ -52,27 +53,35 @@ fn stale_query_does_not_repopulate_the_cache_or_keep_the_action() {
     let attempted = source.last_attempt;
     source.invalidate();
     assert_eq!(source.last_attempt, attempted);
-    assert!(!source.accept(&mut cache, report("old", Ok(Some(5)))));
+    assert!(!source.accept(&mut cache, report("old", Ok(Some(5)))).0);
     assert_eq!(source.retry.take(), Some(Request::Recheck));
     assert!(cache.is_none() && source.local.is_none());
     assert!(source.begin(Request::Recheck));
     source.invalidate();
-    assert!(!source.accept(&mut cache, report("first-retry", Ok(Some(5)))));
+    assert!(
+        !source
+            .accept(&mut cache, report("first-retry", Ok(Some(5))))
+            .0
+    );
     assert_eq!(source.retry.take(), Some(Request::Local));
     assert!(source.begin(Request::Local));
     assert!(!source.begin(Request::Check));
     source.invalidate();
     assert!(!source.begin(Request::Automatic));
-    assert!(!source.accept(&mut cache, report("new", Ok(None))));
+    assert!(!source.accept(&mut cache, report("new", Ok(None))).0);
     assert_eq!(source.retry.take(), Some(Request::Check));
     assert!(source.begin(Request::Check));
-    assert!(source.accept(&mut cache, report("new", Ok(Some(5)))));
+    assert!(source.accept(&mut cache, report("new", Ok(Some(5)))).0);
     assert_eq!(cache.as_ref().unwrap().result, 5);
     assert!(source.begin(Request::Check));
-    assert!(!source.accept(&mut cache, report("new", Err("断网".into()))));
+    assert!(
+        !source
+            .accept(&mut cache, report("new", Err("断网".into())))
+            .0
+    );
     assert_eq!(source.error, "断网");
     assert!(source.begin(Request::Local));
-    assert!(!source.accept(&mut cache, report("other", Ok(None))));
+    assert!(!source.accept(&mut cache, report("other", Ok(None))).0);
     assert!(cache.is_none());
 }
 #[test]
@@ -81,9 +90,69 @@ fn late_network_reply_is_rejected_before_the_change_signal_is_dequeued() {
     let mut cache = None;
     assert!(source.begin(Request::Check));
     source.epoch.fetch_add(2, Ordering::AcqRel);
-    assert!(!source.accept(&mut cache, report("same", Ok(Some(9)))));
+    assert!(!source.accept(&mut cache, report("same", Ok(Some(9)))).0);
     assert!(cache.is_none());
     assert_eq!(source.retry, Some(Request::Recheck));
+}
+
+#[test]
+fn transport_evidence_requires_the_same_source_route_and_generation() {
+    use std::cell::Cell;
+    let proxied = |host: &str| NetworkRoute::Http {
+        endpoint: format!("http://{host}:8080").parse().unwrap(),
+        no_proxy: String::new(),
+    };
+    let first = proxied("first.test");
+    let second = proxied("second.test");
+    let changed = Cell::new(false);
+    let reply = probe(
+        || Ok(1_u64),
+        || {
+            Ok(if changed.get() {
+                second.clone()
+            } else {
+                first.clone()
+            })
+        },
+        u64::to_string,
+        Request::Check,
+        |_, _| {
+            if changed.replace(true) {
+                (Ok(2_u64), Some(true))
+            } else {
+                (Err("first".into()), Some(false))
+            }
+        },
+    );
+    let mut source = Source::default();
+    let mut cache = None;
+    assert!(source.begin(Request::Check));
+    assert_eq!(
+        source.accept(&mut cache, reply),
+        (true, Some(("second.test:8080".into(), true)))
+    );
+    for stale in [false, true] {
+        assert!(source.begin(Request::Automatic));
+        let mut receipt = report("same", Err("failed".into()));
+        receipt.proxy = Some(("second.test:8080".into(), false));
+        if stale {
+            source.epoch.fetch_add(2, Ordering::AcqRel);
+        }
+        let expected = (!stale).then(|| ("second.test:8080".into(), false));
+        assert_eq!(source.accept(&mut cache, receipt), (false, expected));
+    }
+    let version = Cell::new(1_u64);
+    let rejected = probe(
+        || Ok(version.get()),
+        || Ok(first.clone()),
+        u64::to_string,
+        Request::Automatic,
+        |_, _| {
+            version.set(2);
+            (Ok(3_u64), Some(true))
+        },
+    );
+    assert!(rejected.proxy.is_none());
 }
 
 #[test]
@@ -146,7 +215,7 @@ fn check_retries_once_when_its_source_changes() {
     let checked = probe(read, network, key, Request::Check, |current, _| {
         checks.set(checks.get() + 1);
         version.set(2);
-        Ok(*current + 10)
+        (Ok(*current + 10), None)
     });
     assert_eq!(checks.get(), 2);
     assert_eq!(checked.local, Some(2));
@@ -155,7 +224,7 @@ fn check_retries_once_when_its_source_changes() {
 
     let checked = probe(read, network, key, Request::Check, |current, _| {
         version.set(current + 1);
-        Ok(*current + 10)
+        (Ok(*current + 10), None)
     });
     assert_eq!(version.get(), 4);
     assert_eq!(checked.local, Some(4));
@@ -164,7 +233,7 @@ fn check_retries_once_when_its_source_changes() {
 
     let checked = probe(read, network, key, Request::Automatic, |current, _| {
         version.set(current + 1);
-        Ok(*current + 10)
+        (Ok(*current + 10), None)
     });
     assert_eq!(version.get(), 5);
     assert!(checked.online.is_err());

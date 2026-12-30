@@ -179,7 +179,7 @@ fn destination(view: &View, action: SidebarAction, owner: Option<String>) -> Opt
         (View::System(category), SidebarAction::Open) => {
             Destination::Settings(View::System(*category))
         }
-        (View::System(SettingsCategory::Network), SidebarAction::Proxy) => {
+        (View::System(SettingsCategory::Network) | View::Warnings, SidebarAction::Proxy) => {
             Destination::Settings(View::Proxy)
         }
         (View::System(SettingsCategory::Network), SidebarAction::Wired) => {

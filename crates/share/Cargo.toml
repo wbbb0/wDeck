@@ -1,0 +1,20 @@
+[package]
+name = "wdeck-share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crc32fast = "1"
+httparse = "1.10.1"
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+wdeck-storage.workspace = true
+wdeck-saves.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

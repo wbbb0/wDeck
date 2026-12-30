@@ -51,7 +51,8 @@ impl WifiProfile {
             owner: target.owner.clone(),
             active: String::new(),
             path: target.path.clone(),
-            binding: target.binding.clone(),
+            binding: target.binding.as_str().into(),
+            local: None,
         }
     }
 }

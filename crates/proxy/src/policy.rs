@@ -316,6 +316,31 @@ impl Settings {
             .is_some_and(|id| self.find(id).is_err())
     }
 
+    /// The same network binding serves all enabled consumers. Do not
+    /// schedule health checks for an inherited or entirely bypassed route.
+    pub fn effective_profile(&self, primary: &Primary) -> io::Result<Option<&crate::Profile>> {
+        if self.bypass.iter().any(|item| item == "*")
+            || !SCOPES
+                .into_iter()
+                .any(|scope| check_scope(scope).is_ok() && self.needs_network(scope))
+        {
+            return Ok(None);
+        }
+        let network = match primary {
+            Primary::Offline => return Ok(None),
+            Primary::Unknown => return Err(invalid("当前网络身份尚未确认")),
+            Primary::Known(network) => network,
+        };
+        let Some(id) = self.network_profile(network)? else {
+            return Ok(None);
+        };
+        self.profiles
+            .iter()
+            .find(|p| p.id == id)
+            .map(Some)
+            .ok_or_else(|| invalid("网络代理记录不完整"))
+    }
+
     pub fn needs_network(&self, scope: Scope) -> bool {
         self.is_per_network()
             && self.enabled(scope)
@@ -360,6 +385,11 @@ impl Settings {
             };
             return Err(io::Error::new(kind, text));
         };
+        self.route_on(self.network_profile(network)?, Some(network))
+            .map(PolicyRoute::Apply)
+    }
+
+    fn network_profile(&self, network: &Network) -> io::Result<Option<&str>> {
         let key = NetworkKey::from(network);
         match &key {
             NetworkKey::Temporary(identity) => {
@@ -373,8 +403,7 @@ impl Settings {
             }
             NetworkKey::Saved(_) => {}
         }
-        self.route_for(self.selected_network(&key))
-            .map(PolicyRoute::Apply)
+        Ok(self.selected_network(&key))
     }
 }
 

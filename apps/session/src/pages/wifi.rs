@@ -34,6 +34,10 @@ struct Refresh {
 }
 
 impl Pages {
+    pub(crate) fn can_switch_wifi(&self) -> bool {
+        self.wifi_jobs.is_empty() && !self.quick_toggles.contains_key(&system::Setting::Wifi)
+    }
+
     fn finish_scan(&mut self, role: Role, token: &audio::Scope, result: Result<(), DeviceError>) {
         if let Some(scan) = self.wifi_scans.get_mut(&role) {
             if scan.token.0 == *token && token.live() {
@@ -134,7 +138,8 @@ impl Core {
         value: String,
         scope: audio::Scope,
     ) {
-        if self.pages.wifi_jobs.len() >= MAX_OPERATIONS
+        if self.share.hotspot.busy()
+            || self.pages.wifi_jobs.len() >= MAX_OPERATIONS
             || self
                 .pages
                 .quick_toggles
@@ -173,6 +178,7 @@ impl Core {
         self.pages.wifi_scans.remove(&role);
         self.pages.wifi_jobs.insert(ticket, grant);
         self.pages.device.insert(role, ticket);
+        self.supersede_hotspot();
         self.present(role, view, waiting);
     }
 
@@ -327,6 +333,21 @@ mod tests {
         pages.scopes.entry(role).or_default();
         pages.grant(role, view, list());
         pages.wifi_scans.entry(role).or_default().token.0.clone()
+    }
+
+    #[test]
+    fn hotspot_cannot_bypass_the_quick_radio_lane_or_an_outstanding_wifi_job() {
+        let mut pages = Pages::default();
+        assert!(pages.can_switch_wifi());
+        pages
+            .quick_toggles
+            .insert(system::Setting::Wifi, (5, false, audio::Scope::default()));
+        assert!(!pages.can_switch_wifi());
+        pages.quick_toggles.clear();
+        pages.wifi_jobs.insert(7, DeviceViewScope::default());
+        assert!(!pages.can_switch_wifi());
+        pages.wifi_jobs.clear();
+        assert!(pages.can_switch_wifi());
     }
 
     #[test]

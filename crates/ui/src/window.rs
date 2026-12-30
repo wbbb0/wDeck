@@ -464,6 +464,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
         edit: None,
         editor_limit: 0,
         editor_token: 0,
+        private_surface: None,
         pending_secret: None,
         pointer_action: false,
         last_y: None,

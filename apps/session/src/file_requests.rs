@@ -98,6 +98,17 @@ struct Receipt {
 }
 
 impl Requests {
+    pub(super) fn ordinary_browser(&self, provider: u64, browser: u64) -> bool {
+        (!self
+            .entries
+            .iter()
+            .any(|entry| entry.provider == Some(provider))
+            || self.current == Some((provider, browser)))
+            && !self
+                .entries
+                .iter()
+                .any(|entry| entry.provider == Some(provider) && entry.browser == Some(browser))
+    }
     // A submitted selection may commit a new root on completion. A tab
     // that is merely displaying choices has no such write in flight.
     pub(super) fn checking_selection(&self) -> bool {
@@ -931,6 +942,14 @@ mod tests {
             PathBuf::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ordinary_files_without_delegates_need_no_delegation_event() {
+        let mut book = Requests::default();
+        assert!(book.ordinary_browser(42, 1));
+        book.activate(41, Some(2));
+        assert!(book.ordinary_browser(42, 1));
     }
 
     #[test]

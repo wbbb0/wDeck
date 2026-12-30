@@ -1122,3 +1122,157 @@ fn new_attachment_candidate_cannot_displace_unknown_files_in_a_projection() -> R
     assert!(fs::read_dir(game.join("save"))?.next().is_none());
     Ok(())
 }
+
+fn web_fixture(f: &Fixture) -> Result<sharing::Candidate> {
+    use std::io::Write;
+    let source = f.roots.game.join("save");
+    write(&source.join("slot1.sav"), b"old")?;
+    write(&source.join("slot2.sav"), b"untouched")?;
+    write(&source.join("config.ini"), b"mixed")?;
+    write(&source.join("unclassified.rpgsave"), b"mixed")?;
+    write(&source.join("credentials.json"), b"private")?;
+    private(&source.join("empty"))?;
+    let c = Cancellation::default();
+    let guard = f.lock()?;
+    let p = f.player(&guard)?;
+    let export = p.web_export([42; 32], &c)?;
+    let index = export
+        .items
+        .iter()
+        .position(|item| item.name == "game/save/slot1.sav")
+        .unwrap();
+    assert!(export.items[index].automatic);
+    assert!(export
+        .items
+        .iter()
+        .any(|i| i.name.ends_with("config.ini") && !i.automatic));
+    assert!(export
+        .items
+        .iter()
+        .any(|i| i.name.ends_with("unclassified.rpgsave") && !i.automatic));
+    assert!(export
+        .items
+        .iter()
+        .all(|i| !i.name.ends_with("credentials.json")));
+    let room = sharing::Room::new(&f.store)?;
+    let data = room.directory().mkdir("payload".as_ref(), 0o700)?;
+    let mut file = data.create_file("copy".as_ref(), 0o600)?;
+    file.write_all(b"new")?;
+    file.sync_all()?;
+    data.sync()?;
+    let replacement = (index, "copy".to_owned());
+    let request = Uuid::new_v4();
+    assert!(export
+        .candidate(
+            &room,
+            request,
+            "Test".into(),
+            &[replacement.clone(), replacement.clone()],
+            &c
+        )
+        .is_err());
+    let receipt = export.candidate(&room, request, "Test".into(), &[replacement], &c)?;
+    room.retain();
+    Ok(serde_json::from_slice(&serde_json::to_vec(&receipt)?)?)
+}
+
+#[test]
+fn web_save_receipt_restores_only_one_file_after_restart() -> Result<()> {
+    let f = Fixture::new()?;
+    let receipt = web_fixture(&f)?;
+    let c = Cancellation::default();
+    let store = SaveStore::open(&f.store.path)?;
+    sharing::collect(&store, |key| Ok(key == receipt.id))?;
+    let lock = store.lock_for(f.id, &f.roots, None)?;
+    let p = store.player(&lock, &f.roots)?;
+    let live = p.root().join("game/save");
+    assert!(p.web_restore([43; 32], &receipt, &c, || Ok(())).is_err());
+    assert!(p
+        .web_restore([42; 32], &receipt, &c, || anyhow::bail!("revoked"))
+        .is_err());
+    assert_eq!(fs::read(live.join("slot1.sav"))?, b"old");
+    p.web_restore([42; 32], &receipt, &c, || Ok(()))?;
+    assert_eq!(fs::read(live.join("slot1.sav"))?, b"new");
+    assert_eq!(fs::read(live.join("slot2.sav"))?, b"untouched");
+    assert_eq!(fs::read(live.join("credentials.json"))?, b"private");
+    assert_eq!(fs::read(live.join("config.ini"))?, b"mixed");
+    assert!(live.join("empty").is_dir());
+    assert!(p.web_restore([42; 32], &receipt, &c, || Ok(())).is_err());
+    receipt.discard(&store)?;
+    assert!(!store
+        .path
+        .join(".web-exchange")
+        .join(receipt.id.to_string())
+        .exists());
+    Ok(())
+}
+
+#[test]
+fn web_save_refuses_damaged_replacements_and_private_baseline_changes() -> Result<()> {
+    let f = Fixture::new()?;
+    let receipt = web_fixture(&f)?;
+    let c = Cancellation::default();
+    let lock = f.lock()?;
+    let p = f.player(&lock)?;
+    let live = p.root().join("game/save");
+    let uploaded = f
+        .store
+        .path
+        .join(".web-exchange")
+        .join(receipt.id.to_string())
+        .join("payload/copy");
+    fs::write(&uploaded, b"bad")?;
+    assert!(p.web_restore([42; 32], &receipt, &c, || Ok(())).is_err());
+    fs::write(&uploaded, b"new")?;
+    fs::write(live.join("credentials.json"), b"changed")?;
+    assert!(p.web_restore([42; 32], &receipt, &c, || Ok(())).is_err());
+    assert_eq!(fs::read(live.join("slot1.sav"))?, b"old");
+    assert_eq!(fs::read(live.join("credentials.json"))?, b"changed");
+    Ok(())
+}
+
+#[test]
+fn web_save_interrupted_exchange_recovers_before_reapplying() -> Result<()> {
+    let f = Fixture::new()?;
+    let receipt = web_fixture(&f)?;
+    let c = Cancellation::default();
+    let lock = f.lock()?;
+    let p = f.player(&lock)?;
+    transaction::INTERRUPT.with(|flag| flag.set(true));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.web_restore(
+            [42; 32],
+            &receipt,
+            &c,
+            || Ok(())
+        )))
+        .is_err()
+    );
+    drop(lock);
+    let lock = f.lock()?;
+    let p = f.player(&lock)?;
+    p.prepare(&c)?;
+    let live = p.root().join("game/save");
+    assert_eq!(fs::read(live.join("slot1.sav"))?, b"old");
+    p.web_restore([42; 32], &receipt, &c, || Ok(()))?;
+    assert_eq!(fs::read(live.join("slot1.sav"))?, b"new");
+    Ok(())
+}
+
+#[test]
+fn web_save_collects_only_unclaimed_owned_rooms() -> Result<()> {
+    let f = Fixture::new()?;
+    let room = sharing::Room::new(&f.store)?;
+    let root = f.store.path.join(".web-exchange");
+    let foreign = root.join(Uuid::new_v4().to_string());
+    private(&foreign)?;
+    write(&foreign.join("other"), b"keep")?;
+    room.retain();
+    sharing::collect(&f.store, |_| Ok(false))?;
+    assert_eq!(fs::read_dir(&root)?.count(), 2);
+    drop(room);
+    sharing::collect(&f.store, |_| Ok(false))?;
+    assert_eq!(fs::read_dir(&root)?.count(), 1);
+    assert_eq!(fs::read(foreign.join("other"))?, b"keep");
+    Ok(())
+}

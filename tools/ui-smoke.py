@@ -1742,7 +1742,7 @@ def exercise_import_icons(app, out, tmp):
                      value="", icon="", control="Action")
         if editing:
             field.update(label="游戏名称", control={"Text": dict(limit=100, secret=False)},
-                         keep_edit=True)
+                         keep_edit=True, candidate_text=True)
         page.update(style="Wizard", title="编辑资料", tabs=True, metadata_editor=True,
                     steps=["资料来源", "基本资料", "图片素材", "预览"], step=tab,
                     fields=[field], exe_feedback=feedback)

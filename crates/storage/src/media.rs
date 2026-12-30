@@ -108,6 +108,12 @@ impl Entry {
 
     /// Returns a pinned, read-only descriptor, never a path to reopen later.
     pub fn open(&self) -> Result<File> {
+        Ok(self.open_pinned()?.0)
+    }
+
+    /// Keep the package handle for streams that must observe recycling even
+    /// though moving an entire package does not change the image's own stamp.
+    pub fn open_pinned(&self) -> Result<(File, Option<Dir>)> {
         let root = self.root.open()?;
         let directory = match &self.package {
             Some(pkg) => {
@@ -122,7 +128,7 @@ impl Entry {
         };
         let file = regular(&directory, &self.name)?;
         ensure!(Stamp::of(&file.metadata()?) == self.image, "media changed");
-        Ok(file)
+        Ok((file, self.package.is_some().then_some(directory)))
     }
 
     pub fn can_trash(&self) -> bool {
@@ -228,6 +234,11 @@ struct OpenLibrary {
 impl Library {
     pub fn new(root: PathBuf, data: PathBuf) -> Self {
         Self { root, data }
+    }
+
+    /// Open the bound media directory for same-volume publication of external files.
+    pub fn open_root(&self) -> Result<Dir> {
+        Ok(self.open()?.dir)
     }
 
     fn open(&self) -> Result<OpenLibrary> {

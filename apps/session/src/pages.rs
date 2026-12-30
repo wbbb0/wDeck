@@ -3,6 +3,20 @@
 mod control_center;
 #[cfg(test)]
 mod disk_tests;
+#[cfg(test)]
+pub(super) fn shared_save_fixture(core: &mut Core) -> Result<db::Record> {
+    disk_tests::publish(core)
+}
+#[cfg(test)]
+pub(super) fn shared_save_press(core: &mut Core, key: &str) -> Result<()> {
+    let page = &core.pages.permits[&SAVES].wire;
+    ensure!(
+        page.accepts(page.revision, key, ""),
+        "missing {key} on {}",
+        page.title
+    );
+    core.field(SAVES, page.revision, key, String::new())
+}
 pub(crate) mod fan;
 pub(crate) mod gallery;
 mod game;
@@ -662,7 +676,9 @@ impl Pages {
             .permits
             .get(&r)
             .filter(|old| {
-                old.view == view && (r == Role::Import || (r == SETTINGS && view == View::SaveSync))
+                old.view == view
+                    && (r == Role::Import
+                        || (r == SETTINGS && matches!(view, View::SaveSync | View::Proxy)))
             })
             .map(|old| old.retained_edits(&p))
             .unwrap_or_default();
@@ -1252,11 +1268,19 @@ impl Core {
     pub(super) fn open(&mut self, r: Role, route: Route) -> Result<()> {
         match route {
             Route::Warnings => {
-                if !self.monitor.warnings.visible() {
+                if !self.monitor.warnings.visible()
+                    || !warnings::opener(r)
+                    || !self.accepts_page_reply(r, self.focus.epoch)
+                {
+                    return Ok(());
+                }
+                if self.pages.pending_reader.is_some()
+                    || (r == Role::Shell && self.pages.view(r) == Some(View::Warnings))
+                {
                     return Ok(());
                 }
                 match r {
-                    Role::Home | Role::Files | Role::Import => self.open_reader(Reader::Warnings),
+                    role if role.is_builtin_app() => self.open_reader(Reader::Warnings),
                     Role::Shell => self.push(r, View::Warnings),
                     _ => Ok(()),
                 }
@@ -1351,7 +1375,7 @@ impl Core {
             View::UpdateTarget(_) => anyhow::bail!("unresolved update destination"),
             View::System(category) => self.system_page(*category)?,
             View::Idle => self.idle_page(),
-            View::Proxy => self.pages.proxy.page(),
+            View::Proxy => self.health.decorate(self.pages.proxy.page()),
             View::SaveSync => self.save_settings_page(),
             View::FanCurve => self.fan_page(),
             View::Runtime(review) => self.review_page(review),
@@ -1501,6 +1525,14 @@ impl Core {
             self.toast(toast);
         }
         self.update_notices()
+    }
+    pub(super) fn warning_proxy_settings(&mut self, revision: u64) -> Result<()> {
+        self.open_sidebar_settings(
+            revision,
+            &View::Warnings,
+            sidebar_settings::SidebarAction::Proxy,
+            "",
+        )
     }
     pub(super) fn update_notices(&mut self) -> Result<()> {
         self.restore_unlinked_imports();
@@ -2072,6 +2104,10 @@ impl Core {
                 }) else {
                     return Ok(());
                 };
+                if key.starts_with("shared-") {
+                    let outcome = self.archives.edit(owner, inner, key, value)?;
+                    return self.save_result(outcome);
+                }
                 if key.starts_with("sync.")
                     && self.archive_available(id)?
                     && self.archive_binding_matches(id)?
@@ -2104,7 +2140,9 @@ impl Core {
                     self.cancel_wifi(r);
                     return Ok(());
                 }
-                if key == "device.wifi.power" && !self.pages.wifi_jobs.is_empty() {
+                let changes_wifi = key == "device.wifi.power"
+                    || (section == "wifi" && key == "device.confirm.apply");
+                if changes_wifi && (self.share.hotspot.busy() || !self.pages.can_switch_wifi()) {
                     self.inform("请等待当前网络操作完成");
                     return Ok(());
                 }
@@ -2188,6 +2226,9 @@ impl Core {
                     self.inform("设备正忙，请稍后重试");
                     return Ok(());
                 }
+                if changes_wifi {
+                    self.supersede_hotspot();
+                }
                 if matches!(key, "device.wifi.power" | "device.wifi.more") {
                     self.pages.wifi_scans.remove(&r);
                 }
@@ -2219,10 +2260,16 @@ impl Core {
                 Ok(())
             }
             View::Warnings => {
-                if key == warnings::SWITCHER && self.monitor.warnings.visible() {
-                    self.toggle(Role::Switcher)?;
+                if r != Role::Shell || !self.accepts_page_reply(r, self.focus.epoch) {
+                    return Ok(());
                 }
-                Ok(())
+                match self.monitor.warnings.action(key) {
+                    Some(warnings::Action::Switcher) => self.toggle(Role::Switcher),
+                    Some(warnings::Action::Proxy(generation, action)) => {
+                        self.proxy_warning_action(generation, action, revision)
+                    }
+                    None => Ok(()),
+                }
             }
             View::Shelf(ShelfTab::Notices) => match self.notices.action(inner, key)? {
                 notices::Effect::Task(id) if self.openable_task(&id) => self.visit_task(&id),
@@ -2362,6 +2409,7 @@ impl Core {
         self.update_quick()
     }
     pub(super) fn choose_root(&mut self, path: PathBuf) -> Result<()> {
+        ensure!(!self.share.overlaps(&path), "游戏库与导入区不能重叠");
         ensure!(
             path.is_absolute() && path.parent().is_some() && !path.starts_with(&self.paths.data),
             "invalid root"

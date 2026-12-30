@@ -17,6 +17,7 @@ struct Files {
     links: Vec<Attached>,
     latest_request: u64,
     source_scope: SourceScope,
+    share: wdeck_ui::share::Share,
     organize: Organize,
 }
 
@@ -401,6 +402,23 @@ impl wdeck_ui::Application for Files {
     }
 
     fn handle(&mut self, c: &mut Context, event: Action) {
+        if matches!(
+            &event,
+            Action::Tab(_)
+                | Action::Nav(Nav::Lb | Nav::Rb | Nav::New | Nav::Close)
+                | Action::Receive(
+                    Event::OpenPath(_)
+                        | Event::OpenFiles
+                        | Event::RestoreFileTab(_)
+                        | Event::FileRequest { .. }
+                )
+        ) || matches!(&event, Action::Custom(key) if key == "Exit")
+        {
+            self.share.close(c);
+        }
+        if self.share.handle(c, &event) {
+            return;
+        }
         let browser = self.current();
         match event {
             Action::Receive(Event::FileAction(event)) => self.file_event(c, event),
@@ -412,7 +430,7 @@ impl wdeck_ui::Application for Files {
                 self.active_browser(c);
             }
             Action::Receive(Event::Network(mut event)) => {
-                let active = c.active && !c.picker_active();
+                let active = c.active && !c.picker_active() && !self.share.active();
                 if let NetworkEvent::Add { request, browser } = &event {
                     if self
                         .link(*browser)
@@ -503,6 +521,20 @@ impl wdeck_ui::Application for Files {
             Action::Nav(Nav::New) => self.open(c, PathBuf::new(), true),
             Action::Nav(Nav::Close) => self.close(c, None),
             Action::Tab(i) if i < self.tabs.len() => self.index = i,
+            Action::Change(id, _) if id == "share-files" => {
+                if self.current_is_ordinary() {
+                    if let Some(tab) = self.tabs.get_mut(self.index).filter(|tab| {
+                        tab.picker.is_none()
+                            && tab.path.as_os_str().is_empty()
+                            && !tab.network_active()
+                    }) {
+                        tab.leave_connection_editor(c, true);
+                        let browser = tab.browser_ref().0;
+                        self.source_scope.dismiss();
+                        self.share.files(c, browser);
+                    }
+                }
+            }
             Action::Change(id, _) if id.starts_with("scope-") => {
                 if let Some(selection) = self.source_scope.accept(&id) {
                     c.send(Command::Select(selection));
@@ -555,6 +587,7 @@ impl wdeck_ui::Application for Files {
             }
         }
         if self.current() != browser {
+            self.share.close(c);
             if let Some(index) = browser.and_then(|id| self.find_tab(id)) {
                 self.tabs[index].leave_connection_editor(c, true);
             }
@@ -585,6 +618,7 @@ impl wdeck_ui::Application for Files {
         } else {
             self.tabs[self.index].render(c);
         }
+        self.share.render(c);
     }
 }
 

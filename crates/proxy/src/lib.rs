@@ -5,6 +5,7 @@ mod persist;
 mod policy;
 mod rules;
 mod runtime;
+mod target;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +18,7 @@ pub use rules::{Endpoint, InvalidEndpoint, Route, PROXY_KEYS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, io};
+pub use target::{Host, ResolveError, Target};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -47,7 +49,7 @@ pub enum Scope {
 pub struct Profile {
     pub id: String,
     pub name: String,
-    pub endpoint: Endpoint,
+    pub endpoint: Target,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,15 +172,26 @@ impl Settings {
     }
 
     fn sort_profiles(&mut self) {
-        self.profiles
-            .sort_by(|a, b| a.endpoint.url().cmp(b.endpoint.url()));
+        self.profiles.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
     }
 
     pub fn put_profile(&mut self, id: Option<&str>, name: &str, url: &str) -> io::Result<String> {
-        let name = checked_name(name)?;
         let endpoint = url
             .parse::<Endpoint>()
             .map_err(|_| invalid("请输入无需认证的 HTTP 代理，例如 http://127.0.0.1:7890"))?;
+        self.put_target(id, name, endpoint.into())
+    }
+
+    pub fn put_target(
+        &mut self,
+        id: Option<&str>,
+        name: &str,
+        endpoint: Target,
+    ) -> io::Result<String> {
+        let name = checked_name(name)?;
+        if endpoint.fixed().is_none() && self.migration_pending() {
+            return Err(policy::migration_required());
+        }
         let index = id.map(|s| self.find(s)).transpose()?;
         let key = name_key(name);
         if matches!(key.as_str(), "直连" | "添加代理")
@@ -202,12 +215,15 @@ impl Settings {
             name: name.to_owned(),
             endpoint,
         };
+        if index.is_none() && self.profiles.len() >= MAX_PROFILES {
+            return Err(invalid("最多可保存 64 个代理"));
+        }
+        if profile.endpoint.fixed().is_none() && !self.is_per_network() {
+            self.migrate_to_network(None)?;
+        }
         if let Some(i) = index {
             self.profiles[i] = profile;
         } else {
-            if self.profiles.len() >= MAX_PROFILES {
-                return Err(invalid("最多可保存 64 个代理"));
-            }
             self.profiles.push(profile);
         }
         self.sort_profiles();
@@ -277,6 +293,10 @@ impl Settings {
     }
 
     fn route_for(&self, id: Option<&str>) -> io::Result<Route> {
+        self.route_on(id, None)
+    }
+
+    fn route_on(&self, id: Option<&str>, network: Option<&network::Network>) -> io::Result<Route> {
         let Some(id) = id else {
             return Ok(Route::Direct {
                 no_proxy: if self.bypass.iter().any(|item| item == "*") {
@@ -286,7 +306,17 @@ impl Settings {
                 },
             });
         };
-        let endpoint = self.profiles[self.find(id)?].endpoint.clone();
+        let target = &self.profiles[self.find(id)?].endpoint;
+        if target.fixed().is_none() && self.bypass.iter().any(|v| v == "*") {
+            return self.route_for(None);
+        }
+        let endpoint = match network {
+            Some(current) => target.resolve(current).map_err(io::Error::other)?,
+            None => target
+                .fixed()
+                .cloned()
+                .ok_or_else(|| invalid("代理解析需要当前网络身份"))?,
+        };
         let mut bypass = self.bypass.clone();
         // curl recognizes '*' only when it is the entire no_proxy string.
         let no_proxy = if bypass.iter().any(|item| item == "*") {
@@ -325,7 +355,8 @@ impl Settings {
                 || !ids.insert(&p.id)
                 || checked_name(&p.name)? != p.name
                 || !names.insert(name_key(&p.name))
-                || !urls.insert(p.endpoint.url())
+                || !urls.insert(&p.endpoint)
+                || (!self.is_per_network() && p.endpoint.fixed().is_none())
             {
                 return Err(invalid("代理编号、名称或地址重复或无效"));
             }

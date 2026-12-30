@@ -243,7 +243,7 @@ fn manifest_after_a_late_preview_failure_fills_the_missing_receipt_only_once() -
     }));
     let late = WorkerEvent {
         key: key.clone(),
-        completion: Completion::Metadata(81, Err(Wait::Timeout.into())),
+        completion: Completion::Metadata(81, Err(Wait::Timeout.into()), None),
     };
     let outcomes = workflow.handle(&db, late, |_, _, _| unreachable!())?;
     assert!(outcomes.is_empty());

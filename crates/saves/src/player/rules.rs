@@ -109,15 +109,8 @@ fn bucket(name: &str) -> bool {
             })
 }
 
-fn save_file(name: &str, inside: bool) -> bool {
-    let n = name.to_ascii_lowercase();
-    let Some((stem, ext)) = n.rsplit_once('.') else {
-        return false;
-    };
-    if !inside && matches!(stem, "system" | "global") && !matches!(ext, "rpgsave" | "rmmzsave") {
-        return false;
-    }
-    let named = [
+fn named_slot(stem: &str) -> bool {
+    [
         "savedata",
         "savegame",
         "save",
@@ -136,7 +129,34 @@ fn save_file(name: &str, inside: bool) -> bool {
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || matches!(b, b'_' | b'-'))
         })
-    });
+    })
+}
+
+// Discovery deliberately recognizes more material than a web export. Require
+// a known slot name as well as a known format, even inside a save directory.
+pub(super) fn web_progress(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let Some((stem, ext)) = n.rsplit_once('.') else {
+        return false;
+    };
+    loose(name)
+        && !matches!(stem, "global" | "system")
+        && (named_slot(stem)
+            || matches!(ext, "rpgsave" | "rmmzsave")
+                && stem.strip_prefix("file").is_some_and(|n| {
+                    !n.is_empty() && n.len() <= 8 && n.bytes().all(|b| b.is_ascii_digit())
+                }))
+}
+
+fn save_file(name: &str, inside: bool) -> bool {
+    let n = name.to_ascii_lowercase();
+    let Some((stem, ext)) = n.rsplit_once('.') else {
+        return false;
+    };
+    if !inside && matches!(stem, "system" | "global") && !matches!(ext, "rpgsave" | "rmmzsave") {
+        return false;
+    }
+    let named = named_slot(stem);
     match ext {
         "rpgsave" | "rmmzsave" | "lsd" => true,
         "rvdata2" | "rvdata" | "rxdata" => named,

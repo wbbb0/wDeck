@@ -359,6 +359,19 @@ impl Notices {
         self.feed.forget(removed.arrival);
     }
 
+    pub(super) fn withdraw_local(&mut self, id: &str, generation: u64) -> bool {
+        if let Some(index) = self.history.iter().position(|n| {
+            matches!(n.source, Source::Local)
+                && n.toast.id == id
+                && n.toast.generation == generation
+        }) {
+            self.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn push_local(&mut self, title: &str, body: &str) -> Toast {
         let title = title_or_fallback(title, "wDeck");
         let body = bounded_text(body, MAX_BODY_BYTES, true);

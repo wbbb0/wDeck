@@ -225,7 +225,11 @@ impl<L> Source<L> {
             });
         }
     }
-    fn accept<T>(&mut self, cache: &mut Option<Cache<T>>, r: Report<L, T>) -> bool
+    fn accept<T>(
+        &mut self,
+        cache: &mut Option<Cache<T>>,
+        r: Report<L, T>,
+    ) -> (bool, Option<(String, bool)>)
     where
         L: PartialEq,
     {
@@ -235,14 +239,14 @@ impl<L> Source<L> {
         }
         self.pending = None;
         if self.retry.is_some() {
-            return false;
+            return (false, None);
         }
         if !checking && r.key.is_empty() && r.online.is_ok() {
             if self.local != r.local {
                 self.key.clear();
             }
             self.local = r.local;
-            return false;
+            return (false, None);
         }
         let new_key = r.key;
         if self.key != new_key {
@@ -253,6 +257,7 @@ impl<L> Source<L> {
         if !self.key.is_empty() && cache.as_ref().is_some_and(|c| c.key != self.key) {
             *cache = None;
         }
+        let proxy = r.proxy.filter(|_| checking && !self.key.is_empty());
         match r.online {
             Err(error) => self.error = error,
             Ok(Some(result)) => {
@@ -262,17 +267,18 @@ impl<L> Source<L> {
                     at: db::now(),
                     result,
                 });
-                return checking;
+                return (checking, proxy);
             }
             Ok(None) => {}
         }
-        false
+        (false, proxy)
     }
 }
 struct Report<L, T> {
     local: Option<L>,
     key: String,
     online: Result<Option<T>, String>,
+    proxy: Option<(String, bool)>,
 }
 fn route(scope: Scope) -> Result<NetworkRoute, String> {
     wdeck_proxy::network::route(scope).map_err(|_| "代理配置不可用，请在网络代理中重新选择".into())
@@ -299,7 +305,7 @@ fn probe<L: PartialEq, T>(
     network: impl Fn() -> Result<NetworkRoute, String>,
     source: impl Fn(&L) -> String,
     req: Request,
-    check: impl Fn(&L, &NetworkRoute) -> Result<T, String>,
+    check: impl Fn(&L, &NetworkRoute) -> (Result<T, String>, Option<bool>),
 ) -> Report<L, T> {
     let mut retried = req != Request::Check;
     loop {
@@ -310,6 +316,7 @@ fn probe<L: PartialEq, T>(
                     local: None,
                     key: String::new(),
                     online: Err(error),
+                    proxy: None,
                 }
             }
         };
@@ -318,6 +325,7 @@ fn probe<L: PartialEq, T>(
                 local: Some(current),
                 key: String::new(),
                 online: Ok(None),
+                proxy: None,
             };
         }
         let route = match network() {
@@ -327,17 +335,21 @@ fn probe<L: PartialEq, T>(
                     local: Some(current),
                     key: String::new(),
                     online: Err(error),
+                    proxy: None,
                 }
             }
         };
         let key = identity(&source(&current), &route);
-        let result = check(&current, &route);
+        let (result, connected) = check(&current, &route);
         let live = local();
         if live.as_ref() == Ok(&current) && network().as_ref() == Ok(&route) {
             return Report {
                 local: Some(current),
                 key,
                 online: result.map(Some),
+                proxy: connected
+                    .zip(route.endpoint())
+                    .map(|(ok, ep)| (ep.authority().to_owned(), ok)),
             };
         }
         // Only repeat a read-only check once if its source changed while it
@@ -347,6 +359,7 @@ fn probe<L: PartialEq, T>(
                 local: live.ok(),
                 key: String::new(),
                 online: Err("版本、通道或代理正在变化，请稍后检查".into()),
+                proxy: None,
             };
         }
         retried = true;
@@ -661,7 +674,7 @@ impl Center {
                 || route(Scope::Armada),
                 system_key,
                 req,
-                os::check,
+                |local, route| (os::check(local, route), None),
             )))
         }) {
             self.system.pending = None;
@@ -682,7 +695,7 @@ impl Center {
                 || route(Scope::Steam),
                 client_key,
                 req,
-                steam::check,
+                steam::check_observed,
             ))
         }) {
             self.client.pending = None;
@@ -1035,6 +1048,7 @@ impl Core {
         while let Ok(reply) = self.updater.rx.try_recv() {
             let mut save = false;
             let mut notice = None;
+            let mut proxy = None;
             let u = &mut self.updater;
             if !u.armada_supported()
                 && matches!(
@@ -1049,7 +1063,7 @@ impl Core {
                 Reply::System(r) => {
                     let old = u.candidate().map(|c| c.digest.clone());
                     let local = u.system.pending == Some(Request::Local);
-                    save = u.system.accept(&mut u.prefs.system, *r);
+                    save = u.system.accept(&mut u.prefs.system, *r).0;
                     if local {
                         u.refresh_cached_routes();
                     }
@@ -1087,7 +1101,7 @@ impl Core {
                 Reply::Steam(r) => {
                     let old = u.latest();
                     let local = u.client.pending == Some(Request::Local);
-                    save = u.client.accept(&mut u.prefs.client, r);
+                    (save, proxy) = u.client.accept(&mut u.prefs.client, r);
                     if local {
                         u.refresh_cached_routes();
                     }
@@ -1164,6 +1178,9 @@ impl Core {
             }
             if let Some((system, text)) = notice {
                 self.update_notice(system, &text)
+            }
+            if let Some((endpoint, connected)) = proxy {
+                self.proxy_evidence(&endpoint, connected)?;
             }
             render = true;
         }

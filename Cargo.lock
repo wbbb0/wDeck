@@ -1749,6 +1749,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48ce8546b993eaf241d69ded33b1be6d205dd9857ec879d9d18bd05d3676e144"
 
 [[package]]
+name = "httparse"
+version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+
+[[package]]
 name = "httpdate"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3633,6 +3639,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea015e6c901a4b227b5ac92585b059d1720fe90df351638af4557da4823a5aca"
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5271,9 +5283,27 @@ dependencies = [
  "wdeck-proxy",
  "wdeck-remote",
  "wdeck-saves",
+ "wdeck-share",
  "wdeck-storage",
  "wdeck-video",
  "wdeck-workflow",
+]
+
+[[package]]
+name = "wdeck-share"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crc32fast",
+ "httparse",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "uuid",
+ "wdeck-saves",
+ "wdeck-storage",
 ]
 
 [[package]]
@@ -5314,6 +5344,7 @@ dependencies = [
  "i-slint-backend-winit",
  "image",
  "libc",
+ "qrcodegen",
  "raw-window-handle",
  "sha2 0.10.9",
  "slint",

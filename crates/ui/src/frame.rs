@@ -192,6 +192,7 @@ impl Context {
             && !self.frame.pending()
             && self.edit.is_none()
             && self.pending_secret.is_none()
+            && self.private_surface.is_none()
             && self.local.is_none()
             && self.picker.is_none()
             && !self.w.get_secret()
@@ -241,6 +242,7 @@ impl Context {
             && self.frame.content == proof.frame.content
             && proof.frame.privacy != 0
             && self.pending_secret.is_none()
+            && self.private_surface.is_none()
             && !self.w.get_secret()
             && window::window_id(&self.w).ok() == Some(proof.window)
             && match self.role {

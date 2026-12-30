@@ -18,7 +18,7 @@ pub const PROXY_KEYS: [&str; 6] = [
 ];
 pub(crate) const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, Hash, Ord, PartialOrd)]
 #[serde(try_from = "String", into = "String")]
 pub struct Endpoint(String);
 
@@ -30,6 +30,14 @@ impl Endpoint {
     }
     pub fn authority(&self) -> &str {
         &self.0["http://".len()..]
+    }
+    pub fn port(&self) -> u16 {
+        self.authority()
+            .rsplit_once(':')
+            .unwrap()
+            .1
+            .parse()
+            .unwrap()
     }
     pub fn host(&self) -> &str {
         self.authority()
@@ -194,19 +202,98 @@ impl Route {
             .env("NO_PROXY", self.no_proxy());
     }
     pub fn bootstrap_proxy(&self) -> Option<&str> {
+        self.proxy_for_domain("client-update.steamstatic.com")
+    }
+    fn proxy_for_domain(&self, host: &str) -> Option<&str> {
         let endpoint = self.endpoint()?;
-        let updater = "client-update.steamstatic.com";
+        let destination = domain(host)?;
         for item in self.no_proxy().split(',') {
-            let host = item.trim().trim_matches('.').to_ascii_lowercase();
-            if host == "*"
-                || updater == host
-                || updater
-                    .strip_suffix(&host)
+            let rule = item.trim().trim_matches('.').to_ascii_lowercase();
+            if rule == "*"
+                || destination == rule
+                || destination
+                    .strip_suffix(&rule)
                     .is_some_and(|prefix| prefix.ends_with('.'))
             {
                 return None;
             }
         }
         Some(endpoint.authority())
+    }
+
+    /// Only for a single HTTPS URL with redirects disabled, this explicit
+    /// route and curl's trailing http_code + http_connect records.
+    pub fn curl_evidence(&self, host: &str, exit: Option<i32>, output: &[u8]) -> Option<bool> {
+        self.proxy_for_domain(host)?;
+        match exit {
+            Some(7) if output == b"\n000\n000" => Some(false),
+            Some(0)
+                if matches!(
+                    output,
+                    [
+                        ..,
+                        b'\n',
+                        b'2',
+                        b'0',
+                        b'0',
+                        b'\n',
+                        b'2',
+                        b'0'..=b'9',
+                        b'0'..=b'9'
+                    ]
+                ) =>
+            {
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_non_bypassed_https_transfers_identify_the_proxy() {
+        let host = "client-update.steamstatic.com";
+        let proxy = |rules: &str| Route::Http {
+            endpoint: "http://proxy.test:8080".parse().unwrap(),
+            no_proxy: rules.into(),
+        };
+        let route = proxy("localhost,static.com");
+        assert_eq!(
+            route.curl_evidence(host, Some(7), b"\n000\n000"),
+            Some(false)
+        );
+        assert_eq!(
+            route.curl_evidence(host, Some(0), b"body\n200\n201"),
+            Some(true)
+        );
+        for bypass in [
+            Route::default(),
+            proxy("*"),
+            proxy(".STEAMSTATIC.com"),
+            proxy(host),
+        ] {
+            assert_eq!(bypass.curl_evidence(host, Some(7), b"\n000\n000"), None);
+            assert_eq!(bypass.curl_evidence(host, Some(0), b"\n200\n200"), None);
+        }
+        for (exit, body) in [
+            (0, "bad\n200\n000"),
+            (0, "\n429\n200"),
+            (0, "\n502\n200"),
+            (7, "partial\n000\n000"),
+            (7, "\n000\n403"),
+            (7, "\n000\n200"),
+            (7, ""),
+            (5, "\n000\n000"),
+            (28, "\n000\n000"),
+            (56, "\n000\n407"),
+            (97, "\n000\n000"),
+            (63, "\n200\n200"),
+        ] {
+            assert_eq!(route.curl_evidence(host, Some(exit), body.as_bytes()), None);
+        }
     }
 }

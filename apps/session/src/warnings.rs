@@ -25,6 +25,106 @@ struct Observation {
 #[derive(Default)]
 pub(super) struct Warnings {
     current: BTreeMap<Warning, Observation>,
+    entries: BTreeMap<Source, Entry>,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProxyAction {
+    OpenSettings,
+    Retry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProxyWarning {
+    pub generation: u64,
+    pub name: String,
+    pub endpoint: String,
+    pub reason: String,
+    pub checked_at: String,
+    pub checking: bool,
+    pub actions: Vec<ProxyAction>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Controller,
+    Proxy,
+    Test,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Action {
+    Switcher,
+    Proxy(u64, ProxyAction),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Operation {
+    key: String,
+    label: String,
+    action: Action,
+    enabled: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Entry {
+    generation: u64,
+    title: String,
+    summary: String,
+    body: String,
+    operations: Vec<Operation>,
+}
+
+fn display(text: &str, limit: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(limit)
+        .collect()
+}
+
+// The renderer consumes presentation data only; sources own detection and actions.
+fn reader(entries: impl IntoIterator<Item = Entry>) -> Page {
+    let entries: Vec<_> = entries.into_iter().collect();
+    let mut page = Page::new("warnings", "全局警告").style(Style::Reader);
+    if entries.is_empty() {
+        page.body = "当前没有警告".into();
+        return page;
+    }
+    let multiple = entries.len() > 1;
+    if !multiple {
+        page.note = entries[0].title.clone();
+    }
+    page.body = entries
+        .iter()
+        .map(|entry| {
+            if multiple {
+                format!("{}\n\n{}", entry.title, entry.body)
+            } else {
+                entry.body.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n────────\n\n");
+    for entry in entries {
+        for operation in entry.operations {
+            let label = if multiple {
+                format!("{} · {}", entry.title, operation.label)
+            } else {
+                operation.label
+            };
+            page.push(
+                Field::new(operation.key, label)
+                    .action()
+                    .off(!operation.enabled),
+            );
+        }
+    }
+    page
+}
+
+pub(super) fn opener(role: Role) -> bool {
+    role == Role::Shell || role.is_builtin_app()
 }
 
 impl Tasks {
@@ -112,7 +212,108 @@ impl Warnings {
             changed |= sample.visible && !keep;
             keep
         });
+        if changed {
+            self.generation = self.generation.wrapping_add(1).max(1);
+            let entry = self.active().next().map(|_| Entry {
+                generation: self.generation,
+                title: "手柄隔离未确认".into(),
+                summary: "无法确认部分游戏的手柄隔离".into(),
+                body: String::new(),
+                operations: vec![Operation {
+                    key: SWITCHER.into(),
+                    label: "打开多任务".into(),
+                    action: Action::Switcher,
+                    enabled: true,
+                }],
+            });
+            self.set(Source::Controller, entry);
+        }
         changed
+    }
+
+    fn set(&mut self, source: Source, entry: Option<Entry>) -> bool {
+        if self.entries.get(&source) == entry.as_ref() {
+            return false;
+        }
+        if let Some(entry) = entry {
+            self.entries.insert(source, entry);
+        } else {
+            self.entries.remove(&source);
+        }
+        true
+    }
+
+    pub(super) fn test_enabled(&self) -> bool {
+        self.entries.contains_key(&Source::Test)
+    }
+
+    fn set_test(&mut self, enabled: bool) -> bool {
+        self.set(
+            Source::Test,
+            enabled.then(|| Entry {
+                generation: 0,
+                title: "测试警告".into(),
+                summary: "开发者设置中的测试警告已开启".into(),
+                body: "这是一条测试警告，不代表设备或游戏发生故障。可在系统设置 → 开发者中关闭。"
+                    .into(),
+                operations: vec![],
+            }),
+        )
+    }
+
+    fn set_proxy(&mut self, warning: Option<ProxyWarning>) -> bool {
+        self.set(
+            Source::Proxy,
+            warning.map(|warning| {
+                let operations = warning
+                    .actions
+                    .into_iter()
+                    .map(|action| Operation {
+                        key: format!(
+                            "warnings.proxy.{}.{}",
+                            warning.generation,
+                            match action {
+                                ProxyAction::OpenSettings => "settings",
+                                ProxyAction::Retry => "retry",
+                            }
+                        ),
+                        label: match action {
+                            ProxyAction::OpenSettings => "打开代理设置",
+                            ProxyAction::Retry => "重新检测",
+                        }
+                        .into(),
+                        action: Action::Proxy(warning.generation, action),
+                        enabled: action != ProxyAction::Retry || !warning.checking,
+                    })
+                    .collect();
+                Entry {
+                    generation: warning.generation,
+                    title: "代理连接异常".into(),
+                    summary: display(&warning.reason, 256),
+                    body: format!(
+                        "{}\n{}\n\n{}\n\n上次检测：{}{}",
+                        display(&warning.name, 128),
+                        display(&warning.endpoint, 256),
+                        display(&warning.reason, 2048),
+                        display(&warning.checked_at, 128),
+                        if warning.checking {
+                            "\n正在检测…"
+                        } else {
+                            ""
+                        }
+                    ),
+                    operations,
+                }
+            }),
+        )
+    }
+
+    pub(super) fn action(&self, key: &str) -> Option<Action> {
+        self.entries
+            .values()
+            .flat_map(|entry| &entry.operations)
+            .find(|operation| operation.key == key && operation.enabled)
+            .map(|operation| operation.action)
     }
 
     #[cfg(test)]
@@ -129,7 +330,7 @@ impl Warnings {
     }
 
     pub(super) fn visible(&self) -> bool {
-        self.active().next().is_some()
+        !self.entries.is_empty()
     }
 
     pub(super) fn append_to_feed(&self, page: &mut Page) {
@@ -141,17 +342,26 @@ impl Warnings {
         }
         page.push(
             Field::new(OPEN, "全局警告")
-                .note("无法确认部分游戏的手柄隔离")
+                .note(
+                    self.entries
+                        .values()
+                        .map(|entry| entry.summary.as_str())
+                        .collect::<Vec<_>>()
+                        .join("；"),
+                )
                 .action(),
         );
     }
 
     pub(super) fn page(&self, games: &[db::Record]) -> Page {
-        let mut page = Page::new("warnings", "全局警告").style(Style::Reader);
-        if !self.visible() {
-            page.body = "当前没有警告".into();
-            return page;
+        let mut entries = self.entries.clone();
+        if let Some(entry) = entries.get_mut(&Source::Controller) {
+            entry.body = self.controller_details(games);
         }
+        reader(entries.into_values())
+    }
+
+    fn controller_details(&self, games: &[db::Record]) -> String {
         let mut names = Vec::new();
         for key in self.active().take(MAX_NAMES) {
             let label = match key {
@@ -170,10 +380,7 @@ impl Warnings {
         if remaining != 0 {
             names.push(format!("另有 {remaining} 项"));
         }
-        page.note = "手柄隔离未确认".into();
-        page.body = format!("以下游戏或窗口可能同时响应其他游戏的手柄操作。\n\n{}\n\n其他游戏仍可正常操作。若出现误操作，请在多任务中关闭受影响的游戏，再从 wDeck 启动。", names.join("\n"));
-        page.push(Field::new(SWITCHER, "打开多任务").action());
-        page
+        format!("以下游戏或窗口可能同时响应其他游戏的手柄操作。\n\n{}\n\n其他游戏仍可正常操作。若出现误操作，请在多任务中关闭受影响的游戏，再从 wDeck 启动。", names.join("\n"))
     }
 }
 
@@ -186,8 +393,29 @@ impl Core {
             .monitor
             .warnings
             .update(self.tasks.isolation_warnings(), Instant::now());
-        if changed
-            && self.focus.valid(self.focus.epoch, Role::Shell)
+        if changed {
+            self.warning_changed()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_proxy_warning(&mut self, warning: Option<ProxyWarning>) -> Result<()> {
+        if self.monitor.warnings.set_proxy(warning) {
+            self.warning_changed()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_test_warning(&mut self, enabled: bool) -> Result<()> {
+        if self.monitor.warnings.set_test(enabled) {
+            self.warning_changed()?;
+        }
+        Ok(())
+    }
+
+    fn warning_changed(&mut self) -> Result<()> {
+        self.status();
+        if self.focus.valid(self.focus.epoch, Role::Shell)
             && matches!(
                 self.pages.view(Role::Shell),
                 Some(pages::View::Warnings | pages::View::Shelf(ShelfTab::Notices))
@@ -231,6 +459,80 @@ mod tests {
         assert!(warnings.current.is_empty());
         assert!(warnings.page(&[]).fields.is_empty());
         assert!(!warnings.update([], start + 6 * GRACE));
+    }
+
+    fn proxy(generation: u64) -> ProxyWarning {
+        ProxyWarning {
+            generation,
+            name: "同名代理".into(),
+            endpoint: "代理终点".into(),
+            reason: "无法连接代理服务器".into(),
+            checked_at: "刚刚".into(),
+            checking: false,
+            actions: vec![ProxyAction::OpenSettings, ProxyAction::Retry],
+        }
+    }
+
+    #[test]
+    fn sources_are_independent_and_test_is_session_only() {
+        let mut warnings = Warnings::default();
+        let now = Instant::now();
+        warnings.update([Warning::SteamWindow], now);
+        warnings.update([Warning::SteamWindow], now + GRACE);
+        assert!(warnings.set_test(true));
+        assert!(!warnings.set_test(true));
+        assert!(warnings.set_proxy(Some(proxy(1))));
+        let page = warnings.page(&[]);
+        assert!(page.body.contains("手柄隔离未确认"));
+        assert!(page.body.contains("代理连接异常"));
+        assert!(page.body.contains("测试警告"));
+        assert_eq!(page.fields.len(), 3);
+        assert!(warnings.update([], now + 2 * GRACE));
+        assert!(warnings.visible());
+        assert!(warnings.action(SWITCHER).is_none());
+        assert!(warnings.set_test(false));
+        assert!(!warnings.set_test(false));
+        assert!(warnings.visible());
+        assert!(warnings.set_proxy(None));
+        assert_eq!(warnings.page(&[]).body, "当前没有警告");
+        assert!(!Warnings::default().test_enabled());
+    }
+
+    #[test]
+    fn proxy_identity_recovery_and_checking_revoke_actions() {
+        let mut warnings = Warnings::default();
+        assert!(warnings.set_proxy(Some(proxy(1))));
+        let first = "warnings.proxy.1.retry";
+        assert!(warnings.action(first).is_some());
+        assert!(!warnings.set_proxy(Some(proxy(1))));
+        assert!(warnings.set_proxy(Some(proxy(2))));
+        assert!(warnings.action(first).is_none());
+        let mut checking = proxy(2);
+        checking.checking = true;
+        assert!(warnings.set_proxy(Some(checking)));
+        assert!(warnings.action("warnings.proxy.2.retry").is_none());
+        assert!(warnings.action("warnings.proxy.2.settings").is_some());
+        assert!(warnings.set_proxy(None));
+        assert!(warnings.action("warnings.proxy.2.settings").is_none());
+        assert!(warnings.set_proxy(Some(proxy(3))));
+        assert!(warnings.action("warnings.proxy.2.retry").is_none());
+    }
+
+    #[test]
+    fn reader_bounds_source_text_and_handles_no_operations() {
+        let mut warnings = Warnings::default();
+        let mut warning = proxy(1);
+        warning.reason = "原因".repeat(5000);
+        warning.actions.clear();
+        warnings.set_proxy(Some(warning));
+        let page = warnings.page(&[]);
+        assert!(page.fields.is_empty());
+        assert!(page.body.chars().count() < 2700);
+        assert_eq!(page.style, Style::Reader);
+        assert!(opener(pages::SETTINGS));
+        assert!(opener(Role::Files));
+        assert!(!opener(Role::Bottom));
+        assert!(!opener(Role::Switcher));
     }
 
     #[test]

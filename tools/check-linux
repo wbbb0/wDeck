@@ -46,6 +46,8 @@ if [[ -d /tmp/.X11-unix && ! -w /tmp/.X11-unix ]]; then
         exec "$@"
     ' wdeck-x11)
 fi
+"${ns[@]}" dbus-run-session -- /usr/bin/python3 -I -B crates/device/src/links/tests.py
+"${ns[@]}" dbus-run-session -- /usr/bin/python3 -I -B crates/proxy/tests/network.py
 "${ns[@]}" dbus-run-session -- bash -ec 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" WD_ALLY_TEST_BUS=1 /usr/bin/python3 -I -B tests/buttons/test_ally_controller.py DBusTests'
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
@@ -88,6 +90,7 @@ WD_PLAYER_FIXTURE="$scratch/out/save-fixture" cargo test --locked -p wdeck-archi
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/home-tasks-smoke.py "$bin/wdeck-home" "$scratch/out/tasks"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/management.py "$bin/wdeck-home"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/gallery.py "$bin/wdeck-home" "$scratch/out/gallery"
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/gallery_share.py "$bin/wdeck-home" "$scratch/out/gallery-share"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/shell/tests/gallery_notice.py "$bin/wdeck-shell" "$scratch/out/gallery-notice"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/curve.py "$bin/wdeck-home"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B crates/ui/tests/hud.py "$bin"

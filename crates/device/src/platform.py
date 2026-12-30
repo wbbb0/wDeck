@@ -500,7 +500,7 @@ def active_network(path, active, record, bus, owner):
     return network_identity(record, bus, owner, path)
 
 
-def network_read(uuid_value=None):
+def network_read(uuid_value=None, *, local=None):
     end = time.monotonic() + 5
     bus = bus_id(end)
     unknown = {"primary": {"state": "unknown"}, "active": [], "profile": None,
@@ -542,6 +542,8 @@ def network_read(uuid_value=None):
                 continue
             active.append(network)
             if path == main:
+                if local is not None:
+                    network = network | {"local": local(owner, path, reread, end)}
                 primary = {"state": "known", "network": network}
         final_paths = prop(owner, NM_ROOT, NM, "ActiveConnections", timeout=dbus_timeout(end))
         if (len(final_paths) > 256 or set(paths) != set(final_paths)
@@ -560,7 +562,7 @@ def network_read(uuid_value=None):
         return unknown
 
 
-def network_watch():
+def network_watch(*, subscribe=None):
     from gi.repository import GLib
 
     loop = GLib.MainLoop()
@@ -585,7 +587,11 @@ def network_watch():
         if name == NM and fields & {"PrimaryConnection", "ActiveConnections",
                                     "ActivatingConnection", "Startup"}:
             changed()
-        elif name == NM_ACTIVE and fields & {"Connection", "State", "Uuid", "Type", "Vpn", "Devices"}:
+        elif name == NM_ACTIVE and fields & {"Connection", "State", "Uuid", "Type", "Vpn", "Devices", "Ip4Config"}:
+            changed()
+        elif name == NM + ".IP4Config" and fields & {"AddressData", "Gateway"}:
+            changed()
+        elif name == NM_DEVICE and fields & {"Interface", "IpInterface", "Ip4Config", "ActiveConnection"}:
             changed()
         elif name == NM_PROFILE and fields & {"Flags", "Filename", "Unsaved", "VersionId"}:
             changed()
@@ -598,7 +604,7 @@ def network_watch():
         loop.quit()
         return GLib.SOURCE_REMOVE
 
-    for name in (NM, NM_ACTIVE, NM_PROFILE):
+    for name in (NM, NM_ACTIVE, NM_PROFILE, NM_DEVICE, NM + ".IP4Config"):
         BUS.add_signal_receiver(properties, signal_name="PropertiesChanged", dbus_interface=PROPERTIES,
                                 bus_name=NM, arg0=name)
     for iface, name in ((NM_SETTINGS, "NewConnection"), (NM_SETTINGS, "ConnectionRemoved"),
@@ -617,7 +623,8 @@ def network_watch():
             emit({"event": "network_changed"})
         except BrokenPipeError:
             return
-        GLib.io_add_watch(fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, stop)
+        control = subscribe(loop, changed) if subscribe else stop
+        GLib.io_add_watch(fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, control)
         loop.run()
 
 

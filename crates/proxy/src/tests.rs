@@ -1,4 +1,5 @@
 use super::*;
+mod dynamic;
 #[test]
 fn endpoint_requires_an_unambiguous_http_authority_and_explicit_port() {
     for value in [
@@ -43,7 +44,7 @@ fn profile_identity_and_assignment_survive_reordering_and_rejection() -> io::Res
     let primary = s.put_profile(None, " Ｏffice ", "HTTP://Z.Example.:080")?;
     let other = s.put_profile(None, "旅行", "http://[::1]:1080")?;
     assert_eq!(s.profiles()[0].id, other);
-    assert_eq!(s.profiles()[1].endpoint.url(), "http://z.example:80");
+    assert_eq!(s.profiles()[1].endpoint.label(), "http://z.example:80");
     s.assign(Scope::Wdeck, Some(&primary))?;
     assert!(!s.managed(Scope::System));
     s.assign(Scope::Steam, Some(&primary))?;
@@ -231,7 +232,8 @@ fn network_fixture(id: u128, kind: network::Kind, active: u8) -> network::Networ
         owner: ":1.42".into(),
         active: format!("/org/freedesktop/NetworkManager/ActiveConnection/{active}"),
         path: format!("/org/freedesktop/NetworkManager/Settings/{active}"),
-        binding: String::new(),
+        binding: Box::default(),
+        local: None,
     }
 }
 

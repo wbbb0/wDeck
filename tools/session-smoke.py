@@ -27,10 +27,10 @@ hosts = {
     "按键布局": Host("layouts", 902620, "wdeck-home"),
     "存储管理": Host("storage", 902621, "wdeck-home"),
     "更新中心": Host("updates", 902622, "wdeck-home"),
+    "截图库": Host("gallery", 902624, "wdeck-home"),
 }
 
-# Home::system uses Style::Tiles in two columns, with one item on the last row.
-system_tiles = ("layouts", "updates", "files", "settings", "storage")
+system_tiles = ("layouts", "updates", "files", "settings", "storage", "gallery")
 
 
 def system_tile(source, target):
@@ -560,7 +560,16 @@ def execute():
     key("Escape","Escape")
     assert switch("主页", "ctrl+alt+h") == origin
     recover_settings(origin, settings)
-    system_tile("settings", "files")
+    assert not clients("截图库")
+    system_tile("settings", "gallery")
+    gallery = switch("截图库", "Return")
+    assert gallery.pid != home_pid
+    assert switch("主页", "ctrl+alt+h") == origin
+    assert switch("截图库", "Return") == gallery
+    assert clients("截图库") == [gallery]
+    assert switch("主页", "Escape") == origin
+    assert_retired("截图库", gallery.pid)
+    system_tile("gallery", "files")
     key("Return");wait("文件管理")
     snap("07-files");key("Return","ctrl+t");snap("08-tabs")
     key("alt+Tab");wait("后台");snap("09-switcher")

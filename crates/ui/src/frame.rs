@@ -78,7 +78,9 @@ impl Gate {
             return Some(cmd);
         }
         match &cmd {
-            Command::Pong(_) | Command::PrivateSurface(_) => return Some(cmd),
+            Command::Pong(_)
+            | Command::PrivateSurface(_)
+            | Command::Share(ShareCommand::Close { .. }) => return Some(cmd),
             Command::FileTab(tab) if !matches!(tab, FileTabCommand::Finish { .. }) => {
                 return Some(cmd)
             }
@@ -518,6 +520,27 @@ pub(crate) fn present_window(
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn handoff_allows_revoking_a_share_but_not_starting_one() {
+        let mut gate = Gate {
+            target: Some(FrameTarget {
+                generation: 2,
+                window: 9,
+                task: "files".into(),
+                sidebar: false,
+            }),
+            ..Gate::default()
+        };
+        assert!(gate
+            .outgoing(Command::Share(ShareCommand::Files { id: 1, browser: 3 }))
+            .is_none());
+        assert!(matches!(
+            gate.outgoing(Command::Share(ShareCommand::Close { id: 1 })),
+            Some(Command::Share(ShareCommand::Close { id: 1 }))
+        ));
+        assert!(gate.setup.is_empty());
+    }
 
     #[test]
     fn only_the_latest_management_editor_is_registered_once_after_a_matching_frame() {

@@ -186,16 +186,27 @@ impl Core {
             && self.share_session_active()
             && match s.browser {
                 Some(browser) => {
-                    self.can_share_files(s.epoch, browser)
+                    self.ordinary_share_tab(s.epoch, browser)
                         && self.monitor.files_preview.authorized(s.epoch, s.id)
                 }
                 None => self.pages.view_ref(pages::GALLERY) == Some(&pages::View::Gallery),
             }
     }
-    fn can_share_files(&self, epoch: u64, browser: u64) -> bool {
-        self.files_tasks.network_browser(epoch, browser)
-            && self.file_requests.ordinary_browser(epoch, browser)
+    fn ordinary_share_tab(&self, epoch: u64, browser: u64) -> bool {
+        self.file_requests.ordinary_browser(epoch, browser)
             && self.patch_picker_ticket(Role::Files).is_none()
+    }
+    // A covering layer revokes file operations, but only a different tab
+    // or owner ends an admitted share. Never renew the file grant here.
+    pub(super) fn share_browser_changed(&mut self, epoch: u64, browser: Option<u64>) {
+        if self
+            .share
+            .current
+            .as_ref()
+            .is_some_and(|s| s.role == Role::Files && (s.epoch, s.browser) != (epoch, browser))
+        {
+            self.end_share(false);
+        }
     }
     pub(super) fn check_share(&mut self) {
         if self
@@ -257,7 +268,11 @@ impl Core {
                 };
                 (id, None, Some(items))
             }
-            Inbox { browser } if role == Role::Files && self.can_share_files(epoch, browser) => {
+            Inbox { browser }
+                if role == Role::Files
+                    && self.files_tasks.network_browser(epoch, browser)
+                    && self.ordinary_share_tab(epoch, browser) =>
+            {
                 if let Some(path) = self.share.inbox.clone() {
                     self.end_share(true);
                     self.ui.emit(role, Event::OpenPath(path));
@@ -300,7 +315,9 @@ impl Core {
             gate: gate.clone(),
             commands,
         };
-        if !self.share_owner_valid(&owner) {
+        if browser.is_some_and(|tab| !self.files_tasks.network_browser(epoch, tab))
+            || !self.share_owner_valid(&owner)
+        {
             self.reject_share(role, id, "当前页面无法共享");
             return Ok(());
         }
@@ -325,6 +342,16 @@ impl Core {
         }
         self.share.workers += 1;
         self.share.current = Some(owner);
+        if browser.is_some() {
+            self.ui.emit(
+                role,
+                Event::Share(ShareView {
+                    id,
+                    note: "正在查找可用网络…".into(),
+                    ..Default::default()
+                }),
+            );
+        }
         Ok(())
     }
     fn share_action(
@@ -362,6 +389,54 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and built Files"]
+    fn share_actor_cover_revokes_file_actions_but_not_an_admitted_share() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"), "isolated only");
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+        let role = Role::Files;
+        core.ui
+            .start(&core.paths.bin, role, &core.theme, &core.status)?;
+        let epoch = core.ui.epoch(role).unwrap();
+        core.focus.current = Some(focus::Scene {
+            base: focus::Target::ui(role, role.app_id(), role.task().into()),
+            layer: None,
+        });
+        core.focus.phase = focus::Phase::Idle;
+        core.focus.confirmed = true;
+        core.file_action(epoch, FileActionCommand::Browser(Some(7)))?;
+        core.preview_privacy(role, epoch, core.focus.epoch, Privacy::Begin(3));
+        let gate = Arc::new(Gate {
+            send: core.share.send.clone(),
+            live: Arc::new(AtomicBool::new(true)),
+            restore: AtomicBool::new(false),
+            server: Mutex::new(None),
+        });
+        let (commands, _rx) = bounded(1);
+        core.share.current = Some(Open {
+            role,
+            epoch,
+            browser: Some(7),
+            id: 3,
+            gate: gate.clone(),
+            commands,
+        });
+        core.files_tasks.retire_focus();
+        core.check_share();
+        assert!(gate.open());
+        assert!(!core.files_tasks.network_browser(epoch, 7));
+        core.file_action(epoch, FileActionCommand::Browser(Some(7)))?;
+        assert!(gate.open());
+        core.file_action(epoch, FileActionCommand::Browser(Some(8)))?;
+        assert!(!gate.open());
+        assert!(core.share.current.is_none());
+        Ok(())
+    }
+
     #[test]
     fn retirement_permission_stops_at_the_first_unapproved_item() {
         let mut state = State::default();

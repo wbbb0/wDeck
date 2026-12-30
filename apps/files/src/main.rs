@@ -406,10 +406,7 @@ impl wdeck_ui::Application for Files {
             Action::Tab(_)
                 | Action::Nav(Nav::Lb | Nav::Rb | Nav::New | Nav::Close)
                 | Action::Receive(
-                    Event::OpenPath(_)
-                        | Event::OpenFiles
-                        | Event::RestoreFileTab(_)
-                        | Event::FileRequest { .. }
+                    Event::OpenPath(_) | Event::RestoreFileTab(_) | Event::FileRequest { .. }
                 )
         ) || matches!(&event, Action::Custom(key) if key == "Exit")
         {
@@ -455,6 +452,8 @@ impl wdeck_ui::Application for Files {
                 }
             }
             Action::Receive(Event::OpenPath(path)) => self.open(c, path, false),
+            // Focus restoration also sends OpenFiles. Only an actual change
+            // of tab below should end an existing share.
             Action::Receive(Event::OpenFiles) => self.open_ordinary(c, None),
             Action::Receive(Event::RestoreFileTab(id)) => self.open_ordinary(c, Some(id)),
             Action::Receive(Event::FileRequest {

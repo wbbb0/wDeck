@@ -1052,6 +1052,10 @@ def exercise_files_share(app, tmp):
             send(link, {"PreviewShielded": token})
             browse_applied(link)
 
+        def view(token, closed=False):
+            send(link, {"Share": dict(id=token, closed=closed, networks=[], selected="",
+                                      address="", hotspot=None, note="已打开", free=None, transfers=[])})
+
         def closed(token):
             assert read(link)["command"] == {"Share": {"Close": dict(id=token)}}
             assert read(link)["command"] == {"PrivateSurface": {"End": token}}
@@ -1062,8 +1066,26 @@ def exercise_files_share(app, tmp):
         nav("a")
         first = begin()
         confirm(first, listing)
+        view(first)
+        activate_client(link, "files", 2, active=False)
+        activate_client(link, "files", 3)
+        browse_applied(link)
         nav("b")
         closed(first)
+
+        # Covering the opening page must invalidate late privacy and admission replies.
+        for generation, shield in ((4, False), (6, True)):
+            nav("a")
+            pending = begin()
+            if shield:
+                confirm(pending, listing)
+            activate_client(link, "files", generation, active=False)
+            closed(pending)
+            activate_client(link, "files", generation + 1)
+            send(link, {"PreviewShielded": pending})
+            if shield:
+                view(pending)
+            browse_applied(link)
 
         # An asynchronous network row inserted above the focused command
         # must preserve its identity. Never accept the previous shield.
@@ -1075,7 +1097,12 @@ def exercise_files_share(app, tmp):
         send(link, {"PreviewShielded": first})
         browse_applied(link)
         confirm(second, listing)
+        view(second)
+        view(pending)
+        view(pending, closed=True)
         send(link, "OpenFiles")
+        browse_applied(link)
+        nav("b")
         closed(second)
 
         # The pointer activates the same row even with the focus elsewhere.
@@ -1100,8 +1127,23 @@ def exercise_files_share(app, tmp):
         nav("a")
         retry = begin()
         confirm(retry, listing)
-        nav("b")
+        # Protection succeeded but Session never acknowledged opening.
         closed(retry)
+        nav("a")
+        restored = begin()
+        confirm(restored, listing)
+        view(restored)
+        activate_client(link, "files", 8, active=False)
+        activate_client(link, "files", 9)
+        send(link, {"FileAction": "Available"})
+        send(link, "OpenFiles")
+        assert read(link)["command"]["FileAction"] == {"Browser": listing["browser"]}
+        refreshed = read(link)["command"]["Browse"]
+        assert refreshed["browser"] == listing["browser"]
+        browse_reply(link, refreshed, [entry])
+        browse_applied(link)
+        nav("b")
+        closed(restored)
         print("Files sharing, focus after catalog changes, protection timeout and re-entry passed")
 
 

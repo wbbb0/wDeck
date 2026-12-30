@@ -944,6 +944,7 @@ impl Core {
     pub(super) fn file_action(&mut self, epoch: u64, command: FileActionCommand) -> Result<()> {
         match command {
             FileActionCommand::Browser(browser) => {
+                self.share_browser_changed(epoch, browser);
                 self.files_tasks.browser = browser.map(|id| (epoch, id));
                 self.files_tasks.browser_serial = None;
                 self.files_tasks.permit = None;

@@ -13,21 +13,28 @@ enum Scope {
     Gallery,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Phase {
+    Shielding,
+    Opening,
+    Active,
+}
+
 struct Open {
     id: u64,
     scope: Scope,
-    shielded: bool,
+    phase: Phase,
 }
 
 impl Open {
     fn shield(&mut self, token: u64) -> Option<u64> {
-        if self.id != token || self.shielded {
+        if self.id != token || self.phase != Phase::Shielding {
             return None;
         }
         let Scope::Files(browser) = self.scope else {
             return None;
         };
-        self.shielded = true;
+        self.phase = Phase::Opening;
         Some(browser)
     }
 }
@@ -111,7 +118,7 @@ impl Share {
         self.open = Some(Open {
             id,
             scope: Scope::Files(browser),
-            shielded: false,
+            phase: Phase::Shielding,
         });
         self.view = ShareView {
             id,
@@ -127,7 +134,7 @@ impl Share {
                 };
                 runtime.app.handle(
                     &mut runtime.c,
-                    Action::Custom(format!("ShareShieldTimeout:{id}")),
+                    Action::Custom(format!("ShareOpenTimeout:{id}")),
                 );
                 runtime.render();
             });
@@ -147,7 +154,7 @@ impl Share {
         self.open = Some(Open {
             id,
             scope: Scope::Gallery,
-            shielded: true,
+            phase: Phase::Active,
         });
         self.view = ShareView {
             id,
@@ -202,7 +209,13 @@ impl Share {
         };
         let id = open.id;
         match event {
-            Action::Receive(Event::PreviewShielded(token)) if *token == id && !open.shielded => {
+            Action::Receive(Event::Activation { active: false, .. }) => {
+                if open.phase != Phase::Active {
+                    self.close(c);
+                }
+                false
+            }
+            Action::Receive(Event::PreviewShielded(token)) if *token == id && c.active => {
                 if let Some(browser) = open.shield(*token) {
                     self.view.note = "正在打开远程文件管理…".into();
                     c.send(Command::Share(ShareCommand::Files { id, browser }));
@@ -211,10 +224,11 @@ impl Share {
                 true
             }
             Action::Receive(Event::Share(view)) => {
-                if view.id == id && open.shielded {
+                if view.id == id && open.phase != Phase::Shielding {
                     if view.closed {
                         self.finish(c, false);
                     } else {
+                        open.phase = Phase::Active;
                         if view.hotspot != self.view.hotspot {
                             self.hotspot =
                                 view.hotspot.as_ref().is_some_and(|text| !text.is_empty());
@@ -229,7 +243,10 @@ impl Share {
                 id: incoming,
                 choices,
             }) => {
-                if *incoming == id && open.shielded && matches!(open.scope, Scope::Files(_)) {
+                if *incoming == id
+                    && open.phase == Phase::Active
+                    && matches!(open.scope, Scope::Files(_))
+                {
                     self.pending_choices.retain(|key, desired| {
                         choices
                             .iter()
@@ -244,10 +261,15 @@ impl Share {
                 }
                 true
             }
-            Action::Custom(key) if key == &format!("ShareShieldTimeout:{id}") => {
-                if !open.shielded {
+            Action::Custom(key) if key == &format!("ShareOpenTimeout:{id}") => {
+                if open.phase != Phase::Active {
+                    let message = if open.phase == Phase::Shielding {
+                        "未能保护页面，请重新打开远程文件管理"
+                    } else {
+                        "未能打开远程文件管理，请重试"
+                    };
                     self.close(c);
-                    c.message("未能保护页面，请重新打开远程文件管理");
+                    c.message(message);
                 }
                 true
             }
@@ -266,7 +288,9 @@ impl Share {
                         }
                     }
                     "share-network" => {
-                        if open.shielded && self.view.networks.iter().any(|(key, _)| key == value) {
+                        if open.phase == Phase::Active
+                            && self.view.networks.iter().any(|(key, _)| key == value)
+                        {
                             self.view.address.clear();
                             self.view.hotspot = None;
                             self.cached = None;
@@ -284,7 +308,7 @@ impl Share {
                         self.choices_offset = self.choices_offset.saturating_sub(TRANSFERS_PER_PAGE)
                     }
                     key if key.starts_with("share-allow-") => {
-                        if open.shielded && matches!(open.scope, Scope::Files(_)) {
+                        if open.phase == Phase::Active && matches!(open.scope, Scope::Files(_)) {
                             if let Some((key, _, selected)) = self
                                 .choices
                                 .iter()
@@ -546,23 +570,24 @@ mod tests {
         let mut open = Open {
             id: 42,
             scope: Scope::Files(7),
-            shielded: false,
+            phase: Phase::Shielding,
         };
         assert_eq!(open.shield(41), None);
-        assert!(!open.shielded);
+        assert!(open.phase == Phase::Shielding);
         assert_eq!(open.shield(42), Some(7));
+        assert!(open.phase == Phase::Opening);
         assert_eq!(open.shield(42), None);
         let mut next = Open {
             id: 43,
             scope: Scope::Files(8),
-            shielded: false,
+            phase: Phase::Shielding,
         };
         assert_eq!(next.shield(42), None);
         assert_eq!(next.shield(43), Some(8));
         let mut gallery = Open {
             id: 44,
             scope: Scope::Gallery,
-            shielded: true,
+            phase: Phase::Active,
         };
         assert_eq!(gallery.shield(44), None);
     }
@@ -573,7 +598,7 @@ mod tests {
             open: Some(Open {
                 id: 42,
                 scope: Scope::Files(7),
-                shielded: true,
+                phase: Phase::Active,
             }),
             choices: (0..19)
                 .map(|i| (format!("id-{i}"), format!("位置 {i}"), false))
@@ -605,7 +630,7 @@ mod tests {
         share.open = Some(Open {
             id: 43,
             scope: Scope::Gallery,
-            shielded: true,
+            phase: Phase::Active,
         });
         assert!(!share
             .page()

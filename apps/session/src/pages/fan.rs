@@ -31,6 +31,18 @@ pub(super) struct Editor {
     saved: Option<(Profile, u64)>,
 }
 
+// Legacy assistants allow four points as far right as 100°C. Reserve
+// space from the right in the lease/draft only, retaining their order.
+fn project_points(curve: &mut Curve) {
+    if curve.points[3].0 <= 100 && curve.points.windows(2).all(|w| w[0].0 < w[1].0) {
+        let mut right = 95;
+        for (x, _) in curve.points.iter_mut().rev() {
+            *x = (*x).min(right - 1);
+            right = *x;
+        }
+    }
+}
+
 impl Editor {
     fn new(fan: &Controller) -> Option<Self> {
         Some(Self {
@@ -64,6 +76,14 @@ impl Editor {
             if draft.points == before[p].points {
                 draft.points = after[p].points;
             }
+            if draft.hot == before[p].hot || !caps.hot {
+                lost |= draft.hot != before[p].hot;
+                draft.hot = after[p].hot;
+            }
+            if caps.hot && before[p].hot.is_none() && caps.fixed.is_none() {
+                project_points(draft);
+                draft.hot = draft.hot.map(|hot| hot.max(draft.points[3].1));
+            }
             // A lease can hide stop or boost while the user edits an
             // unrelated field. Do not persist the temporary projection.
             if draft.stop == before[p].stop || !caps.stop {
@@ -89,8 +109,17 @@ impl Editor {
                 let Control::Curve(model) = &field.control else {
                     return None;
                 };
-                let points: [(i32, i32); 4] = model.edited(value)?.try_into().ok()?;
-                c.points = points.map(|(x, y)| (x as u8, y as u8));
+                let mut points = model.edited(value)?;
+                if caps.hot {
+                    let (95, hot) = points.pop()? else {
+                        return None;
+                    };
+                    c.hot = Some(hot as u8);
+                }
+                if caps.fixed.is_none() {
+                    let points: [(i32, i32); 4] = points.try_into().ok()?;
+                    c.points = points.map(|(x, y)| (x as u8, y as u8));
+                }
             }
             "stop" => {
                 c.stop = value.parse().ok()?;
@@ -114,7 +143,11 @@ impl Editor {
         match self.dialog {
             Some(Dialog::Reset) => {
                 return Page::new("fan.reset", format!("恢复{label}档的默认设置？"))
-                    .note("曲线、低温停转、起转增压和响应参数将恢复默认。")
+                    .note(if caps.fixed.is_some() {
+                        "95°C 高温点将恢复为 100%。"
+                    } else {
+                        "曲线、低温停转、起转增压和响应参数将恢复默认。"
+                    })
                     .confirmation(
                         Field::new("cancel", "取消"),
                         Field::new("fan.restore", "恢复默认"),
@@ -151,20 +184,22 @@ impl Editor {
         let response = ["缓慢", "标准", "快速"];
         let saving = fan.saving();
         let ready = fan.connected() && !saving && !fan.incompatible;
-        let mut page = Page::new("fan.curve", "风扇曲线")
-            .fields([
-                Field::new("curve", "风扇输出").curve(model(c, caps, p)),
-                Field::new("preview_input", "模拟温度")
-                    .range(0, 17, 1, 0)
-                    .preview_ticks(labels)
-                    .unavailable_if(
-                        !fan.can_preview(),
-                        if fan.connected() {
-                            "暂时无法试听"
-                        } else {
-                            "控制器已断开"
-                        },
-                    ),
+        let mut page = Page::new("fan.curve", "风扇曲线").fields([
+            Field::new("curve", "风扇输出").curve(model(c, caps, p)),
+            Field::new("preview_input", "模拟温度")
+                .range(0, 17, 1, 0)
+                .preview_ticks(labels)
+                .unavailable_if(
+                    !fan.can_preview(),
+                    if fan.connected() {
+                        "暂时无法试听"
+                    } else {
+                        "控制器已断开"
+                    },
+                ),
+        ]);
+        if caps.fixed.is_none() {
+            page.fields.extend([
                 Field::new("stop", "低温停转")
                     .toggle(c.stop)
                     .note(if c.stop {
@@ -205,24 +240,27 @@ impl Editor {
                     .unavailable_if(!c.boost.enabled, "起转增压已关闭"),
                 Field::new("up", "升速响应").choice(response, c.up.into()),
                 Field::new("down", "降速响应").choice(response, c.down.into()),
-                Field::new("fan.reset", "恢复默认")
-                    .action()
-                    .footer(Nav::X, Emphasis::Normal)
-                    .unavailable_if(!ready, "暂时无法恢复"),
-                Field::new(
-                    "fan.save",
-                    if saving {
-                        "正在保存"
-                    } else {
-                        "保存当前"
-                    },
-                )
+            ]);
+        }
+        page.fields.extend([
+            Field::new("fan.reset", "恢复默认")
                 .action()
-                .footer(Nav::Y, Emphasis::Normal)
-                .unavailable_if(!ready || !self.dirty(fan, p), "暂时无法保存"),
-                Field::new("back", "返回").cancel(),
-            ])
-            .primary_fields(&["curve", "preview_input"]);
+                .footer(Nav::X, Emphasis::Normal)
+                .unavailable_if(!ready, "暂时无法恢复"),
+            Field::new(
+                "fan.save",
+                if saving {
+                    "正在保存"
+                } else {
+                    "保存当前"
+                },
+            )
+            .action()
+            .footer(Nav::Y, Emphasis::Normal)
+            .unavailable_if(!ready || !self.dirty(fan, p), "暂时无法保存"),
+            Field::new("back", "返回").cancel(),
+        ]);
+        let mut page = page.primary_fields(&["curve", "preview_input"]);
         if !fan.connected() {
             page.push(Field::new("fan.retry", "重试连接").action().note(
                 if fan.saved_current(self) {
@@ -233,6 +271,8 @@ impl Editor {
             ));
         } else if fan.incompatible {
             page.note = "配置不兼容，已使用安全默认值".into();
+        } else if !caps.hot {
+            page.note = "当前助手使用旧版高温保护，更新后可调节 95°C 末点".into();
         }
         let tabs = Profile::ALL
             .iter()
@@ -260,7 +300,36 @@ impl Editor {
 }
 
 fn model(c: Curve, caps: &Capabilities, p: Profile) -> wdeck_protocol::Curve {
-    let guard = &caps.guards[p];
+    let mut points = Vec::new();
+    let mut limits = Vec::new();
+    let mut y_limits = Vec::new();
+    if let Some(fixed) = &caps.fixed {
+        for &(x, pwm) in &fixed[p] {
+            let (x, y) = (i32::from(x), (i32::from(pwm) * 100 + 127) / 255);
+            points.push((x, y));
+            limits.push((x, x));
+            y_limits.push((y, y));
+        }
+    } else {
+        points.extend(c.points.map(|(x, y)| (i32::from(x), i32::from(y))));
+        limits.extend(
+            caps.limits(p, &c)
+                .map(|(a, b)| (i32::from(a), i32::from(b))),
+        );
+    }
+    let lower_bound = if let Some(hot) = c.hot {
+        if y_limits.is_empty() {
+            y_limits.resize(points.len(), (0, 100));
+        }
+        points.push((95, i32::from(hot)));
+        limits.push((95, 95));
+        y_limits.push((80, 100));
+        Vec::new()
+    } else {
+        (caps.guards[p][0].0..=100)
+            .map(|x| (i32::from(x), i32::from(caps.floor(p, x))))
+            .collect()
+    };
     wdeck_protocol::Curve {
         x: CurveAxis {
             min: 20,
@@ -274,25 +343,16 @@ fn model(c: Curve, caps: &Capabilities, p: Profile) -> wdeck_protocol::Curve {
             step: 1,
             unit: "%".into(),
         },
-        points: c
-            .points
-            .into_iter()
-            .map(|(x, y)| (i32::from(x), i32::from(y)))
-            .collect(),
+        points,
         minimum: caps.minimum().into(),
-        limits: caps
-            .limits(p, &c)
-            .into_iter()
-            .map(|(a, b)| (a.into(), b.into()))
-            .collect(),
+        limits,
+        y_limits,
         gap: caps.gap().into(),
         monotone: true,
         linked: caps.linked,
         baseline: c.stop,
         band: if c.stop { c.h.into() } else { 0 },
-        lower_bound: (guard[0].0..=100)
-            .map(|x| (i32::from(x), i32::from(caps.floor(p, x))))
-            .collect(),
+        lower_bound,
     }
 }
 

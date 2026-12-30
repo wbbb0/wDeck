@@ -47,12 +47,13 @@ def configure():
         raise ValueError("unsupported power service")
     sys.path.insert(0, str(DATA))
     import handheld
-    if handheld.detect() != handheld.ODIN_3:
+    board = handheld.detect()
+    if board not in (handheld.ODIN_3, handheld.POCKET_DS):
         raise ValueError("unsupported board")
     import fan_adapter
     lease = load("wdeck_power_lease", HELPER)
     service = load("armada_powerd", DAEMON, installed)
-    service.ArmadaPower = fan_adapter.adapted_class(service, lease)
+    service.ArmadaPower = fan_adapter.adapted_class(service, lease, board.compatible)
     return service
 
 

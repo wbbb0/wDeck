@@ -54,6 +54,123 @@ def step(p, now, current, temp=36, peak=None, regular=True, online=False, charge
     return p.pwm
 
 
+class HotPointTest(unittest.TestCase):
+    boards = ("ayn,odin3", "ayaneo,pocketds")
+
+    def active(self, board, name="balanced", hot=100):
+        p = Policy(name, board=board, ramp=(36, 6) if board == self.boards[1] else None)
+        p.enable_hot()
+        profiles = deepcopy(p.caps["defaults"])
+        profiles[name]["hot"] = hot
+        p.command(dict(op="apply", rev=1, profiles=profiles), 0)
+        return p
+
+    def test_real_peak_and_filtered_threshold_override_ramp_on_all_profiles(self):
+        for board in self.boards:
+            for name in ("eco", "balanced", "performance"):
+                for percent, pwm in ((80, 204), (87, 222), (100, 255)):
+                    for temp in (94.9, 95, 95.1):
+                        with self.subTest(board=board, name=name, percent=percent, temperature=temp):
+                            p = self.active(board, name, percent)
+                            floor = p.caps["min_pwm"]
+                            # Mean remains low and no normal ramp tick is due.
+                            step(p, 0, floor, 50)
+                            output = step(p, 1, p.pwm, 50, temp, regular=False)
+                            if temp < 95:
+                                self.assertLess(output, 100)
+                            else:
+                                self.assertEqual(output, pwm)
+                                self.assertEqual(p.reason, "hot")
+                            p = self.active(board, name, percent)
+                            p.filtered = temp
+                            output = step(p, 1, floor, 50, 50, regular=False)
+                            if temp < 95:
+                                self.assertLess(output, 100)
+                            else:
+                                self.assertEqual((p.target, output), (pwm, pwm))
+                                self.assertEqual(step(p, 3001, pwm, 100), pwm)
+
+    def test_static_prefix_and_odin_points_cannot_be_forged(self):
+        for board in self.boards:
+            p = self.active(board)
+            for bad in (-1, 79, 101, True, 90.5, None):
+                curve = dict(p.profiles["balanced"], hot=bad)
+                with self.assertRaises(Invalid):
+                    validate(p.caps, "balanced", curve)
+            invalid = deepcopy(p.profiles["eco"])
+            del invalid["hot"]
+            with self.assertRaises(Invalid):
+                validate(p.caps, "eco", invalid)
+        for change in (dict(points=[]), dict(stop=True), dict(up=2), dict(h=1),
+                       dict(boost=dict(enabled=True, strength=50))):
+            curve = dict(p.profiles["balanced"], **change)
+            with self.assertRaises(Invalid):
+                validate(p.caps, "balanced", curve)
+        self.assertEqual(step(p, 0, 0, 35), 32)
+        self.assertEqual(p.motion.until, 0)
+        p = self.active(self.boards[0], hot=80)
+        for point in ([95, 80], [94, 81], [100, 100]):
+            curve = deepcopy(p.profiles["balanced"])
+            curve["points"][3] = point
+            with self.assertRaises(Invalid):
+                validate(p.caps, "balanced", curve)
+
+    def test_hot_floor_survives_preview_expiry_switch_and_fault(self):
+        for board in self.boards:
+            for profile in ("balanced", "eco"):
+                p = self.active(board, hot=90)
+                step(p, 0, 40, 50)
+                draft = preview(p, 1, 1, profile)
+                draft["curve"]["hot"] = 80
+                p.command(draft, 1)
+                self.assertEqual(step(p, 1, p.pwm, 50, 95, regular=False), 230)
+                self.assertEqual(step(p, 1801, p.pwm, 50, 95, regular=False), 230)
+                self.assertIsNone(p.preview)
+                p.switch("performance")
+                self.assertEqual(step(p, 1900, p.pwm, 50, 95, regular=False), 255)
+                p = self.active(board, hot=80)
+                step(p, 0, 40, 50)
+                p.command(preview(p, 10, 16), 10)
+                step(p, 10, 40, 50)
+                self.assertEqual(p.target, 204)
+                p.command(dict(op="cancel"), 11)
+                self.assertEqual(step(p, 12, 40, 50, 95, online=True, charge=245), 245)
+                self.assertEqual(p.reason, "charging")
+                self.assertEqual(step(p, 14, 40, None, 96), 255)
+                self.assertEqual(p.reason, "sensor")
+                p = self.active(board)
+                self.assertEqual(step(p, 1, 40, 50, 95, online=None), 255)
+                self.assertEqual(p.reason, "power")
+
+    def test_higher_draft_never_seeds_the_normal_ramp(self):
+        for board in self.boards:
+            p = self.active(board, hot=80)
+            step(p, 0, 40, 50)
+            draft = preview(p, 1, 1)
+            draft["curve"]["hot"] = 100
+            p.command(draft, 1)
+            self.assertEqual(step(p, 1, p.pwm, 50, 95, regular=False), 255)
+            self.assertEqual(p.normal, 204)
+            p.command(dict(op="cancel"), 2)
+            for now in (301, 601, 901):
+                step(p, now, p.pwm, 50, 95, regular=False)
+            self.assertEqual(p.pwm, 204)
+
+    def test_legacy_guards_still_protect_faults_but_not_negotiated_normal_output(self):
+        for board in self.boards:
+            p = self.active(board, "performance", 80)
+            self.assertLess(step(p, 0, 40, 50, 94.9), 100)
+            self.assertEqual(step(p, 1, 40, None, 90), 255)
+            p = self.active(board, "performance", 80)
+            for t in range(86, 101):
+                self.assertEqual(target(p.caps, "performance", p.profiles["performance"], t, False), 204)
+            p = self.active(board, "performance")
+            values = [target(p.caps, "performance", p.profiles["performance"], t, False)
+                      for t in range(86, 101)]
+            self.assertEqual(values, sorted(values))
+            self.assertLess(values[4], 255)
+            self.assertEqual(values[-1], 255)
+
 class PolicyTest(unittest.TestCase):
     def test_only_the_highest_floor_that_raises_the_target_is_reported(self):
         for requested, mean, peak, charging, boost, expected in (
@@ -468,7 +585,7 @@ class FakePower:
         pass
 
 
-class AdapterTest(unittest.TestCase):
+class AdapterFixture(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(lease, "STATE", self.root))
@@ -479,6 +596,75 @@ class AdapterTest(unittest.TestCase):
         self.vendor = Mock(ArmadaPower=FakePower, FAN_SAFE_PWM=128)
         self.vendor.write_text.side_effect = lambda path, value: path.write_text(str(value))
 
+    def start(self, board="ayn,odin3"):
+        try:
+            from gi.repository import GLib
+        except ImportError:
+            self.skipTest("optional powerd integration requires GLib")
+        self.glib = self.vendor.GLib = GLib
+        root = self.root
+
+        class TestPower(FakePower):
+            def __init__(self):
+                super().__init__(root)
+
+        self.vendor.ArmadaPower = TestPower
+        self.power = adapter.adapted_class(self.vendor, lease, board)()
+        self.control = self.power.adapter
+        self.assertIsNotNone(self.control)
+        self.addCleanup(self.control.remove, "root")
+        self.addCleanup(self.control.revoke)
+        # Pin a real local process with pidfd. No real user service or lease.
+        self.pid = os.getpid()
+        start = Path("/proc/self/stat").read_bytes().rsplit(b") ", 1)[1].split()[19]
+        self.owner = [os.getuid(), self.pid, int(start)]
+        lease.save_record(dict(owner=self.owner, watch=self.pid, original=[], board=board))
+        if os.getuid():
+            real = adapter.credentials
+            self.enterContext(patch.object(adapter, "credentials",
+                                           side_effect=lambda s: (real(s)[0], 0, 0)))
+        self.grant = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+        self.grant.settimeout(.5)
+        self.grant.connect(f"\0wdeck-armada-fan-v1-{self.pid}")
+        self.grant.sendall(b"F1")
+        self.pump()
+        self.assertEqual(self.grant.recv(8), b"F1")
+        self.enterContext(patch.object(lease, "is_core", return_value=True))
+
+    def pump(self):
+        context = self.glib.MainContext.default()
+        for _ in range(20):
+            if not context.iteration(False):
+                break
+
+    def connect(self, stop=False, boost=True):
+        self.sock = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        self.sock.settimeout(.5)
+        self.sock.connect(f"\0wdeck-fan-v1-{self.pid}")
+        self.pump()
+        self.seq, self.token = 0, None
+        reply = self.ask("hello", **({"boost": True, "linked": True} if boost else {}))
+        self.assertTrue(reply["caps"]["stop"])
+        self.assertEqual(reply["caps"].get("boost", False), boost)
+        self.assertEqual(reply["caps"].get("linked", False), boost)
+        self.token = reply["lease"]
+        self.profiles = reply["caps"]["defaults"]
+        for curve in self.profiles.values():
+            self.assertTrue(curve["stop"])
+            curve["stop"] = stop
+        return reply["status"]
+
+    def ask(self, op, **fields):
+        message = dict(v=1, op=op, **fields)
+        if self.token is not None:
+            self.seq += 1
+            message.update(lease=self.token, seq=self.seq)
+        self.sock.sendall(json.dumps(message).encode() + b"\n")
+        self.pump()
+        return json.loads(self.sock.recv(4096))
+
+
+class AdapterTest(AdapterFixture):
     def test_hwmon_and_power_temperature_failures(self):
         power = FakePower(self.root)
         io = hw.Hardware(power, self.vendor)
@@ -583,7 +769,7 @@ class AdapterTest(unittest.TestCase):
             sock.return_value.sendall.assert_not_called()
             sock.return_value.close.assert_called_once()
             sock.reset_mock()
-            with lease.fan_grant([1000, 10, 20], "ayaneo,pocketds", 88):
+            with lease.fan_grant([1000, 10, 20], "unknown", 88):
                 pass
             sock.assert_not_called()
 
@@ -598,73 +784,6 @@ class AdapterTest(unittest.TestCase):
         (self.root / "fan-active").unlink()
         lease.restore(owner)
         self.assertIsNone(lease.record())
-
-    def start(self):
-        try:
-            from gi.repository import GLib
-        except ImportError:
-            self.skipTest("optional powerd integration requires GLib")
-        self.glib = self.vendor.GLib = GLib
-        root = self.root
-
-        class TestPower(FakePower):
-            def __init__(self):
-                super().__init__(root)
-
-        self.vendor.ArmadaPower = TestPower
-        self.power = adapter.adapted_class(self.vendor, lease)()
-        self.control = self.power.adapter
-        self.assertIsNotNone(self.control)
-        self.addCleanup(self.control.remove, "root")
-        self.addCleanup(self.control.revoke)
-        # Pin a real local process with pidfd. No real user service or lease.
-        self.pid = os.getpid()
-        start = Path("/proc/self/stat").read_bytes().rsplit(b") ", 1)[1].split()[19]
-        self.owner = [os.getuid(), self.pid, int(start)]
-        lease.save_record(dict(owner=self.owner, watch=self.pid, original=[]))
-        if os.getuid():
-            real = adapter.credentials
-            self.enterContext(patch.object(adapter, "credentials",
-                                           side_effect=lambda s: (real(s)[0], 0, 0)))
-        self.grant = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
-        self.grant.settimeout(.5)
-        self.grant.connect(f"\0wdeck-armada-fan-v1-{self.pid}")
-        self.grant.sendall(b"F1")
-        self.pump()
-        self.assertEqual(self.grant.recv(8), b"F1")
-        self.enterContext(patch.object(lease, "is_core", return_value=True))
-
-    def pump(self):
-        context = self.glib.MainContext.default()
-        for _ in range(20):
-            if not context.iteration(False):
-                break
-
-    def connect(self, stop=False, boost=True):
-        self.sock = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
-        self.sock.settimeout(.5)
-        self.sock.connect(f"\0wdeck-fan-v1-{self.pid}")
-        self.pump()
-        self.seq, self.token = 0, None
-        reply = self.ask("hello", **({"boost": True, "linked": True} if boost else {}))
-        self.assertTrue(reply["caps"]["stop"])
-        self.assertEqual(reply["caps"].get("boost", False), boost)
-        self.assertEqual(reply["caps"].get("linked", False), boost)
-        self.token = reply["lease"]
-        self.profiles = reply["caps"]["defaults"]
-        for curve in self.profiles.values():
-            self.assertTrue(curve["stop"])
-            curve["stop"] = stop
-        return reply["status"]
-
-    def ask(self, op, **fields):
-        message = dict(v=1, op=op, **fields)
-        if self.token is not None:
-            self.seq += 1
-            message.update(lease=self.token, seq=self.seq)
-        self.sock.sendall(json.dumps(message).encode() + b"\n")
-        self.pump()
-        return json.loads(self.sock.recv(4096))
 
     def test_live_event_loop_expiry_disconnect_resume_and_reissue(self):
         self.start()

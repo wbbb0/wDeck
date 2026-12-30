@@ -48,8 +48,9 @@ def listener(name, kind):
 
 
 class Adapter:
-    def __init__(self, power, vendor, lease):
+    def __init__(self, power, vendor, lease, board):
         self.power, self.vendor, self.lease = power, vendor, lease
+        self.board = board
         self.glib = vendor.GLib
         self.marker = lease.STATE / "fan-active"
         self.handles = {}
@@ -57,7 +58,7 @@ class Adapter:
         self.failed = False
         self.active = self.preparing = False
         self.motion = fan_policy.Motion()
-        self.io = Hardware(power, vendor, self.motion)
+        self.io = Hardware(power, vendor, self.motion, board)
         self.add("root", listener(f"\0wdeck-armada-fan-v1-{os.getpid()}",
                                   socket.SOCK_SEQPACKET), self.offer)
 
@@ -117,14 +118,15 @@ class Adapter:
             pid, uid, _ = credentials(link)
             record = self.lease.record()
             check(uid == 0 and record and record.get("watch") == pid and "original" in record)
+            # Only the original Odin watcher ever granted access without a board.
+            check(record.get("board", "ayn,odin3") == self.board)
             self.owner = record["owner"]
             with self.lease.owner_event(self.owner) as alive:
                 self.add("owner", os.pidfd_open(self.owner[1]), self.grant_lost)
                 check(not alive.poll(0))
-            cfg = self.power.fan_config
-            check(cfg["max_pwm"] == 255 and cfg["pwm_quantum"] == 8)
             check(not self.marker.exists())
-            self.io = Hardware(self.power, self.vendor, self.motion)
+            self.io = Hardware(self.power, self.vendor, self.motion, self.board)
+            self.io.check_grant()
             self.add("listen", listener(f"\0wdeck-fan-v1-{self.owner[1]}",
                                         socket.SOCK_STREAM), self.accept)
             link.sendall(b"F1")
@@ -150,7 +152,9 @@ class Adapter:
         try:
             self.add("core", os.pidfd_open(credentials(client)[0]), self.disconnect)
             check(self.lease.is_core(client, self.owner))
-            self.policy = fan_policy.Policy(self.power.profile, self.motion)
+            cfg = self.power.fan_config
+            ramp = (cfg["ramp_up"], cfg["ramp_down"]) if "fixed" in self.io.caps else None
+            self.policy = fan_policy.Policy(self.power.profile, self.motion, board=self.board, ramp=ramp)
             self.token = secrets.randbelow(2**63 - 1) + 1
             self.buffer = bytearray()
             self.seq = -1
@@ -199,12 +203,16 @@ class Adapter:
         policy = self.policy
         reply = dict(ok=True, v=1, lease=self.token)
         if self.seq < 0:
-            if request.get("boost") is True and request.get("linked") is True:
-                check(request == {"v": 1, "op": "hello", "boost": True, "linked": True})
-                policy.caps["boost"] = True
-                policy.caps["linked"] = True
+            features = request.keys() - {"op", "v"}
+            check(request["op"] == "hello" and all(request[key] is True for key in features))
+            if features == {"boost", "linked", "hot"}:
+                policy.enable_hot()
+            elif "fixed" in policy.caps:
+                raise Invalid("invalid")  # Older clients cannot represent the fixed PWM curve.
+            elif features == {"boost", "linked"}:
+                policy.caps.update(boost=True, linked=True)
             else:
-                check(request == {"v": 1, "op": "hello"})
+                check(not features)
             self.seq = 0
             reply["caps"] = policy.caps
             policy.pwm = self.io.read()
@@ -356,7 +364,7 @@ class Adapter:
             self.recover_unit()
 
 
-def adapted_class(vendor, lease):
+def adapted_class(vendor, lease, board):
     class ManagedPower(vendor.ArmadaPower):
         adapter = None
         failed = False
@@ -364,7 +372,7 @@ def adapted_class(vendor, lease):
         def __init__(self):
             super().__init__()
             try:
-                self.adapter = Adapter(self, vendor, lease)
+                self.adapter = Adapter(self, vendor, lease, board)
             except Exception:
                 type(self).failed = True
                 print("wDeck fan adapter unavailable; retaining Armada", file=sys.stderr)

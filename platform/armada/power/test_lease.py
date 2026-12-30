@@ -65,6 +65,26 @@ class LeaseTest(unittest.TestCase):
                            "original": lease.original_config()})
         lease.write_overlay(SETTINGS)
 
+    def test_fan_grant_binds_the_board_and_lives_only_for_the_watch(self):
+        self.seed_lease()
+        with patch.object(lease.socket, "socket") as factory:
+            sock = factory.return_value
+            sock.getsockopt.return_value = lease.struct.pack("3i", 88, 0, 0)
+            sock.recv.return_value = b"F1"
+            with lease.fan_grant(OWNER, "ayaneo,pocketds", 88):
+                saved = lease.record()
+                self.assertEqual((saved["board"], saved["watch"]), ("ayaneo,pocketds", os.getpid()))
+                self.assertEqual(saved["original"], lease.original_config())
+                sock.sendall.assert_called_once_with(b"F1")
+                sock.close.assert_not_called()
+            sock.close.assert_called_once()
+            sock.reset_mock()
+            sock.connect.side_effect = ConnectionRefusedError()
+            with lease.fan_grant(OWNER, "ayaneo,pocketds", 88):
+                sock.close.assert_called_once()
+                sock.sendall.assert_not_called()
+                self.assertEqual(lease.record(), saved)
+
     def test_overlay_preserves_unrelated_settings_and_original_bytes(self):
         lease.write_overlay(SETTINGS)
         config = ConfigParser(interpolation=None)

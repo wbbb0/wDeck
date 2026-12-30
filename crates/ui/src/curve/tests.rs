@@ -19,6 +19,7 @@ fn page(tab: usize, revision: u64) -> Page {
         linked: false,
         points: vec![(10, 15), (12, 15), (55, 38), (80, 70)],
         limits: vec![(0, 100); 4],
+        y_limits: vec![],
         baseline: true,
         band: 4,
         lower_bound: vec![(70, 25), (90, 85)],

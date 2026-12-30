@@ -1,4 +1,4 @@
-"""Odin fan sensor and actuator checks, called only inside Armada powerd."""
+"""Fan sensor and actuator checks, called only inside Armada powerd."""
 from pathlib import Path
 import math
 import re
@@ -58,8 +58,9 @@ def identity(power):
 
 
 class Hardware:
-    def __init__(self, power, vendor, motion=None):
+    def __init__(self, power, vendor, motion=None, board="ayn,odin3"):
         self.power, self.vendor = power, vendor
+        self.caps = fan_capabilities(board)
         self.motion = motion or Motion()
         self.hwmon = identity(power)
         self.zones = [(temp, text(temp.parent / "type").lower()) for temp in power.temp_paths]
@@ -71,11 +72,28 @@ class Hardware:
         self.confirmed = self.read()
         self.pending = 0
 
+    def check_grant(self):
+        cfg = self.power.fan_config
+        if (cfg["min_pwm"] != self.caps["min_pwm"] or cfg["max_pwm"] != 255 or
+                cfg["pwm_quantum"] != self.caps["quantum"] or
+                not 1 <= cfg["ramp_up"] <= 255 or not 1 <= cfg["ramp_down"] <= 255 or
+                self.confirmed != self.power.last_pwm):
+            raise ValueError("unexpected fan configuration or output")
+        # The vendor supplies /sys/class/thermal/thermal_zone*/temp. Check
+        # bindings on every zone, including those not used as input sensors.
+        thermal = self.zones[0][0].parent.parent
+        for zone in thermal.iterdir():
+            if not zone.name.startswith("thermal_zone"):
+                continue
+            for link in zone.iterdir():
+                if re.fullmatch(r"cdev[0-9]+", link.name) and text(link / "type") == "pwm-fan":
+                    raise ValueError("kernel thermal zone controls pwm-fan")
+
     def read(self):
         if identity(self.power) != self.hwmon:
             raise ValueError("pwm-fan changed")
         value = int(text(self.power.fan_pwm))
-        if not 0 <= value <= 255:
+        if not 0 <= value <= 255 or (not value and not self.caps["stop"]):
             raise ValueError("invalid PWM")
         return value
 
@@ -102,6 +120,8 @@ class Hardware:
         return (mean, peak), online
 
     def confirm(self, pwm, current, boost):
+        if not (self.caps["min_pwm"] <= pwm <= 255 or (pwm == 0 and self.caps["stop"])):
+            raise ValueError("unsupported fan output")
         if current != pwm and not self.vendor.write_text(self.power.fan_pwm, pwm):
             raise OSError("fan output failed")
         if self.read() != pwm:
@@ -118,7 +138,7 @@ class Hardware:
         power = self.power
         try:
             (_, peak), online = self.sample()
-            guards = fan_capabilities()["guards"][power.profile]
+            guards = self.caps["guards"][power.profile]
             guard = math.ceil(floor_at(guards, max(peak, power.smoothed_temp)))
             charge = power.fan_config["charging_pwm"] if online is not False else 0
             current = self.read()
@@ -132,10 +152,13 @@ class Hardware:
             current, pwm = None, 255
         self.confirm(pwm, current, SAFE_START)
 
-    def commit(self, pwm, mean, boost):
+    def commit(self, pwm, mean, boost, *, expected=None):
         power = self.power
         self.pending = pwm
-        self.confirm(pwm, self.read(), boost)
+        current = self.read()
+        if current != (power.last_pwm if expected is None else expected):
+            raise OSError("unexpected fan output change")
+        self.confirm(pwm, current, boost)
         if power.connection:
             variant = self.vendor.GLib.Variant
             power.emit_properties({"FanPwm": variant("u", pwm),
@@ -153,11 +176,11 @@ class Hardware:
             target = power.target_pwm(mean) if mean is not None else self.vendor.FAN_SAFE_PWM
             target = max(target, math.ceil(floor_at(policy.caps["guards"][power.profile], peak)))
         current = self.read()
-        if mean is None or online is None:
+        if mean is None or online is None or current != power.last_pwm:
             target = max(target, current, self.vendor.FAN_SAFE_PWM)
         if not power.suspended:
             target = max(target, self.motion.floor(now_ms()))
         if not current:
             target = max(target, self.vendor.FAN_SAFE_PWM)
         power.smoothed_temp = float(mean or 0)
-        self.commit(max(target, charge, policy.caps["min_pwm"]), mean, SAFE_START)
+        self.commit(max(target, charge, policy.caps["min_pwm"]), mean, SAFE_START, expected=current)

@@ -268,7 +268,7 @@ def is_core(client, owner):
 def fan_grant(owner, board, pid):
     """Hold a separate, live grant to the original powerd. No polling or CPU dependency."""
     connection = None
-    if board == "ayn,odin3":
+    if board in ("ayn,odin3", "ayaneo,pocketds"):
         try:
             connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             connection.settimeout(.25)
@@ -278,7 +278,7 @@ def fan_grant(owner, board, pid):
             require(peer == pid and uid == 0, "unexpected fan adapter")
             saved = record()
             require(saved["owner"] == owner, "fan owner changed")
-            save_record({**saved, "watch": os.getpid()})
+            save_record({**saved, "watch": os.getpid(), "board": board})
             connection.sendall(b"F1")
             require(connection.recv(8) == b"F1", "fan adapter unavailable")
         except (OSError, Refused):

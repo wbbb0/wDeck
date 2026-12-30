@@ -69,6 +69,31 @@ class ProfileTest(unittest.TestCase):
                             self.assertLessEqual(old_targets[t], targets[t], f"quantized at {t}°C")
                     previous = raw, targets
 
+    def test_negotiated_endpoint_keeps_board_specific_prefix_and_fallback(self):
+        for board in ("ayn,odin3", "ayaneo,pocketds"):
+            caps = profiles["fan_capabilities"](board, hot=True)
+            stock = for_board(board)
+            self.assertTrue(caps["hot"] and caps["linked"])
+            self.assertEqual(caps["boost"], caps["stop"])
+            for name, curve in caps["defaults"].items():
+                self.assertEqual(curve["hot"], 100)
+                self.assertEqual(caps["guards"][name][-1][1], 255)
+                end = 86 if name == "performance" else 90
+                if board == "ayn,odin3":
+                    self.assertEqual(curve["points"][-1], [end, 80])
+                    self.assertTrue(caps["stop"])
+                else:
+                    self.assertNotIn("points", curve)
+                    self.assertFalse(caps["stop"])
+                    prefix = caps["fixed"][name]
+                    self.assertEqual(prefix[-1], [end, 204])
+                    raw = stock["profile." + name]["fan_curve"]
+                    fallback = [list(map(int, pair.split(":"))) for pair in raw.split(",")]
+                    self.assertEqual(prefix, fallback[1:-1])
+                    self.assertEqual(caps["guards"][name], fallback[-4:])
+                    for t in range(end + 1):
+                        self.assertEqual(interpolate([[0, 32]] + prefix, t), interpolate(fallback, t))
+
     def test_fan_tuning_preserves_cpu_and_gpu_ceilings(self):
         for board, expected in (
                 ("ayn,odin3", [(1785600, 1958400, 734), (2227200, 2246400, 900),

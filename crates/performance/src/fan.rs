@@ -52,13 +52,21 @@ impl Boost {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Curve {
+    // A fixed board supplies its static PWM prefix once in Capabilities.
+    #[serde(default, skip_serializing_if = "no_points")]
     pub points: [(u8, u8); 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot: Option<u8>,
     pub stop: bool,
     #[serde(default, skip_serializing_if = "Boost::is_default")]
     pub boost: Boost,
     pub h: u8,
     pub up: u8,
     pub down: u8,
+}
+
+fn no_points(points: &[(u8, u8); 4]) -> bool {
+    *points == [(0, 0); 4]
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -98,6 +106,9 @@ pub struct Capabilities {
     pub boost: bool,
     #[serde(default)]
     pub linked: bool,
+    #[serde(default)]
+    pub hot: bool,
+    pub fixed: Option<Profiles<Vec<(u8, u8)>>>,
     pub min_pwm: u8,
     pub quantum: u8,
     pub max_restart: u8,
@@ -107,13 +118,37 @@ pub struct Capabilities {
 
 impl Capabilities {
     fn valid(&self) -> bool {
-        self.board == "ayn,odin3"
+        let supported = match self.board.as_str() {
+            "ayn,odin3" => {
+                self.min_pwm == 40
+                    && self.fixed.is_none()
+                    && (!self.hot || self.boost && self.linked)
+            }
+            "ayaneo,pocketds" => {
+                self.min_pwm == 32
+                    && !self.stop
+                    && !self.boost
+                    && self.hot
+                    && self.linked
+                    && self.fixed.is_some()
+            }
+            _ => false,
+        };
+        supported
             && self.quantum == 8
-            && self.min_pwm >= 40
             && self.max_restart == 51
             && Profile::ALL.iter().all(|&p| {
                 let g = &self.guards[p];
-                (2..=16).contains(&g.len())
+                self.fixed.as_ref().is_none_or(|f| {
+                    let prefix = &f[p];
+                    (2..=15).contains(&prefix.len())
+                        && prefix[0].0 >= 20
+                        && prefix[0].1 == self.min_pwm
+                        && prefix.last().is_some_and(|&(x, y)| x < 95 && y == 204)
+                        && prefix
+                            .windows(2)
+                            .all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
+                }) && (2..=16).contains(&g.len())
                     && g[0].0 > 48
                     && g.last().is_some_and(|&(x, y)| x <= 100 && y == 255)
                     && g.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
@@ -153,7 +188,7 @@ impl Capabilities {
         if !self.linked {
             return self.legacy_limits(p, c.h);
         }
-        let mut limits = [(20, 100); 4];
+        let mut limits = [(20, if self.hot { 94 } else { 100 }); 4];
         if c.stop {
             limits[0].1 = self.max_restart.saturating_sub(c.h);
         }
@@ -171,6 +206,10 @@ impl Capabilities {
     /// Project only for old v1 readers. Reserve space for all remaining
     /// points before applying the original nonzero and thermal floors.
     pub fn legacy(&self, p: Profile, mut curve: Curve) -> Curve {
+        if self.fixed.is_some() {
+            return curve;
+        }
+        curve.hot = None;
         curve.stop = false;
         curve.boost = Boost::default();
         let limits = self.legacy_limits(p, curve.h);
@@ -186,6 +225,17 @@ impl Capabilities {
     }
 
     pub fn allows(&self, p: Profile, c: &Curve) -> bool {
+        if self.hot != c.hot.is_some() || c.hot.is_some_and(|v| !(80..=100).contains(&v)) {
+            return false;
+        }
+        if self.fixed.is_some() {
+            return no_points(&c.points)
+                && !c.stop
+                && c.h == 0
+                && c.up == 1
+                && c.down == 1
+                && c.boost.is_default();
+        }
         c.h <= 5
             && (!c.stop || self.stop)
             && (self.boost || c.boost.is_default())
@@ -203,7 +253,9 @@ impl Capabilities {
                 .iter()
                 .zip(self.limits(p, c))
                 .all(|(&(x, y), (lo, hi))| {
-                    (lo..=hi).contains(&x) && y <= 100 && (self.linked || y >= self.floor(p, x))
+                    (lo..=hi).contains(&x)
+                        && y <= c.hot.unwrap_or(100)
+                        && (self.linked || y >= self.floor(p, x))
                 })
     }
 }
@@ -335,6 +387,7 @@ fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<State> {
     if hello {
         body["boost"] = true.into();
         body["linked"] = true.into();
+        body["hot"] = true.into();
     } else {
         body["lease"] = request.lease.into();
         body["seq"] = request.ticket.into();
@@ -365,10 +418,9 @@ fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<State> {
         || s.accepted.is_some_and(|v| v > i64::MAX as u64)
         || if hello {
             state.seq.is_some()
-                || !state
-                    .caps
-                    .as_ref()
-                    .is_some_and(|c| c.valid() && c.boost != legacy && c.linked != legacy)
+                || !state.caps.as_ref().is_some_and(|c| {
+                    c.valid() && c.hot != legacy && c.linked != legacy && (!legacy || !c.boost)
+                })
         } else {
             state.lease != request.lease
                 || state.seq != Some(request.ticket)

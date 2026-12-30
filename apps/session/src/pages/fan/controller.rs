@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 mod tests;
 
 const KEY: &str = "fan.ayn,odin3";
+const POCKET_KEY: &str = "fan.ayaneo,pocketds";
 const EXTENDED_KEY: &str = "fan.ayn,odin3.extended";
 const LIMIT: u64 = i64::MAX as u64;
 
@@ -61,7 +62,10 @@ impl Default for Saved {
 }
 
 impl Saved {
-    fn read(db: &rusqlite::Connection) -> Result<Self> {
+    fn read(db: &rusqlite::Connection, pocket: bool) -> Result<Self> {
+        if pocket {
+            return Ok(db::preference(db, POCKET_KEY)?.unwrap_or_default());
+        }
         let mut saved = db::preference::<Self>(db, KEY)?.unwrap_or_default();
         saved.extended = db::preference(db, EXTENDED_KEY)?.unwrap_or_default();
         Ok(saved)
@@ -90,6 +94,12 @@ impl Saved {
                 // Only project onto this lease's capabilities. The saved
                 // preferences survive a downgrade and later reconnection.
                 curve.stop &= c.stop;
+                if !c.hot {
+                    curve.hot = None;
+                } else if c.fixed.is_none() {
+                    curve.hot.get_or_insert(100);
+                    project_points(&mut curve);
+                }
                 if !c.linked {
                     curve.points = self.profiles.value(p)?.points;
                 }
@@ -129,6 +139,9 @@ impl Saved {
                     {
                         v.points = old.points;
                     }
+                    if !c.hot {
+                        v.hot = old.hot.map(|hot| hot.max(v.points[3].1));
+                    }
                     if !c.stop {
                         v.stop = old.stop;
                     }
@@ -148,12 +161,15 @@ impl Saved {
         }
         ensure!(next.resolve(c).is_some());
         let transaction = db.unchecked_transaction()?;
-        ensure!(Self::read(&transaction)? == *self, "风扇配置已更改");
-        db::set(&transaction, KEY, &next)?;
-        if next.extended == Extensions::default() {
-            transaction.execute("DELETE FROM preferences WHERE name=?1", [EXTENDED_KEY])?;
-        } else {
-            db::set(&transaction, EXTENDED_KEY, &next.extended)?;
+        let pocket = c.fixed.is_some();
+        ensure!(Self::read(&transaction, pocket)? == *self, "风扇配置已更改");
+        db::set(&transaction, if pocket { POCKET_KEY } else { KEY }, &next)?;
+        if !pocket {
+            if next.extended == Extensions::default() {
+                transaction.execute("DELETE FROM preferences WHERE name=?1", [EXTENDED_KEY])?;
+            } else {
+                db::set(&transaction, EXTENDED_KEY, &next.extended)?;
+            }
         }
         transaction.commit()?;
         *self = next;
@@ -173,6 +189,7 @@ struct Audition {
 #[derive(Default)]
 pub(crate) struct Controller {
     enabled: bool,
+    pocket: bool,
     pub(super) caps: Option<Box<Capabilities>>,
     saved: Saved,
     pub(super) incompatible: bool,
@@ -390,6 +407,10 @@ impl Controller {
             return true;
         };
         if let Some(caps) = state.caps.take() {
+            if self.pocket != caps.fixed.is_some() {
+                self.disconnect(false);
+                return true;
+            }
             self.lease = state.lease;
             self.established = now_ms().unwrap_or_default();
             if self.saved.resolve(&caps).is_none() {
@@ -512,10 +533,11 @@ impl Controller {
 }
 
 impl Core {
-    pub(crate) fn start_fan(&mut self) {
+    pub(crate) fn start_fan(&mut self, pocket: bool) {
         let fan = &mut self.control.fan;
         fan.enabled = true;
-        match Saved::read(&self.db) {
+        fan.pocket = pocket;
+        match Saved::read(&self.db, pocket) {
             Ok(saved) => fan.saved = saved,
             Err(_) => fan.incompatible = true,
         }

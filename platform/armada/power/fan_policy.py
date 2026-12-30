@@ -1,4 +1,4 @@
-"""Bounded Odin fan policy. No file or device I/O."""
+"""Bounded Armada fan policy. No file or device I/O."""
 import math
 from typing import NamedTuple
 
@@ -71,7 +71,18 @@ def floor_at(guards, temp):
 
 def validate(caps, name, curve):
     check(type(name) is str and name in caps["defaults"])
-    check(type(curve) is dict and curve.keys() - {"boost"} == {"points", "h", "stop", "up", "down"})
+    check(type(curve) is dict)
+    fields = {"h", "stop", "up", "down"}
+    if caps.get("hot"):
+        fields.add("hot")
+        integer(curve.get("hot"), 80, 100)
+    if "fixed" in caps:
+        check(caps.get("hot") and curve.keys() == fields and curve["stop"] is False)
+        integer(curve["h"], 0, 0)
+        integer(curve["up"], 1, 1)
+        integer(curve["down"], 1, 1)
+        return
+    check(curve.keys() - {"boost"} == fields | {"points"})
     if "boost" in curve:
         boost = curve["boost"]
         check(caps.get("boost") and type(boost) is dict and
@@ -88,9 +99,11 @@ def validate(caps, name, curve):
         x, y = 19, 0
         for i, point in enumerate(points):
             check(type(point) is list and len(point) == 2)
-            limit = caps["max_restart"] - h if i == 0 and curve["stop"] else 100
+            limit = 94 if caps.get("hot") else 100
+            if i == 0 and curve["stop"]:
+                limit = caps["max_restart"] - h
             x = integer(point[0], x + 1, limit)
-            y = integer(point[1], y, 100)
+            y = integer(point[1], y, curve.get("hot", 100))
         return
     x, y = 27, math.ceil(caps["min_pwm"] * 100 / 255)
     for i, point in enumerate(points):
@@ -107,15 +120,29 @@ def start_floor(curve):
     return Start(pwm, boost.get("duration_ms", 1000))
 
 
+def hot_pwm(curve):
+    return (curve["hot"] * 255 + 50) // 100
+
+
 def evaluate(caps, name, curve, temp, stopped):
     """Evaluate hysteresis first. Quantize only the target, never a ramp step."""
-    threshold = curve["points"][0][0] + (curve["h"] if stopped else 0)
-    if curve["stop"] and temp < threshold:
+    if curve["stop"] and temp < curve["points"][0][0] + (curve["h"] if stopped else 0):
         return 0, None
     quantum = caps["quantum"]
-    requested = interpolate(curve["points"], temp) * 255 / 100
-    guard = math.ceil(floor_at(caps["guards"][name], temp))
-    quantized = min(255, round(requested / quantum) * quantum)
+    if caps.get("hot"):
+        end = hot_pwm(curve)
+        if temp >= 95:
+            return end, None
+        if "fixed" in caps:
+            requested = interpolate([*caps["fixed"][name], (95, end)], temp)
+        else:
+            requested = interpolate([*curve["points"], (95, curve["hot"])], temp) * 255 / 100
+        guard = 0
+    else:
+        end = 255
+        requested = interpolate(curve["points"], temp) * 255 / 100
+        guard = math.ceil(floor_at(caps["guards"][name], temp))
+    quantized = min(end, round(requested / quantum) * quantum)
     value = max(caps["min_pwm"], quantized, guard)
     reason = None
     if value > quantized:
@@ -135,8 +162,9 @@ def ramp(current, wanted, up, down):
 
 class Policy:
     """One policy per authenticated connection. Times are CLOCK_BOOTTIME ms."""
-    def __init__(self, profile, motion=None):
-        self.caps = fan_capabilities()
+    def __init__(self, profile, motion=None, board="ayn,odin3", ramp=None):
+        self.caps = fan_capabilities(board)
+        self.ramp = ramp
         self.profile = profile
         self.accepted = self.applied = self.profiles = None
         self.epoch = 1
@@ -148,6 +176,9 @@ class Policy:
         self.motion = motion or Motion()
         self.reason = "automatic"
         self.target = self.pwm = None
+
+    def enable_hot(self):
+        self.caps = fan_capabilities(self.caps["board"], hot=True)
 
     def status(self):
         return dict(profile=self.profile, epoch=self.epoch, accepted=self.accepted,
@@ -246,8 +277,13 @@ class Policy:
         mean, peak = temps
         charge = charging_pwm if online is not False else 0
         guards = self.caps["guards"][self.profile]
+        curve = self.profiles[self.profile]
+        hot = self.caps.get("hot")
         if mean is None or online is None:
-            guard = math.ceil(floor_at(guards, max(peak, self.filtered or 0)))
+            temperature = max(peak, self.filtered or 0)
+            guard = math.ceil(floor_at(guards, temperature))
+            if hot and temperature >= 95:
+                guard = max(guard, hot_pwm(curve))
             self.reset(self.profile, "sensor" if mean is None else "power")
             self.target = max(SAFE_PWM, guard, current, charge, self.motion.floor(now))
             return self.target, SAFE_START
@@ -256,9 +292,12 @@ class Policy:
         elif regular:
             self.filtered = self.filtered * smoothing + mean * (1 - smoothing)
         temp = int(self.filtered)
-        guard = math.ceil(floor_at(guards, max(peak, self.filtered)))
+        temperature = max(peak, self.filtered)
+        if hot:
+            guard = hot_pwm(curve) if temperature >= 95 else 0
+        else:
+            guard = math.ceil(floor_at(guards, temperature))
         safety = max(guard, charge)
-        curve = self.profiles[self.profile]
         was_off = (current if self.normal is None else self.normal) == 0
         wanted, limited = evaluate(self.caps, self.profile, curve, temp, was_off)
         if not wanted and peak >= curve["points"][0][0] + (curve["h"] if was_off else 0):
@@ -272,9 +311,9 @@ class Policy:
         # grants at most one step. Extra preview redraws never earn a step.
         if regular or self.last_tick is None:
             elapsed = 3000 if self.last_tick is None else min(3000, now - self.last_tick)
-            up = round((18, 36, 60)[curve["up"]] * elapsed / 3000)
-            down = round((3, 6, 12)[curve["down"]] * elapsed / 3000)
-            self.normal = ramp(self.normal, wanted, up, down)
+            up, down = self.ramp or ((18, 36, 60)[curve["up"]], (3, 6, 12)[curve["down"]])
+            self.normal = ramp(self.normal, wanted, round(up * elapsed / 3000),
+                               round(down * elapsed / 3000))
             self.last_tick = now
         elif not wanted or not self.normal:
             self.normal = wanted
@@ -285,6 +324,11 @@ class Policy:
         required = wanted
         if self.preview:
             draft, name, step = (self.preview[key] for key in ("curve", "profile", "step"))
+            # A hotter draft can raise the live floor, but must not become
+            # the normal ramp history after cancellation or expiry.
+            if hot and guard and name == self.profile:
+                guard = max(guard, hot_pwm(draft))
+                safety = max(guard, charge)
             simulated = 15 + 5 * step if step else temp
             self.target, preview_limit = evaluate(self.caps, name, draft, simulated, self.preview_off)
             self.preview_off = self.target == 0
@@ -314,7 +358,8 @@ class Policy:
                 # the normal ramp kept running on the previous curve.
                 self.normal = max(self.normal, wanted)
                 goal = max(goal, wanted)
-            boost = start_floor(self.preview["curve"] if self.preview else curve)
+            boost = (Start(0, 0) if "fixed" in self.caps else
+                     start_floor(self.preview["curve"] if self.preview else curve))
             if self.caps.get("linked") and boost.pwm > goal:
                 self.reason = "boost"
             self.next_step = None

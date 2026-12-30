@@ -4,6 +4,7 @@ use std::io::BufRead;
 
 fn caps() -> Capabilities {
     let curve = Curve {
+        hot: None,
         points: [(43, 16), (65, 26), (77, 38), (92, 100)],
         stop: false,
         boost: Boost::default(),
@@ -17,6 +18,8 @@ fn caps() -> Capabilities {
         stop: false,
         boost: false,
         linked: false,
+        hot: false,
+        fixed: None,
         min_pwm: 40,
         quantum: 8,
         max_restart: 51,
@@ -31,6 +34,50 @@ fn caps() -> Capabilities {
             performance: guards,
         },
     }
+}
+
+#[test]
+fn fixed_prefix_is_a_board_capability_not_a_draft_field() {
+    let mut c = caps();
+    c.board = "ayaneo,pocketds".into();
+    c.linked = true;
+    c.hot = true;
+    c.min_pwm = 32;
+    let pwm = vec![(44, 32), (53, 48), (84, 153), (90, 204)];
+    c.fixed = Some(Profiles {
+        eco: pwm.clone(),
+        balanced: pwm.clone(),
+        performance: pwm,
+    });
+    for &p in Profile::ALL {
+        c.defaults[p].points = Default::default();
+        c.defaults[p].hot = Some(100);
+        c.defaults[p].h = 0;
+    }
+    assert!(c.valid());
+    let p = Profile::Balanced;
+    let mut curve = c.defaults[p];
+    for hot in 0..=u8::MAX {
+        curve.hot = Some(hot);
+        assert_eq!(c.allows(p, &curve), (80..=100).contains(&hot));
+    }
+    curve.hot = Some(100);
+    curve.stop = true;
+    assert!(!c.allows(p, &curve));
+    curve.stop = false;
+    curve.boost.enabled = false;
+    assert!(!c.allows(p, &curve));
+    curve.boost = Boost::default();
+    curve.points[0] = (30, 20);
+    assert!(!c.allows(p, &curve));
+    c.boost = true;
+    assert!(!c.valid());
+    c.boost = false;
+    c.fixed.as_mut().unwrap()[p][3].0 = 95;
+    assert!(!c.valid());
+    c.fixed.as_mut().unwrap()[p][3].0 = 90;
+    c.board = "ayn,odin3".into();
+    assert!(!c.valid());
 }
 
 #[test]
@@ -125,7 +172,7 @@ fn negotiate_complete_fan_capabilities_or_retry_an_explicit_legacy_rejection_onc
             reader.read_line(&mut line).unwrap();
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&line).unwrap(),
-                json!({"op":"hello","v":1,"boost":true,"linked":true})
+                json!({"op":"hello","v":1,"boost":true,"linked":true,"hot":true})
             );
             if legacy {
                 writeln!(
@@ -141,11 +188,19 @@ fn negotiate_complete_fan_capabilities_or_retry_an_explicit_legacy_rejection_onc
                     json!({"op":"hello","v":1})
                 );
             }
-            let c = caps();
+            let mut c = caps();
+            if !legacy {
+                for &p in Profile::ALL {
+                    c.defaults[p].hot = Some(100);
+                }
+            }
             let mut reply = json!({"ok":true,"v":1,"lease":1,
                 "caps":{"board":c.board,"stop":false,"min_pwm":40,"quantum":8,"max_restart":51,
                 "defaults":c.defaults,"guards":c.guards},
                 "status":{"profile":"balanced","reason":"automatic","epoch":1}});
+            if !legacy {
+                reply["caps"]["hot"] = true.into();
+            }
             if boost {
                 reply["caps"]["boost"] = true.into();
             }

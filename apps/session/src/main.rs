@@ -706,8 +706,8 @@ impl Core {
             core.resume_uninstalls()?;
         }
         core.library();
-        if managed && device_kind == DeviceKind::Odin3 {
-            core.start_fan();
+        if managed && matches!(device_kind, DeviceKind::Odin3 | DeviceKind::PocketDs) {
+            core.start_fan(device_kind == DeviceKind::PocketDs);
         }
         core.go("home")?;
         Ok(core)

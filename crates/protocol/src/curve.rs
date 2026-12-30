@@ -70,6 +70,9 @@ pub struct Curve {
     pub points: Vec<(i32, i32)>,
     /// Per-point horizontal bounds, in axis units.
     pub limits: Vec<(i32, i32)>,
+    /// Empty uses the full Y axis. Equal endpoints lock one coordinate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub y_limits: Vec<(i32, i32)>,
     pub minimum: i32,
     pub gap: i32,
     pub monotone: bool,
@@ -84,12 +87,33 @@ pub struct Curve {
 }
 
 impl Curve {
+    fn vertical(&self, index: usize) -> (i32, i32) {
+        self.y_limits
+            .get(index)
+            .copied()
+            .unwrap_or((self.y.min, self.y.max))
+    }
+
+    pub fn editable_axes(&self, index: usize) -> [bool; 2] {
+        let Some(&(left, right)) = self.limits.get(index) else {
+            return [false; 2];
+        };
+        let (low, high) = self.vertical(index);
+        [left < right, low < high]
+    }
+
+    pub fn editable(&self, index: usize) -> bool {
+        self.editable_axes(index).contains(&true)
+    }
+
     pub fn valid(&self) -> bool {
         self.x.valid()
             && self.y.valid()
             && self.y.tick(self.minimum)
-            && (2..=8).contains(&self.points.len())
+            && (2..=16).contains(&self.points.len())
             && self.points.len() == self.limits.len()
+            && (self.y_limits.is_empty() || self.y_limits.len() == self.points.len())
+            && (1..=8).contains(&(0..self.points.len()).filter(|&i| self.editable(i)).count())
             && (1..=self.x.max - self.x.min).contains(&self.gap)
             && self.lower_bound.len() <= 128
             && self
@@ -104,10 +128,15 @@ impl Curve {
                 .points
                 .iter()
                 .zip(&self.limits)
-                .all(|(&(x, y), &(lo, hi))| {
+                .enumerate()
+                .all(|(i, (&(x, y), &(lo, hi)))| {
+                    let (low, high) = self.vertical(i);
                     self.x.tick(lo)
                         && self.x.tick(hi)
                         && (lo..=hi).contains(&x)
+                        && self.y.tick(low)
+                        && self.y.tick(high)
+                        && (low..=high).contains(&y)
                         && self.x.tick(x)
                         && self.y.tick(y)
                         && (self.linked || y >= self.floor(x))
@@ -138,10 +167,11 @@ impl Curve {
     /// Fit the selected point. Reserve enough ticks for all displaced
     /// neighbours, including those with a narrower individual range.
     pub fn fit(&self, index: usize, x: i32, y: i32, lock_y: bool) -> Option<(i32, i32)> {
-        if !self.valid() {
+        if !self.valid() || !self.editable(index) {
             return None;
         }
         let &(mut lo, mut hi) = self.limits.get(index)?;
+        let (mut ymin, mut ymax) = self.vertical(index);
         if index == 0 {
             hi = hi.min(self.x.max - self.band);
         }
@@ -150,19 +180,24 @@ impl Curve {
             for (i, &(left, right)) in self.limits.iter().enumerate() {
                 if i < index {
                     lo = lo.max(left + (index - i) as i32 * stride);
+                    if self.monotone {
+                        ymin = ymin.max(self.vertical(i).0);
+                    }
                 } else if i > index {
                     hi = hi.min(right - (i - index) as i32 * stride);
+                    if self.monotone {
+                        ymax = ymax.min(self.vertical(i).1);
+                    }
                 }
             }
             let y = if lock_y {
                 self.points[index].1
             } else {
-                self.y.snap_down(y.clamp(self.y.min, self.y.max))
+                self.y.snap_down(y.clamp(ymin, ymax))
             };
             return Some((self.x.snap_down(x.clamp(lo, hi)), y));
         }
-        let mut ymin = self.minimum;
-        let mut ymax = self.y.max;
+        ymin = ymin.max(self.minimum);
         if let Some(&(a, b)) = index.checked_sub(1).and_then(|i| self.points.get(i)) {
             lo = lo.max(a + self.gap);
             if self.monotone {
@@ -360,6 +395,7 @@ mod tests {
             x: axis.clone(),
             y: axis,
             points: vec![(10, 14), (50, 44), (88, 78)],
+            y_limits: vec![],
             limits: vec![(0, 100); 3],
             minimum: 4,
             gap: 5,
@@ -436,6 +472,64 @@ mod tests {
         assert_eq!(c.fit(0, 100, 10, false), Some((47, 10)));
         assert!(c.edited("0,48,10").is_none());
         assert_eq!(c.fit(1, 100, 0, true), Some((98, 25)));
+    }
+
+    #[test]
+    fn bounded_endpoint_moves_only_vertically_and_constrains_linked_neighbours() {
+        let mut c = example();
+        c.linked = true;
+        c.x.step = 1;
+        c.y.step = 1;
+        c.gap = 1;
+        c.points = vec![(30, 0), (45, 50), (65, 85), (90, 98), (95, 99)];
+        c.limits = vec![(20, 94); 5];
+        c.limits[4] = (95, 95);
+        c.y_limits = vec![(0, 100); 5];
+        c.y_limits[4] = (80, 100);
+        assert!(c.valid());
+        assert_eq!(c.editable_axes(4), [false, true]);
+        assert_eq!(c.fit(4, 10, 0, false), Some((95, 80)));
+        assert_eq!(c.fit(0, 100, 100, false), Some((91, 100)));
+        assert_eq!(
+            c.edited("4,95,80").unwrap(),
+            [(30, 0), (45, 50), (65, 80), (90, 80), (95, 80)]
+        );
+        assert_eq!(
+            c.edited("0,91,100").unwrap(),
+            [(91, 100), (92, 100), (93, 100), (94, 100), (95, 100)]
+        );
+        for command in ["4,94,80", "4,96,80", "4,95,79", "4,95,101", "3,95,90"] {
+            assert!(c.edited(command).is_none());
+        }
+        c.y_limits[1] = (50, 50);
+        c.y_limits[3] = (90, 98);
+        assert_eq!(c.fit(0, 20, 70, false), Some((20, 50)));
+        assert_eq!(c.fit(4, 95, 80, false), Some((95, 90)));
+        c.y_limits[4] = (80, 98);
+        assert!(!c.valid());
+        c.y_limits.pop();
+        assert!(!c.valid());
+    }
+
+    #[test]
+    fn static_curve_segments_cannot_be_authorized_as_edit_targets() {
+        let mut c = example();
+        c.x.step = 1;
+        c.y.step = 1;
+        c.linked = true;
+        c.points = (1..=9).map(|n| (10 * n, 8 * n)).collect();
+        c.limits = c.points.iter().map(|&(x, _)| (x, x)).collect();
+        c.y_limits = c.points.iter().map(|&(_, y)| (y, y)).collect();
+        assert!(!c.valid());
+        c.points.push((95, 100));
+        c.limits.push((95, 95));
+        c.y_limits.push((80, 100));
+        assert!(c.valid());
+        assert!(c.edited("0,10,8").is_none());
+        assert!(c.edited("8,90,72").is_none());
+        let changed = c.edited("9,95,80").unwrap();
+        assert_eq!(&changed[..9], &c.points[..9]);
+        assert_eq!(changed[9], (95, 80));
     }
 
     #[test]

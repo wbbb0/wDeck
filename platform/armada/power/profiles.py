@@ -55,18 +55,32 @@ def cpu_limits(board):
     return {name: caps.copy() for name, (caps, *_) in _PROFILES[board].items()}
 
 
-def fan_capabilities():
-    """Only the Odin adapter publishes editable data. Keep the stock overlay intact."""
-    board = "ayn,odin3"
-    defaults, guards = {}, {}
+def fan_capabilities(board="ayn,odin3", hot=False):
+    """Build negotiated defaults separately from the vendor fallback profiles."""
+    caps = dict(board=board, stop=board == "ayn,odin3", min_pwm=_FAN_MIN_PWM[board],
+                quantum=8, max_restart=51, defaults={}, guards={})
+    if hot:
+        caps.update(hot=True, linked=True, boost=caps["stop"])
+    if board == "ayaneo,pocketds":
+        caps["fixed"] = {}
+        for name, (_, _, idle, curve) in _PROFILES[board].items():
+            points = [list(map(int, pair.split(":"))) for pair in curve.split(",")]
+            # The original high segment still protects the fault/recovery path.
+            caps["guards"][name] = points[-4:]
+            caps["fixed"][name] = [[idle, caps["min_pwm"]]] + points[:-1]
+            caps["defaults"][name] = dict(hot=100, stop=False, h=0, up=1, down=1)
+        return caps
+
     for name, (second, third, last) in {
             "eco": ([65, 23], [80, 41], 92),
             "balanced": ([65, 26], [77, 38], 92),
             "performance": ([62, 29], [78, 45], 88),
     }.items():
         first = _PROFILES[board][name][2]
-        defaults[name] = dict(points=[[first, 16], second, third, [last, 100]],
-                              stop=True, h=3, up=1, down=1)
-        guards[name] = [list(map(int, pair.split(":"))) for pair in _ODIN_GUARDS[name].split(",")]
-    return dict(board=board, stop=True, min_pwm=_FAN_MIN_PWM[board], quantum=8,
-                max_restart=51, defaults=defaults, guards=guards)
+        end = [last - 2, 80] if hot else [last, 100]
+        curve = dict(points=[[first, 16], second, third, end], stop=True, h=3, up=1, down=1)
+        if hot:
+            curve["hot"] = 100
+        caps["defaults"][name] = curve
+        caps["guards"][name] = [list(map(int, pair.split(":"))) for pair in _ODIN_GUARDS[name].split(",")]
+    return caps

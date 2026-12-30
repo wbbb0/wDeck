@@ -160,7 +160,7 @@ fn validate_change(original: &Record, change: &Change, directory_install: bool) 
     } else {
         ensure!(
             directory_install || change.relative()? == previous_entry,
-            "此游戏按单文件登记，或缺少目录登记证明，不能改选其他文件"
+            "缺少安装目录证明，不能改选其他文件"
         );
     }
     Ok(())
@@ -739,7 +739,7 @@ impl Core {
         let id = Uuid::new_v4();
         let stage = match self.repair_scope(&record, kind == Kind::Entry) {
             Ok(scope) if kind == Kind::Entry && !scope.directory_install => {
-                Stage::Error("此游戏按单文件登记，或缺少目录登记证明，不能改选其他文件".into())
+                Stage::Error("缺少安装目录证明，不能改选其他文件".into())
             }
             Ok(_) => Stage::Choose,
             Err(error) => Stage::Error(error.to_string()),

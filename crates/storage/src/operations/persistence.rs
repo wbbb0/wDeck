@@ -1,6 +1,6 @@
 use super::*;
 use crate::jobs::{load, set_published, set_state};
-use crate::{lexical_overlap, problem, ImportMode, JobState, Result};
+use crate::{lexical_overlap, problem, JobState, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 pub(crate) fn install_schema(db: &Connection) -> Result<()> {
@@ -138,10 +138,7 @@ pub fn finish_operation(
                 "job changed before operation completion",
             ));
         }
-    } else if report.outcome != OperationOutcome::Restored
-        && !(intent.plan.mode == ImportMode::Reference
-            && report.outcome == OperationOutcome::Unchanged)
-    {
+    } else if report.outcome != OperationOutcome::Restored {
         return Ok(OperationOutcome::Review);
     }
     match &report.outcome {

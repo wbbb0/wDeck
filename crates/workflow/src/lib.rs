@@ -192,12 +192,9 @@ impl Workflow {
                 }
             }
             task.restore_metadata();
-            if task.is_draft() && task.mode == ImportMode::Move {
-                task.mode = ImportMode::Reference;
-                task.message = "重启后请重新选择文件处理方式。".into();
-            }
-            if task.is_draft() && task.source.is_none() {
-                task.root = root.clone();
+            if task.is_draft() && task.mode == Some(ImportMode::Move) {
+                task.reset_source_mode();
+                task.message = "重启后已取消移动选择，请核对处理方式。".into();
             }
             if matches!(
                 task.step,
@@ -367,7 +364,7 @@ impl Workflow {
         for task in self.tasks.values_mut() {
             if task.submitted()
                 && task.step == Step::Publishing
-                && (task.mode == ImportMode::Move || task.replacement.is_some())
+                && (task.mode == Some(ImportMode::Move) || task.replacement.is_some())
             {
                 task.require_review(Issue::Review);
             }
@@ -427,6 +424,10 @@ impl Workflow {
             self.previews.invalidate_all();
             self.invalidate_protection();
             for task in self.tasks.values_mut() {
+                if task.is_draft() && task.mode == Some(ImportMode::Move) {
+                    task.reset_source_mode();
+                    task.message = "移动范围已变化，请核对处理方式。".into();
+                }
                 task.preview_plan = None;
                 task.plan_check = None;
                 task.bump();
@@ -460,8 +461,7 @@ impl Workflow {
         &self.root
     }
 
-    /// Set the default library for future imports without moving a selected
-    /// source or a submitted job.
+    /// A new default applies only to tasks created after this change.
     pub fn set_root(&mut self, root: PathBuf) -> Result<()> {
         self.save_root(root, |_| Ok(()))
     }
@@ -477,14 +477,6 @@ impl Workflow {
             "library root must be an absolute directory path"
         );
         persist(&root)?;
-        for draft in self
-            .tasks
-            .values_mut()
-            .filter(|task| task.is_draft() && task.source.is_none())
-        {
-            draft.root = root.clone();
-            draft.bump();
-        }
         self.root = root;
         Ok(())
     }
@@ -852,6 +844,9 @@ impl Workflow {
             }
             "plan-check" => self.preview_plan(key),
             "reopen-plan" => self.reopen_plan(db, key),
+            "retry" | "retry-create" if self.tasks[key].needs_move_check() => {
+                self.reopen_plan(db, key)
+            }
             "retry" => self.retry(db, key, None),
             "retry-create" => self.queue_creation(key),
             "inspect-pe" if self.local_backend.is_none() && self.tasks[key].existing.is_some() => {
@@ -914,7 +909,7 @@ impl Workflow {
             }
             "review-trash" => self.transition(db, key, Step::TrashConfirm),
             "trash" => self.trash(db, key),
-            "confirm" if self.tasks[key].mode == ImportMode::Move => {
+            "confirm" if self.tasks[key].mode == Some(ImportMode::Move) => {
                 self.transition(db, key, Step::MoveConfirm)
             }
             "confirm" | "confirm-move" if self.tasks[key].new_import() => self
@@ -1110,7 +1105,7 @@ impl Workflow {
             return Ok(vec![]);
         }
         if task.step == Step::Review {
-            if task.mode != ImportMode::Move && !task.submitted() {
+            if task.mode != Some(ImportMode::Move) && !task.submitted() {
                 self.parked.insert(key.into());
             }
             return Ok(vec![Outcome::Dismiss(key.into())]);
@@ -1262,7 +1257,7 @@ impl Workflow {
                         .is_some_and(|job| job.generation == generation)
             }) {
                 if let Some(preview) = preview {
-                    if t.mode == ImportMode::Copy {
+                    if t.mode == Some(ImportMode::Copy) {
                         t.add_early_entries(
                             [preview.candidate.clone()],
                             discovery::MAX_CANDIDATES + storage::ENTRY_PREVIEW_LIMIT + 1,
@@ -1468,7 +1463,7 @@ impl Workflow {
                     && match &completion {
                         Completion::Replacement(_) => true,
                         Completion::Publication(_) => {
-                            task.mode == ImportMode::Move || task.replacement.is_some()
+                            task.mode == Some(ImportMode::Move) || task.replacement.is_some()
                         }
                         _ => false,
                     }
@@ -1585,6 +1580,10 @@ impl Workflow {
         ensure!(self.is_draft(key), "only a draft can start an import");
         let mut task = self.tasks[key].clone();
         let plan = initial_plan(&task)?;
+        ensure!(
+            task.can_select_mode(plan.mode, &self.move_roots),
+            "请核对当前来源和可用的处理方式"
+        );
         self.check_reservation(key, &plan)?;
         task.step = Step::Creating;
         task.plan_check = None;
@@ -1621,8 +1620,7 @@ impl Workflow {
         draft.remote = old.remote.clone();
         draft.remote_summary = old.remote_summary.clone();
         draft.source_directory = old.source_directory;
-        draft.mode = old.mode;
-        draft.mode_explicit = true;
+        draft.reset_source_mode();
         if old.submitted() || old.retained_metadata.is_some() {
             return self.reopen_confirmed(db, key, draft);
         }
@@ -1755,17 +1753,7 @@ impl Workflow {
             self.check_reservation(key, plan)?;
             let tx = db.unchecked_transaction()?;
             let job = storage::create_prepared_idempotent(&tx, task.id, prepared)?;
-            if let Some(library) = task
-                .relocation
-                .as_ref()
-                .and_then(|game| game.managed.as_ref())
-            {
-                ensure!(
-                    job.target_root.as_ref() == Some(&library.origin)
-                        && job.plan.library_root.as_ref() == Some(&library.root),
-                    "原游戏库目录已变化"
-                );
-            }
+            task.check_job(&job)?;
             let mut next = task.clone();
             next.prepared = Some(std::sync::Arc::new(job.clone()));
             next.step = Step::Preparing;
@@ -1810,7 +1798,7 @@ impl Workflow {
             let tx = db.unchecked_transaction()?;
             let job = storage::load(&tx, next.id)?.ok_or_else(|| anyhow!("missing storage job"))?;
             let job = bind_selected_source_kind(&tx, &next, job)?;
-            ensure!(job.source_kind.is_some(), RESELECT_SOURCE);
+            next.check_job(&job)?;
             let work = match job.state {
                 JobState::Ready => {
                     advance_prepared(&mut next, &job)?;
@@ -1928,7 +1916,7 @@ impl Workflow {
                 self.transition(db, key, Step::MoveConfirm)
             };
         }
-        if task.mode == ImportMode::Move {
+        if task.mode == Some(ImportMode::Move) {
             ensure!(
                 task.step == Step::MoveConfirm,
                 "move requires a fresh second confirmation"
@@ -1958,7 +1946,7 @@ impl Workflow {
         let job = bind_selected_source_kind(&tx, task, job)?;
         ensure!(job.state == JobState::Ready, "files are not ready");
         ensure!(job.source_kind.is_some(), RESELECT_SOURCE);
-        ensure!(job.plan.mode == task.mode, "file handling mode changed");
+        task.check_job(&job)?;
         let relative = task
             .entry
             .as_ref()
@@ -1981,31 +1969,19 @@ impl Workflow {
         } else if task.new_import() {
             task.check_entry(job.prepared.as_ref().unwrap())?;
         }
-        let job = if job.plan.mode != ImportMode::Reference {
-            let destination = pages::destination(task)?;
-            if let Some(library) = task.relocation.as_ref().and_then(|g| g.managed.as_ref()) {
-                ensure!(
-                    job.target_root.as_ref() == Some(&library.origin)
-                        && job.plan.library_root.as_ref() == Some(&library.root)
-                        && job.plan.destination.as_ref() == Some(&destination),
-                    "已确认的安装位置发生变化"
-                );
+        let destination = pages::destination(task)?;
+        let mut plan = job.plan.clone();
+        plan.destination = Some(destination.clone());
+        if let Err(error) = self.check_reservation(key, &plan) {
+            if !task.can_number_folder() {
+                return Err(error);
             }
-            let mut plan = job.plan.clone();
-            plan.destination = Some(destination.clone());
-            if let Err(error) = self.check_reservation(key, &plan) {
-                if !task.can_number_folder() {
-                    return Err(error);
-                }
-                // A reservation is not a successful claim. Keep the stored plan
-                // unchanged and check the requested leaf on the storage lane.
-                drop(tx);
-                return self.check_folder_conflict(db, key, job);
-            }
-            storage::set_destination(&tx, task.id, &destination)?
-        } else {
-            job
-        };
+            // A reservation is not a successful claim. Keep the stored plan
+            // unchanged and check the requested leaf on the storage lane.
+            drop(tx);
+            return self.check_folder_conflict(db, key, job);
+        }
+        let job = storage::set_destination(&tx, task.id, &destination)?;
         let mut next = task.clone();
         next.prepared = Some(std::sync::Arc::new(job.clone()));
         next.clear_issue();
@@ -2031,6 +2007,11 @@ impl Workflow {
                 return Ok(());
             }
         };
+        if task.source_directory.is_none() {
+            task.source_directory = job
+                .source_kind
+                .map(|kind| kind == storage::SourceKind::Directory);
+        }
         task.prepared = Some(std::sync::Arc::new(job.clone()));
         task.issue = job.issue;
         task.recovering = task.submitted()
@@ -2040,7 +2021,7 @@ impl Workflow {
             );
         match job.state {
             JobState::Pending | JobState::Waiting | JobState::Ready
-                if job.source_kind.is_none() =>
+                if task.check_job(&job).is_err() =>
             {
                 task.step = Step::Preparing;
                 task.issue = Some(Issue::SourceChanged);
@@ -2312,11 +2293,6 @@ impl Workflow {
             }
             if let Some(source) = task.source.as_ref().filter(|_| task.remote.is_none()) {
                 paths.push(source.clone());
-                if reference_file(task) {
-                    if let Some(parent) = source.parent() {
-                        paths.push(parent.into());
-                    }
-                }
             }
             if task.step == Step::Creating {
                 if let Some(path) = initial_plan(task)
@@ -2346,17 +2322,13 @@ impl Workflow {
         } else {
             vec![plan.source.clone()]
         };
-        if plan.mode == ImportMode::Reference && self.tasks.get(key).is_some_and(reference_file) {
-            paths.push(plan.source.parent().unwrap().into());
-        }
         if let Some(path) = destination_for_plan(plan) {
             paths.push(path);
         }
         let occupied = self.destination_reserved(key, plan)
-            || plan
-                .library_root
-                .as_ref()
-                .is_some_and(|library| protected.iter().any(|other| library.starts_with(other)))
+            || protected
+                .iter()
+                .any(|other| plan.library_root.starts_with(other))
             || paths.iter().any(|path| {
                 protected
                     .iter()
@@ -2368,7 +2340,7 @@ impl Workflow {
                 let used = self.tasks.iter().any(|(other_key, task)| {
                     other_key != key
                         && !task.is_draft()
-                        && task.mode == ImportMode::ExtractRar
+                        && task.mode == Some(ImportMode::ExtractRar)
                         && task.step != Step::Done
                         && task
                             .source
@@ -2391,18 +2363,28 @@ impl Workflow {
         value: &str,
     ) -> Result<Vec<Outcome>> {
         let mut action = None;
+        if field == "mode" {
+            let task = &self.tasks[key];
+            let Some(mode) = task
+                .source_modes(task.move_available(&self.move_roots))
+                .iter()
+                .copied()
+                .find(|mode| mode_value(*mode) == value)
+                .filter(|mode| {
+                    task.is_draft()
+                        && task.remote.is_none()
+                        && task.can_select_mode(*mode, &self.move_roots)
+                })
+            else {
+                return Ok(Vec::new());
+            };
+            let task = self.task(key)?;
+            task.mode = Some(mode);
+            task.message.clear();
+            return self.changed(db, key);
+        }
         let task = self.task(key)?;
         match field {
-            "mode" if task.remote.is_none() => {
-                task.mode = match value {
-                    "0" => ImportMode::Reference,
-                    "1" => ImportMode::Copy,
-                    "2" => ImportMode::ExtractRar,
-                    "3" => ImportMode::Move,
-                    _ => return Ok(Vec::new()),
-                };
-                task.mode_explicit = true;
-            }
             "remember" => task.remember_password = value == "true",
             "name" => {
                 task.name = value.into();
@@ -3069,7 +3051,7 @@ impl Workflow {
                         }
                         let body = next
                             .issue
-                            .map_or(pages::prepared_status(next.mode), |issue| {
+                            .map_or(pages::prepared_status(job.plan.mode), |issue| {
                                 pages::task_issue(&next, issue)
                             });
                         let failed = next.issue.is_some();
@@ -3381,7 +3363,7 @@ impl Workflow {
 }
 
 fn apply_step(task: &mut Task, step: Step) {
-    if step == Step::Cancelling && task.mode == ImportMode::ExtractRar {
+    if step == Step::Cancelling && task.mode == Some(ImportMode::ExtractRar) {
         task.clear_copied_entries();
     }
     task.step = step;
@@ -3414,23 +3396,98 @@ fn index_of(field: &str, prefix: &str) -> Option<usize> {
 }
 
 fn destination_for_plan(plan: &ImportPlan) -> Option<PathBuf> {
-    Some(plan.library_root.as_ref()?.join(plan.destination.as_ref()?))
+    Some(plan.library_root.join(plan.destination.as_ref()?))
 }
 
 const RESELECT_SOURCE: &str = "请重新选择来源，确认是单个文件还是整个目录";
 
+fn mode_value(mode: ImportMode) -> &'static str {
+    match mode {
+        ImportMode::Copy => "1",
+        ImportMode::ExtractRar => "2",
+        ImportMode::Move => "3",
+    }
+}
+
+impl Task {
+    fn move_in_scope(&self, roots: &storage::MoveRoots) -> bool {
+        self.remote.is_none()
+            && (self.existing.is_some()
+                || selected_source_kind(self) == Some(storage::SourceKind::Directory))
+            && self
+                .source
+                .as_deref()
+                .is_some_and(|source| roots.allows(source))
+            && roots.allows_library(&self.root)
+    }
+
+    fn move_available(&self, roots: &storage::MoveRoots) -> bool {
+        self.move_in_scope(roots)
+            && (!self.is_draft()
+                || self
+                    .preview_plan
+                    .is_some_and(|plan| plan.blocked(ImportMode::Move).is_none()))
+    }
+
+    // The preview binds a live directory. After restart only a prepared job
+    // has a durable source identity that can be verified again.
+    fn needs_move_check(&self) -> bool {
+        self.new_import()
+            && self.mode == Some(ImportMode::Move)
+            && self.preview_plan.is_none()
+            && self
+                .prepared
+                .as_ref()
+                .is_none_or(|job| job.prepared.is_none())
+    }
+
+    fn source_modes(&self, move_available: bool) -> &'static [ImportMode] {
+        let Some(source) = &self.source else {
+            return &[];
+        };
+        match selected_source_kind(self) {
+            Some(storage::SourceKind::Directory) if move_available && self.remote.is_none() => {
+                &[ImportMode::Copy, ImportMode::Move]
+            }
+            Some(storage::SourceKind::File) if storage::source_volume_group(source).is_some() => {
+                &[ImportMode::ExtractRar]
+            }
+            Some(_) => &[ImportMode::Copy],
+            None => &[],
+        }
+    }
+
+    fn reset_source_mode(&mut self) {
+        self.mode = self.source_modes(false).first().copied();
+    }
+
+    fn can_select_mode(&self, mode: ImportMode, roots: &storage::MoveRoots) -> bool {
+        self.plan_check.is_none()
+            && self
+                .source_modes(self.move_available(roots))
+                .contains(&mode)
+            && self
+                .preview_plan
+                .is_none_or(|preview| preview.blocked(mode).is_none())
+    }
+}
+
 fn initial_plan(task: &Task) -> Result<ImportPlan> {
-    ensure!(selected_source_kind(task).is_some(), RESELECT_SOURCE);
+    let mode = task.mode.ok_or_else(|| anyhow!(RESELECT_SOURCE))?;
     ensure!(
-        !task.single_package() || task.mode == ImportMode::Copy,
-        "单个游戏包需要复制到独立游戏目录，原地登记请选择已分好的目录"
+        task.source_modes(true).contains(&mode) && task.existing.is_none(),
+        RESELECT_SOURCE
+    );
+    ensure!(
+        task.root.is_absolute() && task.root.file_name().is_some(),
+        "请重新选择游戏库"
     );
     Ok(ImportPlan {
         source: if let Some(source) = &task.remote {
             storage::download::input_path(
                 &task.root,
                 task.id,
-                task.mode,
+                mode,
                 source.directory,
                 source
                     .location
@@ -3443,7 +3500,7 @@ fn initial_plan(task: &Task) -> Result<ImportPlan> {
                 .clone()
                 .ok_or_else(|| anyhow!("select a source"))?
         },
-        library_root: (task.mode != ImportMode::Reference).then(|| task.root.clone()),
+        library_root: task.root.clone(),
         destination: if task
             .relocation
             .as_ref()
@@ -3453,14 +3510,14 @@ fn initial_plan(task: &Task) -> Result<ImportPlan> {
         } else {
             None
         },
-        mode: task.mode,
+        mode,
     })
 }
 
 fn selected_source_kind(task: &Task) -> Option<storage::SourceKind> {
     task.source_directory.map(source_kind).or_else(|| {
         let game = task.relocation.as_ref()?;
-        (task.mode == ImportMode::Move
+        (task.mode == Some(ImportMode::Move)
             && game.origin.is_some()
             && task.source.as_ref() == Some(&game.root))
         .then_some(storage::SourceKind::Directory)
@@ -3507,11 +3564,19 @@ fn advance_prepared(task: &mut Task, job: &Job) -> Result<()> {
 }
 
 fn advance_entry(task: &mut Task, prepared: &storage::Prepared) -> Result<(), Issue> {
+    if task.needs_move_check()
+        || task.mode == Some(ImportMode::Move)
+            && task
+                .preview_plan
+                .is_some_and(|plan| !plan.matches_move(prepared))
+    {
+        return Err(Issue::SourceChanged);
+    }
     if task.submitted() || task.editor.frozen {
         task.step = Step::Preparing;
         return Ok(());
     }
-    if task.mode == ImportMode::ExtractRar
+    if task.mode == Some(ImportMode::ExtractRar)
         && task
             .copied_entry()
             .is_some_and(|entry| !entry.matches_archive(prepared))
@@ -3555,15 +3620,9 @@ fn advance_entry(task: &mut Task, prepared: &storage::Prepared) -> Result<(), Is
     Ok(())
 }
 
-fn reference_file(task: &Task) -> bool {
-    task.mode == ImportMode::Reference
-        && task
-            .prepared
-            .as_ref()
-            .and_then(|job| job.prepared.as_ref())
-            .map_or(task.source_directory != Some(true), |prepared| {
-                !prepared.source_is_directory()
-            })
+fn valid_entry_hint(path: &Path) -> bool {
+    storage::portable_path_key(path, usize::from(PickedPath::MAX_SCOPE)).is_ok()
+        && storage::EntryKind::from_name(path) == Some(storage::EntryKind::WindowsExe)
 }
 
 fn choose_source(
@@ -3578,20 +3637,14 @@ fn choose_source(
     task.download_status = None;
     task.sample_prompt = false;
     task.network_error = None;
-    if task.remote.take().is_some() {
-        task.mode = ImportMode::Reference;
-        task.mode_explicit = false;
-    }
+    task.remote = None;
     if task.source.as_deref() != Some(path.as_path()) || task.source_directory != Some(directory) {
         task.entry = None;
         task.reset_probe();
         task.runner = Runner::default();
     }
     let hinted = if directory {
-        entry_hint.filter(|p| {
-            storage::portable_path_key(p, storage::Limits::default().depth).is_ok()
-                && storage::EntryKind::from_name(p) == Some(storage::EntryKind::WindowsExe)
-        })
+        entry_hint.filter(|p| valid_entry_hint(p))
     } else {
         path.file_name().map(PathBuf::from)
     };
@@ -3605,16 +3658,6 @@ fn choose_source(
     task.clear_lookup();
     task.reset_artwork_candidates();
     task.pe = None;
-    if !directory && storage::EntryKind::from_name(&path) == Some(storage::EntryKind::Nup) {
-        task.mode = ImportMode::Copy;
-        task.mode_explicit = false;
-    } else if !task.mode_explicit && !matches!(task.mode, ImportMode::Copy | ImportMode::Move) {
-        task.mode = if !directory && storage::source_volume_group(&path).is_some() {
-            ImportMode::ExtractRar
-        } else {
-            ImportMode::Reference
-        };
-    }
     let previous = task
         .source
         .as_deref()
@@ -3630,6 +3673,7 @@ fn choose_source(
     }
     task.source_directory = Some(directory);
     task.source = Some(path);
+    task.reset_source_mode();
     task.message.clear();
     task.preview_plan = None;
     task.plan_check = None;
@@ -3714,7 +3758,7 @@ fn save(db: &Connection, key: &str, task: &Task) -> Result<()> {
         copy = serde_json::to_value(task)?;
         copy["details"] = serde_json::json!({});
         copy["native_id"] = serde_json::Value::Null;
-        if task.step == Step::Preparing && task.mode == ImportMode::ExtractRar {
+        if task.step == Step::Preparing && task.mode == Some(ImportMode::ExtractRar) {
             // A fresh extraction after restart has no proof for this selection.
             copy["entry"] = serde_json::Value::Null;
             copy["runner"] = serde_json::to_value(Runner::default())?;
@@ -3804,7 +3848,7 @@ mod protection_tests {
         let mut wizard = Workflow::open(&db, temp.path().into(), temp.path().join("art"))?;
         let mut task = Task::new(temp.path().into());
         task.step = Step::Publishing;
-        task.mode = ImportMode::Copy;
+        task.mode = Some(ImportMode::Copy);
         let key = task_key(task.id);
         wizard.tasks.insert(key.clone(), task);
         let token = Cancellation::default();
@@ -3870,11 +3914,11 @@ mod protection_tests {
         let mut task = Task::new(library.into());
         task.source = Some(source.into());
         task.source_directory = Some(source.is_dir());
-        task.mode = ImportMode::Copy;
+        task.mode = Some(ImportMode::Copy);
         task.step = Step::Preparing;
         let plan = ImportPlan {
             source: source.into(),
-            library_root: Some(library.into()),
+            library_root: library.into(),
             destination: None,
             mode: ImportMode::Copy,
         };
@@ -4035,8 +4079,8 @@ mod protection_tests {
             &Cancellation::default(),
         )?;
         storage::record_prepared(&db, job.id, &prepared)?;
-        storage::set_destination(&db, job.id, Path::new("staged-game"))?;
-        let destination = root.join("staged-game");
+        storage::set_destination(&db, job.id, Path::new("OTHER/staged-game"))?;
+        let destination = root.join("OTHER/staged-game");
         assert!(storage::publish(&db, job.id, |_, _| Err(anyhow!(
             "simulate loss before registration"
         )))

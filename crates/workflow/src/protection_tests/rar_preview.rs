@@ -59,7 +59,7 @@ fn rar_preview_survives_only_its_own_successful_attempt() -> Result<()> {
         let mut t = Task::new(lib.clone());
         t.source = Some(source.clone());
         t.source_directory = Some(false);
-        t.mode = ImportMode::ExtractRar;
+        t.mode = Some(ImportMode::ExtractRar);
         t.step = Step::Preparing;
         let key = task_key(t.id);
         let job = storage::create_idempotent(
@@ -67,9 +67,9 @@ fn rar_preview_survives_only_its_own_successful_attempt() -> Result<()> {
             t.id,
             &ImportPlan {
                 source: source.clone(),
-                library_root: Some(lib),
+                library_root: lib,
                 destination: None,
-                mode: t.mode,
+                mode: ImportMode::ExtractRar,
             },
         )?;
         let generation = job.generation;

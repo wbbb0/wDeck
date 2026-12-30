@@ -279,14 +279,10 @@ pub(super) fn preview(page: &mut Page, t: &Task) {
             page.path("target", "分类变更后移至", &target);
             page.push(action("revert-location", "撤销分类变更"));
         }
-    } else if t.mode != ImportMode::Reference {
-        if let Ok(path) = pages::destination(t) {
-            page.path("target", "安装位置", &t.root.join(path));
-        } else {
-            page.error = "请填写能用作目录名的游戏名称".into();
-        }
-    } else if let Some(source) = &t.source {
-        page.path("current", "原地登记", source);
+    } else if let Ok(path) = pages::destination(t) {
+        page.path("target", "安装位置", &t.root.join(path));
+    } else {
+        page.error = "请填写能用作目录名的游戏名称".into();
     }
     if let Some(entry) = t
         .entry

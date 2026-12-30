@@ -246,6 +246,7 @@ pub enum NetworkCommand {
         serial: u64,
         snapshot: u64,
         source: RemoteSource,
+        scope: u8,
     },
     Add {
         browser: u64,

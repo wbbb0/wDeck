@@ -496,7 +496,7 @@ pub(super) fn register_workflow(
     }
     let id = install.id.to_string();
     let registered = get(tx, &id)?;
-    let fresh = registered.is_none() && install.managed_location();
+    let fresh = registered.is_none();
     let mut record = if let Some(mut r) = registered {
         if let Some(previous) = previous.filter(|_| r.steam.is_none()) {
             ensure!(
@@ -595,8 +595,8 @@ pub(super) fn register_workflow(
         r
     } else {
         ensure!(
-            install.runner != Runner::Steam && previous.is_none(),
-            "missing original record or synthetic Steam installation"
+            previous.is_none() && install.managed_location() && install.position_version == 0,
+            "新增游戏必须由游戏库按分类目录发布"
         );
         let mut newest = 0;
         for other in list(tx)? {
@@ -605,7 +605,7 @@ pub(super) fn register_workflow(
             ensure!(
                 !install.root.starts_with(old)
                     && !old.starts_with(&install.root)
-                    && (install.origin.is_none() || install.origin != other.install.origin),
+                    && install.origin != other.install.origin,
                 "game tree already registered"
             );
         }
@@ -891,30 +891,69 @@ mod tests {
         assert!(trial.verify_selection(true).is_err());
         Ok(())
     }
-    fn record() -> Installation {
+    fn record(library: &Path) -> Installation {
+        let root = library.join("OTHER/ゲーム");
+        fs::create_dir_all(&root).unwrap();
         Installation {
             native_id: None,
-            origin: None,
+            origin: Some(wdeck_storage::RootIdentity::capture(&root).unwrap()),
             id: Uuid::new_v4(),
             name: "日本語".into(),
             developer: "テスト".into(),
             runner: Runner::Proton,
             art: Artwork::default(),
-            root: "/ゲーム".into(),
+            root,
             entry: "test.exe".into(),
             vndb_work: None,
             vndb_release: None,
             category: "OTHER".into(),
             details: Default::default(),
-            managed: None,
+            managed: Some(wdeck_workflow::ManagedRoot {
+                root: library.to_owned(),
+                origin: wdeck_storage::RootIdentity::capture(library).unwrap(),
+            }),
             position_version: 0,
         }
     }
     #[test]
+    fn new_import_needs_a_managed_publication() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        configure(&db)?;
+        let temp = tempfile::tempdir()?;
+        let install = record(temp.path());
+        let tx = db.unchecked_transaction()?;
+        for invalid in [
+            Installation {
+                managed: None,
+                ..install.clone()
+            },
+            Installation {
+                origin: None,
+                ..install.clone()
+            },
+            Installation {
+                category: "RPG".into(),
+                ..install.clone()
+            },
+            Installation {
+                position_version: 1,
+                ..install.clone()
+            },
+        ] {
+            assert!(register(&tx, &invalid).is_err());
+            assert!(list(&tx)?.is_empty());
+        }
+        register(&tx, &install)?;
+        assert_eq!(list(&tx)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn emulated_registration_persists_the_id_and_cannot_adopt_another_games_state() -> Result<()> {
         let db = Connection::open_in_memory()?;
         configure(&db)?;
-        let mut install = record();
+        let temp = tempfile::tempdir()?;
+        let mut install = record(temp.path());
         let old = serde_json::to_value(&install)?;
         assert!(old.get("native_id").is_none());
         assert_eq!(old["runner"], "proton");
@@ -976,7 +1015,7 @@ mod tests {
         let path = temp.path().join("library.sqlite");
         let db = Connection::open(&path)?;
         configure(&db)?;
-        let i = record();
+        let i = record(temp.path());
         let tx = db.unchecked_transaction()?;
         register(&tx, &i)?;
         tx.commit()?;
@@ -1001,12 +1040,12 @@ mod tests {
     }
 
     #[test]
-    fn hiding_in_place_survives_restart_and_keeps_the_installation_reserved() -> Result<()> {
+    fn hiding_survives_restart_and_keeps_the_installation_reserved() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("library.sqlite");
         let db = Connection::open(&path)?;
         configure(&db)?;
-        let i = record();
+        let i = record(temp.path());
         let tx = db.unchecked_transaction()?;
         register(&tx, &i)?;
         tx.commit()?;
@@ -1043,7 +1082,8 @@ mod tests {
     fn metadata_preserves_installed_state() {
         let db = Connection::open_in_memory().unwrap();
         configure(&db).unwrap();
-        let mut i = record();
+        let temp = tempfile::tempdir().unwrap();
+        let mut i = record(temp.path());
         let tx = db.unchecked_transaction().unwrap();
         register(&tx, &i).unwrap();
         tx.commit().unwrap();
@@ -1067,13 +1107,8 @@ mod tests {
         let db = Connection::open_in_memory()?;
         configure(&db)?;
         let temp = tempfile::tempdir()?;
-        let mut game = record();
-        game.root = temp.path().join("original");
-        fs::create_dir(&game.root)?;
-        game.entry = "test.exe".into();
+        let mut game = record(temp.path());
         fs::write(game.root.join(&game.entry), b"sample")?;
-        // Use the same capture path as the workflow, without relying on a root string.
-        game.origin = Some(wdeck_storage::RootIdentity::capture(&game.root)?);
         let tx = db.unchecked_transaction()?;
         register(&tx, &game)?;
         tx.commit()?;
@@ -1082,7 +1117,7 @@ mod tests {
         record.last_played = 123;
         record.options.working_dir = "bin".into();
         save(&db, &record)?;
-        let next = temp.path().join("new");
+        let next = temp.path().join("OTHER/new");
         let original = record.install.clone();
         game = original.clone();
         fs::rename(&game.root, &next)?;
@@ -1117,14 +1152,10 @@ mod tests {
         fs::create_dir_all(path.join("bin/save"))?;
         let db = Connection::open_in_memory()?;
         configure(&db)?;
-        let mut game = record();
+        let mut game = record(&library);
         game.root = path.clone();
         game.origin = Some(wdeck_storage::RootIdentity::capture(&path)?);
         game.entry = "bin/game.exe".into();
-        game.managed = Some(wdeck_workflow::ManagedRoot {
-            root: library.clone(),
-            origin: wdeck_storage::RootIdentity::capture(&library)?,
-        });
         let tx = db.unchecked_transaction()?;
         register(&tx, &game)?;
         tx.commit()?;

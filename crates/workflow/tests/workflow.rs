@@ -206,77 +206,50 @@ fn reach_confirm(wizard: &mut Workflow, fixture: &Fixture, key: &str) -> Result<
 }
 
 fn draft_mode(wizard: &Workflow, draft_key: &str) -> usize {
-    let field = wizard
-        .page(draft_key)
-        .unwrap()
-        .fields
-        .into_iter()
-        .find(|field| field.key == "mode")
-        .unwrap();
-    let wdeck_protocol::Control::Choice { index, .. } = field.control else {
+    let page = wizard.page(draft_key).unwrap();
+    let field = page.field("mode").unwrap();
+    let wdeck_protocol::Control::Choice { index, .. } = &field.control else {
         panic!("expected file handling choice");
     };
-    index
+    (1..=3)
+        .find(|id| field.choice_index(&id.to_string()) == Some(*index))
+        .expect("expected stable handling value")
 }
 
 #[test]
-fn shared_path_names_do_not_override_mode_and_explicit_copy_survives_reselection() -> Result<()> {
+fn source_kind_selects_the_mode_on_reselection_and_restart() -> Result<()> {
     let fixture = Fixture::new()?;
-    let mut wizard = fixture.open()?;
+    let mut w = fixture.open()?;
     let nas = fixture._temp.path().join("NasRoot/Game");
     let gvfs = PathBuf::from("/run/user/1000/gvfs/smb-share:server=fixture/FakeGame");
-    for source in [&nas, &gvfs] {
-        let draft_key = shown(wizard.add_from(&fixture.db, folder(source.clone()))?);
-        assert_eq!(draft_mode(&wizard, &draft_key), 0);
-        wizard.cancel(&fixture.db, &draft_key)?;
-    }
-
-    let draft_key = shown(wizard.add_from(&fixture.db, folder(nas.clone()))?);
-    field(&mut wizard, &fixture, &draft_key, "mode", "1")?;
-    field(&mut wizard, &fixture, &draft_key, "pick-source", "")?;
-    wizard.select(&fixture.db, &draft_key, Pick::Source, folder(gvfs))?;
-    assert_eq!(draft_mode(&wizard, &draft_key), 1);
-    field(&mut wizard, &fixture, &draft_key, "pick-source", "")?;
-    wizard.select(
-        &fixture.db,
-        &draft_key,
-        Pick::Source,
-        file(nas.join("archive.part2.RAR")),
-    )?;
-    assert_eq!(draft_mode(&wizard, &draft_key), 1);
-    field(&mut wizard, &fixture, &draft_key, "mode", "1")?;
-    field(&mut wizard, &fixture, &draft_key, "pick-source", "")?;
-    wizard.select(
-        &fixture.db,
-        &draft_key,
-        Pick::Source,
-        file(nas.join("other.RAR")),
-    )?;
-    assert_eq!(draft_mode(&wizard, &draft_key), 1);
-    assert!(wdeck_storage::list(&fixture.db)?.is_empty());
-    Ok(())
-}
-
-#[test]
-fn explicit_reference_and_extraction_survive_source_reselection() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let archive = file(fixture.source.with_file_name("game.part02.rar"));
-    let directory = folder(fixture.source.clone());
-    for (initial, mode, replacement) in [
-        (directory.clone(), "0", archive.clone()),
-        (archive, "2", directory),
+    let key = shown(w.add_from(&fixture.db, folder(nas.clone()))?);
+    assert_eq!(draft_mode(&w, &key), 1);
+    for (source, expected) in [
+        (folder(gvfs), 1),
+        (file(nas.join("archive.part2.RAR")), 2),
+        (file(nas.join("old.r00")), 2),
+        (folder(nas.join("game.rar")), 1),
+        (file(nas.join("other.rar")), 2),
+        (folder(nas), 1),
     ] {
-        let mut wizard = fixture.open()?;
-        let draft_key = shown(wizard.add_from(&fixture.db, initial)?);
-        field(&mut wizard, &fixture, &draft_key, "mode", mode)?;
-        drop(wizard);
-
-        let mut wizard = fixture.open()?;
-        field(&mut wizard, &fixture, &draft_key, "pick-source", "")?;
-        wizard.select(&fixture.db, &draft_key, Pick::Source, replacement)?;
-        assert_eq!(draft_mode(&wizard, &draft_key), mode.parse::<usize>()?);
-        wizard.cancel(&fixture.db, &draft_key)?;
+        let old = w.page(&key).unwrap().revision;
+        field(&mut w, &fixture, &key, "pick-source", "")?;
+        w.select(&fixture.db, &key, Pick::Source, source)?;
+        let current = w.page(&key).unwrap();
+        assert!(!current.accepts(current.revision, "mode", "0"));
+        assert!(!current.accepts(current.revision, "mode", "3"));
+        for value in ["0", "3", if expected == 1 { "2" } else { "1" }] {
+            field(&mut w, &fixture, &key, "mode", value)?;
+        }
+        w.field(&fixture.db, &key, old, "start", String::new(), register)?;
+        assert_eq!(current.revision, w.page(&key).unwrap().revision);
+        assert_eq!(draft_mode(&w, &key), expected);
+        drop(w);
+        w = fixture.open()?;
+        assert_eq!(draft_mode(&w, &key), expected);
+        assert!(w.is_draft(&key) && !w.busy());
     }
+    assert!(wdeck_storage::list(&fixture.db)?.is_empty());
     Ok(())
 }
 
@@ -288,9 +261,8 @@ fn directory_hint_prevents_archive_detection_and_files_cannot_move() -> Result<(
     let dir = fixture.source.with_file_name("Game.rar");
     fs::create_dir(&dir)?;
     let draft_key = shown(wizard.add_from(&fixture.db, folder(dir))?);
-    assert_eq!(draft_mode(&wizard, &draft_key), 0);
-    let draft = wizard.page(&draft_key).unwrap();
-    assert!(draft.accepts(draft.revision, "mode", "3"));
+    assert_eq!(draft_mode(&wizard, &draft_key), 1);
+    check_move_plan(&mut wizard, &fixture, &draft_key)?;
     field(&mut wizard, &fixture, &draft_key, "pick-source", "")?;
     wizard.select(
         &fixture.db,
@@ -299,8 +271,10 @@ fn directory_hint_prevents_archive_detection_and_files_cannot_move() -> Result<(
         file(fixture.source.join("起動.exe")),
     )?;
     let draft = wizard.page(&draft_key).unwrap();
-    assert!(!draft.accepts(draft.revision, "mode", "3"));
-    assert_eq!(draft_mode(&wizard, &draft_key), 0);
+    for value in ["0", "1", "2", "3"] {
+        assert!(!draft.accepts(draft.revision, "mode", value));
+    }
+    assert!(draft.field("mode").unwrap().disabled);
     Ok(())
 }
 
@@ -655,13 +629,13 @@ fn plan_shows_real_space_and_refuses_a_sparse_file_larger_than_available_space()
         .unwrap()
         .detail
         .contains("可用空间"));
-    assert_eq!(draft_mode(&wizard, &draft_key), 1);
+    for mode in ["0", "1", "2", "3"] {
+        field(&mut wizard, &fixture, &draft_key, "mode", mode)?;
+    }
+    field(&mut wizard, &fixture, &draft_key, "start", "")?;
+    assert_eq!(wizard.page(&draft_key).unwrap(), page);
     assert!(wdeck_storage::list(&fixture.db)?.is_empty());
     assert!(!fixture.library.join(".wdeck-staging").exists());
-    field(&mut wizard, &fixture, &draft_key, "mode", "0")?;
-    let page = wizard.page(&draft_key).unwrap();
-    assert!(page.accepts(page.revision, "start", ""));
-    assert_eq!(page.field("plan-write").unwrap().value, "0 B");
     Ok(())
 }
 
@@ -839,78 +813,26 @@ fn reopen_failed_file_handling_preserves_metadata_and_respects_an_existing_draft
 }
 
 #[test]
-fn local_reference_scans_and_registers_original_tree_without_staging() -> Result<()> {
+fn a_local_source_defaults_to_a_managed_copy_and_keeps_the_original() -> Result<()> {
     let fixture = Fixture::new()?;
-    let source = fixture._temp.path().join("NasRoot/LocalGame");
-    let entry = source.join("起動.exe");
-    fs::create_dir_all(&source)?;
-    fs::write(&entry, b"local executable fixture")?;
-    let (dev, inode) = (fs::metadata(&entry)?.dev(), fs::metadata(&entry)?.ino());
+    let entry = fixture.source.join("起動.exe");
+    let old = fs::metadata(&entry)?;
     let mut wizard = fixture.open()?;
-    let draft_key = shown(wizard.add_from(&fixture.db, folder(source.clone()))?);
-    let out = field(&mut wizard, &fixture, &draft_key, "start", "")?;
-    let [Outcome::Show(key)] = out.as_slice() else {
-        panic!("expected reference task");
-    };
-    assert!(wdeck_storage::list(&fixture.db)?.is_empty());
-    while wdeck_storage::list(&fixture.db)?.is_empty() {
-        event(&mut wizard, &fixture, register)?;
-    }
-    let jobs = wdeck_storage::list(&fixture.db)?;
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].plan.mode, wdeck_storage::ImportMode::Reference);
-    assert!(jobs[0].plan.library_root.is_none());
-    reach_confirm(&mut wizard, &fixture, key)?;
-    assert_eq!(fs::read_dir(&fixture.library)?.count(), 0);
-    field(&mut wizard, &fixture, key, "confirm", "")?;
-    let published = loop {
-        let outcomes = event(&mut wizard, &fixture, register)?;
-        if let Some(Outcome::Published(published)) = outcomes
-            .into_iter()
-            .find(|output| matches!(output, Outcome::Published(_)))
-        {
-            break published;
-        }
-    };
-    assert_eq!(published.root, source);
+    let published = publish_default(&mut wizard, &fixture, folder(fixture.source.clone()))?;
+    let job = wdeck_storage::list(&fixture.db)?.pop().unwrap();
+    assert_eq!(job.plan.mode, wdeck_storage::ImportMode::Copy);
+    assert_eq!(job.plan.library_root, fixture.library);
+    assert_eq!(published.root, fixture.library.join("OTHER/作品"));
     assert_eq!(published.entry, Path::new("起動.exe"));
-    assert!(published.managed.is_none());
-    assert_eq!(fs::read(&entry)?, b"local executable fixture");
+    assert!(published.managed_location() && published.verify_origin());
     let actual = fs::metadata(&entry)?;
-    assert_eq!((actual.dev(), actual.ino()), (dev, inode));
-    assert_eq!(fs::read_dir(&fixture.library)?.count(), 0);
-    assert!(!source.join(".wdeck-staging").exists());
+    assert_eq!((actual.dev(), actual.ino()), (old.dev(), old.ino()));
+    assert_eq!(
+        fs::read(published.root.join(&published.entry))?,
+        fs::read(&entry)?
+    );
+    assert!(!fixture.source.join(".wdeck-staging").exists());
     assert_eq!(fixture.count()?, 1);
-    Ok(())
-}
-
-#[test]
-fn unsupported_reference_can_be_cancelled_before_choosing_copy() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let mut wizard = fixture.open()?;
-    // procfs is a real unsupported mount with no dependency on a NAS fixture.
-    let source = PathBuf::from("/proc/version");
-    let draft_key = shown(wizard.add_from(&fixture.db, file(source.clone()))?);
-    let out = field(&mut wizard, &fixture, &draft_key, "start", "")?;
-    let [Outcome::Show(key)] = out.as_slice() else {
-        panic!("expected reference task");
-    };
-    event(&mut wizard, &fixture, register)?;
-    let page = wizard.page(key).unwrap();
-    assert!(page.error.contains("复制到库"));
-    assert!(page.fields.iter().any(|field| field.key == "cancel-import"
-        && field.footer.unwrap().nav == wdeck_protocol::Nav::Select));
-    field(&mut wizard, &fixture, key, "cancel-import", "")?;
-    assert_eq!(wizard.page(key).unwrap().cursor, "continue-import");
-    field(&mut wizard, &fixture, key, "confirm-cancel", "")?;
-    while wizard.busy() {
-        event(&mut wizard, &fixture, register)?;
-    }
-    assert!(wizard.page(key).is_none());
-    assert_eq!(fixture.count()?, 0);
-    let draft_key = shown(wizard.add_from(&fixture.db, file(source))?);
-    field(&mut wizard, &fixture, &draft_key, "mode", "1")?;
-    assert_eq!(draft_mode(&wizard, &draft_key), 1);
     Ok(())
 }
 
@@ -1612,7 +1534,38 @@ fn protected_source_and_newly_reserved_target_are_rejected_before_publication() 
 }
 
 #[test]
-fn same_reference_directory_with_different_entry_files_is_reserved() -> Result<()> {
+fn an_unregistered_source_already_at_the_destination_requires_a_new_folder() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = fixture.library.join("OTHER/作品");
+    fs::create_dir_all(&original)?;
+    fs::write(original.join("start.exe"), b"original")?;
+    let mut wizard = fixture.open()?;
+    let key = shown(wizard.add_from(&fixture.db, folder(original.clone()))?);
+    field(&mut wizard, &fixture, &key, "start", "")?;
+    reach_confirm(&mut wizard, &fixture, &key)?;
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    assert_eq!(fixture.count()?, 0);
+    let page = wizard.page(&key).unwrap();
+    assert_eq!(page.field("suffix-folder").unwrap().detail, "作品 (2)");
+    field(&mut wizard, &fixture, &key, "suffix-folder", "")?;
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    assert_eq!(fixture.count()?, 1);
+    assert_eq!(fs::read(original.join("start.exe"))?, b"original");
+    assert_eq!(
+        fs::read(fixture.library.join("OTHER/作品 (2)/start.exe"))?,
+        b"original"
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_single_files_in_one_directory_do_not_reserve_the_parent() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut wizard = fixture.open()?;
     fs::write(fixture.source.join("別.exe"), b"same directory")?;
@@ -1623,8 +1576,10 @@ fn same_reference_directory_with_different_entry_files_is_reserved() -> Result<(
     };
     reach_confirm(&mut wizard, &fixture, first)?;
     let draft_key = shown(wizard.add_from(&fixture.db, file(fixture.source.join("別.exe")))?);
-    assert!(field(&mut wizard, &fixture, &draft_key, "start", "").is_err());
-    assert_eq!(wdeck_storage::list(&fixture.db)?.len(), 1);
+    let second = shown(field(&mut wizard, &fixture, &draft_key, "start", "")?);
+    reach_confirm(&mut wizard, &fixture, &second)?;
+    assert_eq!(wdeck_storage::list(&fixture.db)?.len(), 2);
+    assert_eq!(fixture.count()?, 0);
     Ok(())
 }
 
@@ -1642,7 +1597,7 @@ fn move_fixture() -> Result<(Fixture, Vec<PathBuf>)> {
 }
 
 #[test]
-fn reference_category_is_logical_even_when_its_path_looks_managed() -> Result<()> {
+fn unmanaged_metadata_edit_cannot_claim_a_standard_looking_path() -> Result<()> {
     let (mut fixture, roots) = move_fixture()?;
     fs::create_dir(fixture.library.join("VN"))?;
     let location = fixture.library.join("VN/作品");
@@ -1758,18 +1713,17 @@ fn managed_moves_preserve_identity_across_categories_and_recover_after_rename() 
     Ok(())
 }
 
-fn register_original(
+fn publish_default(
     wizard: &mut Workflow,
     fixture: &Fixture,
-    single: bool,
+    source: PickedPath,
 ) -> Result<Installation> {
-    let source = if single {
-        file(fixture.source.join("起動.exe"))
-    } else {
-        folder(fixture.source.clone())
-    };
     let draft_key = shown(wizard.add_from(&fixture.db, source)?);
-    let out = field(wizard, fixture, &draft_key, "start", "")?;
+    publish_selected(wizard, fixture, &draft_key)
+}
+
+fn publish_selected(wizard: &mut Workflow, fixture: &Fixture, key: &str) -> Result<Installation> {
+    let out = field(wizard, fixture, key, "start", "")?;
     let [Outcome::Show(key)] = out.as_slice() else {
         panic!("missing task")
     };
@@ -1783,24 +1737,22 @@ fn register_original(
             }
         }
     }
-    wizard.cancel(&fixture.db, key)?;
     Ok(published.unwrap())
 }
 
 #[test]
-fn relocation_never_expands_a_single_file_or_uses_an_unapproved_root() -> Result<()> {
+fn a_single_exe_owns_only_its_new_directory() -> Result<()> {
     let (fixture, roots) = move_fixture()?;
     let mut wizard = fixture.open()?;
-    let game = register_original(&mut wizard, &fixture, true)?;
-    assert!(matches!(
-        wizard.relocate(&fixture.db, game.clone())?.as_slice(),
-        [Outcome::Inform(_)]
-    ));
+    fs::write(fixture.source.join("extra.exe"), b"unselected")?;
+    let game = publish_default(&mut wizard, &fixture, file(fixture.source.join("起動.exe")))?;
+    assert!(game.managed_location() && game.verify_origin());
+    assert_eq!(game.entry, Path::new("起動.exe"));
+    assert!(game.root.join(&game.entry).is_file());
+    assert_eq!(fs::read_dir(&game.root)?.count(), 1);
+    assert_eq!(fs::read_dir(&fixture.source)?.count(), 2);
     wizard.set_move_roots(roots)?;
-    assert!(matches!(
-        wizard.relocate(&fixture.db, game)?.as_slice(),
-        [Outcome::Inform(_)]
-    ));
+    assert!(wizard.relocate(&fixture.db, game).is_err());
     assert!(!wizard.busy() && fixture.source.exists());
     Ok(())
 }
@@ -1810,10 +1762,22 @@ fn relocation_never_expands_a_single_file_or_uses_an_unapproved_root() -> Result
 fn relocate_preserves_installation_id_and_can_cancel_before_move() -> Result<()> {
     use wdeck_storage::{ImportMode, JobState, SourceKind};
 
-    let (fixture, roots) = move_fixture()?;
+    let (mut fixture, roots) = move_fixture()?;
     let mut wizard = fixture.open()?;
+    let old_library = fixture.source.parent().unwrap().join("old-library");
+    fs::create_dir(&old_library)?;
+    wizard.set_root(old_library)?;
+    let mut game = publish_default(&mut wizard, &fixture, folder(fixture.source.clone()))?;
+    // Simulate an older unmanaged row backed by a real directory publication.
+    game.managed = None;
+    fixture.db.execute(
+        "UPDATE installations SET data = ?1 WHERE id = ?2",
+        params![serde_json::to_string(&game)?, game.id.to_string()],
+    )?;
+    fixture.source = game.root.clone();
+    wizard.set_root(fixture.library.clone())?;
+    wizard.set_protected_roots(vec![game.root.clone()])?;
     wizard.set_move_roots(roots.clone())?;
-    let game = register_original(&mut wizard, &fixture, false)?;
     for cancel in [true, false] {
         let out = wizard.relocate(&fixture.db, game.clone())?;
         let [Outcome::Show(key)] = out.as_slice() else {
@@ -1999,8 +1963,6 @@ fn replacement_interruption_is_reviewable_and_restorable_without_the_workflow_ro
         let target = job
             .plan
             .library_root
-            .as_ref()
-            .unwrap()
             .join(job.plan.destination.as_ref().unwrap());
         let _ = storage::execute_operation(authorized, || {
             if !target.try_exists()? {
@@ -2159,9 +2121,50 @@ fn completed_rename_with_stale_protection_remains_reviewable_until_rechecked() -
     Ok(())
 }
 
+fn check_move_plan(wizard: &mut Workflow, fixture: &Fixture, key: &str) -> Result<()> {
+    let draft = wizard.page(key).unwrap();
+    assert!(!draft.accepts(draft.revision, "mode", "3"));
+    assert!(draft.accepts(draft.revision, "start", ""));
+    field(wizard, fixture, key, "plan-check", "")?;
+    event(wizard, fixture, register)?;
+    let checked = wizard.page(key).unwrap();
+    assert!(
+        checked.accepts(checked.revision, "mode", "3"),
+        "{checked:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_replaced_directory_cannot_use_the_original_move_preview() -> Result<()> {
+    let (fixture, roots) = move_fixture()?;
+    let mut wizard = fixture.open()?;
+    wizard.set_move_roots(roots)?;
+    let key = shown(wizard.add_from(&fixture.db, folder(fixture.source.clone()))?);
+    check_move_plan(&mut wizard, &fixture, &key)?;
+    field(&mut wizard, &fixture, &key, "mode", "3")?;
+    let original = fixture.source.with_file_name("Original");
+    fs::rename(&fixture.source, &original)?;
+    fs::create_dir(&fixture.source)?;
+    fs::write(fixture.source.join("起動.exe"), b"unselected replacement")?;
+    field(&mut wizard, &fixture, &key, "start", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    let job = wdeck_storage::list(&fixture.db)?.pop().unwrap();
+    assert_eq!(job.issue, Some(wdeck_storage::Issue::SourceChanged));
+    assert!(job.prepared.is_none());
+    assert_eq!(fixture.count()?, 0);
+    assert!(original.is_dir() && fixture.source.is_dir());
+    assert!(!fixture.library.join("OTHER/作品").exists());
+    Ok(())
+}
+
 fn start_move(wizard: &mut Workflow, fixture: &Fixture) -> Result<String> {
     let draft_key = shown(wizard.add_from(&fixture.db, folder(fixture.source.clone()))?);
+    check_move_plan(wizard, fixture, &draft_key)?;
     field(wizard, fixture, &draft_key, "mode", "3")?;
+    assert_eq!(draft_mode(wizard, &draft_key), 3);
     let out = field(wizard, fixture, &draft_key, "start", "")?;
     let [Outcome::Show(key)] = out.as_slice() else {
         panic!("expected move draft")
@@ -2611,40 +2614,39 @@ fn only_current_picker_can_replace_selection() -> Result<()> {
 }
 
 #[test]
-fn applying_library_default_updates_only_an_empty_uncustomized_draft() -> Result<()> {
+fn changing_the_default_keeps_empty_and_selected_drafts_bound_across_restart() -> Result<()> {
     let fixture = Fixture::new()?;
-    let mut wizard = fixture.open()?;
-    let draft_key = shown(wizard.add(&fixture.db)?);
-    field(&mut wizard, &fixture, &draft_key, "mode", "1")?;
+    let mut w = fixture.open()?;
+    let blank = shown(w.add(&fixture.db)?);
+    let selected = shown(w.add_from(&fixture.db, folder(fixture.source.clone()))?);
     let next = fixture._temp.path().join("next-library");
-    let after_selection = fixture._temp.path().join("third-library");
-    wizard.set_root(next.clone())?;
-    let page = wizard.page(&draft_key).unwrap();
-    assert_eq!(
-        page.fields
-            .iter()
-            .find(|field| field.key == "library-root")
-            .unwrap()
-            .value,
-        next.to_string_lossy()
-    );
-    field(&mut wizard, &fixture, &draft_key, "pick-source", "")?;
-    wizard.select(
+    w.set_root(next.clone())?;
+    let fresh = shown(w.add(&fixture.db)?);
+    for _ in 0..2 {
+        for (key, root) in [
+            (&blank, &fixture.library),
+            (&selected, &fixture.library),
+            (&fresh, &next),
+        ] {
+            let page = w.page(key).unwrap();
+            assert_eq!(
+                page.field("library-root").unwrap().value,
+                root.to_string_lossy()
+            );
+        }
+        drop(w);
+        w = Workflow::open(&fixture.db, next.clone(), fixture.art.clone())?;
+    }
+    field(&mut w, &fixture, &blank, "pick-source", "")?;
+    w.select(
         &fixture.db,
-        &draft_key,
+        &blank,
         Pick::Source,
         folder(fixture.source.clone()),
     )?;
-    wizard.set_root(after_selection)?;
-    let page = wizard.page(&draft_key).unwrap();
-    assert_eq!(
-        page.fields
-            .iter()
-            .find(|field| field.key == "library-root")
-            .unwrap()
-            .value,
-        next.to_string_lossy()
-    );
+    let original = publish_selected(&mut w, &fixture, &blank)?;
+    assert!(original.managed_location());
+    assert_eq!(original.root, fixture.library.join("OTHER/作品"));
     Ok(())
 }
 
@@ -2885,7 +2887,7 @@ fn remote_draft_opens_independently_and_cannot_register_or_move() -> Result<()> 
     let first = shown(w.network_source(&fixture.db, None, source.clone(), None)?);
     let second = shown(w.network_source(&fixture.db, None, source, None)?);
     assert_ne!(first, second);
-    assert_eq!(draft_mode(&w, &draft_key), 0);
+    assert_eq!(draft_mode(&w, &draft_key), 1);
     assert_eq!(w.cards().len(), 3);
     let draft_key = second;
     let page = w.page(&draft_key).unwrap();
@@ -2908,9 +2910,70 @@ fn remote_draft_opens_independently_and_cannot_register_or_move() -> Result<()> 
         Pick::Source,
         folder(fixture.source.clone()),
     )?;
-    assert_eq!(draft_mode(&w, &draft_key), 0);
+    assert_eq!(draft_mode(&w, &draft_key), 1);
     Ok(())
 }
+#[test]
+fn remote_exe_scope_keeps_only_a_valid_relative_hint_for_the_selected_draft() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut w = fixture.open()?;
+    let mut source = remote_fixture(&mut w);
+    let key = shown(w.add(&fixture.db)?);
+    field(&mut w, &fixture, &key, "pick-source", "")?;
+    let revision = w.network_source_revision(&key).unwrap();
+    for (directory, hint) in [
+        (false, "Run.exe"),
+        (true, "/outside/Run.exe"),
+        (true, "../Run.exe"),
+        (true, "bin/File.nup"),
+        (true, "a/b/c/d/Run.exe"),
+    ] {
+        source.directory = directory;
+        assert!(w
+            .network_source_with_hint(
+                &fixture.db,
+                Some(&key),
+                source.clone(),
+                None,
+                Some(hint.into())
+            )
+            .is_err());
+        assert_eq!(w.network_source_revision(&key), Some(revision));
+    }
+    source.location.parts[1] = "Game".into();
+    let accepted = w.network_source_with_hint(
+        &fixture.db,
+        Some(&key),
+        source.clone(),
+        None,
+        Some("a/b/c/Run.EXE".into()),
+    )?;
+    assert_eq!(shown(accepted), key);
+    assert!(w
+        .network_source_with_hint(
+            &fixture.db,
+            Some(&key),
+            source,
+            None,
+            Some("different.exe".into())
+        )
+        .is_err());
+    drop(w);
+    let w = fixture.open()?;
+    assert!(w.is_draft(&key) && !w.busy());
+    let saved: String = fixture.db.query_row(
+        "SELECT data FROM workflow_tasks WHERE task_key=?1",
+        [&key],
+        |row| row.get(0),
+    )?;
+    let data: serde_json::Value = serde_json::from_str(&saved)?;
+    assert_eq!(data["entry"], "a/b/c/Run.EXE");
+    assert_eq!(data["mode"], "copy");
+    assert_eq!(data["source"], "Library/Game");
+    assert!(wdeck_storage::list(&fixture.db)?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn pending_transfer_cold_start_is_offline_and_stale_endpoint_cannot_resume() -> Result<()> {
     let fixture = Fixture::new()?;

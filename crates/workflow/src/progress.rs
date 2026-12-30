@@ -133,7 +133,7 @@ impl Task {
                 WorkPhase::CheckRecovery => ("检查恢复数据", None),
                 WorkPhase::Recover => ("恢复分卷", None),
                 WorkPhase::Reextract | WorkPhase::Extract => ("解包中", None),
-                WorkPhase::VerifySource if self.mode == ImportMode::ExtractRar => {
+                WorkPhase::VerifySource if self.mode == Some(ImportMode::ExtractRar) => {
                     ("校验分卷", None)
                 }
                 WorkPhase::VerifySource | WorkPhase::Verify => ("校验中", prepared),

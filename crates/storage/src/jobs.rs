@@ -1,4 +1,4 @@
-use crate::names::target_key;
+use crate::names::validate_game_destination;
 use crate::work::{publication, recovered_publication, validate_plan, Prepared, Verified};
 use crate::{
     inspect_recovery, problem, verify_for_publish, Cancellation, ImportMode, ImportPlan, Issue,
@@ -93,7 +93,7 @@ struct StoredPlan {
 
 pub struct PreparedJobCreation {
     plan: ImportPlan,
-    target_root: Option<RootIdentity>,
+    target_root: RootIdentity,
     source_kind: Option<SourceKind>,
 }
 
@@ -125,11 +125,7 @@ fn capture_creation(
     plan: ImportPlan,
     source_kind: Option<SourceKind>,
 ) -> Result<PreparedJobCreation> {
-    let target_root = plan
-        .library_root
-        .as_deref()
-        .map(RootIdentity::capture)
-        .transpose()?;
+    let target_root = RootIdentity::capture(&plan.library_root)?;
     Ok(PreparedJobCreation {
         plan,
         target_root,
@@ -165,7 +161,7 @@ pub fn create_prepared_idempotent(
             id.to_string(),
             serde_json::to_string(&JobState::Pending)?,
             serde_json::to_string(&StoredPlan { plan, source_kind })?,
-            target_root.as_ref().map(serde_json::to_string).transpose()?,
+            serde_json::to_string(&target_root)?,
         ],
     )?;
     require_job(db, id)
@@ -259,7 +255,7 @@ pub fn load(db: &Connection, id: JobId) -> Result<Option<Job>> {
 }
 
 /// A later verified location supersedes the original publication. Keep
-/// historical jobs immutable, including the scope of file-only imports.
+/// historical jobs immutable.
 pub fn current_directory_proof(db: &Connection, id: Uuid) -> Result<Option<(u64, RootIdentity)>> {
     Ok(db
         .query_row(
@@ -285,9 +281,7 @@ pub fn directory_registration(db: &Connection, id: JobId, origin: &RootIdentity)
         .query_row(
             "SELECT json_extract(published,'$.origin') FROM storage_jobs
              WHERE id=?1 AND state=?2 AND prepared IS NOT NULL
-               AND (json_extract(plan,'$.mode') IN ('copy','move','extract_rar')
-                    OR (json_extract(plan,'$.mode')='reference'
-                        AND json_extract(prepared,'$.source.directory')=1))",
+               AND json_extract(plan,'$.mode') IN ('copy','move','extract_rar')",
             params![id.to_string(), state],
             |row| row.get::<_, Option<String>>(0),
         )
@@ -420,14 +414,12 @@ pub(crate) fn set_state(
 }
 
 pub fn set_destination(db: &Connection, id: JobId, relative: &Path) -> Result<Job> {
-    target_key(relative)?;
+    validate_game_destination(relative)?;
     let mut job = require_job(db, id)?;
-    if job.plan.mode == ImportMode::Reference
-        || !matches!(
-            job.state,
-            JobState::Pending | JobState::Ready | JobState::Waiting
-        )
-    {
+    if !matches!(
+        job.state,
+        JobState::Pending | JobState::Ready | JobState::Waiting
+    ) {
         return Err(problem(Issue::Busy, "job cannot change its destination"));
     }
     job.plan.destination = Some(relative.into());
@@ -595,21 +587,19 @@ where
         return Ok(published);
     }
     let (published, rename) = publication(&job, verified)?;
-    if let Some(rename) = rename {
-        set_state(db, id, JobState::Publishing, None)?;
-        if let Err(error) = rename.apply() {
-            // If the database is also out of space, the durable intent will
-            // survive and reconciliation can distinguish the failed rename.
-            let _ = set_state(db, id, JobState::Ready, Some(crate::issue(&error)));
-            return Err(error);
-        }
-        rename.sync()?;
-        if RootIdentity::capture(&published.path)? != published.origin {
-            return Err(problem(
-                Issue::Review,
-                "installation path changed during publication",
-            ));
-        }
+    set_state(db, id, JobState::Publishing, None)?;
+    if let Err(error) = rename.apply() {
+        // If the database is also out of space, the durable intent will
+        // survive and reconciliation can distinguish the failed rename.
+        let _ = set_state(db, id, JobState::Ready, Some(crate::issue(&error)));
+        return Err(error);
+    }
+    rename.sync()?;
+    if RootIdentity::capture(&published.path)? != published.origin {
+        return Err(problem(
+            Issue::Review,
+            "installation path changed during publication",
+        ));
     }
     register(db, &published, register_installation)?;
     Ok(published)
@@ -779,8 +769,8 @@ mod tests {
             Uuid::new_v4(),
             &ImportPlan {
                 source: source.clone(),
-                library_root: Some(library.clone()),
-                destination: Some(PathBuf::from("target")),
+                library_root: library.clone(),
+                destination: Some(PathBuf::from("OTHER/target")),
                 mode: ImportMode::Move,
             },
             &roots,
@@ -809,7 +799,7 @@ mod tests {
         assert_eq!(fs::read(source.join("fixture.exe"))?, b"original fixture");
         assert!(recheck_move(&db, job.id).is_err());
         assert!(abandon_unmoved(&db, job.id).is_err());
-        assert!(!library.join("target").exists());
+        assert!(!library.join("OTHER/target").exists());
         Ok(())
     }
 }

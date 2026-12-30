@@ -28,8 +28,8 @@ fn sample(files: usize, chunks: usize) -> Result<()> {
     let source = download::input_path(&root, id, ImportMode::Copy, true, "game")?;
     let plan = ImportPlan {
         source,
-        library_root: Some(root.clone()),
-        destination: Some("Installed".into()),
+        library_root: root.clone(),
+        destination: Some("OTHER/Installed".into()),
         mode: ImportMode::Copy,
     };
     let job = create_prepared_idempotent(
@@ -81,7 +81,7 @@ fn sample(files: usize, chunks: usize) -> Result<()> {
         finish_operation(&db, &report, |_, _| Ok(()))?,
         OperationOutcome::Published(_)
     ));
-    assert_eq!(fs::read_dir(root.join("Installed"))?.count(), files);
+    assert_eq!(fs::read_dir(root.join("OTHER/Installed"))?.count(), files);
     eprintln!("bytes={size} write={:?} seal={:?} verify={:?} publish={:?} seal_reads={} verify_reads={} publish_reads={}",flushed-start,saved-flushed,verified-saved,published-verified,staged_reads.saturating_sub(received_reads), verified_reads.saturating_sub(staged_reads), final_reads.saturating_sub(verified_reads));
     Ok(())
 }

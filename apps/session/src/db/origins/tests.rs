@@ -36,7 +36,7 @@ fn library(root: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-fn register(db: &Connection, root: &Path, directory: bool) -> Result<Record> {
+fn register(db: &Connection, root: &Path) -> Result<Record> {
     let id = Uuid::new_v4();
     let game = root.join("OTHER").join(id.to_string());
     fs::create_dir_all(&game)?;
@@ -49,8 +49,7 @@ fn register(db: &Connection, root: &Path, directory: bool) -> Result<Record> {
     };
     let install: Installation = serde_json::from_value(json!({
         "id":id,"name":"Example","developer":"Fixture","root":game,"entry":"play.exe",
-        "runner":"proton","art":{},"origin":origin,"managed":directory.then_some(&scope),
-        "position_version":u64::from(!directory),
+        "runner":"proton","art":{},"origin":origin,"managed":scope,
     }))?;
     let tx = db.unchecked_transaction()?;
     register_workflow(&tx, &install, None)?;
@@ -60,12 +59,10 @@ fn register(db: &Connection, root: &Path, directory: bool) -> Result<Record> {
         params![
             id.to_string(),
             serde_json::to_string(&wdeck_storage::JobState::Published)?,
-            json!({"mode":if directory{"copy"}else{"reference"}}).to_string(),
-            json!({"source":{"directory":directory}}).to_string(),
+            json!({"mode":"copy"}).to_string(),
+            json!({"source":{"directory":true}}).to_string(),
             json!({"job_id":id,"origin":origin}).to_string(),
-            directory
-                .then(|| serde_json::to_string(&scope.origin))
-                .transpose()?
+            serde_json::to_string(&scope.origin)?
         ],
     )?;
     tx.commit()?;
@@ -73,11 +70,11 @@ fn register(db: &Connection, root: &Path, directory: bool) -> Result<Record> {
 }
 
 #[test]
-fn scoped_repair_is_reentrant_keeps_original_jobs_and_file_only_scope() -> Result<()> {
+fn scoped_repair_is_reentrant_keeps_original_jobs_and_directory_authority() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let db = library(temp.path())?;
-    let managed = register(&db, temp.path(), true)?;
-    let single = register(&db, temp.path(), false)?;
+    let managed = register(&db, temp.path())?;
+    let other = register(&db, temp.path())?;
     let mut req = request();
     let read = Connection::open_with_flags(
         temp.path().join("library.sqlite"),
@@ -97,29 +94,24 @@ fn scoped_repair_is_reentrant_keeps_original_jobs_and_file_only_scope() -> Resul
         digest
     );
     let old = Connection::open(snapshot)?;
-    for (before, directory) in [(&managed, true), (&single, false)] {
+    for before in [&managed, &other] {
         let next = get(&db, &before.id())?.unwrap();
         assert_eq!(get(&old, &before.id())?.as_ref(), Some(before));
         assert_eq!(next.install, verify(&before.install, &observe)?);
         assert!(next.install.verify_origin());
         assert_eq!(fs::read(next.install.root.join("save"))?, b"progress");
-        assert_eq!(
-            directory_registration(&db, next.install.id, next.install.origin.as_ref().unwrap())?,
-            directory
-        );
-        assert_eq!(
-            wdeck_storage::directory_registration(
-                &db,
-                before.install.id,
-                before.install.origin.as_ref().unwrap()
-            )?,
-            directory
-        );
-        assert_eq!(
-            wdeck_storage::current_directory_proof(&db, next.install.id)?.is_some(),
-            directory
-        );
-        assert_eq!(pristine(&db, &next)?, directory);
+        assert!(directory_registration(
+            &db,
+            next.install.id,
+            next.install.origin.as_ref().unwrap()
+        )?);
+        assert!(wdeck_storage::directory_registration(
+            &db,
+            before.install.id,
+            before.install.origin.as_ref().unwrap()
+        )?);
+        assert!(wdeck_storage::current_directory_proof(&db, next.install.id)?.is_some());
+        assert!(pristine(&db, &next)?);
     }
     let repeated = reconcile(&db, true, &req, &observe)?;
     assert!(repeated.backup.is_none() && repeated.changes == 0);
@@ -147,7 +139,7 @@ fn scoped_repair_is_reentrant_keeps_original_jobs_and_file_only_scope() -> Resul
 fn missing_or_stale_evidence_and_replacement_during_commit_leave_library_unchanged() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let db = library(temp.path())?;
-    let before = register(&db, temp.path(), true)?;
+    let before = register(&db, temp.path())?;
     let mut req = request();
     req.approval = Some(reconcile(&db, false, &req, &observe)?.approval);
     req.devices.push((8, 4));

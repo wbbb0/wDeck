@@ -902,7 +902,7 @@ pub fn is_root(path: &Path) -> bool {
 
 #[derive(Default)]
 pub struct SourceScope {
-    pending: Option<(LocalSelection, usize)>,
+    pending: Option<(LocalSelection, Vec<u8>)>,
 }
 
 fn needs_scope(path: &Path, directory: bool) -> bool {
@@ -918,12 +918,10 @@ fn import_scope(key: &str) -> Page {
         .note("游戏含其他文件时，请选整个目录。")
 }
 
-fn scope_choices(file: PickedPath) -> Vec<PickedPath> {
-    let mut choices = (1..=PickedPath::MAX_SCOPE)
-        .filter_map(|depth| file.import_scope(depth))
-        .collect::<Vec<_>>();
-    choices.push(file);
-    choices
+fn scope_choices(file: PickedPath) -> Vec<(u8, PickedPath)> {
+    (0..=PickedPath::MAX_SCOPE)
+        .filter_map(|depth| file.import_scope(depth).map(|choice| (depth, choice)))
+        .collect()
 }
 
 impl SourceScope {
@@ -958,9 +956,9 @@ impl SourceScope {
             return Some(local);
         }
         let choices = scope_choices(selection);
-        self.pending = Some((local, choices.len()));
+        self.pending = Some((local, choices.iter().map(|(depth, _)| *depth).collect()));
         let mut page = import_scope("source-scope");
-        for (index, choice) in choices.iter().enumerate() {
+        for (depth, choice) in &choices {
             let name = choice
                 .path
                 .file_name()
@@ -972,7 +970,7 @@ impl SourceScope {
                 format!("仅此 EXE  {name}")
             };
             page.push(
-                Field::new(format!("scope-{index}"), label)
+                Field::new(format!("scope-{depth}"), label)
                     .note(choice.path.to_string_lossy())
                     .action(),
             );
@@ -983,14 +981,12 @@ impl SourceScope {
     }
 
     pub fn accept(&mut self, key: &str) -> Option<LocalSelection> {
-        let (mut local, count) = self.pending.take()?;
-        let index = key.strip_prefix("scope-")?.parse::<usize>().ok()?;
-        if index >= count {
+        let (mut local, depths) = self.pending.take()?;
+        let depth = key.strip_prefix("scope-")?.parse::<u8>().ok()?;
+        if !depths.contains(&depth) {
             return None;
         }
-        if index + 1 != count {
-            local.scope = u8::try_from(index + 1).ok()?;
-        }
+        local.scope = depth;
         Some(local)
     }
 
@@ -1242,28 +1238,68 @@ mod tests {
     }
 
     #[test]
-    fn scope_choices_default_to_direct_parent_and_never_include_root() {
+    fn scope_choices_default_to_file_and_keep_actual_depths() {
         let file = |path: &str| PickedPath {
             entry_hint: None,
             path: path.into(),
             directory: false,
         };
-        let choices = scope_choices(file("/one/two/three/four/five/Test.EXE"));
+        let source = file("/one/two/three/four/five/Test.EXE");
+        let choices = scope_choices(source.clone());
         assert_eq!(choices.len(), 5);
-        assert_eq!(choices[0].path, Path::new("/one/two/three/four/five"));
-        assert_eq!(choices[3].path, Path::new("/one/two"));
-        assert!(choices[..4].iter().all(|it| it.directory));
-        assert!(!choices[4].directory);
+        assert_eq!(choices[0], (0, source));
+        assert_eq!(choices[1].1.path, Path::new("/one/two/three/four/five"));
+        assert_eq!(choices[4].1.path, Path::new("/one/two"));
+        assert!(choices[1..].iter().all(|(_, choice)| choice.directory));
         assert_eq!(
-            choices[0].entry_hint.as_deref(),
+            choices.iter().map(|(depth, _)| *depth).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            choices[1].1.entry_hint.as_deref(),
             Some(Path::new("Test.EXE"))
         );
         assert_eq!(
-            choices[3].entry_hint.as_deref(),
+            choices[4].1.entry_hint.as_deref(),
             Some(Path::new("three/four/five/Test.EXE"))
         );
-        assert_eq!(choices[4].entry_hint, None);
-        assert_eq!(scope_choices(file("/test.exe")), vec![file("/test.exe")]);
+        assert_eq!(
+            scope_choices(file("/test.exe")),
+            vec![(0, file("/test.exe"))]
+        );
+        let shallow = scope_choices(file("/one/test.exe"));
+        assert_eq!(
+            shallow.iter().map(|(depth, _)| *depth).collect::<Vec<_>>(),
+            [0, 1]
+        );
+    }
+
+    #[test]
+    fn scope_accept_uses_offered_depth_not_option_position() {
+        let local = || LocalSelection {
+            browser: 7,
+            serial: 11,
+            purpose: Pick::Source,
+            choice: FileChoice::Row(3),
+            scope: 0,
+        };
+        for depth in [0, 2, 4] {
+            let mut scope = SourceScope {
+                pending: Some((local(), vec![0, 2, 4])),
+            };
+            assert_eq!(
+                scope.accept(&format!("scope-{depth}")).unwrap().scope,
+                depth
+            );
+            assert!(scope.accept(&format!("scope-{depth}")).is_none());
+        }
+        for key in ["scope-1", "scope-3", "scope-5", "scope-256", "scope-cancel"] {
+            let mut scope = SourceScope {
+                pending: Some((local(), vec![0, 2, 4])),
+            };
+            assert!(scope.accept(key).is_none());
+            assert!(!scope.dismiss());
+        }
     }
 
     #[test]

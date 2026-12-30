@@ -72,7 +72,7 @@ impl OperationIntent {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Publication {
     from: Location,
-    to: Option<Location>,
+    to: Location,
     evidence: Evidence,
     published: Published,
 }
@@ -106,7 +106,6 @@ impl PreparedOperation {
 }
 
 enum Work {
-    Reference,
     Publish(Box<Rename>),
     Retire(Box<PreparedTrash>),
 }

@@ -140,14 +140,9 @@ mod tests {
         let root = dir.path().join("library");
         let db = rusqlite::Connection::open_in_memory()?;
         let mut w = Workflow::open(&db, root.clone(), dir.path().join("art"))?;
-        for mode in [
-            ImportMode::Reference,
-            ImportMode::Move,
-            ImportMode::Copy,
-            ImportMode::ExtractRar,
-        ] {
+        for mode in [ImportMode::Move, ImportMode::Copy, ImportMode::ExtractRar] {
             let mut task = Task::new(root.clone());
-            task.mode = mode;
+            task.mode = Some(mode);
             let key = task_key(task.id);
             w.tasks.insert(key.clone(), task);
             for step in [

@@ -1,9 +1,9 @@
 use crate::fs::Dir;
 use crate::relocation::{owned, same_mount};
-use crate::work::{open_source, validate_plan, walk_source};
+use crate::work::{open_source, validate_plan};
 use crate::{
     issue, Cancellation, ImportMode, ImportPlan, Issue, Limits, MoveRoots, RootIdentity,
-    SourceKind, WorkOptions, WorkPhase,
+    SourceKind, WorkOptions,
 };
 use std::path::Path;
 
@@ -21,18 +21,23 @@ pub enum PlanBlock {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ImportPreview {
-    pub(crate) reference: Option<PlanBlock>,
     pub(crate) copy: Option<PlanBlock>,
     pub(crate) extract: Option<PlanBlock>,
     pub(crate) relocate: Option<PlanBlock>,
+    move_identity: Option<(crate::tree::Binding, crate::fs::Identity)>,
     pub available: Option<u64>,
     pub source_bytes: Option<u64>,
 }
 
 impl ImportPreview {
+    pub fn matches_move(&self, prepared: &crate::Prepared) -> bool {
+        self.relocate.is_none()
+            && crate::work::approved_move(prepared)
+            && self.move_identity == Some((prepared.source, prepared.library))
+    }
+
     pub fn blocked(self, mode: ImportMode) -> Option<PlanBlock> {
         match mode {
-            ImportMode::Reference => self.reference,
             ImportMode::Copy => self.copy,
             ImportMode::ExtractRar => self.extract,
             ImportMode::Move => self.relocate,
@@ -41,7 +46,7 @@ impl ImportPreview {
 
     pub fn write_bytes(self, mode: ImportMode) -> Option<u64> {
         match mode {
-            ImportMode::Reference | ImportMode::Move => Some(0),
+            ImportMode::Move => Some(0),
             ImportMode::Copy => self.source_bytes,
             ImportMode::ExtractRar => None,
         }
@@ -69,7 +74,7 @@ pub fn preview_import_with_source_kind(
 ) -> ImportPreview {
     let plan = ImportPlan {
         source: source.into(),
-        library_root: Some(library.into()),
+        library_root: library.into(),
         destination: None,
         mode: ImportMode::Copy,
     };
@@ -77,12 +82,11 @@ pub fn preview_import_with_source_kind(
         .check()
         .and_then(|()| crate::names::absolute_path(source))
         .and_then(|()| open_source(&plan, expected));
-    let (parent, name, file, binding) = match opened {
+    let (parent, _, file, binding) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             let blocked = Some(PlanBlock::Source(issue(&error)));
             return ImportPreview {
-                reference: blocked,
                 copy: blocked,
                 extract: blocked,
                 relocate: blocked,
@@ -91,22 +95,6 @@ pub fn preview_import_with_source_kind(
         }
     };
     let archive = !binding.directory && crate::source_volume_group(source).is_some();
-    let reference = if archive {
-        Some(PlanBlock::ArchiveSource)
-    } else {
-        let reference = ImportPlan {
-            library_root: None,
-            mode: ImportMode::Reference,
-            ..plan.clone()
-        };
-        // Bind the second mode-specific open to the first observed scope too.
-        open_source(
-            &reference,
-            Some(SourceKind::from_directory(binding.directory)),
-        )
-        .err()
-        .map(|error| PlanBlock::Source(issue(&error)))
-    };
     let target = validate_plan(&plan, false).and_then(|()| {
         let dir = RootIdentity::open_local_dir(library)?;
         RootIdentity::from_dir(&dir)?;
@@ -117,23 +105,23 @@ pub fn preview_import_with_source_kind(
         .err()
         .map(|error| PlanBlock::Target(issue(error)));
     let available = target.as_ref().ok().and_then(|dir| dir.available().ok());
-    let relocate = if !binding.directory || !roots.allows(source) || !roots.allows_library(library)
-    {
-        Some(PlanBlock::MoveRoots)
-    } else if let Ok(target) = &target {
-        let dir = file.try_clone().and_then(Dir::from_file);
-        dir.map_err(Into::into)
-            .and_then(|dir| {
-                roots.check_source(source, &dir)?;
-                owned(&target.metadata()?)?;
-                same_mount(&dir, &parent)?;
-                same_mount(&dir, target)
-            })
-            .err()
-            .map(|_| PlanBlock::MoveVolume)
-    } else {
-        target_block
-    };
+    let mut relocate =
+        if !binding.directory || !roots.allows(source) || !roots.allows_library(library) {
+            Some(PlanBlock::MoveRoots)
+        } else if let Ok(target) = &target {
+            let dir = file.try_clone().and_then(Dir::from_file);
+            dir.map_err(Into::into)
+                .and_then(|dir| {
+                    roots.check_source(source, &dir)?;
+                    owned(&target.metadata()?)?;
+                    same_mount(&dir, &parent)?;
+                    same_mount(&dir, target)
+                })
+                .err()
+                .map(|_| PlanBlock::MoveVolume)
+        } else {
+            target_block
+        };
     let source_bytes = if binding.directory {
         let options = WorkOptions {
             limits: Limits {
@@ -142,18 +130,40 @@ pub fn preview_import_with_source_kind(
             },
             ..WorkOptions::default()
         };
-        walk_source(file, &name, None, &options, cancel, WorkPhase::Scan, true)
-            .ok()
-            .map(|tree| tree.bytes)
+        match Dir::from_file(file)
+            .map_err(Into::into)
+            .and_then(|dir| crate::tree::scan_inventory(&dir, &options, cancel))
+        {
+            Ok(tree) => {
+                if tree.items.len() >= crate::relocation::MAX_MOVE_ENTRIES {
+                    relocate.get_or_insert(PlanBlock::Source(Issue::Limit));
+                }
+                Some(tree.bytes)
+            }
+            Err(error) => {
+                relocate.get_or_insert(PlanBlock::Source(issue(&error)));
+                None
+            }
+        }
     } else {
         file.metadata().ok().map(|metadata| metadata.len())
+    };
+    let move_identity = if relocate.is_none() {
+        match target.as_ref().ok().and_then(|dir| dir.identity().ok()) {
+            Some(identity) => Some((binding, identity)),
+            None => {
+                relocate = Some(PlanBlock::MoveVolume);
+                None
+            }
+        }
+    } else {
+        None
     };
     let full = available
         .zip(source_bytes)
         .is_some_and(|(free, bytes)| free < bytes)
         .then_some(PlanBlock::NoSpace);
     ImportPreview {
-        reference,
         copy: if archive {
             Some(PlanBlock::ArchiveSource)
         } else {
@@ -167,6 +177,7 @@ pub fn preview_import_with_source_kind(
             target_block
         },
         relocate,
+        move_identity,
         available,
         source_bytes,
     }

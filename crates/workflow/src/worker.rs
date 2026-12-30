@@ -345,8 +345,7 @@ pub(crate) fn dispatch(
                 let result = if download.is_some() {
                     Ok(())
                 } else {
-                    storage::source_scope_with_kind(&plan, expected)
-                        .and_then(|source| storage::check_disjoint(&[source], &protected, &cancel))
+                    storage::check_disjoint(std::slice::from_ref(&plan.source), &protected, &cancel)
                 }
                 .and_then(|()| {
                     let roots = (plan.mode == storage::ImportMode::Move).then_some(&move_roots);

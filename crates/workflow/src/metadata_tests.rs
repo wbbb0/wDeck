@@ -301,10 +301,10 @@ fn gallery_loads_vndb_editions_from_bound_import_and_continues_after_a_missing_c
     let plan = ImportPlan {
         source: local,
         mode: ImportMode::Copy,
-        library_root: Some(library),
+        library_root: library,
         destination: None,
     };
-    task.mode = ImportMode::Copy;
+    task.mode = Some(ImportMode::Copy);
     task.prepared = Some(std::sync::Arc::new(storage::create_idempotent(
         &fixture.db,
         task.id,
@@ -664,7 +664,7 @@ fn import_preview_omits_empty_metadata_and_confirmation_keeps_install_details() 
     assert_eq!(f.page().field("released").unwrap().value, "2024");
 
     let task = f.workflow.task(&f.key)?;
-    task.mode = ImportMode::Copy;
+    task.mode = Some(ImportMode::Copy);
     task.entry = Some("setup.exe".into());
     f.workflow.transition(&f.db, &f.key, Step::Confirm)?;
     let confirmation = f.page();
@@ -990,7 +990,7 @@ fn draft_geometry_and_private_terms_are_not_part_of_the_restart_plan() -> Result
     assert!(f.page().field("released").is_some());
     f.field("released", "2024-02-29")?;
     assert_eq!(f.workflow.tasks[&f.key].details.released, "2024-02-29");
-    f.workflow.task(&f.key)?.mode = ImportMode::Copy;
+    f.workflow.task(&f.key)?.mode = Some(ImportMode::Copy);
     f.field("step-3", "")?;
     assert!(f.page().field("use-title").is_none());
     assert!(f.page().field("confirm").is_some());
@@ -1019,7 +1019,7 @@ fn maker_clear_is_sticky_and_bad_lookup_cannot_relabel_results() -> Result<()> {
     let t = f.workflow.task(&f.key)?;
     t.match_work(candidate);
     t.maker = "old".into();
-    let folder = t.destination_name.clone();
+    assert_eq!(t.destination_name, "setup");
     f.field("step-1", "")?;
     f.field("pick-maker", "")?;
     f.field("add-maker", "")?;
@@ -1036,7 +1036,8 @@ fn maker_clear_is_sticky_and_bad_lookup_cannot_relabel_results() -> Result<()> {
     f.field("fill-preview", "")?;
     f.field("fill", "")?;
     assert!(f.workflow.tasks[&f.key].maker.is_empty());
-    assert_eq!(f.workflow.tasks[&f.key].destination_name, folder);
+    assert_eq!(f.workflow.tasks[&f.key].name, "星の記憶");
+    assert_eq!(f.workflow.tasks[&f.key].destination_name, "星の記憶");
     f.field("query", "steam:620")?;
     let t = f.workflow.task(&f.key)?;
     t.editor.provider = Some(wdeck_metadata::Provider::Steam);

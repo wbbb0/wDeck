@@ -218,9 +218,7 @@ pub(crate) struct Task {
     #[serde(default)]
     pub source_directory: Option<bool>,
     pub root: PathBuf,
-    pub mode: ImportMode,
-    #[serde(default)]
-    pub mode_explicit: bool,
+    pub mode: Option<ImportMode>,
     #[serde(skip)]
     pub preview_plan: Option<wdeck_storage::ImportPreview>,
     #[serde(skip)]
@@ -337,8 +335,7 @@ impl Task {
             sample_prompt: false,
             source_directory: None,
             root,
-            mode: ImportMode::Reference,
-            mode_explicit: false,
+            mode: None,
             preview_plan: None,
             plan_check: None,
             category: crate::editor::default_category(),
@@ -596,9 +593,7 @@ impl Task {
     }
 
     fn advisory_entry_scan(&self) -> bool {
-        self.source_directory == Some(true)
-            && (self.mode == ImportMode::Copy
-                || self.mode == ImportMode::Reference && self.remote.is_none())
+        self.source_directory == Some(true) && self.mode == Some(ImportMode::Copy)
     }
 
     // The durable file phase stays Creating or Preparing while the transient
@@ -609,8 +604,7 @@ impl Task {
             && self.new_import()
             && (self.step == Step::Creating && self.advisory_entry_scan()
                 || self.step == Step::Preparing
-                    && (matches!(self.mode, ImportMode::Copy | ImportMode::ExtractRar)
-                        || self.advisory_entry_scan())
+                    && matches!(self.mode, Some(ImportMode::Copy | ImportMode::ExtractRar))
                     && self
                         .prepared
                         .as_ref()
@@ -649,7 +643,7 @@ impl Task {
             return;
         }
         self.editor.platform_review = false;
-        if self.mode == ImportMode::ExtractRar && !self.copied.is_empty() {
+        if self.mode == Some(ImportMode::ExtractRar) && !self.copied.is_empty() {
             // A repaired archive or a password retry may reuse every filename.
             // Keep typed fields and provider results, not the discarded file.
             self.entry = None;
@@ -701,7 +695,7 @@ impl Task {
     }
 
     pub fn entry_choices(&self) -> impl Iterator<Item = &wdeck_storage::EntryCandidate> {
-        let copy = self.mode == ImportMode::Copy;
+        let copy = self.mode == Some(ImportMode::Copy);
         self.early_entries
             .iter()
             .chain(
@@ -730,8 +724,7 @@ impl Task {
     }
 
     pub fn can_number_folder(&self) -> bool {
-        self.mode != ImportMode::Reference
-            && self.existing.is_none()
+        self.existing.is_none()
             && self
                 .relocation
                 .as_ref()
@@ -791,7 +784,7 @@ impl Task {
         choices
     }
 
-    /// A legacy installation, a directory reference, and Steam all accept logical
+    /// Unmanaged installations and Steam accept logical
     /// categories, but those records cannot authorize an in-library rename.
     pub fn managed_target(&self) -> anyhow::Result<Option<PathBuf>> {
         let Some(old) = self.existing.as_ref() else {
@@ -832,35 +825,33 @@ impl Task {
             .prepared
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("missing prepared job"))?;
-        let managed = match (
-            &job.plan.library_root,
-            &job.target_root,
-            &job.plan.destination,
-        ) {
-            (Some(root), Some(origin), Some(dest))
-                if job.plan.mode != ImportMode::Reference
-                    && root.join(dest) == published.path
-                    && dest
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|folder| {
-                            wdeck_storage::game_destination(&self.category, folder)
-                                .as_ref()
-                                .ok()
-                                == Some(dest)
-                        }) =>
-            {
-                Some(ManagedRoot {
-                    root: root.clone(),
-                    origin: origin.clone(),
-                })
-            }
-            _ => None,
-        };
+        let origin = self.check_destination(job)?;
+        let prepared = job
+            .prepared
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing prepared files"))?;
+        let relative = self
+            .entry
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("select an entry point"))?;
+        anyhow::ensure!(
+            published.job_id == self.id
+                && self.root.join(crate::pages::destination(self)?) == published.path
+                && origin.same_volume(&published.origin)
+                && prepared.job_id == job.id
+                && prepared.generation == job.generation
+                && prepared.origin == published.origin
+                && prepared.contains_file(relative),
+            "游戏文件与确认的安装位置不符"
+        );
+        let managed = Some(ManagedRoot {
+            root: self.root.clone(),
+            origin: origin.clone(),
+        });
         if let Some(previous) = &self.relocation {
             let relative = previous.relative_entry()?;
             anyhow::ensure!(
-                self.mode == ImportMode::Move
+                self.mode == Some(ImportMode::Move)
                     && self.source.as_ref() == Some(&previous.root)
                     && previous.origin.as_ref() == Some(&published.origin)
                     && self.entry.as_deref() == Some(relative)
@@ -888,28 +879,8 @@ impl Task {
             }
             return Ok(next);
         }
-        let prepared = job
-            .prepared
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing prepared files"))?;
-        let relative = self
-            .entry
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("select an entry point"))?;
-        anyhow::ensure!(
-            prepared.contains_file(relative),
-            "entry is absent from prepared file manifest"
-        );
-        let root = if job.plan.mode == ImportMode::Reference && !prepared.source_is_directory() {
-            published
-                .path
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("invalid source path"))?
-                .into()
-        } else {
-            published.path.clone()
-        };
-        Ok(Installation {
+        anyhow::ensure!(self.matches_entry(prepared), "启动文件或运行器不符");
+        let game = Installation {
             native_id: self.native_id,
             id: self.id,
             name: self.name.trim().into(),
@@ -920,11 +891,14 @@ impl Task {
             managed,
             position_version: 0,
             origin: Some(published.origin.clone()),
-            root,
+            root: published.path.clone(),
             runner: self.runner,
             art: self.art.clone(),
             vndb_work: work,
             vndb_release: release,
-        })
+        };
+        anyhow::ensure!(game.managed_location(), "无法核实受管安装位置");
+        game.relative_entry()?;
+        Ok(game)
     }
 }

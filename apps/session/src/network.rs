@@ -476,6 +476,7 @@ impl Core {
         browser: u64,
         serial: u64,
         source: RemoteSource,
+        scope: u8,
     ) -> Result<Vec<wdeck_workflow::Outcome>> {
         let step = self.network_step(ticket.0, ticket.1, browser)?;
         if ticket.0 == Role::Files {
@@ -484,12 +485,6 @@ impl Core {
                 NetworkError::Changed
             );
         }
-        ensure!(
-            self.network
-                .available(&source.location)?
-                .can_import(&source.location),
-            NetworkError::Invalid
-        );
         let index = self
             .network
             .snapshots
@@ -502,11 +497,21 @@ impl Core {
                     && view.current()
             })
             .ok_or(NetworkError::Changed)?;
-        let summary = self.network.snapshots[index].describe(&source)?;
+        let (source, summary, hint) = self.network.snapshots[index].selection(source, scope)?;
+        ensure!(
+            self.network
+                .available(&source.location)?
+                .can_import(&source.location),
+            NetworkError::Invalid
+        );
         let picker = step.as_ref().map(|step| step.task.as_str());
-        let result = self
-            .workflow
-            .network_source(&self.db, picker, source, Some(summary))?;
+        let result = self.workflow.network_source_with_hint(
+            &self.db,
+            picker,
+            source,
+            Some(summary),
+            hint,
+        )?;
         // Files may submit a different row later. Replaying this intent must
         // never create another import from the same listing.
         self.network.snapshots[index].last_selection = serial;
@@ -603,8 +608,10 @@ impl Core {
                 serial,
                 source,
                 snapshot,
+                scope,
             } => {
-                let result = self.select_network((r, epoch, snapshot), browser, serial, source);
+                let result =
+                    self.select_network((r, epoch, snapshot), browser, serial, source, scope);
                 match result {
                     Ok(outcomes) => {
                         self.ui.emit(
@@ -1089,22 +1096,45 @@ impl Snapshot {
         self.listed.elapsed() < wdeck_remote::BROWSE_IDLE && self.login.current()
     }
 
+    fn selection(
+        &self,
+        mut source: RemoteSource,
+        depth: u8,
+    ) -> Result<(RemoteSource, String, Option<std::path::PathBuf>)> {
+        let summary = self.describe(&source)?;
+        if depth == 0 {
+            return Ok((source, summary, None));
+        }
+        let parts = &mut source.location.parts;
+        ensure!(
+            !source.directory
+                && depth <= PickedPath::MAX_SCOPE
+                && usize::from(depth) < parts.len()
+                && parts
+                    .last()
+                    .is_some_and(|name| name.to_ascii_lowercase().ends_with(".exe")),
+            NetworkError::Invalid
+        );
+        let components = parts.split_off(parts.len() - usize::from(depth));
+        ensure!(
+            components.iter().all(|name| !name.is_empty()
+                && !matches!(name.as_str(), "." | "..")
+                && !name.contains(['/', '\\'])),
+            NetworkError::Invalid
+        );
+        source.directory = true;
+        Ok((
+            source,
+            "提交后统计目录".into(),
+            Some(components.iter().collect()),
+        ))
+    }
+
     fn describe(&self, source: &RemoteSource) -> Result<String> {
         let path = &source.location;
         if path.key != self.path.key || path.revision != self.path.revision || path.parts.is_empty()
         {
             return Err(NetworkError::Changed.into());
-        }
-        if source.directory
-            && self.path.parts.starts_with(&path.parts)
-            && self.path.parts.len() - path.parts.len() < 4
-            && self
-                .listing
-                .items
-                .iter()
-                .any(|e| !e.directory && e.name.to_ascii_lowercase().ends_with(".exe"))
-        {
-            return Ok("提交后统计目录".into());
         }
         let (name, parent) = path.parts.split_last().ok_or(NetworkError::Changed)?;
         if parent != self.path.parts {
@@ -1457,18 +1487,26 @@ mod tests {
         let mut expired = snapshot(&core, files, 11, None);
         expired.listed -= wdeck_remote::BROWSE_IDLE;
         core.network.snapshots.push_back(expired);
-        assert!(core.select_network(files, 11, 100, source.clone()).is_err());
+        assert!(core
+            .select_network(files, 11, 100, source.clone(), 0)
+            .is_err());
         core.network.snapshots.clear();
         let revoked = snapshot(&core, files, 11, None);
         core.network.pool.disconnect(&info.key);
         core.network.snapshots.push_back(revoked);
-        assert!(core.select_network(files, 11, 100, source.clone()).is_err());
+        assert!(core
+            .select_network(files, 11, 100, source.clone(), 0)
+            .is_err());
         core.network.snapshots.clear();
         let latest = snapshot(&core, files, 11, None);
         core.network.snapshots.push_back(latest);
-        assert!(core.select_network(files, 12, 100, source.clone()).is_err());
-        let created = core.select_network(files, 11, 100, source.clone())?;
-        assert!(core.select_network(files, 11, 100, source.clone()).is_err());
+        assert!(core
+            .select_network(files, 12, 100, source.clone(), 0)
+            .is_err());
+        let created = core.select_network(files, 11, 100, source.clone(), 0)?;
+        assert!(core
+            .select_network(files, 11, 100, source.clone(), 0)
+            .is_err());
         let [wdeck_workflow::Outcome::Show(first)] = created.as_slice() else {
             anyhow::bail!("missing new import");
         };
@@ -1496,12 +1534,12 @@ mod tests {
             core.network.snapshots.push_back(view);
         }
         assert!(core
-            .select_network((Role::Import, 8, 81), 81, 101, source.clone())
+            .select_network((Role::Import, 8, 81), 81, 101, source.clone(), 0)
             .is_err());
         assert!(core
-            .select_network((Role::Import, 8, 81), 82, 101, source.clone())
+            .select_network((Role::Import, 8, 81), 82, 101, source.clone(), 0)
             .is_err());
-        let result = core.select_network((Role::Import, 8, 82), 82, 101, source.clone())?;
+        let result = core.select_network((Role::Import, 8, 82), 82, 101, source.clone(), 0)?;
         assert!(matches!(
             result.as_slice(),
             [wdeck_workflow::Outcome::Show(key)] if key == second
@@ -1529,7 +1567,7 @@ mod tests {
             Some(local.path.as_path())
         );
         assert!(core
-            .select_network((Role::Import, 8, 81), 81, 101, source)
+            .select_network((Role::Import, 8, 81), 81, 101, source, 0)
             .is_err());
         assert_eq!(
             core.workflow.local_draft_source(first),
@@ -2047,26 +2085,33 @@ mod tests {
         assert!(snapshot.describe(&source).unwrap().contains("无法读取"));
     }
     #[test]
-    fn directory_must_be_an_offered_non_root_exe_ancestor() {
-        let mut snapshot = view(&["setup.exe"]);
-        let mut source = RemoteSource {
-            location: snapshot.path.clone(),
-            directory: true,
-        };
-        assert!(snapshot.describe(&source).is_ok());
-        source.location.revision = 1;
-        assert!(snapshot.describe(&source).is_err());
-        source.location.revision = 2;
-        source.location.parts.clear();
-        assert!(snapshot.describe(&source).is_err());
-        source.location.parts.push("games".into());
+    fn directory_must_be_an_offered_non_root_exe_ancestor() -> Result<()> {
+        let mut snapshot = view(&["setup.exe", "play.EXE", "manual.txt"]);
         snapshot
             .path
             .parts
             .extend(["b", "c", "d", "e"].map(String::from));
-        assert!(snapshot.describe(&source).is_err());
-        source.location.parts.push("b".into());
-        assert!(snapshot.describe(&source).is_ok());
+        let mut source = RemoteSource {
+            location: snapshot.path.clone(),
+            directory: false,
+        };
+        source.location.parts.push("play.EXE".into());
+        let (folder, _, hint) = snapshot.selection(source.clone(), 4)?;
+        assert_eq!(folder.location.parts, ["games", "b"]);
+        assert!(folder.directory);
+        assert_eq!(hint, Some("c/d/e/play.EXE".into()));
+        assert!(snapshot.selection(source.clone(), 5).is_err());
+        let (single, _, hint) = snapshot.selection(source.clone(), 0)?;
+        assert_eq!(single, source);
+        assert_eq!(hint, None);
+        for invalid in ["absent.exe", "manual.txt"] {
+            *source.location.parts.last_mut().unwrap() = invalid.into();
+            assert!(snapshot.selection(source.clone(), 1).is_err());
+        }
+        source.location.parts.pop();
+        source.directory = true;
+        assert!(snapshot.selection(source, 0).is_err());
+        Ok(())
     }
     #[test]
     fn volume_summary_is_scoped_to_the_snapshot() -> Result<()> {

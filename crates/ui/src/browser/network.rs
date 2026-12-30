@@ -30,7 +30,7 @@ pub(super) struct Network {
     forget: Option<RemotePath>,
     issue: Option<AccessIssue>,
     menu: Option<ConnectionInfo>,
-    scope: Vec<RemoteSource>,
+    scope: Vec<(u8, RemoteSource)>,
     error: String,
     pub(super) browser: u64,
     pub(super) selecting: Option<u64>,
@@ -522,7 +522,7 @@ impl Network {
         self.current(path)
             .is_some_and(|item| item.info.can_import(path))
     }
-    fn submit_source(&mut self, c: &mut Context, source: RemoteSource) {
+    fn submit_source(&mut self, c: &mut Context, source: RemoteSource, scope: u8) {
         if self.selecting.is_none() && self.snapshot != 0 {
             let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
             self.selecting = Some(serial);
@@ -533,6 +533,7 @@ impl Network {
                     serial,
                     snapshot: self.snapshot,
                     source,
+                    scope,
                 },
             );
         }
@@ -547,13 +548,15 @@ impl Network {
             .last()
             .is_some_and(|name| needs_scope(Path::new(name), source.directory))
         {
-            self.submit_source(c, source);
+            self.submit_source(c, source, 0);
             return;
         }
         let mut page = import_scope("network-menu");
         self.scope.clear();
         let mut parent = source.location.clone();
-        for _ in 0..4 {
+        page.push(action("scope.0", "仅此 EXE").note(parent.parts.join("/")));
+        self.scope.push((0, source.clone()));
+        for depth in 1..=PickedPath::MAX_SCOPE {
             parent.parts.pop();
             if !self.can_import(&parent) {
                 break;
@@ -562,19 +565,11 @@ impl Network {
                 break;
             };
             page.push(
-                action(
-                    &format!("scope.{}", self.scope.len()),
-                    &format!("目录  {name}"),
-                )
-                .note(parent.parts.join("/")),
+                action(&format!("scope.{depth}"), &format!("目录  {name}"))
+                    .note(parent.parts.join("/")),
             );
-            self.scope.push(RemoteSource {
-                location: parent.clone(),
-                directory: true,
-            });
+            self.scope.push((depth, source.clone()));
         }
-        page.push(action(&format!("scope.{}", self.scope.len()), "仅此 EXE"));
-        self.scope.push(source);
         c.show(page);
     }
     fn directory_menu(&self, c: &mut Context, picker: bool) {
@@ -874,12 +869,9 @@ impl Network {
         }
     }
     fn change(&mut self, c: &mut Context, k: &str, v: &str, picker: bool) {
-        if let Some(i) = k
-            .strip_prefix("scope.")
-            .and_then(|n| n.parse::<usize>().ok())
-        {
-            if let Some(s) = self.scope.get(i) {
-                self.submit_source(c, s.clone());
+        if let Some(depth) = k.strip_prefix("scope.").and_then(|n| n.parse::<u8>().ok()) {
+            if let Some((_, s)) = self.scope.iter().find(|(offered, _)| *offered == depth) {
+                self.submit_source(c, s.clone(), depth);
             }
             self.scope.clear();
             return;

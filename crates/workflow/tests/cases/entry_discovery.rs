@@ -1,19 +1,11 @@
 use super::*;
 use wdeck_workflow::WorkerEvent;
 
-fn start_path(
-    wizard: &mut Workflow,
-    fixture: &Fixture,
-    pick: PickedPath,
-    copy: bool,
-) -> Result<String> {
+fn start_path(wizard: &mut Workflow, fixture: &Fixture, pick: PickedPath) -> Result<String> {
     let draft = wizard.add_from(&fixture.db, pick)?;
     let [Outcome::Show(key)] = draft.as_slice() else {
         panic!("expected a draft");
     };
-    if copy {
-        field(wizard, fixture, key, "mode", "1")?;
-    }
     let out = field(wizard, fixture, key, "start", "")?;
     assert!(matches!(out.as_slice(), [Outcome::Show(started)] if started == key));
     Ok(key.clone())
@@ -24,7 +16,7 @@ fn hold_storage_lane(wizard: &mut Workflow, fixture: &Fixture) -> Result<WorkerE
     // out of the actor so the next job stays Creating for the whole exercise.
     let first = fixture._temp.path().join("first.exe");
     fs::write(&first, b"first")?;
-    start_path(wizard, fixture, file(first), true)?;
+    start_path(wizard, fixture, file(first))?;
     Ok(wizard.events().recv_timeout(Duration::from_secs(5))?)
 }
 
@@ -47,7 +39,8 @@ fn wait_for_entry(
     }
 }
 
-fn check_queued_folder_entries(copy: bool) -> Result<()> {
+#[test]
+fn a_queued_copy_offers_full_paths_before_its_storage_job_exists() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut wizard = fixture.open()?;
     let first = hold_storage_lane(&mut wizard, &fixture)?;
@@ -56,7 +49,7 @@ fn check_queued_folder_entries(copy: bool) -> Result<()> {
     fs::create_dir(source.join("b"))?;
     fs::write(source.join("a/Run.EXE"), b"first match")?;
     fs::write(source.join("b/Run.EXE"), b"selected match")?;
-    let key = start_path(&mut wizard, &fixture, folder(source.clone()), copy)?;
+    let key = start_path(&mut wizard, &fixture, folder(source.clone()))?;
     let entry_a = wait_for_entry(&mut wizard, &fixture, &key, "a/Run.EXE")?;
     let entry_b = wait_for_entry(&mut wizard, &fixture, &key, "b/Run.EXE")?;
     assert_ne!(entry_a, entry_b);
@@ -86,23 +79,13 @@ fn check_queued_folder_entries(copy: bool) -> Result<()> {
 }
 
 #[test]
-fn a_queued_copy_offers_full_paths_before_its_storage_job_exists() -> Result<()> {
-    check_queued_folder_entries(true)
-}
-
-#[test]
-fn a_queued_reference_offers_full_paths_before_its_storage_job_exists() -> Result<()> {
-    check_queued_folder_entries(false)
-}
-
-#[test]
 fn sealing_drops_early_selection_when_its_path_disappears() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut wizard = fixture.open()?;
     let first = hold_storage_lane(&mut wizard, &fixture)?;
     let source = &fixture.source;
     fs::write(source.join("gone.jar"), b"selected match")?;
-    let key = start_path(&mut wizard, &fixture, folder(source.clone()), true)?;
+    let key = start_path(&mut wizard, &fixture, folder(source.clone()))?;
     let entry = wait_for_entry(&mut wizard, &fixture, &key, "gone.jar")?;
     field(&mut wizard, &fixture, &key, &entry, "")?;
     fs::remove_file(source.join("gone.jar"))?;
@@ -125,7 +108,7 @@ fn candidate_events_cannot_reopen_a_cancelled_queued_import() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut wizard = fixture.open()?;
     let first = hold_storage_lane(&mut wizard, &fixture)?;
-    let key = start_path(&mut wizard, &fixture, folder(fixture.source.clone()), true)?;
+    let key = start_path(&mut wizard, &fixture, folder(fixture.source.clone()))?;
     let discovered = wizard.events().recv_timeout(Duration::from_secs(5))?;
     wizard.cancel(&fixture.db, &key)?;
     wizard.handle(&fixture.db, discovered, register)?;
@@ -145,7 +128,7 @@ fn an_empty_early_scan_leaves_manual_selection_to_the_sealed_manifest() -> Resul
     let first = hold_storage_lane(&mut wizard, &fixture)?;
     fs::remove_file(fixture.source.join("起動.exe"))?;
     fs::write(fixture.source.join("data.bin"), b"manual entry")?;
-    let key = start_path(&mut wizard, &fixture, folder(fixture.source.clone()), false)?;
+    let key = start_path(&mut wizard, &fixture, folder(fixture.source.clone()))?;
     loop {
         let page = wizard.page(&key).unwrap();
         if page.note == "未找到常见启动文件，等待文件清单" {

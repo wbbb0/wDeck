@@ -45,7 +45,7 @@ pub use operations::{
     OperationOutcome, OperationReport, PreparedOperation, PreparedRestore,
 };
 pub use preview::{preview_import, preview_import_with_source_kind, ImportPreview, PlanBlock};
-pub use protection::{check_disjoint, lexical_overlap, source_scope, source_scope_with_kind};
+pub use protection::{check_disjoint, lexical_overlap};
 pub use rar::{
     archive_volumes, recovery_volume_for, source_volume_group, volume_names, ArchiveVolumes,
     RarBackend,
@@ -80,7 +80,6 @@ pub type Result<T> = anyhow::Result<T>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportMode {
-    Reference,
     Copy,
     Move,
     ExtractRar,
@@ -117,7 +116,8 @@ impl SourceKind {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ImportPlan {
     pub source: PathBuf,
-    pub library_root: Option<PathBuf>,
+    pub library_root: PathBuf,
+    /// Relative category and game folder, required before publication.
     pub destination: Option<PathBuf>,
     pub mode: ImportMode,
 }
@@ -171,7 +171,7 @@ pub struct EntryCandidate {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Published {
     pub job_id: JobId,
-    /// Path to the installed directory or referenced individual file.
+    /// Path to the published game directory.
     pub path: PathBuf,
     pub source_retained: bool,
     pub entries: Vec<EntryCandidate>,

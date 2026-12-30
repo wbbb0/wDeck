@@ -10,7 +10,7 @@ fn fixture(root: &Path) -> Result<(Workflow, String)> {
     let mut workflow = Workflow::open(&db, root.join("games"), root.join("cache"))?;
     workflow.set_local_backend(None);
     let mut task = Task::new(root.join("games"));
-    task.mode = ImportMode::Copy;
+    task.mode = Some(ImportMode::Copy);
     std::fs::create_dir(root.join("source"))?;
     task.source = Some(root.join("source"));
     task.source_directory = Some(true);
@@ -212,7 +212,7 @@ fn manifest_after_a_late_preview_failure_fills_the_missing_receipt_only_once() -
         &ImportPlan {
             source: dir,
             mode: ImportMode::Copy,
-            library_root: Some(root.join("games")),
+            library_root: root.join("games"),
             destination: None,
         },
     )?;
@@ -270,7 +270,7 @@ fn moving_source_waits_for_the_formal_manifest() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (mut workflow, key) = fixture(root.path())?;
     let t = workflow.task(&key)?;
-    t.mode = ImportMode::Move;
+    t.mode = Some(ImportMode::Move);
     assert!(!t.collecting_entries());
     assert!(workflow.early_icon(&key).is_none());
     Ok(())
@@ -437,7 +437,7 @@ fn formal_copy_compares_the_selected_version_even_after_permanent_rejection() ->
             &ImportPlan {
                 source,
                 mode: ImportMode::Copy,
-                library_root: Some(root.join("games")),
+                library_root: root.join("games"),
                 destination: None,
             },
         )?;

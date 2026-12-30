@@ -9,10 +9,6 @@ pub(super) fn publish(core: &mut Core) -> Result<db::Record> {
 }
 
 fn publish_named(core: &mut Core, name: &str) -> Result<db::Record> {
-    publish_local(core, name, ImportMode::Copy)
-}
-
-fn publish_local(core: &mut Core, name: &str, mode: ImportMode) -> Result<db::Record> {
     let source = core.paths.home.join("Downloads").join(name);
     let library = core.workflow.root().to_owned();
     fs::create_dir_all(&source)?;
@@ -23,16 +19,14 @@ fn publish_local(core: &mut Core, name: &str, mode: ImportMode) -> Result<db::Re
         &core.db,
         &ImportPlan {
             source,
-            library_root: (mode == ImportMode::Copy).then(|| library.clone()),
+            library_root: library.clone(),
             destination: None,
-            mode,
+            mode: ImportMode::Copy,
         },
     )?;
     let prepared = storage::prepare(&job, &Default::default(), &Default::default())?;
     storage::record_prepared(&core.db, job.id, &prepared)?;
-    if mode == ImportMode::Copy {
-        storage::set_destination(&core.db, job.id, &storage::game_destination("VN", name)?)?;
-    }
+    storage::set_destination(&core.db, job.id, &storage::game_destination("VN", name)?)?;
     storage::publish(&core.db, job.id, |tx, published| {
         db::register_workflow(
             tx,
@@ -47,14 +41,10 @@ fn publish_local(core: &mut Core, name: &str, mode: ImportMode) -> Result<db::Re
                 entry: "launch".into(),
                 origin: Some(published.origin.clone()),
                 position_version: 0,
-                managed: if mode == ImportMode::Copy {
-                    Some(ManagedRoot {
-                        root: library.clone(),
-                        origin: RootIdentity::capture(&library)?,
-                    })
-                } else {
-                    None
-                },
+                managed: Some(ManagedRoot {
+                    root: library.clone(),
+                    origin: RootIdentity::capture(&library)?,
+                }),
                 runner: Runner::Native,
                 art: Default::default(),
                 vndb_work: None,
@@ -925,7 +915,16 @@ fn storage_actor_external_game_routes_a_move_without_authorizing_publication() -
     fs::create_dir(temp.path().join("Downloads"))?;
     fs::create_dir(temp.path().join("Games"))?;
     let mut core = Core::create(actor_paths(&temp)?, false, tx, updates)?;
-    let game = publish_local(&mut core, "external", ImportMode::Reference)?;
+    // Rebind a moved installation outside the library. This releases management
+    // of its location but keeps the original directory proof.
+    let mut game = publish_named(&mut core, "external")?;
+    let moved = core.paths.home.join("Downloads/relocated");
+    fs::rename(&game.install.root, &moved)?;
+    game.install.root = moved;
+    game.install.managed = None;
+    game.install.position_version += 1;
+    db::save(&core.db, &game)?;
+    core.reload()?;
     present_actor(&mut core, HOME)?;
     core.game_action(&game.id(), GameAction::Details)?;
     present_actor(&mut core, GAME)?;

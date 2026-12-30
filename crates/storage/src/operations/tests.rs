@@ -60,8 +60,8 @@ fn setup(home: &Path, operation: &str) -> Result<Job> {
     fs::write(source.join("new.exe"), b"new data")?;
     let plan = ImportPlan {
         source,
-        library_root: Some(library.clone()),
-        destination: Some("Installed".into()),
+        library_root: library.clone(),
+        destination: Some("OTHER/Installed".into()),
         mode: if operation == "move" {
             ImportMode::Move
         } else {
@@ -83,8 +83,8 @@ fn setup(home: &Path, operation: &str) -> Result<Job> {
     };
     let mut job = record_prepared(&db, job.id, &prepared)?;
     if operation == "replace" {
-        fs::create_dir(library.join("Installed"))?;
-        fs::write(library.join("Installed/old.exe"), b"old data")?;
+        fs::create_dir_all(library.join("OTHER/Installed"))?;
+        fs::write(library.join("OTHER/Installed/old.exe"), b"old data")?;
     } else if operation == "volumes" {
         crate::publish(&db, job.id, register)?;
         job = crate::load(&db, job.id)?.unwrap();
@@ -258,56 +258,9 @@ fn count(db: &Connection) -> Result<usize> {
     Ok(usize::try_from(count)?)
 }
 
-fn prepare_reference(db: &Connection, path: PathBuf) -> Result<Job> {
-    let job = crate::create(
-        db,
-        &ImportPlan {
-            source: path,
-            library_root: None,
-            destination: None,
-            mode: ImportMode::Reference,
-        },
-    )?;
-    let prepared = prepare(&job, &WorkOptions::default(), &Cancellation::default())?;
-    record_prepared(db, job.id, &prepared)
-}
-
-#[test]
-fn reference_interruption_and_changed_nested_entry_require_a_fresh_index() -> Result<()> {
-    for finish_live in [false, true] {
-        let home = tempfile::tempdir()?;
-        let db = database(home.path())?;
-        let source = home.path().join("source");
-        fs::create_dir_all(source.join("sub"))?;
-        let entry = source.join("sub/a.exe");
-        fs::write(&entry, b"old exe")?;
-        let job = prepare_reference(&db, source)?;
-        let authorized = start(&db, home.path(), &job, "reference")?;
-        fs::write(&entry, b"new exe")?;
-        let report = if finish_live {
-            let report = execute_operation(authorized, || Ok(()));
-            assert_eq!(report.issue(), Some(Issue::SourceChanged));
-            report
-        } else {
-            drop(authorized);
-            let (_, report) = restart(home.path())?;
-            report
-        };
-        assert_eq!(
-            finish_operation(&db, &report, register)?,
-            OperationOutcome::Unchanged
-        );
-        assert_eq!(crate::load(&db, job.id)?.unwrap().state, JobState::Ready);
-        assert!(pending_operations(&db)?.is_empty());
-        assert_eq!(count(&db)?, 0);
-        assert_eq!(fs::read(entry)?, b"new exe");
-    }
-    Ok(())
-}
-
 #[test]
 #[ignore = "requires a private mount namespace with bind mount support"]
-fn reference_accepts_explicit_local_directory_mount() -> Result<()> {
+fn explicit_local_mount_copies_into_a_classified_directory() -> Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -326,7 +279,7 @@ fn reference_accepts_explicit_local_directory_mount() -> Result<()> {
     let mount = home.path().join("selected");
     fs::create_dir(&payload)?;
     fs::create_dir(&mount)?;
-    fs::write(payload.join("a.exe"), b"reference")?;
+    fs::write(payload.join("a.exe"), b"mounted game")?;
     let payload_c = CString::new(payload.as_os_str().as_bytes())?;
     let mount_c = CString::new(mount.as_os_str().as_bytes())?;
     if unsafe {
@@ -342,17 +295,30 @@ fn reference_accepts_explicit_local_directory_mount() -> Result<()> {
         return Err(std::io::Error::last_os_error().into());
     }
     let _mount = Mount(mount_c);
-    let job = prepare_reference(&db, mount.clone())?;
-    let operation = start(&db, home.path(), &job, "reference")?;
+    let library = home.path().join("Games");
+    fs::create_dir(&library)?;
+    let job = crate::create(
+        &db,
+        &ImportPlan {
+            source: mount,
+            library_root: library.clone(),
+            destination: Some("VN/Game".into()),
+            mode: ImportMode::Copy,
+        },
+    )?;
+    let prepared = prepare(&job, &WorkOptions::default(), &Cancellation::default())?;
+    let job = record_prepared(&db, job.id, &prepared)?;
+    let operation = start(&db, home.path(), &job, "copy")?;
     let report = execute_operation(operation, || Ok(()));
     let OperationOutcome::Published(published) = finish_operation(&db, &report, register)? else {
         anyhow::bail!(
-            "explicit local mount failed reference verification: {:?}",
+            "explicit local mount failed copy verification: {:?}",
             report.issue()
         );
     };
-    assert_eq!(published.path, mount);
-    assert_eq!(fs::read(payload.join("a.exe"))?, b"reference");
+    assert_eq!(published.path, library.join("VN/Game"));
+    assert_eq!(fs::read(published.path.join("a.exe"))?, b"mounted game");
+    assert_eq!(fs::read(payload.join("a.exe"))?, b"mounted game");
     Ok(())
 }
 
@@ -412,7 +378,7 @@ fn restore_rejects_content_changes_between_inspection_and_rename() -> Result<()>
         let home = tempfile::tempdir()?;
         setup(home.path(), operation)?;
         if operation == "replace" {
-            let original = home.path().join("Games/Installed");
+            let original = home.path().join("Games/OTHER/Installed");
             fs::create_dir(original.join("sub"))?;
             fs::write(original.join("sub/other.exe"), b"old data")?;
         }
@@ -487,7 +453,7 @@ fn publication_interruptions_and_registration() -> Result<()> {
             b"new data"
         );
         assert_eq!(
-            home.path().join("Games/Installed/new.exe").is_file(),
+            home.path().join("Games/OTHER/Installed/new.exe").is_file(),
             checkpoint != 1
         );
     }
@@ -503,18 +469,18 @@ fn recovery_verifies_contents_after_the_last_parent_sync() -> Result<()> {
             "copy" => {
                 setup(home.path(), "copy")?;
                 run_child(home.path(), "copy", 2, false)?;
-                home.path().join("Games/Installed/new.exe")
+                home.path().join("Games/OTHER/Installed/new.exe")
             }
             "volumes" => {
                 setup(home.path(), "volumes")?;
                 run_child(home.path(), "volumes", 8, false)?;
-                home.path().join("Games/Installed/new.exe")
+                home.path().join("Games/OTHER/Installed/new.exe")
             }
             "restore" => {
                 setup(home.path(), "replace")?;
                 run_child(home.path(), "replace", 4, false)?;
                 run_child(home.path(), "restore", 4, false)?;
-                home.path().join("Games/Installed/old.exe")
+                home.path().join("Games/OTHER/Installed/old.exe")
             }
             _ => unreachable!(),
         };
@@ -554,7 +520,7 @@ fn recovery_parent_sync_failure_keeps_the_intent_for_retry() -> Result<()> {
     run_child(home.path(), "copy", 2, false)?;
     let db = database(home.path())?;
     let intent = pending_operations(&db)?.pop().unwrap();
-    let protected = home.path().join("Games/Installed");
+    let protected = home.path().join("Games/OTHER/Installed");
     let report = worker::inspect_operation_with_sync(
         &intent,
         &Cancellation::default(),
@@ -597,7 +563,7 @@ fn database_full_before_intent_or_during_registration() -> Result<()> {
     assert_eq!(issue(&error), Issue::NoSpace);
     assert_eq!(crate::load(&db, job.id)?.unwrap().state, JobState::Ready);
     assert!(pending_operations(&db)?.is_empty());
-    assert!(!home.path().join("Games/Installed").exists());
+    assert!(!home.path().join("Games/OTHER/Installed").exists());
     db.execute("DROP TRIGGER fill_intent", [])?;
     db.pragma_update(None, "max_page_count", pages + 10)?;
     let report = execute_operation(start(&db, home.path(), &job, "copy")?, || Ok(()));
@@ -626,7 +592,7 @@ fn occupied_name_and_orphaned_intent_preserve_both_sides() -> Result<()> {
     let job = setup(home.path(), "copy")?;
     let db = database(home.path())?;
     let operation = start(&db, home.path(), &job, "copy")?;
-    let target = home.path().join("Games/Installed");
+    let target = home.path().join("Games/OTHER/Installed");
     fs::create_dir(&target)?;
     fs::write(target.join("external"), b"preserve me")?;
     let report = execute_operation(operation, || Ok(()));
@@ -668,16 +634,19 @@ fn recovery_excludes_its_private_stage_but_requires_the_original_parent() -> Res
     let library = home.path().join("Games");
     let original = home.path().join("OldGames");
     fs::rename(&library, &original)?;
-    fs::create_dir_all(library.join("Installed"))?;
-    fs::write(library.join("Installed/other.exe"), b"external data")?;
+    fs::create_dir_all(library.join("OTHER/Installed"))?;
+    fs::write(library.join("OTHER/Installed/other.exe"), b"external data")?;
     let (_, report) = restart(home.path())?;
     assert_eq!(
         finish_operation(&db, &report, register)?,
         OperationOutcome::Review
     );
-    assert_eq!(fs::read(original.join("Installed/new.exe"))?, b"new data");
     assert_eq!(
-        fs::read(library.join("Installed/other.exe"))?,
+        fs::read(original.join("OTHER/Installed/new.exe"))?,
+        b"new data"
+    );
+    assert_eq!(
+        fs::read(library.join("OTHER/Installed/other.exe"))?,
         b"external data"
     );
     Ok(())
@@ -708,7 +677,7 @@ fn replacement_and_move_interruptions() -> Result<()> {
             });
             assert_eq!(count(&db)?, usize::from(stop == checkpoints));
             if operation == "replace" {
-                let original = home.path().join("Games/Installed/old.exe");
+                let original = home.path().join("Games/OTHER/Installed/old.exe");
                 let trash = report.intent().retirements[0].to.path.join("old.exe");
                 let original_or_trash = if stop < 4 { original } else { trash };
                 assert_eq!(fs::read(original_or_trash)?, b"old data");
@@ -772,7 +741,7 @@ fn multi_volume_partial_commit_and_restore_resume() -> Result<()> {
         );
         assert!(pending_operations(&db)?.is_empty());
         assert_eq!(
-            fs::read(home.path().join("Games/Installed/old.exe"))?,
+            fs::read(home.path().join("Games/OTHER/Installed/old.exe"))?,
             b"old data"
         );
         assert_eq!(

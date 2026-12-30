@@ -91,8 +91,8 @@ fn sealed_recovery_prefers_added_originals_and_rejects_changed_local_files() -> 
             prepare_job_creation_with_source_kind(
                 ImportPlan {
                     source: source_path.clone(),
-                    library_root: Some(root.to_owned()),
-                    destination: Some("Game".into()),
+                    library_root: root.to_owned(),
+                    destination: Some("OTHER/Game".into()),
                     mode: ImportMode::ExtractRar,
                 },
                 None,
@@ -202,8 +202,8 @@ fn exercise(case: Case, expected: std::result::Result<bool, Issue>) -> Result<()
         &db,
         &ImportPlan {
             source: input.join(format!("Owned.part{selected}.rar")),
-            library_root: Some(library.clone()),
-            destination: Some("Game".into()),
+            library_root: library.clone(),
+            destination: Some("OTHER/Game".into()),
             mode: ImportMode::ExtractRar,
         },
     )?;
@@ -255,7 +255,7 @@ fn exercise(case: Case, expected: std::result::Result<bool, Issue>) -> Result<()
         Err(reason) => {
             let err = prepared.unwrap_err();
             assert_eq!(issue(&err), reason, "{err:?}, phases {log:?}");
-            assert!(!library.join("Game").exists());
+            assert!(!library.join("OTHER/Game").exists());
             if case.wrong_password || case.no_space {
                 assert!(!log.contains(&WorkPhase::CheckRecovery));
             }
@@ -395,8 +395,8 @@ fn sealed_download_retries_only_attachments() -> Result<()> {
         prepare_job_creation_with_source_kind(
             ImportPlan {
                 source: source_path.clone(),
-                library_root: Some(root.to_owned()),
-                destination: Some("Game".into()),
+                library_root: root.to_owned(),
+                destination: Some("OTHER/Game".into()),
                 mode: ImportMode::ExtractRar,
             },
             None,

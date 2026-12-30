@@ -90,7 +90,24 @@ impl Workflow {
         source: RemoteSource,
         summary: Option<String>,
     ) -> Result<Vec<Outcome>> {
+        self.network_source_with_hint(db, picker, source, summary, None)
+    }
+
+    pub fn network_source_with_hint(
+        &mut self,
+        db: &Connection,
+        picker: Option<&str>,
+        source: RemoteSource,
+        summary: Option<String>,
+        entry_hint: Option<PathBuf>,
+    ) -> Result<Vec<Outcome>> {
         wdeck_remote::check_parts(&source.location.parts)?;
+        if let Some(entry) = &entry_hint {
+            ensure!(
+                source.directory && valid_entry_hint(entry),
+                "启动文件提示无效"
+            );
+        }
         let valid = self
             .network
             .connections
@@ -110,21 +127,14 @@ impl Workflow {
             draft.runner = Runner::default();
         }
         let path = source.location.parts.iter().collect::<PathBuf>();
-        let rar = !source.directory && storage::source_volume_group(&path).is_some();
         choose_source(
             &mut draft,
             PickedPath {
-                entry_hint: None,
+                entry_hint,
                 path,
                 directory: source.directory,
             },
         );
-        draft.mode = if rar {
-            ImportMode::ExtractRar
-        } else {
-            ImportMode::Copy
-        };
-        draft.mode_explicit = false;
         draft.remote = Some(source);
         draft.remote_summary = summary;
         draft.bump();
@@ -185,11 +195,7 @@ impl Download {
         let parts = &self.source.location.parts;
         wdeck_remote::check_parts(parts)?;
         let (name, parent) = parts.split_last().ok_or(NetworkError::Invalid)?;
-        let root = job
-            .plan
-            .library_root
-            .as_ref()
-            .ok_or(NetworkError::Invalid)?;
+        let root = &job.plan.library_root;
         ensure!(
             storage::download::matches_input(job, root, self.source.directory, name)?,
             "wrong job input"
@@ -824,6 +830,66 @@ mod tests {
         assert!(w.download("busy").unwrap().password.is_some());
         Ok(())
     }
+    #[test]
+    fn recovering_a_remote_volume_accepts_only_its_current_or_first_staged_name() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Connection::open_in_memory()?;
+        let root = tmp.path().join("games");
+        let art = tmp.path().join("art");
+        std::fs::create_dir(&root)?;
+        drop(Workflow::open(&db, root.clone(), art.clone())?);
+        let mut expected = Vec::new();
+        for (staged, valid) in [
+            ("archive.part02.rar", true),
+            ("archive.part01.rar", true),
+            ("archive.part03.rar", false),
+            ("archive.part1.rar", false),
+            ("archive.rar", false),
+        ] {
+            let mut task = Task::new(root.clone());
+            task.remote = Some(RemoteSource {
+                location: wdeck_protocol::RemotePath {
+                    key: "files".into(),
+                    revision: 1,
+                    parts: vec!["Library".into(), "title.part02.rar".into()],
+                },
+                directory: false,
+            });
+            task.source = Some("Library/title.part02.rar".into());
+            task.source_directory = Some(false);
+            task.reset_source_mode();
+            task.step = Step::Preparing;
+            let mut plan = initial_plan(&task)?;
+            assert!(plan.source.ends_with("archive.part02.rar"));
+            plan.source.set_file_name(staged);
+            let creation = storage::prepare_job_creation_with_source_kind(
+                plan,
+                None,
+                Some(storage::SourceKind::File),
+            )?;
+            let job = storage::create_prepared_idempotent(&db, task.id, creation)?;
+            let key = task_key(task.id);
+            save(&db, &key, &task)?;
+            expected.push((key, job, valid));
+        }
+        let w = Workflow::open(&db, root, art)?;
+        assert!(!w.busy());
+        for (key, job, valid) in expected {
+            let task = &w.tasks[&key];
+            assert_eq!(task.check_job(&job).is_ok(), valid);
+            assert_eq!(
+                task.issue,
+                Some(if valid {
+                    Issue::SourceUnavailable
+                } else {
+                    Issue::SourceChanged
+                })
+            );
+            assert_eq!(storage::load(&db, task.id)?.unwrap().plan, job.plan);
+        }
+        Ok(())
+    }
+
     #[test]
     fn archive_password_follows_source_not_staging_or_basename() {
         let mut a = Task::new("/games".into());

@@ -47,7 +47,7 @@ fn kind(r: &Record) -> &'static str {
     } else if r.install.managed_location() {
         "托管安装"
     } else {
-        "原地登记"
+        "未托管"
     }
 }
 
@@ -393,7 +393,7 @@ impl Core {
                             } else {
                                 p.push(
                                     Field::new("hide", "从游戏库隐藏")
-                                        .note("原地登记的游戏由你管理，文件保持原样")
+                                        .note("保留安装目录和存档")
                                         .off(r.hidden),
                                 );
                             }

@@ -44,7 +44,7 @@ impl Fixture {
     fn plan(&self, mode: ImportMode) -> ImportPlan {
         ImportPlan {
             source: self.source.clone(),
-            library_root: (mode != ImportMode::Reference).then(|| self.library.clone()),
+            library_root: self.library.clone(),
             destination: None,
             mode,
         }
@@ -81,7 +81,7 @@ fn single_file_selection_survives_reopen_and_retry_without_traversing_replacemen
     let cancel = Cancellation::default();
     for (mode, name) in [
         (ImportMode::Copy, "selected.exe"),
-        (ImportMode::Reference, "selected.exe"),
+        (ImportMode::Copy, "selected.nup"),
         (ImportMode::ExtractRar, "selected.part1.rar"),
     ] {
         let fixture = Fixture::new()?;
@@ -96,9 +96,7 @@ fn single_file_selection_survives_reopen_and_retry_without_traversing_replacemen
             prepare_job_creation_with_source_kind(plan.clone(), None, Some(SourceKind::File))?;
         assert_eq!(creation.source_kind(), Some(SourceKind::File));
         let job = create_prepared_idempotent(&fixture.db, uuid::Uuid::new_v4(), creation)?;
-        if mode != ImportMode::Reference {
-            set_destination(&fixture.db, job.id, Path::new("new-target"))?;
-        }
+        set_destination(&fixture.db, job.id, Path::new("OTHER/new-target"))?;
         fs::rename(&selected, &original)?;
         fs::create_dir_all(selected.join("private"))?;
         fs::write(
@@ -142,12 +140,6 @@ fn single_file_selection_survives_reopen_and_retry_without_traversing_replacemen
             Some(PlanBlock::Source(Issue::SourceChanged))
         );
         assert_eq!(preview.source_bytes, None);
-        if mode == ImportMode::Reference {
-            assert_eq!(
-                issue(&source_scope_with_kind(plan, job.source_kind).unwrap_err()),
-                Issue::SourceChanged
-            );
-        }
         fs::rename(&selected, fixture.root.join("outside-selection"))?;
         fs::rename(&original, &selected)?;
         if mode != ImportMode::ExtractRar {
@@ -169,7 +161,8 @@ fn single_file_selection_survives_reopen_and_retry_without_traversing_replacemen
 #[test]
 fn legacy_scope_binding_requires_compatible_evidence() -> Result<()> {
     let fixture = Fixture::new()?;
-    let job = fixture.prepare(ImportMode::Reference)?;
+    let job = fixture.prepare(ImportMode::Copy)?;
+    let job = set_destination(&fixture.db, job.id, Path::new("OTHER/Game"))?;
     assert_eq!(job.source_kind, None);
     assert_eq!(
         issue(&bind_source_kind(&fixture.db, job.id, SourceKind::File).unwrap_err()),
@@ -227,9 +220,9 @@ fn staged_copy_can_choose_destination_later_and_preview_exact_manifest_file() ->
 fn source_changes_and_stale_verification_inhibit_publication() -> Result<()> {
     let fixture = Fixture::new()?;
     let job = fixture.prepare(ImportMode::Copy)?;
-    let job = set_destination(&fixture.db, job.id, Path::new("first"))?;
+    let job = set_destination(&fixture.db, job.id, Path::new("OTHER/first"))?;
     let verified = verify_for_publish(&job, &Cancellation::default())?;
-    let job = set_destination(&fixture.db, job.id, Path::new("second"))?;
+    let job = set_destination(&fixture.db, job.id, Path::new("OTHER/second"))?;
     assert_eq!(
         issue(&publish_verified(&fixture.db, job.id, verified, register).unwrap_err()),
         Issue::Busy
@@ -243,7 +236,7 @@ fn source_changes_and_stale_verification_inhibit_publication() -> Result<()> {
         Issue::SourceChanged
     );
     assert_eq!(fixture.count()?, 0);
-    assert!(!fixture.library.join("second").exists());
+    assert!(!fixture.library.join("OTHER/second").exists());
     Ok(())
 }
 
@@ -251,8 +244,8 @@ fn source_changes_and_stale_verification_inhibit_publication() -> Result<()> {
 fn conflict_preflight_avoids_rereading_source_until_replacement_is_confirmed() -> Result<()> {
     let fixture = Fixture::new()?;
     let job = fixture.prepare(ImportMode::Copy)?;
-    let job = set_destination(&fixture.db, job.id, Path::new("Game"))?;
-    fs::create_dir(fixture.library.join("Game"))?;
+    let job = set_destination(&fixture.db, job.id, Path::new("OTHER/Game"))?;
+    fs::create_dir_all(fixture.library.join("OTHER/Game"))?;
     fs::write(fixture.source.join("save/記録.dat"), b"after prepare")?;
     // Opening the payload before checking the destination would return
     // SourceChanged here. Neither early response authorizes a rename.
@@ -261,7 +254,7 @@ fn conflict_preflight_avoids_rereading_source_until_replacement_is_confirmed() -
         issue(&verify_for_publish(&job, &cancel).err().unwrap()),
         Issue::Conflict
     );
-    fs::remove_dir(fixture.library.join("Game"))?;
+    fs::remove_dir(fixture.library.join("OTHER/Game"))?;
     assert_eq!(
         issue(&verify_for_publish(&job, &cancel).err().unwrap()),
         Issue::SourceChanged
@@ -276,13 +269,16 @@ fn empty_target_and_casefold_collision_stay_intact() -> Result<()> {
     let fixture = Fixture::new()?;
     let job = fixture.prepare(ImportMode::Copy)?;
     for (target, existing) in [("Game", "Game"), ("CAFÉ", "Cafe\u{301}")] {
-        fs::create_dir(fixture.library.join(existing))?;
-        set_destination(&fixture.db, job.id, Path::new(target))?;
+        fs::create_dir_all(fixture.library.join("OTHER").join(existing))?;
+        set_destination(&fixture.db, job.id, &game_destination("OTHER", target)?)?;
         assert_eq!(
             issue(&publish(&fixture.db, job.id, register).unwrap_err()),
             Issue::Conflict
         );
-        assert_eq!(fs::read_dir(fixture.library.join(existing))?.count(), 0);
+        assert_eq!(
+            fs::read_dir(fixture.library.join("OTHER").join(existing))?.count(),
+            0
+        );
     }
     assert_eq!(fixture.count()?, 0);
     Ok(())
@@ -292,13 +288,13 @@ fn empty_target_and_casefold_collision_stay_intact() -> Result<()> {
 fn destination_changed_after_worker_verification_is_rejected_by_actor() -> Result<()> {
     let fixture = Fixture::new()?;
     let job = fixture.prepare(ImportMode::Copy)?;
-    let job = set_destination(&fixture.db, job.id, Path::new("Game"))?;
+    let job = set_destination(&fixture.db, job.id, Path::new("OTHER/Game"))?;
     let verified = verify_for_publish(&job, &Cancellation::default())?;
-    fs::create_dir(fixture.library.join("game"))?;
+    fs::create_dir_all(fixture.library.join("OTHER/game"))?;
     let error = publish_verified(&fixture.db, job.id, verified, register).unwrap_err();
     assert_eq!(issue(&error), Issue::Conflict);
-    assert!(fixture.library.join("game").is_dir());
-    assert!(!fixture.library.join("Game").exists());
+    assert!(fixture.library.join("OTHER/game").is_dir());
+    assert!(!fixture.library.join("OTHER/Game").exists());
     assert_eq!(fixture.count()?, 0);
     Ok(())
 }
@@ -307,7 +303,7 @@ fn destination_changed_after_worker_verification_is_rejected_by_actor() -> Resul
 fn registration_failure_after_atomic_publish_recovers_one_commit() -> Result<()> {
     let fixture = Fixture::new()?;
     let job = fixture.prepare(ImportMode::Copy)?;
-    let job = set_destination(&fixture.db, job.id, Path::new("Game"))?;
+    let job = set_destination(&fixture.db, job.id, Path::new("OTHER/Game"))?;
     let result = publish(&fixture.db, job.id, |transaction, result| {
         register(transaction, result)?;
         anyhow::bail!("simulated database failure after registration write")
@@ -315,7 +311,7 @@ fn registration_failure_after_atomic_publish_recovers_one_commit() -> Result<()>
     assert!(result.is_err());
     assert_eq!(fixture.count()?, 0);
     assert!(fixture.source.exists());
-    assert!(fixture.library.join("Game/起動.exe").is_file());
+    assert!(fixture.library.join("OTHER/Game/起動.exe").is_file());
     assert_eq!(
         load(&fixture.db, job.id)?.unwrap().state,
         JobState::Publishing
@@ -347,13 +343,13 @@ fn move_plan(source_root: &Path, library: &Path) -> Result<(ImportPlan, MoveRoot
     let source = source_root.join("fixture");
     fs::create_dir(&source)?;
     fs::write(source.join("start.exe"), b"synthetic entry")?;
-    fs::create_dir(library)?;
+    fs::create_dir_all(library.join("OTHER"))?;
     let roots = MoveRoots::new(vec![source_root.to_path_buf(), library.to_path_buf()])?;
     Ok((
         ImportPlan {
             source,
-            library_root: Some(library.to_path_buf()),
-            destination: Some("Moved".into()),
+            library_root: library.to_path_buf(),
+            destination: Some("OTHER/Moved".into()),
             mode: ImportMode::Move,
         },
         roots,
@@ -367,7 +363,7 @@ fn explicit_replacement_is_bound_to_the_reviewed_directory_and_recovers() -> Res
         let fixture = Fixture::new()?;
         let library = fixture.root.join("Games");
         let (mut plan, roots) = move_plan(&fixture.root.join("Downloads"), &library)?;
-        let target = library.join("Moved");
+        let target = library.join("OTHER/Moved");
         let old = target.join("old.txt");
         fs::create_dir(&target)?;
         fs::write(&old, b"original")?;
@@ -560,7 +556,7 @@ fn move_review_rechecks_or_abandons_without_replaying_a_rename() -> Result<()> {
         let fixture = Fixture::new()?;
         let library = fixture.root.join("Games");
         let (plan, roots) = move_plan(&fixture.root.join("Downloads"), &library)?;
-        let target = library.join("Moved");
+        let target = library.join("OTHER/Moved");
         let job = create_move_idempotent(&fixture.db, uuid::Uuid::new_v4(), &plan, &roots)?;
         let prepared = prepare_move(
             &job,
@@ -645,7 +641,8 @@ fn cross_mount_move_refuses_and_does_not_stage_a_copy() -> Result<()> {
     assert_eq!(issue(&error), Issue::Unsupported);
     assert!(error.to_string().contains("choose copy"));
     assert!(plan.source.join("start.exe").is_file());
-    assert_eq!(fs::read_dir(&library)?.count(), 0);
+    assert_eq!(fs::read_dir(&library)?.count(), 1);
+    assert_eq!(fs::read_dir(library.join("OTHER"))?.count(), 0);
     Ok(())
 }
 
@@ -667,7 +664,8 @@ fn move_refuses_a_directory_containing_a_steam_library() -> Result<()> {
     .unwrap_err();
     assert_eq!(issue(&error), Issue::UnsafePath);
     assert!(steam.is_dir());
-    assert_eq!(fs::read_dir(library)?.count(), 0);
+    assert_eq!(fs::read_dir(&library)?.count(), 1);
+    assert_eq!(fs::read_dir(library.join("OTHER"))?.count(), 0);
     Ok(())
 }
 
@@ -693,7 +691,7 @@ fn approved_move_recovery_registers_after_rename_and_never_replays_rename() -> R
     )?;
     assert_eq!(recover(&fixture.db, job.id, register)?, Recovery::Ready);
     assert!(plan.source.is_dir());
-    assert!(!library.join("Moved").exists());
+    assert!(!library.join("OTHER/Moved").exists());
 
     let verified = verify_move_for_publish(&job, &cancel, &[], &roots)?;
     std::thread::sleep(std::time::Duration::from_millis(2100));
@@ -702,10 +700,10 @@ fn approved_move_recovery_registers_after_rename_and_never_replays_rename() -> R
         Issue::Review
     );
     assert!(plan.source.is_dir());
-    assert!(!library.join("Moved").exists());
+    assert!(!library.join("OTHER/Moved").exists());
 
     let verified = verify_move_for_publish(&job, &cancel, &[], &roots)?;
-    let occupied = library.join("moved");
+    let occupied = library.join("OTHER/moved");
     fs::create_dir(&occupied)?;
     fs::write(occupied.join("sentinel"), b"existing target")?;
     assert_eq!(
@@ -726,7 +724,7 @@ fn approved_move_recovery_registers_after_rename_and_never_replays_rename() -> R
     assert!(error.to_string().contains("index failure"));
     assert!(!plan.source.exists());
     assert_eq!(fixture.count()?, 0);
-    let target = library.join("Moved");
+    let target = library.join("OTHER/Moved");
     let moved = fs::metadata(target.join("start.exe"))?;
     assert_eq!((original.dev(), original.ino()), (moved.dev(), moved.ino()));
     assert_eq!(
@@ -832,75 +830,129 @@ fn copy_rejects_links_and_leaves_originals_when_space_is_insufficient() -> Resul
 }
 
 #[test]
-fn reference_indexes_metadata_and_rejects_same_size_entry_replacements() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+fn selected_file_is_the_only_payload_and_survives_source_removal() -> Result<()> {
+    for (name, kind) in [
+        ("only.ExE", EntryKind::WindowsExe),
+        ("only.NuP", EntryKind::Nup),
+    ] {
+        let fixture = Fixture::new()?;
+        let source = fixture.source.join(name);
+        fs::write(&source, b"selected")?;
+        let plan = ImportPlan {
+            source: source.clone(),
+            destination: Some(game_destination("OTHER", "Standalone")?),
+            ..fixture.plan(ImportMode::Copy)
+        };
+        let job = create(&fixture.db, &plan)?;
+        let prepared = prepare(&job, &WorkOptions::default(), &Cancellation::default())?;
+        assert_eq!(prepared.files().collect::<Vec<_>>(), [Path::new(name)]);
+        record_prepared(&fixture.db, job.id, &prepared)?;
+        let result = publish(&fixture.db, job.id, register)?;
+        assert_eq!(result.path, fixture.library.join("OTHER/Standalone"));
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].path, Path::new(name));
+        assert_eq!(result.entries[0].kind, kind);
+        assert!(directory_registration(&fixture.db, job.id, &result.origin)?);
+        assert_eq!(fs::read_dir(&result.path)?.count(), 1);
+        assert_eq!(fs::read(&source)?, b"selected");
+        fs::remove_file(source)?;
+        assert_eq!(fs::read(result.path.join(name))?, b"selected");
+    }
+    Ok(())
+}
+
+#[test]
+fn plan_requires_a_library_and_a_classified_destination_before_publication() -> Result<()> {
     let fixture = Fixture::new()?;
-    let native = fixture.source.join("native");
-    fs::write(&native, b"#!/bin/sh")?;
-    fs::set_permissions(&native, fs::Permissions::from_mode(0o755))?;
-    fs::File::create(fixture.source.join("data.pak"))?.set_len(1024 * 1024 * 1024)?;
-    fs::File::create(fixture.source.join("Game.NuP"))?.set_len(8 * 1024 * 1024 * 1024)?;
-    let read_count = || -> Result<u64> {
-        let io = fs::read_to_string("/proc/thread-self/io")?;
-        Ok(io
-            .lines()
-            .find_map(|s| s.strip_prefix("rchar: "))
-            .unwrap()
-            .parse()?)
-    };
-    let before = read_count()?;
-    let start = std::time::Instant::now();
-    let job = fixture.prepare(ImportMode::Reference)?;
-    let prepared = job.prepared.as_ref().unwrap();
-    assert!(prepared
-        .entries
-        .iter()
-        .any(|e| e.kind == EntryKind::NativeExecutable));
-    assert!(prepared.entries.iter().any(|candidate| {
-        candidate.path == Path::new("Game.NuP") && candidate.kind == EntryKind::Nup
-    }));
-    assert!(prepared.contains_file(Path::new("data.pak")));
-    assert!(!prepared.contains_file(Path::new("save")));
-    verify_for_publish(&job, &Cancellation::default())?;
-    let read = read_count()? - before;
-    eprintln!(
-        "9 GiB reference prepare + verify: {:?}, {read} rchar",
-        start.elapsed()
-    );
-    assert!(read < 8 * 1024 * 1024, "full payload was read");
-    let replacement = fixture.root.join("replacement");
-    fs::write(&replacement, b"synthetic entry")?;
-    fs::rename(replacement, fixture.source.join("起動.exe"))?;
-    assert!(open_preview(&job, Path::new("起動.exe")).is_err());
+    let mut plan = fixture.plan(ImportMode::Copy);
+    let mut missing = serde_json::to_value(&plan)?;
+    missing.as_object_mut().unwrap().remove("library_root");
+    assert!(serde_json::from_value::<ImportPlan>(missing).is_err());
+    let job = fixture.prepare(ImportMode::Copy)?;
     assert_eq!(
         issue(&publish(&fixture.db, job.id, register).unwrap_err()),
-        Issue::SourceChanged
+        Issue::UnsafePath
     );
+    for invalid in [
+        "Game",
+        "unknown/Game",
+        "OTHER/Game/child",
+        "OTHER//Game",
+        "OTHER/.hidden",
+        "OTHER/steamapps",
+        "OTHER/..",
+        "/OTHER/Game",
+    ] {
+        plan.destination = Some(invalid.into());
+        assert_eq!(
+            issue(&create(&fixture.db, &plan).unwrap_err()),
+            Issue::UnsafePath
+        );
+        assert_eq!(
+            issue(&set_destination(&fixture.db, job.id, Path::new(invalid)).unwrap_err()),
+            Issue::UnsafePath
+        );
+    }
+    assert_eq!(load(&fixture.db, job.id)?.unwrap(), job);
     assert_eq!(fixture.count()?, 0);
     Ok(())
 }
 
 #[test]
-fn single_file_reference_uses_database_boundary_and_never_owns_source() -> Result<()> {
+fn a_prepared_move_cannot_be_published_as_a_copy() -> Result<()> {
     let fixture = Fixture::new()?;
-    let mut plan = fixture.plan(ImportMode::Reference);
-    plan.source = fixture.source.join("起動.exe");
-    let job = create(&fixture.db, &plan)?;
-    let prepared = prepare(&job, &WorkOptions::default(), &Cancellation::default())?;
-    record_prepared(&fixture.db, job.id, &prepared)?;
-    let failure = publish(&fixture.db, job.id, |transaction, result| {
-        register(transaction, result)?;
-        anyhow::bail!("index transaction rollback")
-    });
-    assert!(failure.is_err());
+    let library = fixture.root.join("Games");
+    let (plan, roots) = move_plan(&fixture.root.join("Downloads"), &library)?;
+    let job = create_move_idempotent(&fixture.db, uuid::Uuid::new_v4(), &plan, &roots)?;
+    let cancel = Cancellation::default();
+    let prepared = prepare_move(&job, &WorkOptions::default(), &cancel, &[], &roots)?;
+    let mut job = record_prepared(&fixture.db, job.id, &prepared)?;
+    job.plan.mode = ImportMode::Copy;
+    assert_eq!(
+        issue(&verify_for_publish(&job, &cancel).err().unwrap()),
+        Issue::Review
+    );
+    assert!(plan.source.join("start.exe").is_file());
+    assert!(!library.join("OTHER/Moved").exists());
+    Ok(())
+}
+
+#[test]
+fn copy_never_adopts_or_overwrites_its_source_even_inside_the_library() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.library = fixture.root.join("Games");
+    let category = fixture.library.join("VN");
+    let game = category.join("Game");
+    fs::create_dir_all(&game)?;
+    fs::write(game.join("start.exe"), b"original")?;
+    let roots = MoveRoots::new(vec![fixture.library.clone()])?;
+    for source in [&game, &category] {
+        let plan = ImportPlan {
+            source: source.clone(),
+            destination: Some(game_destination("VN", "Game")?),
+            ..fixture.plan(ImportMode::Copy)
+        };
+        let job = create(&fixture.db, &plan)?;
+        let cancel = Cancellation::default();
+        let prepared = prepare(&job, &WorkOptions::default(), &cancel)?;
+        let job = record_prepared(&fixture.db, job.id, &prepared)?;
+        assert!(replacement_candidate(&job, &cancel, &[], &roots).is_err());
+        assert_eq!(
+            issue(&publish(&fixture.db, job.id, register).unwrap_err()),
+            Issue::Conflict
+        );
+        if source == category.as_path() {
+            set_destination(&fixture.db, job.id, Path::new("VN/Other"))?;
+            assert_eq!(
+                issue(&publish(&fixture.db, job.id, register).unwrap_err()),
+                Issue::Conflict
+            );
+            assert!(!category.join("Other").exists());
+        }
+        cleanup(&request_cancel(&fixture.db, job.id)?)?;
+    }
+    assert_eq!(fs::read(game.join("start.exe"))?, b"original");
     assert_eq!(fixture.count()?, 0);
-    assert_eq!(load(&fixture.db, job.id)?.unwrap().state, JobState::Ready);
-    let result = publish(&fixture.db, job.id, register)?;
-    assert_eq!(result.path, plan.source);
-    assert_eq!(result.origin, RootIdentity::capture(&fixture.source)?);
-    cleanup(&request_cancel(&fixture.db, job.id)?)?;
-    assert!(result.path.is_file());
-    assert_eq!(fixture.count()?, 1);
     Ok(())
 }
 
@@ -950,7 +1002,7 @@ fn protected_installation_rejects_staging_inside_it_but_allows_library_parent() 
     let protected = [installed.clone(), fixture.library.join(".wdeck-staging")];
     for library_root in [&installed, &installed.join("subdirectory")] {
         let plan = ImportPlan {
-            library_root: Some(library_root.clone()),
+            library_root: library_root.clone(),
             ..fixture.plan(ImportMode::Copy)
         };
         let job = create(&fixture.db, &plan)?;
@@ -970,7 +1022,7 @@ fn protected_installation_rejects_staging_inside_it_but_allows_library_parent() 
 fn unsupported_filesystem_cannot_be_a_library() -> Result<()> {
     let fixture = Fixture::new()?;
     let plan = ImportPlan {
-        library_root: Some("/proc".into()),
+        library_root: "/proc".into(),
         ..fixture.plan(ImportMode::Copy)
     };
     assert_eq!(

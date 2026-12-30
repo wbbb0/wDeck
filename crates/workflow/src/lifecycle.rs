@@ -66,8 +66,7 @@ impl Workflow {
         task.is_draft()
             && task.source.is_none()
             && task.remote.is_none()
-            && task.mode == ImportMode::Reference
-            && !task.mode_explicit
+            && task.mode.is_none()
             && task.name.is_empty()
             && task.maker.is_empty()
             && task.query.is_empty()

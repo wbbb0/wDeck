@@ -738,11 +738,7 @@ fn prepare_download(
     validate_plan(&job.plan, false)?;
     let mode = job.plan.mode;
     let archive = mode == ImportMode::ExtractRar;
-    let root = job
-        .plan
-        .library_root
-        .as_deref()
-        .ok_or_else(|| problem(Issue::Review, "missing library"))?;
+    let root = &job.plan.library_root;
     let name = job
         .plan
         .source
@@ -936,7 +932,7 @@ fn prepare_download(
         origin: RootIdentity::from_dir(&payload)?,
         strategy: Strategy::Payload,
         source,
-        library: Some(library.identity()?),
+        library: library.identity()?,
         artifact: stage.payload()?.1,
         tree,
         archive: volumes,
@@ -965,7 +961,7 @@ mod tests {
         let pending = prepare_job_creation_with_source_kind(
             ImportPlan {
                 source: source.clone(),
-                library_root: Some(root.into()),
+                library_root: root.into(),
                 destination: None,
                 mode: ImportMode::Copy,
             },
@@ -1086,7 +1082,7 @@ mod tests {
         let source = input_path(temp.path(), id, ImportMode::Copy, true, "game")?;
         let plan = ImportPlan {
             source,
-            library_root: Some(temp.path().into()),
+            library_root: temp.path().into(),
             destination: None,
             mode: ImportMode::Copy,
         };
@@ -1145,7 +1141,7 @@ mod tests {
             prepare_job_creation_with_source_kind(
                 ImportPlan {
                     source,
-                    library_root: Some(temp.path().into()),
+                    library_root: temp.path().into(),
                     destination: None,
                     mode: ImportMode::Copy,
                 },
@@ -1216,7 +1212,7 @@ mod tests {
         let source = input_path(root, id, ImportMode::Copy, true, "game")?;
         let plan = ImportPlan {
             source: source.clone(),
-            library_root: Some(root.into()),
+            library_root: root.into(),
             destination: None,
             mode: ImportMode::Copy,
         };
@@ -1285,7 +1281,7 @@ mod tests {
         let pending = prepare_job_creation_with_source_kind(
             ImportPlan {
                 source,
-                library_root: Some(root.into()),
+                library_root: root.into(),
                 destination: None,
                 mode: ImportMode::Copy,
             },

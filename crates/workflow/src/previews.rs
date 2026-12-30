@@ -290,8 +290,11 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(w.root(), next);
-        assert_eq!(w.tasks[&key].root, next);
-        assert_eq!(w.tasks[&other].root, next);
+        assert_eq!(w.tasks[&key].root, root);
+        assert_eq!(w.tasks[&other].root, root);
+        assert_eq!(w.tasks[&key].revision, rev);
+        let fresh = shown_task(w.add(&db)?);
+        assert_eq!(w.tasks[&fresh].root, next);
         Ok(())
     }
 }

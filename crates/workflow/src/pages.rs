@@ -36,7 +36,9 @@ pub(crate) fn status(task: &Task) -> &'static str {
         Step::Preparing if task.issue == Some(Issue::SourceUnavailable) => "等待来源可访问",
         Step::Preparing if task.issue.is_some() => "等待处理",
         Step::Preparing if task.remote.is_some() && task.progress.is_none() => "正在检查来源",
-        Step::Preparing => preparing(task.mode, task.progress.map(|progress| progress.phase)),
+        Step::Preparing => task.mode.map_or("正在核对资料", |mode| {
+            preparing(mode, task.progress.map(|progress| progress.phase))
+        }),
         Step::Entry => "条目与入口",
         Step::Metadata => "游戏资料",
         Step::Artwork => "封面和图标",
@@ -53,14 +55,15 @@ pub(crate) fn status(task: &Task) -> &'static str {
             "正在核对入库结果"
         }
         Step::Publishing => match task.mode {
-            ImportMode::Reference => "正在校验并登记原位置",
-            ImportMode::Move => "正在核对并移动目录",
-            ImportMode::Copy | ImportMode::ExtractRar => "正在校验并入库",
+            Some(ImportMode::Move) => "正在核对并移动目录",
+            Some(ImportMode::Copy | ImportMode::ExtractRar) => "正在校验并入库",
+            None => "核对游戏资料",
         },
         Step::Done if task.cleanup_message.is_some() => "原件处理完成",
-        Step::Done if task.existing.is_none() && task.mode == ImportMode::Reference => "已登记",
         Step::Done => "已入库",
-        Step::Cancelling if matches!(task.mode, ImportMode::Copy | ImportMode::ExtractRar) => {
+        Step::Cancelling
+            if matches!(task.mode, Some(ImportMode::Copy | ImportMode::ExtractRar)) =>
+        {
             "取消中 · 清理暂存"
         }
         Step::Cancelling => "正在取消任务",
@@ -70,12 +73,11 @@ pub(crate) fn status(task: &Task) -> &'static str {
 
 fn preparing(mode: ImportMode, phase: Option<WorkPhase>) -> &'static str {
     let phase = phase.unwrap_or(match mode {
-        ImportMode::Reference | ImportMode::Move => WorkPhase::Scan,
+        ImportMode::Move => WorkPhase::Scan,
         ImportMode::Copy => WorkPhase::Copy,
         ImportMode::ExtractRar => WorkPhase::ReadVolumes,
     });
     match (phase, mode) {
-        (WorkPhase::Scan, ImportMode::Reference) => "正在扫描原位置",
         (WorkPhase::Scan, ImportMode::Move) => "正在检查待移动目录",
         (WorkPhase::Scan, _) => "正在扫描来源",
         (WorkPhase::Copy, _) => "正在复制到暂存",
@@ -85,23 +87,29 @@ fn preparing(mode: ImportMode, phase: Option<WorkPhase>) -> &'static str {
         (WorkPhase::Reextract, _) => "重新解包并校验",
         (WorkPhase::Extract, _) => "正在解包到暂存",
         (WorkPhase::VerifySource, _) => "正在校验来源",
-        (WorkPhase::Verify, ImportMode::Reference | ImportMode::Move) => "正在校验原文件",
+        (WorkPhase::Verify, ImportMode::Move) => "正在校验原文件",
         (WorkPhase::Verify, _) => "正在校验暂存文件",
     }
 }
 
 pub(crate) fn prepared_status(mode: ImportMode) -> &'static str {
     match mode {
-        ImportMode::Reference => "原位置扫描完成",
         ImportMode::Move => "目录检查完成，确认后才会移动",
         ImportMode::Copy => "文件已复制到暂存",
         ImportMode::ExtractRar => "文件已解包到暂存",
     }
 }
 
+fn mode_label(mode: ImportMode) -> &'static str {
+    match mode {
+        ImportMode::Copy => "复制到库",
+        ImportMode::ExtractRar => "解包 RAR",
+        ImportMode::Move => "移动到库",
+    }
+}
+
 fn source_mode(mode: ImportMode) -> (&'static str, &'static str) {
     match mode {
-        ImportMode::Reference => ("索引现有文件", "只索引本地文件，不创建副本"),
         ImportMode::Copy => ("复制到暂存", "先复制到目标库的暂存区，确认后入库"),
         ImportMode::ExtractRar => ("解包到暂存", "先解包到目标库的暂存区，确认后入库"),
         ImportMode::Move => ("检查待移动目录", "核对新旧路径并确认后才移动"),
@@ -111,7 +119,6 @@ fn source_mode(mode: ImportMode) -> (&'static str, &'static str) {
 fn blocked_reason(block: wdeck_storage::PlanBlock) -> &'static str {
     use wdeck_storage::PlanBlock;
     match block {
-        PlanBlock::Source(Issue::Unsupported) => "来源不支持原地登记，可选择复制或解包",
         PlanBlock::Source(issue) => self::issue(issue),
         PlanBlock::Target(Issue::Unsupported | Issue::UnsafePath) => {
             "目标需为受支持且与来源独立的本地库"
@@ -147,11 +154,11 @@ fn byte_label(bytes: Option<u64>) -> String {
 
 pub(crate) fn handling(task: &Task) -> &'static str {
     match task.mode {
-        ImportMode::Reference => "原地登记",
-        ImportMode::Copy if task.source_directory == Some(false) => "复制到库，保留原文件",
-        ImportMode::Copy => "复制到库，保留原目录",
-        ImportMode::Move => "移动到库",
-        ImportMode::ExtractRar => "解包入库，保留压缩包",
+        Some(ImportMode::Copy) if task.source_directory == Some(false) => "复制到库，保留原文件",
+        Some(ImportMode::Copy) => "复制到库，保留原目录",
+        Some(ImportMode::Move) => "移动到库",
+        Some(ImportMode::ExtractRar) => "解包入库，保留压缩包",
+        None => "未选择文件处理方式",
     }
 }
 
@@ -189,14 +196,11 @@ pub(crate) fn task_issue(task: &Task, failure: Issue) -> &'static str {
         return "来源包含不支持的链接、特殊文件或不安全的路径，请重新选择";
     }
     match (task.mode, failure) {
-        (ImportMode::Reference, Issue::Unsupported) => {
-            "此来源不支持原地登记。请取消后改用「复制到库」。"
-        }
-        (ImportMode::Move, Issue::Busy) => "请先关闭正在使用此目录的程序",
-        (ImportMode::Move, Issue::Unsupported | Issue::UnsafePath | Issue::Limit) => {
+        (Some(ImportMode::Move), Issue::Busy) => "请先关闭正在使用此目录的程序",
+        (Some(ImportMode::Move), Issue::Unsupported | Issue::UnsafePath | Issue::Limit) => {
             "此目录不符合移动条件。跨盘或无法检查的来源可选择复制。"
         }
-        (ImportMode::Move, Issue::Review) if task.step == Step::Confirm => "请重新确认移动",
+        (Some(ImportMode::Move), Issue::Review) if task.step == Step::Confirm => "请重新确认移动",
         _ => issue(failure),
     }
 }
@@ -219,8 +223,15 @@ fn password_field(task: &Task) -> Option<Field> {
 }
 
 fn create_retry(task: &Task) -> Field {
-    button("retry-create", "重新核对并创建任务")
-        .unavailable_if(selected_source_kind(task).is_none(), RESELECT_SOURCE)
+    button(
+        "retry-create",
+        if task.needs_move_check() {
+            "重新核对移动来源"
+        } else {
+            "重新核对并创建任务"
+        },
+    )
+    .unavailable_if(selected_source_kind(task).is_none(), RESELECT_SOURCE)
 }
 
 fn prepare_retry(task: &Task) -> Field {
@@ -230,7 +241,9 @@ fn prepare_retry(task: &Task) -> Field {
         .is_some_and(|job| job_source_kind(task, job).is_none());
     button(
         "retry",
-        if task.remote.is_some() {
+        if task.needs_move_check() {
+            "重新核对移动来源"
+        } else if task.remote.is_some() {
             "重试导入"
         } else {
             "重新准备文件"
@@ -305,11 +318,11 @@ pub(crate) fn failure(task: &Task, can_sample: bool, in_operation: bool) -> Page
         Step::Preparing if task.recheck_failed => "复核导入位置",
         Step::Creating => "核对导入位置",
         Step::Preparing => match task.mode {
-            ImportMode::Reference => "检查来源文件",
-            ImportMode::Copy if task.remote.is_some() => "下载或校验文件",
-            ImportMode::Copy => "复制或校验文件",
-            ImportMode::ExtractRar => "读取或解包 RAR",
-            ImportMode::Move => "检查待移动的目录",
+            Some(ImportMode::Copy) if task.remote.is_some() => "下载或校验文件",
+            Some(ImportMode::Copy) => "复制或校验文件",
+            Some(ImportMode::ExtractRar) => "读取或解包 RAR",
+            Some(ImportMode::Move) => "检查待移动的目录",
+            None => "核对游戏资料",
         },
         Step::Confirm | Step::Publishing => "发布到游戏库",
         _ => "核对入库结果",
@@ -445,12 +458,7 @@ pub(crate) fn page(
     can_sample: bool,
 ) -> Page {
     let step = task.page_step();
-    let move_available = task.source_directory != Some(false)
-        && task
-            .source
-            .as_ref()
-            .is_some_and(|source| move_roots.allows(source));
-    let move_library = move_roots.allows_library(&task.root);
+    let move_available = task.move_available(move_roots);
     let mut page = Page::new(
         format!("{key}/{}/{:?}", task.id, step),
         if task.is_draft() {
@@ -488,7 +496,6 @@ pub(crate) fn page(
             progress.download.is_none() && (progress.bytes != 0 || progress.entries != 0)
         }) {
             let label = match progress.phase {
-                WorkPhase::Scan if task.mode == ImportMode::Reference => "已索引文件大小",
                 WorkPhase::Scan => "已扫描",
                 WorkPhase::Copy if task.remote.is_some() => "已下载",
                 WorkPhase::Copy => "已复制",
@@ -497,10 +504,12 @@ pub(crate) fn page(
                 WorkPhase::Recover => "已读取恢复数据",
                 WorkPhase::Reextract => "已解包",
                 WorkPhase::Extract => "已解包",
-                WorkPhase::VerifySource if task.mode == ImportMode::ExtractRar => "已校验分卷",
+                WorkPhase::VerifySource if task.mode == Some(ImportMode::ExtractRar) => {
+                    "已校验分卷"
+                }
                 WorkPhase::VerifySource => "已校验来源",
                 WorkPhase::Verify
-                    if matches!(task.mode, ImportMode::Copy | ImportMode::ExtractRar) =>
+                    if matches!(task.mode, Some(ImportMode::Copy | ImportMode::ExtractRar)) =>
                 {
                     "已校验暂存"
                 }
@@ -557,7 +566,9 @@ pub(crate) fn page(
     let mut footer = Vec::new();
     match step {
         Step::Source => {
-            let (start_label, mode_note) = source_mode(task.mode);
+            let (start_label, mode_note) = task
+                .mode
+                .map_or(("选择来源", "请选择文件或目录"), source_mode);
             let known_kind = selected_source_kind(task).is_some();
             if task.existing.is_some() {
                 page.push(
@@ -571,38 +582,55 @@ pub(crate) fn page(
                     .as_ref()
                     .and_then(|source| source.file_name())
                     .and_then(|name| name.to_str());
-                let choices = [
-                    (ImportMode::Reference, "原地登记"),
-                    (ImportMode::Copy, "复制到库"),
-                    (ImportMode::ExtractRar, "解包 RAR"),
-                    (ImportMode::Move, "移动到库"),
-                ];
-                let show_move = move_available || task.mode == ImportMode::Move;
-                let modes = choices
+                let choices = task.source_modes(move_available);
+                let mut modes = choices
                     .iter()
-                    .take(if show_move { 4 } else { 3 })
-                    .map(|(mode, label)| {
-                        if task
+                    .map(|&mode| {
+                        let label = mode_label(mode);
+                        let label = if task
                             .preview_plan
-                            .is_some_and(|plan| plan.blocked(*mode).is_some())
+                            .is_some_and(|plan| plan.blocked(mode).is_some())
                         {
                             format!("{label} · 不可用")
                         } else {
-                            (*label).into()
-                        }
+                            label.into()
+                        };
+                        (crate::mode_value(mode).to_owned(), label)
                     })
-                    .collect::<Vec<String>>();
+                    .collect::<Vec<_>>();
+                let mut selected = choices.iter().position(|mode| Some(*mode) == task.mode);
+                if selected.is_none()
+                    && task.mode == Some(ImportMode::Move)
+                    && choices.contains(&ImportMode::Copy)
+                {
+                    // The empty value is display-only; changing to Copy requires an explicit choice.
+                    modes.insert(0, (String::new(), "移动到库 · 不可用".into()));
+                    selected = Some(0);
+                }
+                let mode_unavailable = if selected.is_none() {
+                    Some("请重新选择来源")
+                } else if choices.len() == 1 {
+                    task.preview_plan
+                        .and_then(|plan| plan.blocked(choices[0]))
+                        .map(blocked_reason)
+                } else {
+                    None
+                };
                 page.row([
                     button("pick-source", "选择来源")
                         .section("文件来源")
                         .value(source.unwrap_or_default()),
-                    if task.single_package() && task.remote.is_none() {
+                    if task.source_directory == Some(false)
+                        && task.mode == Some(ImportMode::Copy)
+                        && choices == [ImportMode::Copy]
+                        && task.remote.is_none()
+                    {
                         Field::new("mode", "复制到独立游戏目录")
                             .note("保留原文件")
                             .readonly()
                     } else if task.remote.is_some() {
                         Field::new("mode", "网络来源 · 只读")
-                            .value(if task.mode == ImportMode::ExtractRar {
+                            .value(if task.mode == Some(ImportMode::ExtractRar) {
                                 "下载并解包 RAR"
                             } else {
                                 "下载到库"
@@ -611,17 +639,19 @@ pub(crate) fn page(
                     } else {
                         Field::new("mode", "文件处理")
                             .note(mode_note)
-                            .choice(modes, mode_index(task.mode))
+                            .choice_with_values(modes, selected.unwrap_or(0))
+                            .unavailable_if(
+                                mode_unavailable.is_some(),
+                                mode_unavailable.unwrap_or_default(),
+                            )
                     },
                 ]);
-                if task.mode != ImportMode::Reference {
-                    page.push(
-                        Field::new("library-root", "目标库")
-                            .section("存放位置")
-                            .value(task.root.to_string_lossy())
-                            .readonly(),
-                    );
-                }
+                page.push(
+                    Field::new("library-root", "目标库")
+                        .section("存放位置")
+                        .value(task.root.to_string_lossy())
+                        .readonly(),
+                );
                 if let Some(summary) = &task.remote_summary {
                     page.push(Field::new("download", "预计下载").value(summary).readonly());
                 }
@@ -633,11 +663,8 @@ pub(crate) fn page(
                     };
                     let preview = task.preview_plan;
                     let estimate = preview
-                        .and_then(|plan| plan.write_bytes(task.mode))
-                        .or_else(|| {
-                            matches!(task.mode, ImportMode::Reference | ImportMode::Move)
-                                .then_some(0)
-                        });
+                        .and_then(|plan| task.mode.and_then(|mode| plan.write_bytes(mode)))
+                        .or_else(|| (task.mode == Some(ImportMode::Move)).then_some(0));
                     page.row([
                         Field::new("plan-write", "预计写入文件")
                             .value(byte_label(estimate))
@@ -655,6 +682,17 @@ pub(crate) fn page(
                                 "核对来源与空间"
                             },
                         )
+                        .note(
+                            if task.is_draft()
+                                && task.move_in_scope(move_roots)
+                                && task.preview_plan.is_none()
+                                && task.plan_check.is_none()
+                            {
+                                "如需移动，请先核对来源与空间"
+                            } else {
+                                ""
+                            },
+                        )
                         .unavailable_if(
                             check_unavailable.is_some(),
                             check_unavailable.unwrap_or_default(),
@@ -664,12 +702,15 @@ pub(crate) fn page(
                         page.progress = "正在核对来源与空间".into();
                     }
                     if let Some(preview) = preview {
-                        for (index, (mode, label)) in choices.into_iter().enumerate() {
+                        for &mode in choices {
                             if let Some(reason) = preview.blocked(mode) {
                                 page.push(
-                                    Field::new(format!("plan-mode-{index}"), label)
-                                        .note(blocked_reason(reason))
-                                        .readonly(),
+                                    Field::new(
+                                        format!("plan-mode-{}", crate::mode_value(mode)),
+                                        mode_label(mode),
+                                    )
+                                    .note(blocked_reason(reason))
+                                    .readonly(),
                                 );
                             }
                         }
@@ -680,15 +721,18 @@ pub(crate) fn page(
                 None
             } else if task.source.is_none() {
                 Some("请选择来源")
-            } else if !known_kind {
+            } else if !known_kind || task.mode.is_none() {
                 Some(RESELECT_SOURCE)
             } else if task.plan_check.is_some() {
                 Some("正在核对导入位置")
-            } else if task.mode == ImportMode::Move && !(move_available && move_library) {
-                Some("移动需符合 Downloads 或 Games 的本地目录范围")
+            } else if !task
+                .mode
+                .is_some_and(|mode| task.source_modes(move_available).contains(&mode))
+            {
+                Some("文件处理方式已不可用，请重新选择来源")
             } else {
                 task.preview_plan
-                    .and_then(|plan| plan.blocked(task.mode))
+                    .and_then(|plan| task.mode.and_then(|mode| plan.blocked(mode)))
                     .map(blocked_reason)
             };
             footer.push(
@@ -780,18 +824,17 @@ pub(crate) fn page(
             if let Some(entry) = task.entry.as_deref().filter(|_| task.existing.is_none()) {
                 page.path("entry-final", "启动入口", entry);
             }
-            let blocked =
-                task.new_import() && task.runner.platform().is_some() && !task.platform_confirmed
-                    || crate::editor::blocked(task)
-                    || task.name.trim().is_empty()
-                    || task.existing.is_none()
-                        && (task.entry.is_none()
-                            || task.mode != ImportMode::Reference && destination(task).is_err());
+            let blocked = task.new_import()
+                && task.runner.platform().is_some()
+                && !task.platform_confirmed
+                || crate::editor::blocked(task)
+                || task.name.trim().is_empty()
+                || task.existing.is_none() && (task.entry.is_none() || destination(task).is_err());
             let label = if task.managed_target().is_ok_and(|x| x.is_some()) {
                 "继续核对移动"
             } else if task.existing.is_some() {
                 "保存资料"
-            } else if task.mode == ImportMode::Move {
+            } else if task.mode == Some(ImportMode::Move) {
                 "继续确认移动"
             } else {
                 "确认导入"
@@ -811,7 +854,7 @@ pub(crate) fn page(
             page.push(
                 button("confirm-move", "确认移动")
                     .primary()
-                    .off(!move_available || !move_library || destination(task).is_err()),
+                    .off(!move_available || destination(task).is_err()),
             );
             page.primary = "confirm-move".into();
             page.cursor = "move-source-0".into();
@@ -850,7 +893,7 @@ pub(crate) fn page(
             page.note = "只处理下列原件，已入库的游戏会保留。".into();
             if let Some(job) = &task.prepared {
                 let sources = wdeck_storage::cleanup_sources(job, move_roots);
-                if task.mode == ImportMode::ExtractRar {
+                if task.mode == Some(ImportMode::ExtractRar) {
                     if let Some(parent) = job.plan.source.parent() {
                         page.path("trash-parent", "所在目录", parent);
                     }
@@ -877,11 +920,11 @@ pub(crate) fn page(
             } else if let Some(job) = task
                 .prepared
                 .as_ref()
-                .filter(|_| matches!(task.mode, ImportMode::Copy | ImportMode::ExtractRar))
+                .filter(|_| matches!(task.mode, Some(ImportMode::Copy | ImportMode::ExtractRar)))
             {
                 let sources = wdeck_storage::cleanup_sources(job, move_roots);
                 if !sources.is_empty() {
-                    page.note = if task.mode == ImportMode::Copy {
+                    page.note = if task.mode == Some(ImportMode::Copy) {
                         "清理复制前的原件？"
                     } else {
                         "清理原压缩分卷？"
@@ -907,7 +950,7 @@ pub(crate) fn page(
                 }
             }
         }
-        Step::Review if task.mode == ImportMode::Move => {
+        Step::Review if task.mode == Some(ImportMode::Move) => {
             page.note = "移动结果不确定。重新检查只核对路径和登记状态，不再次移动。".into();
             if let Some(source) = &task.source {
                 page.path("review-origin", "原位置", source);
@@ -989,10 +1032,6 @@ pub(crate) fn page(
                     "关闭"
                 } else if task.relocation.is_some() {
                     "取消移动"
-                } else if task.mode == ImportMode::Reference
-                    && task.issue == Some(Issue::Unsupported)
-                {
-                    "取消原地登记"
                 } else {
                     "取消导入"
                 },
@@ -1052,7 +1091,7 @@ pub(super) fn entry_fields(page: &mut Page, task: &Task) {
             "请选择启动文件"
         }
     } else if task.discovering_entries()
-        || task.collecting_entries() && task.mode == ImportMode::Copy
+        || task.collecting_entries() && task.mode == Some(ImportMode::Copy)
     {
         if rows.peek().is_some() {
             "文件校验完成后可入库"
@@ -1110,15 +1149,6 @@ pub(crate) fn runner_label(runner: Runner) -> &'static str {
     }
 }
 
-pub(crate) fn mode_index(mode: ImportMode) -> usize {
-    match mode {
-        ImportMode::Reference => 0,
-        ImportMode::Copy => 1,
-        ImportMode::Move => 3,
-        ImportMode::ExtractRar => 2,
-    }
-}
-
 pub(crate) fn runner_index(runner: Runner) -> usize {
     match runner {
         Runner::Proton | Runner::Steam | Runner::Emulated(_) => 0,
@@ -1142,7 +1172,7 @@ mod tests {
         let mut task = Task::new("/library".into());
         task.source = Some("/download/Game".into());
         task.source_directory = Some(true);
-        task.mode = ImportMode::Copy;
+        task.mode = Some(ImportMode::Copy);
         let roots = MoveRoots::default();
         let source = page(&crate::task_key(task.id), &task, &roots, false, false);
         assert_eq!(field(&source, "pick-source").section, "文件来源");
@@ -1171,6 +1201,91 @@ mod tests {
     }
 
     #[test]
+    fn source_modes_use_stable_values_and_reject_removed_or_unavailable_modes() {
+        let roots = MoveRoots::default();
+        let mut task = Task::new("/library".into());
+        let empty = page("import:test", &task, &roots, false, false);
+        assert!(!empty.accepts(empty.revision, "start", ""));
+        for value in ["0", "1", "2", "3"] {
+            assert!(!empty.accepts(empty.revision, "mode", value));
+        }
+        assert!(empty.field("library-root").is_some());
+
+        for (source, directory, mode, accepted) in [
+            ("/download/Game", true, ImportMode::Copy, "1"),
+            (
+                "/download/Game.part1.rar",
+                false,
+                ImportMode::ExtractRar,
+                "2",
+            ),
+        ] {
+            task.source = Some(source.into());
+            task.source_directory = Some(directory);
+            task.mode = Some(mode);
+            let rendered = page("import:test", &task, &roots, false, false);
+            for value in ["0", "1", "2", "3"] {
+                assert_eq!(
+                    rendered.accepts(rendered.revision, "mode", value),
+                    value == accepted
+                );
+            }
+            assert!(rendered.accepts(rendered.revision, "start", ""));
+            assert!(!serde_json::to_string(&rendered)
+                .unwrap()
+                .contains("原地登记"));
+        }
+
+        task.source = Some("/download/Game.exe".into());
+        task.source_directory = Some(false);
+        task.mode = Some(ImportMode::Copy);
+        let single = page("import:test", &task, &roots, false, false);
+        for value in ["0", "1", "2", "3"] {
+            assert!(!single.accepts(single.revision, "mode", value));
+        }
+        assert!(single.accepts(single.revision, "start", ""));
+
+        task.mode = Some(ImportMode::Move);
+        let stale = page("import:test", &task, &roots, false, false);
+        assert!(!stale.accepts(stale.revision, "start", ""));
+        assert!(stale.accepts(stale.revision, "mode", "1"));
+        assert!(!stale.accepts(stale.revision, "mode", "3"));
+        assert!(!stale.accepts(stale.revision, "mode", ""));
+        assert_eq!(task.mode, Some(ImportMode::Move));
+        assert_eq!(create_retry(&task).label, "重新核对移动来源");
+        assert_eq!(prepare_retry(&task).label, "重新核对移动来源");
+        task.mode = None;
+        let missing = page("import:test", &task, &roots, false, false);
+        assert!(!missing.accepts(missing.revision, "start", ""));
+    }
+
+    #[test]
+    fn blocked_plan_keeps_selected_mode_and_disables_start() {
+        let mut task = Task::new("/library".into());
+        task.source = Some(PathBuf::from(format!("/missing-import-source-{}", task.id)));
+        task.source_directory = Some(true);
+        task.mode = Some(ImportMode::Copy);
+        let roots = MoveRoots::default();
+        task.preview_plan = Some(wdeck_storage::preview_import(
+            task.source.as_deref().unwrap(),
+            &task.root,
+            &roots,
+            false,
+            &wdeck_storage::Cancellation::default(),
+        ));
+        let rendered = page("import:test", &task, &roots, false, false);
+        assert!(!rendered.accepts(rendered.revision, "start", ""));
+        assert!(rendered.field("plan-mode-1").is_some());
+        assert_eq!(field(&rendered, "mode").choice_index("1"), Some(0));
+        assert!(!rendered.accepts(rendered.revision, "mode", "1"));
+        assert!(matches!(
+            &field(&rendered, "mode").control,
+            wdeck_protocol::Control::Choice { items, index: 0 }
+                if items == &["复制到库 · 不可用"]
+        ));
+    }
+
+    #[test]
     fn blocked_preparation_distinguishes_waiting_credentials_and_volumes() {
         let mut task = Task::new("/games".into());
         task.step = Step::Preparing;
@@ -1190,7 +1305,7 @@ mod tests {
         let mut task = Task::new("/fixtures/private-library".into());
         task.source = Some("/fixtures/private-source/locked.rar".into());
         task.message = "internal message with sensitive text".into();
-        task.mode = ImportMode::ExtractRar;
+        task.mode = Some(ImportMode::ExtractRar);
         task.step = Step::Preparing;
         task.issue = Some(Issue::BadPassword);
         task.failure_detail = Some("压缩包密码未能解锁档案".into());
@@ -1239,12 +1354,6 @@ mod tests {
         let roots = MoveRoots::default();
         for (mode, phase, note, counter) in [
             (
-                ImportMode::Reference,
-                WorkPhase::Scan,
-                "正在扫描原位置",
-                "已索引文件大小",
-            ),
-            (
                 ImportMode::Move,
                 WorkPhase::Scan,
                 "正在检查待移动目录",
@@ -1269,7 +1378,7 @@ mod tests {
                 "已解包",
             ),
         ] {
-            task.mode = mode;
+            task.mode = Some(mode);
             task.progress = Some(wdeck_storage::Progress {
                 total: None,
                 phase,
@@ -1335,7 +1444,7 @@ mod tests {
         let mut task = Task::new("/library".into());
         task.source = Some("/download/Game".into());
         task.entry = Some("Game.exe".into());
-        task.mode = ImportMode::Move;
+        task.mode = Some(ImportMode::Move);
         task.name = "作品".into();
         let roots = MoveRoots::default();
         for (step, path, primary) in [

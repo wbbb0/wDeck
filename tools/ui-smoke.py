@@ -1080,7 +1080,7 @@ def exercise_files(app, out, tmp, brand):
         assert read(link)["command"] == {"Pong":4}, "cancelled scope selection sent an import"
         key("Return", "Return", "Return")
         selected=read(link)["command"]
-        assert selected == local_selection(request, "Source", 0, scope=1), selected
+        assert selected == local_selection(request, "Source", 0, scope=0), selected
         key("Return", "Down", "Return")
         request=read(link)["command"]["Browse"]
         assert request["file"]=="Test.EXE" and request["path"]=="/first/4", request
@@ -1449,7 +1449,7 @@ def exercise_network(app, out, tmp):
         nav("y", "a", "a")
         selected = network_operation(link, "Select", sibling)
         assert selected["serial"] > selected["snapshot"] == child["serial"]
-        assert selected["source"] == dict(location=dict(key="c1", revision=1, parts=["Game"]), directory=True)
+        assert selected["source"] == dict(location=dict(key="c1", revision=1, parts=["Game", "Start.exe"]), directory=False)
         send(link, {"Network": {"Selected": dict(browser=sibling, serial=selected["serial"], result={"Ok": None})}})
         browse_applied(link)
         nav("lb","a")
@@ -1871,7 +1871,7 @@ def exercise_import(app, out, tmp, brand):
         send(link, {"Ping":2})
         result=read(link)["command"]
         assert result=={"Pong":2}, ("cancelled picker changed the draft",result)
-        key("Return", "Down", "Down", "Down", "Return")
+        key("Return", "Down", "Down", "Down", "Down", "Return")
         selected=read(link)["command"]
         assert selected == local_selection(request, "Source", 0, scope=4), selected
         send(link, {"ImportPickerClosed": dict(task="import")})

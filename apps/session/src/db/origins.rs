@@ -235,30 +235,28 @@ fn verify(install: &Installation, capture: &Capture<'_>) -> Result<Installation>
 }
 
 fn check_publication(db: &Connection, install: &Installation, directory: bool) -> Result<()> {
-    let (published, target, file_only): (String, Option<String>, bool) = db.query_row(
-        "SELECT json_extract(published,'$.origin'),target_root,
-         json_extract(plan,'$.mode')='reference' AND json_extract(prepared,'$.source.directory')=0 FROM storage_jobs
-         WHERE id=?1 AND state=?2 AND json_extract(published,'$.job_id')=?1 AND prepared IS NOT NULL",
+    ensure!(directory, "缺少原发布目录证明");
+    let (published, target): (String, Option<String>) = db.query_row(
+        "SELECT json_extract(published,'$.origin'),target_root FROM storage_jobs
+         WHERE json_extract(plan,'$.mode') IN ('copy','move','extract_rar') AND id=?1 AND state=?2 AND json_extract(published,'$.job_id')=?1 AND prepared IS NOT NULL",
         params![
             install.id.to_string(),
             serde_json::to_string(&wdeck_storage::JobState::Published)?
         ],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    ensure!(file_only != directory, "原登记范围不一致");
     ensure!(
         install.origin.as_ref() == Some(&serde_json::from_str(&published)?),
         "原游戏目录未核实"
     );
     if let Some(managed) = &install.managed {
         ensure!(
-            directory
-                && target
-                    .as_deref()
-                    .map(serde_json::from_str::<RootIdentity>)
-                    .transpose()?
-                    .as_ref()
-                    == Some(&managed.origin),
+            target
+                .as_deref()
+                .map(serde_json::from_str::<RootIdentity>)
+                .transpose()?
+                .as_ref()
+                == Some(&managed.origin),
             "未核实托管目录"
         );
     }

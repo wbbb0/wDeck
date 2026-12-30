@@ -62,7 +62,14 @@ fn backing_out_discards_only_an_untouched_empty_draft() -> Result<()> {
     let mut workflow = Workflow::open(&db, "/library".into(), "/art".into())?;
     let untouched = shown_task(workflow.add(&db)?);
     let configured = shown_task(workflow.add(&db)?);
-    workflow.change_value(&db, &configured, "mode", "1")?;
+    let empty = workflow.page(&untouched).unwrap();
+    for mode in ["0", "1", "2", "3"] {
+        assert!(!empty.accepts(empty.revision, "mode", mode));
+        workflow.change_value(&db, &untouched, "mode", mode)?;
+    }
+    assert_eq!(workflow.tasks[&untouched].mode, None);
+    assert_eq!(workflow.tasks[&untouched].revision, empty.revision);
+    workflow.task(&configured)?.name = "已编辑".into();
     let selected = shown_task(workflow.add_from(&db, directory("/incoming/Game"))?);
     for key in [&untouched, &configured, &selected] {
         assert!(matches!(workflow.back(&db, key)?.as_slice(), [Outcome::Dismiss(id)] if id == key));
@@ -138,8 +145,7 @@ fn legacy_draft_is_moved_once_without_rewriting_its_data() -> Result<()> {
     let other = shown_task(workflow.add_from(&db, directory("/incoming/Other"))?);
     let mut legacy = Task::new("/alternative".into());
     choose_source(&mut legacy, directory("/incoming/Legacy"));
-    legacy.mode = ImportMode::Move;
-    legacy.mode_explicit = true;
+    legacy.mode = Some(ImportMode::Move);
     save(&db, "import:draft", &legacy)?;
     let data_at = |key: &str| {
         db.query_row(
@@ -155,10 +161,157 @@ fn legacy_draft_is_moved_once_without_rewriting_its_data() -> Result<()> {
         assert_eq!(workflow.draft_id(&migrated), Some(legacy.id));
         assert!(workflow.is_draft(&other));
         assert_eq!(workflow.tasks[&migrated].root, legacy.root);
-        assert_eq!(workflow.tasks[&migrated].mode, ImportMode::Reference);
+        assert_eq!(workflow.tasks[&migrated].mode, Some(ImportMode::Copy));
         assert!(workflow.tasks[&migrated].message.contains("重启"));
         assert!(data_at("import:draft").is_err());
         assert_eq!(data_at(&migrated)?, data);
+    }
+    Ok(())
+}
+
+#[test]
+fn source_kind_and_current_move_scope_guard_the_plan_and_actions() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Connection::open_in_memory()?;
+    let library = tmp.path().join("Games");
+    let downloads = tmp.path().join("Downloads");
+    std::fs::create_dir(&downloads)?;
+    std::fs::create_dir(&library)?;
+    let mut w = Workflow::open(&db, library.clone(), tmp.path().join("art"))?;
+    let source = downloads.join("Game");
+    let key = shown_task(w.add_from(&db, directory(&source))?);
+    let original = w.tasks[&key].revision;
+    for value in ["0", "2", "3", "01", "invalid"] {
+        w.change_value(&db, &key, "mode", value)?;
+        assert_eq!(w.tasks[&key].revision, original);
+    }
+    w.set_move_roots(vec![downloads, library.clone()])?;
+    std::fs::create_dir(&source)?;
+    std::fs::create_dir(source.join("steamapps"))?;
+    let preview = storage::preview_import(
+        &source,
+        &library,
+        &w.move_roots,
+        false,
+        &Cancellation::default(),
+    );
+    assert_eq!(
+        preview.blocked(ImportMode::Move),
+        Some(storage::PlanBlock::MoveVolume)
+    );
+    w.task(&key)?.preview_plan = Some(preview);
+    let page = w.page(&key).unwrap();
+    assert!(!page.accepts(page.revision, "mode", "3"));
+    assert!(page.accepts(page.revision, "mode", "1"));
+    w.change_value(&db, &key, "mode", "3")?;
+    assert_eq!(w.tasks[&key].mode, Some(ImportMode::Copy));
+    w.task(&key)?.preview_plan = None;
+    w.change_value(&db, &key, "mode", "3")?;
+    assert_eq!(initial_plan(&w.tasks[&key])?.mode, ImportMode::Copy);
+    std::fs::remove_dir(source.join("steamapps"))?;
+    let valid = storage::preview_import(
+        &source,
+        &library,
+        &w.move_roots,
+        false,
+        &Cancellation::default(),
+    );
+    w.task(&key)?.preview_plan = Some(valid);
+    w.change_value(&db, &key, "mode", "3")?;
+    assert_eq!(initial_plan(&w.tasks[&key])?.mode, ImportMode::Move);
+    w.picker(&key, Pick::Source)?;
+    w.select(&db, &key, Pick::Source, directory(&source))?;
+    assert_eq!(initial_plan(&w.tasks[&key])?.mode, ImportMode::Copy);
+    assert!(w.tasks[&key].preview_plan.is_none());
+    w.change_value(&db, &key, "mode", "3")?;
+    assert_eq!(initial_plan(&w.tasks[&key])?.mode, ImportMode::Copy);
+    w.task(&key)?.preview_plan = Some(valid);
+    w.change_value(&db, &key, "mode", "3")?;
+    w.set_move_roots(Vec::new())?;
+    assert_eq!(initial_plan(&w.tasks[&key])?.mode, ImportMode::Copy);
+    w.task(&key)?.mode = Some(ImportMode::Move);
+    assert!(w.start(&db, &key).is_err());
+    w.task(&key)?.mode = Some(ImportMode::ExtractRar);
+    assert!(w.start(&db, &key).is_err());
+    w.task(&key)?.mode = Some(ImportMode::Copy);
+    w.task(&key)?.root = PathBuf::new();
+    assert!(w.start(&db, &key).is_err());
+    assert!(w.is_draft(&key) && !w.busy() && storage::list(&db)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn interrupted_move_before_a_manifest_reopens_the_plan_on_retry() -> Result<()> {
+    for state in [None, Some(JobState::Pending), Some(JobState::Waiting)] {
+        let temp = tempfile::tempdir()?;
+        let db = Connection::open_in_memory()?;
+        let library = temp.path().join("Games");
+        let art = temp.path().join("art");
+        let downloads = temp.path().join("Downloads");
+        let source = downloads.join("Game");
+        std::fs::create_dir_all(&source)?;
+        std::fs::create_dir(&library)?;
+        let roots = vec![downloads, library.clone()];
+        let mut w = Workflow::open(&db, library.clone(), art.clone())?;
+        w.set_move_roots(roots.clone())?;
+        let mut task = Task::new(library.clone());
+        choose_source(&mut task, directory(&source));
+        task.mode = Some(ImportMode::Move);
+        task.step = Step::Creating;
+        if let Some(state) = state {
+            task.step = Step::Preparing;
+            let creation = storage::prepare_job_creation_with_source_kind(
+                initial_plan(&task)?,
+                Some(&w.move_roots),
+                Some(storage::SourceKind::Directory),
+            )?;
+            let job = storage::create_prepared_idempotent(&db, task.id, creation)?;
+            if state == JobState::Waiting {
+                storage::record_failure(&db, task.id, job.generation, Issue::SourceChanged)?;
+            }
+        }
+        let key = task_key(task.id);
+        save(&db, &key, &task)?;
+        drop(w);
+        let mut w = Workflow::open(&db, library, art)?;
+        w.set_move_roots(roots)?;
+        assert!(!w.busy());
+        let retry = if state.is_some() {
+            "retry"
+        } else {
+            "retry-create"
+        };
+        let revision = w.page(&key).unwrap().revision;
+        let out = w.field(
+            &db,
+            &key,
+            revision,
+            retry,
+            String::new(),
+            |_, _, _| unreachable!(),
+        )?;
+        let [Outcome::Dismiss(old), Outcome::Show(new)] = out.as_slice() else {
+            panic!("expected to recheck the move, got {out:?}");
+        };
+        assert_eq!(old, &key);
+        assert_ne!(old, new);
+        assert!(w.is_draft(new));
+        assert_eq!(w.tasks[new].mode, Some(ImportMode::Copy));
+        let page = w.page(new).unwrap();
+        assert!(!page.accepts(page.revision, "mode", "3"));
+        assert!(page.accepts(page.revision, "plan-check", ""));
+        if state.is_some() {
+            assert_eq!(
+                storage::load(&db, task.id)?.unwrap().state,
+                JobState::CancelPending
+            );
+            while w.busy() {
+                let event = w.events().recv_timeout(std::time::Duration::from_secs(5))?;
+                w.handle(&db, event, |_, _, _| unreachable!())?;
+            }
+        }
+        assert!(!w.has_card(old) && w.has_card(new));
+        assert!(source.is_dir());
     }
     Ok(())
 }

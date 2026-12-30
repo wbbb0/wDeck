@@ -1,33 +1,10 @@
 use crate::fs::{Dir, Identity, RootIdentity};
-use crate::{problem, Cancellation, ImportMode, ImportPlan, Issue, Result, SourceKind};
+use crate::{problem, Cancellation, Issue, Result};
 use std::io;
 use std::path::{Path, PathBuf};
 
 pub fn lexical_overlap(first: &Path, second: &Path) -> bool {
     first.starts_with(second) || second.starts_with(first)
-}
-
-/// A file registered in place shares the identity of its containing game
-/// directory. Independent copies and archives only claim the input itself.
-pub fn source_scope(plan: &ImportPlan) -> Result<PathBuf> {
-    source_scope_with_kind(plan, None)
-}
-
-/// Uses the selected scope when opening a reference on the worker.
-pub fn source_scope_with_kind(plan: &ImportPlan, expected: Option<SourceKind>) -> Result<PathBuf> {
-    if plan.mode != ImportMode::Reference {
-        return Ok(plan.source.clone());
-    }
-    let parent_path = plan
-        .source
-        .parent()
-        .ok_or_else(|| problem(Issue::UnsafePath, "source has no parent"))?;
-    let (_, _, _, binding) = crate::work::open_source(plan, expected)?;
-    Ok(if binding.directory {
-        plan.source.clone()
-    } else {
-        parent_path.into()
-    })
 }
 
 fn existing_identity(path: &Path) -> io::Result<Identity> {

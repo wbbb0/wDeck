@@ -320,12 +320,8 @@ impl Workflow {
         } else {
             if task.submitted() {
                 self.check_submission(db, key, job)?;
-                ensure!(
-                    job.plan.mode == ImportMode::Reference
-                        || job.plan.destination.as_ref() == Some(&pages::destination(task)?),
-                    "已确认的目标已变化"
-                );
             }
+            task.check_destination(job)?;
             self.check_reservation(key, &job.plan)?;
         }
         ensure!(
@@ -601,14 +597,14 @@ mod tests {
             let mut workflow = Workflow::open(&db, root.clone(), temp.path().join("art"))?;
             let plan = ImportPlan {
                 source: source.clone(),
-                library_root: Some(root.clone()),
+                library_root: root.clone(),
                 destination: Some("OTHER/Game".into()),
                 mode: ImportMode::Copy,
             };
             let mut task = Task::new(root.clone());
             task.source = Some(source.clone());
             task.source_directory = Some(true);
-            task.mode = ImportMode::Copy;
+            task.mode = Some(ImportMode::Copy);
             task.step = Step::Publishing;
             task.name = "Game".into();
             task.destination_name = "Game".into();

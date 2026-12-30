@@ -238,6 +238,15 @@ pub fn game_destination(category: &str, folder: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(category).join(folder))
 }
 
+pub(crate) fn validate_game_destination(path: &Path) -> Result<()> {
+    let (category, folder) = path
+        .to_str()
+        .and_then(|value| value.split_once('/'))
+        .ok_or_else(|| problem(Issue::UnsafePath, "expected a classified game folder"))?;
+    game_destination(category, folder)?;
+    Ok(())
+}
+
 /// Reserve equivalent names before workers race to publish a directory.
 pub fn equivalent_destination(left: &Path, right: &Path) -> bool {
     matches!((target_key(left), target_key(right)), (Ok(a), Ok(b)) if a == b)

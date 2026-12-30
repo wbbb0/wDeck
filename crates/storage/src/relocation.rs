@@ -11,7 +11,7 @@ use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const MAX_MOVE_ENTRIES: usize = 16_384;
+pub(crate) const MAX_MOVE_ENTRIES: usize = 16_384;
 const MAX_PROC_ENTRIES: usize = 32_768;
 const MAX_OPEN_REFERENCES: usize = 100_000;
 const VERIFICATION_LIFETIME: Duration = Duration::from_secs(2);
@@ -250,7 +250,7 @@ impl MoveGuard {
         cancel: &Cancellation,
     ) -> Result<Self> {
         let (source, source_stamp) = source_snapshot;
-        let library = plan.library_root.clone().ok_or_else(unsafe_location)?;
+        let library = plan.library_root.clone();
         let target = library.join(plan.destination.as_ref().ok_or_else(unsafe_location)?);
         roots.check_source(&plan.source, source)?;
         roots.check_target(&library, &target)?;

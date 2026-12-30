@@ -524,7 +524,7 @@ pub(crate) fn blocked(t: &Task) -> bool {
             !t.new_import() || request.open_preview && request.artwork.is_some()
         })
         || t.editor.proposed.is_some()
-        || t.existing.is_none() && t.mode != ImportMode::Reference && pages::destination(t).is_err()
+        || t.existing.is_none() && pages::destination(t).is_err()
 }
 
 #[derive(Clone)]
@@ -593,7 +593,8 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
     if !t.editor.frozen {
         page.exe_feedback = t.exe_feedback().map(Box::new);
     }
-    let direct = t.new_import() && t.runner.platform().is_none() && t.mode != ImportMode::Move;
+    let direct =
+        t.new_import() && t.runner.platform().is_none() && t.mode != Some(ImportMode::Move);
     page.primary = if t.needs_entry() {
         "choose-entry"
     } else if direct {
@@ -774,10 +775,8 @@ pub(crate) fn review(page: &mut Page, t: &Task) {
     page.step = 0;
     if t.new_import() {
         page.title = "核对入库".into();
-        if t.mode != ImportMode::Reference {
-            if let Ok(path) = pages::destination(t) {
-                page.path("target", "安装位置", &t.root.join(path));
-            }
+        if let Ok(path) = pages::destination(t) {
+            page.path("target", "安装位置", &t.root.join(path));
         }
         if let Some(id) = t.native_id {
             page.push(readonly("native-id", "本体 ID", &format!("{id:016X}")));
@@ -929,7 +928,7 @@ pub(crate) fn review(page: &mut Page, t: &Task) {
     if let Ok(Some(target)) = t.managed_target() {
         page.path("old", "原位置", &old.unwrap().root);
         page.path("target", "移动至", &target);
-    } else if old.is_none() && t.mode != ImportMode::Reference {
+    } else if old.is_none() {
         if let Ok(path) = pages::destination(t) {
             page.path("target", "安装位置", &t.root.join(path));
         }

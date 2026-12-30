@@ -168,18 +168,56 @@ impl Task {
         }
     }
 
-    fn check_job(&self, job: &Job) -> Result<()> {
+    pub(super) fn check_job<'a>(&self, job: &'a Job) -> Result<&'a storage::RootIdentity> {
         let plan = initial_plan(self)?;
+        let source_matches = if let Some(remote) = &self.remote {
+            let name = remote
+                .location
+                .parts
+                .last()
+                .ok_or_else(|| anyhow!(RESELECT_SOURCE))?;
+            storage::download::matches_input(job, &self.root, remote.directory, name)?
+        } else {
+            job.plan.source == plan.source
+        };
+        let origin = job
+            .target_root
+            .as_ref()
+            .filter(|origin| **origin != storage::RootIdentity::default())
+            .ok_or_else(|| anyhow!("缺少目标库身份"))?;
         ensure!(
             job.id == self.id
                 && job.plan.mode == plan.mode
-                && job.plan.source == plan.source
+                && source_matches
                 && job.plan.library_root == plan.library_root
                 && job.source_kind == selected_source_kind(self)
-                && (self.mode == ImportMode::Reference || job.target_root.is_some()),
+                && plan
+                    .destination
+                    .as_ref()
+                    .is_none_or(|dest| job.plan.destination.as_ref() == Some(dest))
+                && self
+                    .relocation
+                    .as_ref()
+                    .and_then(|game| game.managed.as_ref())
+                    .is_none_or(
+                        |library| library.root == plan.library_root && library.origin == *origin
+                    ),
             "导入位置或来源已变化"
         );
-        Ok(())
+        Ok(origin)
+    }
+
+    pub(super) fn check_destination<'a>(&self, job: &'a Job) -> Result<&'a storage::RootIdentity> {
+        let origin = self.check_job(job)?;
+        ensure!(
+            job.plan.destination.as_ref() == Some(&pages::destination(self)?)
+                && self
+                    .submission
+                    .as_ref()
+                    .is_none_or(|approval| approval.target.as_ref() == Some(origin)),
+            "已确认的目标已变化"
+        );
+        Ok(origin)
     }
 
     fn matches_manifest(&self, job: &Job, approval: &Submission) -> bool {
@@ -294,7 +332,7 @@ impl Workflow {
                 && (job.state == JobState::Ready || task.issue.is_none())
                 && !task.name.trim().is_empty()
                 && !editor::blocked(task)
-                && (task.mode != ImportMode::Move || task.step == Step::MoveConfirm)
+                && (task.mode != Some(ImportMode::Move) || task.step == Step::MoveConfirm)
                 && self.source_protection_complete
                 && self.network_allowed(task)
                 && !self.operations.contains_key(key),
@@ -343,7 +381,7 @@ impl Workflow {
             review: None,
         };
         let pending = job.state == JobState::Pending;
-        if pending && task.mode == ImportMode::ExtractRar {
+        if pending && task.mode == Some(ImportMode::ExtractRar) {
             approval.archive_entry = Some(
                 task.copied_entry()
                     .ok_or_else(|| anyhow!("请等待入口解包"))?
@@ -620,7 +658,7 @@ impl Workflow {
             return self.reselect_entry(db, key);
         }
         if let Some(issue) = approval.review.or_else(|| {
-            ((t.mode == ImportMode::Move && !moving)
+            ((t.mode == Some(ImportMode::Move) && !moving)
                 || self.check_submission(db, key, job).is_err())
             .then_some(Issue::Review)
         }) {

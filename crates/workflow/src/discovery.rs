@@ -201,7 +201,9 @@ impl Workflow {
         if let Some(task) = self.tasks.get_mut(key).filter(|task| {
             live && match origin {
                 Origin::Discovery(_) => task.discovering_entries(),
-                Origin::Plan(..) => task.collecting_entries() && task.mode == ImportMode::Copy,
+                Origin::Plan(..) => {
+                    task.collecting_entries() && task.mode == Some(ImportMode::Copy)
+                }
             }
         }) {
             let sizes_changed = !batch.sizes.is_empty();

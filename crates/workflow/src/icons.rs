@@ -386,7 +386,7 @@ impl Workflow {
     pub(super) fn early_icon(&self, key: &str) -> Option<Arc<Early>> {
         let task = &self.tasks[key];
         if !task.editing_during_prepare()
-            || task.mode == ImportMode::ExtractRar
+            || task.mode == Some(ImportMode::ExtractRar)
             || task.icons.waiting.is_some()
             || !task.can_inspect_pe()
         {

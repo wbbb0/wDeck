@@ -35,7 +35,7 @@ fn sandbox_reports_synced_entry_and_seals_the_same_file() -> Result<()> {
         &db,
         &ImportPlan {
             source,
-            library_root: Some(library.clone()),
+            library_root: library.clone(),
             destination: None,
             mode: ImportMode::ExtractRar,
         },
@@ -71,7 +71,7 @@ fn sandbox_reports_synced_entry_and_seals_the_same_file() -> Result<()> {
         prepare_job_creation_with_source_kind(
             ImportPlan {
                 source,
-                library_root: Some(library),
+                library_root: library,
                 destination: None,
                 mode,
             },
@@ -96,7 +96,19 @@ fn sandbox_reports_synced_entry_and_seals_the_same_file() -> Result<()> {
         let destination = game_destination("OTHER", folder)?;
         let job = set_destination(&db, job.id, &destination)?;
         let verified = verify_for_publish(&job, &Cancellation::default())?;
-        let game = publish_verified(&db, job.id, verified, |_, _| Ok(()))?;
+        let game = if folder == "local" {
+            assert!(publish_verified(&db, job.id, verified, |_, _| {
+                anyhow::bail!("interrupted after extraction and rename")
+            })
+            .is_err());
+            let Recovery::Published(game) = recover(&db, job.id, |_, _| Ok(()))? else {
+                anyhow::bail!("expected a recovered extraction");
+            };
+            game
+        } else {
+            publish_verified(&db, job.id, verified, |_, _| Ok(()))?
+        };
+        assert_eq!(game.path, job.plan.library_root.join(destination));
         assert_eq!(fs::read(game.path.join(&early.candidate.path))?, b"ready");
         assert_eq!(fs::read(game.path.join("notes.txt"))?, b"ignored");
     }
@@ -139,8 +151,8 @@ fn encrypted_split_native_worker() -> Result<()> {
         &db,
         &ImportPlan {
             source: archives.join(&volume_names[1]),
-            library_root: Some(library),
-            destination: Some(PathBuf::from("Game")),
+            library_root: library,
+            destination: Some(PathBuf::from("OTHER/Game")),
             mode: ImportMode::ExtractRar,
         },
     )?;
@@ -212,7 +224,7 @@ fn encrypted_split_native_worker() -> Result<()> {
     let other_job = create(
         &db,
         &ImportPlan {
-            destination: Some(PathBuf::from("OtherGame")),
+            destination: Some(PathBuf::from("OTHER/OtherGame")),
             ..job.plan
         },
     )?;

@@ -25,7 +25,7 @@ impl Import {
         let mut w = Workflow::open(&db, root.clone(), tmp.path().join("art"))?;
         w.set_local_backend(None);
         let mut t = Task::new(root);
-        t.mode = ImportMode::Copy;
+        t.mode = Some(ImportMode::Copy);
         t.source = Some(source);
         t.source_directory = Some(true);
         t.step = Step::Preparing;
@@ -167,6 +167,7 @@ fn register(
     before: Option<&Installation>,
 ) -> Result<()> {
     assert!(before.is_none());
+    assert!(install.managed_location());
     assert_eq!(install.name, "保留标题");
     assert_eq!(install.developer, "保留作者");
     assert_eq!(install.details.aliases, ["别名"]);
@@ -1076,5 +1077,48 @@ fn a_preview_of_different_bytes_requires_review_before_registration() -> Result<
             assert_eq!(f.count()?, 1);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn publication_requires_the_exact_library_destination_and_sealed_entry() -> Result<()> {
+    let f = Import::new()?;
+    let mut task = f.w.tasks[&f.key].clone();
+    let files = f.prepared()?;
+    let destination = pages::destination(&task)?;
+    let receipt = storage::Published {
+        job_id: task.id,
+        path: task.root.join(&destination),
+        source_retained: true,
+        entries: files.entries.clone(),
+        origin: files.origin.clone(),
+    };
+    let mut job = f.job.clone();
+    job.state = JobState::Ready;
+    job.prepared = Some(files);
+    job.plan.destination = Some(destination);
+    task.prepared = Some(Arc::new(job.clone()));
+    assert!(task.installation(Some(&receipt))?.managed_location());
+
+    for index in 0..10 {
+        let mut invalid = task.clone();
+        let mut changed = job.clone();
+        let mut result = receipt.clone();
+        match index {
+            0 => changed.target_root = None,
+            1 => changed.target_root = Some(storage::RootIdentity::default()),
+            2 => changed.plan.destination = None,
+            3 => changed.plan.library_root = f.job.plan.source.clone(),
+            4 => invalid.destination_name = "another".into(),
+            5 => invalid.category = "OTHER".into(),
+            6 => result.path = f.job.plan.source.clone(),
+            7 => result.job_id = Uuid::new_v4(),
+            8 => result.origin = storage::RootIdentity::capture(&f.job.plan.source)?,
+            _ => invalid.entry = Some("absent.exe".into()),
+        }
+        invalid.prepared = Some(Arc::new(changed));
+        assert!(invalid.installation(Some(&result)).is_err(), "{index}");
+    }
+    assert_eq!(f.count()?, 0);
     Ok(())
 }

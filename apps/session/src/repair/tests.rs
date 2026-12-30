@@ -9,7 +9,7 @@ use crate::nup;
 
 #[test]
 fn nup_repair_checks_the_file_and_retains_only_a_matching_native_identity() -> Result<()> {
-    let mut fixture = Fixture::new(true)?;
+    let mut fixture = Fixture::new()?;
     fs::set_permissions(&fixture.paths.data, fs::Permissions::from_mode(0o700))?;
     let id = 0x0400_0000_0000_1234;
     let install = &mut fixture.record.install;
@@ -62,7 +62,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(directory: bool) -> Result<Self> {
+    fn new() -> Result<Self> {
         let temp = tempfile::tempdir()?;
         let home = temp.path().to_owned();
         let data = home.join("data");
@@ -87,20 +87,23 @@ impl Fixture {
         fs::write(root.join("bin/game.exe"), pe(0x8664, 2))?;
         let db = paths.database()?;
         wdeck_storage::install_schema(&db)?;
+        let library = home.join("Games");
+        fs::create_dir(&library)?;
         let plan = ImportPlan {
-            source: if directory {
-                root.clone()
-            } else {
-                entry.clone()
-            },
-            library_root: None,
+            source: root,
+            library_root: library.clone(),
             destination: None,
-            mode: ImportMode::Reference,
+            mode: ImportMode::Copy,
         };
         let job = wdeck_storage::create(&db, &plan)?;
         let prepared =
             wdeck_storage::prepare(&job, &WorkOptions::default(), &Cancellation::default())?;
         wdeck_storage::record_prepared(&db, job.id, &prepared)?;
+        wdeck_storage::set_destination(
+            &db,
+            job.id,
+            &wdeck_storage::game_destination("OTHER", "game")?,
+        )?;
         wdeck_storage::publish(&db, job.id, |tx, published| {
             db::register_workflow(
                 tx,
@@ -109,16 +112,19 @@ impl Fixture {
                     id: job.id,
                     name: "架空游戏".into(),
                     developer: "Fixture".into(),
-                    root: root.clone(),
+                    root: published.path.clone(),
                     origin: Some(published.origin.clone()),
-                    entry: entry.clone(),
+                    entry: "launcher.exe".into(),
                     runner: Runner::Proton,
                     art: Default::default(),
                     vndb_work: None,
                     vndb_release: None,
                     category: "OTHER".into(),
                     details: Default::default(),
-                    managed: None,
+                    managed: Some(wdeck_workflow::ManagedRoot {
+                        root: library.clone(),
+                        origin: wdeck_storage::RootIdentity::capture(&library)?,
+                    }),
                     position_version: 0,
                 },
                 None,
@@ -138,7 +144,7 @@ impl Fixture {
             protected: vec![paths.data.clone()],
             directory_install: directory_install(&db, &record)?,
         };
-        assert_eq!(scope.directory_install, directory);
+        assert!(scope.directory_install);
         Ok(Self {
             _temp: temp,
             paths,
@@ -185,7 +191,7 @@ impl Fixture {
 
 #[test]
 fn covering_a_read_keeps_the_inspection_and_its_protection() -> Result<()> {
-    let f = Fixture::new(true)?;
+    let f = Fixture::new()?;
     let id = Uuid::new_v4();
     let request = Uuid::new_v4();
     let mut state = State {
@@ -225,7 +231,7 @@ fn covering_a_read_keeps_the_inspection_and_its_protection() -> Result<()> {
 
 #[test]
 fn covering_a_confirmation_revokes_it_even_if_the_user_returns_before_completion() -> Result<()> {
-    let f = Fixture::new(true)?;
+    let f = Fixture::new()?;
     let id = Uuid::new_v4();
     let request = Uuid::new_v4();
     let mut state = State {
@@ -262,7 +268,7 @@ fn covering_a_confirmation_revokes_it_even_if_the_user_returns_before_completion
 
 #[test]
 fn changing_entry_cannot_invalidate_a_registered_save_directory() -> Result<()> {
-    let fixture = Fixture::new(true)?;
+    let fixture = Fixture::new()?;
     let record = &fixture.record;
     let roots = record.roots(&fixture.paths);
     fs::write(roots.game.join("save/slot.sav"), b"progress")?;
@@ -293,7 +299,7 @@ fn changing_entry_cannot_invalidate_a_registered_save_directory() -> Result<()> 
 
 #[test]
 fn relocation_and_entry_check_loose_siblings_before_commit() -> Result<()> {
-    let fixture = Fixture::new(true)?;
+    let fixture = Fixture::new()?;
     let game = &fixture.record.install.root;
     fs::write(game.join("Save01.dat"), b"progress")?;
     let change = fixture.change(Kind::Entry, game.join("bin/game.exe"))?;
@@ -322,7 +328,7 @@ fn relocation_and_entry_check_loose_siblings_before_commit() -> Result<()> {
 
 #[test]
 fn replacement_entry_requires_directory_scope_and_preserves_record_options() -> Result<()> {
-    let fixture = Fixture::new(true)?;
+    let fixture = Fixture::new()?;
     let change = fixture.change(
         Kind::Entry,
         fixture.record.install.root.join("bin/game.exe"),
@@ -346,13 +352,10 @@ fn replacement_entry_requires_directory_scope_and_preserves_record_options() -> 
 }
 
 #[test]
-fn single_file_registration_can_rebind_same_directory_and_entry_only() -> Result<()> {
-    let fixture = Fixture::new(false)?;
+fn relocated_game_releases_library_management_and_keeps_metadata_editable() -> Result<()> {
+    let fixture = Fixture::new()?;
     let original = &fixture.record.install;
-    assert!(fixture
-        .verify(&fixture.change(Kind::Entry, original.root.join("bin/game.exe"))?)
-        .is_err());
-    fixture.remains()?;
+    assert!(original.managed_location());
     let relocated = fixture.paths.home.join("renamed");
     fs::rename(&original.root, &relocated)?;
     let change = fixture.change(Kind::Relocate, relocated.clone())?;
@@ -378,7 +381,7 @@ fn single_file_registration_can_rebind_same_directory_and_entry_only() -> Result
 
 #[test]
 fn relocated_native_install_launches_with_its_recorded_working_directory() -> Result<()> {
-    let mut fixture = Fixture::new(true)?;
+    let mut fixture = Fixture::new()?;
     let original = &mut fixture.record.install;
     original.runner = Runner::Native;
     original.entry = original.root.join("bin/start.sh");
@@ -423,7 +426,7 @@ fn relocated_native_install_launches_with_its_recorded_working_directory() -> Re
 
 #[test]
 fn same_name_copy_and_occupied_old_location_do_not_rebind() -> Result<()> {
-    let fixture = Fixture::new(true)?;
+    let fixture = Fixture::new()?;
     let original = &fixture.record.install;
     let parked = fixture.paths.home.join("parked");
     fs::rename(&original.root, &parked)?;
@@ -445,7 +448,7 @@ fn same_name_copy_and_occupied_old_location_do_not_rebind() -> Result<()> {
 
 #[test]
 fn conflicts_and_busy_store_reject_repair() -> Result<()> {
-    let mut fixture = Fixture::new(true)?;
+    let mut fixture = Fixture::new()?;
     let change = fixture.change(
         Kind::Entry,
         fixture.record.install.root.join("bin/game.exe"),
@@ -465,7 +468,7 @@ fn conflicts_and_busy_store_reject_repair() -> Result<()> {
 
 #[test]
 fn changed_file_or_record_invalidates_confirmation() -> Result<()> {
-    let fixture = Fixture::new(true)?;
+    let fixture = Fixture::new()?;
     let change = fixture.change(
         Kind::Entry,
         fixture.record.install.root.join("bin/game.exe"),
@@ -491,7 +494,7 @@ fn changed_file_or_record_invalidates_confirmation() -> Result<()> {
 
 #[test]
 fn entry_or_ancestor_renamed_after_worker_proof_rolls_back_the_record() -> Result<()> {
-    let fixture = Fixture::new(true)?;
+    let fixture = Fixture::new()?;
     let change = fixture.change(
         Kind::Entry,
         fixture.record.install.root.join("bin/game.exe"),
@@ -516,7 +519,7 @@ fn entry_or_ancestor_renamed_after_worker_proof_rolls_back_the_record() -> Resul
 
 #[test]
 fn incompatible_or_linked_entries_and_invalid_working_path_fail_safely() -> Result<()> {
-    let mut fixture = Fixture::new(true)?;
+    let mut fixture = Fixture::new()?;
     let invalid = fixture.record.install.root.join("other.jar");
     fs::write(&invalid, b"PK\x03\x04")?;
     assert!(fixture

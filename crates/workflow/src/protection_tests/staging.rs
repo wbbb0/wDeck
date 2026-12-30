@@ -23,14 +23,14 @@ fn remote_fixture() -> Result<(
     )?;
     let mut t = Task::new(lib.clone());
     t.step = Step::Preparing;
-    t.mode = ImportMode::Copy;
+    t.mode = Some(ImportMode::Copy);
     let key = task_key(t.id);
-    let src = storage::download::input_path(&lib, t.id, t.mode, true, "test")?;
+    let src = storage::download::input_path(&lib, t.id, ImportMode::Copy, true, "test")?;
     let plan = ImportPlan {
         source: src.clone(),
         destination: None,
-        library_root: Some(lib.clone()),
-        mode: t.mode,
+        library_root: lib.clone(),
+        mode: ImportMode::Copy,
     };
     let job = storage::create_prepared_idempotent(
         &db,

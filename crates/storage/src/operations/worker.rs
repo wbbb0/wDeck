@@ -6,8 +6,7 @@ use crate::trash::{prepare_trash, trash_info, trash_path, Retirement as LiveReti
 use crate::tree::{scan_dir, Binding, LivePayload};
 use crate::work::{need_prepared, protect_name, publication};
 use crate::{
-    check_disjoint, issue, lexical_overlap, problem, verify_for_publish, Cancellation, ImportMode,
-    Result, Verified,
+    check_disjoint, issue, lexical_overlap, problem, Cancellation, ImportMode, Result, Verified,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -145,42 +144,33 @@ pub fn prepare_publication_protected(
     let artifact = verified.artifact;
     let (published, rename) = publication(job, verified)?;
     let mut intent = OperationIntent::new(job, OperationKind::Publish, prepared.limits);
-    let mut info_files = Vec::new();
-    let work = if let Some(rename) = rename {
-        let from = Location::capture(rename.source_path.clone(), &rename.source)?;
-        let to = Location::capture(published.path.clone(), &rename.destination)?;
-        let file = rename.source.read(&rename.source_name)?;
-        if Binding::of(&file)? != artifact {
-            return Err(changed());
-        }
-        let evidence = Evidence::capture(&file, Some(prepared.tree.content_digest()))?;
-        if let Some(old) = &rename.replacement {
-            intent.kind = OperationKind::Replace;
-            info_files = intent.add_retirements(&rename.destination, old, cancel)?;
-        }
-        intent.paths.push(to.path.clone());
-        intent.paths.push(from.path.clone());
-        intent.publication = Some(Publication {
-            from,
-            to: Some(to),
-            evidence,
-            published,
-        });
-        Work::Publish(Box::new(rename))
+    let from = Location::capture(rename.source_path.clone(), &rename.source)?;
+    let to = Location::capture(published.path.clone(), &rename.destination)?;
+    let file = rename.source.read(&rename.source_name)?;
+    if Binding::of(&file)? != artifact {
+        return Err(changed());
+    }
+    let evidence = Evidence::capture(&file, Some(prepared.tree.content_digest()))?;
+    let info_files = if let Some(old) = &rename.replacement {
+        intent.kind = OperationKind::Replace;
+        intent.add_retirements(&rename.destination, old, cancel)?
     } else {
-        if !prepared.source_is_directory() {
-            intent
-                .paths
-                .push(published.path.parent().ok_or_else(changed)?.into());
-        }
-        Work::Reference
+        Vec::new()
     };
+    intent.paths.push(to.path.clone());
+    intent.paths.push(from.path.clone());
+    intent.publication = Some(Publication {
+        from,
+        to,
+        evidence,
+        published,
+    });
     intent.normalize_paths();
     intent.check_protection(protected, cancel)?;
     Ok(PreparedOperation {
         job: job.clone(),
         intent,
-        work,
+        work: Work::Publish(Box::new(rename)),
         info_files,
         protected: protected.to_vec(),
     })
@@ -232,27 +222,9 @@ pub fn execute_operation_with_progress(
     // Revocation can prevent the rename, but may never interrupt evidence collection.
     let cancel = Cancellation::default().with_progress(progress);
     let protection = intent.check_protection(&prepared.protected, &cancel);
-    if matches!(prepared.work, Work::Reference) {
-        let result = protection.and_then(|()| {
-            before_change()?;
-            // Reference only changes the database. Recheck the exact index on
-            // the live worker using the original local mount handling.
-            let verified = verify_for_publish(&prepared.job, &cancel)?;
-            let (published, _) = publication(&prepared.job, verified)?;
-            before_change()?;
-            Ok(published)
-        });
-        let mut report = inspect_operation(intent, &cancel, &[]);
-        match result {
-            Ok(published) => report.outcome = OperationOutcome::Published(published),
-            Err(error) => report.issue = Some(issue(&error)),
-        }
-        return report;
-    }
     let inhibited = Cell::new(false);
     let authorize = || before_change().inspect_err(|_| inhibited.set(true));
     let result = protection.and_then(|()| match &prepared.work {
-        Work::Reference => unreachable!(),
         Work::Publish(rename) => {
             apply_publication(intent, rename, &prepared.info_files, &authorize)
         }
@@ -300,7 +272,7 @@ fn apply_publication(
     let publication = intent.publication.as_ref().ok_or_else(changed)?;
     before_change()?;
     rename.validate_initial()?;
-    let destination = publication.to.as_ref().ok_or_else(changed)?;
+    let destination = &publication.to;
     if let Some(old) = &rename.replacement {
         if intent.retirements.len() != 1 || intent.retirements[0].from != *destination {
             return Err(changed());
@@ -472,17 +444,6 @@ fn inspect_operation_using(
     proof: Option<&LivePayload>,
     sync: &mut impl FnMut(&Dir) -> std::io::Result<()>,
 ) -> OperationReport {
-    if intent.plan.mode == ImportMode::Reference {
-        // Startup cannot prove the old index is still current. No rename could
-        // have happened, so release the intent and require a live retry.
-        return OperationReport {
-            intent: intent.clone(),
-            issue: None,
-            locations: Vec::new(),
-            outcome: OperationOutcome::Unchanged,
-            can_restore: false,
-        };
-    }
     let initial = inspect_evidence(intent, cancel, ContentCheck::Skip).outcome;
     let needs_sync = matches!(
         initial,
@@ -566,14 +527,12 @@ fn inspect_evidence(
                 other_content,
             ),
         );
-        let to = publication.to.as_ref().map(|at| {
-            observed(
-                at,
-                publication
-                    .evidence
-                    .observe(at, intent.limits, cancel, true, content),
-            )
-        });
+        let to = observed(
+            &publication.to,
+            publication
+                .evidence
+                .observe(&publication.to, intent.limits, cancel, true, content),
+        );
         (from, to)
     });
     let retirements: Vec<_> = intent
@@ -617,20 +576,20 @@ fn inspect_evidence(
     });
 
     let original_intact = published.is_none_or(|(from, _)| from == LocationState::Expected);
-    let published_in_place = matches!(
+    let published_at_target = matches!(
         published,
-        Some((LocationState::Missing, Some(LocationState::Expected)))
+        Some((LocationState::Missing, LocationState::Expected))
     );
     let no_changes = original_intact
         && retirements.iter().all(|retired| retired.untouched())
         && match (intent.kind, published) {
-            (OperationKind::Publish, Some((_, Some(state)))) => state == LocationState::Missing,
-            (OperationKind::Replace, Some((_, Some(_)))) | (OperationKind::Retire, None) => true,
+            (OperationKind::Publish, Some((_, state))) => state == LocationState::Missing,
+            (OperationKind::Replace, Some(_)) | (OperationKind::Retire, None) => true,
             _ => false,
         };
     report.can_restore = !retirements.is_empty()
         && original_intact
-        && !published_in_place
+        && !published_at_target
         && retirements.iter().all(|retired| retired.restorable())
         && (intent.restoring() || !no_changes);
 
@@ -639,7 +598,7 @@ fn inspect_evidence(
     } else if intent.restoring() {
         OperationOutcome::Review
     } else if let Some(publication) = &intent.publication {
-        if published_in_place
+        if published_at_target
             && retirements
                 .iter()
                 .all(|retired| retired.done(intent.kind == OperationKind::Replace))
@@ -670,7 +629,7 @@ fn sync_observed_parents(
     let publication_names = intent
         .publication
         .iter()
-        .flat_map(|publication| [&publication.from].into_iter().chain(publication.to.iter()));
+        .flat_map(|publication| [&publication.from, &publication.to]);
     let retirement_names = intent
         .retirements
         .iter()

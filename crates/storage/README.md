@@ -2,11 +2,11 @@
 
 核心在同一个 SQLite 连接内持有任务和安装索引。开启 SQLite 持久化同步后调用 `install_schema`。用草稿 UUID 调用 `create_idempotent` 防止提交请求重放。将 `prepare`、`verify_for_publish`、`inspect_operation`、`open_preview` 和 `cleanup` 放到文件工作线程，并按目标文件系统调度重写入任务。将进度回报压缩到 UI 更新频率。等待密码、补卷或确认不持有工作线程，任务重新开始时用 `begin_attempt` 分配代次。
 
-`ImportPlan.destination` 是库根下的相对路径，可以在暂存成功后再用 `set_destination` 填写。VN 路径可由 `vn_destination` 生成。复制和解包产物落在目标卷的任务暂存目录。默认原地登记，通过索引事务提交。复制或解包后默认保留原件。
+每个导入计划都要指定游戏库，创建任务时保存库根的持久身份。用 `game_destination` 生成“分类代码/游戏文件夹”相对路径，允许在暂存完成后用 `set_destination` 补齐。发布前复核该路径、库根身份及内容。普通发布遇到已有同名目录时报告冲突，来源自身不能作为替换目标。
 
-用户已选定单文件或目录时，用 `prepare_job_creation_with_source_kind` 将 `SourceKind` 与任务一同保存，并用 `preview_import_with_source_kind` 预检。工作线程在实际打开的文件描述符上核对选择类型，再枚举或复制内容。同名目录替换已选文件时，任务报告来源变化，重试时继续使用原选择。旧任务仍可加载。若旧草稿保留了用户选择，恢复该任务时可用 `bind_source_kind` 一次性补记，已有暂存证据须与该选择一致。
+本地目录默认复制。选单个 EXE 或 NUP 只复制该文件，选目录时保留相对入口和目录内的其他文件。RAR 解包到独立目录。复制和解包都在目标卷暂存，默认保留原件。符合移动条件的本地目录需另行确认移动，空间不足时不会自动改用移动。
 
-原地登记枚举文件名、大小、标识、权限及修改时间，只为识别原生入口读取带执行权限文件的前四个字节。确认时再次核对目录树和文件元数据。显示的大小是文件逻辑大小之和。此流程不能替代完整内容校验。旧版已准备的登记仍按原摘要校验。复制、解包和移动继续检查完整内容。
+用户已选定单文件或目录时，用 `prepare_job_creation_with_source_kind` 将 `SourceKind` 与任务一同保存，并用 `preview_import_with_source_kind` 预检。工作线程在实际打开的文件描述符上核对选择类型，再枚举或复制内容。同名目录替换已选文件时，任务报告来源变化，重试时继续使用原选择。若复制、解包或移动的旧草稿保留了用户选择，恢复该任务时可用 `bind_source_kind` 一次性补记，已有暂存证据须与该选择一致。
 
 ## 截图与本地媒体
 
@@ -43,9 +43,9 @@ ARM64 上由 SHA-256 实现按 CPU 能力选择硬件加速。下载时记录写
 M1.5 的常规会话使用 `operations` 接口。SQLite 保持 FULL 同步，核心是唯一写入者。
 
 1. 工作线程通过 `prepare_publication_protected` 或 `prepare_retirement` 准备文件证据和保护范围。文件名、目录身份、预期内容和回收位置与本次任务绑定。
-2. 核心用 `begin_operation` 在事务中保存意图，成功后才把一次性授权交给工作线程。工作线程通过 `execute_operation` 完成复核、改名、目录同步和结果核对。原地登记只复核索引，不改名。
+2. 核心用 `begin_operation` 在事务中保存意图，成功后才把一次性授权交给工作线程。工作线程通过 `execute_operation` 完成复核、改名、目录同步和结果核对。
 3. 核心用 `finish_operation` 核对任务、代次和意图，在同一个事务里登记安装并写入终态。需要人工核对时保留意图和受保护范围。文件系统上的改名和 SQLite 提交之间可能中断。
-4. 重启先处理 `pending_operations`，在工作线程用 `inspect_operation` 核对当前内容。同步完成后再次检查。证据完整时可补登记，原地登记中断时回到可重试状态。重启不会自动重做覆盖或清理。符合条件的回收件需重新确认还原，按 `prepare_restore`、`begin_restore`、`execute_restore` 顺序处理，再回到同一个结果事务。旧版仅有 Publishing 记录的任务保留单独的核对入口。
+4. 重启先处理 `pending_operations`，在工作线程用 `inspect_operation` 核对当前内容。同步完成后再次检查。证据完整时可补登记。重启不会自动重做覆盖或清理。符合条件的回收件需重新确认还原，按 `prepare_restore`、`begin_restore`、`execute_restore` 顺序处理，再回到同一个结果事务。旧版仅有 Publishing 记录的任务保留单独的核对入口。
 
 取消先由核心落盘并取消令牌，等待工作方退出后才调用 `cleanup`，最后由核心调用 `finish_cleanup`。遇到卷拔出、目录身份变化及持久化失败时保留素材与待办。清理器仅持有任务暂存目录。
 

@@ -33,19 +33,8 @@ impl Workflow {
             self.protected_roots.contains(&game.root) && game.origin.is_some(),
             "无法核对原游戏目录"
         );
-        // Reference-to-file owns only the executable, never the surrounding directory.
         let original = storage::load(db, game.id)?
             .ok_or_else(|| anyhow!("缺少原始登记记录，无法核对移动范围"))?;
-        if original.plan.mode == ImportMode::Reference
-            && !original
-                .prepared
-                .as_ref()
-                .is_some_and(|p| p.source_is_directory())
-        {
-            return Ok(vec![Outcome::Inform(
-                "仅登记了单个文件，不能移动它所在的整个目录。",
-            )]);
-        }
         let current = storage::current_directory_proof(db, game.id)?;
         ensure!(
             original.state == JobState::Published
@@ -57,7 +46,7 @@ impl Workflow {
             "登记记录与当前目录身份不一致"
         );
         let mut task = Task::new(self.root.clone());
-        task.mode = ImportMode::Move;
+        task.mode = Some(ImportMode::Move);
         task.source = Some(game.root.clone());
         task.source_directory = Some(true);
         task.name = game.name.clone();
@@ -74,13 +63,8 @@ impl Workflow {
             .unwrap_or_default()
             .into();
         task.step = Step::Creating;
-        let plan = ImportPlan {
-            source: game.root.clone(),
-            library_root: Some(task.root.clone()),
-            destination: None,
-            mode: ImportMode::Move,
-        };
         task.relocation = Some(game);
+        let plan = initial_plan(&task)?;
         let key = task_key(task.id);
         let protected = self.protected_except(&key, Some(&plan.source));
         ensure!(
@@ -147,7 +131,7 @@ impl Workflow {
         }) {
             return Ok(vec![Outcome::Inform("目标已占用，请修改分类或文件夹名称")]);
         }
-        next.mode = ImportMode::Move;
+        next.mode = Some(ImportMode::Move);
         next.source_directory = Some(true);
         next.entry = Some(game.relative_entry()?.into());
         next.relocation = Some(game);
@@ -196,7 +180,7 @@ impl Workflow {
         self.approved_moves.remove(&next.id);
         self.tasks.remove(key);
         next.id = Uuid::new_v4();
-        next.mode = ImportMode::Reference;
+        next.mode = None;
         next.existing = Some(previous);
         next.prepared = None;
         next.issue = None;
@@ -208,7 +192,7 @@ impl Workflow {
     }
 
     pub(super) fn destination_reserved(&self, key: &str, plan: &ImportPlan) -> bool {
-        let (Some(library), Some(dest)) = (&plan.library_root, &plan.destination) else {
+        let Some(dest) = &plan.destination else {
             return false;
         };
         self.tasks.iter().any(|(other, t)| {
@@ -221,7 +205,7 @@ impl Workflow {
                     .flatten()
             });
             other_plan.is_some_and(|p| {
-                p.library_root.as_ref() == Some(library)
+                p.library_root == plan.library_root
                     && p.destination
                         .as_deref()
                         .is_some_and(|d| storage::equivalent_destination(d, dest))

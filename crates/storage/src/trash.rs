@@ -335,13 +335,13 @@ fn inspect_target(
     roots: &MoveRoots,
     token: Uuid,
 ) -> Result<(Replacement, DirectoryGuard)> {
-    if job.state != JobState::Ready || job.plan.mode == ImportMode::Reference {
+    if job.state != JobState::Ready {
         return Err(unsafe_path());
     }
     cancel.check()?;
     let prepared = need_prepared(job)?;
     let library = open_library(job)?;
-    let base = job.plan.library_root.as_deref().ok_or_else(unsafe_path)?;
+    let base = &job.plan.library_root;
     let destination = job.plan.destination.as_deref().ok_or_else(unsafe_path)?;
     let path = base.join(destination);
     roots.check_target(base, &path)?;
@@ -401,10 +401,7 @@ pub fn verify_replacement(
     roots: &MoveRoots,
     approval: &Replacement,
 ) -> Result<Verified> {
-    if job.id != approval.id
-        || job.generation != approval.generation
-        || job.plan.mode == ImportMode::Reference
-    {
+    if job.id != approval.id || job.generation != approval.generation {
         return Err(changed());
     }
     let (candidate, mut guard) = inspect_target(job, cancel, protected, roots, approval.token)?;
@@ -452,12 +449,9 @@ pub fn verify_replacement(
 /// Pure preview, suitable for the session actor. Actual cleanup always
 /// revalidates the source, the installed payload and all open handles.
 pub fn cleanup_sources(job: &Job, roots: &MoveRoots) -> Vec<PathBuf> {
-    let (Some(prepared), Some(published), Some(library), Some(destination)) = (
-        &job.prepared,
-        &job.published,
-        &job.plan.library_root,
-        &job.plan.destination,
-    ) else {
+    let (Some(prepared), Some(published), Some(destination)) =
+        (&job.prepared, &job.published, &job.plan.destination)
+    else {
         return Vec::new();
     };
     if job.state != JobState::Published
@@ -468,7 +462,7 @@ pub fn cleanup_sources(job: &Job, roots: &MoveRoots) -> Vec<PathBuf> {
         || !published.source_retained
         || prepared.origin == RootIdentity::default()
         || prepared.origin != published.origin
-        || library.join(destination) != published.path
+        || job.plan.library_root.join(destination) != published.path
         || !roots.allows(&job.plan.source)
     {
         return Vec::new();
@@ -580,7 +574,6 @@ pub(crate) fn prepare_trash(
             &options,
             cancel,
             WorkPhase::Verify,
-            false,
         )?;
         if prepared.tree != tree {
             return Err(changed());

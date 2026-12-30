@@ -141,7 +141,7 @@ impl Task {
     // A managed installation keeps its physical leaf on title edits. A number
     // accepted for a conflict belongs only to the title from which it was made.
     pub(crate) fn sync_folder(&mut self) {
-        if !self.new_import() || self.mode == ImportMode::Reference {
+        if !self.new_import() {
             return;
         }
         let leaf = storage::game_folder(&self.name).unwrap_or_default();
@@ -207,7 +207,7 @@ impl Task {
 
     pub(crate) fn check_icon_size(&mut self) {
         if self.remote.is_some()
-            && self.mode == ImportMode::Copy
+            && self.mode == Some(ImportMode::Copy)
             && self.editing_during_prepare()
             && self.copied_entry().is_none()
             && self.probe == Probe::Idle
@@ -236,8 +236,7 @@ impl Task {
             _ if self.icons.waiting.is_some() => self.icons.waiting.unwrap(),
             _ if self.editing_during_prepare() && self.copied_entry().is_none() => {
                 match self.mode {
-                    ImportMode::Reference => "等待启动文件索引并核验",
-                    ImportMode::ExtractRar => "等待启动文件解包完成",
+                    Some(ImportMode::ExtractRar) => "等待启动文件解包完成",
                     _ => "等待启动文件复制完成",
                 }
             }

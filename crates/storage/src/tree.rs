@@ -120,8 +120,7 @@ pub(crate) struct Item {
     mode: u32,
     #[serde(default)]
     native_image: bool,
-    /// In-place indexes compare these on the second walk. Copy manifests
-    /// also retain them to authenticate the original for optional cleanup.
+    /// Retained for inventory comparison, entry checks and optional source cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stamp: Option<Stamp>,
 }
@@ -296,7 +295,7 @@ pub(crate) struct TreeWalk<'a> {
 }
 
 impl<'a> TreeWalk<'a> {
-    /// Inventory for an in-place registration. No payload copy or hashing.
+    /// Metadata inventory for sizing and identity checks. No payload copy or hashing.
     pub(crate) fn index(
         options: &'a WorkOptions,
         cancel: &'a Cancellation,

@@ -171,7 +171,7 @@ fn resources(
                     .unwrap_or_else(|| paths.saves.join(r.id()).join("player")),
                 Part::Prefix if i.runner == Runner::Proton => paths.prefixes.join(r.id()),
                 Part::Body if r.available => {
-                    // A single-file reference does not grant inventory of its parent.
+                    // Without a directory proof, account for the entry only.
                     let directory = r.steam.is_some()
                         || i.managed_location()
                         || i.origin

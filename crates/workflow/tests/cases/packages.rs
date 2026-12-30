@@ -135,7 +135,7 @@ fn supplementary_and_invalid_packages_are_rejected_without_touching_sources() ->
 
 #[test]
 #[ignore = "requires Bubblewrap"]
-fn replacing_a_package_ignores_old_probe_and_keeps_manual_edits_in_reference_mode() -> Result<()> {
+fn replacing_a_package_ignores_old_probe_and_keeps_manual_edits_during_copy() -> Result<()> {
     let f = Fixture::new()?;
     for (i, name) in ["A", "B"].iter().enumerate() {
         fs::write(
@@ -182,9 +182,9 @@ fn replacing_a_package_ignores_old_probe_and_keeps_manual_edits_in_reference_mod
     let json: String =
         f.db.query_row("SELECT data FROM installations", [], |r| r.get(0))?;
     let game: Installation = serde_json::from_str(&json)?;
-    assert_eq!(game.root, f.source);
+    assert_eq!(game.root, f.library.join("OTHER/Manual"));
     assert_eq!(game.entry, Path::new("B.nup"));
     assert_eq!(game.name, "Manual");
-    assert!(game.managed.is_none());
+    assert!(game.managed_location());
     Ok(())
 }

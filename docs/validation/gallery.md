@@ -4,7 +4,7 @@
 
 ## 离线
 
-- 在隔离显示上运行 `WD_ISOLATED=1 python3 -B apps/home/tests/home_gallery.py 路径/wdeck-home 输出目录`，核对「系统」原五项的顺序和动作，以及第三行右侧的截图库。用方向键、A、回车和指针打开，检查滚轮、拖动取消、失焦与返回。选中文件管理，用 Y 和右键检查模糊后台预览开关。切换「常用应用」和「所有应用」，两者都不应额外列出文件管理或截图库。对照深浅主题截图检查选框、图标和底栏。
+- 在隔离显示上运行 `WD_ISOLATED=1 python3 -B apps/home/tests/home_gallery.py 路径/wdeck-home 输出目录`，核对「系统」原五项的顺序和动作，以及第三行右侧的截图库。用方向键、A、回车和指针打开，检查滚轮、拖动取消、失焦与返回。对文件管理和截图库按 Y 或右键均不应打开菜单或启动应用。切换「常用应用」和「所有应用」，两者都不应额外列出文件管理或截图库。对照深浅主题截图检查选框、图标和底栏。
 - 运行 `cargo test --locked -p wdeck-input -p wdeck-layouts -p wdeck-performance`，覆盖机身侧栏键 400 毫秒边界、Extra、映射、重复手势、连接超时和回执路径。
 - 运行 `cargo test --locked -p wdeck-storage media`、`cargo test --locked -p wdeck-session file_tasks` 和 `cargo test --locked -p wdeck-video`。检查撤销中断后的重开、目标占用、包中多文件、目录替换、授权撤回、原子发布和元数据。按整组操作保留撤销记录，超过 256 项须先分批。
 - 运行 `bash tools/check-linux --ui`。其中 `frame_actor_screenshot` 走真实客户端的编辑保护与重新呈现，`frame_actor_gallery` 覆盖实例、查看、选择、取消和过期结果。图库及两种侧栏宿主分别用 `apps/home/tests/gallery.py` 和 `apps/shell/tests/gallery_notice.py` 验证。另在 960×540 和 1280×720 检查长名、深浅主题、短尾行、缩减动效、触摸取消和快速切项。恢复游戏库和补丁选游戏，检查原有单选及滚动。

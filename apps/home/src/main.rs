@@ -493,72 +493,52 @@ impl Home {
             });
         }
     }
-    fn menu_target(&self) -> Option<(&str, &str)> {
-        match self.tab {
-            0 => self
-                .app_grid
-                .tile()
-                .map(|tile| (tile.id.as_str(), tile.title.as_str())),
-            3 => self
-                .system
-                .field()
-                .filter(|row| row.key == "files")
-                .map(|row| (":files", row.label.as_str())),
-            _ => None,
-        }
-    }
-
     fn tile(&mut self, c: &mut Context, key: Option<&str>, context: bool) {
-        if let Some(id) = key {
-            let found = match self.tab {
-                0 => self.app_grid.locate(id),
-                3 => self.system.locate(id),
-                _ => false,
-            };
-            if !found {
+        if self.tab == 0 {
+            if key.is_some_and(|id| !self.app_grid.locate(id)) {
                 return;
             }
-        }
-        if context {
-            let Some((id, title)) = self.menu_target() else {
-                return;
-            };
-            let mut page = Page::new("app", title).style(Style::Dialog);
-            if let Some(app) = self.apps.iter().find(|app| app.id == id) {
-                page.push(
-                    Field::new(
-                        "pin",
-                        if app.pinned {
-                            "取消固定"
-                        } else {
-                            "固定到常用应用"
-                        },
-                    )
-                    .action(),
-                );
-            }
-            page.push(
-                Field::new("blur", "模糊后台预览")
-                    .toggle(self.blurred_apps.iter().any(|key| key == id)),
-            );
-            self.pending = id.into();
-            self.layout = "app".into();
-            c.show(page);
-        } else if self.tab == 0 {
             let Some(tile) = self.app_grid.tile() else {
                 return;
             };
-            let command = if tile.id == ":steam" {
-                Command::Open(Route::Steam)
-            } else {
-                Command::Application {
-                    id: tile.id.clone(),
-                    pin: false,
+            let key = tile.id.as_str();
+            if context {
+                self.layout = "app".into();
+                self.pending = key.into();
+                let mut page = Page::new("app", &tile.title).style(Style::Dialog);
+                if let Some(app) = self.apps.iter().find(|a| a.id == key) {
+                    page.push(
+                        Field::new(
+                            "pin",
+                            if app.pinned {
+                                "取消固定"
+                            } else {
+                                "固定到常用应用"
+                            },
+                        )
+                        .action(),
+                    );
                 }
-            };
-            self.draw_apps(c);
-            c.send(command);
-        } else if self.tab == 3 {
+                page.push(
+                    Field::new("blur", "模糊后台预览")
+                        .toggle(self.blurred_apps.iter().any(|id| id == key)),
+                );
+                c.show(page);
+            } else if key == ":steam" {
+                self.draw_apps(c);
+                c.send(Command::Open(Route::Steam));
+            } else {
+                let command = Command::Application {
+                    id: key.into(),
+                    pin: false,
+                };
+                self.draw_apps(c);
+                c.send(command);
+            }
+        } else if self.tab == 3 && !context {
+            if key.is_some_and(|id| !self.system.locate(id)) {
+                return;
+            }
             let Some(row) = self.system.field() else {
                 return;
             };
@@ -599,7 +579,7 @@ impl Home {
             }
             _ if self.tab == 0 || self.tab == 3 => match n {
                 Nav::A => self.tile(c, None, false),
-                Nav::Y => self.tile(c, None, true),
+                Nav::Y if self.tab == 0 => self.tile(c, None, true),
                 Nav::X if self.tab == 0 => {
                     self.all = !self.all;
                     if self.all {
@@ -991,13 +971,7 @@ impl wdeck_ui::Application for Home {
             }
             3 => {
                 w.set_data(c.render_panel(&mut self.system, true));
-                operation_hints(
-                    &w,
-                    [
-                        OperationHint::new(Nav::X, "电源"),
-                        OperationHint::new(Nav::Y, "管理").visible(self.menu_target().is_some()),
-                    ],
-                );
+                hints(&w, &[(Nav::X, "电源")]);
             }
             _ => self.draw_library(c),
         }
@@ -1030,9 +1004,7 @@ mod tests {
         }
         home.go(3);
         assert!(home.system.locate("files"));
-        assert_eq!(home.menu_target(), Some((":files", "文件管理")));
         assert!(home.system.locate("gallery"));
-        assert_eq!(home.menu_target(), None);
     }
 
     #[test]

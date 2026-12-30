@@ -39,6 +39,8 @@ def exercise(link, out):
     nav("a")
     fence()
     smoke["activate_client"](link, "home", 3)
+    # X11 input and socket events are independent. Wait for CommitFrame.
+    fence()
     key("Return")
     opened("Gallery")
     for light in (False, True):
@@ -61,20 +63,17 @@ def exercise(link, out):
         key("Down", "Return")
         opened("Gallery")
 
-    nav("y")
-    fence()
-    nav("up", "left", "y")
-    fence()
-    smoke["screenshot"](out, "files-menu")
-    nav("a")
-    assert read(link)["command"] == {"PreviewBlur": dict(id=":files", blurred=True)}
-    send(link, {"Applications": dict(apps=[], blurred_apps=[":files"])})
-    nav("right")
-    fence()
-    x, y = smoke["header_coordinates"](frame, (250, 280))
-    xd("mousemove", x, y, "click", 3)
-    key("Return")
-    assert read(link)["command"] == {"PreviewBlur": dict(id=":files", blurred=False)}
+    # Neither system shortcut has a context menu. A still opens the same tool.
+    for point, route in [((720, 400), "Gallery"), ((250, 280), {"Files": None})]:
+        if route != "Gallery":
+            nav("up", "left")
+        nav("y")
+        fence()
+        x, y = smoke["header_coordinates"](frame, point)
+        xd("mousemove", x, y, "click", 3)
+        fence()
+        nav("a")
+        opened(route)
     nav("b", "lb")
     for all_apps in (False, True):
         if all_apps:

@@ -71,7 +71,7 @@ fn closing_a_slow_save_drops_the_draft_and_approval_but_settles_its_ticket() {
             Completion::Stale
         );
         assert_eq!(
-            current.complete(8, Reply::Loaded(Settings::default())),
+            current.complete(8, Reply::Loaded(Settings::default(), Box::default())),
             Completion::Current
         );
         assert!(current.page().field("profiles").is_some());
@@ -79,56 +79,190 @@ fn closing_a_slow_save_drops_the_draft_and_approval_but_settles_its_ticket() {
     }
 }
 
+fn network() -> Network {
+    Network {
+        kind: Kind::Saved,
+        uuid: "da56e6f9-3097-4da2-92d7-238c93120a21".into(),
+        name: "Studio".into(),
+        medium: "wifi".into(),
+        bus: "test".into(),
+        owner: ":1.7".into(),
+        active: "/active".into(),
+        path: "/profile".into(),
+        binding: "revision".into(),
+    }
+}
+
 #[test]
-fn proxy_assignment_uses_the_presented_url_order_and_stable_identity() {
+fn chooser_and_feature_toggles_are_independent_and_follow_ids() {
     let mut state = state();
-    assert_eq!(state.page().fields.len(), 5);
+    assert!(state.page().field("current").unwrap().disabled);
+    state.facts.primary = Primary::Known(network());
     enter(&mut state, "profiles", "");
     for (name, url) in [("Z", "http://z.example:80"), ("A", "http://a.example:81")] {
-        assert!(state.page().list.is_none());
         enter(&mut state, "add", "");
         enter(&mut state, "name", name);
         enter(&mut state, "url", url);
-        assert_eq!(
-            state.page().field("save").unwrap().footer.unwrap().nav,
-            Nav::Y
-        );
         save(&mut state, "save", "");
     }
     let key = state.page().cursor;
+    let id = key.strip_prefix("profile.").unwrap().to_owned();
     assert_eq!(state.page().field(&key).unwrap().label, "A");
     assert!(state.back());
     for (_, field, _) in ASSIGNMENTS {
-        assert!(
-            matches!(&state.page().field(field).unwrap().control,Control::Choice{items,index:0} if items==&["不启用代理","A","Z"])
-        );
+        assert!(matches!(
+            state.page().field(field).unwrap().control,
+            Control::Toggle(false)
+        ));
     }
-    save(&mut state, "proxy.armada", "1");
-    assert!(!state.settings.as_ref().unwrap().managed(Scope::System));
-    save(&mut state, "proxy.armada", "0");
-    save(&mut state, "proxy.wdeck", "1");
-    assert!(!state.settings.as_ref().unwrap().managed(Scope::System));
+    save(&mut state, "proxy.wdeck", "true");
+    enter(&mut state, "current", "");
+    save(&mut state, &format!("use.{id}"), "");
+    assert!(state.back());
+    assert_eq!(state.page().field("current").unwrap().value, "A");
+    save(&mut state, "proxy.wdeck", "false");
+    assert_eq!(state.page().field("current").unwrap().value, "A");
     enter(&mut state, "profiles", "");
     enter(&mut state, &key, "");
-    assert!(!state.page().field("delete").unwrap().checked(""));
     enter(&mut state, "url", "http://zz.example:82");
     save(&mut state, "save", "");
     assert_eq!(state.page().cursor, key);
-    assert!(state.back());
-    assert!(matches!(
-        state.page().field("proxy.wdeck").unwrap().control,
-        Control::Choice { index: 2, .. }
-    ));
-    save(&mut state, "proxy.wdeck", "0");
-    enter(&mut state, "profiles", "");
     enter(&mut state, &key, "");
     enter(&mut state, "delete", "");
-    assert!(state.page().dialog());
+    assert!(state.page().field("ref.0").is_some());
+    enter(&mut state, "direct", "");
     enter(&mut state, "cancel", "");
     assert!(state.page().field("name").is_some());
     enter(&mut state, "delete", "");
+    let alternate = state.settings.as_ref().unwrap().profiles()[0].id.clone();
+    enter(&mut state, &format!("use.{alternate}"), "");
     save(&mut state, "yes", "");
     assert!(state.page().field(&key).is_none());
+    assert_eq!(
+        state
+            .settings
+            .as_ref()
+            .unwrap()
+            .selected_network(&NetworkKey::from(&network())),
+        Some(alternate.as_str())
+    );
+}
+
+#[test]
+fn add_and_use_is_one_change_and_cancel_returns_to_selector() {
+    let mut state = state();
+    state.facts.primary = Primary::Known(network());
+    enter(&mut state, "current", "");
+    enter(&mut state, "add", "");
+    assert_eq!(state.page().field("save").unwrap().label, "保存并使用");
+    assert!(state.back());
+    assert_eq!(state.panel, Panel::Choose);
+    enter(&mut state, "add", "");
+    enter(&mut state, "name", "Local");
+    enter(&mut state, "url", "http://localhost:8080");
+    save(&mut state, "save", "");
+    let stored = state.settings.as_ref().unwrap();
+    assert_eq!(
+        stored.selected_network(&NetworkKey::from(&network())),
+        Some(stored.profiles()[0].id.as_str())
+    );
+    assert!(!stored.managed(Scope::System));
+    assert!(state.back());
+    enter(&mut state, "bindings", "");
+    enter(&mut state, "unlink.0", "");
+    save(&mut state, "yes", "");
+    assert!(state.settings.as_ref().unwrap().saved_bindings().is_empty());
+}
+
+#[test]
+fn primary_aba_and_replaced_profile_do_not_reauthorize_a_selector() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+    let source = Arc::new(AtomicU64::new(1));
+    let mut target = Target {
+        network: network(),
+        primary: true,
+        epoch: Some(Epoch::new(source.clone())),
+    };
+    let mut snapshot = wdeck_proxy::network::Snapshot {
+        primary: Primary::Known(network()),
+        active: vec![],
+        profile: Some(network()),
+        bus: "test".into(),
+        owner: ":1.7".into(),
+        active_paths: None,
+    };
+    assert!(target.matches(&snapshot));
+    source.fetch_add(2, Ordering::Release);
+    assert!(!target.matches(&snapshot));
+    target.primary = false;
+    assert!(target.matches(&snapshot));
+    snapshot.profile.as_mut().unwrap().binding = "new".into();
+    assert!(!target.matches(&snapshot));
+}
+
+#[test]
+fn migration_cancel_and_takeover_cancel_keep_the_original_settings() {
+    let mut old = Settings::legacy();
+    let profile = old
+        .put_profile(None, "Legacy", "http://proxy.test:8080")
+        .unwrap();
+    old.assign(Scope::Wdeck, Some(&profile)).unwrap();
+    let mut state = State {
+        settings: Some(old.clone()),
+        panel: Panel::Migrate,
+        ..State::default()
+    };
+    state.facts.primary = Primary::Known(network());
+    assert!(state.page().field("later").is_some());
+    assert!(state.act("later", "").unwrap().is_none());
+    assert_eq!(state.settings, Some(old.clone()));
+    let Some(Request::Save(mut change)) = state.act("migrate", "").unwrap() else {
+        panic!("expected migration")
+    };
+    assert_eq!(change.original, old);
+    assert!(!change.next.managed(Scope::System));
+    change.approval = Some(integration::Plan::default());
+    state.approval = Some(change);
+    assert!(state.back());
+    assert!(state.approval.is_none());
+    assert_eq!(state.panel, Panel::Migrate);
+    assert!(!state.back());
+    assert_eq!(state.settings, Some(old));
+    assert!(state.idle());
+}
+
+#[test]
+fn migration_requires_a_saved_network_and_preserves_old_choices_until_accepted() {
+    let mut old = Settings::legacy();
+    let profile = old
+        .put_profile(None, "Legacy", "http://proxy.test:8080")
+        .unwrap();
+    old.assign(Scope::Wdeck, Some(&profile)).unwrap();
+    let mut state = State {
+        pending: Some(1),
+        ..State::default()
+    };
+    let mut temp = network();
+    temp.kind = Kind::Temporary;
+    let facts = Networks {
+        primary: Primary::Known(temp),
+        ..Default::default()
+    };
+    state.complete(1, Reply::Loaded(old.clone(), Box::new(facts)));
+    assert!(state.page().field("migrate").unwrap().disabled);
+    assert_eq!(state.settings.as_ref(), Some(&old));
+    state.facts.profiles.push(network());
+    save(&mut state, "migrate", "");
+    let result = state.settings.unwrap();
+    assert!(result.is_per_network());
+    assert!(result.enabled(Scope::Wdeck));
+    assert_eq!(
+        result.selected_network(&NetworkKey::from(&network())),
+        Some(profile.as_str())
+    );
 }
 
 #[test]
@@ -220,7 +354,7 @@ fn ally_proxy_hides_vendor_assignment_and_explains_legacy_profile_protection() {
     assert!(page.field("proxy.wdeck").is_some());
     assert!(state.act("proxy.armada", "0").unwrap().is_none());
 
-    let Some(Request::Save(change)) = state.act("proxy.system", "1").unwrap() else {
+    let Some(Request::Save(change)) = state.act("proxy.system", "true").unwrap() else {
         panic!("local app proxy must be configurable");
     };
     let Reply::Saved(saved) = Request::Save(change).run() else {

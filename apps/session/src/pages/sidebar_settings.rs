@@ -9,12 +9,20 @@ pub(super) enum SidebarAction {
     Open,
     Layout,
     Proxy,
+    Wired,
+    WifiProxy(uuid::Uuid),
 }
 
 impl SidebarAction {
     pub(super) fn from_key(key: &str) -> Option<Self> {
         if key == "sidebar.settings.proxy" {
             return Some(Self::Proxy);
+        }
+        if key == "sidebar.settings.wired" {
+            return Some(Self::Wired);
+        }
+        if let Some(id) = key.strip_prefix("sidebar.settings.wifi-proxy.") {
+            return Some(Self::WifiProxy(id.parse().ok()?));
         }
         if key == BOTTOM_TIMEOUT {
             return Some(Self::Open);
@@ -41,22 +49,24 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
     let layout = matches!(view, View::System(_)) && key == "layouts";
     let game = matches!((view, key), (View::Shelf(ShelfTab::System), "settings"));
     let proxy = matches!(view, View::System(SettingsCategory::Network)) && key == "proxy";
+    let wired = matches!(view, View::System(SettingsCategory::Network)) && key == "wired";
     // Open and OWE networks can create profiles without showing an editor.
     // Like a password or first pairing, creating that profile belongs in Settings.
     let new_connection = matches!(view, View::Device(section)
         if (section == "bluetooth" && key == "device.bt.pair")
-            || (section == "wifi" && (key == "device.wifi.connect" || key.starts_with("device.wifi.update."))));
+            || (section == "wifi" && (key == "device.wifi.connect" || key.starts_with("device.wifi.update.") || key.starts_with("device.wifi.proxy."))));
     if !matches!(field.control, Control::Text { .. })
         && !layout
         && !game
         && !new_connection
         && !proxy
+        && !wired
     {
         return None;
     }
-    if proxy {
+    if proxy || wired {
         return Some(
-            Field::new("sidebar.settings.proxy", &field.label)
+            Field::new(format!("{SETTINGS_KEY}{key}"), &field.label)
                 .note("前往设置")
                 .glyph(&field.icon)
                 .off(field.disabled)
@@ -84,6 +94,12 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
     // Build a new action without the editor's value, defaults, submission
     // hints or interaction metadata. Preserve the original availability.
     let mut action = Field::new(key, label).action().note(note);
+    if let Some(id) = field.key.strip_prefix("device.wifi.proxy.") {
+        action.key = format!("{SETTINGS_KEY}wifi-proxy.{id}");
+        if !field.detail.is_empty() {
+            action.label = format!("代理 · {}", field.detail);
+        }
+    }
     if layout && !matches!(field.control, Control::Text { .. }) {
         action.value.clone_from(&field.value);
         action.icon.clone_from(&field.icon);
@@ -160,10 +176,23 @@ fn destination(view: &View, action: SidebarAction, owner: Option<String>) -> Opt
         (View::System(SettingsCategory::Network), SidebarAction::Proxy) => {
             Destination::Settings(View::Proxy)
         }
-        (_, SidebarAction::Proxy) => return None,
+        (View::System(SettingsCategory::Network), SidebarAction::Wired) => {
+            Destination::Settings(View::WiredTarget)
+        }
+        (View::Device(section), SidebarAction::WifiProxy(id)) if section == "wifi" => {
+            Destination::Settings(View::SettingsTarget {
+                device: SettingsDevice::Wifi,
+                cursor: None,
+                menu_cursor: Some(format!("device.wifi.proxy.{id}")),
+            })
+        }
+        (_, SidebarAction::Proxy | SidebarAction::Wired | SidebarAction::WifiProxy(_)) => {
+            return None
+        }
         (View::Device(section), _) => Destination::Settings(View::SettingsTarget {
             device: SettingsDevice::from_section(section)?,
             cursor: None,
+            menu_cursor: None,
         }),
         (View::Layout(owner), _) => Destination::Layout(owner.clone()),
         _ => return None,
@@ -196,7 +225,7 @@ impl Core {
         match destination {
             Destination::Layout(owner) => self.open_layout(owner),
             Destination::Settings(mut target) => {
-                if let View::SettingsTarget { device, cursor } = &mut target {
+                if let View::SettingsTarget { device, cursor, .. } = &mut target {
                     *cursor = device_cursor(device.section(), &self.pages.permits[&role].wire);
                 }
                 self.open_management(ManagementKind::Settings, None, Some(target))
@@ -214,6 +243,43 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wifi_proxy_and_wired_links_carry_only_navigation_targets() {
+        let row = "device.wifi.network.card:group";
+        let source = "device.wifi.proxy.4636aa75-3c9c-4532-b16e-f3afb0fd070c";
+        let view = View::Device("wifi".into());
+        let mut menu = Page::new(format!("{row}.actions"), "").fields([
+            Field::new(source, "代理")
+                .note("工作室 · 4636aa75")
+                .value("旧值"),
+            Field::new("device.wifi.disconnect", "断开连接").action(),
+            Field::new("device.wifi.forget.1", "忘记此网络").action(),
+        ]);
+        project(&view, &mut menu);
+        let link = &menu.fields[0];
+        assert!(link.label.contains("4636aa75") && link.value.is_empty());
+        assert!(menu.accepts(menu.revision, "device.wifi.disconnect", ""));
+        assert!(menu.accepts(menu.revision, "device.wifi.forget.1", ""));
+        assert_eq!(device_cursor("wifi", &menu).as_deref(), Some(row));
+        let action = SidebarAction::from_key(&link.key).unwrap();
+        assert_eq!(
+            destination(&view, action, None),
+            Some(Destination::Settings(View::SettingsTarget {
+                device: SettingsDevice::Wifi,
+                cursor: None,
+                menu_cursor: Some(source.into()),
+            }))
+        );
+        let connection = View::System(SettingsCategory::Network);
+        let wired = replacement(&connection, &Field::new("wired", "有线连接"), 1).unwrap();
+        let action = SidebarAction::from_key(&wired.key).unwrap();
+        assert_eq!(
+            destination(&connection, action, None),
+            Some(Destination::Settings(View::WiredTarget))
+        );
+        assert!(destination(&view, action, None).is_none());
+    }
 
     #[test]
     fn proxy_entry_opens_settings_without_an_editor_or_old_permissions() {
@@ -363,6 +429,7 @@ mod tests {
             Some(Destination::Settings(View::SettingsTarget {
                 device: SettingsDevice::Bluetooth,
                 cursor: None,
+                menu_cursor: None,
             }))
         );
 

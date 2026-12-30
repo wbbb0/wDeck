@@ -156,6 +156,7 @@ impl Core {
         if self.repair.running()
             || self.file_requests.checking_selection()
             || !self.pages.proxy.idle()
+            || !self.pages.wifi_jobs.is_empty()
             || !self.pages.busy.is_empty()
             || !self.pages.quick_toggles.is_empty()
             || !self.pages.pairing.is_empty()

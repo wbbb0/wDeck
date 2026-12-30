@@ -3,7 +3,76 @@
 use super::*;
 use std::collections::HashSet;
 
+pub struct SavedNetworks {
+    pub profiles: Vec<Network>,
+    pub next: Option<String>,
+}
+
+pub(super) enum Batch<'a> {
+    First,
+    Next(&'a str),
+    Containing(&'a str),
+}
+
+impl Batch<'_> {
+    fn request(self) -> Value {
+        match self {
+            Self::First => json!({"op":"wifi"}),
+            Self::Next(cursor) => json!({"op":"wifi","profile_cursor":cursor}),
+            Self::Containing(uuid) => json!({"op":"wifi","profile_uuid":uuid}),
+        }
+    }
+}
+
+pub fn saved_networks(cursor: Option<&str>) -> Result<SavedNetworks> {
+    let batch: Wifi = command::backend(
+        cursor.map_or(Batch::First, Batch::Next).request(),
+        Duration::from_secs(10),
+    )?;
+    Ok(SavedNetworks {
+        profiles: batch
+            .wired_profiles
+            .into_iter()
+            .chain(batch.profiles.iter().map(WifiProfile::network))
+            .collect(),
+        next: batch.profile_next,
+    })
+}
+
+impl WifiProfile {
+    fn network(&self) -> Network {
+        let target = &self.target;
+        Network {
+            kind: Kind::Saved,
+            name: self.name.clone(),
+            uuid: target.id.clone(),
+            medium: "wifi".into(),
+            bus: target.bus.clone(),
+            owner: target.owner.clone(),
+            active: String::new(),
+            path: target.path.clone(),
+            binding: target.binding.clone(),
+        }
+    }
+}
+
 impl DevicePage {
+    fn network_proxy(&mut self, mut network: Network, multiple: bool) {
+        // A saved profile is editable while disconnected. Its activity path
+        // belongs only to a live connection, including the primary shortcut.
+        if network.kind == Kind::Saved {
+            network.active.clear();
+        }
+        let mut field =
+            Field::new(format!("device.wifi.proxy.{}", network.uuid), "代理").glyph("settings");
+        if network.kind == Kind::Temporary {
+            field.detail = "仅本次连接".into();
+        } else if multiple {
+            field.detail = format!("{} · {}", clean(&network.name, 48), clean(&network.uuid, 8));
+        }
+        self.add(field, Action::WifiProxy(Box::new(network)));
+    }
+
     fn menu(title: &str, note: String) -> Self {
         Self::new(
             Page::new("device.actions", title)
@@ -40,6 +109,65 @@ impl DevicePage {
 }
 
 impl Device {
+    /// Called on the device worker only, after opening a particular menu.
+    /// Keep the configuration revision out of UI messages.
+    pub fn prepare_wifi_menu(&mut self, page: &mut Page) {
+        let Some(menu) = self.active.as_mut().filter(|p| {
+            p.page.revision == page.revision
+                && p.actions
+                    .values()
+                    .any(|a| matches!(a, Action::WifiProxy(_)))
+        }) else {
+            return;
+        };
+        let Ok(current) = Settings::load() else {
+            menu.proxy = None;
+            for field in &mut page.fields {
+                if field.key.starts_with("device.wifi.proxy.") {
+                    field.disabled = true;
+                    field.value = "配置不可用".into();
+                }
+            }
+            return;
+        };
+        let settings = std::sync::Arc::new(current);
+        menu.proxy = Some(settings.clone());
+        for field in &mut page.fields {
+            let Some(Action::WifiProxy(target)) = menu.actions.get(&field.key) else {
+                continue;
+            };
+            let selection = settings.selected_network(&NetworkKey::from(target.as_ref()));
+            field.value = if settings.migration_pending() {
+                "待迁移"
+            } else if target.kind == Kind::Temporary && !settings.temporary_supported() {
+                field.disabled = true;
+                "临时存储不可用"
+            } else if let Some(id) = selection {
+                settings
+                    .profiles()
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map_or("代理已失效", |p| &p.name)
+            } else {
+                "直连"
+            }
+            .to_owned();
+        }
+    }
+
+    pub fn wifi_proxy(&self, revision: u64, key: &str) -> Result<(Network, Settings)> {
+        let menu = self
+            .active
+            .as_ref()
+            .filter(|m| m.page.accepts(revision, key, ""))
+            .ok_or(DeviceError::Changed)?;
+        let Some(Action::WifiProxy(target)) = menu.actions.get(key) else {
+            return Err(DeviceError::Changed);
+        };
+        let settings = menu.proxy.as_deref().ok_or(DeviceError::Unavailable)?;
+        Ok((target.as_ref().clone(), settings.clone()))
+    }
+
     /// Whether the published Wi-Fi root currently allows an automatic scan.
     pub fn wifi_scan_due(&self) -> bool {
         self.session.is_some()
@@ -104,8 +232,9 @@ impl Device {
         )
     }
 
-    pub(super) fn wifi_page(&mut self) -> DevicePage {
-        match self.read_wifi_page(|| true) {
+    pub(super) fn wifi_page(&self, profile_uuid: Option<&str>) -> DevicePage {
+        let batch = profile_uuid.map_or(Batch::First, Batch::Containing);
+        match self.read_wifi_batch(batch, || true) {
             Ok(page) => page,
             Err(_) => {
                 let mut page =
@@ -116,20 +245,12 @@ impl Device {
         }
     }
 
-    pub(super) fn read_wifi_page(&mut self, live: impl Fn() -> bool) -> Result<DevicePage> {
-        self.read_wifi_batch(None, live)
-    }
-
     pub(super) fn read_wifi_batch(
         &self,
-        cursor: Option<&str>,
+        batch: Batch<'_>,
         live: impl Fn() -> bool,
     ) -> Result<DevicePage> {
-        let snapshot = command::backend_scoped(
-            json!({"op":"wifi", "profile_cursor":cursor}),
-            Duration::from_secs(10),
-            &live,
-        )?;
+        let snapshot = command::backend_scoped(batch.request(), Duration::from_secs(10), &live)?;
         if !live() {
             return Err(DeviceError::Inactive);
         }
@@ -138,7 +259,7 @@ impl Device {
 
     fn wifi_snapshot_page(&self, snapshot: Wifi) -> DevicePage {
         let activating = snapshot.activating;
-        let scan_due = snapshot.scan_due && !activating;
+        let scan_due = snapshot.scan_due && !activating && !snapshot.later_batch;
         let mut page = wifi_list(snapshot, self.session.is_none());
         page.wifi_scan_due = scan_due;
         if activating {
@@ -206,6 +327,32 @@ fn wifi_refresh(page: &mut DevicePage) {
 mod wifi_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn explicit_profile_reads_use_the_target_batch_and_skip_the_automatic_first_page_scan() {
+        let id = "da56e6f9-3097-4da2-92d7-238c93120a21";
+        assert_eq!(
+            Batch::Containing(id).request(),
+            json!({"op":"wifi","profile_uuid":id})
+        );
+        assert_eq!(
+            Batch::Next("cursor").request(),
+            json!({"op":"wifi","profile_cursor":"cursor"})
+        );
+        let snapshot = serde_json::from_value(json!({
+            "enabled":true,"hardware":true,"scan_due":true,"later_batch":true,"points":[],
+            "profiles":[{"id":id,"name":"Studio","ssid":"Studio","path":"/p","binding":"rev"}]
+        }))
+        .unwrap();
+        let device = Device::for_session("fixture").unwrap();
+        let page = device.wifi_snapshot_page(snapshot);
+        assert!(!page.wifi_scan_due);
+        assert!(page.page.field("device.wifi.first").is_some());
+        assert!(page
+            .page
+            .field(&format!("device.wifi.profile.{id}"))
+            .is_some());
+    }
 
     #[test]
     fn quick_radio_needs_a_live_scope_and_confirmed_readback() {
@@ -364,7 +511,16 @@ pub(super) fn wifi_list(wifi: Wifi, read_only: bool) -> DevicePage {
         power.detail = "无线硬件已禁用".into();
     }
     list.add(power, backend_action("wifi.power", "", true));
-    wifi_refresh(&mut list);
+    if wifi.later_batch {
+        list.add(
+            Field::new("device.wifi.first", "刷新并返回首批网络")
+                .glyph("update")
+                .action(),
+            Action::WifiRefresh,
+        );
+    } else {
+        wifi_refresh(&mut list);
+    }
     let mut shown = HashSet::new();
     if wifi.enabled && wifi.hardware {
         list.add(
@@ -401,9 +557,9 @@ pub(super) fn wifi_list(wifi: Wifi, read_only: bool) -> DevicePage {
             .glyph("wifi")
             .note(format!("{}% · {}", point.strength, security(point)))
             .value(if point.connected {
-                match point.identity.as_ref().map(|id| id.kind.as_str()) {
-                    Some("temporary") => "已连接 · 仅本次",
-                    Some("saved") => "已连接",
+                match point.identity.as_ref().map(|id| id.kind) {
+                    Some(Kind::Temporary) => "已连接 · 仅本次",
+                    Some(Kind::Saved) => "已连接",
                     _ => "已连接 · 保存状态待确认",
                 }
             } else if point.activating {
@@ -444,7 +600,8 @@ pub(super) fn wifi_list(wifi: Wifi, read_only: bool) -> DevicePage {
             first = false;
         }
         let mut menu = DevicePage::menu(&name, format!("已保存 · {ssid}"));
-        forget(&mut menu, profile, None, false, false, read_only);
+        menu.network_proxy(profile.network(), false);
+        forget(&mut menu, profile, None, false, profile.active, read_only);
         list.item(field, menu);
     }
     if let Some(cursor) = wifi.profile_next {
@@ -493,7 +650,7 @@ fn forget(
         "wifi.forget",
         &profile.target.id,
         format!("删除「{name}」的已保存配置？{impact}再次连接可能需要输入密码。"),
-        json!({"profile":profile.target, "point":point}),
+        json!({"profile":profile.target, "point":point, "was_active":active}),
     );
 }
 
@@ -614,7 +771,15 @@ pub(super) fn wifi_menu(
     let temporary = point
         .identity
         .as_ref()
-        .is_some_and(|id| id.kind == "temporary");
+        .is_some_and(|id| id.kind == Kind::Temporary);
+    if let Some(identity) = &point.identity {
+        if temporary || profiles.iter().all(|(p, _)| p.target.id != identity.uuid) {
+            menu.network_proxy(identity.clone(), !profiles.is_empty());
+        }
+    }
+    for (profile, _) in profiles {
+        menu.network_proxy(profile.network(), profiles.len() > 1 || temporary);
+    }
     if !point.connected || temporary {
         let disabled = read_only || point.activating;
         let personal = matches!(point.security.as_str(), "wpa-psk" | "sae");
@@ -675,7 +840,7 @@ pub(super) fn wifi_menu(
             profile,
             Some(&binding.target),
             profiles.len() > 1,
-            active(binding),
+            profile.active || active(binding),
             read_only || point.activating,
         );
     }

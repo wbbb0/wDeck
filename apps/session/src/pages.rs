@@ -186,7 +186,9 @@ pub(super) enum View {
     SettingsTarget {
         device: SettingsDevice,
         cursor: Option<String>,
+        menu_cursor: Option<String>,
     },
+    WiredTarget,
     Storage,
     PatchReview(uuid::Uuid),
     Disk(disk::Screen),
@@ -1167,7 +1169,7 @@ impl Core {
                 self.dismiss_core_switch()
             }
             Some(View::Updates(updater::Screen::Hub)) if role == UPDATES => self.pop_back(role),
-            Some(View::Proxy) if self.pages.proxy.back() => self.render_page(role),
+            Some(View::Proxy) if self.pages.proxy.back() => self.resume_proxy(),
             Some(View::SaveSync) if self.save_picker_back() => self.render_page(role),
             Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. }) => {
                 ensure!(role == LAYOUTS, "layout host required");
@@ -1321,7 +1323,9 @@ impl Core {
         }
         let p = match &view {
             View::LaunchSync(id) => self.sync_dialog(*id),
-            View::SettingsTarget { .. } => anyhow::bail!("unresolved settings destination"),
+            View::SettingsTarget { .. } | View::WiredTarget => {
+                anyhow::bail!("unresolved settings destination")
+            }
             View::UpdateTarget(_) => anyhow::bail!("unresolved update destination"),
             View::System(category) => self.system_page(*category)?,
             View::Idle => self.idle_page(),
@@ -1376,6 +1380,14 @@ impl Core {
                     role: r,
                     ticket,
                     section: section.clone(),
+                    profile_uuid: if r == SETTINGS && section == "wifi" {
+                        self.pages
+                            .pending_settings
+                            .as_ref()
+                            .and_then(settings_navigation::Pending::profile_uuid)
+                    } else {
+                        None
+                    },
                     pairing: pairing.clone(),
                     scope: view_scope.0.clone(),
                 }) {
@@ -1560,6 +1572,7 @@ impl Core {
             role,
             ticket,
             section: "display".into(),
+            profile_uuid: None,
             pairing: None,
             scope,
         }) {
@@ -1629,10 +1642,50 @@ impl Core {
                     }
                     if let Some(key) = cursor {
                         if page.field(&key).is_some_and(|field| !field.disabled) {
+                            if page.id == "device.network"
+                                && self
+                                    .pages
+                                    .pending_settings
+                                    .as_ref()
+                                    .is_some_and(|p| p.menu_cursor.is_some())
+                                && self.pages.scope(r).cloned().is_some_and(|scope| {
+                                    self.workers.queue(Work::Apply {
+                                        role: r,
+                                        ticket,
+                                        revision: page.revision,
+                                        key: key.clone(),
+                                        value: String::new(),
+                                        lane: workers::DeviceLane::Wireless,
+                                        scope,
+                                    })
+                                })
+                            {
+                                let pending = self.pages.pending_settings.as_mut().unwrap();
+                                pending.cursor = pending.menu_cursor.take();
+                                self.pages.device.insert(r, ticket);
+                                return Ok(());
+                            }
                             page.cursor = key;
                             page.cursor_request = ticket;
                         } else if page.id == "device.network" {
                             page.error = "网络已变化，请重新选择".into();
+                        } else if key.starts_with("device.wifi.proxy.") {
+                            self.inform("网络已变化，请重新选择");
+                            self.pages.pending_settings.as_mut().unwrap().cursor = None;
+                            if self.pages.scope(r).cloned().is_some_and(|scope| {
+                                self.workers.queue(Work::Devices {
+                                    role: r,
+                                    ticket,
+                                    section: "wifi".into(),
+                                    pairing: None,
+                                    profile_uuid: None,
+                                    scope,
+                                })
+                            }) {
+                                self.pages.device.insert(r, ticket);
+                                return Ok(());
+                            }
+                            page.error = "请返回网络列表重新选择".into();
                         } else {
                             self.inform("目标已更新，请重新选择");
                             self.cancel_settings_target();

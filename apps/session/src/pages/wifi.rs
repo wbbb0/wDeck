@@ -6,6 +6,7 @@ use wdeck_device::DeviceError;
 pub(super) const SCAN: &str = "device.wifi.scan";
 pub(super) const CANCEL: &str = "device.wifi.abort";
 const REFRESH: &str = "device.wifi.refresh";
+const FIRST: &str = "device.wifi.first";
 const MAX_OPERATIONS: usize = 4;
 
 fn pending(page: &Page, original: u64, message: &str) -> Page {
@@ -28,6 +29,7 @@ pub(super) struct Scan {
 
 struct Refresh {
     revision: u64,
+    key: &'static str,
     scope: audio::Scope,
     result: Result<(), DeviceError>,
 }
@@ -44,11 +46,16 @@ impl Pages {
     fn take_scan(&mut self, role: Role) -> Option<Refresh> {
         let result = self.wifi_scans.get(&role)?.finished?;
         let permit = self.permits.get(&role)?;
+        let key = if permit.wire.field(FIRST).is_some() {
+            FIRST
+        } else {
+            REFRESH
+        };
         if self.device.contains_key(&role)
             || permit.wire.id != "device.network"
             || self.scope(role)? != permit.scope.as_ref()?
             || self
-                .authorize(role, permit.wire.revision, REFRESH, "")
+                .authorize(role, permit.wire.revision, key, "")
                 .is_none()
         {
             return None;
@@ -60,6 +67,7 @@ impl Pages {
         self.wifi_scans.remove(&role);
         Some(Refresh {
             revision,
+            key,
             scope,
             result,
         })
@@ -91,6 +99,38 @@ impl Pages {
 }
 
 impl Core {
+    pub(super) fn refresh_wifi_identity(&mut self, role: Role) {
+        let Some(permit) = self.pages.permits.get(&role) else {
+            return;
+        };
+        if self.pages.device.contains_key(&role)
+            || self.pages.wifi_scans.contains_key(&role)
+            || permit.wire.id != "device.network"
+            || self
+                .pages
+                .authorize(role, permit.wire.revision, REFRESH, "")
+                .is_none()
+        {
+            return;
+        }
+        let revision = permit.original;
+        let Some(scope) = self.pages.scope(role).cloned() else {
+            return;
+        };
+        let ticket = self.pages.next();
+        if self.workers.queue(Work::Apply {
+            role,
+            ticket,
+            revision,
+            key: REFRESH.into(),
+            value: String::new(),
+            lane: workers::DeviceLane::Wireless,
+            scope,
+        }) {
+            self.pages.device.insert(role, ticket);
+        }
+    }
+
     pub(super) fn submit_wifi(
         &mut self,
         role: Role,
@@ -183,6 +223,7 @@ impl Core {
             role,
             ticket,
             section: "wifi".into(),
+            profile_uuid: None,
             pairing: None,
             scope,
         }) {
@@ -238,6 +279,7 @@ impl Core {
     pub(super) fn refresh_scanned_wifi(&mut self, role: Role) {
         let Some(Refresh {
             revision,
+            key,
             scope,
             result,
         }) = self.pages.take_scan(role)
@@ -255,7 +297,7 @@ impl Core {
             role,
             ticket,
             revision,
-            key: REFRESH.into(),
+            key: key.into(),
             value: String::new(),
             lane: workers::DeviceLane::Wireless,
             scope,

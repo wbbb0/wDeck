@@ -9,6 +9,7 @@ pub const FORGET: &str = "device.wifi.delete";
 pub struct WifiJob {
     request: Value,
     adapter: Option<String>,
+    original: Option<std::sync::Arc<Settings>>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -20,6 +21,7 @@ pub enum WifiOutcome {
     ReconnectFailed,
     Deleted(String),
     DeleteUnknown,
+    CleanupPending,
 }
 
 impl fmt::Display for WifiOutcome {
@@ -31,7 +33,8 @@ impl fmt::Display for WifiOutcome {
             Self::SaveUnknown => "保存状态待确认，请刷新网络列表",
             Self::ReconnectFailed => "密码已保存，重新连接失败",
             Self::Deleted(_) => "已忘记网络",
-            Self::DeleteUnknown => "删除状态待确认，请重新检查已保存网络",
+            Self::DeleteUnknown => "删除状态待确认，已保留代理绑定，请重新检查已保存网络",
+            Self::CleanupPending => "已忘记网络，请在网络代理的「关联网络」中核实并解除绑定",
         })
     }
 }
@@ -79,9 +82,14 @@ impl Device {
             _ => return Err(DeviceError::Changed),
         };
         request["session"] = json!(session);
+        let original = self.parents.last().and_then(|menu| menu.proxy.clone());
         self.active = None;
         self.parents.clear();
-        Ok(WifiJob { request, adapter })
+        Ok(WifiJob {
+            request,
+            adapter,
+            original,
+        })
     }
 }
 
@@ -105,7 +113,8 @@ impl WifiJob {
             .is_none()
             .then(|| self.request["id"].as_str().unwrap_or_default().to_owned());
         let saving = self.request["save"] == true;
-        match command::wifi_job(self.request, live) {
+        let proof = deleted.as_ref().map(|_| self.request["profile"].clone());
+        let mut outcome = match command::wifi_job(self.request, live) {
             Ok(reply) => receipt(deleted.as_deref(), reply),
             Err(DeviceError::Timeout | DeviceError::Unavailable) if deleted.is_some() => {
                 Ok(WifiOutcome::DeleteUnknown)
@@ -114,8 +123,37 @@ impl WifiJob {
                 Ok(WifiOutcome::SaveUnknown)
             }
             Err(error) => Err(error),
+        }?;
+        if outcome == WifiOutcome::DeleteUnknown {
+            if let Ok(status) = command::backend(
+                json!({"op":"wifi.forget_status","profile":proof}),
+                Duration::from_secs(8),
+            ) {
+                outcome = receipt(deleted.as_deref(), status)?;
+            }
         }
+        if let WifiOutcome::Deleted(uuid) = &outcome {
+            if !self
+                .original
+                .is_some_and(|settings| cleanup(&settings, uuid).is_ok())
+            {
+                return Ok(WifiOutcome::CleanupPending);
+            }
+        }
+        Ok(outcome)
     }
+}
+
+fn cleanup(original: &Settings, uuid: &str) -> std::io::Result<()> {
+    if original.saved_bindings().contains_key(uuid) {
+        let mut next = original.clone();
+        next.select_network(&NetworkKey::Saved(uuid.to_owned()), None)?;
+        next.save_checked(original, None)?;
+    }
+    if Settings::load()?.saved_bindings().contains_key(uuid) {
+        return Err(std::io::Error::other("网络代理绑定已变化"));
+    }
+    Ok(())
 }
 
 fn receipt(deleted: Option<&str>, reply: Value) -> Result<WifiOutcome> {
@@ -286,6 +324,7 @@ mod tests {
         assert_eq!(job.request["profile"]["id"], "b");
         assert_eq!(job.request["profile"]["binding"], "b");
         assert_eq!(job.request["profile"]["owner"], ":1.2");
+        assert_eq!(job.request["was_active"], false);
         assert_eq!(job.request["point"]["id"], "/ap/b");
         for (status, id, expected) in [
             ("deleted", "a", WifiOutcome::Deleted("a".into())),
@@ -297,6 +336,58 @@ mod tests {
                 Ok(expected)
             );
         }
+    }
+
+    #[test]
+    fn forget_unlinks_only_the_expected_binding_and_refuses_concurrent_reassignment() {
+        const CHILD: &str = "WDECK_TEST_FORGET_PROXY";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "wifi_job::tests::forget_unlinks_only_the_expected_binding_and_refuses_concurrent_reassignment"])
+                .env(CHILD, "1").env("HOME", temp.path())
+                .env("XDG_CONFIG_HOME", temp.path().join("config"))
+                .env("XDG_RUNTIME_DIR", temp.path()).output().unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let first = "da56e6f9-3097-4da2-92d7-238c93120a21";
+        let second = "f0b2a900-38b5-4d17-a7cd-fce6cbe4c138";
+        let mut settings = Settings::load().unwrap();
+        let id = settings
+            .put_profile(None, "Studio", "http://studio.test:8080")
+            .unwrap();
+        for uuid in [first, second] {
+            settings
+                .select_network(&NetworkKey::Saved(uuid.into()), Some(&id))
+                .unwrap();
+        }
+        settings.save().unwrap();
+        let original = Settings::load().unwrap();
+        cleanup(&original, first).unwrap();
+        let after = Settings::load().unwrap();
+        assert_eq!(after.profiles(), original.profiles());
+        assert_eq!(after.saved_bindings().get(second), Some(&id));
+        assert!(!after.saved_bindings().contains_key(first));
+        let mut concurrent = after.clone();
+        let newer = concurrent
+            .put_profile(None, "Other", "http://other.test:8080")
+            .unwrap();
+        concurrent
+            .select_network(&NetworkKey::Saved(first.into()), Some(&newer))
+            .unwrap();
+        concurrent.save_checked(&after, None).unwrap();
+        assert!(cleanup(&original, first).is_err());
+        assert!(cleanup(&after, first).is_err());
+        assert_eq!(
+            Settings::load().unwrap().saved_bindings().get(first),
+            Some(&newer)
+        );
     }
 
     #[test]

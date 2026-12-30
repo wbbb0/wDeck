@@ -242,6 +242,7 @@ impl Core {
                 Setting::Bluetooth
                     .field()
                     .value(Setting::Bluetooth.state_label(self.status.bluetooth)),
+                Field::new("wired", "有线连接").glyph("settings"),
                 Field::new("proxy", "网络代理").glyph("settings"),
             ],
             Display | Audio => Vec::new(),
@@ -870,6 +871,9 @@ impl Core {
                 return self.hud_field(key, &value)
             }
             (View::System(_), "proxy") => return self.push(r, View::Proxy),
+            (View::System(SettingsCategory::Network), "wired") if r == SETTINGS => {
+                return self.navigate_settings(View::WiredTarget, SettingsMove::Push)
+            }
             (View::System(SettingsCategory::Storage), "save-sync") if r == SETTINGS => {
                 return self.push(r, View::SaveSync)
             }

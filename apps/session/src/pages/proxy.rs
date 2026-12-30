@@ -1,6 +1,13 @@
 //! Settings owns the draft. Only a confirmed change reaches the serialized I/O lane.
 use super::*;
+mod migration;
+mod networks;
+use networks::{references, Epoch, Networks, Target};
 use wdeck_proxy::{integration, Endpoint, Scope, Settings};
+use wdeck_proxy::{
+    network::{Kind, Network, Primary},
+    NetworkKey,
+};
 
 const LEGACY_ARMADA_REFERENCE: &str = "此代理仍用于 Armada 更新，请先在 Armada 的代理页面解除分配";
 
@@ -15,15 +22,21 @@ pub(crate) struct Change {
     original: Settings,
     next: Settings,
     approval: Option<integration::Plan>,
+    target: Option<Target>,
 }
 
 pub(crate) enum Request {
     Load,
+    Wired,
+    Batch(Option<String>),
+    Identity,
+    Refresh,
     Save(Box<Change>),
 }
 
 pub(crate) enum Reply {
-    Loaded(Settings),
+    Loaded(Settings, Box<Networks>),
+    Facts(Box<Networks>),
     Saved(Settings),
     Confirm(Box<Change>),
     Error(&'static str),
@@ -32,8 +45,17 @@ pub(crate) enum Reply {
 impl Request {
     pub(crate) fn run(self) -> Reply {
         let Self::Save(mut change) = self else {
+            if let Self::Batch(cursor) = self {
+                return Reply::Facts(Box::new(Networks::read(cursor.as_deref(), true)));
+            }
+            if matches!(self, Self::Identity) {
+                return Reply::Facts(Box::new(Networks::read(None, false)));
+            }
             return match Settings::load() {
-                Ok(value) => Reply::Loaded(value),
+                Ok(value) => {
+                    let catalog = matches!(self, Self::Wired) || value.migration_pending();
+                    Reply::Loaded(value, Box::new(Networks::read(None, catalog)))
+                }
                 Err(_) => Reply::Error("无法读取代理配置，请检查 proxy.json"),
             };
         };
@@ -47,19 +69,25 @@ impl Request {
         let result = (|| {
             if hooks && change.approval.is_none() && change.next.managed(Scope::System) {
                 let plan = integration::inspect(&change.next)?;
-                if !plan.conflicts().is_empty() {
-                    change.approval = Some(plan);
+                let confirm =
+                    !plan.conflicts().is_empty() || !change.original.managed(Scope::System);
+                change.approval = Some(plan);
+                if confirm {
                     return Ok(Reply::Confirm(change));
                 }
             }
             change
                 .next
-                .save_checked(&change.original, change.approval.as_ref())?;
-            Ok(Reply::Saved(change.next))
+                .save_checked_when(&change.original, change.approval.as_ref(), || {
+                    change.target.as_ref().map_or(Ok(()), Target::check)
+                })?;
+            Ok(Reply::Saved(Settings::load()?))
         })();
         result.unwrap_or_else(|error: std::io::Error| {
             let message = if error.kind() == std::io::ErrorKind::AlreadyExists {
                 "代理设置已被修改，请重新打开后重试"
+            } else if error.kind() == std::io::ErrorKind::NotConnected {
+                "网络已变化，请重新选择网络"
             } else {
                 integration::message(&error).unwrap_or("代理设置保存失败，请重新打开后重试")
             };
@@ -84,6 +112,27 @@ pub(super) struct State {
     approval: Option<Box<Change>>,
     error: String,
     cursor: String,
+    facts: Networks,
+    epoch: Option<Epoch>,
+    target: Option<Target>,
+    origin: Origin,
+    migration: Migration,
+    replacement: Option<String>,
+    refresh_due: bool,
+}
+
+#[derive(Default, PartialEq, Debug)]
+enum Origin {
+    #[default]
+    Overview,
+    Wifi(String),
+    Wired,
+}
+
+#[derive(Default)]
+struct Migration {
+    network: usize,
+    profile: usize,
 }
 
 #[derive(Default, PartialEq, Debug)]
@@ -92,6 +141,12 @@ enum Panel {
     Overview,
     Profiles,
     Bypass,
+    Wired,
+    Migrate,
+    Choose,
+    Bindings,
+    Unlink(NetworkKey),
+    Replace(Draft),
     Editor(Draft),
     Delete(Draft),
 }
@@ -110,6 +165,13 @@ enum Draft {
 }
 
 impl Draft {
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Profile { id, .. } => id.as_deref(),
+            _ => None,
+        }
+    }
+
     fn parent(&self) -> Panel {
         match self {
             Self::Profile { .. } => Panel::Profiles,
@@ -152,16 +214,9 @@ impl Draft {
                 ]);
                 if let Some(id) = id {
                     let hooks = integration::external_hooks_supported();
-                    let users = assignments(hooks)
-                        .filter(|(scope, _, _)| settings.selected(*scope) == Some(id.as_str()))
-                        .map(|(_, _, label)| label)
-                        .collect::<Vec<_>>()
-                        .join("、");
                     let mut delete = delete_action();
                     if !hooks && settings.selected(Scope::Armada) == Some(id.as_str()) {
                         delete = delete.unavailable(LEGACY_ARMADA_REFERENCE);
-                    } else if !users.is_empty() {
-                        delete = delete.unavailable(format!("请先解除分配 · {users}"));
                     }
                     page.push(delete);
                 }
@@ -224,47 +279,42 @@ fn assignments(hooks: bool) -> impl Iterator<Item = (Scope, &'static str, &'stat
         })
 }
 
-fn overview(settings: &Settings) -> Page {
+fn overview(settings: &Settings, facts: &Networks) -> Page {
     let mut page = Page::new("proxy", "网络代理");
+    let current = match &facts.primary {
+        Primary::Known(network) => networks::network_field(settings, network, "current"),
+        Primary::Unknown => Field::new("current", "正在识别网络").readonly(),
+        Primary::Offline => Field::new("current", "未连接").readonly(),
+    };
+    page.push(current.section("当前主网络"));
     page.push(
-        Field::new("profiles", "代理配置").value(format!("{} 项", settings.profiles().len())),
+        Field::new("profiles", "代理清单").value(format!("{} 项", settings.profiles().len())),
     );
+    page.push(Field::new("bindings", "关联网络").value(format!(
+        "{} 项",
+        settings.saved_bindings().len() + settings.temporary_bindings().count()
+    )));
     let hooks = integration::external_hooks_supported();
     for (scope, key, title) in assignments(hooks) {
-        let selected = settings.selected(scope);
-        let index = settings
-            .profiles()
-            .iter()
-            .position(|p| Some(p.id.as_str()) == selected)
-            .map_or(0, |i| i + 1);
-        let choices = std::iter::once("不启用代理").chain(
-            settings
-                .profiles()
-                .iter()
-                .map(|profile| profile.name.as_str()),
-        );
-        let field = Field::new(key, title).choice(choices, index);
+        let field = Field::new(key, title).toggle(settings.enabled(scope));
         page.push(match scope {
-            Scope::Armada if selected.is_some() && index == 0 => {
-                field.note("配置已失效，更新已暂停，请重新选择")
-            }
-            Scope::Armada => field.note("从 wDeck 检查和下载系统更新"),
             Scope::Wdeck => field
-                .section("分配代理")
+                .section("跟随网络代理")
                 .note("游戏资料、wDeck 更新与运行器下载"),
             Scope::System if !hooks && !settings.managed(scope) => {
-                field.note("仅适用于从 wDeck 启动的应用 · 当前沿用会话设置")
+                field.note("沿用会话设置，开启后仅适用于从 wDeck 启动的应用")
             }
-            Scope::System if !hooks => field.note("仅对从 wDeck 启动的应用生效"),
-            Scope::Steam if !hooks => field.note("仅用于从 wDeck 启动的客户端 · 重启 Steam 后生效"),
-            Scope::System if !settings.managed(scope) => {
-                field.note("尚未接管 · 当前沿用用户会话设置")
+            Scope::System if !hooks => field.note("仅适用于从 wDeck 启动的应用"),
+            Scope::Steam if !hooks || !settings.managed(scope) => {
+                field.note("仅用于从 wDeck 启动的客户端")
             }
-            Scope::Steam if !settings.managed(scope) => {
-                field.note("当前仅用于从 wDeck 启动的客户端")
+            Scope::System if !settings.managed(scope) => field.note("尚未接管，沿用用户会话设置"),
+            Scope::System => field.note("适用于新启动的应用，桌面会话在重新登录后生效"),
+            Scope::Steam => field.note("下次启动 Steam 时使用"),
+            Scope::Armada if settings.selected(scope).is_some() => {
+                field.note("旧代理失效，请关闭后重新启用")
             }
-            Scope::System => field.note("重新登录后对当前用户生效"),
-            Scope::Steam => field.note("客户端更新、登录与商店 · 重启 Steam 后生效"),
+            Scope::Armada => field.note("从 wDeck 检查和下载系统更新"),
         });
     }
     page
@@ -281,11 +331,15 @@ fn list(settings: &Settings, bypass: bool) -> Page {
         }
         p
     } else {
-        let mut p = Page::new("proxy.profiles", "代理配置");
+        let mut p = Page::new("proxy.profiles", "代理清单");
         p.push(Field::new("bypass", "绕过代理").value(format!("{} 项", settings.bypass().len())));
         for (index, profile) in settings.profiles().iter().enumerate() {
             let mut field = Field::new(format!("profile.{}", profile.id), &profile.name)
-                .note(profile.endpoint.url());
+                .note(profile.endpoint.url())
+                .value(format!(
+                    "{} 个网络",
+                    references(settings, &profile.id).count()
+                ));
             if index == 0 {
                 field = field.section("代理");
             }
@@ -321,11 +375,18 @@ impl State {
     pub(super) fn has_draft(&self) -> bool {
         !self.idle()
             || self.approval.is_some()
-            || matches!(self.panel, Panel::Editor(_) | Panel::Delete(_))
+            || matches!(
+                self.panel,
+                Panel::Editor(_) | Panel::Delete(_) | Panel::Replace(_) | Panel::Unlink(_)
+            )
     }
 
     pub(super) fn exclusive(&self) -> bool {
-        self.approval.is_some() || matches!(self.panel, Panel::Delete(_))
+        self.approval.is_some()
+            || matches!(
+                self.panel,
+                Panel::Delete(_) | Panel::Replace(_) | Panel::Unlink(_)
+            )
     }
 
     pub(super) fn needs_load(&self) -> bool {
@@ -334,6 +395,39 @@ impl State {
 
     pub(super) fn idle(&self) -> bool {
         self.pending.is_none()
+    }
+
+    pub(super) fn wired() -> Self {
+        Self {
+            origin: Origin::Wired,
+            panel: Panel::Wired,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn return_wifi(&self) -> Option<(String, String)> {
+        if let Origin::Wifi(row) = &self.origin {
+            Some((
+                row.clone(),
+                format!("device.wifi.proxy.{}", self.target.as_ref()?.network.uuid),
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn load_request(&self) -> Request {
+        if self.origin == Origin::Wired {
+            Request::Wired
+        } else {
+            Request::Load
+        }
+    }
+
+    fn ready_to_refresh(&self) -> bool {
+        self.idle()
+            && self.approval.is_none()
+            && matches!(self.panel, Panel::Overview | Panel::Wired)
     }
 
     pub(super) fn page(&self) -> Page {
@@ -355,14 +449,43 @@ impl State {
             confirm(
                 "proxy.takeover",
                 "接管已有代理设置？",
-                &plan.conflicts().join("、"),
+                &format!(
+                    "同时接管系统应用和 Steam 外部启动入口。未开启跟随的入口将直连。{}",
+                    plan.conflicts().join("、")
+                ),
                 "接管并保存",
             )
         } else {
             match &self.panel {
-                Panel::Overview => overview(settings),
+                Panel::Overview => overview(settings, &self.facts),
+                Panel::Wired => self.facts.wired_page(settings),
+                Panel::Migrate => self
+                    .migration
+                    .page(settings, &self.facts, self.target.as_ref()),
+                Panel::Choose => networks::choices(
+                    settings,
+                    &self.target.as_ref().expect("selector target").network,
+                ),
+                Panel::Bindings => networks::bindings(settings, &self.facts),
+                Panel::Unlink(key) => confirm(
+                    "proxy.unlink",
+                    "解除网络绑定？",
+                    &networks::binding_label(&self.facts, key),
+                    "改为直连",
+                ),
+                Panel::Replace(draft) => {
+                    networks::replacement(settings, &self.facts, draft.id().unwrap_or_default())
+                }
                 Panel::Profiles | Panel::Bypass => list(settings, self.panel == Panel::Bypass),
-                Panel::Editor(draft) => draft.page(settings),
+                Panel::Editor(draft) => {
+                    let mut page = draft.page(settings);
+                    if self.target.is_some() {
+                        if let Some(save) = page.fields.iter_mut().find(|f| f.key == "save") {
+                            save.label = "保存并使用".into();
+                        }
+                    }
+                    page
+                }
                 Panel::Delete(draft) => {
                     let target = match draft {
                         Draft::Profile { id, .. } => settings
@@ -375,7 +498,20 @@ impl State {
                     confirm(
                         "proxy.delete",
                         "删除这条配置？",
-                        target.unwrap_or_default(),
+                        &if draft
+                            .id()
+                            .is_some_and(|id| references(settings, id).next().is_some())
+                        {
+                            format!(
+                                "删除「{}」，关联网络全部改用「{}」",
+                                target.unwrap_or_default(),
+                                self.replacement
+                                    .as_ref()
+                                    .map_or("直连", |id| networks::profile_name(settings, id))
+                            )
+                        } else {
+                            target.unwrap_or_default().to_owned()
+                        },
                         "删除",
                     )
                 }
@@ -387,7 +523,9 @@ impl State {
         if self.pending.is_some() {
             return page.waiting("正在核对代理设置");
         }
-        page.error.clone_from(&self.error);
+        if !self.error.is_empty() {
+            page.error.clone_from(&self.error);
+        }
         page
     }
 
@@ -406,12 +544,33 @@ impl State {
             Panel::Editor(draft) => draft.key(self.settings.as_ref()).unwrap_or_default(),
             Panel::Profiles => "profiles".into(),
             Panel::Bypass => "bypass".into(),
-            Panel::Delete(_) => "delete".into(),
-            Panel::Overview => String::new(),
+            Panel::Delete(_) | Panel::Replace(_) => "delete".into(),
+            Panel::Choose if self.origin == Origin::Wired => self
+                .target
+                .as_ref()
+                .map(|t| format!("wired.{}", t.network.uuid))
+                .unwrap_or_default(),
+            Panel::Choose => "current".into(),
+            Panel::Bindings => "bindings".into(),
+            _ => String::new(),
         };
         self.panel = match std::mem::take(&mut self.panel) {
-            Panel::Overview => return false,
-            Panel::Profiles => Panel::Overview,
+            Panel::Overview | Panel::Wired | Panel::Migrate => return false,
+            Panel::Choose => {
+                if matches!(self.origin, Origin::Wifi(_)) {
+                    return false;
+                }
+                self.target = None;
+                if self.origin == Origin::Wired {
+                    Panel::Wired
+                } else {
+                    Panel::Overview
+                }
+            }
+            Panel::Bindings | Panel::Profiles => Panel::Overview,
+            Panel::Unlink(_) => Panel::Bindings,
+            Panel::Replace(draft) => Panel::Editor(draft),
+            Panel::Editor(_) if self.target.is_some() => Panel::Choose,
             Panel::Bypass => Panel::Profiles,
             Panel::Editor(draft) => draft.parent(),
             Panel::Delete(draft) => Panel::Editor(draft),
@@ -442,42 +601,120 @@ impl State {
         let Some(settings) = &self.settings else {
             return Ok((key == "reload").then_some(Request::Load));
         };
-        let save = |next: Settings| {
+        let save = |next: Settings, target: Option<Target>| {
             Some(Request::Save(Box::new(Change {
                 original: settings.clone(),
                 next,
+                target,
                 approval: None,
             })))
         };
         match (&mut self.panel, key) {
+            (Panel::Wired | Panel::Migrate, "first" | "next") => {
+                return Ok(Some(Request::Batch(if key == "first" {
+                    None
+                } else {
+                    self.facts.next.clone()
+                })));
+            }
+            (Panel::Migrate, "profile" | "network") => {
+                let index = value
+                    .parse()
+                    .map_err(|_| std::io::Error::other("请选择有效项"))?;
+                if key == "network" {
+                    self.migration.network = index;
+                } else {
+                    self.migration.profile = index;
+                }
+            }
+            (Panel::Migrate, "migrate") => {
+                let (next, target) = self.migration.prepare(
+                    settings,
+                    &self.facts,
+                    self.target.as_ref(),
+                    self.epoch.clone(),
+                )?;
+                return Ok(save(next, target));
+            }
             (Panel::Overview, "profiles") => self.panel = Panel::Profiles,
+            (Panel::Overview, "bindings") => self.panel = Panel::Bindings,
+            (Panel::Bindings, _) => {
+                if let Some(index) = key
+                    .strip_prefix("unlink.")
+                    .and_then(|v| v.parse::<usize>().ok())
+                {
+                    if let Some(target) = networks::binding_keys(settings).nth(index) {
+                        self.panel = Panel::Unlink(target);
+                    }
+                }
+            }
+            (Panel::Unlink(network), "yes") => {
+                let mut next = settings.clone();
+                next.select_network(network, None)?;
+                return Ok(save(next, None));
+            }
+            (Panel::Overview, "current") | (Panel::Wired, _) => {
+                let primary = key == "current";
+                let candidate = if primary {
+                    self.facts.primary()
+                } else {
+                    self.facts
+                        .wired()
+                        .find(|n| Some(n.uuid.as_str()) == key.strip_prefix("wired."))
+                };
+                if let Some(network) = candidate {
+                    self.target = Some(Target {
+                        network: network.clone(),
+                        primary,
+                        epoch: self.epoch.clone(),
+                    });
+                    self.panel = Panel::Choose;
+                }
+            }
+            (Panel::Choose | Panel::Replace(_), _)
+                if key == "direct" || key.starts_with("use.") =>
+            {
+                let id = key.strip_prefix("use.");
+                if let Panel::Replace(draft) = &self.panel {
+                    if draft.id() == id {
+                        return Ok(None);
+                    }
+                    self.replacement = id.map(str::to_owned);
+                    if let Panel::Replace(draft) = std::mem::take(&mut self.panel) {
+                        self.panel = Panel::Delete(draft);
+                    }
+                } else if let Some(target) = &self.target {
+                    let mut next = settings.clone();
+                    if let Some(snapshot) = &self.facts.snapshot {
+                        next.prune_disconnected(snapshot);
+                    }
+                    target.select(&mut next, id)?;
+                    if &next == settings {
+                        return Ok(None);
+                    }
+                    return Ok(save(next, Some(target.clone())));
+                }
+            }
             (Panel::Overview, _) => {
                 let Some((scope, _, _)) = assignments(integration::external_hooks_supported())
                     .find(|(_, k, _)| key == *k)
                 else {
                     return Ok(None);
                 };
-                let Some(index) = value.parse::<usize>().ok() else {
+                let Ok(enabled) = value.parse::<bool>() else {
                     return Ok(None);
                 };
-                let id = match index {
-                    0 => None,
-                    i => {
-                        let Some(profile) = settings.profiles().get(i - 1) else {
-                            return Ok(None);
-                        };
-                        Some(profile.id.as_str())
-                    }
-                };
-                if scope == Scope::Armada && settings.selected(scope) == id {
-                    return Ok(None);
-                }
                 let mut next = settings.clone();
-                next.assign(scope, id)?;
-                return Ok(save(next));
+                next.set_enabled(scope, enabled)?;
+                if enabled && matches!(scope, Scope::Steam | Scope::System) {
+                    next.enable_integration();
+                }
+                if &next != settings {
+                    return Ok(save(next, None));
+                }
             }
             (Panel::Profiles, "bypass") => self.panel = Panel::Bypass,
-            (Panel::Profiles, "add") => {
+            (Panel::Profiles | Panel::Choose, "add") => {
                 self.panel = Panel::Editor(Draft::Profile {
                     id: None,
                     name: String::new(),
@@ -527,13 +764,39 @@ impl State {
             }
             (Panel::Editor(_), "delete") => {
                 if let Panel::Editor(draft) = std::mem::take(&mut self.panel) {
-                    self.panel = Panel::Delete(draft);
+                    self.replacement = None;
+                    self.panel = if draft
+                        .id()
+                        .is_some_and(|id| references(settings, id).next().is_some())
+                    {
+                        Panel::Replace(draft)
+                    } else {
+                        Panel::Delete(draft)
+                    };
                 }
             }
             (Panel::Editor(draft), "save") | (Panel::Delete(draft), "yes") => {
                 let mut next = settings.clone();
-                draft.apply(&mut next, key == "yes")?;
-                return Ok(save(next));
+                if let Some(target) = &self.target {
+                    let Draft::Profile {
+                        id: None,
+                        name,
+                        url,
+                    } = draft
+                    else {
+                        return Ok(None);
+                    };
+                    let id = next.put_profile(None, name, url)?;
+                    if let Some(snapshot) = &self.facts.snapshot {
+                        next.prune_disconnected(snapshot);
+                    }
+                    target.select(&mut next, Some(&id))?;
+                } else if let Some(id) = draft.id().filter(|_| key == "yes") {
+                    next.replace_profile(id, self.replacement.as_deref())?;
+                } else {
+                    draft.apply(&mut next, key == "yes")?;
+                }
+                return Ok(save(next, self.target.clone()));
             }
             _ => {}
         }
@@ -549,11 +812,21 @@ impl State {
             return Completion::Released(match reply {
                 Reply::Error(message) => Some(message),
                 Reply::Confirm(_) => Some("未接管已有代理设置，请重新打开网络代理并确认"),
-                Reply::Loaded(_) | Reply::Saved(_) => None,
+                Reply::Loaded(..) | Reply::Facts(_) | Reply::Saved(_) => None,
             });
         }
         match reply {
-            Reply::Loaded(value) => self.settings = Some(value),
+            Reply::Loaded(value, facts) => {
+                self.facts = *facts;
+                if value.migration_pending() {
+                    self.panel = Panel::Migrate;
+                }
+                self.settings = Some(value);
+            }
+            Reply::Facts(facts) => {
+                self.facts = *facts;
+                self.migration.network = 0;
+            }
             Reply::Saved(value) => {
                 if let Panel::Editor(draft) = &self.panel {
                     self.cursor = match draft {
@@ -573,8 +846,19 @@ impl State {
                     .unwrap_or_default();
                 }
                 self.settings = Some(value);
-                if let Panel::Editor(draft) | Panel::Delete(draft) = &self.panel {
+                if self.target.is_some() {
+                    self.panel = Panel::Choose;
+                    self.cursor.clear();
+                } else if let Panel::Editor(draft) | Panel::Delete(draft) = &self.panel {
                     self.panel = draft.parent();
+                } else if matches!(self.panel, Panel::Unlink(_)) {
+                    self.panel = Panel::Bindings;
+                } else if self.panel == Panel::Migrate {
+                    self.panel = if self.origin == Origin::Wired {
+                        Panel::Wired
+                    } else {
+                        Panel::Overview
+                    };
                 }
             }
             Reply::Confirm(change) if integration::external_hooks_supported() => {
@@ -593,9 +877,88 @@ impl State {
 }
 
 impl Core {
+    pub(crate) fn open_wifi_proxy(
+        &mut self,
+        ticket: u64,
+        (network, settings): (Network, Settings),
+    ) -> Result<()> {
+        if self.pages.device.get(&SETTINGS) != Some(&ticket) {
+            return Ok(());
+        }
+        self.pages.device.remove(&SETTINGS);
+        let Some(permit) = self.pages.permits.get(&SETTINGS) else {
+            return Ok(());
+        };
+        let Some(row) = permit.wire.id.strip_suffix(".actions") else {
+            return Ok(());
+        };
+        if !matches!(&permit.view, View::Device(section) if section=="wifi")
+            || !self.pages.settings_current(SETTINGS, &permit.view)
+            || !self.focus.valid(self.focus.epoch, SETTINGS)
+        {
+            return Ok(());
+        }
+        if self.pages.proxy.has_draft() {
+            self.inform("请先完成网络代理编辑");
+            return Ok(());
+        }
+        let migrate = settings.migration_pending();
+        self.pages.proxy = State {
+            origin: Origin::Wifi(row.to_owned()),
+            panel: if migrate {
+                Panel::Migrate
+            } else {
+                Panel::Choose
+            },
+            target: Some(Target {
+                network,
+                primary: false,
+                epoch: None,
+            }),
+            settings: Some(settings),
+            ..State::default()
+        };
+        self.proxy_request(if migrate {
+            Request::Batch(None)
+        } else {
+            Request::Identity
+        });
+        self.push(SETTINGS, View::Proxy)
+    }
+
+    pub(crate) fn proxy_network_changed(&mut self) -> Result<()> {
+        for role in [SETTINGS, Role::Shell, Role::Home] {
+            self.refresh_wifi_identity(role);
+        }
+        self.pages.proxy.refresh_due = true;
+        if self.pages.view(SETTINGS) == Some(View::Proxy) {
+            self.resume_proxy()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume_proxy(&mut self) -> Result<()> {
+        let state = &self.pages.proxy;
+        if state.refresh_due && state.ready_to_refresh() {
+            let request = if state.panel == Panel::Wired {
+                Request::Batch(None)
+            } else {
+                Request::Refresh
+            };
+            self.proxy_request(request);
+        }
+        self.render_page(SETTINGS)
+    }
+
     pub(super) fn proxy_request(&mut self, request: Request) {
         let ticket = self.pages.next();
+        let refresh = !matches!(request, Request::Save(_));
+        let snapshot = refresh.then(|| Epoch::new(self.network_epoch()));
         if self.workers.queue(Work::Proxy(ticket, request)) {
+            if refresh {
+                self.pages.proxy.epoch = snapshot;
+                self.pages.proxy.refresh_due = false;
+            }
             self.pages.proxy.pending = Some(ticket);
         } else {
             self.pages.proxy.error = "任务队列繁忙，请稍后重试".into();
@@ -605,6 +968,9 @@ impl Core {
     pub(super) fn proxy_field(&mut self, role: Role, key: &str, value: &str) -> Result<()> {
         if !self.pages.settings_current(role, &View::Proxy) {
             return Ok(());
+        }
+        if key == "later" {
+            return self.request_settings_back();
         }
         match self.pages.proxy.act(key, value) {
             Ok(Some(request)) => self.proxy_request(request),
@@ -622,11 +988,19 @@ impl Core {
         }
         if let Reply::Saved(after) = &reply {
             let before = self.pages.proxy.settings.as_ref();
-            let changed =
-                |scope| before.and_then(|s| s.route(scope).ok()) != after.route(scope).ok();
-            self.updater.invalidate(
+            let primary = &self.pages.proxy.facts.primary;
+            let changed = |scope| {
+                before.is_none_or(|s| {
+                    match (s.resolve(scope, primary), after.resolve(scope, primary)) {
+                        (Ok(old), Ok(new)) => old != new,
+                        _ => s != after,
+                    }
+                })
+            };
+            self.proxy_routes_changed(
                 self.updater.armada_supported() && changed(Scope::Armada),
                 changed(Scope::Steam),
+                changed(Scope::Wdeck),
             );
         }
         match self.pages.proxy.complete(ticket, reply) {
@@ -644,7 +1018,7 @@ impl Core {
             Completion::Current => {}
         }
         match self.pages.view(SETTINGS) {
-            Some(View::Proxy) => self.render_page(SETTINGS)?,
+            Some(View::Proxy) => self.resume_proxy()?,
             Some(_) if !self.pages.proxy.exclusive() => {
                 if !self.pages.proxy.error.is_empty() {
                     self.inform(self.pages.proxy.error.clone());

@@ -10,7 +10,21 @@ pub(super) struct Candidate {
 pub(super) struct Pending {
     pub(super) movement: SettingsMove,
     pub(super) cursor: Option<String>,
+    pub(super) menu_cursor: Option<String>,
     origin: Option<View>,
+}
+
+impl Pending {
+    pub(super) fn profile_uuid(&self) -> Option<uuid::Uuid> {
+        let row = self.cursor.as_deref()?;
+        let id = row.strip_prefix("device.wifi.profile.").or_else(|| {
+            row.strip_prefix("device.wifi.network.")?;
+            self.menu_cursor
+                .as_deref()?
+                .strip_prefix("device.wifi.proxy.")
+        })?;
+        id.parse().ok()
+    }
 }
 
 // Settings keeps one history entry for a category. Its device transaction
@@ -236,16 +250,24 @@ impl Core {
     }
 
     pub(super) fn navigate_settings(&mut self, view: View, movement: SettingsMove) -> Result<()> {
-        let (view, cursor) = match view {
-            View::SettingsTarget { device, cursor } => {
+        let mut menu_cursor = None;
+        let wired = view == View::WiredTarget;
+        let (view, mut cursor) = match view {
+            View::SettingsTarget {
+                device,
+                cursor,
+                menu_cursor: item,
+            } => {
+                menu_cursor = item;
                 (View::Device(device.section().into()), cursor)
             }
+            View::WiredTarget => (View::Proxy, None),
             View::System(category) => (settings_view(SettingsRoute::Category(category)), None),
             view => (view, None),
         };
         ensure!(settings_route(&view).is_some(), "not a settings page");
         let old = self.pages.view(SETTINGS);
-        if old.as_ref() == Some(&view) && cursor.is_none() {
+        if old.as_ref() == Some(&view) && cursor.is_none() && !wired {
             if self.pages.permits.contains_key(&SETTINGS) {
                 self.replay(SETTINGS);
                 return Ok(());
@@ -260,6 +282,12 @@ impl Core {
                 return self.resume_settings_page();
             }
             if movement == SettingsMove::Back {
+                if matches!(&view, View::Device(section) if section=="wifi") {
+                    if let Some((row, item)) = self.pages.proxy.return_wifi() {
+                        cursor = Some(row);
+                        menu_cursor = Some(item);
+                    }
+                }
                 self.pages.proxy.release();
             }
         }
@@ -276,6 +304,13 @@ impl Core {
         if view == View::FanCurve && self.pages.fan.is_none() {
             return Ok(());
         }
+        if wired {
+            if self.pages.proxy.has_draft() {
+                self.inform("请先完成网络代理编辑");
+                return self.resume_settings_page();
+            }
+            self.pages.proxy = proxy::State::wired();
+        }
         let origin = match self.pages.pending_settings.take() {
             Some(previous) => previous.origin,
             None => old,
@@ -287,11 +322,12 @@ impl Core {
         self.pages.pending_settings = Some(Pending {
             movement,
             cursor,
+            menu_cursor,
             origin,
         });
         self.pages.stacks.insert(SETTINGS, vec![view.clone()]);
         if view == View::Proxy && self.pages.proxy.needs_load() {
-            self.proxy_request(proxy::Request::Load);
+            self.proxy_request(self.pages.proxy.load_request());
         }
         if view == View::System(SettingsCategory::Power) {
             self.read_startup();
@@ -375,6 +411,24 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wifi_menu_targets_reopen_the_matching_batch_without_handing_off_a_grant() {
+        let id = "b36f73fd-a5d3-4166-a580-4bb998aacd63";
+        let mut p = Pending {
+            origin: None,
+            movement: SettingsMove::Back,
+            cursor: Some(format!("device.wifi.profile.{id}")),
+            menu_cursor: None,
+        };
+        assert_eq!(p.profile_uuid().unwrap().to_string(), id);
+        p.cursor = Some("device.wifi.network.card:group".into());
+        assert!(p.profile_uuid().is_none());
+        p.menu_cursor = Some(format!("device.wifi.proxy.{id}"));
+        assert_eq!(p.profile_uuid().unwrap().to_string(), id);
+        p.cursor = Some("device.bt.device.pad".into());
+        assert!(p.profile_uuid().is_none());
+    }
 
     #[test]
     fn frame_cancel_restores_the_service_route_but_never_its_prior_grant() {
@@ -588,6 +642,7 @@ mod tests {
             origin: Some(View::Device("display".into())),
             movement: SettingsMove::Open,
             cursor: Some("device.wifi.network.lost".into()),
+            menu_cursor: None,
         });
         let scope = pages.scopes.entry(SETTINGS).or_default().0.clone();
         pages.device.insert(SETTINGS, 41);

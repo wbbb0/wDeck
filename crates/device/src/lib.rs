@@ -20,6 +20,11 @@ pub use system::{
 };
 use system::{BOTTOM, MAIN};
 use wdeck_protocol::{Control, Emphasis, Field, Page, Status, Style};
+use wdeck_proxy::{
+    network::{Kind, Network},
+    NetworkKey, Settings,
+};
+pub use wireless::{saved_networks, SavedNetworks};
 
 pub type Result<T> = std::result::Result<T, DeviceError>;
 
@@ -213,17 +218,12 @@ struct AccessPoint {
     connected: bool,
     #[serde(default)]
     active_uuid: String,
-    identity: Option<WifiIdentity>,
+    identity: Option<Network>,
     #[serde(default)]
     profiles_incomplete: bool,
     #[serde(default)]
     activating: bool,
     profiles: Vec<BoundProfile>,
-}
-
-#[derive(Clone, Deserialize)]
-struct WifiIdentity {
-    kind: String,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -267,6 +267,8 @@ struct WifiProfile {
     ssid: String,
     #[serde(default)]
     replace_secret: bool,
+    #[serde(default)]
+    active: bool,
 }
 
 #[derive(Deserialize)]
@@ -278,6 +280,10 @@ struct Wifi {
     #[serde(default)]
     scan_due: bool,
     profile_next: Option<String>,
+    #[serde(default)]
+    later_batch: bool,
+    #[serde(default)]
+    wired_profiles: Vec<Network>,
     points: Vec<AccessPoint>,
     profiles: Vec<WifiProfile>,
 }
@@ -324,6 +330,7 @@ enum Action {
     },
     SaveNetwork,
     WifiPage(String),
+    WifiProxy(Box<Network>),
     Confirm {
         operation: &'static str,
         id: String,
@@ -381,6 +388,7 @@ struct DevicePage {
     actions: BTreeMap<String, Action>,
     audio: AudioStatus,
     wifi_scan_due: bool,
+    proxy: Option<std::sync::Arc<Settings>>,
 }
 
 impl DevicePage {
@@ -390,6 +398,7 @@ impl DevicePage {
             actions: BTreeMap::new(),
             audio: AudioStatus::default(),
             wifi_scan_due: false,
+            proxy: None,
         }
     }
     fn add(&mut self, field: Field, action: Action) {
@@ -538,10 +547,15 @@ impl Device {
     }
 
     pub fn load(&mut self, section: &str) -> Page {
-        self.load_with_pairing_scope(section, PairingScope::default())
+        self.load_target(section, PairingScope::default(), None)
     }
 
-    pub fn load_with_pairing_scope(&mut self, section: &str, scope: PairingScope) -> Page {
+    pub fn load_target(
+        &mut self,
+        section: &str,
+        scope: PairingScope,
+        profile_uuid: Option<&str>,
+    ) -> Page {
         self.parents.clear();
         self.pairing = None;
         self.pairing_scope = scope;
@@ -551,6 +565,10 @@ impl Device {
             ));
         };
         self.current_section = section;
+        if matches!(section, Section::Network) && profile_uuid.is_some() {
+            let page = self.wifi_page(profile_uuid);
+            return self.publish(page);
+        }
         self.reload()
     }
 
@@ -572,7 +590,7 @@ impl Device {
     fn reload(&mut self) -> Page {
         self.parents.clear();
         let page = match self.current_section {
-            Section::Network => self.wifi_page(),
+            Section::Network => self.wifi_page(None),
             Section::Bluetooth => self.bluetooth_page(),
             Section::Audio => self.audio_page(),
             Section::Display => self.brightness_page(),
@@ -624,6 +642,7 @@ impl Device {
                 field.control = Control::Toggle(value == "true");
                 return Ok(self.publish(menu));
             }
+            Action::WifiProxy(_) => return Err(DeviceError::Invalid),
             Action::Join { .. }
             | Action::Backend {
                 operation: "wifi.forget",
@@ -633,11 +652,11 @@ impl Device {
                 return Err(DeviceError::Inactive);
             }
             Action::WifiPage(cursor) => {
-                let page = self.read_wifi_batch(Some(&cursor), live)?;
+                let page = self.read_wifi_batch(wireless::Batch::Next(&cursor), live)?;
                 return Ok(self.publish(page));
             }
             Action::WifiRefresh => {
-                let page = self.read_wifi_page(live)?;
+                let page = self.read_wifi_batch(wireless::Batch::First, live)?;
                 self.parents.clear();
                 return Ok(self.publish(page));
             }
@@ -915,9 +934,18 @@ impl Device {
         &mut self,
         op: &'static str,
         id: String,
-        description: String,
+        mut description: String,
         args: Value,
     ) -> Page {
+        if op == "wifi.forget" {
+            match self.active.as_ref().and_then(|menu| menu.proxy.as_deref()) {
+                Some(settings) if settings.saved_bindings().contains_key(&id) => {
+                    description.push_str("将解除该网络的代理绑定，保留代理清单条目。");
+                }
+                None => description.push_str("无法核实代理绑定，请在「关联网络」中检查。"),
+                _ => {}
+            }
+        }
         let mut page = DevicePage::new(
             Page::new(
                 "device.confirm",
@@ -970,7 +998,7 @@ impl Device {
                 | DeviceError::ConnectFailed),
             ) => {
                 self.parents.clear();
-                let mut fresh = self.wifi_page();
+                let mut fresh = self.wifi_page(None);
                 if error != DeviceError::ConnectPending {
                     fresh.page.error = error.to_string();
                 }

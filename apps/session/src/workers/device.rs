@@ -359,6 +359,7 @@ impl Worker {
                 role,
                 ticket,
                 section,
+                profile_uuid,
                 pairing,
                 scope,
             } => {
@@ -371,7 +372,11 @@ impl Worker {
                     .map(|p| p.device)
                     .unwrap_or_else(|| open_device(self.seat.clone()));
                 let pairing_view = pairing.as_ref().map(|_| ticket);
-                let page = device.load_with_pairing_scope(&section, pairing.unwrap_or_default());
+                let page = device.load_target(
+                    &section,
+                    pairing.unwrap_or_default(),
+                    profile_uuid.map(|id| id.to_string()).as_deref(),
+                );
                 let audio = (self.lane == DeviceLane::Audio).then(|| device.active_audio());
                 let wifi_scan_due = device.wifi_scan_due();
                 self.panels.insert(
@@ -407,6 +412,14 @@ impl Worker {
                 if panel.scope != scope || (!confirmed && !scope.live()) {
                     return None;
                 }
+                if role == crate::pages::SETTINGS
+                    && key.starts_with("device.wifi.proxy.")
+                    && value.is_empty()
+                {
+                    if let Ok(target) = panel.device.wifi_proxy(revision, &key) {
+                        return Some(Update::WifiProxy(ticket, Box::new(target)));
+                    }
+                }
                 let start = Instant::now();
                 let result = if key == "device.display.main" && crate::idle::developer_dark(runtime)
                 {
@@ -418,7 +431,7 @@ impl Worker {
                                 || !crate::idle::developer_dark(runtime))
                     })
                 };
-                let result = if key == "device.display.main" {
+                let mut result = if key == "device.display.main" {
                     let light = panel.device.main_backlight();
                     brightness::log(
                         "settings",
@@ -436,6 +449,9 @@ impl Worker {
                     result
                 };
                 let audio = (self.lane == DeviceLane::Audio).then(|| panel.device.active_audio());
+                if let Ok(page) = &mut result {
+                    panel.device.prepare_wifi_menu(page);
+                }
                 Update::Page {
                     role,
                     ticket,
@@ -627,6 +643,7 @@ mod tests {
             role: Role::Home,
             ticket: 1,
             section: "wifi".into(),
+            profile_uuid: None,
             pairing: None,
             scope: scope.clone(),
         }));
@@ -687,6 +704,7 @@ mod tests {
             role: Role::Shell,
             ticket: 2,
             section: "bluetooth".into(),
+            profile_uuid: None,
             scope: scope.clone(),
             pairing: Some(PairingScope::default()),
         }));

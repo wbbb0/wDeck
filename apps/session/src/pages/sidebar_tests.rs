@@ -326,6 +326,7 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
             View::SettingsTarget {
                 device: SettingsDevice::Wifi,
                 cursor: Some(selected.into()),
+                menu_cursor: None,
             },
             SettingsMove::Open,
         )?;
@@ -333,12 +334,22 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false)?;
         assert_eq!(core.pages.device.get(&SETTINGS), Some(&next));
         core.device_page(SETTINGS, next, Ok(list(other)), None, false)?;
+        assert_eq!(core.pages.view(SETTINGS), Some(View::Device("wifi".into())));
+        let restored = &core.pages.permits[&SETTINGS].wire;
+        assert!(restored.cursor.is_empty() && restored.field(selected).is_none());
+        assert!(restored.error.contains("网络已变化"));
+        assert!(core.pages.authorize(SETTINGS, old, selected, "").is_none());
+        assert!(core.pages.pending_settings.is_none());
+        let revision = restored.revision;
+        core.request_settings_back()?;
+        core.settings_return(
+            revision,
+            Some(SettingsRoute::Category(SettingsCategory::Display)),
+        )?;
         assert_eq!(core.pages.view(SETTINGS), Some(origin));
         read_display(&mut core)?;
         let restored = &core.pages.permits[&SETTINGS].wire;
         assert!(restored.field(other).is_none());
-        assert!(core.pages.authorize(SETTINGS, old, selected, "").is_none());
-        assert!(core.pages.pending_settings.is_none());
         let revision = restored.revision;
         core.request_settings_back()?;
         core.settings_return(revision, None)?;

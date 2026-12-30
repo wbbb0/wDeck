@@ -748,6 +748,7 @@ impl Core {
                 self.local_banner("音频设备", &message);
             }
             Update::WifiScanned { role, scan, result } => self.wifi_scanned(role, scan, result),
+            Update::WifiProxy(ticket, target) => self.open_wifi_proxy(ticket, *target)?,
             Update::WifiCompleted {
                 role,
                 ticket,

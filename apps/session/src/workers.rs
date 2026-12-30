@@ -84,6 +84,7 @@ pub enum Work {
         role: Role,
         section: String,
         ticket: u64,
+        profile_uuid: Option<uuid::Uuid>,
         pairing: Option<PairingScope>,
         scope: audio::Scope,
     },
@@ -204,6 +205,10 @@ pub enum Update {
         ticket: u64,
         result: Result<wdeck_device::WifiOutcome, wdeck_device::DeviceError>,
     },
+    WifiProxy(
+        u64,
+        Box<(wdeck_proxy::network::Network, wdeck_proxy::Settings)>,
+    ),
     Page {
         wifi_scan_due: bool,
         role: Role,

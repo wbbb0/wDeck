@@ -3673,6 +3673,54 @@ def exercise_wifi_settings(app, out, tmp):
         print("Settings Wi-Fi save toggle and Back passed")
 
 
+def exercise_network_proxy(app, out, tmp):
+    with client(app, {"app": "settings"}, tmp) as (link, win):
+        link.settimeout(4)
+        page = quick_page(1, 40, 40, 0, "proxy", "")["Page"]
+        row = dict(page["fields"][2], value="", detail="", icon="")
+        current = dict(row, key="current", label="Studio · 7b9a1630", section="当前主网络",
+                       detail="仅本次连接", value="工作室", icon="settings")
+        toggles = [
+            dict(row, key="proxy."+scope, control={"Toggle": on}, label=label, detail=detail)
+            for scope, label, detail, on in [
+                ("wdeck", "wDeck 代理", "游戏资料、wDeck 更新与运行器下载", True),
+                ("system", "系统应用代理", "尚未接管，沿用用户会话设置", False),
+                ("steam", "Steam 客户端代理", "仅用于从 wDeck 启动的客户端", True),
+                ("armada", "Armada 更新代理", "从 wDeck 检查和下载系统更新", False),
+            ]
+        ]
+        toggles[0]["section"] = "跟随网络代理"
+        page.update(style="List", title="网络代理",
+                    settings_navigation=dict(route="proxy", movement="open"),
+                    fields=[current, dict(row, key="profiles", label="代理清单", value="1 项"),
+                            dict(row, key="bindings", label="关联网络", value="2 项"), *toggles])
+        for index, (width, height, light) in enumerate([
+                (1280, 720, False), (1280, 720, True), (410, 540, False), (410, 540, True)]):
+            revision = 50 + index * 4
+            xd("windowsize", "--sync", win, width, height)
+            send(link, {"Theme": dict(light=light, reduced=True)})
+            send(link, {"Page": dict(page, revision=revision)})
+            suffix = f"{width}-{'light' if light else 'dark'}"
+            screenshot(out, "proxy-overview-" + suffix)
+            send(link, {"Navigate": "a"})
+            expect_page_field(link, revision, "current")
+            menu = dict(page, id="proxy.choose", style="Menu", revision=revision+1,
+                        title=current["label"], cursor="use.p", note="仅本次连接",
+                        settings_navigation=dict(route="proxy", movement="replay"),
+                        fields=[dict(row, key="direct", label="直连", control="Action"),
+                                dict(row, key="use.p", label="工作室", value="✓",
+                                     detail="http://proxy.example:8080", control="Action"),
+                                dict(row, key="add", label="添加代理", control="Action")])
+            send(link, {"Page": menu})
+            screenshot(out, "proxy-select-" + suffix)
+            send(link, {"Navigate": "down"})
+            send(link, {"Navigate": "a"})
+            expect_page_field(link, revision+1, "add")
+            send(link, {"Navigate": "b"})
+            assert read(link)["command"] == "Back"
+        print("Per-network proxy selector and settings projections passed")
+
+
 def exercise_wireless(app, out, tmp, role="shell"):
     with client(app, role, tmp) as (link, _):
         link.settimeout(4)
@@ -3710,16 +3758,19 @@ def exercise_wireless(app, out, tmp, role="shell"):
         trigger(41,active,"down","down","y")
         disconnect = row("device.wifi.disconnect","断开连接","wifi")
         forget = row("device.wifi.forget.1","忘记此网络","remove")
+        network_id = "da56e6f9-3097-4da2-92d7-238c93120a21"
+        proxy = (row("sidebar.settings.wifi-proxy."+network_id,"代理",detail="前往设置")
+                 if role == "shell" else row("device.wifi.proxy."+network_id,"代理","settings",value="工作室"))
         menu = dict(page,id=active["key"]+".actions",style="Menu",revision=42,title="Studio 5G",
-                    note="WPA3 个人 · 信号 88% · 02:00:12:34:56:78",fields=[disconnect,forget,cancel])
+                    note="已连接 · Studio 5G · da56e6f9 · 信号 88%",fields=[disconnect,proxy,forget,cancel])
         show(menu,"wifi-menu")
         if role == "shell":
             # The hidden Back prompt leaves blank space owned by the menu.
             xd("mousemove", 65, 685, "click", 1)
             fence()
-        trigger(42,forget,"down","a")
+        trigger(42,forget,"down","down","a")
         confirm = dict(page,id="device.confirm",style="Confirm",revision=43,title="忘记网络",
-                       note="删除「Studio 5G」的已保存配置？再次连接可能需要输入密码。",
+                       note="删除「Studio 5G · da56e6f9」的已保存配置？当前连接会中断。再次连接可能需要输入密码。将解除该网络的代理绑定，保留代理清单条目。",
                        fields=[dict(row("device.wifi.delete","忘记网络"),footer=dict(nav="y",emphasis="Danger")),
                                dict(cancel,label="取消")])
         show(confirm)
@@ -5240,6 +5291,7 @@ if __name__=="__main__":
         if args.settings_only:
             exercise_covered_library(home, Path(path))
             exercise_wifi_settings(home, args.out, Path(path))
+            exercise_network_proxy(home, args.out, Path(path))
             exercise_settings_categories(home, args.out, Path(path))
             exercise_control_center(home.with_name("wdeck-shell"), args.out, Path(path))
             raise SystemExit(0)
@@ -5276,6 +5328,7 @@ if __name__=="__main__":
             exercise_deferred_range(home, Path(path), {"app": "layouts"})
             exercise_wireless(home, args.out, Path(path), "home")
             exercise_wifi_settings(home, args.out, Path(path))
+            exercise_network_proxy(home, args.out, Path(path))
         exercise_notices(home.with_name("wdeck-shell"), args.out, Path(path))
         if not args.shell_only:
             exercise_covered_library(home, Path(path))

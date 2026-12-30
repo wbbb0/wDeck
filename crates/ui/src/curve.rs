@@ -393,7 +393,7 @@ impl Editor {
         if !x.is_finite() || !y.is_finite() {
             return;
         }
-        if let Some(g) = &self.gesture {
+        if let Some(g) = &mut self.gesture {
             if g.pointer.as_deref() != Some(key) {
                 return;
             }
@@ -404,28 +404,26 @@ impl Editor {
             if !matches!(phase, "move" | "up") {
                 return;
             }
-            let at = if let Some((ax, ay)) = g.anchor {
-                if (x - ax).abs() < 2.
-                    && (y - ay).abs() < 2.
-                    && g.value == g.original
-                    && g.last.is_none()
-                {
-                    if phase == "up" {
-                        self.gesture = None;
-                    }
-                    return;
+            if let Some((ax, ay)) = g.anchor {
+                let (dx, dy) = (x - ax, y - ay);
+                if dx.abs() < 2. && dy.abs() < 2. {
+                    // Returning to the tap zone restores the exact grant, even
+                    // when earlier moves have already reached the preview.
+                    g.pending = g.last.is_some() && (g.pending || g.value != g.original);
+                    g.value = g.original;
+                } else {
+                    let (Control::Curve(c), Value::Point(_, a, b)) =
+                        (&p.page.fields[g.index].control, g.original)
+                    else {
+                        return;
+                    };
+                    let center = self.plot.point(c, a, b);
+                    let at = self.plot.fraction(center.x + dx, center.y + dy);
+                    self.change(&p.page, 0, 0, Some(at));
                 }
-                let (Control::Curve(c), Value::Point(_, a, b)) =
-                    (&p.page.fields[g.index].control, g.original)
-                else {
-                    return;
-                };
-                let center = self.plot.point(c, a, b);
-                self.plot.fraction(center.x + x - ax, center.y + y - ay)
             } else {
-                (x, 0.)
-            };
-            self.change(&p.page, 0, 0, Some(at));
+                self.change(&p.page, 0, 0, Some((x, 0.)));
+            }
             if phase == "up" {
                 self.end(&p.page, out);
             }

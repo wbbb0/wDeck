@@ -230,6 +230,51 @@ fn dense_handles_select_by_distance_and_taps_only_change_the_active_point() {
 }
 
 #[test]
+fn compact_plot_tap_and_returning_drag_end_at_the_same_original_point() {
+    let mut pg = page(0, 1);
+    let Control::Curve(c) = &mut pg.fields[2].control else {
+        unreachable!()
+    };
+    c.linked = true;
+    c.gap = 1;
+    c.points = vec![(10, 15), (11, 15), (12, 15), (13, 15)];
+    let mut p = Panel::new(pg);
+    let mut editor = p.editor.take().unwrap();
+    let mut m = Metrics::new(&p.page, 600., false, true);
+    m.measure_primary(&p.page, 250.);
+    let view = editor.render(&p.page, m, Default::default());
+    assert_eq!(view.bottom - view.top, 100.);
+    let b = view.points.row_data(1).unwrap();
+    for samples in [0, 1, 100] {
+        let mut out = Vec::new();
+        editor.touch(&mut p, 1, "down:shape", b.x, b.y, &mut out);
+        for i in 1..=samples {
+            let d = 120. * i as f32 / samples as f32;
+            editor.touch(&mut p, 1, "move:shape", b.x + d, b.y - d, &mut out);
+        }
+        editor.update(&p.page, Instant::now(), &mut out);
+        editor.touch(&mut p, 1, "up:shape", b.x, b.y - 1., &mut out);
+        assert_eq!(editor.point, 1);
+        assert!(!editor.adjusting());
+        if samples == 0 {
+            assert!(out.is_empty());
+        } else {
+            assert!(
+                matches!(out.as_slice(), [
+                    Command::Preview { phase: PreviewPhase::Update, .. },
+                    Command::Preview { phase: PreviewPhase::End, value, .. }
+                ] if value == "1,11,15"),
+                "samples={samples}"
+            );
+        }
+        assert_eq!(
+            editor.render(&p.page, m, Default::default()).path,
+            view.path
+        );
+    }
+}
+
+#[test]
 fn linked_drag_replays_from_the_grant_and_publishes_only_the_selected_target() {
     let mut pg = page(0, 1);
     let Control::Curve(c) = &mut pg.fields[2].control else {
@@ -655,16 +700,75 @@ fn real_sheet_captures_handles_and_scales_into_a_single_column() {
         matches!(inputs.as_slice(),[(a,key,..),(b,_,v,..),(c,_,last,..)] if a=="down" && key.ends_with(":test") && b=="move" && c=="up" && v==last && *last>0.5),
         "{inputs:?}"
     );
-    for light in [true, false] {
-        w.global::<Palette>().set_light(light);
-        w.window().set_size(slint::PhysicalSize::new(600, 660));
-        w.global::<Palette>().set_u(1.);
+    drop(inputs);
+    events.borrow_mut().clear();
+    let replay = |p: &mut Panel, out: &mut Vec<Command>| {
+        for (op, key, x, y) in events.borrow_mut().drain(..) {
+            let action = Action::Gesture(format!("tune:{op}:{key}"), x, y);
+            assert!(input(p, action, out));
+        }
+    };
+    // A settings rail leaves the form one narrow, scrollable column.
+    let active = wdeck_protocol::SettingsCategory::Input;
+    p.page.settings = Some(wdeck_protocol::SettingsPage {
+        active,
+        categories: vec![(active, Vec::new())],
+    });
+    w.set_settings_page(true);
+    for (reduced, width, height, u) in [(true, 1200, 670, 1.25), (false, 960, 536, 1.)] {
+        w.global::<Palette>().set_light(reduced);
+        w.global::<Palette>().set_reduced(reduced);
+        w.window().set_size(slint::PhysicalSize::new(width, height));
+        w.global::<Palette>().set_u(u);
         let view = p.render(&mut cache, &w, false, true, 1);
         assert!(!view.lines.row_data(0).unwrap().pinned);
         assert!(view.lines.row_data(2).unwrap().top > view.lines.row_data(1).unwrap().top);
+        assert!(p.pan(80., true));
+        let view = p.render(&mut cache, &w, false, true, 1);
+        let item = view.lines.row_data(0).unwrap();
+        let b = view.curve.points.row_data(1).unwrap();
+        let scroll = view.scroll;
+        assert!(scroll > item.top && scroll < item.top + b.y);
+        let position = slint::LogicalPosition::new(
+            (w.get_category_width() + view.pad + b.x) * u,
+            (60. + view.fixed + item.top + b.y - scroll) * u,
+        );
         w.set_data(view);
         window.draw_if_needed(|r| {
-            r.render(&mut pixels, 600);
+            r.render(&mut pixels, width as usize);
         });
+        let mut out = Vec::new();
+        w.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        assert_eq!(events.borrow()[0].0, "down");
+        replay(&mut p, &mut out);
+        assert_eq!(p.index, 0);
+        assert_eq!(p.editor.as_ref().unwrap().point, 1);
+        assert!(p.editor.as_ref().unwrap().adjusting());
+        let revealed = p.render(&mut cache, &w, false, true, 1);
+        assert!(revealed.scroll < scroll);
+        w.set_data(revealed);
+        window.draw_if_needed(|r| {
+            r.render(&mut pixels, width as usize);
+        });
+        w.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        replay(&mut p, &mut out);
+        assert!(!p.editor.as_ref().unwrap().adjusting());
+        assert!(out.is_empty(), "reduced={reduced}");
+
+        // A contact that stops a fling must never become an edit.
+        w.global::<ScrollInput>()
+            .set_stopped_surface("sheet".into());
+        let position = slint::LogicalPosition::new(position.x, position.y + scroll * u);
+        w.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        assert_eq!(events.borrow()[0].0, "brake");
+        w.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        replay(&mut p, &mut out);
+        assert!(out.is_empty());
+        w.global::<ScrollInput>()
+            .set_stopped_surface(Default::default());
     }
 }

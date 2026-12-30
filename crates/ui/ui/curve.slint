@@ -121,8 +121,15 @@ export component CurveEditor inherits Rectangle {
                 color:parent.adjusting ? Palette.paper : parent.current ? Palette.on-accent : Palette.ink;}
         }
         ScrollSurface {
-            raw:true;enabled:root.interactive;input-context:root.input-context;identity:root.identity;
-            gesture(op,px,py)=>{ScrollInput.tune(op,root.identity,px + parent.x/root.u,py + parent.y/root.u);}
+            raw:true;surface:"sheet";enabled:root.interactive;input-context:root.input-context;identity:root.identity;
+            // Revealing a clipped row can move the entire plot under a stationary finger.
+            private property <Point> plot-origin;
+            gesture(op,px,py)=>{
+                if op=="down" {self.plot-origin=root.absolute-position;}
+                ScrollInput.tune(op,root.identity,
+                    px + (self.absolute-position.x - self.plot-origin.x)/root.u,
+                    py + (self.absolute-position.y - self.plot-origin.y)/root.u);
+            }
             wheel(dx,dy)=>{root.wheel(dy);}
         }
     }

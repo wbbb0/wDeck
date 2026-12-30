@@ -130,6 +130,7 @@ component ItemRow inherits Rectangle {
     in property <length> margin: (keycap ? 2 : compact ? 12 : tile ? 23 : 18)*Palette.u;
     in property <length> start: margin + (icon ? (tile ? 58 : compact ? 31 : 41) : 0)*Palette.u;
     private property <bool> indeterminate: data.kind=="indeterminate";
+    private property <bool> disabled-range: data.kind=="range" && data.disabled;
     in property <bool> meter: data.kind=="range" || data.kind=="progress" || indeterminate;
     property <float> pointer-fraction: clamp((area.mouse-x - root.margin)/max(1px,root.width - root.margin*2),0,1);
     property <float> fraction: area.sliding && !root.data.live-range && !root.data.phased ? root.pointer-fraction : root.data.fraction;
@@ -200,7 +201,7 @@ component ItemRow inherits Rectangle {
         x:parent.width - self.width - root.margin - root.menu-room;
         y:root.meter ? -6*Palette.u : 0px; width:root.value-room;height:parent.height;
         font-size:root.data.value=="" ? 21*Palette.u : root.compact ? 12.5*Palette.u : 14*Palette.u;
-        color:root.hot ? Palette.on-accent : root.selected ? Palette.accent-ink : Palette.subtle;
+        color:root.disabled-range ? Palette.low : root.hot ? Palette.on-accent : root.selected ? Palette.accent-ink : Palette.subtle;
         horizontal-alignment:right;
     }
     if data.kind=="menu" || data.kind=="choice" || forward : Glyph {
@@ -211,11 +212,11 @@ component ItemRow inherits Rectangle {
     if meter : RangeTrack {
         x:root.margin;y:parent.height - 13*Palette.u;width:root.width - 2*self.x;
         fraction:root.fraction;indeterminate:root.indeterminate;moving:root.interactive;
-        ink:root.hot && !root.indeterminate ? Palette.on-accent : Palette.accent;
+        ink:root.disabled-range ? Palette.low : root.hot && !root.indeterminate ? Palette.on-accent : Palette.accent;
         thumb:root.data.kind=="range";
     }
     area:=ScrollSurface {
-        enabled:root.interactive;
+        enabled:root.interactive && !root.disabled-range;
         private property <{ x:length, y:length }> preview-point:root.tracks-preview && self.has-hover
             ? {x:self.mouse-x,y:self.mouse-y} : {x:-1px,y:-1px};
         changed preview-point=>{

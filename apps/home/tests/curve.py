@@ -186,9 +186,25 @@ def exercise(link, tmp, task):
     # The taller parameter column scrolls independently. Skip the unavailable
     # strength, then enable it and return to the selected chart point.
     send(link, {"Page": dict(page(7), cursor="boost", cursor_request=44)})
-    nav("down", "up", "a")
+    nav("down", "up")
+    if frame.size == (1280, 720):
+        for light in (True, False):
+            send(link, {"Theme": dict(light=light, reduced=True)})
+            disabled = smoke["screenshot"](tmp, "disabled")
+            for x in (820, 940):  # fill and thumb
+                color = disabled.getpixel((x, 510))
+                assert max(color) == min(color) and 90 < color[0] < 165, color
+            assert disabled.getpixel((820, 345))[1] > 210  # enabled hysteresis
+        xd("mousemove", 940, 510, "click", 1)
+        xd("mousedown", 1, "mousemove", 1080, 510, "mouseup", 1)
+        fence()
+    nav("a")
     assert command() == {"Field": dict(key="boost", revision=7, value="true")}
     send(link, {"Page": page(8, boost=True)})
+    if frame.size == (1280, 720):
+        enabled = smoke["screenshot"](tmp, "enabled")
+        for x in (820, 940):
+            assert enabled.getpixel((x, 510)) == enabled.getpixel((820, 345))
     nav("down", "a", "right", "b")
     for phase in ("Update", "End"):
         data = command()["Preview"]

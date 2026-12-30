@@ -1,6 +1,6 @@
 //! Cold-start entry points shared by the managed desktop and Steam hooks.
 use super::{recovery, reject, templates};
-use crate::{PolicyRoute, Route, Scope, Settings, network, settings_path};
+use crate::{network, settings_path, PolicyRoute, Route, Scope, Settings};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Write},

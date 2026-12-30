@@ -68,11 +68,24 @@ impl Job {
         &self,
         cmd: &mut Command,
         seconds: u64,
+        limit: usize,
+        error: &'static str,
+        consume: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.run_checked(cmd, seconds, limit, error, || Ok(()), consume)
+    }
+
+    pub fn run_checked(
+        &self,
+        cmd: &mut Command,
+        seconds: u64,
         mut limit: usize,
         error: &'static str,
+        current: impl Fn() -> Result<()>,
         mut consume: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         self.check()?;
+        current()?;
         let mut child = cmd
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -91,6 +104,7 @@ impl Job {
         let mut eof = false;
         let result = (|| loop {
             self.check()?;
+            current()?;
             if Instant::now() >= deadline {
                 return Err("操作已超时，请检查网络、代理或设备状态");
             }

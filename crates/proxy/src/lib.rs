@@ -10,10 +10,10 @@ mod tests;
 
 pub(crate) use persist::settings_path;
 pub use policy::{
-    ActiveIdentity, MAX_NETWORK_BINDINGS, MAX_TEMPORARY_BINDINGS, NetworkKey, PolicyRoute,
+    ActiveIdentity, NetworkKey, PolicyRoute, MAX_NETWORK_BINDINGS, MAX_TEMPORARY_BINDINGS,
 };
-use policy::{FORMAT, Policy, Temporary};
-pub use rules::{Endpoint, InvalidEndpoint, PROXY_KEYS, Route};
+use policy::{Policy, Temporary, FORMAT};
+pub use rules::{Endpoint, InvalidEndpoint, Route, PROXY_KEYS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, io};

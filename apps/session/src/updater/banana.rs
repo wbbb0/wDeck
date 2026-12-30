@@ -146,11 +146,27 @@ pub(crate) struct State {
     pub generation: u64,
     pub last: i64,
     attempted: i64,
+    stale_check: bool,
+    pub(super) network_epoch: Arc<std::sync::atomic::AtomicU64>,
+    check_epoch: u64,
     broken: bool,
     pub damaged: bool,
 }
 
+fn request_route(fixed: Option<&wdeck_proxy::Route>) -> Result<wdeck_proxy::Route> {
+    fixed
+        .cloned()
+        .map_or_else(|| route(Scope::Wdeck).map_err(|_| PROXY), Ok)
+}
+
 impl State {
+    pub(super) fn network_changed(&mut self) {
+        self.stale_check = self
+            .task
+            .as_ref()
+            .is_some_and(|t| matches!(t.kind, Kind::Check { .. }));
+        self.latest = None;
+    }
     pub fn attach(&mut self, paths: &Paths, writable: bool, last: i64) {
         self.last = last;
         if !cfg!(target_arch = "aarch64") || !writable {
@@ -300,6 +316,8 @@ impl State {
         if self.broken {
             return;
         }
+        self.stale_check = false;
+        self.check_epoch = self.network_epoch.load(Ordering::Acquire);
         self.attempted = db::now();
         let current = self.current().cloned();
         self.latest = None;
@@ -307,8 +325,7 @@ impl State {
             Kind::Check { automatic },
             "正在检查社区发布",
             move |job, _| {
-                let route = route(Scope::Wdeck).map_err(|_| PROXY)?;
-                let found = release::latest(&job, &route)?;
+                let found = release::latest(&job, None)?;
                 found.newer(current.as_ref())?;
                 Ok(Completed::Checked(found))
             },
@@ -356,10 +373,7 @@ impl State {
             Kind::Switch,
             "正在核验目标版本",
             move |job, data| {
-                let route = (!p.rollback)
-                    .then(|| route(Scope::Wdeck).map_err(|_| PROXY))
-                    .transpose()?;
-                let selection = install::switch(&data, &job, &p, route.as_ref())?;
+                let selection = install::switch(&data, &job, &p, None)?;
                 let tools = tools::ready(&job, &data, &selection);
                 Ok(Completed::Switched(Box::new(selection), tools))
             },
@@ -472,12 +486,12 @@ impl Core {
         };
         let b = &mut self.updater.banana;
         let build = b.selection.active.clone().expect("validated runner");
+        let epoch = b.network_epoch.clone();
         b.begin(
             Kind::Prepare(p.clone()),
             "正在核验游戏文件",
             move |job, data| {
-                let route = route(Scope::Wdeck).map_err(|_| PROXY)?;
-                let prepared = cache::prepare(&data, &game, &build, &job, &route)?;
+                let prepared = cache::prepare(&data, &game, &build, &job, None, &epoch)?;
                 Ok(Completed::Prepared(prepared))
             },
         );
@@ -519,6 +533,11 @@ impl Core {
             let mut check_again = false;
             let mut reload = false;
             let b = &mut self.updater.banana;
+            if (b.stale_check || b.check_epoch != b.network_epoch.load(Ordering::Acquire))
+                && matches!(task.kind, Kind::Check { .. })
+            {
+                result = Err("网络已变化，请重新检查运行器更新");
+            }
             let message = match result {
                 Ok(Completed::Local(selection, damaged, tools, ready)) => {
                     b.selection = *selection;

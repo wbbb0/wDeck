@@ -61,10 +61,9 @@ fn profile_identity_and_assignment_survive_reordering_and_rejection() -> io::Res
         assert!(s.put_profile(None, name, url).is_err());
     }
     assert!(s.assign(Scope::Steam, Some("gone")).is_err());
-    assert!(
-        s.put_profile(Some("gone"), "test", "http://proxy:80")
-            .is_err()
-    );
+    assert!(s
+        .put_profile(Some("gone"), "test", "http://proxy:80")
+        .is_err());
     assert!(s.remove_profile(&primary).is_err());
     assert_eq!(s, before);
     assert_eq!(
@@ -336,11 +335,9 @@ fn network_resolution_uses_config_uuid_and_exact_active_identity() -> io::Result
         Some(first_url)
     );
     settings.temporary = Temporary::Error;
-    assert!(
-        settings
-            .resolve(Scope::Wdeck, &Primary::Known(transient))
-            .is_err()
-    );
+    assert!(settings
+        .resolve(Scope::Wdeck, &Primary::Known(transient))
+        .is_err());
     settings.replace_profile(&first, Some(&second)).unwrap_err();
     Ok(())
 }
@@ -362,11 +359,9 @@ fn migration_keeps_activation_explicit_and_does_not_bind_unselected_networks() -
         Some("http://home.test:8080")
     );
     let transient = network_fixture(4, Kind::Temporary, 1);
-    assert!(
-        settings
-            .migrate_to_network(Some((&NetworkKey::from(&transient), &home)))
-            .is_err()
-    );
+    assert!(settings
+        .migrate_to_network(Some((&NetworkKey::from(&transient), &home)))
+        .is_err());
     assert!(settings.migrate_to_network(None).is_err());
     assert_eq!(settings, expected);
 
@@ -408,11 +403,9 @@ fn missing_network_reference_stays_an_error_until_explicitly_unbound() -> io::Re
     settings.set_enabled(Scope::Wdeck, true)?;
     settings.profiles.clear();
     settings.validate()?;
-    assert!(
-        settings
-            .resolve(Scope::Wdeck, &Primary::Known(network.clone()))
-            .is_err()
-    );
+    assert!(settings
+        .resolve(Scope::Wdeck, &Primary::Known(network.clone()))
+        .is_err());
     settings.select_network(&key, None)?;
     assert_eq!(
         resolved_url(&settings, Scope::Wdeck, &Primary::Known(network))?,
@@ -593,16 +586,12 @@ fn launch_direct_clears_only_confirmed_offline_routes() -> io::Result<()> {
             settings.resolve(scope, &primary)?
         );
     }
-    assert!(
-        settings
-            .resolve_launch(Scope::Wdeck, &Primary::Offline)
-            .is_err()
-    );
+    assert!(settings
+        .resolve_launch(Scope::Wdeck, &Primary::Offline)
+        .is_err());
     settings.profiles.clear();
-    assert!(
-        settings
-            .resolve_launch(Scope::Steam, &Primary::Known(network))
-            .is_err()
-    );
+    assert!(settings
+        .resolve_launch(Scope::Steam, &Primary::Known(network))
+        .is_err());
     Ok(())
 }

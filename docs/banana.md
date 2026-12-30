@@ -15,7 +15,7 @@ wDeck 在 Linux ARM64 正式会话中提供 Banana Native。可先离线导入�
 ## 网络和依赖
 
 - 运行器来自 [Eden 上的 endSly 社区发布](https://git.eden-emu.dev/endSly/BananaNative-AppImage/releases)。wDeck 查询 [最新发布接口](https://git.eden-emu.dev/api/v1/repos/endSly/BananaNative-AppImage/releases/latest)，仅接受对应的 ARM64 AppImage 与同名校验文件。下载后比对完整大小和 SHA-256。同源摘要无法独立验证发布者。检查失败、同标签换包、发布倒退和校验失败都会保留已有安装。
-- 「网络代理 → wDeck」同时用于检查、下载和准备工具。按运行器版本和已有工具情况，准备可能另从 GitHub、PyPI、微软等来源下载 Python、依赖包和 .NET。后续工具下载由上游脚本执行，超出 AppImage 校验范围。游戏进程单独隔离网络。
+- 「网络代理 → wDeck」同时用于检查、下载和准备工具。按运行器版本和已有工具情况，准备可能另从 GitHub、PyPI、微软等来源下载 Python、依赖包和 .NET。后续工具下载由上游脚本执行，超出 AppImage 校验范围。脚本运行期间无法更换代理，网络变化会停止本次临时准备并提示重试。已校验的本地缓存仍可复用。游戏进程单独隔离网络。
 - 系统需要 `curl`、Python 3、`tar`、`xz` 和支持 `--ro-bind-fd` 及 `--size` 的 Bubblewrap。解包优先使用 `unsquashfs`，系统未安装时使用已核验 AppImage 自带的提取入口。两者均在离线隔离环境中运行，无需挂载 FUSE。`spirv-val` 可由系统或运行器提供。
 - 实际启动需要可用的 ARM64 动态库、Vulkan 驱动及 `VK_EXT_map_memory_placed`，还需可访问的本地 X11 文件套接字。安装时会检查宿主架构、动态依赖和 Vulkan 加载器。具体 GPU 能力、性能和输入仍需在目标掌机上验证。
 

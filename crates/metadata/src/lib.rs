@@ -34,9 +34,7 @@ pub type Result<T> = std::result::Result<T, MetadataError>;
 /// All catalogue and image requests use the wDeck assignment. No automatic
 /// environment fallback, including in the standalone metadata worker.
 pub fn network_route() -> Result<wdeck_proxy::Route> {
-    wdeck_proxy::Settings::load()
-        .and_then(|settings| settings.route(wdeck_proxy::Scope::Wdeck))
-        .map_err(|_| MetadataError::ProxyInvalid)
+    wdeck_proxy::network::route(wdeck_proxy::Scope::Wdeck).map_err(|_| MetadataError::ProxyInvalid)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

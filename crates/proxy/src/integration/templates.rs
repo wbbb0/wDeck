@@ -1,7 +1,7 @@
 //! Generate literal, non-interpolated environment assignments. The only
 //! shell code below is static. No profile names or externally sourced commands.
-use super::{CONFLICT, INVALID, reject};
-use crate::{PROXY_KEYS, Route};
+use super::{reject, CONFLICT, INVALID};
+use crate::{Route, PROXY_KEYS};
 use std::{io, path::Path};
 
 pub(super) const LAUNCHER: &str = "/usr/libexec/armada/launch-steam";

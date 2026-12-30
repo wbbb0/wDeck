@@ -1052,6 +1052,24 @@ class GithubTransport(unittest.TestCase):
             with self.assertRaisesRegex(API["Failure"], "source"):
                 self.request(redirect, root, api=False)
 
+    def test_new_route_per_attempt_without_stale_environment(self):
+        response = b"HTTP/2 200 \r\n\r\n"
+        attempts = [self.Curl(response + b"partial", code=18), self.Curl(response + b"finished")]
+        changes = [{"https_proxy": "http://127.0.0.1:13478", "no_proxy": "localhost"},
+                   {"https_proxy": "", "no_proxy": "localhost"}]
+        with tempfile.TemporaryDirectory() as root, \
+                patch.dict(os.environ, WDECK_UPDATE_ROUTE_PIPE="1", HTTPS_PROXY="stale"), \
+                patch.object(sp, "Popen", side_effect=attempts) as curl, \
+                patch.object(API["select"], "select", return_value=([1], [], [])), \
+                patch.dict(API["http_request"].__globals__, read_command=lambda _: changes.pop(0),
+                           emit=lambda **kw: self.assertEqual(kw, {"event": "route"}) if kw.get("event") == "route" else None):
+            path = Path(root) / "output"
+            API["fetch_http"](API["GITHUB_LATEST"], path, 64, time.monotonic() + 10)
+            self.assertEqual(path.read_bytes(), b"finished")
+            envs = [c.kwargs["env"] for c in curl.call_args_list]
+            self.assertEqual([e["https_proxy"] for e in envs], ["http://127.0.0.1:13478", ""])
+            self.assertTrue(all("HTTPS_PROXY" not in e for e in envs))
+
     def test_network_retry_discards_partial_output_with_one_deadline(self):
         response = b"HTTP/2 200 \r\n\r\n"
         attempts = [self.Curl(response + b"partial", code=18), self.Curl(response + b"finished")]

@@ -42,6 +42,7 @@ mod playtime;
 mod previews;
 mod repair;
 mod resources;
+mod routes;
 mod run;
 mod save_settings;
 mod save_sync;
@@ -84,6 +85,7 @@ extern "C" fn terminate(_: i32) {
     STOP.store(true, Ordering::Release);
 }
 enum Signal {
+    Network,
     Chassis(hardware::Button),
     Display(platform::Event),
     Controller(InputEvent),
@@ -106,6 +108,7 @@ fn forward<T: Send + 'static>(
     });
 }
 struct Services {
+    networks: routes::Networks,
     _chassis: Option<hardware::Chassis>,
     display: mpsc::Sender<platform::Command>,
     input: wdeck_input::InputCommands,
@@ -179,6 +182,7 @@ impl Services {
             let _ = power.commands.send(perf::Command::Probe);
         }
         Ok(Self {
+            networks: routes::Networks::start(managed, tx.clone()),
             _chassis: if managed && !wdeck_launcher::gamescope_x86() {
                 hardware::Chassis::start(paths, tx)
                     .map_err(|_| eprintln!("wDeck chassis unavailable"))
@@ -618,6 +622,11 @@ impl Core {
         ui.start(&paths.bin, Role::Home, &theme, &status)?;
         let mut updater = updater::Center::new(&db, managed);
         updater.attach_frontend(&paths);
+        updater.set_network_epoch(
+            services.networks.epoch.clone(),
+            services.networks.wdeck.clone(),
+        );
+        workflow.set_network_epoch(services.networks.wdeck.clone());
         updater.frontend.gate_startup();
         let mut core = Self {
             save_config: save_settings::load(&db)?,
@@ -991,6 +1000,7 @@ impl Core {
                     }
                 },
                 recv(signals)->ev=>match ev?{
+                    Signal::Network => self.network_changed()?,
                     Signal::Chassis(button) => {
                         if matches!(button,hardware::Button::Disconnected|hardware::Button::RecoveryFailed) {
                             self.monitor.power_failed=true;
@@ -1134,6 +1144,10 @@ fn rollback_verifier_checks_the_real_installation_path() -> Result<()> {
 }
 
 fn main() -> Result<std::process::ExitCode> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--proxy-entry")) {
+        wdeck_proxy::integration::proxy_entry(std::env::args_os().skip(2))?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--showcase")) {
         showcase::run()?;
         return Ok(std::process::ExitCode::SUCCESS);

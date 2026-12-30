@@ -9,8 +9,8 @@ pub use entry::proxy_entry;
 #[cfg(test)]
 mod tests;
 
-use crate::{Scope, Settings, settings_path};
-use files::{Change, Folder, Snapshot, read};
+use crate::{settings_path, Scope, Settings};
+use files::{read, Change, Folder, Snapshot};
 use sha2::{Digest, Sha256};
 use std::{
     env, fmt, fs, io,

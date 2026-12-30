@@ -16,10 +16,10 @@ fn main() -> io::Result<()> {
                 request @ (WorkerRequest::Lookup { .. }
                 | WorkerRequest::Releases { .. }
                 | WorkerRequest::Download { .. }),
-            ) => match wdeck_metadata::network_route() {
-                Ok(route) => handle_request(&VndbClient::with_route(route), request),
-                Err(error) => WorkerResponse::Error { error },
-            },
+            ) => handle_request(
+                &VndbClient::with_resolver(wdeck_metadata::network_route),
+                request,
+            ),
             Ok(request) => handle_request(&VndbClient::default(), request),
             Err(_) => WorkerResponse::Error {
                 error: MetadataError::InvalidRequest,

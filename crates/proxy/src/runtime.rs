@@ -2,9 +2,10 @@
 //! in-flight cross-file write retains both maps and uses proxy.json's atomic
 //! publication to decide which one is visible, even after a process exits.
 use crate::{
-    MAX_TEMPORARY_BINDINGS, invalid,
+    invalid,
     persist::{read_private, write_atomic},
     policy::{ActiveIdentity, Temporary, TemporaryMap},
+    MAX_TEMPORARY_BINDINGS,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

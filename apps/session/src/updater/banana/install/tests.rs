@@ -259,7 +259,7 @@ fn live_banana_community_installation_is_explicit_and_reopens() {
     assert_eq!(std::env::var("WD_BANANA_LIVE_CHECK").as_deref(), Ok("1"));
     let (job, _rx) = worker();
     let route = Route::default();
-    let latest = release::latest(&job, &route).unwrap();
+    let latest = release::latest(&job, Some(&route)).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let proposal = Proposal {
         current: None,

@@ -1,6 +1,6 @@
 //! Signed release selection is separate from the vendor system updater.
 //! All I/O runs off the event loop. Only this session can approve the last step.
-use super::{route, Progress, Request, Schedule, Scope};
+use super::{identity, route, NetworkRoute, Progress, Request, Schedule, Scope, FRONTEND};
 use crate::{db, scene::PowerSeat, update_guard, Paths};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use std::os::unix::{fs::MetadataExt, process::CommandExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -100,6 +100,7 @@ impl Status {
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Message {
+    Route,
     Progress {
         bytes: u64,
     },
@@ -153,10 +154,53 @@ fn reason(code: &str) -> &'static str {
     }
 }
 
+// The only rate-limited source is the stable GitHub release feed. A job
+// runs alone and terminates on a limit, so a bounded snapshot suffices.
+#[derive(Clone, Default)]
+struct Backoffs(Vec<(String, Instant)>);
+
+struct Attempt {
+    key: String,
+    epoch: u64,
+}
+
+impl Backoffs {
+    const MAX: usize = 16;
+
+    fn admit(&self, route: &NetworkRoute, epoch: u64, now: Instant) -> Result<Attempt> {
+        let key = identity(FRONTEND, route);
+        if self.0.iter().any(|(k, until)| *k == key && *until > now) {
+            return Err(reason("rate-limit"));
+        }
+        Ok(Attempt { key, epoch })
+    }
+
+    fn record(&mut self, key: String, until: Instant, now: Instant) {
+        self.0.retain(|(_, deadline)| *deadline > now);
+        if until <= now {
+            return;
+        }
+        if let Some((_, old)) = self.0.iter_mut().find(|(k, _)| *k == key) {
+            *old = (*old).max(until);
+            return;
+        }
+        if self.0.len() == Self::MAX {
+            let (first, _) = self
+                .0
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.1)
+                .unwrap();
+            self.0.swap_remove(first);
+        }
+        self.0.push((key, until));
+    }
+}
+
 enum Reply {
     Progress(&'static str, u64),
     Stage(&'static str),
-    Backoff(u64),
+    Backoff(Attempt, Instant),
     Ready(Sender<bool>),
     Complete(Box<Outcome>),
 }
@@ -252,6 +296,8 @@ impl Installation {
 }
 
 struct Job {
+    backoffs: Backoffs,
+    network_epoch: Arc<AtomicU64>,
     install: Installation,
     request: Action,
     proposal: Option<(Proposal, PowerSeat)>,
@@ -319,6 +365,8 @@ impl Job {
         let local = if result.is_err() && self.request != Action::Inspect {
             Self {
                 request: Action::Inspect,
+                backoffs: Backoffs::default(),
+                network_epoch: self.network_epoch.clone(),
                 require_selected: false,
                 install: self.install.clone(),
                 proposal: None,
@@ -337,9 +385,7 @@ impl Job {
         let start = Instant::now();
         let mut cmd = self.install.command();
         if matches!(self.request, Action::Check | Action::Install) {
-            route(Scope::Wdeck)
-                .map_err(|_| "代理设置不可用，请重新选择")?
-                .apply(&mut cmd);
+            cmd.env("WDECK_UPDATE_ROUTE_PIPE", "1");
         }
         if self.request == Action::Activate
             && self.require_selected
@@ -365,6 +411,7 @@ impl Job {
         let mut buffer = [0; 2048];
         let mut line = Vec::with_capacity(256);
         let mut committed = false;
+        let mut attempt = None;
         let mut last = None;
         let mut count = 0;
         loop {
@@ -402,6 +449,18 @@ impl Job {
                 let message: Message = serde_json::from_slice(&line).map_err(|_| ERROR)?;
                 line.clear();
                 match message {
+                    Message::Route
+                        if !committed
+                            && matches!(self.request, Action::Check | Action::Install) =>
+                    {
+                        let epoch = self.network_epoch.load(Ordering::Acquire);
+                        let current = route(Scope::Wdeck)
+                            .map_err(|_| "无法确认网络或代理，请在网络代理中重新选择")?;
+                        self.stop(start, false)?;
+                        attempt = Some(self.backoffs.admit(&current, epoch, Instant::now())?);
+                        let reply = serde_json::json!({"https_proxy":current.endpoint().map_or("",|p|p.url()),"no_proxy":current.no_proxy()});
+                        writeln!(input, "{reply}").map_err(|_| ERROR)?;
+                    }
                     Message::Progress { bytes }
                         if !committed
                             && self
@@ -452,8 +511,10 @@ impl Job {
                     }
                     Message::Error { code, retry_after } => {
                         if code == "rate-limit" {
+                            let until = Instant::now()
+                                + Duration::from_secs(retry_after.unwrap_or(60).clamp(1, 86400));
                             self.tx
-                                .send(Reply::Backoff(retry_after.unwrap_or(60).clamp(1, 86400)))
+                                .send(Reply::Backoff(attempt.take().ok_or(ERROR)?, until))
                                 .map_err(|_| CANCELLED)?;
                         }
                         return Err(reason(&code));
@@ -477,6 +538,7 @@ impl Job {
 }
 
 struct Task {
+    check_epoch: Option<u64>,
     request: Action,
     proposal: Option<Proposal>,
     cancel: Arc<AtomicBool>,
@@ -503,7 +565,8 @@ pub(crate) struct Frontend {
     pub last: i64,
     wait_for_heartbeat: bool,
     require_selected: bool,
-    retry_at: Option<Instant>,
+    backoffs: Backoffs,
+    network_epoch: Arc<AtomicU64>,
 }
 
 pub(super) struct Changed {
@@ -595,14 +658,16 @@ impl Frontend {
             None
         }
     }
+    pub(super) fn set_network_epoch(&mut self, epoch: Arc<AtomicU64>) {
+        self.network_epoch = epoch;
+    }
+    pub(super) fn network_changed(&mut self) {
+        if let Some(task) = &mut self.task {
+            task.check_epoch = None;
+        }
+    }
     fn begin(&mut self, action: Action, proposal: Option<(Proposal, PowerSeat)>, automatic: bool) {
         if self.busy() || self.wait_for_heartbeat {
-            return;
-        }
-        if matches!(action, Action::Check | Action::Install)
-            && self.retry_at.is_some_and(|until| until > Instant::now())
-        {
-            self.message = reason("rate-limit").into();
             return;
         }
         let Some(install) = self.installation.clone() else {
@@ -610,7 +675,11 @@ impl Frontend {
         };
         let (tx, events) = bounded(8);
         let cancel = Arc::new(AtomicBool::new(false));
+        let check_epoch =
+            (action == Action::Check).then(|| self.network_epoch.load(Ordering::Acquire));
         let job = Job {
+            backoffs: self.backoffs.clone(),
+            network_epoch: self.network_epoch.clone(),
             install,
             require_selected: action == Action::Activate && self.require_selected,
             request: action.clone(),
@@ -639,6 +708,7 @@ impl Frontend {
         .into();
         self.message.clear();
         self.task = Some(Task {
+            check_epoch,
             request: action,
             proposal: proposal.map(|(p, _)| p),
             cancel,
@@ -714,8 +784,12 @@ impl Frontend {
                 }
             }
             Reply::Stage(label) => self.progress = label.into(),
-            Reply::Backoff(seconds) => {
-                self.retry_at = Some(Instant::now() + Duration::from_secs(seconds));
+            Reply::Backoff(attempt, until) => {
+                if attempt.epoch == self.network_epoch.load(Ordering::Acquire)
+                    && (task.request != Action::Check || task.check_epoch == Some(attempt.epoch))
+                {
+                    self.backoffs.record(attempt.key, until, Instant::now());
+                }
             }
             Reply::Ready(permit) => {
                 let grant = allow
@@ -755,6 +829,10 @@ impl Frontend {
                 }
                 let previous = self.status.as_ref().and_then(|s| s.candidate.clone());
                 if task.request == Action::Check {
+                    if task.check_epoch != Some(self.network_epoch.load(Ordering::Acquire)) {
+                        self.message = "网络已变化，请重新检查更新".into();
+                        return Some(effect);
+                    }
                     self.checked = true;
                     self.last = db::now();
                     effect.checked = true;
@@ -833,6 +911,7 @@ mod tests {
             ..Default::default()
         };
         f.task = Some(Task {
+            check_epoch: None,
             request: Action::Install,
             proposal: f.offer(false),
             events,
@@ -844,7 +923,7 @@ mod tests {
         (f, sender)
     }
     #[test]
-    fn activation_and_backoff_are_independent_of_automatic_checks() {
+    fn activation_is_independent_of_automatic_checks() {
         let (mut frontend, events) = fixture();
         let task = frontend.task.as_mut().unwrap();
         task.proposal = None;
@@ -863,11 +942,103 @@ mod tests {
         frontend.gate_startup();
         frontend.request(Request::Check);
         assert!(!frontend.busy());
-        frontend.wait_for_heartbeat = false;
-        frontend.retry_at = Some(Instant::now() + Duration::from_secs(60));
-        frontend.request(Request::Check);
-        assert!(!frontend.busy());
-        assert_eq!(frontend.message, reason("rate-limit"));
+    }
+
+    #[test]
+    fn each_attempt_checks_the_current_route_without_forgetting_previous_limits() {
+        let (mut f, events) = fixture();
+        let now = Instant::now();
+        let until = now + Duration::from_secs(60);
+        let direct = NetworkRoute::default();
+        let proxy = NetworkRoute::Http {
+            endpoint: "http://proxy.example.com:8080".parse().unwrap(),
+            no_proxy: String::new(),
+        };
+        let attempt = f.backoffs.admit(&proxy, 0, now).unwrap();
+        assert!(!attempt.key.contains("proxy.example.com"));
+        events.send(Reply::Backoff(attempt, until)).unwrap();
+        f.poll(true);
+        f.network_changed();
+        let snapshot = f.backoffs.clone();
+        assert!(snapshot.admit(&direct, 1, now).is_ok());
+        assert_eq!(
+            snapshot.admit(&proxy, 2, now).err(),
+            Some(reason("rate-limit"))
+        );
+        assert!(snapshot.admit(&proxy, 2, until).is_ok());
+    }
+
+    #[test]
+    fn backoff_history_is_bounded_and_expires() {
+        let now = Instant::now();
+        let mut limits = Backoffs::default();
+        for i in 0..=Backoffs::MAX {
+            limits.record(i.to_string(), now + Duration::from_secs(i as u64 + 1), now);
+        }
+        assert_eq!(limits.0.len(), Backoffs::MAX);
+        assert!(!limits.0.iter().any(|(key, _)| key == "0"));
+        let later = now + Duration::from_secs(100);
+        limits.record("old".into(), now, later);
+        assert!(limits.0.is_empty());
+    }
+
+    #[test]
+    fn stale_check_cannot_publish_or_throttle_even_before_network_signal_is_handled() {
+        for signal in [false, true] {
+            let (mut f, events) = fixture();
+            let epoch = Arc::new(AtomicU64::new(7));
+            f.set_network_epoch(epoch.clone());
+            let task = f.task.as_mut().unwrap();
+            task.request = Action::Check;
+            task.proposal = None;
+            task.check_epoch = Some(7);
+            task.automatic = true;
+            let now = Instant::now();
+            let attempt = f.backoffs.admit(&NetworkRoute::default(), 7, now).unwrap();
+            events
+                .send(Reply::Backoff(attempt, now + Duration::from_secs(60)))
+                .unwrap();
+            let mut stale = f.status.clone().unwrap();
+            stale.candidate = Some("C".into());
+            events.send(Reply::complete(Ok(stale), None)).unwrap();
+            if signal {
+                f.network_changed();
+            } else {
+                epoch.fetch_add(2, Ordering::AcqRel);
+            }
+            f.poll(true);
+            assert!(f.backoffs.0.is_empty());
+            let effect = f.poll(true).unwrap();
+            assert!(!effect.checked && effect.message.is_none());
+            assert!(!f.checked && f.last == 0);
+            assert_eq!(f.offer(false).unwrap().target, "B");
+        }
+    }
+
+    #[test]
+    fn changed_network_preserves_local_and_rollback_results() {
+        for action in [Action::Inspect, Action::Rollback] {
+            let (mut f, events) = fixture();
+            let rollback = action == Action::Rollback;
+            let proposal = if rollback { f.offer(true) } else { None };
+            let task = f.task.as_mut().unwrap();
+            task.request = action;
+            task.proposal = proposal;
+            task.committing = rollback;
+            let mut result = f.status.take().unwrap();
+            if rollback {
+                result.selected = "old".into();
+            }
+            events.send(Reply::complete(Ok(result), None)).unwrap();
+            f.network_epoch.fetch_add(1, Ordering::AcqRel);
+            f.network_changed();
+            let change = f.poll(true).unwrap();
+            assert_eq!(change.message.is_some(), rollback);
+            assert_eq!(
+                f.status.unwrap().selected,
+                if rollback { "old" } else { "A" }
+            );
+        }
     }
 
     #[test]
@@ -918,6 +1089,8 @@ mod tests {
         let mut switched = f.status.take().unwrap();
         switched.previous = Some("A".into());
         switched.selected = "B".into();
+        f.network_epoch.fetch_add(1, Ordering::AcqRel);
+        f.network_changed();
         sender.send(Reply::complete(Ok(switched), None)).unwrap();
         assert!(f.poll(true).unwrap().message.is_some());
         assert!(f.offer(false).is_none());
@@ -933,6 +1106,7 @@ mod tests {
         task.automatic = true;
         task.proposal = None;
         task.request = Action::Check;
+        task.check_epoch = Some(0);
         let status = f.status.take().unwrap();
         sender.send(Reply::complete(Ok(status), None)).unwrap();
         let change = f.poll(true).unwrap();

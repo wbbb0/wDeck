@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{symlink, PermissionsExt},
     process::Command,
 };
 
@@ -383,11 +383,9 @@ fn interrupted_commit_rolls_back_all_overrides() -> io::Result<()> {
     let desktop = read(&p.home, &p.data.join(ENTRY))?;
     let edits = f.prepare(&s, false)?;
     let plan = edits.plan.clone();
-    assert!(
-        edits
-            .install(&p.home, Some(&plan), || Err(io::Error::other("test")))
-            .is_err()
-    );
+    assert!(edits
+        .install(&p.home, Some(&plan), || Err(io::Error::other("test")))
+        .is_err());
     assert_eq!(before, read(&p.home, &p.config.join(SESSION))?);
     assert_eq!(desktop, read(&p.home, &p.data.join(ENTRY))?);
     for file in [
@@ -460,22 +458,18 @@ fn migration_replaces_static_hooks_and_recovers_the_original_set() -> io::Result
     assert!(!login.contains("--all"));
     let installed = fixture.paths.data.join(WRAPPER);
     assert!(fs::read_to_string(&installed)?.contains("--proxy-entry steam \"$@\""));
-    assert!(
-        fs::read_to_string(fixture.paths.data.join(ENTRY))?
-            .contains("--desktop steam://open/friends")
-    );
+    assert!(fs::read_to_string(fixture.paths.data.join(ENTRY))?
+        .contains("--desktop steam://open/friends"));
     for path in [
         fixture.paths.config.join(PLASMA),
         fixture.paths.config.join(SESSION),
         installed,
     ] {
-        assert!(
-            Command::new("/usr/bin/bash")
-                .arg("-n")
-                .arg(path)
-                .status()?
-                .success()
-        );
+        assert!(Command::new("/usr/bin/bash")
+            .arg("-n")
+            .arg(path)
+            .status()?
+            .success());
     }
 
     let (changes, _) = recovery::restore_hooks(&fixture.paths, &archive, false)?;
@@ -650,10 +644,10 @@ fn recovery_restores_every_partial_migration_boundary_before_config_publication(
         let mut edited = raw.clone();
         edited.push(b' ');
         fs::write(&config, &edited)?;
-        assert!(
-            recovery::restore_with_paths(&config, || panic!("read hooks after a stale config"))
-                .is_err()
-        );
+        assert!(recovery::restore_with_paths(&config, || panic!(
+            "read hooks after a stale config"
+        ))
+        .is_err());
         fs::write(&config, &raw)?;
         let hook = &originals[1].0;
         let known = fs::read(hook)?;
@@ -669,11 +663,9 @@ fn recovery_restores_every_partial_migration_boundary_before_config_publication(
             }
         }
         assert_eq!(fs::read(&config)?, raw);
-        assert!(
-            !config
-                .with_file_name("proxy-v3-before-restore.json")
-                .exists()
-        );
+        assert!(!config
+            .with_file_name("proxy-v3-before-restore.json")
+            .exists());
     }
     Ok(())
 }

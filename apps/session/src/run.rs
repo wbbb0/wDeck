@@ -1414,33 +1414,23 @@ impl Runtime {
                                 let _ = tx.send(Update::Resources(task.clone(), group.clone()));
                             }
                             thread::spawn(move || {
-                                let route = wdeck_proxy::Settings::load().and_then(|settings| {
-                                    settings
-                                        .managed(wdeck_proxy::Scope::System)
-                                        .then(|| settings.route(wdeck_proxy::Scope::System))
-                                        .transpose()
-                                });
-                                let Ok(route) = route else {
-                                    let _ = result.send((
-                                        task,
-                                        token,
-                                        Err("无法读取系统应用代理，请检查网络代理配置"),
-                                    ));
-                                    return;
-                                };
+                                let mut reason = "无法打开该应用";
                                 let launched = app.launch_with(token, deadline, |cmd| {
-                                    if let Some(route) = route {
+                                    let route = wdeck_proxy::network::launch_policy(
+                                        wdeck_proxy::Scope::System,
+                                    )
+                                    .inspect_err(|_| {
+                                        reason = "无法确认网络或代理，请在网络代理中重新选择";
+                                    })?;
+                                    if let wdeck_proxy::PolicyRoute::Apply(route) = route {
                                         route.apply(cmd);
                                     }
                                     if let Some(group) = group {
                                         group.attach(cmd);
                                     }
+                                    Ok(())
                                 });
-                                let _ = result.send((
-                                    task,
-                                    token,
-                                    launched.map_err(|_| "无法打开该应用"),
-                                ));
+                                let _ = result.send((task, token, launched.map_err(|_| reason)));
                             });
                         }
                         Start::Client => {

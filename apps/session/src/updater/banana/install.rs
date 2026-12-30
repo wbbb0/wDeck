@@ -365,12 +365,7 @@ pub(super) fn switch(
         let slot = Uuid::new_v4();
         let stage = slots::stage(&dir, slot)?;
         let mut image = tempfile::NamedTempFile::new_in(stage.path()).map_err(|_| STORAGE)?;
-        release::download(
-            job,
-            route.ok_or(CHANGED)?,
-            &proposal.target,
-            image.as_file_mut(),
-        )?;
+        release::download(job, route, &proposal.target, image.as_file_mut())?;
         let image = image.into_temp_path();
         job.stage("正在安装 · 已校验下载，开始解包");
         extract(job, &image, stage.path())?;

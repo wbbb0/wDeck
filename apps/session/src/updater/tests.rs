@@ -31,12 +31,27 @@ fn report(key: &str, online: Result<Option<u64>, String>) -> Report<u64, u64> {
     }
 }
 #[test]
+fn local_probe_does_not_consult_the_network() {
+    let r = probe(
+        || Ok(42),
+        || panic!(),
+        |_| panic!(),
+        Request::Local,
+        |_, _| Ok(()),
+    );
+    assert_eq!(r.local, Some(42));
+    assert!(matches!(r.online, Ok(None)));
+}
+
+#[test]
 fn stale_query_does_not_repopulate_the_cache_or_keep_the_action() {
     let mut source = Source::default();
     let mut cache = None;
     assert!(source.begin(Request::Check));
     assert!(!source.begin(Request::Check));
+    let attempted = source.last_attempt;
     source.invalidate();
+    assert_eq!(source.last_attempt, attempted);
     assert!(!source.accept(&mut cache, report("old", Ok(Some(5)))));
     assert_eq!(source.retry.take(), Some(Request::Recheck));
     assert!(cache.is_none() && source.local.is_none());
@@ -61,8 +76,48 @@ fn stale_query_does_not_repopulate_the_cache_or_keep_the_action() {
     assert!(cache.is_none());
 }
 #[test]
+fn late_network_reply_is_rejected_before_the_change_signal_is_dequeued() {
+    let mut source = Source::default();
+    let mut cache = None;
+    assert!(source.begin(Request::Check));
+    source.epoch.fetch_add(2, Ordering::AcqRel);
+    assert!(!source.accept(&mut cache, report("same", Ok(Some(9)))));
+    assert!(cache.is_none());
+    assert_eq!(source.retry, Some(Request::Recheck));
+}
+
+#[test]
+fn restored_route_reuses_only_the_matching_persisted_result() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let mut center = Center::for_platform(&db, false, true);
+    let now = db::now();
+    center.prefs.client = Some(Cache {
+        key: "home".into(),
+        at: now,
+        result: 42,
+    });
+    center.client.last_attempt = now;
+    let keys = |revision, epoch, key: &str| Keys {
+        revision,
+        epoch,
+        client: Some(key.into()),
+        system: None,
+    };
+    center.restore_keys(keys(0, 0, "home"));
+    assert_eq!(center.latest(), Some(42));
+    center.invalidate(false, true);
+    center.restore_keys(keys(1, 0, "away"));
+    assert_eq!(center.latest(), None);
+    center.invalidate(false, true);
+    center.restore_keys(keys(2, 0, "home"));
+    assert_eq!(center.latest(), Some(42));
+    assert_eq!(center.client.last_attempt, now);
+    assert!(!center.client.busy());
+}
+
+#[test]
 fn cache_is_bound_to_route_channel_and_build_without_storing_proxy_text() {
-    let mut s = Settings::default();
+    let mut s = wdeck_proxy::Settings::legacy();
     let id = s
         .put_profile(None, "OS", "http://example.com:3128")
         .unwrap();

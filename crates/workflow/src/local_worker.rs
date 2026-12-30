@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -228,7 +228,6 @@ pub(crate) fn read_cancellable(
 struct ImageRequest {
     candidate: ImageCandidate,
     reveal: bool,
-    route: Route,
 }
 
 pub(crate) fn remote(
@@ -236,14 +235,10 @@ pub(crate) fn remote(
     candidate: ImageCandidate,
     reveal: bool,
     cache: &Path,
-    route: Route,
+    fixed: Option<Route>,
 ) -> Result<WorkerResponse> {
     let backend = backend.ok_or_else(|| anyhow!("metadata sandbox unavailable"))?;
-    let request = serde_json::to_vec(&ImageRequest {
-        candidate,
-        reveal,
-        route,
-    })?;
+    let request = serde_json::to_vec(&ImageRequest { candidate, reveal })?;
     if request.len() as u64 > REQUEST_MAX {
         return Err(MetadataError::TooLarge.into());
     }
@@ -251,7 +246,7 @@ pub(crate) fn remote(
         backend,
         Stdio::piped(),
         vec!["vndb".into()],
-        Some(request),
+        Some((request, fixed)),
         Some(cache),
         None,
     )
@@ -261,7 +256,7 @@ fn run(
     backend: &LocalBackend,
     input: Stdio,
     args: Vec<String>,
-    request: Option<Vec<u8>>,
+    request: Option<(Vec<u8>, Option<Route>)>,
     cache: Option<&Path>,
     cancel: Option<&wdeck_storage::Cancellation>,
 ) -> Result<WorkerResponse> {
@@ -342,19 +337,24 @@ fn run(
         token.check()?;
     }
     let mut child = command.spawn()?;
-    if let Some(request) = request {
-        if let Some(mut channel) = child.stdin.take() {
-            let _ = channel.write_all(&request);
-        }
-    }
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| anyhow!("sandbox output unavailable"))?;
-    let reader = std::thread::spawn(move || {
+    let stdin = child.stdin.take();
+    let reader = std::thread::spawn(move || -> Result<Vec<u8>> {
+        let mut input = BufReader::new(stdout.take(OUTPUT_MAX + 1));
+        if let Some((request, fixed)) = request {
+            let mut channel = stdin.ok_or_else(|| anyhow!("sandbox input unavailable"))?;
+            channel.write_all(&request)?;
+            channel.write_all(b"\n")?;
+            return serve_image(&mut input, &mut channel, || {
+                fixed.clone().map_or_else(wdeck_metadata::network_route, Ok)
+            });
+        }
         let mut output = Vec::new();
-        stdout.take(OUTPUT_MAX + 1).read_to_end(&mut output)?;
-        Ok::<_, std::io::Error>(output)
+        input.read_to_end(&mut output)?;
+        Ok(output)
     });
     let started = Instant::now();
     let status = loop {
@@ -399,6 +399,45 @@ fn run(
     Ok(response)
 }
 
+// One validated image, at most two curl attempts. The sandbox never obtains
+// access to the user configuration directory or the system bus.
+fn serve_image(
+    input: &mut impl BufRead,
+    channel: &mut impl Write,
+    mut resolve: impl FnMut() -> wdeck_metadata::Result<Route>,
+) -> Result<Vec<u8>> {
+    for n in 0..=2 {
+        let mut line = Vec::new();
+        input.read_until(b'\n', &mut line)?;
+        if line != b"route\n" {
+            ensure!(!line.ends_with(b"\n"), "unexpected sandbox message");
+            return Ok(line);
+        }
+        ensure!(n < 2, "excessive route requests");
+        serde_json::to_writer(&mut *channel, &resolve())?;
+        channel.write_all(b"\n")?;
+        channel.flush()?;
+    }
+    unreachable!()
+}
+
+fn request_route() -> wdeck_metadata::Result<Route> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(b"route\n")
+        .and_then(|()| out.flush())
+        .map_err(|_| MetadataError::ProxyInvalid)?;
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(65536)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|_| MetadataError::ProxyInvalid)?;
+    if !bytes.ends_with(b"\n") {
+        return Err(MetadataError::ProxyInvalid);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| MetadataError::ProxyInvalid)?
+}
+
 fn limited(resource: libc::__rlimit_resource_t, bound: libc::rlim_t) -> bool {
     let mut current = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     if unsafe { libc::getrlimit(resource, current.as_mut_ptr()) } != 0 {
@@ -429,19 +468,21 @@ fn parse() -> wdeck_metadata::Result<WorkerResponse> {
         [kind] if kind == OsStr::new("vndb") => {
             let mut request = Vec::new();
             std::io::stdin()
-                .take(REQUEST_MAX + 1)
-                .read_to_end(&mut request)
+                .lock()
+                .take(REQUEST_MAX + 2)
+                .read_until(b'\n', &mut request)
                 .map_err(|_| MetadataError::InvalidRequest)?;
-            if request.len() as u64 > REQUEST_MAX {
+            if request.pop() != Some(b'\n') || request.len() as u64 > REQUEST_MAX {
                 return Err(MetadataError::TooLarge);
             }
-            let ImageRequest {
-                candidate,
+            let ImageRequest { candidate, reveal } =
+                serde_json::from_slice(&request).map_err(|_| MetadataError::InvalidRequest)?;
+            let image = cache_vndb_image(
+                &VndbClient::with_resolver(request_route),
+                &candidate,
                 reveal,
-                route,
-            } = serde_json::from_slice(&request).map_err(|_| MetadataError::InvalidRequest)?;
-            let image =
-                cache_vndb_image(&VndbClient::with_route(route), &candidate, reveal, cache)?;
+                cache,
+            )?;
             Ok(WorkerResponse::Image { image })
         }
         [kind, group, language, frame] if kind == OsStr::new("icon") => {
@@ -600,7 +641,13 @@ pub(crate) mod tests {
             let works = client.lookup(&ApprovedQuery::for_provider(provider, key)?)?;
             let candidate = works[0].artwork(None).portrait[0].clone();
             let expected = candidate.source();
-            let response = remote(Some(&backend), candidate, true, cache.path(), route.clone())?;
+            let response = remote(
+                Some(&backend),
+                candidate,
+                true,
+                cache.path(),
+                Some(route.clone()),
+            )?;
             let WorkerResponse::Image { image } = response else {
                 panic!("unexpected response for {provider:?} {response:?}")
             };
@@ -629,25 +676,37 @@ pub(crate) mod tests {
             violence: None,
             votes: None,
         };
-        for route in [
-            Route::default(),
-            Route::Http {
-                endpoint: "http://127.0.0.1:7890".parse().unwrap(),
-                no_proxy: "localhost,127.0.0.1,::1".into(),
-            },
-        ] {
-            let request = ImageRequest {
-                candidate: candidate.clone(),
-                reveal: false,
-                route,
-            };
-            let bytes = serde_json::to_vec(&request).unwrap();
-            assert!((bytes.len() as u64) < REQUEST_MAX);
-            let decoded: ImageRequest = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(decoded.candidate, request.candidate);
-            assert_eq!(decoded.route, request.route);
-            assert!(!decoded.reveal);
-        }
+        let request = ImageRequest {
+            candidate: candidate.clone(),
+            reveal: false,
+        };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        assert!((bytes.len() as u64) < REQUEST_MAX);
+        let decoded: ImageRequest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.candidate, request.candidate);
+        assert!(!decoded.reveal);
+        let mut calls = 0;
+        let mut replies = Vec::new();
+        let result = serve_image(&mut &b"route\nroute\n{}"[..], &mut replies, || {
+            calls += 1;
+            if calls == 1 {
+                Ok(Route::default())
+            } else {
+                Err(MetadataError::ProxyInvalid)
+            }
+        })
+        .unwrap();
+        assert_eq!(result, b"{}");
+        assert_eq!(calls, 2);
+        assert!(String::from_utf8(replies)
+            .unwrap()
+            .contains("proxy_invalid"));
+        assert!(
+            serve_image(&mut &b"route\nroute\nroute\n"[..], &mut Vec::new(), || Ok(
+                Route::default()
+            ))
+            .is_err()
+        );
         let invalid = serde_json::json!({
             "candidate": candidate,
             "reveal": false,

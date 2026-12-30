@@ -190,11 +190,21 @@ python3 -I -B tools/package-delivery.py arm64 wd-offline-36 dist/arm64
 
 配置保存在 `$XDG_CONFIG_HOME/wdeck/proxy.json`。下列路径按默认 XDG 目录列出。系统应用和原版 Steam 入口在第一次由用户启用集成后共同维护，避免 Steam 意外继承系统应用代理。
 
-- 用户环境和 KDE 分别使用 `~/.config/environment.d/zz-wdeck-proxy.conf` 与 `~/.config/plasma-workspace/env/zz-wdeck-proxy.sh`。原有的低优先级文件保留在原处。
+- 用户环境和 KDE 分别使用 `~/.config/environment.d/zz-wdeck-proxy.conf` 与 `~/.config/plasma-workspace/env/zz-wdeck-proxy.sh`。原有的低优先级文件保留在原处。受管 environment.d 清除静态代理地址，图形登录时通过 `~/.local/share/wdeck/current/bin/wdeck-session --proxy-entry login` 解析主网络，只同步代理和绕过变量至会话、D-Bus 激活和用户服务。单独启动的用户服务管理器不会自动取得动态图形登录环境。无法取得网络身份时核实网络后重新登录。
 - 检测到 Armada 厂商启动器时，原版游戏模式使用 `~/.config/gamescope-session-plus/sessions.d/steam`，桌面使用 `~/.local/share/applications/steam.desktop`。两者通过 `~/.local/share/wdeck/proxy/launch-steam` 交给厂商启动器。命令行中的其他 Steam 快捷方式可能绕过这些入口。
 - 可识别的旧 Steam 文件经确认后备份至 `~/.config/wdeck/proxy-backups/`。未知脚本、可疑链接、归属异常和被外部改写的受管文件会阻止保存。多文件写入失败时尝试恢复已写入的文件，意外中断后请核对各入口并重新选择当前代理以同步配置。
 
-日常停用时各项选择「不启用代理」即可，受管文件继续提供绕过规则。要彻底退出接管或回退至旧版，先退出 wDeck 和 Steam，备份现有代理文件。核对生成文件的 `# wDeck managed proxy` 标记和内容，移出仅由 wDeck 创建的文件，并将相应备份恢复到原位置。保留不属于 wDeck 的外部文件和更改。将新版 `proxy.json` 移至备份位置，有旧版配置副本时恢复该副本，重新登录后核对环境与 Steam 入口。
+日常停用时关闭各范围的「跟随网络代理」，或对特定网络选择直连。修改已启动进程的环境需重启应用或重新登录。旧配置升级需核对原受管入口及用户更改。首次从旧版迁移后，配置旁的 `proxy-v2-recovery.json` 用于离线恢复。该文件含私有配置，不要公开或移入安装包。
+
+回退旧版前，退出 wDeck 和 Steam，在该用户的终端中用新版程序核验，再执行恢复。两步均需成功。
+
+```sh
+helper="$HOME/.local/share/wdeck/current/bin/wdeck-session"
+"$helper" --proxy-entry verify-v2-recovery &&
+  "$helper" --proxy-entry restore-v2
+```
+
+恢复会核对配置、入口和备份，并保留新版副本 `proxy-v3-before-restore.json`。若没有旧备份或发现外部更改，先保留现状并核对冲突，不要用旧程序覆盖 v3。恢复完成后再回退并重新登录，核对原桌面和 Steam 入口。临时选择只属于原活动连接。
 
 ## 从指定提交验证并打包
 

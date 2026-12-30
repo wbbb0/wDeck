@@ -601,11 +601,11 @@ fn metadata(action: Action, backend: Option<&LocalBackend>) -> Result<Metadata> 
     Ok(match action {
         Action::Lookup(query, page) => Metadata::Works(
             page,
-            VndbClient::with_route(network_route()?).lookup_page(&query, page)?,
+            VndbClient::with_resolver(network_route).lookup_page(&query, page)?,
         ),
         Action::Releases(work, page) => Metadata::Releases(
             page,
-            VndbClient::with_route(network_route()?).releases(&work, page)?,
+            VndbClient::with_resolver(network_route).releases(&work, page)?,
         ),
         Action::Local(slot, path, cache) => {
             let (parent, name) = storage::fs::Dir::follow_parent(&path)?;
@@ -617,7 +617,7 @@ fn metadata(action: Action, backend: Option<&LocalBackend>) -> Result<Metadata> 
         }
         Action::Vndb(slot, candidate, reveal, cache) => image(
             slot,
-            local_worker::remote(backend, candidate, reveal, &cache, network_route()?)?,
+            local_worker::remote(backend, candidate, reveal, &cache, None)?,
         )?,
         Action::Nup(source, cache) => {
             let (response, _) = source.read(backend, ReadKind::Nup, cache.as_deref(), None)?;

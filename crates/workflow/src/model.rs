@@ -152,6 +152,7 @@ pub(crate) struct ArtworkRequest {
 
 #[derive(Clone)]
 pub(crate) struct PendingMetadata {
+    pub network_epoch: Option<u64>,
     pub token: u64,
     pub provider: Option<wdeck_metadata::Provider>,
     pub artwork: Option<ArtworkRequest>,

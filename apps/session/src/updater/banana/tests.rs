@@ -1,4 +1,26 @@
 use super::*;
+
+#[test]
+fn packer_cannot_reuse_a_stale_route_between_requests() {
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(["-c", "printf first; sleep 2; printf second"]);
+    let current = std::cell::Cell::new(true);
+    let mut seen = Vec::new();
+    let result = Job::silent().run_checked(
+        &mut cmd,
+        5,
+        1024,
+        "failed",
+        || current.get().then_some(()).ok_or("changed"),
+        |chunk| {
+            seen.extend_from_slice(chunk);
+            current.set(false);
+            Ok(())
+        },
+    );
+    assert_eq!(seen, b"first");
+    assert_eq!(result, Err("changed"));
+}
 use std::{fs, path::Path, process::Command, time::Duration};
 use wdeck_launcher as launch;
 
@@ -194,7 +216,11 @@ fn compatible_pack_needs_working_tools_and_rollback_keeps_its_own_copy() {
         endpoint: "http://127.0.0.1:1080".parse().unwrap(),
         no_proxy: "localhost".into(),
     };
-    let run = |b| controlled(true, |j| cache::prepare(data, &r.install, b, &j, &proxy));
+    let run = |b| {
+        controlled(true, |j| {
+            cache::prepare(data, &r.install, b, &j, Some(&proxy), &Default::default())
+        })
+    };
     let proof = run(&old).unwrap();
     let mut state = State {
         data: Some(data.to_owned()),
@@ -246,7 +272,11 @@ fn synthetic_nup_is_sandboxed_prepared_launched_and_revalidated() {
         endpoint: "http://127.0.0.1:1080".parse().unwrap(),
         no_proxy: "localhost".into(),
     };
-    let run = |grant| controlled(grant, |j| cache::prepare(data, &r.install, &b, &j, &proxy));
+    let run = |grant| {
+        controlled(grant, |j| {
+            cache::prepare(data, &r.install, &b, &j, Some(&proxy), &Default::default())
+        })
+    };
     assert_eq!(run(false), Err(CANCELLED));
     assert!(cache::load(data).is_empty());
     let proof = run(true).unwrap();

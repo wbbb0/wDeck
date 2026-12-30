@@ -235,9 +235,18 @@ def http_request(url, destination, maximum, deadline, *, progress, accept=None, 
                  redirect=False):
     # No ambient curl configs, credentials, cookies, or automatic redirects.
     env = dict(SYS)
-    for name in ("https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY"):
-        if name in os.environ:
-            env[name] = os.environ[name]
+    if os.environ.get("WDECK_UPDATE_ROUTE_PIPE") == "1":
+        emit(event="route")
+        require(select.select([sys.stdin], [], [], 6)[0], "cancelled")
+        route = read_command(16384)
+        require(isinstance(route, dict) and set(route) == {"https_proxy", "no_proxy"}
+                and all(isinstance(value, str) and "\x00" not in value
+                        for value in route.values()), "cancelled")
+        env.update(route)
+    else:
+        for name in ("https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY"):
+            if name in os.environ:
+                env[name] = os.environ[name]
     remaining = deadline - time.monotonic()
     require(remaining >= 0.1, "source")
     command = ["/usr/bin/curl", "-q", "--proto", "=https", "--globoff", "--silent", "--include",

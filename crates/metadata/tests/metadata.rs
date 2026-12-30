@@ -362,7 +362,7 @@ fn standalone_worker_rejects_broken_proxy_before_any_lookup() {
     )
     .unwrap();
     let request = WorkerRequest::Lookup {
-        query: String::new(),
+        query: "v123".into(),
     };
     let mut child = Command::new(env!("CARGO_BIN_EXE_wdeck-metadata-worker"))
         .env("XDG_CONFIG_HOME", root.path())

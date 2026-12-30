@@ -1,7 +1,8 @@
 use super::{
-    Scope, Settings, integration, invalid,
-    policy::{Temporary, migration_required},
+    integration, invalid,
+    policy::{migration_required, Temporary},
     runtime::Runtime,
+    Scope, Settings,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -504,11 +505,9 @@ mod tests {
         drop(lock);
         assert_eq!(fs::read(&path)?, saved);
         fs::write(&path, b"{bad")?;
-        assert!(
-            empty
-                .store_locked(&path, None, None, None, || Ok(()))
-                .is_err()
-        );
+        assert!(empty
+            .store_locked(&path, None, None, None, || Ok(()))
+            .is_err());
         assert_eq!(fs::read(&path)?, b"{bad");
         #[cfg(unix)]
         {
@@ -574,16 +573,15 @@ mod tests {
         );
 
         let attempts = std::cell::Cell::new(0);
-        assert!(
-            next.store_locked(&path, Some(&runtime), Some(&stored), None, || {
+        assert!(next
+            .store_locked(&path, Some(&runtime), Some(&stored), None, || {
                 attempts.set(attempts.get() + 1);
                 if attempts.get() == 2 {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
                 Ok(())
             })
-            .is_err()
-        );
+            .is_err());
         assert_eq!(attempts.get(), 2);
         assert_eq!(read(&path)?.unwrap(), before);
         assert_eq!(runtime.load(Some(&before))?.0, stored.temporary);

@@ -6,10 +6,11 @@ mod jobs;
 use pages::{View, UPDATES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::{atomic::AtomicU64, Arc};
 use steam::Phase;
 use wdeck_device::armada as os;
 use wdeck_launcher::steam_update as steam;
-use wdeck_proxy::{Route as NetworkRoute, Scope, Settings};
+use wdeck_proxy::{Route as NetworkRoute, Scope};
 
 pub(super) const SYSTEM: &str = "updates.armada";
 pub(super) const CLIENT: &str = "updates.client";
@@ -171,6 +172,8 @@ pub(super) struct Source<L> {
     retry: Option<Request>,
     last_attempt: i64,
     checked_this_boot: bool,
+    epoch: Arc<AtomicU64>,
+    started: u64,
 }
 impl<L> Default for Source<L> {
     fn default() -> Self {
@@ -182,6 +185,8 @@ impl<L> Default for Source<L> {
             retry: None,
             last_attempt: 0,
             checked_this_boot: false,
+            epoch: Default::default(),
+            started: 0,
         }
     }
 }
@@ -200,6 +205,7 @@ impl<L> Source<L> {
             }
             return false;
         }
+        self.started = self.epoch.load(Ordering::Acquire);
         self.pending = Some(req);
         if self.checking() {
             self.error.clear();
@@ -211,7 +217,6 @@ impl<L> Source<L> {
     fn invalidate(&mut self) {
         self.key.clear();
         self.error.clear();
-        self.last_attempt = 0;
         if let Some(pending) = self.pending {
             self.retry = Some(match (pending, self.retry) {
                 (_, Some(Request::Check)) => Request::Check,
@@ -220,22 +225,32 @@ impl<L> Source<L> {
             });
         }
     }
-    fn accept<T>(&mut self, cache: &mut Option<Cache<T>>, r: Report<L, T>) -> bool {
+    fn accept<T>(&mut self, cache: &mut Option<Cache<T>>, r: Report<L, T>) -> bool
+    where
+        L: PartialEq,
+    {
         let checking = self.checking();
+        if checking && self.started != self.epoch.load(Ordering::Acquire) {
+            self.invalidate();
+        }
         self.pending = None;
         if self.retry.is_some() {
+            return false;
+        }
+        if !checking && r.key.is_empty() && r.online.is_ok() {
+            if self.local != r.local {
+                self.key.clear();
+            }
+            self.local = r.local;
             return false;
         }
         let new_key = r.key;
         if self.key != new_key {
             self.error.clear();
-            if !checking {
-                self.last_attempt = 0;
-            }
         }
         self.key = new_key;
         self.local = r.local;
-        if cache.as_ref().is_some_and(|c| c.key != self.key) {
+        if !self.key.is_empty() && cache.as_ref().is_some_and(|c| c.key != self.key) {
             *cache = None;
         }
         match r.online {
@@ -260,9 +275,7 @@ struct Report<L, T> {
     online: Result<Option<T>, String>,
 }
 fn route(scope: Scope) -> Result<NetworkRoute, String> {
-    Settings::load()
-        .and_then(|s| s.route(scope))
-        .map_err(|_| "代理配置不可用，请在网络代理中重新选择".into())
+    wdeck_proxy::network::route(scope).map_err(|_| "代理配置不可用，请在网络代理中重新选择".into())
 }
 fn identity(source: &str, r: &NetworkRoute) -> String {
     let mut h = Sha256::new();
@@ -271,6 +284,10 @@ fn identity(source: &str, r: &NetworkRoute) -> String {
     h.update(serde_json::to_vec(r).expect("serializable route"));
     format!("{:x}", h.finalize())
 }
+fn client_key(l: &steam::Local) -> String {
+    format!("{}|{}", l.channel, l.version)
+}
+
 fn system_key(l: &os::Local) -> String {
     format!(
         "{}|{}|{}|{:?}|{:?}|{}",
@@ -296,6 +313,13 @@ fn probe<L: PartialEq, T>(
                 }
             }
         };
+        if req == Request::Local {
+            return Report {
+                local: Some(current),
+                key: String::new(),
+                online: Ok(None),
+            };
+        }
         let route = match network() {
             Ok(value) => value,
             Err(error) => {
@@ -307,13 +331,6 @@ fn probe<L: PartialEq, T>(
             }
         };
         let key = identity(&source(&current), &route);
-        if req == Request::Local {
-            return Report {
-                local: Some(current),
-                key,
-                online: Ok(None),
-            };
-        }
         let result = check(&current, &route);
         let live = local();
         if live.as_ref() == Ok(&current) && network().as_ref() == Ok(&route) {
@@ -335,7 +352,21 @@ fn probe<L: PartialEq, T>(
         retried = true;
     }
 }
+// Match a previous online result without delaying the local status probe.
+#[derive(Default)]
+struct Rebind {
+    revision: u64,
+    pending: bool,
+}
+struct Keys {
+    revision: u64,
+    epoch: u64,
+    system: Option<String>,
+    client: Option<String>,
+}
+
 enum Reply {
+    Keys(Keys),
     System(Box<Report<os::Local, os::Candidate>>),
     Steam(Report<steam::Local, u64>),
     Accepted(Result<String, String>, Option<String>),
@@ -353,6 +384,7 @@ pub(super) struct Center {
     pub writable: bool,
     armada: bool,
     warmup: bool,
+    rebind: Rebind,
     last_receipt: Instant,
     next_auto: Instant,
     next_job: Option<Instant>,
@@ -376,20 +408,30 @@ impl Center {
         let (tx, rx) = bounded(8);
         let now = Instant::now();
         let writable = managed && !enabled("WDECK_TRIAL");
+        let prefs: Preferences = db::preference(db, "update_center")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let system = Source {
+            last_attempt: prefs.system.as_ref().map_or(0, |c| c.at),
+            ..Source::default()
+        };
+        let client = Source {
+            last_attempt: prefs.client.as_ref().map_or(0, |c| c.at),
+            ..Source::default()
+        };
         Self {
             tx,
             rx,
-            prefs: db::preference(db, "update_center")
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            system: Source::default(),
+            prefs,
+            system,
             frontend: frontend::Frontend::default(),
             banana: banana::State::default(),
-            client: Source::default(),
+            client,
             writable,
             armada,
             warmup: true,
+            rebind: Default::default(),
             last_receipt: now,
             next_auto: now + Duration::from_secs(12),
             next_job: armada.then_some(now),
@@ -638,7 +680,7 @@ impl Center {
             Reply::Steam(probe(
                 || steam::local(&home),
                 || route(Scope::Steam),
-                |l| format!("{}|{}", l.channel, l.version),
+                client_key,
                 req,
                 steam::check,
             ))
@@ -647,12 +689,90 @@ impl Center {
             self.client.error = "无法启动检查".into()
         }
     }
+    pub fn set_network_epoch(&mut self, epoch: Arc<AtomicU64>, wdeck: Arc<AtomicU64>) {
+        self.system.epoch = epoch.clone();
+        self.client.epoch = epoch;
+        self.banana.network_epoch = wdeck.clone();
+        self.frontend.set_network_epoch(wdeck);
+    }
+
+    fn refresh_cached_routes(&mut self) {
+        self.rebind.revision = self.rebind.revision.wrapping_add(1);
+        if self.rebind.pending {
+            return;
+        }
+        let system = self
+            .system
+            .local
+            .as_ref()
+            .filter(|_| {
+                self.armada
+                    && self.prefs.system.is_some()
+                    && self.system.key.is_empty()
+                    && !self.system.busy()
+            })
+            .map(system_key);
+        let client = self
+            .client
+            .local
+            .as_ref()
+            .filter(|_| {
+                self.prefs.client.is_some() && self.client.key.is_empty() && !self.client.busy()
+            })
+            .map(client_key);
+        if system.is_none() && client.is_none() {
+            return;
+        }
+        let revision = self.rebind.revision;
+        let epoch = self.system.epoch.load(Ordering::Acquire);
+        self.rebind.pending = self.spawn(move || {
+            let key = |scope, source: &str| route(scope).ok().map(|r| identity(source, &r));
+            Reply::Keys(Keys {
+                revision,
+                epoch,
+                system: system.and_then(|s| key(Scope::Armada, &s)),
+                client: client.and_then(|s| key(Scope::Steam, &s)),
+            })
+        });
+    }
+
+    fn restore_keys(&mut self, keys: Keys) {
+        self.rebind.pending = false;
+        if keys.revision != self.rebind.revision
+            || keys.epoch != self.system.epoch.load(Ordering::Acquire)
+        {
+            self.refresh_cached_routes();
+            return;
+        }
+        if let Some(k) = keys.system.filter(|k| {
+            !self.system.busy()
+                && self.system.key.is_empty()
+                && self.prefs.system.as_ref().is_some_and(|c| c.key == *k)
+        }) {
+            self.system.key = k;
+        }
+        if let Some(k) = keys.client.filter(|k| {
+            !self.client.busy()
+                && self.client.key.is_empty()
+                && self.prefs.client.as_ref().is_some_and(|c| c.key == *k)
+        }) {
+            self.client.key = k;
+        }
+    }
+
+    pub fn network_changed(&mut self) {
+        self.frontend.network_changed();
+        self.banana.network_changed();
+    }
     pub fn invalidate(&mut self, system: bool, client: bool) {
         if self.armada && system {
             self.system.invalidate();
         }
         if client {
             self.client.invalidate();
+        }
+        if system || client {
+            self.refresh_cached_routes();
         }
     }
     pub fn submit(&mut self, proposal: Proposal) {
@@ -662,7 +782,8 @@ impl Center {
         if !self.writable
             || self.system_busy()
             || self.system.local.as_ref() != Some(&proposal.local)
-            || self.system.key != proposal.key
+            || (matches!(proposal.action, os::Action::Install(_))
+                && self.system.key != proposal.key)
         {
             self.job_error = "系统状态已变化，请重新检查".into();
             return;
@@ -672,15 +793,26 @@ impl Center {
             os::Action::Install(c) => Some(c.digest.clone()),
             _ => None,
         };
+        let epoch = self.system.epoch.clone();
+        let started = epoch.load(Ordering::Acquire);
         self.submitting = self.spawn(move || {
             Reply::Accepted(
                 (|| {
                     update_guard::check().map_err(|e| run::reason(e).to_owned())?;
-                    let r = route(Scope::Armada)?;
+                    let online = matches!(proposal.action, os::Action::Install(_));
+                    let r = if online {
+                        route(Scope::Armada)?
+                    } else {
+                        NetworkRoute::default()
+                    };
                     let local = os::local()?;
-                    if local != proposal.local || identity(&system_key(&local), &r) != proposal.key
+                    if local != proposal.local
+                        || (online && identity(&system_key(&local), &r) != proposal.key)
                     {
                         return Err("更新目标或代理已变化，请重新检查".into());
+                    }
+                    if online && epoch.load(Ordering::Acquire) != started {
+                        return Err("网络已变化，请重新检查更新".into());
                     }
                     os::submit(&local, &proposal.action, &r)
                 })(),
@@ -913,9 +1045,14 @@ impl Core {
                 continue;
             }
             match reply {
+                Reply::Keys(keys) => u.restore_keys(keys),
                 Reply::System(r) => {
                     let old = u.candidate().map(|c| c.digest.clone());
+                    let local = u.system.pending == Some(Request::Local);
                     save = u.system.accept(&mut u.prefs.system, *r);
+                    if local {
+                        u.refresh_cached_routes();
+                    }
                     if let Some(req) = u.system.retry.take() {
                         u.os_probe(req)
                     }
@@ -949,7 +1086,11 @@ impl Core {
                 }
                 Reply::Steam(r) => {
                     let old = u.latest();
+                    let local = u.client.pending == Some(Request::Local);
                     save = u.client.accept(&mut u.prefs.client, r);
+                    if local {
+                        u.refresh_cached_routes();
+                    }
                     if let Some(req) = u.client.retry.take() {
                         u.client_probe(&self.paths.home, req)
                     }

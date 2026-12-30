@@ -416,11 +416,7 @@ impl Core {
         let mut page = Page::new("updates.armada.advanced", "Armada 通道与恢复");
         if let Some(local) = &u.system.local {
             let pending = local.pending.is_some() || local.rollback;
-            let locked = !u.writable
-                || !local.helper
-                || u.system_busy()
-                || pending
-                || u.system.key.is_empty();
+            let locked = !u.writable || !local.helper || u.system_busy() || pending;
             let selected = local.channels.iter().position(|v| v == &local.channel);
             page.push(if let Some(index) = selected.filter(|_| !locked) {
                 Field::new("channel", "更新通道")

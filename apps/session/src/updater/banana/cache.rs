@@ -267,11 +267,15 @@ fn packer_message(text: &str, shown: &mut Option<(&'static str, u8)>) -> Option<
     (shown.replace(current) != Some(current)).then(|| format!("{phase} · {percent}%"))
 }
 
-fn packer(job: &Job, cmd: &mut std::process::Command) -> Result<()> {
+fn packer(
+    job: &Job,
+    cmd: &mut std::process::Command,
+    current: impl Fn() -> Result<()>,
+) -> Result<()> {
     let mut line = Vec::new();
     let mut shown = None;
     job.progress("正在准备游戏和工具");
-    job.run(cmd, 4 * 3600, 16 << 20, PREPARE, |chunk| {
+    job.run_checked(cmd, 4 * 3600, 16 << 20, PREPARE, current, |chunk| {
         for &c in chunk {
             if c != b'\n' && c != b'\r' {
                 if line.len() < 1024 {
@@ -294,7 +298,8 @@ pub(super) fn prepare(
     game: &Installation,
     build: &Build,
     job: &Job,
-    route: &Route,
+    route: Option<&Route>,
+    epoch: &std::sync::atomic::AtomicU64,
 ) -> Result<Receipt> {
     install::idle(data, build)?;
     let (file, title) = input(game, build)?;
@@ -334,8 +339,22 @@ pub(super) fn prepare(
         {
             return Err("缺少 spirv-val，请安装 spirv-tools 或更新运行器");
         }
-        let mut cmd = banana::prepare(&app, &tools, stage.path(), title, &file, route);
-        packer(job, &mut cmd)?;
+        // The upstream packer may make multiple requests and cannot accept
+        // replacement routes. Scope this guard to its temporary stage only.
+        let generation = epoch.load(std::sync::atomic::Ordering::Acquire);
+        let mut cmd = banana::prepare(
+            &app,
+            &tools,
+            stage.path(),
+            title,
+            &file,
+            &super::request_route(route)?,
+        );
+        packer(job, &mut cmd, || {
+            (generation == epoch.load(std::sync::atomic::Ordering::Acquire))
+                .then_some(())
+                .ok_or("网络已变化，请重新准备游戏")
+        })?;
         if !tools::check(job, &app, &tools, build) {
             job.check()?;
             return Err(tools::MISSING);

@@ -449,6 +449,7 @@ type RequestCache = VecDeque<(String, Instant, Vec<u8>)>;
 pub struct VndbClient {
     cache: Mutex<RequestCache>,
     route: Route,
+    resolver: Option<fn() -> Result<Route>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -458,6 +459,16 @@ pub struct WorkPage {
 }
 
 impl VndbClient {
+    pub fn with_resolver(resolver: fn() -> Result<Route>) -> Self {
+        Self {
+            resolver: Some(resolver),
+            ..Self::default()
+        }
+    }
+    fn route(&self) -> Result<Route> {
+        self.resolver
+            .map_or_else(|| Ok(self.route.clone()), |resolve| resolve())
+    }
     pub fn with_route(route: Route) -> Self {
         Self {
             route,
@@ -551,7 +562,12 @@ impl VndbClient {
         let body = body.to_string();
         let url = endpoint.url();
         let key = format!("{url}\n{body}");
-        if let Ok(mut cache) = self.cache.lock() {
+        if let Some(mut cache) = self
+            .resolver
+            .is_none()
+            .then(|| self.cache.lock().ok())
+            .flatten()
+        {
             cache.retain(|(_, time, _)| time.elapsed() < Duration::from_secs(600));
             if let Some((_, _, cached)) = cache.iter().find(|(entry, _, _)| entry == &key) {
                 return serde_json::from_slice(cached)
@@ -561,7 +577,12 @@ impl VndbClient {
         let bytes = self.https_request(url, Some(body.as_bytes()), MAX_METADATA_BYTES)?;
         let parsed =
             serde_json::from_slice(&bytes).map_err(|_| MetadataError::ProviderResponseInvalid)?;
-        if let Ok(mut cache) = self.cache.lock() {
+        if let Some(mut cache) = self
+            .resolver
+            .is_none()
+            .then(|| self.cache.lock().ok())
+            .flatten()
+        {
             if cache.len() == 8 {
                 cache.pop_front();
             }
@@ -627,7 +648,7 @@ impl VndbClient {
     ) -> Result<Vec<u8>> {
         let attempt = || {
             let mut command = curl()?;
-            curl_arguments(&mut command, &self.route, url, kind, limit);
+            curl_arguments(&mut command, &self.route()?, url, kind, limit);
             run_curl(command, body, limit)
         };
         let first = attempt();
@@ -650,7 +671,7 @@ impl VndbClient {
         command.args(["--disable", "--get", "--data-urlencode", "term@-"]);
         curl_arguments(
             &mut command,
-            &self.route,
+            &self.route()?,
             "https://store.steampowered.com/api/storesearch/?l=schinese&cc=us",
             RequestKind::Get,
             MAX_METADATA_BYTES,
@@ -665,7 +686,7 @@ impl VndbClient {
         command.args(["--disable", "--config", "-"]);
         curl_arguments(
             &mut command,
-            &self.route,
+            &self.route()?,
             "https://api.igdb.com/v4/games",
             RequestKind::Get,
             MAX_METADATA_BYTES,

@@ -1,10 +1,10 @@
 //! A single, private, verifiable recovery bundle for each configuration format.
 //! Paths are selected from an allowlist and checked again before restoration.
 use super::{
-    Paths, RECOVERY,
     files::{self, Change, Snapshot},
     reject,
     templates::{ENTRY, ENV, PLASMA, SESSION, WRAPPER},
+    Paths, RECOVERY,
 };
 use crate::{
     invalid,

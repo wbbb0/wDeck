@@ -514,7 +514,7 @@ mod tests {
                         Signal::Display(x) => core.display(x)?,
                         Signal::Power(x) => core.power(x)?,
                         Signal::Ended(name) => anyhow::bail!("lost {name} service"),
-                        Signal::Chassis(_) => unreachable!(),
+                        Signal::Chassis(_) | Signal::Network => unreachable!(),
                     },
                 }
             }

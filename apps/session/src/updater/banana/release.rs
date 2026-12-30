@@ -173,12 +173,12 @@ fn request(route: &Route, url: &str, max: u64, seconds: u64) -> Command {
     cmd
 }
 
-pub(super) fn latest(job: &Job, route: &Route) -> Result<Release> {
+pub(super) fn latest(job: &Job, route: Option<&Route>) -> Result<Release> {
     if !std::path::Path::new("/usr/bin/curl").is_file() {
         return Err("系统缺少 curl，暂时无法检查运行器版本");
     }
     let get = |url: &str, limit: usize| {
-        let mut cmd = request(route, url, limit as u64, 30);
+        let mut cmd = request(&super::request_route(route)?, url, limit as u64, 30);
         let mut body = job.output(&mut cmd, 32, limit + 3, NETWORK)?;
         if !body.ends_with(b"200") {
             return Err(NETWORK);
@@ -191,7 +191,7 @@ pub(super) fn latest(job: &Job, route: &Route) -> Result<Release> {
 
 pub(super) fn download(
     job: &Job,
-    route: &Route,
+    route: Option<&Route>,
     expected: &Release,
     file: &mut File,
 ) -> Result<()> {
@@ -199,7 +199,7 @@ pub(super) fn download(
         return Err(CHANGED);
     }
     let url = url(&expected.tag, &asset_name(&expected.tag));
-    let mut cmd = request(route, &url, expected.bytes, 1200);
+    let mut cmd = request(&super::request_route(route)?, &url, expected.bytes, 1200);
     let mut hash = Sha256::new();
     let mut status = Vec::new();
     let mut total = 0;

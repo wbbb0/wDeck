@@ -2,8 +2,9 @@
 
 use std::{env, fs, path::Path, process::Command};
 use wdeck_proxy::{
-    NetworkKey, PolicyRoute, Scope, Settings, integration,
+    integration,
     network::{Kind, Network, Primary},
+    NetworkKey, PolicyRoute, Scope, Settings,
 };
 
 const CASE: &str = "WDECK_TEST_ALLY_PROXY";

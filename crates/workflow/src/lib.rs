@@ -108,6 +108,7 @@ pub struct Workflow {
     pending: VecDeque<(String, Work)>,
     active: Option<Active>,
     metadata_workers: BTreeMap<String, u64>,
+    network_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     saving: BTreeMap<String, (u64, Option<Uuid>)>,
     inspection: Option<u64>,
     foreground_import: Option<String>,
@@ -261,6 +262,7 @@ impl Workflow {
             active: None,
             network: Default::default(),
             metadata_workers: BTreeMap::new(),
+            network_epoch: Default::default(),
             saving: BTreeMap::new(),
             inspection: None,
             foreground_import: None,
@@ -2600,6 +2602,27 @@ impl Workflow {
         self.metadata(key, Action::Vndb(slot, candidate, true, cache))
     }
 
+    pub fn set_network_epoch(&mut self, epoch: std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        self.network_epoch = epoch;
+    }
+
+    pub fn invalidate_metadata_network(&mut self) {
+        for (key, token) in &self.metadata_workers {
+            let Some(task) = self.tasks.get_mut(key) else {
+                continue;
+            };
+            if task
+                .pending_meta
+                .as_ref()
+                .is_some_and(|request| request.token == *token && request.network_epoch.is_some())
+            {
+                task.pending_meta = None;
+                task.message = "网络已变化，请重新获取资料".into();
+                task.bump();
+            }
+        }
+    }
+
     fn metadata(&mut self, key: &str, action: Action) -> Result<Vec<Outcome>> {
         if self.metadata_workers.contains_key(key) {
             return Ok(Vec::new());
@@ -2612,6 +2635,9 @@ impl Workflow {
         }
         self.token = self.token.saturating_add(1);
         let token = self.token;
+        let generation = self
+            .network_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
         let task = self.task(key)?;
         let artwork = match &action {
             Action::Local(slot, ..) => Some(ArtworkRequest {
@@ -2664,6 +2690,11 @@ impl Workflow {
             _ => None,
         };
         task.pending_meta = Some(PendingMetadata {
+            network_epoch: matches!(
+                action,
+                Action::Lookup(..) | Action::Releases(..) | Action::Vndb(..)
+            )
+            .then_some(generation),
             token,
             provider,
             artwork,
@@ -2725,6 +2756,16 @@ impl Workflow {
         }
         task.icons.frame = None;
         let pending = task.pending_meta.take().unwrap();
+        if pending.network_epoch.is_some_and(|epoch| {
+            epoch
+                != self
+                    .network_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+        }) {
+            task.message = "网络已变化，请重新获取资料".into();
+            task.bump();
+            return Ok(Vec::new());
+        }
         task.message.clear();
         let detail = pending.detail;
         let loading = pending.loading;

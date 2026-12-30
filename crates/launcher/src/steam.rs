@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-use wdeck_proxy::{Route, Scope, Settings as ProxySettings};
+use wdeck_proxy::{Route, Scope};
 
 const START_TIMEOUT: Duration = Duration::from_secs(180);
 pub const STEAM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1217,9 +1217,11 @@ impl SteamClient {
                 cmd.env("SUPPRESS_STEAM_OVERLAY", "1")
                     .env("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", "0x045e/0x028e");
             }
-            let route = ProxySettings::load()
-                .and_then(|settings| settings.route(Scope::Steam))
-                .map_err(|_| LauncherError::SteamProxyInvalid)?;
+            let Ok(wdeck_proxy::PolicyRoute::Apply(route)) =
+                wdeck_proxy::network::launch_policy(Scope::Steam)
+            else {
+                return Err(LauncherError::SteamProxyInvalid);
+            };
             apply_proxy(&mut cmd, &route);
         }
         #[cfg(unix)]

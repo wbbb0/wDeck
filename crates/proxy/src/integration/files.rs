@@ -1,6 +1,6 @@
 //! Restrict writes to the current user's private tree and pin each parent
 //! directory. Never follow links or replace an unobserved file in place.
-use super::{CONFLICT, RECOVERY, STALE, UNSAFE, reject};
+use super::{reject, CONFLICT, RECOVERY, STALE, UNSAFE};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CString, OsStr},

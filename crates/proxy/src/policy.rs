@@ -1,6 +1,7 @@
 use crate::{
-    LEGACY_FORMAT, Route, SCOPES, Scope, Settings, check_scope, invalid,
+    check_scope, invalid,
     network::{Kind, Network, Primary, Snapshot},
+    Route, Scope, Settings, LEGACY_FORMAT, SCOPES,
 };
 use serde::{Deserialize, Serialize};
 use std::{

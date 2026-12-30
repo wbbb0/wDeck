@@ -80,6 +80,36 @@ impl Fixture {
 }
 
 #[test]
+fn network_epoch_rejects_late_lookup_even_after_returning_to_original_network() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.workflow.task(&f.key)?.editor.native_steam = Some(2492660);
+    f.field("tab-prev", "")?;
+    f.field("tab-prev", "")?;
+    f.field("library-assets", "")?;
+    let (token, _) = f.request();
+    // The worker reply may be dequeued before the network notification.
+    f.workflow
+        .network_epoch
+        .fetch_add(2, std::sync::atomic::Ordering::AcqRel);
+    f.reply(
+        token,
+        Ok(Metadata::Works(
+            1,
+            WorkPage {
+                works: vec![work(9, vec![])],
+                more: false,
+            },
+        )),
+    )?;
+    let t = f.workflow.task(&f.key)?;
+    assert!(t.pending_meta.is_none() && t.work.is_none());
+    assert!(t.message.contains("网络已变化"));
+    f.field("library-assets", "")?;
+    assert_ne!(f.request().0, token);
+    Ok(())
+}
+
+#[test]
 fn steam_library_images_require_an_explicit_request_and_never_bind_metadata() -> Result<()> {
     let mut f = Fixture::new()?;
     let t = f.workflow.task(&f.key)?;

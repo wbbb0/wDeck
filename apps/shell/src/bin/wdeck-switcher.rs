@@ -341,6 +341,10 @@ impl wdeck_ui::Application for Switcher {
 
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
+            Action::Receive(Event::ReadPreview(proof)) => {
+                self.previews.authorize(proof);
+                return;
+            }
             Action::Receive(Event::CapturePreview {
                 id,
                 source,
@@ -365,6 +369,9 @@ impl wdeck_ui::Application for Switcher {
                 return;
             }
             Action::Render => {
+                if let Some(proof) = self.previews.frozen() {
+                    c.send(Command::PrivateSurface(Privacy::Frozen(proof)));
+                }
                 self.update_previews();
                 self.finish_shield(c);
                 return;

@@ -20,7 +20,22 @@ use x11rb::{
 
 enum Submission {
     First(Frame),
-    Public(FilesPresentation),
+    Public(PublicPresentation),
+}
+
+struct Watch {
+    target: FrameTarget,
+    client: u64,
+    state: Option<WatchState>,
+    ready: Option<PublicPresentation>,
+    timer: slint::Timer,
+}
+
+#[derive(PartialEq)]
+struct WatchState {
+    content: u64,
+    open: bool,
+    browser: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -35,7 +50,10 @@ pub(super) struct Gate {
     opening_add: Option<(u64, u64)>,
     visibility: Option<(u64, u64, i32, bool)>,
     serial: u64,
-    deferred: Option<FilesPresentation>,
+    deferred: Option<PublicPresentation>,
+    watch: Option<Watch>,
+    preview_serial: u64,
+    preview_drawing: bool,
 }
 
 impl Gate {
@@ -174,6 +192,110 @@ pub(super) fn blocked(event: &WindowEvent) -> bool {
 }
 
 impl Context {
+    fn preview_open(&self) -> bool {
+        self.public_surface()
+            && !self.remote_suspended()
+            && self.remote.as_ref().is_none_or(Panel::can_park)
+            && match self.role {
+                Role::App(ManagementKind::Settings) => self.public_page(),
+                Role::App(kind) => self.remote.as_ref().is_some_and(|p| {
+                    p.page
+                        .management_navigation
+                        .as_ref()
+                        .is_some_and(|n| n.task == self.task)
+                        && (kind != ManagementKind::Gallery
+                            || p.page.gallery.as_ref().is_some_and(|g| {
+                                !g.frozen
+                                    && !g.busy
+                                    && g.opening.is_none()
+                                    && g.viewer.is_none()
+                                    && g.locate.is_none()
+                                    && !self.w.get_gallery_marking()
+                                    && !self.w.get_viewer().open
+                            }))
+                }),
+                Role::Import | Role::Files => true,
+                _ => false,
+            }
+    }
+
+    fn preview_matches(&self, proof: PublicPresentation) -> bool {
+        self.frame.watch.as_ref().is_some_and(|watch| {
+            watch.client == proof.frame.client
+                && watch.target.window == proof.window
+                && watch.target.task == self.task
+                && watch.target.generation == proof.frame.generation
+                && watch.state.as_ref().is_some_and(|s| s.open)
+        }) && self.link.generation == proof.frame.generation
+            && self.frame.content == proof.frame.content
+            && self.frame.preview_serial == proof.frame.privacy
+            && self.preview_open()
+            && window::window_id(&self.w).ok() == Some(proof.window)
+    }
+
+    pub(super) fn report_preview(&mut self, app: &dyn Application) {
+        let Some(watch) = self.frame.watch.as_ref() else {
+            return;
+        };
+        if !self.active
+            || self.frame.pending()
+            || self.link.generation != watch.target.generation
+            || self.task != watch.target.task
+        {
+            self.frame.watch = None;
+            return;
+        }
+        let browser = app.browser();
+        let open = self.preview_open()
+            && browser.is_none_or(|b| !b.network_active() && !b.loading)
+            && (self.role != Role::Files || browser.is_some())
+            && (self.role != Role::Import || browser.is_some() || self.remote.is_some());
+        let state = WatchState {
+            content: self.frame.content,
+            open,
+            browser: browser.map(browser::Browser::browser_ref),
+        };
+        if watch.state.as_ref() == Some(&state) {
+            return;
+        }
+        self.frame.preview_serial = self.frame.preview_serial.wrapping_add(1).max(1);
+        let watch = self.frame.watch.as_mut().unwrap();
+        let previously = watch.state.replace(state);
+        watch.ready = None;
+        let proof = PublicPresentation {
+            window: watch.target.window,
+            frame: PublicFrame {
+                client: watch.client,
+                generation: watch.target.generation,
+                content: self.frame.content,
+                privacy: self.frame.preview_serial,
+            },
+        };
+        if !open {
+            watch.timer.stop();
+            if previously.is_none_or(|s| s.open) {
+                self.link
+                    .send(Command::PrivateSurface(Privacy::Withdraw(proof)));
+            }
+            return;
+        }
+        // Only public navigation changes arm a single draw. No sampling
+        // during motion, while hidden, or on periodic status updates.
+        watch.timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(350),
+            move || {
+                RT.with(|slot| {
+                    let mut runtime = slot.borrow_mut();
+                    let Some(rt) = runtime.as_mut() else { return };
+                    let c = &mut rt.c;
+                    if !c.frame.preview_drawing && c.preview_matches(proof) {
+                        c.frame.preview_drawing = draw_preview(proof);
+                    }
+                })
+            },
+        );
+    }
     fn matches_frame(&self, frame: &Frame) -> bool {
         self.frame.target.as_ref() == Some(&frame.target)
             && self.active
@@ -189,7 +311,7 @@ impl Context {
             && self.status.capture_guard
     }
 
-    fn public_page(&self) -> bool {
+    fn public_surface(&self) -> bool {
         self.active
             && !self.frame.pending()
             && self.edit.is_none()
@@ -199,6 +321,11 @@ impl Context {
             && self.picker.is_none()
             && !self.w.get_secret()
             && !self.w.get_capture_covered()
+            && !self.w.get_share_open()
+    }
+
+    fn public_page(&self) -> bool {
+        self.public_surface()
             && match self.role {
                 Role::Home => self.remote.is_none(),
                 Role::App(ManagementKind::Settings) => {
@@ -237,7 +364,7 @@ impl Context {
         }));
     }
 
-    fn public_frame(&self, proof: FilesPresentation) -> bool {
+    fn public_frame(&self, proof: PublicPresentation) -> bool {
         self.active
             && !self.frame.pending()
             && self.link.generation == proof.frame.generation
@@ -247,17 +374,12 @@ impl Context {
             && self.private_surface.is_none()
             && !self.w.get_secret()
             && window::window_id(&self.w).ok() == Some(proof.window)
-            && match self.role {
-                Role::Files => self.task == "files" && self.editor_token == proof.frame.privacy,
-                _ => {
-                    self.screenshot_host()
-                        && self.frame.serial == proof.frame.privacy
-                        && self.public_page()
-                }
-            }
+            && self.screenshot_host()
+            && self.frame.serial == proof.frame.privacy
+            && self.public_page()
     }
 
-    fn present_public(&mut self, proof: FilesPresentation) {
+    fn present_public(&mut self, proof: PublicPresentation) {
         if !self.public_frame(proof) {
             return;
         }
@@ -273,6 +395,31 @@ impl Context {
     pub(super) fn frame_event(&mut self, event: &Event, app: &mut dyn Application) -> bool {
         self.frame.content = event.frame_content(self.frame.content);
         match event {
+            Event::WatchPreview { target, client } => {
+                if self.active
+                    && !self.frame.pending()
+                    && !target.sidebar
+                    && self.task == target.task
+                    && self.link.generation == target.generation
+                    && window::window_id(&self.w).ok() == Some(target.window)
+                {
+                    self.frame.watch = Some(Watch {
+                        target: target.clone(),
+                        client: *client,
+                        state: None,
+                        ready: None,
+                        timer: Default::default(),
+                    });
+                }
+            }
+            Event::VerifyPreview(proof) => {
+                if self.preview_matches(*proof)
+                    && self.frame.watch.as_mut().and_then(|w| w.ready.take()) == Some(*proof)
+                {
+                    self.link
+                        .send(Command::PrivateSurface(Privacy::Approved(*proof)));
+                }
+            }
             Event::PrepareFrame(target) => {
                 if target.generation < self.link.generation
                     || window::window_id(&self.w).ok() != Some(target.window)
@@ -302,7 +449,7 @@ impl Context {
                 self.frame.ready = None;
                 self.link.send(Command::FramePrepared(target.clone()));
             }
-            Event::PresentFilesPreview(proof) => {
+            Event::PresentPublicFrame(proof) => {
                 self.present_public(*proof);
             }
             Event::CheckCapture { ticket, proof } => {
@@ -450,11 +597,49 @@ fn present(frame: &Frame) -> Result<()> {
     present_window(ticket.target.window, move |c| c.matches_frame(&ticket))
 }
 
+// A best-effort draw must never sit ahead of the next focus handoff or
+// screenshot check. At most one short-lived fence per host, no pixel reads.
+fn draw_preview(proof: PublicPresentation) -> bool {
+    let until = Instant::now() + Duration::from_millis(180);
+    std::thread::Builder::new()
+        .name("preview-draw".into())
+        .spawn(move || {
+            let presented = draw_window(
+                proof.window,
+                move |c| Instant::now() < until && c.preview_matches(proof),
+                Some(until),
+            )
+            .is_ok();
+            let _ = slint::invoke_from_event_loop(move || {
+                RT.with(|slot| {
+                    let mut runtime = slot.borrow_mut();
+                    let Some(rt) = runtime.as_mut() else { return };
+                    let c = &mut rt.c;
+                    c.frame.preview_drawing = false;
+                    if presented && Instant::now() < until && c.preview_matches(proof) {
+                        c.frame.watch.as_mut().unwrap().ready = Some(proof);
+                        c.link
+                            .send(Command::PrivateSurface(Privacy::Sampled(proof)));
+                    }
+                });
+            });
+        })
+        .is_ok()
+}
+
 /// Call on a bounded worker. The predicate runs on the UI thread immediately
 /// before drawing. Callers must revalidate their own content on completion.
 pub(crate) fn present_window(
     window: u32,
     current: impl FnOnce(&Context) -> bool + Send + 'static,
+) -> Result<()> {
+    draw_window(window, current, None)
+}
+
+fn draw_window(
+    window: u32,
+    current: impl FnOnce(&Context) -> bool + Send + 'static,
+    until: Option<Instant>,
 ) -> Result<()> {
     let (conn, _) = x11rb::connect(None)?;
     conn.damage_query_version(1, 1)?.reply()?;
@@ -489,8 +674,11 @@ pub(crate) fn present_window(
         // another requested redraw here could strand winit's pending flag.
         let _ = tx.send(drawn);
     })?;
-    ensure!(rx.recv_timeout(Duration::from_secs(12))?, "draw failed");
-    let deadline = Instant::now() + Duration::from_secs(2);
+    ensure!(
+        rx.recv_deadline(until.unwrap_or_else(|| Instant::now() + Duration::from_secs(12)))?,
+        "draw failed"
+    );
+    let deadline = until.unwrap_or_else(|| Instant::now() + Duration::from_secs(2));
     loop {
         while let Some(event) = conn.poll_for_event()? {
             if matches!(event, XEvent::DamageNotify(e) if e.damage == damage && e.drawable == window)

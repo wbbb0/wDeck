@@ -1,6 +1,8 @@
 mod applications;
 mod library;
-use applications::{AppGrid, CELL_WIDTH, HEADING_HEIGHT, ROW_HEIGHT};
+use applications::{
+    builtin_route, AppGrid, CELL_WIDTH, GALLERY_ICON, GALLERY_TITLE, HEADING_HEIGHT, ROW_HEIGHT,
+};
 use library::{can_stop, Gesture, HeroAction, Library, FILTERS, SORTS};
 use std::time::Instant;
 use wdeck_home::tiles::Slots;
@@ -89,6 +91,9 @@ impl Default for Home {
                 Field::new("disk", "存储管理")
                     .note("卷容量、游戏与存档占用")
                     .glyph("storage"),
+                Field::new("gallery", GALLERY_TITLE)
+                    .note("查看、分享与管理截图和视频")
+                    .glyph(GALLERY_ICON),
             ]),
         );
         let mut favorites = Library::default();
@@ -524,19 +529,13 @@ impl Home {
                         .toggle(self.blurred_apps.iter().any(|id| id == key)),
                 );
                 c.show(page);
-            } else if key == ":files" {
-                self.draw_apps(c);
-                c.send(Command::Open(Route::Files(None)));
-            } else if key == ":gallery" {
-                self.draw_apps(c);
-                c.send(Command::Open(Route::Gallery));
-            } else if key == ":steam" {
-                self.draw_apps(c);
-                c.send(Command::Open(Route::Steam));
             } else {
-                let command = Command::Application {
-                    id: key.into(),
-                    pin: false,
+                let command = match key.strip_prefix(':').and_then(builtin_route) {
+                    Some(route) => Command::Open(route),
+                    None => Command::Application {
+                        id: key.into(),
+                        pin: false,
+                    },
                 };
                 self.draw_apps(c);
                 c.send(command);
@@ -548,14 +547,16 @@ impl Home {
             let Some(row) = self.system.field() else {
                 return;
             };
-            c.send(Command::Open(match row.key.as_str() {
-                "layouts" => Route::Layouts,
-                "updates" => Route::Updates,
-                "system" => Route::System,
-                "files" => Route::Files(None),
-                "disk" => Route::Disk,
-                _ => return,
-            }));
+            let route = match row.key.as_str() {
+                "layouts" => Some(Route::Layouts),
+                "updates" => Some(Route::Updates),
+                "system" => Some(Route::System),
+                "disk" => Some(Route::Disk),
+                key => builtin_route(key),
+            };
+            if let Some(route) = route {
+                c.send(Command::Open(route));
+            }
         }
     }
     fn go_back(&mut self) -> bool {
@@ -1004,6 +1005,19 @@ impl wdeck_ui::Application for Home {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_and_applications_show_the_same_gallery_entry() {
+        let mut home = Home::default();
+        home.go(0);
+        assert!(home.app_grid.locate(":gallery"));
+        let app = home.app_grid.tile().unwrap();
+        let field = home.system.page.field("gallery").unwrap();
+        assert_eq!(field.label, app.title);
+        assert_eq!(field.icon, app.glyph);
+        assert!(!field.disabled);
+        assert!(!app.has_menu());
+    }
 
     #[test]
     fn task_deltas_do_not_reorder_or_interrupt_the_libraries() {

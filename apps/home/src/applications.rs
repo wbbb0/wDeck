@@ -1,11 +1,22 @@
 use std::ops::Range;
-use wdeck_protocol::{Application, Nav};
+use wdeck_protocol::{Application, ManagementKind, Nav, Role, Route};
 use wdeck_ui::scroll::Axis;
 use wdeck_ui::{slint::Image, Line};
 
 pub const CELL_WIDTH: f32 = 100.;
 pub const ROW_HEIGHT: f32 = 92.;
 pub const HEADING_HEIGHT: f32 = 49.;
+pub const GALLERY_TITLE: &str = Role::App(ManagementKind::Gallery).caption();
+pub const GALLERY_ICON: &str = "gallery";
+
+pub fn builtin_route(key: &str) -> Option<Route> {
+    match key {
+        "files" => Some(Route::Files(None)),
+        "gallery" => Some(Route::Gallery),
+        "steam" => Some(Route::Steam),
+        _ => None,
+    }
+}
 
 pub struct AppTile {
     pub id: String,
@@ -75,7 +86,7 @@ impl AppGrid {
         let mut tiles = vec![
             AppTile::builtin(":files", "文件管理", "folder"),
             AppTile::builtin(":steam", "Steam", "steam"),
-            AppTile::builtin(":gallery", "截图库", "gallery"),
+            AppTile::builtin(":gallery", GALLERY_TITLE, GALLERY_ICON),
         ];
         tiles.extend(
             apps.iter()

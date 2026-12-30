@@ -33,6 +33,7 @@ pub struct Panel {
     pub index: usize,
     pub offset: usize,
     footer: Vec<Field>,
+    private_controls: bool,
     pub(crate) order: Option<crate::order::Order>,
     button: Option<Nav>,
     guard_until: Option<Instant>,
@@ -211,22 +212,9 @@ impl Panel {
     }
     pub(crate) fn can_park(&self) -> bool {
         let page = &self.page;
-        if page.dialog() && (page.style == Style::Confirm || page.management_navigation.is_none()) {
-            return false;
-        }
-        // A Settings category preview can carry more fields than the active
-        // sheet. Inspect it and the footer before retaining the model.
-        let categories = page
-            .settings
-            .iter()
-            .flat_map(|s| s.categories.iter())
-            .flat_map(|(_, fields)| fields);
-        !page
-            .fields
-            .iter()
-            .chain(&self.footer)
-            .chain(categories)
-            .any(|f| matches!(f.control, Control::Text { secret: true, .. }))
+        !self.private_controls
+            && (!page.dialog()
+                || page.style != Style::Confirm && page.management_navigation.is_some())
     }
 
     /// Copy the painted content and scroll position only. No editor, press,
@@ -335,7 +323,17 @@ impl Panel {
         // Reject collisions before splitting ordinary rows and footer actions.
         let mut seen = HashMap::with_capacity(page.fields.len());
         let mut ambiguous = Vec::new();
+        // Evaluate before splitting footer actions. A category preview can
+        // also contain controls absent from the active sheet.
+        let private = |f: &Field| matches!(f.control, Control::Text { secret: true, .. });
+        self.private_controls = page
+            .settings
+            .iter()
+            .flat_map(|s| &s.categories)
+            .flat_map(|(_, fields)| fields)
+            .any(private);
         for (i, field) in page.fields.iter().enumerate() {
+            self.private_controls |= private(field);
             if let Some(previous) = seen.insert(&field.key, i) {
                 ambiguous.extend([previous, i]);
             }
@@ -1692,7 +1690,10 @@ mod tests {
         assert!(!Panel::new(plain.clone().style(Style::Confirm)).can_park());
         let mut page = plain.clone();
         page.fields.push(secret.clone());
-        assert!(!Panel::new(page).can_park());
+        let mut panel = Panel::new(page);
+        assert!(!panel.can_park());
+        panel.replace(plain.clone());
+        assert!(panel.can_park());
         let mut page = plain.clone();
         // Simulate a malformed wire field without violating the action
         // builder's precondition. Footer placement cannot grant persistence.

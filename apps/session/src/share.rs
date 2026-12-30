@@ -98,6 +98,11 @@ impl Drop for Open {
     }
 }
 impl State {
+    pub(super) fn sharing_window(&self, role: Role, epoch: u64) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|s| s.role == role && s.epoch == epoch)
+    }
     pub(super) fn new(paths: &Paths) -> Self {
         Self {
             inbox: wdeck_share::inbox::registered(&paths.data)

@@ -95,9 +95,6 @@ impl Core {
             stage: Stage::Preparing,
             output: Some(output),
         });
-        if host == Role::Files {
-            self.invalidate_files_preview();
-        }
         self.ui.emit(host, Event::PrepareFrame(target));
         Ok(())
     }
@@ -141,9 +138,6 @@ impl Core {
                     plan.stage = Stage::WaitingSettings;
                 }
                 return self.resume_settings_frame();
-            }
-            if role == Role::Files {
-                self.stage_files_preview(&scene);
             }
             self.present_frame();
         }
@@ -375,9 +369,6 @@ impl Core {
         // and keeps input gated for the rest of this activation.
         if scene.layer.is_none() {
             self.finish_app_return(&scene.base.task)?;
-        }
-        if scene.active_host() == Some(Role::Files) {
-            self.commit_files_preview();
         }
         self.activated(scene)
     }

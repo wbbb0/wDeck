@@ -109,13 +109,14 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     let app = factory(role)?;
     let w = Deck::new()?;
     w.on_hud_position(hud::place);
-    if matches!(role, Role::Home | Role::App(ManagementKind::Settings)) {
+    if role.is_builtin_app() {
         w.on_capture_cover_changed(|| {
             RT.with(|slot| {
                 // A change during dispatch is already covered by its epilogue.
                 if let Ok(mut rt) = slot.try_borrow_mut() {
                     if let Some(rt) = rt.as_mut() {
                         rt.c.report_visibility();
+                        rt.c.report_preview(&*rt.app);
                     }
                 }
             });

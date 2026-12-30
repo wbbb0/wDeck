@@ -1269,6 +1269,7 @@ impl Core {
                 self.ui.observe_windows(&windows);
                 let lost = self.track_windows(&windows, changes);
                 self.tasks.windows = windows;
+                self.retire_preview_windows(changes);
                 self.monitor.playtime.recheck();
                 self.tasks.prune_windows();
                 self.pause.verify_windows(&self.tasks);

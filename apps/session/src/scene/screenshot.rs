@@ -12,7 +12,7 @@ const DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Subject {
-    Public(Role, FilesFrame),
+    Public(Role, PublicFrame),
     Game {
         install: Uuid,
         run: Option<Uuid>,
@@ -33,12 +33,12 @@ struct Screen {
 
 #[derive(Default)]
 struct Presentation {
-    requested: Option<(Role, FilesPresentation)>,
-    public: Option<(Role, FilesPresentation)>,
+    requested: Option<(Role, PublicPresentation)>,
+    public: Option<(Role, PublicPresentation)>,
 }
 
 impl Presentation {
-    fn acknowledge(&mut self, role: Role, proof: FilesPresentation) {
+    fn acknowledge(&mut self, role: Role, proof: PublicPresentation) {
         if self.requested == Some((role, proof)) {
             self.public = self.requested.take();
         }
@@ -159,9 +159,9 @@ impl Core {
                     && self.pages.capture_page(role)
                     && self.ui.content(role) == Some(content)
                 {
-                    let proof = FilesPresentation {
+                    let proof = PublicPresentation {
                         window,
-                        frame: FilesFrame {
+                        frame: PublicFrame {
                             client,
                             generation,
                             content,
@@ -169,7 +169,7 @@ impl Core {
                         },
                     };
                     state.presentation.requested = Some((role, proof));
-                    self.ui.emit(role, Event::PresentFilesPreview(proof));
+                    self.ui.emit(role, Event::PresentPublicFrame(proof));
                 }
             }
             Privacy::Presented(proof) => state.presentation.acknowledge(role, proof),
@@ -189,11 +189,15 @@ impl Core {
                 }
             }
             Privacy::CaptureChecked { .. } => {}
-            Privacy::Cleared(_) => {}
+            Privacy::Cleared(_)
+            | Privacy::Sampled(_)
+            | Privacy::Frozen(_)
+            | Privacy::Approved(_)
+            | Privacy::Withdraw(_) => {}
         }
     }
 
-    fn public_proof(&self, role: Role, window: u32) -> Option<FilesFrame> {
+    fn public_proof(&self, role: Role, window: u32) -> Option<PublicFrame> {
         let (host, proof) = self.overlays.capture.presentation.public?;
         (host == role
             && proof.window == window
@@ -205,7 +209,7 @@ impl Core {
         .then_some(proof.frame)
     }
 
-    fn editing_screen(&self) -> bool {
+    pub(crate) fn editing_screen(&self) -> bool {
         self.has_internal_editor()
             || self.bottom_keyboard_active()
             || self.control.keyboard.holds_surface()
@@ -423,7 +427,7 @@ impl Core {
                         role,
                         Event::CheckCapture {
                             ticket: capture.ticket,
-                            proof: FilesPresentation {
+                            proof: PublicPresentation {
                                 window: job.screen.window,
                                 frame,
                             },
@@ -561,8 +565,8 @@ mod tests {
     use super::*;
     use wdeck_input::{DeviceInfo, DeviceSample, InputCommand, PhysicalEvent, SystemKeys};
 
-    fn public_frame() -> FilesFrame {
-        FilesFrame {
+    fn public_frame() -> PublicFrame {
+        PublicFrame {
             client: 9,
             generation: 1,
             content: 2,
@@ -622,7 +626,7 @@ mod tests {
             Screen {
                 subject: Subject::Public(
                     Role::Home,
-                    FilesFrame {
+                    PublicFrame {
                         content: 3,
                         ..public_frame()
                     },
@@ -632,7 +636,7 @@ mod tests {
             Screen {
                 subject: Subject::Public(
                     Role::Home,
-                    FilesFrame {
+                    PublicFrame {
                         privacy: 8,
                         ..public_frame()
                     },
@@ -650,7 +654,7 @@ mod tests {
 
     #[test]
     fn a_private_editor_retires_even_an_already_requested_frame() {
-        let proof = FilesPresentation {
+        let proof = PublicPresentation {
             window: 4,
             frame: public_frame(),
         };
@@ -660,24 +664,24 @@ mod tests {
         presentation.requested = Some((Role::Home, proof));
         presentation.acknowledge(pages::SETTINGS, proof);
         for frame in [
-            FilesFrame {
+            PublicFrame {
                 client: 10,
                 ..proof.frame
             },
-            FilesFrame {
+            PublicFrame {
                 privacy: 8,
                 ..proof.frame
             },
-            FilesFrame {
+            PublicFrame {
                 content: 3,
                 ..proof.frame
             },
-            FilesFrame {
+            PublicFrame {
                 generation: 2,
                 ..proof.frame
             },
         ] {
-            presentation.acknowledge(Role::Home, FilesPresentation { frame, ..proof });
+            presentation.acknowledge(Role::Home, PublicPresentation { frame, ..proof });
             assert!(presentation.public.is_none());
         }
         presentation.acknowledge(Role::Home, proof);
@@ -728,7 +732,7 @@ mod tests {
         let original = core.public_proof(role, window).unwrap();
         let check = Event::CheckCapture {
             ticket: 23,
-            proof: FilesPresentation {
+            proof: PublicPresentation {
                 window,
                 frame: original,
             },

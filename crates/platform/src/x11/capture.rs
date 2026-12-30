@@ -119,6 +119,7 @@ pub fn capture_preview(
     pid: u32,
     start_time: u64,
     allow_implicit_normal: bool,
+    authorize: Option<impl FnOnce() -> bool>,
 ) -> Option<PreviewPixels> {
     let started = Instant::now();
     let (d, _guard) = private_display(None, started)?;
@@ -190,12 +191,29 @@ pub fn capture_preview(
     let draw = c
         .render_composite(render::PictOp::SRC, src, 0u32, out, 0, 0, 0, 0, 0, 0, w, h)
         .ok()?;
+    // The named source can change with every swap. Fence the scaled copy
+    // before asking the owner to confirm continuity of the public frame.
+    // The watchdog also bounds the lifetime of an unapproved server pixmap.
+    let mut requests = Some([pix, from, to, transform, filter, draw]);
+    if let Some(authorize) = authorize {
+        // This identity query is also a round trip after the draw, so
+        // checking the batched request cookies below needs no extra trips.
+        if verify()? != visual {
+            return None;
+        }
+        for request in requests.take()? {
+            request.check().ok()?;
+        }
+        if !authorize() || started.elapsed() >= TIMEOUT {
+            return None;
+        }
+    }
     let reply = c
         .get_image(ImageFormat::Z_PIXMAP, dest, 0, 0, w, h, u32::MAX)
         .ok()?
         .reply()
         .ok()?;
-    for request in [pix, from, to, transform, filter, draw] {
+    for request in requests.into_iter().flatten() {
         request.check().ok()?;
     }
     if verify()? != visual || reply.data.len() != usize::from(w) * usize::from(h) * 4 {

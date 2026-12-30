@@ -424,24 +424,9 @@ impl Core {
     }
     pub(super) fn card_list(&self) -> Vec<Card> {
         let mut list = Vec::new();
-        if let Some(xid) = self
-            .window_for(Role::Files)
-            .filter(|_| self.known_task("files"))
-        {
+        if self.window_for(Role::Files).is_some() && self.known_task("files") {
             list.push(Card {
                 id: "files".into(),
-                preview: self
-                    .tasks
-                    .windows
-                    .iter()
-                    .find(|w| w.window == xid)
-                    .and_then(|w| {
-                        self.monitor.files_preview.source(
-                            self.ui.epoch(Role::Files)?,
-                            w,
-                            self.blurred_apps.contains(":files"),
-                        )
-                    }),
                 title: "文件管理".into(),
                 subtitle: "文件和存储".into(),
                 close: Some(TaskClose::Internal {
@@ -469,6 +454,9 @@ impl Core {
             card.close = self.import_close_action(&card.id);
             Some(card)
         }));
+        for card in &mut list {
+            card.preview = self.builtin_preview(&card.id);
+        }
         list.extend(self.tasks.cards(
             &self.games,
             &self.apps,

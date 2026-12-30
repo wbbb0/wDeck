@@ -1173,6 +1173,7 @@ fn dispatch(action: Action) {
         if let Some(rt) = guard.as_mut() {
             rt.handle(action);
             rt.c.report_visibility();
+            rt.c.report_preview(&*rt.app);
         }
     });
 }

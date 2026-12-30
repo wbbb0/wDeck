@@ -111,17 +111,23 @@ pub struct PreviewShield {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct FilesPresentation {
+pub struct PublicPresentation {
     pub window: u32,
-    pub frame: FilesFrame,
+    pub frame: PublicFrame,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Privacy {
+    /// One confirmed public draw, followed by a server-side copy and a
+    /// second check before any pixels can leave the X server.
+    Sampled(PublicPresentation),
+    Frozen(PublicPresentation),
+    Approved(PublicPresentation),
+    Withdraw(PublicPresentation),
     Begin(u64),
     End(u64),
     Cleared(PreviewShield),
-    Presented(FilesPresentation),
+    Presented(PublicPresentation),
     CaptureChecked {
         ticket: u64,
         public: bool,
@@ -546,10 +552,16 @@ pub enum Event {
     },
     ShieldPreview(PreviewShield),
     PreviewShielded(u64),
-    PresentFilesPreview(FilesPresentation),
+    WatchPreview {
+        target: FrameTarget,
+        client: u64,
+    },
+    VerifyPreview(PublicPresentation),
+    ReadPreview(PublicPresentation),
+    PresentPublicFrame(PublicPresentation),
     CheckCapture {
         ticket: u64,
-        proof: FilesPresentation,
+        proof: PublicPresentation,
     },
     TaskMemory(Vec<TaskMemory>),
     /// Cosmetic only. The session still validates every input and focus handoff.

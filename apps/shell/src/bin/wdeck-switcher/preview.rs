@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wdeck_platform::PreviewPixels;
-use wdeck_protocol::{Card, WindowPreview};
+use wdeck_protocol::{Card, PublicPresentation, WindowPreview};
 use wdeck_ui::slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
 const MAX_PENDING: usize = 16;
@@ -47,9 +47,26 @@ struct Source {
 }
 impl Source {
     fn matches(&self, card: &Card) -> bool {
+        card.id == self.id && card.preview.as_ref() == Some(&self.window)
+    }
+    // Only completed, authorized pixels may outlive a refresh. A pending
+    // read always needs the exact serial, including after A -> B -> A.
+    fn reusable(&self, card: &Card) -> bool {
+        let Some(current) = card.preview.as_ref() else {
+            return false;
+        };
         card.id == self.id
-            && (self.id == "files") == self.window.files.is_some()
-            && card.preview.as_ref() == Some(&self.window)
+            && current.window == self.window.window
+            && current.pid == self.window.pid
+            && current.start_time == self.window.start_time
+            && current.blurred == self.window.blurred
+            && current.builtin.map(|f| f.client) == self.window.builtin.map(|f| f.client)
+    }
+    fn proof(&self) -> Option<PublicPresentation> {
+        Some(PublicPresentation {
+            window: self.window.window,
+            frame: self.window.builtin?,
+        })
     }
 }
 
@@ -68,22 +85,43 @@ struct Worker {
     send: mpsc::SyncSender<(WindowPreview, bool)>,
     receive: mpsc::Receiver<Option<PreviewPixels>>,
     capture: Option<Capture>,
+    frozen: mpsc::Receiver<Review>,
+    waiting: Option<Review>,
 }
+
+type Review = (PublicPresentation, mpsc::SyncSender<()>);
 
 impl Worker {
     #[cfg(unix)]
     fn spawn() -> Option<Self> {
         let (send, requests) = mpsc::sync_channel::<(WindowPreview, bool)>(1);
         let (results, receive) = mpsc::sync_channel(1);
+        let (check, frozen) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("task-preview".into())
             .spawn(move || {
                 while let Ok((source, allow_implicit_normal)) = requests.recv() {
+                    let check = &check;
                     let pixels = wdeck_platform::capture_preview(
                         source.window,
                         source.pid,
                         source.start_time,
                         allow_implicit_normal,
+                        source.builtin.map(|frame| {
+                            move || {
+                                let (accept, wait) = mpsc::sync_channel(1);
+                                let proof = PublicPresentation {
+                                    window: source.window,
+                                    frame,
+                                };
+                                check.try_send((proof, accept)).is_ok()
+                                    && wdeck_ui::slint::invoke_from_event_loop(
+                                        wdeck_ui::request_render,
+                                    )
+                                    .is_ok()
+                                    && wait.recv_timeout(Duration::from_millis(160)).is_ok()
+                            }
+                        }),
                     )
                     .and_then(|pixels| prepare(pixels, source.blurred));
                     if results.send(pixels).is_err() {
@@ -98,6 +136,8 @@ impl Worker {
             send,
             receive,
             capture: None,
+            frozen,
+            waiting: None,
         })
     }
 
@@ -121,6 +161,36 @@ pub(super) struct Previews {
 }
 
 impl Previews {
+    pub fn frozen(&mut self) -> Option<PublicPresentation> {
+        let worker = self.worker.as_mut()?;
+        let review = worker.frozen.try_recv().ok()?;
+        let capture = worker.capture.as_ref()?;
+        if capture.revoked
+            || capture.source.proof() != Some(review.0)
+            || Instant::now() >= capture.deadline
+        {
+            return None;
+        }
+        let proof = review.0;
+        worker.waiting = Some(review);
+        Some(proof)
+    }
+
+    pub fn authorize(&mut self, proof: PublicPresentation) {
+        let Some(worker) = self.worker.as_mut() else {
+            return;
+        };
+        if worker.waiting.as_ref().is_some_and(|r| r.0 == proof)
+            && worker.capture.as_ref().is_some_and(|c| {
+                !c.revoked && c.source.proof() == Some(proof) && Instant::now() < c.deadline
+            })
+        {
+            if let Some((_, accept)) = worker.waiting.take() {
+                let _ = accept.try_send(());
+            }
+        }
+    }
+
     pub fn capture(
         &mut self,
         id: String,
@@ -129,6 +199,12 @@ impl Previews {
         cards: &[Card],
     ) {
         let source = Source { id, window: source };
+        // A builtin ticket must never wait behind an earlier foreground.
+        if source.window.builtin.is_some()
+            && self.worker.as_ref().is_some_and(|w| w.capture.is_some())
+        {
+            return;
+        }
         if !cards.iter().any(|card| source.matches(card)) {
             return;
         }
@@ -145,11 +221,15 @@ impl Previews {
     }
 
     pub fn reconcile(&mut self, cards: &[Card]) {
-        self.retain(|source| cards.iter().any(|card| source.matches(card)));
+        self.cache
+            .retain(|entry| cards.iter().any(|card| entry.source.reusable(card)));
+        self.retain_jobs(|source| cards.iter().any(|card| source.matches(card)));
     }
 
     pub fn forget(&mut self, id: &str) {
-        self.retain(|source| !id.is_empty() && source.id != id);
+        self.cache
+            .retain(|entry| !id.is_empty() && entry.source.id != id);
+        self.retain_jobs(|source| !id.is_empty() && source.id != id);
     }
 
     pub fn capturing_files(&self) -> bool {
@@ -159,17 +239,18 @@ impl Previews {
             .is_some_and(|capture| capture.source.id == "files")
     }
 
-    fn retain(&mut self, keep: impl Fn(&Source) -> bool) {
-        self.cache.retain(|entry| keep(&entry.source));
+    fn retain_jobs(&mut self, keep: impl Fn(&Source) -> bool) {
         self.pending.retain(|request| keep(&request.source));
-        if let Some(capture) = self
-            .worker
-            .as_mut()
-            .and_then(|worker| worker.capture.as_mut())
-        {
+        if let Some(worker) = self.worker.as_mut() {
+            let Some(capture) = worker.capture.as_mut() else {
+                return;
+            };
             // Reserve the slot until it replies. This job stays revoked if
             // the same source is authorized again while it is still running.
             capture.revoked |= !keep(&capture.source);
+            if capture.revoked {
+                worker.waiting = None;
+            }
         }
     }
 
@@ -219,6 +300,7 @@ impl Previews {
         };
         match worker.receive.try_recv() {
             Ok(pixels) => {
+                worker.waiting = None;
                 let source = worker
                     .capture
                     .take()
@@ -245,7 +327,7 @@ impl Previews {
             pixels.width,
             pixels.height,
         ));
-        self.cache.retain(|entry| entry.source != source);
+        self.cache.retain(|entry| entry.source.id != source.id);
         self.cache.push_front(CachedImage {
             source,
             image,
@@ -262,7 +344,7 @@ impl Previews {
                 .min_by_key(|(_, entry)| {
                     cards
                         .iter()
-                        .find(|card| entry.source.matches(card))
+                        .find(|card| entry.source.reusable(card))
                         .map_or((false, false), |card| (card.foreground, card.paused))
                 })
                 .map(|(index, _)| index);
@@ -276,7 +358,7 @@ impl Previews {
     pub fn image(&self, card: &Card) -> Option<Image> {
         self.cache
             .iter()
-            .find(|entry| entry.source.matches(card))
+            .find(|entry| entry.source.reusable(card))
             .map(|entry| entry.image.clone())
     }
 }
@@ -291,7 +373,7 @@ mod tests {
         Card {
             id: id.into(),
             preview: Some(WindowPreview {
-                files: (id == "files").then_some(wdeck_protocol::FilesFrame {
+                builtin: (id == "files").then_some(wdeck_protocol::PublicFrame {
                     client: 4,
                     generation: 5,
                     content: 6,
@@ -328,6 +410,8 @@ mod tests {
                     send,
                     receive,
                     capture: None,
+                    frozen: mpsc::sync_channel(1).1,
+                    waiting: None,
                 }),
                 ..Default::default()
             };
@@ -638,7 +722,7 @@ mod tests {
             .preview
             .as_mut()
             .unwrap()
-            .files
+            .builtin
             .as_mut()
             .unwrap()
             .privacy += 1;
@@ -653,7 +737,7 @@ mod tests {
     #[test]
     fn a_reused_window_needs_the_exact_current_public_frame() {
         let old = card("files", 1);
-        let stamp = old.preview.as_ref().unwrap().files.unwrap();
+        let stamp = old.preview.as_ref().unwrap().builtin.unwrap();
         let mut replaced = old.clone();
         for field in 0..5 {
             let (mut previews, worker) = TestWorker::previews();
@@ -667,13 +751,93 @@ mod tests {
                 3 => next.privacy += 1,
                 _ => {}
             }
-            replaced.preview.as_mut().unwrap().files = (field < 4).then_some(next);
+            replaced.preview.as_mut().unwrap().builtin = (field < 4).then_some(next);
             let cards = std::slice::from_ref(&replaced);
             worker.complete(&mut previews, Some(pixels(4, 1)), cards);
             assert!(previews.cache.is_empty());
             capture(&mut previews, &old, cards);
             assert!(!previews.capturing_files());
         }
+    }
+
+    #[test]
+    fn approved_images_remain_per_task_but_worker_reviews_are_single_use() {
+        let (mut previews, worker) = TestWorker::previews();
+        let (tx, frozen) = mpsc::sync_channel(1);
+        previews.worker.as_mut().unwrap().frozen = frozen;
+        let mut a = card("files", 1);
+        a.id = "app:a".into();
+        let mut b = a.clone();
+        b.id = "app:b".into();
+        b.preview
+            .as_mut()
+            .unwrap()
+            .builtin
+            .as_mut()
+            .unwrap()
+            .generation += 1;
+        let mut cards = [a, b];
+        capture(&mut previews, &cards[0], &cards);
+        worker.assert_started(&cards[0]);
+        capture(&mut previews, &cards[1], &cards);
+        assert!(previews.pending.is_empty());
+        let job = previews.worker.as_ref().unwrap().capture.as_ref().unwrap();
+        let proof = job.source.proof().unwrap();
+        let (accept, rx) = mpsc::sync_channel(1);
+        tx.try_send((proof, accept)).unwrap();
+        assert_eq!(previews.frozen(), Some(proof));
+        previews.authorize(PublicPresentation { window: 2, ..proof });
+        assert!(rx.try_recv().is_err());
+        previews.authorize(proof);
+        previews.authorize(proof);
+        assert!(rx.try_recv().is_ok() && rx.try_recv().is_err());
+        worker.complete(&mut previews, Some(pixels(4, 3)), &cards);
+        assert!(previews.image(&cards[0]).is_some());
+        assert!(previews.image(&cards[1]).is_none());
+        capture(&mut previews, &cards[1], &cards);
+        worker.assert_started(&cards[1]);
+        worker.complete(&mut previews, Some(pixels(2, 1)), &cards);
+        cards[0]
+            .preview
+            .as_mut()
+            .unwrap()
+            .builtin
+            .as_mut()
+            .unwrap()
+            .generation += 2;
+        previews.reconcile(&cards);
+        assert_eq!(previews.image(&cards[0]).unwrap().size().width, 4);
+        assert_eq!(previews.image(&cards[1]).unwrap().size().width, 2);
+        capture(&mut previews, &cards[0], &cards);
+        worker.assert_started(&cards[0]);
+        let updated = previews
+            .worker
+            .as_ref()
+            .unwrap()
+            .capture
+            .as_ref()
+            .unwrap()
+            .source
+            .proof()
+            .unwrap();
+        let (accept, rx) = mpsc::sync_channel(1);
+        tx.try_send((updated, accept)).unwrap();
+        assert_eq!(previews.frozen(), Some(updated));
+        previews.forget(&cards[0].id);
+        previews.authorize(updated);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        worker.complete(&mut previews, Some(pixels(8, 6)), &cards);
+        assert!(previews.image(&cards[0]).is_none());
+        assert!(previews.image(&cards[1]).is_some());
+        cards[1]
+            .preview
+            .as_mut()
+            .unwrap()
+            .builtin
+            .as_mut()
+            .unwrap()
+            .client += 1;
+        assert!(previews.image(&cards[1]).is_none());
     }
 
     #[test]

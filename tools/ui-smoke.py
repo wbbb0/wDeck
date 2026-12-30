@@ -1501,19 +1501,13 @@ def exercise_network(app, out, tmp):
         nav("right","a")
         token=open_private_editor(link)
         xd("type","fixture-only")
+        # Even a closed password editor must not expose a network account.
         public = dict(window=win, frame=dict(client=7, generation=1, content=0, privacy=token))
-        send(link, {"PresentFilesPreview": public})
-        browse_applied(link)  # A live password editor must never acknowledge.
-        close_private_editor(link, token)
-        for change in [dict(generation=2), dict(content=1), dict(privacy=token+1)]:
-            stale = dict(public, frame=dict(public["frame"], **change))
-            send(link, {"PresentFilesPreview": stale})
-        send(link, {"PresentFilesPreview": dict(public, window=win+1)})
+        send(link, {"PresentPublicFrame": public})
         browse_applied(link)
-        send(link, {"PresentFilesPreview": public})
-        reply = read(link)
-        assert reply["generation"] == 1
-        assert reply["command"] == {"PrivateSurface": {"Presented": public}}
+        close_private_editor(link, token)
+        send(link, {"PresentPublicFrame": public})
+        browse_applied(link)
         screenshot(out,"network-account")
         nav("x")
         listing = network_operation(link, "Query", original)
@@ -2792,6 +2786,100 @@ def switcher_motion(link, generation, kind=None, source="", anchor=None,
     send(link, {"Transition": transition})
 
 
+def exercise_builtin_preview(app, tmp):
+    def watch(link, win, task, generation):
+        target = dict(window=win, task=task, generation=generation, sidebar=False)
+        send(link, {"WatchPreview": dict(target=target, client=42)})
+
+    def sample(link, win, generation):
+        link.settimeout(4)
+        proof = read(link)["command"]["PrivateSurface"]["Sampled"]
+        assert proof["window"] == win and proof["frame"]["generation"] == generation
+        assert proof["frame"]["client"] == 42 and proof["frame"]["privacy"] > 0
+        return proof
+
+    def check(link, proof, accept):
+        send(link, {"VerifyPreview": proof})
+        send(link, {"Ping": 78})
+        if accept:
+            assert read(link)["command"] == {"PrivateSurface": {"Approved": proof}}
+        assert read(link)["command"] == {"Pong": 78}
+
+    page = dict(quick_page(1, 42, 40, 0, "preview", "")["Page"], style="List")
+    for role, program in [("import", "wdeck-import"), ({"app": "game"}, "wdeck-home")]:
+        a, b = (("import:a", "import:b") if role == "import"
+                else (management_task(), management_task()))
+        with client(app.with_name(program), role, tmp, task=a, page=page) as (link, win):
+            watch(link, win, a, 1)
+            first = sample(link, win, 1)
+            check(link, first, True)
+            activate_client(link, b, 2, page=dict(page, revision=2))
+            watch(link, win, b, 2)
+            check(link, first, False)
+            second = sample(link, win, 2)
+            check(link, second, True)
+            activate_client(link, a, 3, page=dict(page, revision=3))
+            watch(link, win, a, 3)
+            check(link, first, False)
+            third = sample(link, win, 3)
+            assert third["frame"]["privacy"] > second["frame"]["privacy"]
+            secret = dict(page["fields"][0], control={"Text": dict(secret=True, limit=32)})
+            send(link, {"Page": dict(page, revision=4, fields=[secret])})
+            assert "Withdraw" in read(link)["command"]["PrivateSurface"]
+            time.sleep(.45)
+            check(link, third, False)
+            send(link, {"Page": dict(page, revision=5)})
+            check(link, sample(link, win, 3), True)
+
+    gallery = dict(snapshot=1, serial=1, start=0, total=1, items=[dict(
+        id="fixture", title="fixture", time="", thumbnail="", bytes=32, video=False,
+        duration_ms=0, error="", can_trash=True)], note="", busy=False)
+    task = management_task()
+    page = dict(page, id="gallery", fields=[], gallery=gallery)
+    with client(app.with_name("wdeck-home"), {"app": "gallery"}, tmp, task=task, page=page) as (link, win):
+        watch(link, win, task, 1)
+        first = sample(link, win, 1)
+        send(link, {"Navigate": "x"})
+        assert read(link)["command"]["Gallery"]["action"] == {"Freeze": True}
+        assert "Withdraw" in read(link)["command"]["PrivateSurface"]
+        send(link, {"Page": dict(page, revision=2, gallery=dict(gallery, serial=2, frozen=True))})
+        send(link, {"Navigate": "lb"})
+        token = read(link)["command"]["Share"]["Gallery"]["id"]
+        send(link, {"Share": dict(id=token, closed=False, networks=[], selected="",
+                                  address="http://192.0.2.1/fixture/", hotspot=None,
+                                  note="", free=None, transfers=[])})
+        time.sleep(.45)
+        check(link, first, False)
+        send(link, {"Navigate": "b"})
+        assert read(link)["command"] == {"Share": {"Close": {"id": token}}}
+        send(link, {"Navigate": "b"})
+        assert read(link)["command"]["Gallery"]["action"] == {"Freeze": False}
+        send(link, {"Page": dict(page, revision=3, gallery=dict(gallery, serial=3))})
+        check(link, sample(link, win, 1), True)
+
+    with client(app.with_name("wdeck-files"), "files", tmp) as (link, win):
+        listing = read(link)["command"]["Browse"]
+        entry = dict(path="/local", name="Local", directory=True, size=None, detail="", icon="")
+        browse_reply(link, listing, [entry])
+        browse_applied(link)
+        watch(link, win, "files", 1)
+        public = sample(link, win, 1)
+        send(link, {"Navigate": "down"})
+        send(link, {"Navigate": "a"})
+        token = read(link)["command"]["PrivateSurface"]["Begin"]
+        assert "Withdraw" in read(link)["command"]["PrivateSurface"]
+        check(link, public, False)
+        send(link, {"PreviewShielded": token})
+        assert read(link)["command"]["Share"]["Files"]["id"] == token
+        send(link, {"Share": dict(id=token, closed=False, networks=[], selected="",
+                                  address="", hotspot=None, note="", free=None, transfers=[])})
+        send(link, {"Navigate": "b"})
+        assert read(link)["command"] == {"Share": {"Close": {"id": token}}}
+        assert read(link)["command"] == {"PrivateSurface": {"End": token}}
+        check(link, sample(link, win, 1), True)
+    print("Built-in preview public draws, same-window task reuse and private page revocation passed")
+
+
 def exercise_preview(app, tmp):
     """Use a real redirected X11 window and emulate only the Gamescope base property."""
     import ctypes as c
@@ -2837,6 +2925,15 @@ def exercise_preview(app, tmp):
             send(link, {"CapturePreview": dict(id=card["id"], source=source)})
             send(link, {"Ping": 242})
             assert read(link)["command"] == {"Pong": 242}
+            if "builtin" in source:
+                proof = dict(window=window, frame=source["builtin"])
+                assert read(link)["command"] == {"PrivateSurface": {"Frozen": proof}}
+                # The live drawable changes before readback. Only the sealed
+                # blue copy may appear in the switcher, never this red frame.
+                x.bind("SetWindowBackground", c.c_int, c.c_void_p, xid, xid)(x.display, window, 0xff0000)
+                x.bind("ClearWindow", c.c_int, c.c_void_p, xid)(x.display, window)
+                x.bind("Sync", c.c_int, c.c_void_p, c.c_int)(x.display, 0)
+                send(link, {"ReadPreview": proof})
             time.sleep(.35)
             # There is no capturable base left by the time the overlay opens.
             x.change(x.root, prop, "CARDINAL", 32, (xid * 1)(0), 1)
@@ -2922,7 +3019,7 @@ def exercise_preview(app, tmp):
         # A private editor cannot open until the last Files capture has been retired.
         x.change(x.root, prop, "CARDINAL", 32, (xid * 1)(window), 1)
         x.bind("Sync", c.c_int, c.c_void_p, c.c_int)(x.display, 0)
-        source = dict(source, files=dict(client=8, generation=3, content=1, privacy=0))
+        source = dict(source, builtin=dict(client=8, generation=3, content=1, privacy=1))
         card = dict(card, id="files", preview=source)
         with client(app, "switcher", tmp, standby=True, before_show=capture_hidden) as (link, _):
             switcher_motion(link, 1, "hold_task", "files", token=327)
@@ -2936,6 +3033,7 @@ def exercise_preview(app, tmp):
         x.bind("DeleteProperty", c.c_int, c.c_void_p, xid, xid)(x.display, x.root, x.atom(prop))
         x.bind("CloseDisplay", c.c_int, c.c_void_p)(x.display)
     print("XComposite preview, rounded corners, pause retention and private surface revocation passed")
+    exercise_builtin_preview(app, tmp)
 
 
 @contextmanager

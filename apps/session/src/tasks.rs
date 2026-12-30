@@ -52,7 +52,7 @@ fn task_preview(w: &WindowInfo, blurred: bool, local_game: bool) -> Option<Windo
         return None;
     }
     Some(WindowPreview {
-        files: None,
+        builtin: None,
         window: w.window,
         pid: w.pid,
         start_time: w.start_time?,

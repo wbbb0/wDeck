@@ -34,7 +34,7 @@ impl Value {
                 };
                 let a = adjust(&curve.x, *x, dx, at.map(|p| p.0));
                 let b = adjust(&curve.y, *y, dy, at.map(|p| p.1));
-                if dy == 0 && at.is_none() {
+                if !curve.linked && dy == 0 && at.is_none() {
                     // A horizontal move must preserve even a previously raised local Y.
                     let mut local = curve.clone();
                     local.points[*i] = (*x, *y);

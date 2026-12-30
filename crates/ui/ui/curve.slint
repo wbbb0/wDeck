@@ -30,10 +30,21 @@ export component CurveEditor inherits Rectangle {
     property <length> right:data.right*u;
     property <length> top:data.top*u;
     property <length> bottom:data.bottom*u;
+    if data.linked : Rectangle {
+        x:12*root.u;y:0px;width:104*root.u;height:34*root.u;
+        for name[i] in ["请求","保护后"] : Rectangle {
+            x:i*46*root.u;y:16*root.u;width:12*root.u;height:3*root.u;
+            background:i==0 ? Palette.accent-edge : Palette.warning;
+            Label {x:16*root.u;y:-9*root.u;width:40*root.u;height:20*root.u;
+                text:name;color:Palette.subtle;font-size:12*root.u;}
+        }
+    }
     Label {
-        x:14*root.u;y:0px;width:parent.width - 2*self.x;height:34*root.u;
+        x:(root.data.linked ? 120 : 14)*root.u;y:0px;
+        width:parent.width - self.x - 14*root.u;height:(root.data.linked ? 38 : 34)*root.u;
         text:root.data.status=="" ? root.title : root.data.status;
-        horizontal-alignment:root.data.status=="" ? TextHorizontalAlignment.left : TextHorizontalAlignment.right;
+        horizontal-alignment:root.data.status=="" && !root.data.linked ? TextHorizontalAlignment.left : TextHorizontalAlignment.right;
+        font-size:(root.data.linked ? 11.5 : 14)*root.u;wrap:word-wrap;
         font-weight:650;color:root.editing ? Palette.accent-ink : Palette.ink;
     }
     for name[i] in data.x-ticks : Rectangle {
@@ -64,7 +75,8 @@ export component CurveEditor inherits Rectangle {
     if data.floor!="" : Path {
         width:parent.width;height:parent.height;fit:fill;
         viewbox-width:self.width/root.u;viewbox-height:self.height/root.u;
-        commands:root.data.floor;stroke:Palette.warning;stroke-width:2*root.u;opacity:0.72;
+        commands:root.data.floor;stroke:Palette.warning;stroke-width:(root.data.linked ? 3 : 2)*root.u;
+        opacity:root.data.linked ? 1 : 0.72;
     }
     Path {
         width:parent.width;height:parent.height;fit:fill;
@@ -77,6 +89,15 @@ export component CurveEditor inherits Rectangle {
             x:(parent.width - self.width)/2;y:root.data.marker.y*root.u - root.top - self.height/2;
             width:13*root.u;height:self.width;border-radius:self.width/2;
             background:Palette.paper;border-width:2*root.u;border-color:Palette.ink;
+        }
+    }
+    for point in data.points : Rectangle {
+        visible:point.y!=point.anchor-y;
+        x:point.x*root.u - self.width/2;y:min(point.y,point.anchor-y)*root.u;
+        width:1.5*root.u;height:abs(point.anchor-y - point.y)*root.u;background:Palette.accent-edge;
+        Rectangle {
+            x:(parent.width - self.width)/2;y:(point.anchor-y>point.y ? parent.height : 0px) - self.height/2;
+            width:5*root.u;height:self.width;border-radius:self.width/2;background:Palette.accent-edge;
         }
     }
     // The plot background scrolls the sheet. Only the handles capture drags.

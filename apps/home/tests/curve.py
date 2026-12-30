@@ -23,11 +23,13 @@ def page(revision, boost=False):
             dict(row, key="input", label="模拟温度", range_edit={"Preview": labels},
                  control={"Range": dict(min=0, max=17, step=1, value=0)}),
             dict(row, key="stop", label="低温停转", control={"Toggle": True}),
-            dict(row, key="gap", label="滞回区间 (°C)", range_edit="Band",
+            dict(row, key="gap", label="滞回区间", range_edit="Band", range_format="Celsius",
                  control={"Range": dict(min=0, max=5, step=1, value=4)}),
             dict(row, key="boost", label="起转增压", control={"Toggle": boost}),
-            dict(row, key="strength", label="增压强度 (%)", disabled=not boost, range_edit="Deferred",
-                 control={"Range": dict(min=20, max=100, step=5, value=50)})]
+            dict(row, key="strength", label="增压强度", disabled=not boost, range_edit="Deferred",
+                 range_format="Percent", control={"Range": dict(min=20, max=100, step=5, value=50)}),
+            dict(row, key="duration", label="增压时长", disabled=not boost, range_edit="Deferred",
+                 range_format="Seconds", control={"Range": dict(min=200, max=3000, step=100, value=1000)})]
     for key, title in (("rise", "升速响应"), ("fall", "降速响应")):
         rows.append(dict(row, key=key, label=title,
                          control={"Choice": dict(items=["缓慢", "标准", "快速"], index=1)}))
@@ -185,37 +187,64 @@ def exercise(link, tmp, task):
 
     # The taller parameter column scrolls independently. Skip the unavailable
     # strength, then enable it and return to the selected chart point.
+    send(link, {"Theme": dict(reduced=True)})
     send(link, {"Page": dict(page(7), cursor="boost", cursor_request=44)})
     nav("down", "up")
     if frame.size == (1280, 720):
         for light in (True, False):
             send(link, {"Theme": dict(light=light, reduced=True)})
             disabled = smoke["screenshot"](tmp, "disabled")
-            for x in (820, 940):  # fill and thumb
-                color = disabled.getpixel((x, 510))
+            for x, y in ((820, 457), (940, 457), (820, 540), (902, 540)):
+                color = disabled.getpixel((x, y))
                 assert max(color) == min(color) and 90 < color[0] < 165, color
-            assert disabled.getpixel((820, 345))[1] > 210  # enabled hysteresis
-        xd("mousemove", 940, 510, "click", 1)
-        xd("mousedown", 1, "mousemove", 1080, 510, "mouseup", 1)
+            assert disabled.getpixel((820, 292))[1] > 210  # enabled hysteresis
+        xd("mousemove", 940, 457, "click", 1)
+        xd("mousedown", 1, "mousemove", 1080, 457, "mouseup", 1)
         fence()
     nav("a")
     assert command() == {"Field": dict(key="boost", revision=7, value="true")}
     send(link, {"Page": page(8, boost=True)})
     if frame.size == (1280, 720):
         enabled = smoke["screenshot"](tmp, "enabled")
-        for x in (820, 940):
-            assert enabled.getpixel((x, 510)) == enabled.getpixel((820, 345))
+        for x, y in ((820, 457), (940, 457), (820, 540), (902, 540)):
+            assert enabled.getpixel((x, y)) == enabled.getpixel((820, 292))
     nav("down", "a", "right", "b")
     for phase in ("Update", "End"):
         data = command()["Preview"]
         assert (data["phase"], data["key"], data["value"]) == (phase, "strength", "55"), data
     assert command() == {"Field": dict(key="strength", revision=8, value="55")}
     send(link, {"Page": page(9, boost=True)})
-    nav("down", "down", "left", "a", "up", "a")
+    nav("down", "down", "down", "left", "a", "up", "a")
     assert command()["Preview"]["phase"] == "Update"
     assert command()["Preview"]["phase"] == "End"
     assert command()["Field"]["key"] == "shape"
     fence()
+
+    if frame.size == (1280, 720):
+        # All four requested points sit one degree apart at zero. The
+        # protected output must still be visible above the numbered line.
+        for i, pos in enumerate(((292, 421), (299, 397), (306, 373), (313, 421))):
+            revision = 10 + i
+            draft = page(revision)
+            graph = draft["fields"][0]["control"]["Curve"]
+            graph.update(linked=True, gap=1, minimum=16, limits=[[20, 47]] + [[20, 100]] * 3,
+                         points=[[42 + n, 0] for n in range(4)])
+            send(link, {"Page": draft})
+            send(link, {"Theme": dict(light=bool(i % 2), reduced=True)})
+            fence()
+            xd("mousemove", *pos, "click", 1)
+            image = smoke["screenshot"](tmp, f"dense-{i}")
+            r, g, _ = image.getpixel((455, 398))
+            assert r > g  # protected output
+            r, g, _ = image.getpixel((455, 421))
+            assert g > r  # request
+            nav("a", "right", "a")
+            value = f"{i},{43 + i},0"
+            for phase in ("Update", "End"):
+                data = command()["Preview"]
+                assert (data["phase"], data["value"]) == (phase, value), data
+            assert command() == {"Field": dict(key="shape", revision=revision, value=value)}
+            fence()
 
 
 if __name__ == "__main__":

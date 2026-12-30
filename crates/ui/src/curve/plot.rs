@@ -23,19 +23,51 @@ impl Plot {
         let fraction = |a: &CurveAxis, v: f64| {
             ((v - f64::from(a.min)) / f64::from(a.max - a.min)).clamp(0., 1.) as f32
         };
+        let y = self.bottom - fraction(&c.y, y.into()) * (self.bottom - self.top);
         PlotPoint {
             x: self.left + fraction(&c.x, x.into()) * (self.right - self.left),
-            y: self.bottom - fraction(&c.y, y.into()) * (self.bottom - self.top),
+            y,
+            anchor_y: y,
             ..Default::default()
         }
     }
+    fn handles(self, c: &Curve, points: &[(i32, i32)], selected: usize) -> Vec<PlotPoint> {
+        let mut projected: Vec<_> = points.iter().map(|&(a, b)| self.point(c, a, b)).collect();
+        // Keep exact X coordinates. Stagger only colliding numbers, with a
+        // stem to the true point. Selection must not move a touch target.
+        for i in 1..projected.len() {
+            let p = &projected[i];
+            let y = (0..=i)
+                .flat_map(|n| [p.anchor_y - n as f32 * 18., p.anchor_y + n as f32 * 18.])
+                .find(|&y| {
+                    (self.top..=self.bottom).contains(&y)
+                        && projected[..i]
+                            .iter()
+                            .all(|q| (p.x - q.x).hypot(y - q.y) >= 14.)
+                });
+            if let Some(y) = y {
+                projected[i].y = y;
+            }
+        }
+        for i in 0..projected.len() {
+            let p = &projected[i];
+            let mut diameter: f32 = if i == selected { 28. } else { 21. };
+            for (j, q) in projected.iter().enumerate() {
+                if i != j {
+                    diameter = diameter.min((p.x - q.x).hypot(p.y - q.y) - 2.);
+                }
+            }
+            projected[i].diameter = diameter.max(12.);
+        }
+        projected
+    }
     pub(super) fn hit(self, c: &Curve, x: f32, y: f32, selected: usize) -> Option<usize> {
-        c.points
+        self.handles(c, &c.points, selected)
             .iter()
             .enumerate()
-            .filter_map(|(i, &(a, b))| {
-                let p = self.point(c, a, b);
-                let (dx, dy) = ((p.x - x).abs(), (p.y - y).abs());
+            .filter_map(|(i, p)| {
+                let dx = (p.x - x).abs();
+                let dy = (p.y - y).abs().min((p.anchor_y - y).abs());
                 (dx.max(dy) <= HANDLE_SIZE / 2.).then_some((i, dx * dx + dy * dy))
             })
             .min_by(|a, b| {
@@ -73,7 +105,18 @@ pub(super) fn envelope(c: &Curve, points: &[(i32, i32)], mut emit: impl FnMut(f6
     let mut previous: Option<(f64, f64, f64)> = None;
     for x in knots {
         let (a, b) = limits(points, x, start);
-        let (f, g) = limits(&c.lower_bound, x, c.y.min);
+        let (mut f, mut g) = limits(&c.lower_bound, x, c.y.min);
+        if c.linked {
+            // The inactive interval ends at the first request. At the
+            // boundary itself a running device must respect its minimum.
+            let minimum = f64::from(c.minimum);
+            if !c.baseline || x > points[0].0 {
+                f = f.max(minimum);
+            }
+            if !c.baseline || x >= points[0].0 {
+                g = g.max(minimum);
+            }
+        }
         let x = f64::from(x);
         if let Some((old, u, v)) = previous {
             if (u - v) * (a - f) < 0. {
@@ -97,27 +140,49 @@ fn ticks(axis: &CurveAxis, n: i32) -> impl Iterator<Item = String> + '_ {
     })
 }
 
+fn curve(page: &Page) -> Option<(usize, &Curve)> {
+    page.fields
+        .iter()
+        .enumerate()
+        .find_map(|(i, f)| match &f.control {
+            Control::Curve(c) => Some((i, c.as_ref())),
+            _ => None,
+        })
+}
+
 impl Editor {
     pub(crate) fn feedback(&self, page: &Page, view: &mut CurveView) {
         view.status = self.state.text.as_str().into();
         view.marked = self.state.marker.is_some();
         if let Some((x, y)) = self.state.marker {
-            if let Some(c) = page.fields.iter().find_map(|f| match &f.control {
-                Control::Curve(c) => Some(c),
-                _ => None,
-            }) {
+            if let Some((_, c)) = curve(page) {
                 view.marker = self.plot.point(c, x, y);
             }
         }
     }
+    pub(crate) fn update_band(&self, page: &Page, view: &mut CurveView) {
+        use slint::Model;
+        view.band = 0.;
+        let Some((_, c)) = curve(page).filter(|(_, c)| c.baseline) else {
+            return;
+        };
+        let Some(first) = view.points.row_data(0) else {
+            return;
+        };
+        let width = page
+            .fields
+            .iter()
+            .enumerate()
+            .find_map(|(i, f)| match f.range_edit {
+                Some(RangeEdit::Band) => self.range(i, f),
+                _ => None,
+            })
+            .unwrap_or(c.band);
+        view.band = ((view.right - view.left) * width as f32 / (c.x.max - c.x.min) as f32)
+            .clamp(0., (view.right - first.x).max(0.));
+    }
     pub(crate) fn render(&mut self, page: &Page, m: Metrics, old: CurveView) -> CurveView {
-        let Some((index, c)) = page.fields.iter().enumerate().find_map(|(i, f)| {
-            if let Control::Curve(c) = &f.control {
-                Some((i, c))
-            } else {
-                None
-            }
-        }) else {
+        let Some((index, c)) = curve(page) else {
             return CurveView::default();
         };
         let width = m.column(index).1;
@@ -128,27 +193,12 @@ impl Editor {
             bottom: m.curve_height - 92.,
         };
         self.plot = plot;
-        let mut points = c.points.clone();
-        if let Some(Value::Point(i, x, y)) = self.value(index) {
-            points[i] = (x, y);
-        }
-        let (x, y) = points[self.point];
-        let band = if c.baseline {
-            page.fields
-                .iter()
-                .enumerate()
-                .find_map(|(i, f)| {
-                    if matches!(f.range_edit, Some(RangeEdit::Band)) {
-                        self.range(i, f)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(c.band)
-                .clamp(0, c.x.max - points[0].0)
-        } else {
-            0
+        let projected = match self.value(index) {
+            Some(Value::Point(i, x, y)) => c.projected(i, x, y),
+            _ => None,
         };
+        let points = projected.as_deref().unwrap_or(&c.points);
+        let (x, y) = points[self.point];
         let mut path = String::new();
         let mut floor = String::new();
         let add = |dst: &mut String, x: f64, y: f64| {
@@ -156,27 +206,32 @@ impl Editor {
             let p = plot.point(c, x, y);
             let _ = write!(dst, "{op}{:.2} {:.2}", p.x, p.y);
         };
-        envelope(c, &points, |x, y| add(&mut path, x, y));
-        for &(a, b) in &c.lower_bound {
-            add(&mut floor, a.into(), b.into());
-        }
-        let mut projected: Vec<_> = points.iter().map(|&(a, b)| plot.point(c, a, b)).collect();
-        // Only the numbered discs shrink at close spacing. Their centres
-        // and full hit areas stay fixed, including during a captured drag.
-        for i in 0..projected.len() {
-            let p = &projected[i];
-            let mut diameter: f32 = if i == self.point { 28. } else { 21. };
-            for (j, q) in projected.iter().enumerate() {
-                if i != j {
-                    diameter = diameter.min((p.x - q.x).hypot(p.y - q.y) - 2.);
-                }
+        if c.linked {
+            let start = if c.baseline { c.y.min } else { points[0].1 };
+            add(&mut path, c.x.min.into(), start.into());
+            if c.baseline {
+                add(&mut path, points[0].0.into(), start.into());
             }
-            projected[i].diameter = diameter.max(12.);
+            for &(a, b) in points {
+                add(&mut path, a.into(), b.into());
+            }
+            add(&mut path, c.x.max.into(), points.last().unwrap().1.into());
+            envelope(c, points, |x, y| add(&mut floor, x, y));
+        } else {
+            envelope(c, points, |x, y| add(&mut path, x, y));
+            for &(a, b) in &c.lower_bound {
+                add(&mut floor, a.into(), b.into());
+            }
         }
         let mut handles = old.points;
-        sync_rows(handles.clone(), projected, |updated| handles = updated);
+        sync_rows(
+            handles.clone(),
+            plot.handles(c, points, self.point),
+            |updated| handles = updated,
+        );
         let mut view = CurveView {
             points: handles,
+            linked: c.linked,
             handle_size: HANDLE_SIZE,
             path: path.into(),
             floor: floor.into(),
@@ -184,7 +239,6 @@ impl Editor {
             right: plot.right,
             top: plot.top,
             bottom: plot.bottom,
-            band: (plot.right - plot.left) * band as f32 / (c.x.max - c.x.min) as f32,
             baseline: c.baseline,
             x_ticks: strings(ticks(&c.x, if width > 400. { 4 } else { 2 })),
             y_ticks: strings(ticks(&c.y, 4)),
@@ -193,6 +247,7 @@ impl Editor {
             values: strings([format!("{x}{}", c.x.unit), format!("{y}{}", c.y.unit)]),
             ..Default::default()
         };
+        self.update_band(page, &mut view);
         self.feedback(page, &mut view);
         view
     }

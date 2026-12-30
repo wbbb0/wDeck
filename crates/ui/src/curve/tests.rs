@@ -230,6 +230,132 @@ fn dense_handles_select_by_distance_and_taps_only_change_the_active_point() {
 }
 
 #[test]
+fn linked_drag_replays_from_the_grant_and_publishes_only_the_selected_target() {
+    let mut pg = page(0, 1);
+    let Control::Curve(c) = &mut pg.fields[2].control else {
+        unreachable!()
+    };
+    c.linked = true;
+    c.baseline = false;
+    c.band = 0;
+    c.gap = 1;
+    let mut p = Panel::new(pg);
+    let mut editor = p.editor.take().unwrap();
+    let mut m = Metrics::new(&p.page, 960., false, true);
+    m.measure_primary(&p.page, 366.);
+    let initial = editor.render(&p.page, m, Default::default());
+    let handle = initial.points.row_data(1).unwrap();
+    let mut out = Vec::new();
+    let action = |op: &str, x, y| Action::Gesture(format!("tune:{op}:shape"), x, y);
+    let start = action("down", handle.x, handle.y);
+    for samples in [1, 100] {
+        editor.input(&mut p, 1, &start, &mut out);
+        for i in 1..=samples {
+            let delta = 900. * i as f32 / samples as f32;
+            editor.input(
+                &mut p,
+                1,
+                &action("move", handle.x + delta, handle.y - delta),
+                &mut out,
+            );
+        }
+        let view = editor.render(&p.page, m, Default::default());
+        assert_eq!(editor.value(0), Some(Value::Point(1, 98, 100)));
+        editor.update(&p.page, Instant::now(), &mut out);
+        let Command::Preview { value, .. } = out.last().unwrap() else {
+            unreachable!()
+        };
+        let Control::Curve(c) = &p.page.fields[0].control else {
+            unreachable!()
+        };
+        let points = c.edited(value).unwrap();
+        assert_eq!(points, [(10, 15), (98, 100), (99, 100), (100, 100)]);
+        for ((x, y), handle) in points.into_iter().zip(view.points.iter()) {
+            let center = editor.plot.point(c, x, y);
+            assert_eq!((handle.x, handle.anchor_y), (center.x, center.y));
+        }
+        editor.input(&mut p, 1, &action("move", handle.x, handle.y), &mut out);
+        let restored = editor.render(&p.page, m, Default::default());
+        assert_eq!(restored.path, initial.path);
+        assert_eq!(restored.floor, initial.floor);
+        editor.input(&mut p, 1, &action("up", handle.x, handle.y), &mut out);
+        assert!(!out.iter().any(|cmd| matches!(cmd, Command::Field { .. })));
+        out.clear();
+    }
+    editor.input(&mut p, 1, &start, &mut out);
+    editor.input(&mut p, 1, &action("up", -500., 900.), &mut out);
+    assert!(
+        matches!(&out[..], [Command::Preview { phase: PreviewPhase::End, value, .. },
+        Command::Field { key, value: sent, .. }] if key=="shape" && value=="1,1,0" && sent==value)
+    );
+}
+
+#[test]
+fn linked_dense_handles_remain_distinct_and_fine_tuning_pushes_neighbors() {
+    for y in [0, 50, 100] {
+        let mut pg = page(0, 1);
+        let Control::Curve(c) = &mut pg.fields[2].control else {
+            unreachable!()
+        };
+        c.linked = true;
+        c.gap = 1;
+        c.x.min = 20;
+        c.limits.fill((20, 100));
+        c.points = (20..=23).map(|x| (x, y)).collect();
+        let mut p = Panel::new(pg);
+        let mut m = Metrics::new(&p.page, 960., false, true);
+        m.measure_primary(&p.page, 366.);
+        let mut out = Vec::new();
+        let editor = p.editor.as_mut().unwrap();
+        let view = editor.render(&p.page, m, Default::default());
+        let Control::Curve(c) = &p.page.fields[0].control else {
+            unreachable!()
+        };
+        for (i, pos) in view.points.iter().enumerate() {
+            assert!((view.top..=view.bottom).contains(&pos.y));
+            assert_eq!(editor.plot.hit(c, pos.x, pos.y, 0), Some(i));
+            assert_eq!(editor.plot.hit(c, pos.x, pos.anchor_y, 0), Some(i));
+            for prev in view.points.iter().take(i) {
+                assert!(
+                    (pos.x - prev.x).hypot(pos.y - prev.y) >= (pos.diameter + prev.diameter) / 2.
+                );
+            }
+        }
+        for n in [Nav::Down, Nav::A, Nav::Right, Nav::A] {
+            nav(&mut p, n, &mut out);
+        }
+        let Command::Field { value, .. } = out.last().unwrap() else {
+            unreachable!()
+        };
+        let Control::Curve(c) = &p.page.fields[0].control else {
+            unreachable!()
+        };
+        assert_eq!(
+            c.edited(value).unwrap(),
+            [(21, y), (22, y), (23, y), (24, y)]
+        );
+    }
+}
+
+#[test]
+fn protection_lifts_zero_requests_after_start_and_covers_the_high_end() {
+    let pg = page(0, 1);
+    let Control::Curve(mut c) = pg.field("shape").unwrap().control.clone() else {
+        unreachable!()
+    };
+    c.linked = true;
+    c.points = vec![(30, 0), (33, 0), (36, 0), (39, 0)];
+    let mut path = Vec::new();
+    plot::envelope(&c, &c.points, |x, y| path.push((x, y)));
+    assert!(path.windows(2).any(|w| w == [(30., 0.), (30., 5.)]));
+    assert_eq!(path.last(), Some(&(100., 85.)));
+    c.baseline = false;
+    path.clear();
+    plot::envelope(&c, &c.points, |x, y| path.push((x, y)));
+    assert!(path.iter().all(|&(_, y)| y >= 5.));
+}
+
+#[test]
 fn hit_test_shares_graph_coordinates_and_cancel_revokes_the_preview() {
     let mut p = Panel::new(page(0, 1));
     let mut editor = p.editor.take().unwrap();

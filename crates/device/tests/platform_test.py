@@ -496,7 +496,7 @@ class PlatformTests(unittest.TestCase):
               patch.object(platform, "all_properties", side_effect=lambda _, path, _name, **kwargs: wireless[path]),
               patch.object(platform, "wifi_points", return_value=[]),
               patch.object(platform, "pending_wifi_devices", return_value=set()),
-              patch.object(platform, "wifi_profile_page", return_value=({}, None, False)),
+              patch.object(platform, "wifi_profile_page", return_value=({}, None, False, None)),
               patch.object(platform, "boottime_ms", return_value=now)):
             self.assertIs(platform.wifi_snapshot()["scan_due"], True)
             for timestamp, expected in [(now - 29_999, False), (now - 30_000, True),
@@ -822,7 +822,8 @@ class PlatformTests(unittest.TestCase):
             network.ap_auth = (1, 0, 0x100)
             info, props = network.profiles[PROFILE]
             info[platform.WIFI_SECURITY] = {"key-mgmt": "wpa-psk", "psk-flags": platform.dbus.UInt32(0)}
-            info["ipv4"] = {"method": "auto", "ignore-auto-dns": True}
+            info["ipv4"] = {"method": "manual", "ignore-auto-dns": True}
+            info["ipv6"] = {"method": "disabled"}
             info["connection"]["autoconnect"] = False
             request = self.connect_request(stored=True, replace_secret=True, secret=PERSONAL_SECRET)
             self.assertEqual(call_device(self, request), {"ok": {"status": "saved"}})
@@ -833,6 +834,8 @@ class PlatformTests(unittest.TestCase):
             self.assertEqual(settings["connection"]["uuid"], SAVED_UUID)
             self.assertEqual(settings["connection"]["autoconnect"], False)
             self.assertEqual(settings["ipv4"], info["ipv4"])
+            for family in ("ipv4", "ipv6"):
+                self.assertEqual(network.last_trial[0][family], info[family])
             self.assertEqual(settings[platform.WIFI_SECURITY]["psk"], PERSONAL_SECRET)
             trial = next(path for path in network.profiles if path != PROFILE)
             self.assertEqual(platform.profile_kind(network.profiles[trial][1]), "temporary")
@@ -981,6 +984,35 @@ class PlatformTests(unittest.TestCase):
             network.remove_from_connection()
             login.remove_from_connection()
 
+    def test_forget_checks_write_window_at_deletion(self):
+        with (patch.object(platform, "nm_owner", return_value=":1.3"),
+              patch.object(platform, "bus_id", return_value="bus"),
+              patch.object(platform, "check_profile", return_value=({"path": PROFILE}, {"info": {"connection": {}}})),
+              patch.object(platform, "nm_write_authorized", return_value=10),
+              patch.object(platform, "boottime_ms", return_value=11),
+              patch.object(platform, "interface") as target):
+            with self.assertRaisesRegex(platform.DeviceError, "timeout"):
+                platform.wifi_forget({"profile": {}, "was_active": True}, "25")
+            target.assert_not_called()
+
+    def test_forget_refuses_newly_active_profile_on_another_adapter(self):
+        network, login = NetworkFixture(), LoginFixture()
+        try:
+            profile = call_device(self, {"op": "wifi"})["ok"]["profiles"][0]
+            target = {k: profile[k] for k in PROFILE_TARGET}
+            path = platform.NM_ROOT + "/ActiveConnection/99"
+            network.add_to_connection(platform.BUS, path)
+            network.extra_active[path] = {
+                "Devices": platform.dbus.Array(["/test/wifi2"], signature="o"),
+                "Type": "802-11-wireless", "State": 1, "Uuid": SAVED_UUID,
+                "Connection": platform.dbus.ObjectPath(PROFILE)}
+            forget = {"op": "wifi.forget", "session": "25", "profile": target, "was_active": False}
+            self.assertEqual(call_device(self, forget), {"error": "changed"})
+            self.assertIn(PROFILE, network.profiles)
+        finally:
+            network.remove_from_connection()
+            login.remove_from_connection()
+
     def test_forget_distinguishes_denied_visibility_from_certain_deletion(self):
         network, login = NetworkFixture(), LoginFixture()
         try:
@@ -1002,6 +1034,26 @@ class PlatformTests(unittest.TestCase):
         finally:
             network.remove_from_connection()
             login.remove_from_connection()
+
+    def test_profile_navigation_targets_the_saved_uuid_across_batches(self):
+        network = NetworkFixture()
+        try:
+            for i in range(2, 72):
+                network.add_profile(platform.NM_SETTINGS_PATH + f"/{i}", f"00000000-0000-4000-8000-{i:012x}")
+            first = call_device(self, {"op": "wifi"})["ok"]
+            self.assertFalse(first["profile_current"])
+            second = call_device(self, {"op": "wifi", "profile_cursor": first["profile_next"]})["ok"]
+            uuid = second["profiles"][-1]["id"]
+            direct = call_device(self, {"op": "wifi", "profile_uuid": uuid})["ok"]
+            self.assertEqual(direct["profile_current"], first["profile_next"])
+            self.assertEqual(second["profiles"], direct["profiles"])
+            missing = call_device(self, {"op": "wifi", "profile_uuid": "00000000-0000-4000-8000-000000000fff"})["ok"]
+            self.assertFalse(missing["profile_current"])
+            self.assertEqual(first["profiles"], missing["profiles"])
+            self.assertEqual(call_device(self, {"op": "wifi", "profile_uuid": uuid,
+                                                "profile_cursor": first["profile_next"]}), {"error": "invalid"})
+        finally:
+            network.remove_from_connection()
 
     def test_network_facts_keep_nonprimary_temporary_identity_and_prioritize_active_profiles(self):
         network, login = NetworkFixture(), LoginFixture()

@@ -1669,7 +1669,9 @@ impl Core {
                             page.cursor_request = ticket;
                         } else if page.id == "device.network" {
                             page.error = "网络已变化，请重新选择".into();
-                        } else if key.starts_with("device.wifi.proxy.") {
+                        } else if key.starts_with("device.wifi.proxy.")
+                            || key.starts_with("device.wifi.update.")
+                        {
                             self.inform("网络已变化，请重新选择");
                             self.pages.pending_settings.as_mut().unwrap().cursor = None;
                             if self.pages.scope(r).cloned().is_some_and(|scope| {

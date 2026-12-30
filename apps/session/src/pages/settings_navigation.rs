@@ -19,9 +19,9 @@ impl Pending {
         let row = self.cursor.as_deref()?;
         let id = row.strip_prefix("device.wifi.profile.").or_else(|| {
             row.strip_prefix("device.wifi.network.")?;
-            self.menu_cursor
-                .as_deref()?
-                .strip_prefix("device.wifi.proxy.")
+            let key = self.menu_cursor.as_deref()?;
+            key.strip_prefix("device.wifi.proxy.")
+                .or_else(|| key.strip_prefix("device.wifi.update."))
         })?;
         id.parse().ok()
     }
@@ -425,6 +425,8 @@ mod tests {
         p.cursor = Some("device.wifi.network.card:group".into());
         assert!(p.profile_uuid().is_none());
         p.menu_cursor = Some(format!("device.wifi.proxy.{id}"));
+        assert_eq!(p.profile_uuid().unwrap().to_string(), id);
+        p.menu_cursor = Some(format!("device.wifi.update.{id}"));
         assert_eq!(p.profile_uuid().unwrap().to_string(), id);
         p.cursor = Some("device.bt.device.pad".into());
         assert!(p.profile_uuid().is_none());

@@ -826,11 +826,13 @@ def wifi_scan_due(last_scan, now):
     return last_scan < 0 or now - last_scan >= WIFI_SCAN_MAX_AGE_MS
 
 
-def wifi_profile_page(owner, bus, devices, quick, cursor, *, end):
+def wifi_profile_page(owner, bus, devices, quick, cursor, *, end, profile_uuid=None):
+    if profile_uuid is not None and (quick or cursor is not None):
+        fail("invalid")
     active_paths = [active.get("Connection") for _, _, active, _ in devices if active.get("Connection")]
     active = {path: profile_record(path, owner, end=end) for path in dict.fromkeys(active_paths)}
     if quick:
-        return active, None, False
+        return active, None, False, None
     listed = interface(owner, NM_SETTINGS_PATH, NM_SETTINGS).ListConnections(timeout=dbus_timeout(end))
     if len(listed) > MAX_PROFILE_PATHS:
         fail("unavailable")
@@ -848,13 +850,18 @@ def wifi_profile_page(owner, bus, devices, quick, cursor, *, end):
         offset = int(position)
         if key != generation or offset >= len(paths):
             fail("changed")
+    elif profile_uuid is not None:
+        path = profile_path(profile_uuid, owner, end=end)
+        if path in paths:
+            offset = paths.index(path) // WIFI_PROFILE_PAGE * WIFI_PROFILE_PAGE
     next_offset = min(offset + WIFI_PROFILE_PAGE, len(paths))
     records = active | {path: profile_record(path, owner, end=end) for path in paths[offset:next_offset]}
     cursor = f"{generation}:{next_offset}" if next_offset < len(paths) else None
-    return records, cursor, any(path not in records for path in preferred)
+    current = f"{generation}:{offset}" if offset else None
+    return records, cursor, any(path not in records for path in preferred), current
 
 
-def wifi_snapshot(quick=False, cursor=None):
+def wifi_snapshot(quick=False, cursor=None, profile_uuid=None):
     end = time.monotonic() + 7
     owner, bus = nm_owner(end), bus_id(end)
     enabled, hardware = wifi_radio(owner, end=end)
@@ -867,7 +874,8 @@ def wifi_snapshot(quick=False, cursor=None):
     if devices and not quick:
         activating.update(pending_wifi_devices(owner, {settings.get("ActiveConnection")
                                                        for _, settings, _, _ in devices}, end=end))
-    records, next_cursor, incomplete = wifi_profile_page(owner, bus, devices, quick, cursor, end=end)
+    records, next_cursor, incomplete, current_cursor = wifi_profile_page(
+        owner, bus, devices, quick, cursor, end=end, profile_uuid=profile_uuid)
     active_by_device = {device: active for device, _, active, _ in devices}
     for point in points:
         point["activating"] = point["device"] in activating
@@ -901,6 +909,7 @@ def wifi_snapshot(quick=False, cursor=None):
                      for profile in profiles],
         "wired_profiles": wired,
         "profile_next": next_cursor,
+        "profile_current": current_cursor,
     }
 
 
@@ -1043,6 +1052,11 @@ def trial_settings(point, trial_uuid, secret, old):
                                       signature="sv"),
         "802-11-wireless": dbus.Dictionary(wifi, signature="sv"),
     }
+    if old is not None:
+        # The trial must also work on networks that do not offer DHCP.
+        for family in ("ipv4", "ipv6"):
+            if family in old["info"]:
+                connection[family] = old["info"][family]
     if security in WIFI_PERSONAL:
         fields["psk"] = checked_psk(security, secret)
         fields["psk-flags"] = dbus.UInt32(2)
@@ -1379,8 +1393,19 @@ def wifi_forget(request, session):
     profile, record = check_profile(target, owner, bus, end=end)
     if point is not None and not matches_profile(point, profile):
         fail("changed")
-    nm_write_authorized(owner, bus, session, "network-control", modification_permission(record["info"]),
-                        end=end, cancelled=lambda: input_closed(sys.stdin.fileno()))
+    if request.get("was_active") is not True:
+        # A different adapter may have started using this profile since the prompt.
+        paths = prop(owner, NM_ROOT, NM, "ActiveConnections", timeout=dbus_timeout(end))
+        if len(paths) > 256:
+            fail("unavailable")
+        for path in paths:
+            active = wifi_active({"ActiveConnection": path}, owner, end=end)
+            if active.get("Connection") == profile["path"] or active.get("Uuid") == profile["id"]:
+                fail("changed")
+    check_profile(target, owner, bus, end=end)
+    expiry = nm_write_authorized(owner, bus, session, "network-control", modification_permission(record["info"]),
+                                 end=end, cancelled=lambda: input_closed(sys.stdin.fileno()))
+    check_write_deadline(expiry)
     try:
         interface(owner, profile["path"], NM_PROFILE).Delete(timeout=dbus_timeout(end))
     except dbus.DBusException as error:
@@ -1640,7 +1665,7 @@ def dispatch(request):
     command = request.get("op")
     target = request.get("id", "")
     if command == "wifi":
-        return wifi_snapshot(request.get("quick", False), request.get("profile_cursor"))
+        return wifi_snapshot(request.get("quick", False), request.get("profile_cursor"), request.get("profile_uuid"))
     if command == "network.read":
         return network_read(request.get("uuid"))
     if command == "network.watch":

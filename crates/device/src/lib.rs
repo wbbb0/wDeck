@@ -281,7 +281,7 @@ struct Wifi {
     scan_due: bool,
     profile_next: Option<String>,
     #[serde(default)]
-    later_batch: bool,
+    profile_current: Option<String>,
     #[serde(default)]
     wired_profiles: Vec<Network>,
     points: Vec<AccessPoint>,

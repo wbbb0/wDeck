@@ -6,7 +6,6 @@ use wdeck_device::DeviceError;
 pub(super) const SCAN: &str = "device.wifi.scan";
 pub(super) const CANCEL: &str = "device.wifi.abort";
 const REFRESH: &str = "device.wifi.refresh";
-const FIRST: &str = "device.wifi.first";
 const MAX_OPERATIONS: usize = 4;
 
 fn pending(page: &Page, original: u64, message: &str) -> Page {
@@ -46,11 +45,7 @@ impl Pages {
     fn take_scan(&mut self, role: Role) -> Option<Refresh> {
         let result = self.wifi_scans.get(&role)?.finished?;
         let permit = self.permits.get(&role)?;
-        let key = if permit.wire.field(FIRST).is_some() {
-            FIRST
-        } else {
-            REFRESH
-        };
+        let key = REFRESH;
         if self.device.contains_key(&role)
             || permit.wire.id != "device.network"
             || self.scope(role)? != permit.scope.as_ref()?
@@ -397,10 +392,12 @@ mod tests {
                 .field("device.wifi.password")
                 .is_some());
             cached.revision = 73;
+            cached.push(Field::new("device.wifi.first", "刷新并返回首批网络").action());
             pages.grant(role, view, cached.clone());
             let refresh = pages.take_scan(role).unwrap();
             assert_eq!(refresh.result, Ok(()));
             assert_eq!(refresh.revision, 73);
+            assert_eq!(refresh.key, REFRESH);
             assert_eq!(&refresh.scope, pages.scope(role).unwrap());
             assert!(pages.take_scan(role).is_none());
             pages.scan_status(role, &mut cached);

@@ -239,7 +239,7 @@ impl Device {
             Err(_) => {
                 let mut page =
                     DevicePage::new(Section::Network.page().note("无法读取 NetworkManager"));
-                wifi_refresh(&mut page);
+                wifi_refresh(&mut page, None);
                 page
             }
         }
@@ -259,7 +259,7 @@ impl Device {
 
     fn wifi_snapshot_page(&self, snapshot: Wifi) -> DevicePage {
         let activating = snapshot.activating;
-        let scan_due = snapshot.scan_due && !activating && !snapshot.later_batch;
+        let scan_due = snapshot.scan_due && !activating && snapshot.profile_current.is_none();
         let mut page = wifi_list(snapshot, self.session.is_none());
         page.wifi_scan_due = scan_due;
         if activating {
@@ -314,12 +314,12 @@ fn security(point: &AccessPoint) -> &'static str {
     }
 }
 
-fn wifi_refresh(page: &mut DevicePage) {
+fn wifi_refresh(page: &mut DevicePage, cursor: Option<String>) {
     page.add(
         Field::new("device.wifi.refresh", "刷新连接状态")
             .glyph("update")
             .action(),
-        Action::WifiRefresh,
+        cursor.map_or(Action::WifiRefresh, Action::WifiPage),
     );
 }
 
@@ -340,7 +340,7 @@ mod wifi_tests {
             json!({"op":"wifi","profile_cursor":"cursor"})
         );
         let snapshot = serde_json::from_value(json!({
-            "enabled":true,"hardware":true,"scan_due":true,"later_batch":true,"points":[],
+            "enabled":true,"hardware":true,"scan_due":true,"profile_current":"next","points":[],
             "profiles":[{"id":id,"name":"Studio","ssid":"Studio","path":"/p","binding":"rev"}]
         }))
         .unwrap();
@@ -348,6 +348,7 @@ mod wifi_tests {
         let page = device.wifi_snapshot_page(snapshot);
         assert!(!page.wifi_scan_due);
         assert!(page.page.field("device.wifi.first").is_some());
+        assert!(page.page.field("device.wifi.refresh").is_some());
         assert!(page
             .page
             .field(&format!("device.wifi.profile.{id}"))
@@ -511,15 +512,15 @@ pub(super) fn wifi_list(wifi: Wifi, read_only: bool) -> DevicePage {
         power.detail = "无线硬件已禁用".into();
     }
     list.add(power, backend_action("wifi.power", "", true));
-    if wifi.later_batch {
+    let later = wifi.profile_current.is_some();
+    wifi_refresh(&mut list, wifi.profile_current);
+    if later {
         list.add(
             Field::new("device.wifi.first", "刷新并返回首批网络")
                 .glyph("update")
                 .action(),
             Action::WifiRefresh,
         );
-    } else {
-        wifi_refresh(&mut list);
     }
     let mut shown = HashSet::new();
     if wifi.enabled && wifi.hardware {

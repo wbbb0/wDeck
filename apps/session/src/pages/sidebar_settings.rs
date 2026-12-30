@@ -11,6 +11,7 @@ pub(super) enum SidebarAction {
     Proxy,
     Wired,
     WifiProxy(uuid::Uuid),
+    WifiUpdate(uuid::Uuid),
 }
 
 impl SidebarAction {
@@ -23,6 +24,9 @@ impl SidebarAction {
         }
         if let Some(id) = key.strip_prefix("sidebar.settings.wifi-proxy.") {
             return Some(Self::WifiProxy(id.parse().ok()?));
+        }
+        if let Some(id) = key.strip_prefix("sidebar.settings.wifi-update.") {
+            return Some(Self::WifiUpdate(id.parse().ok()?));
         }
         if key == BOTTOM_TIMEOUT {
             return Some(Self::Open);
@@ -94,7 +98,9 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
     // Build a new action without the editor's value, defaults, submission
     // hints or interaction metadata. Preserve the original availability.
     let mut action = Field::new(key, label).action().note(note);
-    if let Some(id) = field.key.strip_prefix("device.wifi.proxy.") {
+    if let Some(id) = field.key.strip_prefix("device.wifi.update.") {
+        action.key = format!("{SETTINGS_KEY}wifi-update.{id}");
+    } else if let Some(id) = field.key.strip_prefix("device.wifi.proxy.") {
         action.key = format!("{SETTINGS_KEY}wifi-proxy.{id}");
         if !field.detail.is_empty() {
             action.label = format!("代理 · {}", field.detail);
@@ -186,9 +192,20 @@ fn destination(view: &View, action: SidebarAction, owner: Option<String>) -> Opt
                 menu_cursor: Some(format!("device.wifi.proxy.{id}")),
             })
         }
-        (_, SidebarAction::Proxy | SidebarAction::Wired | SidebarAction::WifiProxy(_)) => {
-            return None
+        (View::Device(section), SidebarAction::WifiUpdate(id)) if section == "wifi" => {
+            Destination::Settings(View::SettingsTarget {
+                device: SettingsDevice::Wifi,
+                cursor: None,
+                menu_cursor: Some(format!("device.wifi.update.{id}")),
+            })
         }
+        (
+            _,
+            SidebarAction::Proxy
+            | SidebarAction::Wired
+            | SidebarAction::WifiProxy(_)
+            | SidebarAction::WifiUpdate(_),
+        ) => return None,
         (View::Device(section), _) => Destination::Settings(View::SettingsTarget {
             device: SettingsDevice::from_section(section)?,
             cursor: None,
@@ -406,7 +423,17 @@ mod tests {
         );
         assert_eq!(menu.fields.len(), 3);
         assert!(menu.accepts(menu.revision, "sidebar.settings.open.0", ""));
-        assert!(menu.accepts(menu.revision, "sidebar.settings.open.1", ""));
+        assert!(menu.accepts(menu.revision, "sidebar.settings.wifi-update.uuid", ""));
+        let id = "b36f73fd-a5d3-4166-a580-4bb998aacd63";
+        let entry = SidebarAction::from_key(&format!("sidebar.settings.wifi-update.{id}")).unwrap();
+        assert_eq!(
+            destination(&view, entry, None),
+            Some(Destination::Settings(View::SettingsTarget {
+                device: SettingsDevice::Wifi,
+                cursor: None,
+                menu_cursor: Some(format!("device.wifi.update.{id}")),
+            }))
+        );
         assert!(menu.accepts(menu.revision, "device.wifi.saved.uuid", ""));
         assert!(!menu.accepts(menu.revision, "device.wifi.save", "true"));
         assert!(!menu.accepts(menu.revision, "device.wifi.update.uuid", ""));

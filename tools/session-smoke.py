@@ -124,8 +124,7 @@ def enter_settings():
 
 
 def covered_choice(origin, settings):
-    # The wDeck proxy dropdown has an actual selected item. Its subsequent
-    # assignment checks both selection and revision after all the handoffs.
+    # Keep the migration selection and page revision across all handoffs.
     def panel():
         time.sleep(.35)
         w, h = map(int, run("xdotool", "getdisplaygeometry").split())
@@ -139,7 +138,7 @@ def covered_choice(origin, settings):
 
     def restored(client):
         assert client == settings and clients("主页") == [origin]
-        assert changed() < .002, "covering Settings changed the open proxy dropdown"
+        assert changed() < .002, "covering Settings changed the proxy migration page"
 
     assert not clients("全局侧边栏")
     shell = switch("全局侧边栏", "ctrl+alt+q")
@@ -450,24 +449,37 @@ def preferences():
     switch("主页", "ctrl+alt+h")
     key("Right", "Return")
     origin, settings_host = enter_settings()
-    key("Return", "Down", "Down", "Return")
-    snap("proxy")
-    key("Down", "Return")
+    key("Return", "Down", "Down", "Down", "Return")
+    snap("proxy-migration")
+    original = config.read_bytes()
+    key("Down")
     snap("proxy-choice")
     covered_choice(origin, settings_host)
-    key("Up", "Return")
+    key("Escape")
+    time.sleep(.4)
+    assert config.read_bytes() == original
+    # No saved network exists in this namespace. A legacy direct policy can
+    # migrate without a target, retaining inactive entries in the proxy list.
+    config.write_text(json.dumps(dict(json.loads(original), wdeck_mode="direct")))
+    key("Return")
+    snap("proxy-overview")
+    assert json.loads(config.read_text())["wdeck_mode"] == "direct"
+    key("Down", "Down", "Down", "Return")
+    snap("proxy-wdeck")
     time.sleep(.4)
     settings = json.loads(config.read_text())
-    assert settings["assignments"]["wdeck"] is None and not settings["managed"]
+    assert settings["proxy_schema"] == 3 and not settings["managed"]
+    assert not settings["policy"]["network_bindings"]
+    assert settings["policy"]["enabled"] == ["wdeck"]
     assert settings["profiles"][0]["endpoint"] == "http://test.example:7890"
-    key("Down", "Return", "Down", "Return")
+    key("Down", "Return")
     snap("proxy-takeover")
     time.sleep(.4)
     key("Escape")
     time.sleep(.35)
     assert json.loads(config.read_text()) == settings
     assert list(env_dir.iterdir()) == [legacy]
-    key("Up", "Up", "Return", "Down", "Return")
+    key("Up", "Up", "Up", "Return", "Down", "Return")
     snap("proxy-editor")
     key("Down", "Down", "Return")
     snap("proxy-delete")
@@ -492,7 +504,7 @@ def preferences():
         order = db.execute("SELECT preset FROM wdeck_layout_order ORDER BY position").fetchall()
         assert order[:2] == [("desktop",), ("example-vn",)], order
     stop()
-    print("Proxy migration, assignment menu, delete cancellation and preset ordering passed")
+    print("Proxy migration, follow switches, delete cancellation and preset ordering passed")
 
 def importer_lifetime():
     global p

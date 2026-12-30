@@ -126,7 +126,7 @@ mod tests {
     }
 
     fn publish(tab: &mut Browser, w: &Deck, cache: &mut Cache) -> SheetData {
-        let source = tab.reusable_listing(Role::Files, true).unwrap();
+        let source = tab.reusable_listing(Role::Files).unwrap();
         let data = tab
             .panel
             .render_pane(cache, w, false, true, 0, Pane::Files(source));
@@ -140,14 +140,8 @@ mod tests {
         let w = deck();
         let reference = deck();
         let mut cache = Cache::new();
-        let mut a = Browser {
-            path: "/a".into(),
-            ..Default::default()
-        };
-        let mut b = Browser {
-            path: "/b".into(),
-            ..Default::default()
-        };
+        let mut a = Browser::ordinary("/a".into());
+        let mut b = Browser::ordinary("/b".into());
         load(&mut a, "a", 0);
         load(&mut b, "b", 0);
         let first = publish(&mut a, &w, &mut cache);
@@ -175,8 +169,13 @@ mod tests {
             });
         }
         assert_eq!(built, [start + count, start]);
-        assert!(a.reusable_listing(Role::Import, true).is_none());
-        assert!(a.reusable_listing(Role::Files, false).is_none());
+        assert!(a.reusable_listing(Role::Import).is_none());
+        let mut delegated = Browser {
+            path: "/a".into(),
+            ..Default::default()
+        };
+        load(&mut delegated, "a", 0);
+        assert!(delegated.reusable_listing(Role::Files).is_none());
         load(&mut a, "refreshed", 0);
         let refreshed = publish(&mut a, &w, &mut cache);
         assert_eq!(refreshed.offset, back.offset);
@@ -208,7 +207,7 @@ mod tests {
             reference.set_data(expected);
         }
         a.filter = "paged".into();
-        assert!(a.reusable_listing(Role::Files, true).is_none());
+        assert!(a.reusable_listing(Role::Files).is_none());
         a.filter.clear();
         load(&mut a, "paged", 96);
         let paged = publish(&mut a, &w, &mut cache);

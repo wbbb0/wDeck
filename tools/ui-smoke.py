@@ -1027,7 +1027,86 @@ def exercise_browser_scroll(app, role, tmp):
             assert fresh["path"] == "" and fresh["browser"] not in (live["browser"], other["browser"])
 
 
+def exercise_files_share(app, tmp):
+    with client(app, "files", tmp) as (link, win):
+        listing = read(link)["command"]["Browse"]
+        entry = dict(path="/local", name="目录", directory=True, size=None, detail="", icon="")
+        browse_reply(link, listing, [entry])
+        browse_applied(link)
+
+        def nav(button):
+            send(link, {"Navigate": button})
+
+        def begin():
+            send(link, {"Ping": 42})
+            command = read(link)["command"]
+            assert "PrivateSurface" in command, "Files did not request preview protection"
+            token = command["PrivateSurface"]["Begin"]
+            assert read(link)["command"] == {"Pong": 42}, "shared before protection"
+            return token
+
+        def confirm(token, request):
+            send(link, {"PreviewShielded": token})
+            assert read(link)["command"] == {"Share": {"Files": dict(
+                id=token, browser=request["browser"])}}
+            send(link, {"PreviewShielded": token})
+            browse_applied(link)
+
+        def closed(token):
+            assert read(link)["command"] == {"Share": {"Close": dict(id=token)}}
+            assert read(link)["command"] == {"PrivateSurface": {"End": token}}
+            send(link, {"PreviewShielded": token})
+            browse_applied(link)
+
+        nav("down")
+        nav("a")
+        first = begin()
+        confirm(first, listing)
+        nav("b")
+        closed(first)
+
+        # An asynchronous network row inserted above the focused command
+        # must preserve its identity. Never accept the previous shield.
+        send(link, {"Network": {"Catalog": []}})
+        browse_applied(link)
+        key("Return")
+        second = begin()
+        assert first != second
+        send(link, {"PreviewShielded": first})
+        browse_applied(link)
+        confirm(second, listing)
+        send(link, "OpenFiles")
+        closed(second)
+
+        # The pointer activates the same row even with the focus elsewhere.
+        nav("up")
+        browse_applied(link)
+        xd("mousemove", "--window", win, 340, 348, "click", 1)
+        third = begin()
+        confirm(third, listing)
+        send(link, {"OpenPath": "/local"})
+        assert read(link)["command"] == {"Share": {"Close": dict(id=third)}}
+        assert read(link)["command"] == {"PrivateSurface": {"End": third}}
+        other = read(link)["command"]["Browse"]
+        assert other["browser"] != listing["browser"]
+        browse_reply(link, other, [entry])
+        browse_applied(link)
+        nav("lb")
+        nav("a")
+        fourth = begin()
+        # Withhold protection. The timeout must retire the page and a late
+        # receipt must not open a service, including during the next attempt.
+        closed(fourth)
+        nav("a")
+        retry = begin()
+        confirm(retry, listing)
+        nav("b")
+        closed(retry)
+        print("Files sharing, focus after catalog changes, protection timeout and re-entry passed")
+
+
 def exercise_files(app, out, tmp, brand):
+    exercise_files_share(app, tmp)
     with client(app, "files", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 文件管理"
         link.settimeout(3)

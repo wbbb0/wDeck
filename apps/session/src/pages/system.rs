@@ -572,7 +572,7 @@ impl Core {
                 } else {
                     ""
                 })
-                .range(1, 100, 1, light.max(1) as i32)
+                .range(1, 100, 1, i32::from(light))
                 .range_format(wdeck_protocol::RangeFormat::Percent)
                 .default_value_if(s.main_backlight.as_ref().and_then(|r| r.default_percent()))
                 .unavailable_if(!self.managed, "预览模式只读")

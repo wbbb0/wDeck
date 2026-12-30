@@ -319,6 +319,7 @@ impl Permit {
                     (&mut a.control, &b.control)
                 {
                     *current = *value;
+                    a.value.clone_from(&b.value);
                 }
             }
         }
@@ -2509,7 +2510,19 @@ mod tests {
                 ])
         };
         pages.stacks.insert(Role::Shell, vec![view.clone()]);
-        let initial = pages.grant(Role::Shell, view.clone(), slider(20));
+        let mut off = slider(0);
+        off.fields[0].value = "背光关闭".into();
+        let initial = pages.grant(Role::Shell, view.clone(), off);
+        let leading = pages.grant(Role::Shell, view.clone(), slider(30));
+        assert_eq!(leading.revision, initial.revision);
+        assert_eq!(
+            leading.fields[0].control_generation,
+            initial.fields[0].control_generation
+        );
+        // The release may be in flight before the client sees the first reading.
+        assert!(pages
+            .authorize(Role::Shell, initial.revision, "brightness", "70")
+            .is_some());
         let renewed = pages.grant(Role::Shell, view.clone(), slider(63));
         assert_eq!(renewed.revision, initial.revision);
         assert_eq!(pages.permits[&Role::Shell].wire, renewed);

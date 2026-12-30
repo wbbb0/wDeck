@@ -3542,7 +3542,7 @@ def exercise_deferred_range(app, tmp, role):
             fixture["style"] = "List"
             slider = dict(fixture["fields"][0], key=key, control_generation=64,
                           range_format="Percent" if role == "shell" else None,
-                          value="当前背光关闭" if role == "shell" and revision == 21 else "",
+                          value="当前背光关闭" if role == "shell" and not value else "",
                           label="主屏亮度" if role == "shell" else "移动速度",
                           control={"Range":{"min":1,"max":maximum,"step":1,"value":value}})
             if role == {"app": "layouts"}:
@@ -3561,7 +3561,13 @@ def exercise_deferred_range(app, tmp, role):
             xd("mousemove", "--sync", "--window", win, x, y, *action)
             time.sleep(.07)
 
-        page(21, maximum // 5)
+        if role == "shell":
+            page(20, 0)
+            move(865, row, "click", 1)
+            first = read(link)
+            assert first["command"]["Adjust"]["value"] == "1", first
+            send(link, {"Adjusted":first["seq"]})
+        page(21, 0 if role == "shell" else maximum // 5)
         move(start, row, "mousedown", 1)
         fence()
         def reading():

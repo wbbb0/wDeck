@@ -40,6 +40,8 @@ pub(super) fn range_value(
                 hi
             }
         }
+        // A powered-off backlight reads zero, below its first writable tick.
+        None if value < min => 0,
         None if delta < 0 => (current - 1).max(0) / step * step,
         None => (current / step + 1) * step,
     };
@@ -1069,6 +1071,7 @@ mod tests {
     #[test]
     fn adjustments_align_to_the_declared_scale() {
         for (min, max, step, start, left, right) in [
+            (1, 100, 1, 0, 1, 1),
             (0, 100, 5, 37, 35, 40),
             (0, 100, 5, 1, 0, 5),
             (0, 100, 5, 99, 95, 100),

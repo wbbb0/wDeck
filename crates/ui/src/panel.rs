@@ -1256,7 +1256,7 @@ mod tests {
     fn held_ranges_derive_text_and_fill_from_the_same_tick() {
         use wdeck_protocol::RangeFormat;
         let light = Field::new("level", "")
-            .range(1, 100, 1, 1)
+            .range(1, 100, 1, 0)
             .range_format(RangeFormat::Percent)
             .value("背光关闭");
         assert_eq!(range_sample(&light, None).value, "背光关闭");

@@ -30,6 +30,10 @@ WIFI_ADAPTER = "/test/wifi"
 AP = "/test/ap"
 NEW_AP = "/test/ap2"
 PROFILE = platform.NM_ROOT + "/Settings/1"
+SAVED_UUID = "00000000-0000-4000-8000-000000000001"
+PERSONAL_SECRET = "fixture-password"
+POINT_TARGET = ("id", "network", "bssid", "owner", "bus", "active", "proof")
+PROFILE_TARGET = ("id", "path", "binding", "owner", "bus")
 
 
 class RadioFixture(platform.dbus.service.Object):
@@ -89,6 +93,7 @@ class BluezFixture(RadioFixture):
 
 class LoginFixture(platform.dbus.service.Object):
     SUPPORTS_MULTIPLE_OBJECT_PATHS = True
+    active = True
 
     def __init__(self):
         self.name = platform.dbus.service.BusName(LOGIN, platform.BUS)
@@ -104,7 +109,7 @@ class LoginFixture(platform.dbus.service.Object):
         return {"Id": "25", "User": platform.dbus.Struct((platform.dbus.UInt32(os.geteuid()),
                  platform.dbus.ObjectPath("/test/user"))), "Type": "wayland",
                 "Seat": platform.dbus.Struct(("seat0", platform.dbus.ObjectPath("/test/seat"))),
-                "Active": True, "Remote": False, "LockedHint": False}
+                "Active": self.active, "Remote": False, "LockedHint": False}
 
 
 class NetworkFixture(RadioFixture):
@@ -113,7 +118,7 @@ class NetworkFixture(RadioFixture):
     def __init__(self):
         self.name = platform.dbus.service.BusName(NM, platform.BUS)
         super().__init__(self.name, platform.NM_ROOT)
-        for path in (WIFI_ADAPTER, AP, NEW_AP, PROFILE, platform.NM_ROOT + "/Settings"):
+        for path in (WIFI_ADAPTER, AP, NEW_AP, platform.NM_SETTINGS_PATH):
             self.add_to_connection(platform.BUS, path)
         self.active = "/"
         self.state = 0
@@ -129,10 +134,63 @@ class NetworkFixture(RadioFixture):
         self.scan_delay_ms = 25
         self.discover_on_scan = False
         self.new_ap_visible = False
+        self.profiles = {}
+        self.ap_auth = (0, 0, 0)
+        self.active_profile = "/"
+        self.active_ap = AP
+        self.specific_object = AP
+        self.primary = None
+        self.extra_active = {}
+        self.hidden_profiles = set()
+        self.available = [PROFILE]
+        self.activation_delay = 25
+        self.activation_hook = None
+        self.activation_state = 2
+        self.request_new_secret = False
+        self.denied = {}
+        self.last_trial = None
+        self.writes = []
+        self.update_error = None
+        self.activation_reply_lost = False
+        self.reconnect_failed = False
+        self.delete_error = None
+        self.no_version = False
+        self.add_profile(PROFILE, SAVED_UUID)
+
+    def add_profile(self, path, uuid, *, kind="802-11-wireless", security=None, flags=0,
+                    filename="/etc/NetworkManager/system-connections/fixture.nmconnection"):
+        dbus = platform.dbus
+        info = {"connection": {"id": "Wi-Fi fixture", "type": kind, "uuid": uuid,
+                               "permissions": dbus.Array([], signature="s")}}
+        if kind == "802-11-wireless":
+            info["802-11-wireless"] = {"ssid": dbus.ByteArray(b"Wi-Fi fixture")}
+        if security is not None:
+            info[platform.WIFI_SECURITY] = {"key-mgmt": security, "psk-flags": dbus.UInt32(0)}
+        self.profiles[path] = (info, {"Flags": dbus.UInt32(flags), "Unsaved": bool(flags & 1),
+                                      "Filename": filename, "VersionId": dbus.UInt64(1)})
+        self.add_to_connection(platform.BUS, path)
+
+    def signal(self, path, interface, name, signature, *values):
+        message = platform.dbus.lowlevel.SignalMessage(path, interface, name)
+        message.append(*values, signature=signature)
+        platform.BUS.send_message(message)
+
+    def root_properties(self):
+        paths = ([self.active] if self.state in (1, 2) else []) + list(self.extra_active)
+        primary = self.primary if self.primary is not None else self.active if self.state == 2 else "/"
+        return {"PrimaryConnection": platform.dbus.ObjectPath(primary),
+                "ActiveConnections": platform.dbus.Array(paths, signature="o"),
+                "ActivatingConnection": platform.dbus.ObjectPath(self.active if self.state == 1 else "/"),
+                "WirelessEnabled": self.powered, "WirelessHardwareEnabled": self.hardware}
 
     @platform.dbus.service.method(NM, out_signature="ao")
     def GetDevices(self):
         return [WIFI_ADAPTER]
+
+    @platform.dbus.service.method(NM, out_signature="a{ss}")
+    def GetPermissions(self):
+        return {platform.NM_PERMISSION + key: self.denied.get(key, "yes")
+                for key in ("network-control", "settings.modify.own", "settings.modify.system")}
 
     @platform.dbus.service.method(platform.NM_WIRELESS, in_signature="a{sv}")
     def RequestScan(self, _options):
@@ -153,67 +211,167 @@ class NetworkFixture(RadioFixture):
 
     @platform.dbus.service.method(platform.NM_SETTINGS, out_signature="ao")
     def ListConnections(self):
-        return [PROFILE]
+        return [path for path in self.profiles if path not in self.hidden_profiles]
 
-    @platform.dbus.service.method(platform.NM_SETTINGS + ".Connection", out_signature="a{sa{sv}}")
-    def GetSettings(self):
-        return {"connection": {"id": "Wi-Fi fixture", "type": "802-11-wireless", "uuid": "saved"},
-                "802-11-wireless": {"ssid": platform.dbus.ByteArray(b"Wi-Fi fixture")}}
+    @platform.dbus.service.method(platform.NM_SETTINGS, in_signature="s", out_signature="o")
+    def GetConnectionByUuid(self, uuid):
+        for path, (info, _props) in self.profiles.items():
+            if info["connection"]["uuid"] != uuid:
+                continue
+            if path in self.hidden_profiles:
+                raise platform.dbus.DBusException("fixture invisible", name=platform.NM_SETTINGS + ".PermissionDenied")
+            return path
+        raise platform.dbus.DBusException("fixture missing", name=platform.NM_SETTINGS + ".InvalidConnection")
+
+    @platform.dbus.service.method(platform.NM_PROFILE, out_signature="a{sa{sv}}", path_keyword="path")
+    def GetSettings(self, path=None):
+        return self.get_profile(path)[0]
+
+    def get_profile(self, path):
+        if path in self.hidden_profiles:
+            raise platform.dbus.DBusException("fixture invisible", name=platform.NM_SETTINGS + ".PermissionDenied")
+        if path not in self.profiles:
+            raise platform.dbus.DBusException("fixture missing", name="org.freedesktop.DBus.Error.UnknownObject")
+        return self.profiles[path]
+
+    @platform.dbus.service.method(platform.NM_PROFILE, in_signature="a{sa{sv}}ua{sv}",
+                                  out_signature="a{sv}", path_keyword="path")
+    def Update2(self, info, flags, args, path=None):
+        _, props = self.get_profile(path)
+        self.writes.append(("update", path, dict(info), int(flags), dict(args)))
+        if self.update_error == "version_race":
+            props["VersionId"] = platform.dbus.UInt64(props["VersionId"] + 1)
+        if "version-id" in args and args["version-id"] != props["VersionId"]:
+            raise platform.dbus.DBusException("fixture concurrent edit", name=platform.NM_SETTINGS + ".VersionIdMismatch")
+        if self.update_error == "deny":
+            raise platform.dbus.DBusException("fixture denied", name=platform.NM_SETTINGS + ".PermissionDenied")
+        if self.update_error != "no_reply_before":
+            settings = {k: platform.dbus.Dictionary(v, signature="sv") for k, v in info.items()}
+            settings.get(platform.WIFI_SECURITY, {}).pop("psk", None)
+            if settings["connection"].get("autoconnect", True):
+                settings["connection"].pop("autoconnect", None)
+            if not settings.get(platform.WIFI_SECURITY, {}).get("psk-flags", 0):
+                settings.get(platform.WIFI_SECURITY, {}).pop("psk-flags", None)
+            self.profiles[path] = (settings, props | {
+                "Flags": platform.dbus.UInt32(0), "Unsaved": False, "VersionId": platform.dbus.UInt64(props["VersionId"] + 1),
+                "Filename": "/etc/NetworkManager/system-connections/fixture.nmconnection"})
+        if self.update_error in ("no_reply_before", "no_reply_after"):
+            raise platform.dbus.DBusException("fixture timeout", name="org.freedesktop.DBus.Error.NoReply")
+        return {}
+
+    @platform.dbus.service.method(platform.NM_PROFILE, path_keyword="path")
+    def Delete(self, path=None):
+        self.get_profile(path)
+        self.writes.append(("delete", path))
+        if self.delete_error != "no_reply_before":
+            self.profiles.pop(path)
+        if self.delete_error:
+            raise platform.dbus.DBusException("fixture timeout", name="org.freedesktop.DBus.Error.NoReply")
 
     @platform.dbus.service.method(platform.PROPERTIES, in_signature="s", out_signature="a{sv}", path_keyword="path")
     def GetAll(self, interface, path=None):
+        if interface == NM:
+            return self.root_properties()
+        if interface == platform.NM_PROFILE:
+            props = dict(self.get_profile(path)[1])
+            if self.no_version:
+                props.pop("VersionId")
+            return props
         if interface == NM + ".Device":
             return {"DeviceType": 2, "Managed": self.managed, "State": self.device_state,
+                    "AvailableConnections": platform.dbus.Array(self.available, signature="o"),
                     "Interface": "wifi0", "ActiveConnection": platform.dbus.ObjectPath(
                         self.active if self.device_state >= 40 else "/")}
         if interface == platform.NM_WIRELESS:
             self.wireless_reads += 1
-            return {"ActiveAccessPoint": platform.dbus.ObjectPath(AP if self.state == 2 else "/"),
+            return {"ActiveAccessPoint": platform.dbus.ObjectPath(self.active_ap if self.state == 2 else "/"),
                     "LastScan": platform.dbus.Int64(self.last_scan)}
         if interface == platform.NM_AP:
             ssid = b"Discovered network" if path == NEW_AP else b"Wi-Fi fixture"
             bssid = "00:11:22:33:44:56" if path == NEW_AP else "00:11:22:33:44:55"
+            private, wpa, rsn = self.ap_auth
             return {"Ssid": platform.dbus.ByteArray(ssid), "HwAddress": bssid,
-                    "Flags": 0, "WpaFlags": 0, "RsnFlags": 0, "Mode": 2,
+                    "Flags": private, "WpaFlags": wpa, "RsnFlags": rsn, "Mode": 2,
                     "Strength": 55, "Frequency": 2412}
+        if path in self.extra_active and interface == platform.NM_ACTIVE:
+            return self.extra_active[path]
         if path == self.active and interface == platform.NM_ACTIVE:
+            info = self.get_profile(self.active_profile)[0]
             return {"State": self.state, "Devices": platform.dbus.Array([WIFI_ADAPTER], signature="o"),
-                    "Uuid": "saved" if self.calls[-1] == "saved" else "volatile"}
+                    "Uuid": info["connection"]["uuid"], "Type": info["connection"]["type"],
+                    "Connection": platform.dbus.ObjectPath(self.active_profile),
+                    "SpecificObject": platform.dbus.ObjectPath(self.specific_object)}
         raise platform.dbus.DBusException("fixture object vanished", name="org.freedesktop.DBus.Error.UnknownObject")
 
     @platform.dbus.service.method(platform.PROPERTIES, in_signature="ss", out_signature="v", path_keyword="path")
     def Get(self, interface, key, path=None):
         if interface == NM:
-            if key == "WirelessEnabled":
-                return self.powered
-            if key == "WirelessHardwareEnabled":
-                return self.hardware
-            if key == "ActiveConnections":
-                return platform.dbus.Array([self.active] if self.state in (1, 2) else [], signature="o")
+            return self.root_properties()[key]
         if interface == platform.NM_WIRELESS and key == "LastScan":
             self.scan_reads += 1
             return platform.dbus.Int64(self.last_scan)
         return self.GetAll(interface, path)[key]
 
-    def activate(self, kind):
+    def activate(self, kind, profile):
         self.calls.append(kind)
         self.active = platform.NM_ROOT + f"/ActiveConnection/{len(self.calls)}"
         self.add_to_connection(platform.BUS, self.active)
+        self.active_profile = profile
         self.state = 1
+        self.device_state = 50
+        if self.activation_hook is not None:
+            GLib.idle_add(self.activation_hook)
+
+        def complete():
+            if self.state != 1 or self.active_profile != profile:
+                return GLib.SOURCE_REMOVE
+            if self.request_new_secret:
+                self.signal(WIFI_ADAPTER, platform.NM_DEVICE, "StateChanged", "uuu", 60, 50, 8)
+            self.state = 4 if kind == "saved" and self.reconnect_failed else self.activation_state
+            self.device_state = 100 if self.state == 2 else 120
+            return GLib.SOURCE_REMOVE
+
+        if self.activation_delay is not None:
+            GLib.timeout_add(self.activation_delay, complete)
         return self.active
 
     @platform.dbus.service.method(NM, in_signature="a{sa{sv}}ooa{sv}", out_signature="ooa{sv}")
-    def AddAndActivateConnection2(self, _profile, _device, _point, _options):
-        return PROFILE, self.activate("volatile"), platform.dbus.Dictionary({}, signature="sv")
+    def AddAndActivateConnection2(self, profile, device, point, options):
+        path = platform.NM_SETTINGS_PATH + f"/{len(self.calls) + 9000}"
+        self.last_trial = profile, device, point, options
+        self.add_profile(path, profile["connection"]["uuid"], flags=5, filename="")
+        props = self.profiles[path][1]
+        settings = {k: platform.dbus.Dictionary(v, signature="sv") for k, v in profile.items()}
+        settings.get(platform.WIFI_SECURITY, {}).pop("psk", None)
+        self.profiles[path] = settings, props
+        self.specific_object = point
+        active = self.activate("volatile", path)
+        if self.activation_reply_lost:
+            raise platform.dbus.DBusException("fixture timeout", name="org.freedesktop.DBus.Error.NoReply")
+        return path, active, platform.dbus.Dictionary({}, signature="sv")
 
     @platform.dbus.service.method(NM, in_signature="ooo", out_signature="o")
-    def ActivateConnection(self, _profile, _device, _point):
-        return self.activate("saved")
+    def ActivateConnection(self, profile, _device, _point):
+        self.get_profile(profile)
+        return self.activate("saved", profile)
+
+    @platform.dbus.service.method(NM, in_signature="o")
+    def DeactivateConnection(self, active):
+        self.writes.append(("deactivate", active))
+        self.state = 4
+        self.device_state = 30
+        if int(self.get_profile(self.active_profile)[1]["Flags"]) & 4:
+            self.profiles.pop(self.active_profile)
+
+    @platform.dbus.service.method(platform.NM_DEVICE)
+    def Disconnect(self):
+        self.DeactivateConnection(self.active)
 
 
 def access_point(**overrides):
     return dict(id="/test/ap", device="/test/adapter", raw_ssid=b"Test", name="Test",
                 bssid="00:11:22:33:44:55", strength=42, connected=False, active_uuid="",
+                owner=":1.83", bus="bus-fixture", active="",
                 security="wpa-psk", auth=(2, 1, 0, 0x100), interface="wifi0",
                 mac="000000000001", frequency=2412) | overrides
 
@@ -221,6 +379,7 @@ def access_point(**overrides):
 def saved_profile(**overrides):
     return dict(id="saved", mode="infrastructure", security="wpa-psk", raw_ssid=b"Test",
                 bssid="", path="/test/settings", binding="binding",
+                owner=":1.83", bus="bus-fixture",
                 interface="", mac="", band="", channel=0, proto=[]) | overrides
 
 
@@ -229,7 +388,7 @@ def call_device(test, request, command=(spec.origin,), *, timeout=5):
     with subprocess.Popen([sys.executable, "-I", "-B", *command],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         child.stdin.write((json.dumps(request) + "\n").encode())
-        child.stdin.close()
+        child.stdin.flush()
         try:
             end = time.monotonic() + timeout
             while time.monotonic() < end:
@@ -301,7 +460,8 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(network.scan_requests, 2)
 
         network.last_scan = -1
-        network.activate("volatile")
+        network.activation_delay = None
+        network.activate("volatile", PROFILE)
         snapshot = call_device(self, {"op": "wifi"})["ok"]
         self.assertTrue(snapshot["activating"])
         self.assertIs(snapshot["scan_due"], False)
@@ -330,11 +490,13 @@ class PlatformTests(unittest.TestCase):
         now = 60_000
         wireless = {first: {"LastScan": now}, second: {}}
         with (patch.object(platform, "wifi_radio", return_value=(True, True)),
+              patch.object(platform, "nm_owner", return_value=":1.83"),
+              patch.object(platform, "bus_id", return_value="bus-fixture"),
               patch.object(platform, "wifi_devices", return_value=[(first, {}), (second, {})]),
-              patch.object(platform, "all_properties", side_effect=lambda _, path, _name: wireless[path]),
+              patch.object(platform, "all_properties", side_effect=lambda _, path, _name, **kwargs: wireless[path]),
               patch.object(platform, "wifi_points", return_value=[]),
               patch.object(platform, "pending_wifi_devices", return_value=set()),
-              patch.object(platform, "saved_wifi", return_value=[]),
+              patch.object(platform, "wifi_profile_page", return_value=({}, None, False)),
               patch.object(platform, "boottime_ms", return_value=now)):
             self.assertIs(platform.wifi_snapshot()["scan_due"], True)
             for timestamp, expected in [(now - 29_999, False), (now - 30_000, True),
@@ -444,47 +606,40 @@ class PlatformTests(unittest.TestCase):
 
     def test_delayed_wifi_activation_cannot_be_submitted_twice_and_has_an_exact_outcome(self):
         network, login = NetworkFixture(), LoginFixture()
-        # Shorten only the fixture's wait cap. Every read and write still goes over D-Bus.
-        helper = ("import runpy, sys; m=runpy.run_path(sys.argv[1]); "
-                  "m['dispatch'].__globals__['WIFI_CONNECT_WAIT']=0.06; m['main']()")
-
-        def call(request):
-            return call_device(self, request, ("-c", helper, spec.origin))
-
         try:
-            initial = call({"op": "wifi"})["ok"]
-            target = {k: initial["points"][0][k] for k in ("id", "network", "bssid")}
-            profile = {k: initial["profiles"][0][k] for k in ("id", "path", "binding")}
-            connect = {"op": "wifi.connect", "point": target, "session": "25"}
-            first = call(connect)["ok"]["pending"]
-            pending = call({"op": "wifi", "attempt": first})["ok"]
-            self.assertEqual(pending["attempt"], "pending")
-            self.assertTrue(pending["points"][0]["activating"])
-            self.assertFalse(pending["points"][0]["connected"])
-            independent = call({"op": "wifi"})["ok"]
-            self.assertTrue(independent["activating"])
-            self.assertTrue(independent["points"][0]["activating"])
-            for request in (connect, connect | {"profile": profile}):
-                self.assertEqual(call(request), {"error": "connect_pending"})
-            self.assertEqual(network.calls, ["volatile"])
+            request = self.connect_request(save=False)
+            network.activation_delay = 14_150
+            replies = []
 
-            # Device state alone also fences activation while the active object is retiring.
-            network.state, network.device_state = 4, 70
-            self.assertEqual(call(connect), {"error": "connect_pending"})
-            network.device_state = 30
-            failed = call({"op": "wifi", "attempt": first})["ok"]
-            self.assertEqual(failed["attempt"], "failed")
-            self.assertFalse(failed["points"][0]["activating"])
-            second = call(connect | {"profile": profile})["ok"]["pending"]
-            network.state, network.device_state = 2, 100
-            connected = call({"op": "wifi", "attempt": second})["ok"]
-            self.assertEqual(connected["attempt"], "connected")
-            self.assertTrue(connected["points"][0]["connected"])
-            self.assertEqual(network.calls, ["volatile", "saved"])
-            self.assertEqual(call({"op": "wifi", "attempt": first})["ok"]["attempt"], "failed")
+            def concurrently():
+                pending = call_device(self, {"op": "wifi"})["ok"]
+                replies.append(pending["points"][0]["activating"])
+                replies.append(call_device(self, request))
+                return GLib.SOURCE_REMOVE
+
+            network.activation_hook = concurrently
+            self.assertEqual(call_device(self, request, timeout=18), {"ok": {"status": "temporary"}})
+            self.assertEqual(replies, [True, {"error": "connect_pending"}])
+            self.assertEqual(network.calls, ["volatile"])
+            quick = call_device(self, {"op": "wifi", "quick": True})["ok"]
+            self.assertTrue(quick["points"][0]["connected"])
+            self.assertEqual(quick["points"][0]["identity"]["kind"], "temporary")
+            self.assertNotEqual(quick["points"][0]["active_uuid"], SAVED_UUID)
         finally:
             network.remove_from_connection()
             login.remove_from_connection()
+
+    def connect_request(self, *, save=True, secret=None, stored=False, replace_secret=False):
+        snapshot = call_device(self, {"op": "wifi"})["ok"]
+        request = {"op": "wifi.connect", "session": "25", "save": save,
+                   "point": {k: snapshot["points"][0][k] for k in POINT_TARGET}}
+        if secret:
+            request["secret"] = secret
+        if stored:
+            request["profile"] = {k: snapshot["profiles"][0][k] for k in PROFILE_TARGET}
+        if replace_secret:
+            request["replace_secret"] = True
+        return request
 
     def test_pair_helper_dispatches_confirmation_and_cancels_on_closed_input(self):
         bluez, login = BluezFixture(), LoginFixture()
@@ -539,22 +694,25 @@ class PlatformTests(unittest.TestCase):
             login.remove_from_connection()
 
     def test_volatile_wifi_keeps_password_in_the_dbus_request(self):
-        point = access_point()
-        manager = Mock()
-        manager.AddAndActivateConnection2.return_value = ("/test/profile", "/test/active", {})
-        with patch.object(platform, "check_point", return_value=point), \
-                patch.object(platform, "BUS"), \
-                patch.object(platform, "ensure_wifi_idle"), \
-                patch.object(platform, "wifi_attempt_status", return_value="connected"), \
-                patch.object(platform, "interface", return_value=manager):
-            platform.wifi_connect(platform.point_target(point), "test12345", None)
-        profile, adapter, source, options = manager.AddAndActivateConnection2.call_args.args
-        self.assertEqual((adapter, source), ("/test/adapter", "/test/ap"))
-        self.assertEqual(options["persist"], "volatile")
-        self.assertEqual(bytes(profile["802-11-wireless"]["bssid"]), bytes.fromhex("001122334455"))
-        self.assertEqual(profile["802-11-wireless-security"]["psk-flags"], 2)
-        self.assertEqual(profile["802-11-wireless-security"]["psk"], "test12345")
-        manager.ActivateConnection.assert_not_called()
+        network, login = NetworkFixture(), LoginFixture()
+        try:
+            network.ap_auth = (1, 0, 0x100)
+            response = call_device(self, self.connect_request(save=False, secret=PERSONAL_SECRET))
+            self.assertEqual(response, {"ok": {"status": "temporary"}})
+            self.assertNotIn(PERSONAL_SECRET, json.dumps(response))
+            profile, adapter, source, options = network.last_trial
+            self.assertEqual((adapter, source), (WIFI_ADAPTER, AP))
+            self.assertEqual(dict(options), {"persist": "volatile"})
+            self.assertNotIn("bssid", profile["802-11-wireless"])
+            self.assertFalse(profile["connection"]["autoconnect"])
+            self.assertEqual(profile["connection"]["permissions"], platform.session_permissions())
+            self.assertEqual(profile[platform.WIFI_SECURITY]["psk-flags"], 2)
+            self.assertEqual(profile[platform.WIFI_SECURITY]["psk"], PERSONAL_SECRET)
+            self.assertEqual(network.calls, ["volatile"])
+            self.assertEqual(network.writes, [])
+        finally:
+            network.remove_from_connection()
+            login.remove_from_connection()
 
     def test_grouping_keeps_active_network_and_distinguishes_auth_adapter_and_raw_ssid(self):
         active = access_point(id="active", connected=True, active_uuid="current")
@@ -587,42 +745,339 @@ class PlatformTests(unittest.TestCase):
         self.assertTrue(platform.matches_profile(transition, saved_profile(security="open")))
 
     def test_join_uses_selected_profile_and_rejects_changed_targets_without_fallback(self):
-        point = access_point()
-        profile = saved_profile(id="a", bssid="001122334455")
-        manager = Mock()
-        manager.ActivateConnection.return_value = "/test/active"
-        adapter = Mock()
-        adapter.GetAccessPoints.return_value = [point["id"], "/test/stronger"]
-        target = platform.point_target(point)
-        selected = platform.profile_target(profile)
-        with patch.object(platform, "wifi_devices", return_value=[(point["device"], {})]), \
-                patch.object(platform, "read_saved_wifi", return_value=profile) as read_profile, \
-                patch.object(platform, "read_point", return_value=point) as read_point, \
-                patch.object(platform, "all_properties", return_value={}), \
-                patch.object(platform, "interface", side_effect=lambda _, __, interface:
-                             manager if interface == platform.NM else adapter), \
-                patch.object(platform, "BUS"), \
-                patch.object(platform, "ensure_wifi_idle"), \
-                patch.object(platform, "wifi_attempt_status", return_value="connected"):
-            platform.wifi_connect(target, None, selected)
-            for change in [dict(point, bssid="00:11:22:33:44:66"),
-                           dict(point, raw_ssid=b"Other"), dict(point, auth=(2, 1, 0, 0x400))]:
-                read_point.return_value = change
-                with self.assertRaisesRegex(platform.DeviceError, "changed"):
-                    platform.wifi_connect(target, None, selected)
-            read_point.return_value = point
-            for change in [dict(profile, id="replacement"), dict(profile, binding="new-security"), None]:
-                read_profile.return_value = change
-                with self.assertRaisesRegex(platform.DeviceError, "changed"):
-                    platform.wifi_connect(target, None, selected)
-            read_profile.return_value = profile
-            adapter.GetAccessPoints.return_value = ["/test/stronger"]
-            with self.assertRaisesRegex(platform.DeviceError, "changed"):
-                platform.wifi_connect(target, None, selected)
-        self.assertEqual(manager.ActivateConnection.call_count, 1)
-        self.assertEqual(manager.ActivateConnection.call_args.args,
-                         (profile["path"], point["device"], point["id"]))
-        manager.AddAndActivateConnection2.assert_not_called()
+        network, login = NetworkFixture(), LoginFixture()
+        try:
+            network.ap_auth = (1, 0, 0x200)
+            settings, props = network.profiles[PROFILE]
+            settings[platform.WIFI_SECURITY] = {"key-mgmt": "wpa-eap"}
+            settings["802-1x"] = {"eap": platform.dbus.Array(["peap"], signature="s")}
+            request = self.connect_request(stored=True)
+            network.ap_auth = (1, 0, 0x200 | 0x8)
+            self.assertEqual(call_device(self, request), {"error": "changed"})
+            network.ap_auth = (1, 0, 0x200)
+            network.profiles[PROFILE] = settings, props | {"VersionId": platform.dbus.UInt64(2)}
+            self.assertEqual(call_device(self, request), {"error": "changed"})
+            request = self.connect_request(stored=True, save=False)
+            self.assertEqual(call_device(self, request), {"ok": {"status": "connected"}})
+            self.assertEqual(network.calls, ["saved"])
+            self.assertEqual(network.writes, [])
+        finally:
+            network.remove_from_connection()
+            login.remove_from_connection()
+
+    def test_wifi_saves_validated_open_owe_psk_and_sae_with_separate_autoconnect_policy(self):
+        for key_mgmt, auth, secret in [
+                ("open", (0, 0, 0), None), ("owe", (1, 0, 0x800), None),
+                ("wpa-psk", (1, 0, 0x100), PERSONAL_SECRET), ("sae", (1, 0, 0x400), PERSONAL_SECRET)]:
+            with self.subTest(key_mgmt=key_mgmt):
+                network, login = NetworkFixture(), LoginFixture()
+                try:
+                    network.ap_auth = auth
+                    response = call_device(self, self.connect_request(secret=secret))
+                    self.assertEqual(response, {"ok": {"status": "saved"}})
+                    self.assertNotIn(PERSONAL_SECRET, json.dumps(response))
+                    operation, path, info, flags, args = network.writes[0]
+                    self.assertEqual((operation, flags, args), ("update", 1, {"version-id": 1}))
+                    self.assertEqual(len(network.writes), 1)
+                    self.assertEqual(info["connection"]["autoconnect"], secret is not None)
+                    if secret:
+                        self.assertEqual(info[platform.WIFI_SECURITY]["psk"], secret)
+                        self.assertEqual(info[platform.WIFI_SECURITY]["psk-flags"], 0)
+                    self.assertEqual(platform.profile_kind(network.profiles[path][1]), "saved")
+                    identity = call_device(self, {"op": "network.read"})["ok"]["primary"]["network"]
+                    self.assertEqual(identity["kind"], "saved")
+                    self.assertNotEqual(identity["uuid"], SAVED_UUID)
+                finally:
+                    network.remove_from_connection()
+                    login.remove_from_connection()
+
+    def test_wifi_uses_only_fresh_trial_credentials_and_does_not_read_agent_secrets(self):
+        network, login = NetworkFixture(), LoginFixture()
+        try:
+            network.ap_auth = (1, 0, 0x100)
+            network.activation_state = 4
+            self.assertEqual(call_device(self, self.connect_request(secret="wrong-passphrase")),
+                             {"error": "connect_failed"})
+            self.assertEqual(network.writes, [])
+            rejected_uuid = network.last_trial[0]["connection"]["uuid"]
+            network.activation_state = 2
+            network.request_new_secret = True
+            response = call_device(self, self.connect_request(secret=PERSONAL_SECRET))
+            self.assertEqual(response, {"ok": {"status": "save_failed", "reason": "credential_unverified"}})
+            self.assertEqual(network.writes, [])
+            unverified_uuid = network.last_trial[0]["connection"]["uuid"]
+            self.assertNotEqual(rejected_uuid, unverified_uuid)
+            network.request_new_secret = False
+            response = call_device(self, self.connect_request(secret=PERSONAL_SECRET))
+            self.assertEqual(response, {"ok": {"status": "saved"}})
+            self.assertNotEqual(network.last_trial[0]["connection"]["uuid"], unverified_uuid)
+            self.assertEqual(len(network.writes), 1)
+        finally:
+            network.remove_from_connection()
+            login.remove_from_connection()
+
+    def test_wifi_existing_password_replacement_preserves_profile_and_reconnects(self):
+        network, login = NetworkFixture(), LoginFixture()
+        try:
+            network.ap_auth = (1, 0, 0x100)
+            info, props = network.profiles[PROFILE]
+            info[platform.WIFI_SECURITY] = {"key-mgmt": "wpa-psk", "psk-flags": platform.dbus.UInt32(0)}
+            info["ipv4"] = {"method": "auto", "ignore-auto-dns": True}
+            info["connection"]["autoconnect"] = False
+            request = self.connect_request(stored=True, replace_secret=True, secret=PERSONAL_SECRET)
+            self.assertEqual(call_device(self, request), {"ok": {"status": "saved"}})
+            self.assertEqual(network.calls, ["volatile", "saved"])
+            self.assertEqual(network.active_profile, PROFILE)
+            _, path, settings, flags, args = network.writes[0]
+            self.assertEqual((path, flags, args), (PROFILE, 0x41, {"version-id": 1}))
+            self.assertEqual(settings["connection"]["uuid"], SAVED_UUID)
+            self.assertEqual(settings["connection"]["autoconnect"], False)
+            self.assertEqual(settings["ipv4"], info["ipv4"])
+            self.assertEqual(settings[platform.WIFI_SECURITY]["psk"], PERSONAL_SECRET)
+            trial = next(path for path in network.profiles if path != PROFILE)
+            self.assertEqual(platform.profile_kind(network.profiles[trial][1]), "temporary")
+            self.assertEqual(call_device(self, request), {"error": "changed"})
+        finally:
+            network.remove_from_connection()
+            login.remove_from_connection()
+
+    def test_wifi_no_cas_disables_old_profile_update_but_can_save_own_trial(self):
+        network, login = NetworkFixture(), LoginFixture()
+        try:
+            network.no_version = True
+            network.ap_auth = (1, 0, 0x100)
+            network.profiles[PROFILE][0][platform.WIFI_SECURITY] = {
+                "key-mgmt": "wpa-psk", "psk-flags": platform.dbus.UInt32(0)}
+            old = self.connect_request(stored=True, replace_secret=True, secret=PERSONAL_SECRET)
+            self.assertEqual(call_device(self, old), {"error": "unsupported"})
+            self.assertEqual(network.calls, [])
+            self.assertEqual(call_device(self, self.connect_request(secret=PERSONAL_SECRET)),
+                             {"ok": {"status": "saved"}})
+            self.assertEqual(network.writes[0][-1], {})
+        finally:
+            network.remove_from_connection()
+            login.remove_from_connection()
+
+    def test_wifi_resolves_lost_start_reply_without_reissuing_activation(self):
+        network, login = NetworkFixture(), LoginFixture()
+        try:
+            network.activation_reply_lost = True
+            self.assertEqual(call_device(self, self.connect_request()), {"ok": {"status": "saved"}})
+            self.assertEqual(network.calls, ["volatile"])
+            self.assertEqual([entry[0] for entry in network.writes], ["update"])
+        finally:
+            network.remove_from_connection()
+            login.remove_from_connection()
+
+    def test_wifi_owner_change_during_trial_revokes_save_even_if_old_objects_still_respond(self):
+        network, login = NetworkFixture(), LoginFixture()
+        alternate = platform.dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+        released = False
+        try:
+            network.activation_delay = 350
+            request = self.connect_request()
+
+            def replace_owner():
+                nonlocal released
+                platform.BUS.release_name(NM)
+                released = True
+                alternate.request_name(NM)
+                return GLib.SOURCE_REMOVE
+
+            network.activation_hook = replace_owner
+            self.assertEqual(call_device(self, request), {"error": "changed"})
+            self.assertEqual(network.calls, ["volatile"])
+            self.assertEqual(network.writes, [])
+            self.assertIn(PROFILE, network.profiles)
+        finally:
+            if released:
+                alternate.release_name(NM)
+                platform.BUS.request_name(NM)
+            alternate.close()
+            network.remove_from_connection()
+            login.remove_from_connection()
+
+    def test_wifi_password_update_reports_cas_race_and_reconnect_failure_separately(self):
+        for error, reconnect, expected in [
+                ("version_race", False, {"status": "save_failed", "reason": "changed"}),
+                (None, True, {"status": "saved_reconnect_failed", "reason": "connect_failed"})]:
+            with self.subTest(error=error, reconnect=reconnect):
+                network, login = NetworkFixture(), LoginFixture()
+                try:
+                    network.ap_auth = (1, 0, 0x100)
+                    network.update_error = error
+                    network.reconnect_failed = reconnect
+                    network.profiles[PROFILE][0][platform.WIFI_SECURITY] = {
+                        "key-mgmt": "wpa-psk", "psk-flags": platform.dbus.UInt32(0)}
+                    request = self.connect_request(stored=True, replace_secret=True, secret=PERSONAL_SECRET)
+                    self.assertEqual(call_device(self, request), {"ok": expected})
+                    self.assertEqual(network.calls, ["volatile", "saved"] if reconnect else ["volatile"])
+                    self.assertEqual([entry[0] for entry in network.writes], ["update"])
+                    self.assertEqual(network.profiles[PROFILE][0]["connection"]["uuid"], SAVED_UUID)
+                finally:
+                    network.remove_from_connection()
+                    login.remove_from_connection()
+
+    def test_wifi_permissions_and_ambiguous_write_never_trigger_replay_or_delete(self):
+        network, login = NetworkFixture(), LoginFixture()
+        try:
+            network.denied["settings.modify.own"] = "auth"
+            self.assertEqual(call_device(self, self.connect_request()), {"error": "denied"})
+            self.assertEqual(network.calls, [])
+            network.denied.clear()
+            network.update_error = "no_reply_after"
+            reply = call_device(self, self.connect_request())
+            self.assertEqual(reply, {"ok": {"status": "save_unknown"}})
+            self.assertEqual([entry[0] for entry in network.writes], ["update"])
+            self.assertEqual(platform.profile_kind(network.profiles[network.active_profile][1]), "saved")
+        finally:
+            network.remove_from_connection()
+            login.remove_from_connection()
+
+    def test_wifi_cancel_releases_only_exact_pending_trial(self):
+        network, login = NetworkFixture(), LoginFixture()
+        context = GLib.MainContext.default()
+        try:
+            network.activation_delay = None
+            request = self.connect_request()
+            with subprocess.Popen([sys.executable, "-I", "-B", spec.origin],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                child.stdin.write((json.dumps(request) + "\n").encode())
+                child.stdin.flush()
+                end = time.monotonic() + 4
+                while not network.calls and time.monotonic() < end:
+                    while context.pending():
+                        context.iteration(False)
+                    time.sleep(0.01)
+                self.assertEqual(network.calls, ["volatile"])
+                child.stdin.close()
+                while time.monotonic() < end and not select.select([child.stdout], [], [], 0.02)[0]:
+                    while context.pending():
+                        context.iteration(False)
+                self.assertEqual(json.loads(child.stdout.readline()), {"error": "cancelled"})
+            self.assertEqual(network.writes, [("deactivate", network.active)])
+            self.assertIn(PROFILE, network.profiles)
+        finally:
+            network.remove_from_connection()
+            login.remove_from_connection()
+
+    def test_wifi_save_rechecks_session_after_activation(self):
+        network, login = NetworkFixture(), LoginFixture()
+        try:
+            network.activation_delay = 300
+            request = self.connect_request()
+
+            def revoke():
+                login.active = False
+                return GLib.SOURCE_REMOVE
+
+            network.activation_hook = revoke
+            self.assertEqual(call_device(self, request),
+                             {"ok": {"status": "save_failed", "reason": "inactive"}})
+            self.assertEqual(network.writes, [])
+            self.assertEqual(network.state, 2)
+            self.assertEqual(platform.profile_kind(network.profiles[network.active_profile][1]), "temporary")
+        finally:
+            network.remove_from_connection()
+            login.remove_from_connection()
+
+    def test_forget_distinguishes_denied_visibility_from_certain_deletion(self):
+        network, login = NetworkFixture(), LoginFixture()
+        try:
+            profile = call_device(self, {"op": "wifi"})["ok"]["profiles"][0]
+            target = {k: profile[k] for k in PROFILE_TARGET}
+            network.hidden_profiles.add(PROFILE)
+            request = {"op": "wifi.forget_status", "profile": target}
+            self.assertEqual(call_device(self, request), {"ok": {"status": "unknown", "uuid": SAVED_UUID}})
+            network.hidden_profiles.clear()
+            network.delete_error = "no_reply_before"
+            forget = request | {"op": "wifi.forget", "session": "25"}
+            self.assertEqual(call_device(self, forget), {"ok": {"status": "unknown", "uuid": SAVED_UUID}})
+            self.assertEqual(call_device(self, request), {"ok": {"status": "present", "uuid": SAVED_UUID}})
+            network.delete_error = "no_reply_after"
+            self.assertEqual(call_device(self, forget), {"ok": {"status": "deleted", "uuid": SAVED_UUID}})
+            self.assertEqual(call_device(self, request), {"ok": {"status": "deleted", "uuid": SAVED_UUID}})
+            self.assertEqual(call_device(self, request | {"profile": target | {"owner": ":1.999"}}),
+                             {"ok": {"status": "unknown", "uuid": SAVED_UUID}})
+        finally:
+            network.remove_from_connection()
+            login.remove_from_connection()
+
+    def test_network_facts_keep_nonprimary_temporary_identity_and_prioritize_active_profiles(self):
+        network, login = NetworkFixture(), LoginFixture()
+        try:
+            for i in range(2, 68):
+                network.add_profile(platform.NM_SETTINGS_PATH + f"/{i}", f"00000000-0000-4000-8000-{i:012x}",
+                                    kind="802-3-ethernet")
+            self.assertEqual(call_device(self, self.connect_request(save=False)), {"ok": {"status": "temporary"}})
+            original = call_device(self, {"op": "network.read"})["ok"]["primary"]["network"]
+            self.assertEqual(original["type"], "wifi")
+            self.assertEqual(original["kind"], "temporary")
+            wired = platform.NM_ROOT + "/ActiveConnection/99"
+            wired_profile = platform.NM_SETTINGS_PATH + "/67"
+            uuid = network.profiles[wired_profile][0]["connection"]["uuid"]
+            network.add_to_connection(platform.BUS, wired)
+            network.extra_active[wired] = {
+                "Devices": platform.dbus.Array(["/test/wired"], signature="o"),
+                "Type": "802-3-ethernet", "State": 2, "Uuid": uuid,
+                "Connection": platform.dbus.ObjectPath(wired_profile)}
+            vpn = platform.NM_ROOT + "/ActiveConnection/101"
+            network.add_to_connection(platform.BUS, vpn)
+            network.extra_active[vpn] = {"State": 2, "Type": "vpn", "Vpn": True, "Default": True}
+            network.primary = wired
+            snapshot = call_device(self, {"op": "network.read", "uuid": uuid})["ok"]
+            self.assertEqual(snapshot["primary"]["network"]["uuid"], uuid)
+            self.assertIn(original, snapshot["active"])
+            self.assertCountEqual(snapshot["active_paths"], [network.active, wired, vpn])
+            self.assertEqual(snapshot["profile"]["kind"], "saved")
+            network.hidden_profiles.add(wired_profile)
+            hidden = call_device(self, {"op": "network.read", "uuid": uuid})["ok"]
+            self.assertEqual(hidden["primary"], {"state": "unknown"})
+            self.assertCountEqual(hidden["active_paths"], [network.active, wired, vpn])
+            self.assertIsNone(hidden["profile"])
+            network.hidden_profiles.clear()
+            network.primary = network.active
+            reread = call_device(self, {"op": "network.read"})["ok"]["primary"]["network"]
+            self.assertEqual(reread, original)
+            wireless = call_device(self, {"op": "wifi"})["ok"]
+            self.assertEqual(wireless["points"][0]["identity"], original)
+            cursor = wireless["profile_next"]
+            self.assertIsNotNone(cursor)
+            next_page = call_device(self, {"op": "wifi", "profile_cursor": cursor})["ok"]
+            self.assertEqual(next_page["points"][0]["identity"], original)
+            network.add_profile(platform.NM_SETTINGS_PATH + "/800", "00000000-0000-4000-8000-000000000800")
+            self.assertEqual(call_device(self, {"op": "wifi", "profile_cursor": cursor}), {"error": "changed"})
+        finally:
+            network.remove_from_connection()
+            login.remove_from_connection()
+
+    def test_network_watch_signals_initial_and_coalesced_primary_aba_and_exits_on_eof(self):
+        network = NetworkFixture()
+        context = GLib.MainContext.default()
+
+        def read(child):
+            end = time.monotonic() + 4
+            while time.monotonic() < end:
+                while context.pending():
+                    context.iteration(False)
+                if select.select([child.stdout], [], [], 0.01)[0]:
+                    return json.loads(child.stdout.readline())
+            self.fail("network watch did not report a change")
+
+        try:
+            with subprocess.Popen([sys.executable, "-I", "-B", spec.origin],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                child.stdin.write(b'{"op":"network.watch"}\n')
+                child.stdin.flush()
+                self.assertEqual(read(child), {"event": "network_changed"})
+                for primary in ("/test/temporarily", "/"):
+                    network.signal(platform.NM_ROOT, platform.PROPERTIES, "PropertiesChanged", "sa{sv}as",
+                                   NM, {"PrimaryConnection": platform.dbus.ObjectPath(primary)}, [])
+                self.assertEqual(read(child), {"event": "network_changed"})
+                child.stdin.close()
+                self.assertEqual(child.wait(timeout=3), 0)
+        finally:
+            network.remove_from_connection()
 
     def test_session_guard_rejects_remote_inactive_and_locked_sessions(self):
         session = {"Id": "25", "User": (os.geteuid(), "/user"), "Type": "wayland",
@@ -1034,8 +1489,6 @@ class AllySessionTest(unittest.TestCase):
 
     def test_radio_owner_restart_during_seat_claim_cannot_retarget(self):
         operations = [
-            {"op": "wifi.forget", "profile": {"path": PROFILE}},
-            {"op": "wifi.disconnect", "point": platform.point_target(access_point())},
             {"op": "bt.power", "id": ADAPTER, "value": False},
             {"op": "bt.remove", "id": PAD},
         ]
@@ -1133,23 +1586,19 @@ class AllySessionTest(unittest.TestCase):
             interface.return_value.RequestScan.assert_called_once()
 
     def test_wifi_disconnect_checks_latest_ap_and_active_connection(self):
-        point = access_point(connected=True)
-        settings = {"ActiveConnection": "/test/active"}
+        point = access_point(connected=True, active="/test/active")
+        settings = {"ActiveConnection": "/test/active", "DeviceType": 2, "Managed": True}
         connection = {"State": 2}
         for active_props in [["/test/other-ap"], [point["id"], "/test/other-connection"]]:
-            with (patch.object(platform, "ALLY_MODE", "managed"),
-                  patch.object(platform, "verify_session", return_value=("/test/session", "seat0")),
-                  patch.object(platform, "BUS") as bus,
-                  patch.object(platform, "wifi_devices", return_value=[(point["device"], settings)]),
-                  patch.object(platform, "all_properties", return_value={"ActiveAccessPoint": point["id"]}),
+            with (patch.object(platform, "all_properties",
+                               side_effect=[settings, {"ActiveAccessPoint": point["id"]}]),
                   patch.object(platform, "wifi_active", return_value=connection),
                   patch.object(platform, "read_point", return_value=point),
                   patch.object(platform, "interface") as interface,
                   patch.object(platform, "prop", side_effect=active_props)):
-                bus.get_name_owner.return_value = ":1.83"
                 with self.assertRaisesRegex(platform.DeviceError, "changed"):
-                    platform.dispatch({"op": "wifi.disconnect", "point": platform.point_target(point),
-                                       "session": "7"})
+                    platform.check_point(platform.point_target(point), point["owner"], point["bus"],
+                                         active_only=True)
                 interface.assert_not_called()
 
 

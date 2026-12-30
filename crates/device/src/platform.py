@@ -1,12 +1,15 @@
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import select
 import stat
 import sys
 import time
+import uuid
 
 import dbus
 import dbus.service
@@ -17,10 +20,24 @@ BUS = dbus.SystemBus()
 NM = "org.freedesktop.NetworkManager"
 NM_ROOT = "/org/freedesktop/NetworkManager"
 NM_SETTINGS = NM + ".Settings"
+NM_PROFILE = NM_SETTINGS + ".Connection"
+NM_SETTINGS_PATH = NM_ROOT + "/Settings"
+NM_DEVICE = NM + ".Device"
 NM_WIRELESS = NM + ".Device.Wireless"
 NM_AP = NM + ".AccessPoint"
 NM_ACTIVE = NM + ".Connection.Active"
-WIFI_CONNECT_WAIT = 14
+WIFI_CONNECT_WAIT = 55
+WIFI_OPERATION_WAIT = 78
+WIFI_PROFILE_PAGE = 32
+MAX_PROFILE_PATHS = 8192
+NM_NO_OBJECT = {"UnknownObject", "UnknownConnection", "ConnectionNotFound"}
+NM_NO_OWNER = {"NameHasNoOwner", "ServiceUnknown", "Disconnected"}
+NM_DENIED = {"AccessDenied", "NotAuthorized", "PermissionDenied"}
+NM_NO_REPLY = {"NoReply", "TimedOut"}
+NM_PROFILE_TYPES = {"802-11-wireless": "wifi", "802-3-ethernet": "wired"}
+NM_PERMISSION = "org.freedesktop.NetworkManager."
+WIFI_PERSONAL = {"wpa-psk", "sae"}
+WIFI_SECURITY = "802-11-wireless-security"
 WIFI_SCAN_WAIT = 10
 WIFI_SCAN_MAX_AGE_MS = 30_000
 OWE_TRANSITION = 0x1000
@@ -301,36 +318,141 @@ def nm(service=NM):
     return interface(service, NM_ROOT, NM)
 
 
+def bus_call(method, signature="", args=(), *, end=None):
+    return BUS.call_blocking(dbus.BUS_DAEMON_NAME, dbus.BUS_DAEMON_PATH,
+                             dbus.BUS_DAEMON_IFACE, method, signature, args,
+                             timeout=dbus_timeout(end))
+
+
+def nm_owner(end=None):
+    return str(bus_call("GetNameOwner", "s", (NM,), end=end))
+
+
+def bus_id(end=None):
+    return str(bus_call("GetId", end=end))
+
+
+def valid_uuid(value):
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value))
+
+
 def managed_wifi(settings):
     return int(settings.get("DeviceType", 0)) == 2 and settings.get("Managed", False)
 
 
-def wifi_devices(service=NM):
+def wifi_devices(service=NM, *, end=None):
     result = []
-    for device in nm(service).GetDevices(timeout=DBUS_TIMEOUT)[:16]:
-        settings = all_properties(service, device, NM + ".Device")
+    for device in nm(service).GetDevices(timeout=dbus_timeout(end))[:16]:
+        settings = all_properties(service, device, NM_DEVICE, timeout=dbus_timeout(end))
         if managed_wifi(settings):
             result.append((device, settings))
     return result[:4]
 
 
-def read_saved_wifi(path, service=NM):
+def profile_kind(props):
+    flags = props.get("Flags")
+    filename = str(props.get("Filename", ""))
+    if flags is None or "Filename" not in props or int(flags) & ~0xf:
+        return None
+    if int(flags) & 0xe:
+        return "temporary"
+    if filename.startswith(("/run/", "/var/run/")):
+        # A runtime file can shadow a persistent profile.
+        return None
+    if filename.startswith("/"):
+        return "saved"
+    return "temporary" if not filename and int(flags) & 1 else None
+
+
+def signature(value):
+    def encode(value):
+        if isinstance(value, (bytes, bytearray)):
+            return {"bytes": value.hex()}
+        raise TypeError("unexpected settings value")
+
+    data = json.dumps(value, default=encode, ensure_ascii=True, sort_keys=True,
+                      separators=(",", ":")).encode("ascii")
+    if len(data) > 512 * 1024:
+        fail("unavailable")
+    return hashlib.sha256(data).hexdigest()
+
+
+def settings_signature(info):
+    stable = {name: dict(values) for name, values in info.items()}
+    # NM updates these at activation and roam without a user settings edit.
+    stable.get("connection", {}).pop("timestamp", None)
+    stable.get("802-11-wireless", {}).pop("seen-bssids", None)
+    # GetSettings can omit properties whose values equal their NM defaults.
+    if stable.get("connection", {}).get("autoconnect", True):
+        stable.get("connection", {}).pop("autoconnect", None)
+    if not stable.get(WIFI_SECURITY, {}).get("psk-flags", 0):
+        stable.get(WIFI_SECURITY, {}).pop("psk-flags", None)
+    return signature(stable)
+
+
+def profile_record(path, service, *, end=None, stable=False):
+    if not re.fullmatch(re.escape(NM_SETTINGS_PATH) + r"/[0-9]{1,20}", str(path)):
+        fail("changed")
     try:
-        info = interface(service, path, NM_SETTINGS + ".Connection").GetSettings(timeout=DBUS_TIMEOUT)
+        props = all_properties(service, path, NM_PROFILE, timeout=dbus_timeout(end))
+        info = interface(service, path, NM_PROFILE).GetSettings(timeout=dbus_timeout(end))
+        if stable:
+            after = all_properties(service, path, NM_PROFILE, timeout=dbus_timeout(end))
+            if props != after:
+                fail("changed")
     except dbus.DBusException as error:
-        if dbus_error_name(error) in ("UnknownObject", "UnknownConnection"):
+        if dbus_error_name(error) in NM_NO_OBJECT | NM_DENIED:
             return None
         raise
     connection = info.get("connection", {})
-    wifi = info.get("802-11-wireless", {})
-    if str(connection.get("type", "")) != "802-11-wireless" or not wifi.get("ssid") or not connection.get("uuid"):
+    if not valid_uuid(connection.get("uuid")):
         return None
-    security = info.get("802-11-wireless-security", {})
-    profile = {
-        "id": str(connection["uuid"]),
-        "name": clean(connection.get("id", "")),
+    digest = settings_signature(info)
+    version = int(props.get("VersionId", 0))
+    return {"id": str(connection["uuid"]), "name": clean(connection.get("id", "")),
+            "path": str(path), "kind": profile_kind(props), "props": props, "info": info,
+            "digest": digest, "version": version,
+            "binding": signature([digest, version, int(props.get("Flags", 0)),
+                                  str(props.get("Filename", ""))])}
+
+
+def profile_path(uuid_value, service, *, end=None):
+    if not valid_uuid(uuid_value):
+        fail("invalid")
+    try:
+        return str(interface(service, NM_SETTINGS_PATH, NM_SETTINGS).GetConnectionByUuid(
+            uuid_value, timeout=dbus_timeout(end)))
+    except dbus.DBusException as error:
+        if dbus_error_name(error) in {"InvalidConnection", "ConnectionNotFound"}:
+            return None
+        raise
+
+
+def replaceable_profile(record):
+    info = record["info"]
+    security = info.get(WIFI_SECURITY, {})
+    return (record["kind"] == "saved" and record["version"] > 0
+            and security.get("key-mgmt") in WIFI_PERSONAL and int(security.get("psk-flags", 0)) == 0
+            and info.get("802-11-wireless", {}).get("mode", "infrastructure") == "infrastructure"
+            and not any(key.endswith("-flags") and key != "psk-flags" for key in security)
+            and not {"802-1x", "vpn", "pppoe", "gsm", "cdma", "wireguard",
+                     "macsec", "adsl", "ovs-interface"}.intersection(info))
+
+
+def wifi_profile(record, service, bus):
+    if record is None or record["kind"] != "saved":
+        return None
+    info = record["info"]
+    connection = info["connection"]
+    wifi = info.get("802-11-wireless", {})
+    if connection.get("type") != "802-11-wireless" or not wifi.get("ssid"):
+        return None
+    security = info.get(WIFI_SECURITY, {})
+    return {key: record[key] for key in ("id", "name", "path", "binding")} | {
+        "owner": service,
+        "bus": bus,
         "ssid": ssid_text(wifi["ssid"]),
-        "path": str(path),
         "raw_ssid": bytes(wifi["ssid"]),
         "mode": str(wifi.get("mode", "infrastructure")),
         "security": str(security.get("key-mgmt", "open" if not security else "unknown")),
@@ -340,32 +462,163 @@ def read_saved_wifi(path, service=NM):
         "band": str(wifi.get("band", "")),
         "channel": int(wifi.get("channel", 0)),
         "proto": sorted(map(str, security.get("proto", []))),
+        "replace_secret": replaceable_profile(record),
     }
-    auth = [str(security.get("auth-alg", "")), int(security.get("pmf", 0)),
-            sorted(map(str, security.get("pairwise", []))), sorted(map(str, security.get("group", []))),
-            sorted(map(str, info.get("802-1x", {}).get("eap", [])))]
-    profile["binding"] = json.dumps([
-        profile["raw_ssid"].hex(), *[profile[k] for k in
-            ("mode", "security", "bssid", "interface", "mac", "band", "channel", "proto")], auth],
-        separators=(",", ":"))
-    return profile
-
-
-def saved_wifi():
-    settings = interface(NM, NM_ROOT + "/Settings", NM_SETTINGS)
-    return [profile for path in settings.ListConnections(timeout=DBUS_TIMEOUT)[:64]
-            if (profile := read_saved_wifi(path)) is not None]
 
 
 def profile_target(profile):
-    return {key: profile[key] for key in ("id", "path", "binding")}
+    return {key: profile[key] for key in ("id", "path", "binding", "owner", "bus")}
 
 
-def check_profile(target, service=NM):
-    profile = read_saved_wifi(target["path"], service)
-    if profile is None or profile_target(profile) != target:
+def check_profile(target, service, bus, *, end=None):
+    if target.get("owner") != service or target.get("bus") != bus:
         fail("changed")
-    return profile
+    record = profile_record(target["path"], service, end=end, stable=True)
+    profile = wifi_profile(record, service, bus)
+    if profile is None or profile_target(profile) != target or (
+            profile_path(target["id"], service, end=end) != target["path"]):
+        fail("changed")
+    return profile, record
+
+
+def network_identity(record, bus, owner, active=""):
+    kind = record["kind"]
+    link_type = NM_PROFILE_TYPES.get(record["info"]["connection"].get("type"))
+    if not link_type or not (kind == "saved" or (kind == "temporary" and active)):
+        return None
+    return {"kind": kind, "uuid": record["id"], "name": record["name"], "type": link_type,
+            "bus": bus, "owner": owner, "active": str(active),
+            "path": record["path"], "binding": record["binding"]}
+
+
+def active_network(path, active, record, bus, owner):
+    if (record is None or active.get("State") != 2 or active.get("Vpn")
+            or not active.get("Devices") or record["path"] != active.get("Connection")
+            or record["id"] != active.get("Uuid")
+            or record["info"]["connection"].get("type") != active.get("Type")):
+        return None
+    return network_identity(record, bus, owner, path)
+
+
+def network_read(uuid_value=None):
+    end = time.monotonic() + 5
+    bus = bus_id(end)
+    unknown = {"primary": {"state": "unknown"}, "active": [], "profile": None,
+               "bus": bus, "owner": ""}
+    try:
+        owner = nm_owner(end)
+        manager = all_properties(owner, NM_ROOT, NM, timeout=dbus_timeout(end))
+        paths = manager.get("ActiveConnections")
+        if paths is None or len(paths) > 256:
+            return unknown
+        active = []
+        main = manager.get("PrimaryConnection")
+        primary = {"state": "offline" if main == "/" and not manager.get("Startup")
+                   and manager.get("ActivatingConnection", "/") == "/" else "unknown"}
+        selected = None
+        if uuid_value is not None:
+            try:
+                path = profile_path(uuid_value, owner, end=end)
+            except dbus.DBusException as error:
+                if dbus_error_name(error) not in NM_DENIED:
+                    raise
+                path = None
+            if path:
+                record = profile_record(path, owner, end=end, stable=True)
+                if record and record["kind"] == "saved" and record["id"] == uuid_value:
+                    selected = network_identity(record, bus, owner)
+        for path in paths:
+            connection = wifi_active({"ActiveConnection": path}, owner, end=end)
+            if (connection.get("State") != 2 or connection.get("Type") not in NM_PROFILE_TYPES
+                    or connection.get("Vpn") or not connection.get("Connection")):
+                continue
+            record = profile_record(connection["Connection"], owner, end=end, stable=True)
+            network = active_network(path, connection, record, bus, owner)
+            if network is None:
+                continue
+            # Check the active object after reading its profile. Paths can go away mid-read.
+            reread = wifi_active({"ActiveConnection": path}, owner, end=end)
+            if network != active_network(path, reread, record, bus, owner):
+                continue
+            active.append(network)
+            if path == main:
+                primary = {"state": "known", "network": network}
+        final_paths = prop(owner, NM_ROOT, NM, "ActiveConnections", timeout=dbus_timeout(end))
+        if (len(final_paths) > 256 or set(paths) != set(final_paths)
+                or prop(owner, NM_ROOT, NM, "PrimaryConnection", timeout=dbus_timeout(end)) != main
+                or bus_id(end) != bus or nm_owner(end) != owner):
+            return unknown
+        return {"primary": primary, "active": active, "profile": selected, "bus": bus,
+                "owner": owner, "active_paths": sorted(map(str, set(paths)))}
+    except DeviceError as error:
+        if str(error) not in ("timeout", "changed"):
+            raise
+        return unknown
+    except dbus.DBusException as error:
+        if dbus_error_name(error) not in NM_NO_OWNER | NM_NO_OBJECT | NM_NO_REPLY | NM_DENIED:
+            raise
+        return unknown
+
+
+def network_watch():
+    from gi.repository import GLib
+
+    loop = GLib.MainLoop()
+    scheduled = 0
+
+    def publish():
+        nonlocal scheduled
+        scheduled = 0
+        try:
+            emit({"event": "network_changed"})
+        except BrokenPipeError:
+            loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    def changed(*_args):
+        nonlocal scheduled
+        if not scheduled:
+            scheduled = GLib.timeout_add(40, publish)
+
+    def properties(name, values, invalidated):
+        fields = values.keys() | set(invalidated)
+        if name == NM and fields & {"PrimaryConnection", "ActiveConnections",
+                                    "ActivatingConnection", "Startup"}:
+            changed()
+        elif name == NM_ACTIVE and fields & {"Connection", "State", "Uuid", "Type", "Vpn", "Devices"}:
+            changed()
+        elif name == NM_PROFILE and fields & {"Flags", "Filename", "Unsaved", "VersionId"}:
+            changed()
+
+    def resumed(sleeping):
+        if not sleeping:
+            changed()
+
+    def stop(_fd, _conditions):
+        loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    for name in (NM, NM_ACTIVE, NM_PROFILE):
+        BUS.add_signal_receiver(properties, signal_name="PropertiesChanged", dbus_interface=PROPERTIES,
+                                bus_name=NM, arg0=name)
+    for iface, name in ((NM_SETTINGS, "NewConnection"), (NM_SETTINGS, "ConnectionRemoved"),
+                        (NM_PROFILE, "Updated"), (NM_PROFILE, "Removed"), (NM_ACTIVE, "StateChanged")):
+        BUS.add_signal_receiver(changed, signal_name=name, dbus_interface=iface, bus_name=NM)
+    BUS.add_signal_receiver(changed, signal_name="NameOwnerChanged", dbus_interface=dbus.BUS_DAEMON_IFACE,
+                            bus_name=dbus.BUS_DAEMON_NAME, path=dbus.BUS_DAEMON_PATH, arg0=NM)
+    BUS.add_signal_receiver(resumed, signal_name="PrepareForSleep", dbus_interface=LOGIN + ".Manager",
+                            bus_name=LOGIN, path=LOGIN_ROOT)
+    # Ordering barrier for the match rules, then publish the initial invalidation.
+    bus_id()
+    BUS.call_on_disconnection(lambda _bus: loop.quit())
+    fd = sys.stdin.fileno()
+    if not input_closed(fd):
+        try:
+            emit({"event": "network_changed"})
+        except BrokenPipeError:
+            return
+        GLib.io_add_watch(fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, stop)
+        loop.run()
 
 
 def wifi_security(private, wpa, rsn, mode):
@@ -384,9 +637,9 @@ def normalize_mac(address):
     return str(address).replace(":", "").lower()
 
 
-def read_point(device, settings, wireless, path, connection, service=NM):
+def read_point(device, settings, wireless, path, connection, service=NM, *, end=None, bus=""):
     try:
-        props = all_properties(service, path, NM_AP)
+        props = all_properties(service, path, NM_AP, timeout=dbus_timeout(end))
     except dbus.DBusException as error:
         if dbus_error_name(error) == "UnknownObject":
             return None
@@ -412,22 +665,25 @@ def read_point(device, settings, wireless, path, connection, service=NM):
         "frequency": int(props.get("Frequency", 0)),
         "connected": connected,
         "active_uuid": str(connection.get("Uuid", "")) if connected else "",
-        "device": device,
+        "active": str(settings.get("ActiveConnection", "")) if connected else "",
+        "device": str(device),
+        "owner": service,
+        "bus": bus,
         "interface": str(settings.get("Interface", "")),
         "mac": normalize_mac(wireless.get("PermHwAddress", settings.get("PermHwAddress", ""))),
         "raw_ssid": ssid,
     }
 
 
-def wifi_points(devices, only_active=False):
+def wifi_points(devices, only_active, service, bus, *, end=None):
     result = []
     for device, settings, connection, wireless in devices:
         active = str(wireless.get("ActiveAccessPoint", "/"))
         live = [active] if active != "/" else []
         points = live if only_active else dict.fromkeys(live + list(
-            interface(NM, device, NM_WIRELESS).GetAccessPoints(timeout=DBUS_TIMEOUT)[:128]))
+            interface(service, device, NM_WIRELESS).GetAccessPoints(timeout=dbus_timeout(end))[:128]))
         for path in points:
-            point = read_point(device, settings, wireless, path, connection)
+            point = read_point(device, settings, wireless, path, connection, service, end=end, bus=bus)
             if point is not None:
                 result.append(point)
     return sorted(result, key=lambda point: (not point["connected"], -point["strength"], point["name"]))
@@ -470,32 +726,12 @@ def wifi_device_activating(device, settings, service, *, end=None):
             or device in pending_wifi_devices(service, (settings.get("ActiveConnection"),), end=end))
 
 
-def ensure_wifi_idle(device, owner):
-    settings = all_properties(owner, device, NM + ".Device")
+def ensure_wifi_idle(device, owner, *, end=None):
+    settings = all_properties(owner, device, NM_DEVICE, timeout=dbus_timeout(end))
     if not managed_wifi(settings):
         fail("changed")
-    if wifi_device_activating(device, settings, owner):
+    if wifi_device_activating(device, settings, owner, end=end):
         fail("connect_pending")
-    if BUS.get_name_owner(NM) != owner:
-        fail("changed")
-
-
-def wifi_attempt_status(attempt):
-    owner, active = attempt["owner"], attempt["active"]
-    prefix = NM_ROOT + "/ActiveConnection/"
-    path = active.removeprefix(prefix)
-    if (not active.startswith(prefix) or not path.isascii() or not path.isdecimal()
-            or len(path) > 20 or not owner.startswith(":")):
-        fail("invalid")
-    try:
-        if BUS.get_name_owner(NM) != owner:
-            return "failed"
-        state = int(prop(owner, active, NM_ACTIVE, "State"))
-    except dbus.DBusException as error:
-        if dbus_error_name(error) in ("UnknownObject", "UnknownConnection", "NameHasNoOwner", "ServiceUnknown"):
-            return "failed"
-        raise
-    return "connected" if state == 2 else "failed" if state >= 3 else "pending"
 
 
 def matches_profile(point, profile):
@@ -544,7 +780,9 @@ def network_key(point):
 
 
 def point_target(point):
-    return {"id": point["id"], "bssid": point["bssid"], "network": network_key(point)}
+    return {"id": point["id"], "bssid": point["bssid"], "network": network_key(point),
+            "owner": point["owner"], "bus": point["bus"], "active": point["active"],
+            "proof": signature([point["auth"], point["interface"], point["mac"]])}
 
 
 def network_rows(points, profiles):
@@ -563,9 +801,12 @@ def network_rows(points, profiles):
             point = next((ap for ap in group if matches_profile(ap, profile)), None)
             if point is not None:
                 matches.append({"profile": profile["id"], "target": point_target(point),
-                                "active": point["active_uuid"] == profile["id"]})
+                                "active": first["active_uuid"] == profile["id"]})
         yield point_target(first) | {k: first[k] for k in ("name", "strength", "security", "connected")} | {
             "activating": first.get("activating", False),
+            "active_uuid": first["active_uuid"],
+            "identity": first.get("identity"),
+            "profiles_incomplete": first.get("profiles_incomplete", False),
             "profiles": matches}
 
 
@@ -585,36 +826,81 @@ def wifi_scan_due(last_scan, now):
     return last_scan < 0 or now - last_scan >= WIFI_SCAN_MAX_AGE_MS
 
 
-def wifi_snapshot(quick=False, attempt=None):
-    enabled, hardware = wifi_radio(NM)
-    status = wifi_attempt_status(attempt) if attempt is not None else None
-    devices = [(device, settings, wifi_active(settings), all_properties(NM, device, NM_WIRELESS))
-               for device, settings in wifi_devices()] if enabled and hardware else []
-    points = wifi_points(devices, quick)
+def wifi_profile_page(owner, bus, devices, quick, cursor, *, end):
+    active_paths = [active.get("Connection") for _, _, active, _ in devices if active.get("Connection")]
+    active = {path: profile_record(path, owner, end=end) for path in dict.fromkeys(active_paths)}
+    if quick:
+        return active, None, False
+    listed = interface(owner, NM_SETTINGS_PATH, NM_SETTINGS).ListConnections(timeout=dbus_timeout(end))
+    if len(listed) > MAX_PROFILE_PATHS:
+        fail("unavailable")
+    preferred = set()
+    for _, settings, _, _ in devices:
+        preferred.update(settings.get("AvailableConnections", []))
+    paths = sorted((path for path in set(listed) if path not in active),
+                   key=lambda path: (path not in preferred, path))
+    generation = signature([bus, owner, paths])
+    offset = 0
+    if cursor is not None:
+        if not isinstance(cursor, str) or not re.fullmatch(r"[0-9a-f]{64}:[0-9]{1,4}", cursor):
+            fail("invalid")
+        key, position = cursor.split(":")
+        offset = int(position)
+        if key != generation or offset >= len(paths):
+            fail("changed")
+    next_offset = min(offset + WIFI_PROFILE_PAGE, len(paths))
+    records = active | {path: profile_record(path, owner, end=end) for path in paths[offset:next_offset]}
+    cursor = f"{generation}:{next_offset}" if next_offset < len(paths) else None
+    return records, cursor, any(path not in records for path in preferred)
+
+
+def wifi_snapshot(quick=False, cursor=None):
+    end = time.monotonic() + 7
+    owner, bus = nm_owner(end), bus_id(end)
+    enabled, hardware = wifi_radio(owner, end=end)
+    devices = [(device, settings, wifi_active(settings, owner, end=end),
+                all_properties(owner, device, NM_WIRELESS, timeout=dbus_timeout(end)))
+               for device, settings in wifi_devices(owner, end=end)] if enabled and hardware else []
+    points = wifi_points(devices, quick, owner, bus, end=end)
     activating = {device for device, settings, connection, _ in devices
                   if wifi_activating(settings, connection)}
     if devices and not quick:
-        activating.update(pending_wifi_devices(NM, {settings.get("ActiveConnection")
-                                                   for _, settings, _, _ in devices}))
-    if status == "pending":
-        activating.add(attempt["device"])
+        activating.update(pending_wifi_devices(owner, {settings.get("ActiveConnection")
+                                                       for _, settings, _, _ in devices}, end=end))
+    records, next_cursor, incomplete = wifi_profile_page(owner, bus, devices, quick, cursor, end=end)
+    active_by_device = {device: active for device, _, active, _ in devices}
     for point in points:
         point["activating"] = point["device"] in activating
+        point["profiles_incomplete"] = incomplete
+        if point["connected"]:
+            active = active_by_device[point["device"]]
+            point["identity"] = active_network(point["active"], active,
+                                               records.get(active.get("Connection")), bus, owner)
     connecting = any(device in activating for device, _, _, _ in devices)
     scan_due = False
     if devices and not quick and not connecting:
         now = boottime_ms()
         scan_due = any(wifi_scan_due(wifi_scan_time(wireless.get("LastScan"), now), now)
                        for _, _, _, wireless in devices)
-    profiles = [] if quick else saved_wifi()
+    profiles = [profile for record in records.values()
+                if (profile := wifi_profile(record, owner, bus)) is not None]
+    active_uuids = {active.get("Uuid") for active in active_by_device.values() if active.get("State") == 2}
+    wired = [network_identity(record, bus, owner) for record in records.values()
+             if record and record["kind"] == "saved"
+             and record["info"]["connection"].get("type") == "802-3-ethernet"]
+    if nm_owner(end) != owner or bus_id(end) != bus:
+        fail("changed")
     return {
         "enabled": enabled,
         "hardware": hardware,
         "activating": connecting,
         "scan_due": scan_due,
-        "attempt": status,
         "points": list(network_rows(points, profiles)),
-        "profiles": [profile_target(profile) | {key: profile[key] for key in ("name", "ssid")} for profile in profiles],
+        "profiles": [profile_target(profile) | {key: profile[key] for key in
+                     ("name", "ssid", "replace_secret")} | {"active": profile["id"] in active_uuids}
+                     for profile in profiles],
+        "wired_profiles": wired,
+        "profile_next": next_cursor,
     }
 
 
@@ -675,86 +961,435 @@ def wifi_scan(session=None, automatic=False):
         time.sleep(min(0.25, remaining))
 
 
-def check_point(target, active_only=False, service=NM):
+def check_point(target, service, bus, *, active_only=False, end=None):
+    if target.get("owner") != service or target.get("bus") != bus:
+        fail("changed")
     path = target["id"]
     device_path = target["network"].split(":", 1)[0]
-    for device, settings in wifi_devices(service):
-        if device != device_path:
-            continue
-        wireless = all_properties(service, device, NM_WIRELESS)
-        active = str(wireless.get("ActiveAccessPoint", "/"))
-        if path != active and (active_only or path not in
-                interface(service, device, NM_WIRELESS).GetAccessPoints(timeout=DBUS_TIMEOUT)):
-            break
-        point = read_point(device, settings, wireless, path, wifi_active(settings, service), service)
-        if point and point_target(point) == target and (not active_only or point["connected"]):
-            if active_only and service != NM and (
-                    prop(service, device, NM_WIRELESS, "ActiveAccessPoint") != path
-                    or prop(service, device, NM + ".Device", "ActiveConnection") != settings.get("ActiveConnection")):
-                fail("changed")
-            return point
-        break
-    fail("changed")
+    settings = all_properties(service, device_path, NM_DEVICE, timeout=dbus_timeout(end))
+    if not managed_wifi(settings):
+        fail("changed")
+    wireless = all_properties(service, device_path, NM_WIRELESS, timeout=dbus_timeout(end))
+    active = str(wireless.get("ActiveAccessPoint", "/"))
+    if path != active and (active_only or path not in interface(
+            service, device_path, NM_WIRELESS).GetAccessPoints(timeout=dbus_timeout(end))):
+        fail("changed")
+    point = read_point(device_path, settings, wireless, path, wifi_active(settings, service, end=end),
+                       service, end=end, bus=bus)
+    if not point or point_target(point) != target or (active_only and not point["connected"]):
+        fail("changed")
+    if active_only and (
+            prop(service, device_path, NM_WIRELESS, "ActiveAccessPoint", timeout=dbus_timeout(end)) != path
+            or prop(service, device_path, NM_DEVICE, "ActiveConnection",
+                    timeout=dbus_timeout(end)) != settings.get("ActiveConnection")):
+        fail("changed")
+    return point
 
 
-def wifi_connect(target, secret, profile_target, session=None):
-    service, deadline = radio_target(NM, session)
-    profile = check_profile(profile_target, service) if profile_target is not None else None
-    point = check_point(target, service=service)
-    path = dbus.ObjectPath(point["id"])
-    owner = BUS.get_name_owner(NM) if service == NM else service
-    manager = interface(owner, NM_ROOT, NM)
-    if profile is not None:
-        if secret or not matches_profile(point, profile) or point["active_uuid"] == profile["id"]:
-            fail("changed")
-        ensure_wifi_idle(point["device"], owner)
-        check_write_deadline(deadline)
-        active = manager.ActivateConnection(dbus.ObjectPath(profile["path"]), point["device"],
-                                         path, timeout=DBUS_TIMEOUT)
+def session_permissions():
+    return [f"user:{pwd.getpwuid(os.geteuid()).pw_name}:"]
+
+
+def modification_permission(info):
+    if info["connection"].get("permissions", []) == session_permissions():
+        return "settings.modify.own"
+    return "settings.modify.system"
+
+
+def nm_write_authorized(owner, bus, session, *permissions, end=None, cancelled=lambda: False):
+    if cancelled():
+        fail("cancelled")
+    permitted = nm(owner).GetPermissions(timeout=dbus_timeout(end))
+    if any(permitted.get(NM_PERMISSION + name) != "yes" for name in permissions):
+        fail("denied")
+    if bus_id(end) != bus:
+        fail("changed")
+    deadline = write_deadline()
+    verify_session(session)
+    verify_radio_owner(NM, owner, deadline, end=end)
+    if cancelled():
+        fail("cancelled")
+    dbus_timeout(end)
+    check_write_deadline(deadline)
+    return deadline
+
+
+def checked_psk(security, secret):
+    if not isinstance(secret, str):
+        fail("invalid")
+    length = len(secret.encode("utf-8"))
+    raw_psk = (security == "wpa-psk" and length == 64
+               and all(char in "0123456789abcdefABCDEF" for char in secret))
+    if not (raw_psk or 8 <= length <= 63) or any(not char.isprintable() for char in secret):
+        fail("invalid")
+    return dbus.String(secret)
+
+
+def trial_settings(point, trial_uuid, secret, old):
+    if old is not None:
+        wifi = dict(old["info"]["802-11-wireless"])
+        fields = dict(old["info"][WIFI_SECURITY])
+        security = str(fields["key-mgmt"])
     else:
-        if point["connected"]:
-            fail("changed")
+        wifi = {"ssid": dbus.ByteArray(point["raw_ssid"]), "mode": "infrastructure"}
         security = point["security"]
-        if security == "other":
-            fail("unsupported")
-        wifi = dbus.Dictionary({
-            "ssid": dbus.ByteArray(point["raw_ssid"]),
-            "mode": dbus.String("infrastructure"),
-            "bssid": dbus.ByteArray(bytes.fromhex(normalize_mac(point["bssid"]))),
-        }, signature="sv")
-        connection = {
-            "connection": dbus.Dictionary({"type": "802-11-wireless", "autoconnect": dbus.Boolean(False)}, signature="sv"),
-            "802-11-wireless": wifi,
-        }
-        if security != "open":
-            fields = {"key-mgmt": dbus.String(security)}
-            if security in ("wpa-psk", "sae"):
-                if not isinstance(secret, str):
-                    fail("invalid")
-                length = len(secret.encode("utf-8"))
-                raw_psk = security == "wpa-psk" and length == 64 and all(char in "0123456789abcdefABCDEF" for char in secret)
-                if not (raw_psk or 8 <= length <= 63) or any(not char.isprintable() for char in secret):
-                    fail("invalid")
-                fields["psk"] = dbus.String(secret)
-                fields["psk-flags"] = dbus.UInt32(2)
-            connection["802-11-wireless-security"] = dbus.Dictionary(fields, signature="sv")
-        ensure_wifi_idle(point["device"], owner)
-        check_write_deadline(deadline)
-        _, active, _ = manager.AddAndActivateConnection2(
-            dbus.Dictionary(connection, signature="sa{sv}"), point["device"], path,
-            dbus.Dictionary({"persist": "volatile"}, signature="sv"), timeout=DBUS_TIMEOUT)
-    attempt = {"owner": str(owner), "active": str(active), "device": str(point["device"])}
-    end = time.monotonic() + WIFI_CONNECT_WAIT
-    while True:
-        status = wifi_attempt_status(attempt)
-        if status == "connected":
-            return {}
-        if status == "failed":
+        fields = {"key-mgmt": security} if security != "open" else {}
+    if security not in WIFI_PERSONAL | {"open", "owe"}:
+        fail("unsupported")
+    connection = {
+        "connection": dbus.Dictionary({"type": "802-11-wireless", "uuid": trial_uuid,
+                                       "autoconnect": dbus.Boolean(False),
+                                       "permissions": dbus.Array(session_permissions(), signature="s")},
+                                      signature="sv"),
+        "802-11-wireless": dbus.Dictionary(wifi, signature="sv"),
+    }
+    if security in WIFI_PERSONAL:
+        fields["psk"] = checked_psk(security, secret)
+        fields["psk-flags"] = dbus.UInt32(2)
+    elif secret is not None:
+        fail("invalid")
+    if fields:
+        connection[WIFI_SECURITY] = dbus.Dictionary(fields, signature="sv")
+    return connection, security
+
+
+class WifiJoin:
+    def __init__(self, owner, bus, point, session, cancelled, end):
+        self.owner, self.bus, self.point, self.session = owner, bus, point, session
+        self.device = point["device"]
+        self.cancelled, self.end = cancelled, end
+        self.wait_end = min(end, time.monotonic() + WIFI_CONNECT_WAIT)
+        self.boot_end = boottime_ms() + int((end - time.monotonic()) * 1000)
+        self.auth_requested = False
+        self.active = ""
+        self.path = ""
+        self.uuid = ""
+        self.trial = None
+        self.manager = nm(owner)
+
+    def observe_auth(self, state, _old_state, _reason):
+        if state == 60:
+            self.auth_requested = True
+
+    def drain_auth(self):
+        from gi.repository import GLib
+
+        context = GLib.MainContext.default()
+        for _ in range(256):
+            if not context.pending():
+                return
+            context.iteration(False)
+        # A busy or broken bus must never count as proof of credential provenance.
+        self.auth_requested = True
+
+    def authorize(self, *permissions, allow_cancelled=False):
+        if boottime_ms() >= self.boot_end:
+            fail("timeout")
+        return nm_write_authorized(self.owner, self.bus, self.session, "network-control", *permissions,
+                                   end=self.end, cancelled=(lambda: False) if allow_cancelled else self.cancelled)
+
+    def activation(self, *, end=None):
+        end = self.end if end is None else end
+        if nm_owner(end) != self.owner:
+            fail("changed")
+        active = wifi_active({"ActiveConnection": self.active}, self.owner, end=end)
+        if not active:
             fail("connect_failed")
-        delay = end - time.monotonic()
-        if delay <= 0:
-            return {"pending": attempt}
-        time.sleep(min(0.35, delay))
+        if (active.get("Connection") != self.path or active.get("Uuid") != self.uuid
+                or list(active.get("Devices", [])) != [self.device] or active.get("Vpn")
+                or active.get("Type") != "802-11-wireless"):
+            fail("changed")
+        state = int(active.get("State", 0))
+        if state >= 3:
+            fail("connect_failed")
+        if state == 2:
+            settings = all_properties(self.owner, self.device, NM_DEVICE, timeout=dbus_timeout(end))
+            if (not managed_wifi(settings) or settings.get("ActiveConnection") != self.active
+                    or settings.get("State") != 100):
+                fail("changed")
+        return state
+
+    def wait(self, end):
+        while True:
+            if self.cancelled():
+                fail("cancelled")
+            if boottime_ms() >= self.boot_end:
+                fail("timeout")
+            state = self.activation(end=end)
+            if state == 2:
+                return
+            self.drain_auth()
+            delay = end - time.monotonic()
+            if delay <= 0:
+                fail("timeout")
+            time.sleep(min(0.2, delay))
+
+    def start_saved(self, record, *, reconnect=False):
+        deadline = self.authorize()
+        if not reconnect:
+            check_point(point_target(self.point), self.owner, self.bus, end=self.end)
+            ensure_wifi_idle(self.device, self.owner, end=self.end)
+        checked = profile_record(record["path"], self.owner, end=self.end, stable=True)
+        if (checked is None or checked["id"] != record["id"] or checked["binding"] != record["binding"]
+                or profile_path(record["id"], self.owner, end=self.end) != record["path"]):
+            fail("changed")
+        self.approve_submission(deadline)
+        source = "/" if reconnect else self.point["id"]
+        self.path, self.uuid = record["path"], record["id"]
+        self.active = str(self.manager.ActivateConnection(
+            dbus.ObjectPath(self.path), dbus.ObjectPath(self.device), dbus.ObjectPath(source),
+            timeout=dbus_timeout(self.end)))
+
+    def approve_submission(self, deadline):
+        verify_radio_owner(NM, self.owner, deadline, end=self.end)
+        if self.cancelled():
+            fail("cancelled")
+
+    def start_trial(self, settings, trial_uuid):
+        self.uuid = trial_uuid
+        deadline = self.authorize("settings.modify.own")
+        check_point(point_target(self.point), self.owner, self.bus, end=self.end)
+        ensure_wifi_idle(self.device, self.owner, end=self.end)
+        self.approve_submission(deadline)
+        try:
+            path, active, _ = self.manager.AddAndActivateConnection2(
+                dbus.Dictionary(settings, signature="sa{sv}"), dbus.ObjectPath(self.device),
+                dbus.ObjectPath(self.point["id"]), dbus.Dictionary({"persist": "volatile"}, signature="sv"),
+                timeout=dbus_timeout(self.end))
+        except dbus.DBusException as error:
+            if dbus_error_name(error) not in NM_NO_REPLY:
+                raise
+            recovered = self.find_trial()
+            if recovered is None:
+                raise
+            path, active = recovered
+        self.path, self.active = str(path), str(active)
+        self.trial = self.read_trial()
+
+    def find_trial(self):
+        # A lost activation reply can still leave the original request in flight.
+        # Only resume observation when NM exposes precisely that trial.
+        try:
+            if self.owner != nm_owner(self.end):
+                return None
+            path = profile_path(self.uuid, self.owner, end=self.end)
+            if path is None:
+                return None
+            paths = prop(self.owner, NM_ROOT, NM, "ActiveConnections", timeout=dbus_timeout(self.end))
+            if len(paths) > 128:
+                return None
+            active_paths = []
+            for active_path in paths:
+                active = wifi_active({"ActiveConnection": active_path}, self.owner, end=self.end)
+                if (active.get("Connection") == path and active.get("Uuid") == self.uuid
+                        and active.get("Devices") == [self.device]
+                        and active.get("SpecificObject") == self.point["id"]):
+                    active_paths.append(active_path)
+            if len(active_paths) == 1 and self.owner == nm_owner(self.end):
+                return path, active_paths[0]
+        except (DeviceError, dbus.DBusException):
+            pass
+        return None
+
+    def read_trial(self):
+        record = profile_record(self.path, self.owner, end=self.end, stable=True)
+        if (not record or record["id"] != self.uuid or record["kind"] != "temporary"
+                or not int(record["props"]["Flags"]) & 4
+                or record["info"]["connection"].get("permissions") != session_permissions()
+                or record["info"]["connection"].get("autoconnect")
+                or record["info"]["connection"].get("type") != "802-11-wireless"
+                or bytes(record["info"].get("802-11-wireless", {}).get("ssid", [])) != self.point["raw_ssid"]
+                or profile_path(self.uuid, self.owner, end=self.end) != self.path
+                or self.trial is not None and record["binding"] != self.trial["binding"]):
+            fail("changed")
+        return record
+
+    def withdraw_pending_trial(self):
+        if not self.trial:
+            return
+        try:
+            self.read_trial()
+            if self.activation() == 1:
+                self.authorize(allow_cancelled=True)
+                self.manager.DeactivateConnection(dbus.ObjectPath(self.active), timeout=dbus_timeout(self.end))
+        except (DeviceError, dbus.DBusException):
+            # Volatile profiles also leave when activation fails or the link disconnects.
+            return
+
+    def save_target(self, record, security, secret, *, replace_secret):
+        info = record["info"]
+        settings = {name: dict(values) for name, values in info.items()}
+        if not replace_secret:
+            settings["connection"]["autoconnect"] = dbus.Boolean(security in WIFI_PERSONAL)
+            if security in WIFI_PERSONAL:
+                settings[WIFI_SECURITY]["psk-flags"] = dbus.UInt32(0)
+        digest = settings_signature(settings)
+        if security in WIFI_PERSONAL:
+            settings[WIFI_SECURITY]["psk"] = dbus.String(secret)
+        args = dbus.Dictionary({}, signature="sv")
+        if record["version"]:
+            args["version-id"] = dbus.UInt64(record["version"])
+        deadline = self.authorize(modification_permission(info))
+        if self.activation() != 2:
+            fail("changed")
+        # The subscription was in place before AddAndActivateConnection2. A
+        # transition through NEED_AUTH permits NM agents or WPS to supply secrets.
+        self.drain_auth()
+        if security in WIFI_PERSONAL and self.auth_requested:
+            fail("credential_unverified")
+        if self.cancelled():
+            fail("cancelled")
+        out = interface(self.owner, record["path"], NM_PROFILE)
+        try:
+            flags = 1 | 0x40 if replace_secret else 1  # TO_DISK, and NO_REAPPLY on the old profile
+            check_write_deadline(deadline)
+            out.Update2(dbus.Dictionary(settings, signature="sa{sv}"), dbus.UInt32(flags), args,
+                        signature="a{sa{sv}}ua{sv}", timeout=dbus_timeout(self.end))
+        except dbus.DBusException as error:
+            name = dbus_error_name(error)
+            if name in NM_DENIED:
+                return {"status": "save_failed", "reason": "denied"}
+            if name == "VersionIdMismatch":
+                return {"status": "save_failed", "reason": "changed"}
+            if name not in NM_NO_REPLY | NM_NO_OWNER:
+                return {"status": "save_failed", "reason": "failed"}
+            acknowledged = False
+        else:
+            acknowledged = True
+        try:
+            if self.owner != nm_owner(self.end) or self.bus != bus_id(self.end):
+                fail("changed")
+            saved = profile_record(record["path"], self.owner, end=self.end, stable=True)
+            matched = (saved and saved["id"] == record["id"] and saved["kind"] == "saved"
+                       and not int(saved["props"]["Flags"]) & 1 and saved["digest"] == digest
+                       and profile_path(record["id"], self.owner, end=self.end) == record["path"])
+            if not matched or not acknowledged:
+                return {"status": "save_unknown"}
+        except (DeviceError, dbus.DBusException):
+            return {"status": "save_unknown"}
+        if replace_secret:
+            try:
+                # An intervening edit must not be used as the newly approved credential.
+                after = profile_record(saved["path"], self.owner, end=self.end, stable=True)
+                if not after or after["binding"] != saved["binding"] or self.activation() != 2:
+                    fail("changed")
+                self.start_saved(saved, reconnect=True)
+                self.wait(self.end)
+            except (DeviceError, dbus.DBusException) as error:
+                return {"status": "saved_reconnect_failed", "reason": outcome_reason(error)}
+        return {"status": "saved"}
+
+
+def outcome_reason(error):
+    if isinstance(error, DeviceError):
+        return str(error)
+    name = dbus_error_name(error)
+    if name in NM_DENIED:
+        return "denied"
+    if name in NM_NO_REPLY:
+        return "timeout"
+    if name in NM_NO_OWNER | NM_NO_OBJECT:
+        return "changed"
+    return "failed"
+
+
+def wifi_connect(target, secret, stored, session=None, *, save=True, replace_secret=False,
+                 cancelled=lambda: False):
+    if not isinstance(save, bool) or not isinstance(replace_secret, bool):
+        fail("invalid")
+    if replace_secret and (not save or stored is None or secret is None):
+        fail("invalid")
+    end = time.monotonic() + WIFI_OPERATION_WAIT
+    owner, bus = nm_owner(end), bus_id(end)
+    point = check_point(target, owner, bus, end=end)
+    profile, old = check_profile(stored, owner, bus, end=end) if stored is not None else (None, None)
+    if profile is not None and not matches_profile(point, profile):
+        fail("changed")
+    join = WifiJoin(owner, bus, point, session, cancelled, end)
+    if old is not None and not replace_secret:
+        if secret is not None or point["active_uuid"] == old["id"]:
+            fail("changed")
+        join.start_saved(old)
+        join.wait(join.wait_end)
+        return {"status": "connected"}
+    if replace_secret and not profile["replace_secret"]:
+        fail("unsupported")
+    trial_uuid = str(uuid.uuid4())
+    settings, security = trial_settings(point, trial_uuid, secret, old)
+    # Proof is scoped to the selected device and the current NM unique owner.
+    monitor = BUS.add_signal_receiver(join.observe_auth, signal_name="StateChanged",
+                                      dbus_interface=NM_DEVICE, bus_name=owner, path=point["device"])
+    try:
+        bus_id(end)
+        try:
+            join.start_trial(settings, trial_uuid)
+            join.wait(join.wait_end)
+        except (DeviceError, dbus.DBusException) as error:
+            if join.trial is not None:
+                try:
+                    if join.activation() == 2:
+                        return ({"status": "save_failed", "reason": outcome_reason(error)} if save
+                                else {"status": "temporary"})
+                except (DeviceError, dbus.DBusException):
+                    pass
+            join.withdraw_pending_trial()
+            raise
+        if not save:
+            return {"status": "temporary"}
+        try:
+            record = join.read_trial()
+            if security != str(record["info"].get(WIFI_SECURITY, {}).get("key-mgmt", "open")):
+                fail("changed")
+            if security in WIFI_PERSONAL and record["info"][WIFI_SECURITY].get("psk-flags") != 2:
+                fail("credential_unverified")
+            if old is not None:
+                _, record = check_profile(stored, owner, bus, end=end)
+            if join.activation() != 2:
+                fail("changed")
+            return join.save_target(record, security, secret, replace_secret=replace_secret)
+        except (DeviceError, dbus.DBusException) as error:
+            return {"status": "save_failed", "reason": outcome_reason(error)}
+    finally:
+        monitor.remove()
+
+
+def forget_status(target, owner, bus, *, end=None):
+    result = {"status": "unknown", "uuid": target["id"]}
+    if target.get("owner") != owner or target.get("bus") != bus:
+        return result
+    try:
+        path = profile_path(target["id"], owner, end=end)
+        if nm_owner(end) == owner and bus_id(end) == bus:
+            if path is None:
+                result["status"] = "deleted"
+            elif path == target["path"]:
+                record = profile_record(path, owner, end=end, stable=True)
+                if record and record["id"] == target["id"] and record["binding"] == target["binding"]:
+                    result["status"] = "present"
+    except (DeviceError, dbus.DBusException):
+        pass
+    return result
+
+
+def wifi_forget(request, session):
+    end = time.monotonic() + 12
+    owner, bus = nm_owner(end), bus_id(end)
+    target = request["profile"]
+    point = check_point(request["point"], owner, bus, end=end) if request.get("point") else None
+    profile, record = check_profile(target, owner, bus, end=end)
+    if point is not None and not matches_profile(point, profile):
+        fail("changed")
+    nm_write_authorized(owner, bus, session, "network-control", modification_permission(record["info"]),
+                        end=end, cancelled=lambda: input_closed(sys.stdin.fileno()))
+    try:
+        interface(owner, profile["path"], NM_PROFILE).Delete(timeout=dbus_timeout(end))
+    except dbus.DBusException as error:
+        if dbus_error_name(error) not in NM_NO_REPLY | NM_NO_OWNER | NM_NO_OBJECT:
+            raise
+    result = forget_status(target, owner, bus, end=end)
+    if result["status"] == "present":
+        result["status"] = "unknown"
+    return result
 
 
 def bt_objects(service=BLUEZ):
@@ -1005,7 +1640,14 @@ def dispatch(request):
     command = request.get("op")
     target = request.get("id", "")
     if command == "wifi":
-        return wifi_snapshot(request.get("quick", False), request.get("attempt"))
+        return wifi_snapshot(request.get("quick", False), request.get("profile_cursor"))
+    if command == "network.read":
+        return network_read(request.get("uuid"))
+    if command == "network.watch":
+        network_watch()
+        return None
+    if command == "wifi.forget_status":
+        return forget_status(request["profile"], nm_owner(), bus_id())
     if command == "bluetooth":
         return bt_snapshot(request.get("quick", False))
     if command == "ally.backlight.read":
@@ -1035,20 +1677,20 @@ def dispatch(request):
             fail("invalid")
         wifi_scan(session_id, automatic)
     elif command == "wifi.connect":
-        return wifi_connect(request["point"], request.get("secret"), request.get("profile"), session_id)
+        return wifi_connect(request["point"], request.pop("secret", None), request.get("profile"),
+                            session_id, save=request.get("save", True),
+                            replace_secret=request.get("replace_secret", False),
+                            cancelled=lambda: input_closed(sys.stdin.fileno()))
     elif command == "wifi.forget":
-        owner, deadline = radio_target(NM, session_id)
-        point = check_point(request["point"], service=owner) if request.get("point") else None
-        profile = check_profile(request["profile"], owner)
-        if point is not None and not matches_profile(point, profile):
-            fail("changed")
-        verify_radio_owner(NM, owner, deadline)
-        interface(owner, profile["path"], NM_SETTINGS + ".Connection").Delete(timeout=DBUS_TIMEOUT)
+        return wifi_forget(request, session_id)
     elif command == "wifi.disconnect":
-        owner, deadline = radio_target(NM, session_id)
-        point = check_point(request["point"], active_only=True, service=owner)
-        verify_radio_owner(NM, owner, deadline)
-        interface(owner, point["device"], NM + ".Device").Disconnect(timeout=DBUS_TIMEOUT)
+        owner, bus = nm_owner(), bus_id()
+        point = check_point(request["point"], owner, bus, active_only=True)
+        deadline = nm_write_authorized(owner, bus, session_id, "network-control")
+        if prop(owner, point["device"], NM_DEVICE, "ActiveConnection") != point["active"]:
+            fail("changed")
+        check_write_deadline(deadline)
+        interface(owner, point["device"], NM_DEVICE).Disconnect(timeout=DBUS_TIMEOUT)
     elif command == "bt.power":
         owner, deadline = radio_target(BLUEZ, session_id)
         bt_target(target, "Adapter1", owner)

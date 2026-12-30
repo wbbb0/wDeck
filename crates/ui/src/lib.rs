@@ -2165,15 +2165,12 @@ impl Runtime {
             footer = Some(rows);
         } else if tuning {
             let mut rows = Vec::new();
-            if c.panel()
-                .is_some_and(|p| p.editor.as_ref().is_some_and(|e| e.pad_edit()))
-            {
-                rows.push(hint(Nav::Left, "减小", Emphasis::Normal, false));
-                rows.push(hint(Nav::Right, "增大", Emphasis::Normal, false));
-                if c.panel()
-                    .and_then(Panel::field)
-                    .is_some_and(|f| matches!(f.control, Control::Curve(_)))
-                {
+            if let Some([x, y]) = c.panel().and_then(|p| p.editor.as_ref()?.pad_axes(&p.page)) {
+                if x {
+                    rows.push(hint(Nav::Left, "减小", Emphasis::Normal, false));
+                    rows.push(hint(Nav::Right, "增大", Emphasis::Normal, false));
+                }
+                if y {
                     rows.push(hint(Nav::Up, "提高", Emphasis::Normal, false));
                     rows.push(hint(Nav::Down, "降低", Emphasis::Normal, false));
                 }
@@ -2240,9 +2237,13 @@ impl Runtime {
                 }
                 if p.page.tabs {
                     if let Some(field) = p.field() {
-                        if matches!(field.control, Control::Curve(_)) {
-                            add(hint(Nav::Left, "上一个", Emphasis::Normal, false));
-                            add(hint(Nav::Right, "下一个", Emphasis::Normal, false));
+                        if let (Control::Curve(curve), Some(editor)) = (&field.control, &p.editor) {
+                            for (nav, label) in [(Nav::Left, "上一个"), (Nav::Right, "下一个")]
+                            {
+                                if editor.adjacent(curve, nav).is_some() {
+                                    add(hint(nav, label, Emphasis::Normal, false));
+                                }
+                            }
                         }
                         let metadata = p.metadata_text(field);
                         let caption = match &field.control {

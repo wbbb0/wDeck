@@ -6,7 +6,7 @@ use super::{input::range_value, Action, Context, Panel};
 use plot::Plot;
 use std::time::{Duration, Instant};
 use wdeck_protocol::{
-    Command, Control, CurveAxis, Field, Nav, Page, PreviewPhase, PreviewState, RangeEdit,
+    Command, Control, Curve, CurveAxis, Field, Nav, Page, PreviewPhase, PreviewState, RangeEdit,
 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -140,6 +140,17 @@ impl Editor {
             }
         }) {
             editor.point = editor.point.min(curve.points.len() - 1);
+            if !curve.editable(editor.point) {
+                editor.point = (0..curve.points.len())
+                    .find(|&i| curve.editable(i))
+                    .unwrap();
+            }
+            if editor
+                .fine
+                .is_some_and(|axis| !curve.editable_axes(editor.point)[axis])
+            {
+                editor.fine = Some(editor.first_axis(curve));
+            }
         }
         *slot = Some(Box::new(editor));
     }
@@ -150,14 +161,31 @@ impl Editor {
         }
         self.fine = None;
     }
+    fn first_axis(&self, curve: &Curve) -> usize {
+        usize::from(!curve.editable_axes(self.point)[0])
+    }
     pub fn adjusting(&self) -> bool {
         self.gesture.is_some()
     }
     pub fn moving_point(&self, index: usize) -> bool {
         self.fine.is_none() && matches!(self.value(index), Some(Value::Point(..)))
     }
-    pub fn pad_edit(&self) -> bool {
-        self.gesture.as_ref().is_some_and(|g| g.pointer.is_none())
+    pub fn pad_axes(&self, page: &Page) -> Option<[bool; 2]> {
+        let g = self.gesture.as_ref().filter(|g| g.pointer.is_none())?;
+        Some(match &page.fields[g.index].control {
+            Control::Curve(c) => c.editable_axes(self.point),
+            _ => [true, false],
+        })
+    }
+    pub fn adjacent(&self, c: &Curve, n: Nav) -> Option<usize> {
+        if self.fine.is_some() {
+            return None;
+        }
+        match n {
+            Nav::Left => (0..self.point).rev().find(|&i| c.editable(i)),
+            Nav::Right => (self.point + 1..c.points.len()).find(|&i| c.editable(i)),
+            _ => None,
+        }
     }
     fn value(&self, i: usize) -> Option<Value> {
         self.gesture
@@ -353,26 +381,27 @@ impl Editor {
         };
         if let Control::Curve(c) = &f.control {
             match n {
-                Nav::Left if self.fine.is_some() => self.fine = Some(0),
-                Nav::Right if self.fine == Some(0) => self.fine = Some(1),
-                Nav::Left => self.select(&p.page, self.point.saturating_sub(1)),
-                Nav::Right if self.fine.is_none() && self.point + 1 < c.points.len() => {
-                    self.select(&p.page, self.point + 1)
+                Nav::Left if self.fine.is_some() => self.fine = Some(self.first_axis(c)),
+                Nav::Right if self.fine == Some(0) && c.editable_axes(self.point)[1] => {
+                    self.fine = Some(1)
                 }
-                Nav::Down if self.fine.is_none() => self.fine = Some(0),
+                Nav::Left | Nav::Right => {
+                    if let Some(i) = self.adjacent(c, n) {
+                        self.select(&p.page, i);
+                    } else {
+                        return n == Nav::Left;
+                    }
+                }
+                Nav::Down if self.fine.is_none() => self.fine = Some(self.first_axis(c)),
                 Nav::Up if self.fine.is_some() => self.fine = None,
                 _ => return false,
             }
             return true;
         }
         if matches!(n, Nav::Left | Nav::Up) && p.step(n) {
-            self.fine = if n == Nav::Up
-                && p.field()
-                    .is_some_and(|f| matches!(f.control, Control::Curve(_)))
-            {
-                Some(0)
-            } else {
-                None
+            self.fine = match (n, p.field().map(|f| &f.control)) {
+                (Nav::Up, Some(Control::Curve(c))) => Some(self.first_axis(c)),
+                _ => None,
             };
             return true;
         }
@@ -437,7 +466,11 @@ impl Editor {
             return;
         };
         match (&field.control, phase) {
-            (Control::Curve(_), "step") if (x == 0. || x == 1.) && y.abs() == 1. => {
+            (Control::Curve(c), "step")
+                if (x == 0. || x == 1.)
+                    && y.abs() == 1.
+                    && c.editable_axes(self.point)[x as usize] =>
+            {
                 self.fine = Some(x as usize);
                 if self.begin(&p.page, index, None, None) {
                     self.change(

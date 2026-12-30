@@ -246,6 +246,55 @@ def exercise(link, tmp, task):
             assert command() == {"Field": dict(key="shape", revision=revision, value=value)}
             fence()
 
+        def endpoint(revision, value, phases=("Update", "End")):
+            for phase in phases:
+                data = command()["Preview"]
+                assert (data["phase"], data["value"]) == (phase, value), data
+            assert command() == {"Field": dict(key="shape", value=value, revision=revision)}
+            fence()
+
+        # The last point has a fixed temperature. Clicking its disabled
+        # horizontal control or dragging sideways cannot emit a preview.
+        draft = page(14)
+        graph = draft["fields"][0]["control"]["Curve"]
+        graph.update(linked=True, gap=1, minimum=16, lower_bound=[],
+                     points=[[42, 16], [55, 24], [65, 40], [90, 80], [95, 100]],
+                     limits=[[20, 47]] + [[20, 94]] * 3 + [[95, 95]],
+                     y_limits=[[0, 100]] * 4 + [[80, 100]])
+        send(link, {"Page": draft})
+        send(link, {"Theme": dict(light=False, reduced=True)})
+        fence()
+        xd("mousemove", 656, 278, "click", 1)
+        assert ring(smoke["screenshot"](tmp, "fixed"), (656, 278))
+        xd("mousedown", 1, "mousemove", 520, 278, "mouseup", 1)
+        xd("mousemove", 79, 512, "click", 1)
+        nav("a", "left", "right")
+        fence()
+        nav("down", "a")
+        endpoint(14, "4,95,99")
+
+        send(link, {"Page": dict(draft, revision=15)})
+        fence()
+        xd("mousemove", 656, 278, "mousedown", 1, "mousemove", 470, 410, "mouseup", 1)
+        endpoint(15, "4,95,80")
+
+        # A fully fixed prefix retains its line but no selectable handles.
+        # The sole endpoint and simulation row share the width of the form.
+        points = [[44, 13], [53, 19], [60, 22], [70, 25], [75, 31],
+                  [78, 41], [84, 60], [90, 80], [95, 93]]
+        graph.update(minimum=13, baseline=False, band=0, points=points,
+                     limits=[[x, x] for x, _ in points],
+                     y_limits=[[y, y] for _, y in points[:-1]] + [[80, 100]])
+        draft.update(revision=16, note="", fields=draft["fields"][:2] + draft["fields"][-3:])
+        send(link, {"Page": draft})
+        send(link, {"Theme": dict(light=True, reduced=True)})
+        fence()
+        xd("mousemove", 860, 366, "click", 1)
+        xd("mousemove", 79, 512, "click", 1)
+        fence()
+        xd("mousemove", 1197, 513, "click", 1)
+        endpoint(16, "8,95,94", ("End",))
+
 
 if __name__ == "__main__":
     if os.environ.get("WD_ISOLATED") != "1":

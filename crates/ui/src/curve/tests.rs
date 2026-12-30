@@ -415,6 +415,142 @@ fn staggered_numbers_fit_uneven_clusters_at_both_edges() {
 }
 
 #[test]
+fn fixed_endpoint_keeps_a_vertical_edit_across_drag_fine_tuning_and_reentry() {
+    let mut pg = page(0, 1);
+    let Control::Curve(c) = &mut pg.fields[2].control else {
+        unreachable!()
+    };
+    c.linked = true;
+    c.gap = 1;
+    c.x.unit = "°C".into();
+    c.points = vec![(91, 12), (92, 38), (93, 64), (94, 90), (95, 95)];
+    c.limits = vec![(0, 94); 5];
+    c.limits[4] = (95, 95);
+    c.y_limits = vec![(0, 100); 5];
+    c.y_limits[4] = (80, 100);
+    assert!(c.valid());
+    let mut p = Panel::new(pg.clone());
+    let mut m = Metrics::new(&p.page, 340., false, true);
+    m.curve_height = 246.;
+    let mut out = Vec::new();
+    let mut editor = p.editor.take().unwrap();
+    let view = editor.render(&p.page, m, Default::default());
+    assert_eq!(view.fixed_end, "95°C 固定");
+    for (i, pin) in view.points.iter().enumerate() {
+        assert_eq!(pin.number, i as i32 + 1);
+        assert!((view.top..=view.bottom).contains(&pin.y));
+        for q in view.points.iter().take(i) {
+            assert!((pin.x - q.x).hypot(pin.y - q.y) >= 14.);
+        }
+        assert_eq!(editor.plot.hit(pin.x, pin.y, 0), Some(i));
+    }
+    let pin = view.points.row_data(4).unwrap();
+    editor.touch(&mut p, 1, "down:shape", pin.x, pin.y, &mut out);
+    editor.touch(&mut p, 1, "move:shape", -500., pin.y, &mut out);
+    assert_eq!(editor.value(0), Some(Value::Point(4, 95, 95)));
+    editor.touch(&mut p, 1, "move:shape", -500., 500., &mut out);
+    let drag = editor.render(&p.page, m, view);
+    assert!(drag.lock_x && !drag.lock_y);
+    assert_eq!(
+        drag.points.row_data(3).unwrap().anchor_y,
+        drag.points.row_data(4).unwrap().anchor_y
+    );
+    editor.touch(&mut p, 1, "up:shape", -500., 500., &mut out);
+    assert!(matches!(out.pop(), Some(Command::Field { value, .. }) if value=="4,95,80"));
+    out.clear();
+    p.editor = Some(editor);
+    p.replace(page(1, 2));
+    pg.revision = 3;
+    p.replace(pg);
+    assert_eq!(p.editor.as_ref().unwrap().point, 4);
+    input(
+        &mut p,
+        Action::Gesture("tune:step:shape".into(), 0., -1.),
+        &mut out,
+    );
+    assert!(out.is_empty() && p.editor.as_ref().unwrap().fine.is_none());
+    nav(&mut p, Nav::Down, &mut out);
+    nav(&mut p, Nav::Left, &mut out);
+    assert_eq!(p.editor.as_ref().unwrap().fine, Some(1));
+    nav(&mut p, Nav::A, &mut out);
+    assert_eq!(
+        p.editor.as_ref().unwrap().pad_axes(&p.page),
+        Some([false, true])
+    );
+    nav(&mut p, Nav::Up, &mut out);
+    nav(&mut p, Nav::A, &mut out);
+    assert!(matches!(out.pop(), Some(Command::Field { value, .. }) if value=="4,95,96"));
+}
+
+#[test]
+fn fixed_prefix_is_drawn_but_never_intercepts_selection_or_navigation() {
+    let mut pg = page(0, 1);
+    pg.fields
+        .retain(|f| matches!(f.key.as_str(), "test" | "shape"));
+    for (nav, key) in [(Nav::X, "reset"), (Nav::Y, "save"), (Nav::B, "back")] {
+        pg.push(
+            Field::new(key, key)
+                .action()
+                .footer(nav, Default::default()),
+        );
+    }
+    let Control::Curve(c) = &mut pg.fields[1].control else {
+        unreachable!()
+    };
+    c.linked = true;
+    c.baseline = false;
+    c.band = 0;
+    c.points = vec![
+        (44, 13),
+        (53, 19),
+        (60, 22),
+        (70, 25),
+        (75, 31),
+        (78, 41),
+        (84, 60),
+        (90, 80),
+        (95, 93),
+    ];
+    c.limits = c.points.iter().map(|&(x, _)| (x, x)).collect();
+    c.y_limits = c.points.iter().map(|&(_, y)| (y, y)).collect();
+    c.y_limits[8] = (80, 100);
+    c.lower_bound.clear();
+    assert!(c.valid());
+    let mut p = Panel::new(pg);
+    assert_eq!(p.page.fields.len(), 2);
+    let mut m = Metrics::new(&p.page, 960., false, true);
+    m.measure_primary(&p.page, 400.);
+    assert_eq!(m.split, 0.);
+    let editor = p.editor.as_mut().unwrap();
+    let view = editor.render(&p.page, m, Default::default());
+    assert_eq!(view.selected, 8);
+    assert_eq!(view.points.row_data(8).unwrap().number, 1);
+    for pin in view.points.iter().take(8) {
+        assert_eq!(pin.number, 0);
+        assert!(editor.plot.hit(pin.x, pin.y, 8).is_none());
+    }
+    let mut out = Vec::new();
+    for n in [Nav::Left, Nav::Down, Nav::Down] {
+        nav(&mut p, n, &mut out);
+    }
+    assert_eq!(p.field().unwrap().key, "test");
+    nav(&mut p, Nav::Up, &mut out);
+    assert_eq!(p.editor.as_ref().unwrap().fine, Some(1));
+    nav(&mut p, Nav::Up, &mut out);
+    assert_eq!(p.editor.as_ref().unwrap().point, 8);
+    for n in [Nav::A, Nav::Right, Nav::Left, Nav::A] {
+        nav(&mut p, n, &mut out);
+    }
+    assert!(out.is_empty());
+    input(
+        &mut p,
+        Action::Gesture("tune:step:shape".into(), 1., 1.),
+        &mut out,
+    );
+    assert!(matches!(out.pop(),Some(Command::Field { value,.. }) if value=="8,95,94"));
+}
+
+#[test]
 fn protection_lifts_zero_requests_after_start_and_covers_the_high_end() {
     let pg = page(0, 1);
     let Control::Curve(mut c) = pg.field("shape").unwrap().control.clone() else {

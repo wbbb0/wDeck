@@ -34,34 +34,64 @@ impl Plot {
         }
     }
     fn handles(&self, c: &Curve, points: &[(i32, i32)], selected: usize) -> Vec<PlotPoint> {
-        let mut projected: Vec<_> = points.iter().map(|&(a, b)| self.point(c, a, b)).collect();
+        let mut count = 0;
+        let mut projected: Vec<_> = points
+            .iter()
+            .enumerate()
+            .map(|(i, &(a, b))| {
+                let mut p = self.point(c, a, b);
+                if c.editable(i) {
+                    count += 1;
+                    p.number = count;
+                }
+                p
+            })
+            .collect();
         // Keep exact X coordinates. Stagger only colliding numbers, with a
         // stem to the true point. Selection must not move a touch target.
         for i in 1..projected.len() {
             let (placed, rest) = projected.split_at_mut(i);
             let p = &mut rest[0];
+            if p.number == 0 {
+                continue;
+            }
             let fits = |y: f32| {
                 (self.top..=self.bottom).contains(&y)
-                    && placed.iter().all(|q| (p.x - q.x).hypot(y - q.y) >= 14.)
+                    && placed
+                        .iter()
+                        .all(|q| q.number == 0 || (p.x - q.x).hypot(y - q.y) >= 14.)
             };
             if !fits(p.y) {
-                // Search the boundaries of occupied intervals. Even three
-                // full 32-unit intervals cannot fill the 100-unit plot.
                 if let Some(y) = placed
                     .iter()
+                    .filter(|q| q.number > 0)
                     .flat_map(|q| [q.y - 16., q.y + 16.])
                     .filter(|&y| fits(y))
                     .min_by(|a, b| (a - p.anchor_y).abs().total_cmp(&(b - p.anchor_y).abs()))
                 {
                     p.y = y;
+                } else {
+                    // Five or more handles can fill every free interval.
+                    // Reserve a row for each remaining number (at most eight).
+                    let step = ((self.bottom - self.top) / (count - 1) as f32).min(16.);
+                    let mut ceiling = self.bottom;
+                    for pin in projected.iter_mut().filter(|q| q.number > 0) {
+                        let floor = self.top + (count - pin.number) as f32 * step;
+                        pin.y = pin.anchor_y.min(ceiling).max(floor);
+                        ceiling = pin.y - step;
+                    }
+                    break;
                 }
             }
         }
         for i in 0..projected.len() {
             let p = &projected[i];
+            if p.number == 0 {
+                continue;
+            }
             let mut diameter: f32 = if i == selected { 28. } else { 21. };
             for (j, q) in projected.iter().enumerate() {
-                if i != j {
+                if i != j && q.number > 0 {
                     diameter = diameter.min((p.x - q.x).hypot(p.y - q.y) - 2.);
                 }
             }
@@ -75,6 +105,7 @@ impl Plot {
         self.handles
             .iter()
             .enumerate()
+            .filter(|(_, p)| p.number > 0)
             .filter_map(|(i, p)| {
                 let dx = (p.x - x).abs();
                 let dy = (p.y - y).abs();
@@ -237,6 +268,7 @@ impl Editor {
             plot.handles(c, points, self.point),
             |updated| plot.handles = updated,
         );
+        let [can_x, can_y] = c.editable_axes(self.point);
         let mut view = CurveView {
             points: plot.handles.clone(),
             linked: c.linked,
@@ -249,6 +281,13 @@ impl Editor {
             bottom: plot.bottom,
             baseline: c.baseline,
             x_ticks: strings(ticks(&c.x, if width > 400. { 4 } else { 2 })),
+            lock_x: !can_x,
+            lock_y: !can_y,
+            fixed_end: if c.editable_axes(points.len() - 1) == [false, true] {
+                format!("{}{} 固定", points.last().unwrap().0, c.x.unit).into()
+            } else {
+                Default::default()
+            },
             y_ticks: strings(ticks(&c.y, 4)),
             selected: self.point as i32,
             fine: self.fine.map_or(-1, |axis| axis as i32),

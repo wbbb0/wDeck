@@ -47,11 +47,15 @@ export component CurveEditor inherits Rectangle {
         font-size:(root.data.linked ? 11.5 : 14)*root.u;wrap:word-wrap;
         font-weight:650;color:root.editing ? Palette.accent-ink : Palette.ink;
     }
-    for name[i] in data.x-ticks : Rectangle {
-        x:root.left + i*(root.right - root.left)/max(1,root.data.x-ticks.length - 1);
-        y:root.top;width:root.u;height:root.bottom - root.top;background:Palette.line;
+    private property <length> end-x:data.points[data.points.length - 1].x*u;
+    for i in (data.x-ticks.length + (data.fixed-end!="" ? 1 : 0)) : Rectangle {
+        property <bool> locked:i==root.data.x-ticks.length;
+        x:locked ? root.end-x : root.left + i*(root.right - root.left)/max(1,root.data.x-ticks.length - 1);
+        y:root.top;width:root.u;height:root.bottom - root.top;background:locked ? Palette.subtle : Palette.line;
         Label {x:-self.width/2;y:parent.height + 20*root.u;width:64*root.u;height:20*root.u;
-            text:name;color:Palette.subtle;horizontal-alignment:center;font-size:12*root.u;}
+            visible:parent.locked || root.data.fixed-end=="" || abs(parent.x - root.end-x)>54*root.u;
+            text:parent.locked ? root.data.fixed-end : root.data.x-ticks[i];
+            color:parent.locked ? Palette.accent-ink : Palette.subtle;horizontal-alignment:center;font-size:12*root.u;}
     }
     for name[i] in data.y-ticks : Rectangle {
         x:root.left;y:root.bottom - i*(root.bottom - root.top)/max(1,root.data.y-ticks.length - 1);
@@ -106,6 +110,7 @@ export component CurveEditor inherits Rectangle {
         pan(phase,dy)=>{root.pan(phase,dy);}wheel(dx,dy)=>{root.wheel(dy);}
     }
     for point[i] in data.points : Rectangle {
+        visible:point.number>0;
         x:point.x*root.u - self.width/2;y:point.y*root.u - self.height/2;
         width:root.data.handle-size*root.u;height:self.width;
         Rectangle {
@@ -116,7 +121,7 @@ export component CurveEditor inherits Rectangle {
             width:bounds.width;height:bounds.height;border-radius:bounds.radius;
             background:self.adjusting ? Palette.ink : self.current ? Palette.accent : Palette.paper;
             border-width:(point.diameter<18 ? 1 : 2)*root.u;border-color:Palette.accent-edge;
-            Label {text:i+1;horizontal-alignment:center;font-weight:750;
+            Label {text:point.number;horizontal-alignment:center;font-weight:750;
                 font-size:min(14,point.diameter - 2)*root.u;
                 color:parent.adjusting ? Palette.paper : parent.current ? Palette.on-accent : Palette.ink;}
         }
@@ -134,11 +139,14 @@ export component CurveEditor inherits Rectangle {
         }
     }
     for value[i] in data.values : Rectangle {
+        property <bool> locked:i==0 ? root.data.lock-x : root.data.lock-y;
         property <CurveBounds> bounds:CurveLayout.fine(i,parent.width,parent.height);
         x:bounds.x;y:bounds.y;width:bounds.width;height:bounds.height;
         border-radius:bounds.radius;background:Palette.raised;
-        Label {x:44*root.u;width:parent.width - 2*self.x;text:value;horizontal-alignment:center;font-weight:700;}
-        for side in 2 : Rectangle {
+        Label {x:(parent.locked ? 4 : 44)*root.u;width:parent.width - 2*self.x;
+            text:parent.locked ? value + "  已锁定" : value;color:parent.locked ? Palette.low : Palette.ink;
+            horizontal-alignment:center;font-weight:700;}
+        for side in (locked ? 0 : 2) : Rectangle {
             x:side*(parent.width - self.width);width:44*root.u;height:parent.height;
             Label {text:side==0 ? "−" : "+";font-size:21*root.u;color:Palette.accent-ink;horizontal-alignment:center;}
             ScrollSurface {

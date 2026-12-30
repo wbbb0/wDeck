@@ -128,6 +128,15 @@ impl Browser {
             if !same_connections || !self.panel.keeps_scroll_layout(&page) {
                 self.layout = self.layout.wrapping_add(1);
             }
+            // A removed pin belongs to Network Storage. Do not let the next
+            // activation fall through to an unrelated location or sharing.
+            if !same_connections
+                && self.panel.field().is_some_and(|field| {
+                    field.key.starts_with("net.") && page.field(&field.key).is_none()
+                })
+            {
+                self.panel.locate("net");
+            }
             self.panel.replace(page);
         }
     }

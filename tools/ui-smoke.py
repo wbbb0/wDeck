@@ -1392,6 +1392,22 @@ def exercise_network(app, out, tmp):
         browse_applied(link)
     folder=dict(name="Game",directory=True)
     exe=dict(name="Start.exe",directory=False)
+    # Unpinning a connection should return focus to Network Storage, even
+    # when a second pin or the file sharing action now occupies its row.
+    with client(app, "files", tmp) as (link, _):
+        second = dict(info, key="c2", label="第二个连接")
+        def pins(*rows):
+            return {"Network": {"Catalog": [dict(info=row, connected=False, busy=False)
+                                             for row in rows]}}
+        root(pins(info, second))
+        for remaining in ([second], []):
+            nav("down")
+            send(link, pins(*remaining))
+            browse_applied(link)
+            nav("a")
+            browse_applied(link)
+            nav("b")
+            browse_applied(link)
     # A Result carries only a serial. Deliver both replies in reverse order
     # while the ordinary tab / original wizard is in the background.
     for role in ("files", "import"):

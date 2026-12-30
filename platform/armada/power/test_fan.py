@@ -90,6 +90,17 @@ class HotPointTest(unittest.TestCase):
                                 self.assertEqual((p.target, output), (pwm, pwm))
                                 self.assertEqual(step(p, 3001, pwm, 100), pwm)
 
+    def test_filtered_readout_stays_below_threshold_until_protection_applies(self):
+        for board in self.boards:
+            p = self.active(board)
+            p.filtered = 94.9999
+            step(p, 1, 40, 92, 94, regular=False)
+            self.assertEqual(p.status()["temp_mc"], 94999)
+            self.assertNotEqual(p.reason, "hot")
+            p.filtered = 95
+            self.assertEqual(step(p, 2, p.pwm, 90, 90, regular=False), 255)
+            self.assertEqual((p.status()["temp_mc"], p.reason), (95000, "hot"))
+
     def test_static_prefix_and_odin_points_cannot_be_forged(self):
         for board in self.boards:
             p = self.active(board)
@@ -141,6 +152,82 @@ class HotPointTest(unittest.TestCase):
                 p = self.active(board)
                 self.assertEqual(step(p, 1, 40, 50, 95, online=None), 255)
                 self.assertEqual(p.reason, "power")
+
+    def test_low_simulation_cannot_skip_real_ramp_tick_or_cancelled_return(self):
+        for board in self.boards:
+            for profile in ("eco", "balanced"):
+                for mode in ("active", "cancel", "expired"):
+                    with self.subTest(board=board, profile=profile, mode=mode):
+                        real, audition = self.active(board), self.active(board)
+                        for p in (real, audition):
+                            step(p, 0, 64, 70)
+                        audition.command(preview(audition, 2999, 1, profile), 2999)
+                        step(audition, 2999, audition.pwm, 94, regular=False)
+                        if mode == "cancel":
+                            audition.command(dict(op="cancel"), 3000)
+                        now = 4799 if mode == "expired" else 3000
+                        expected = step(real, now, real.pwm, 94)
+                        self.assertEqual(expected, 116 if board == self.boards[0] else 100)
+                        self.assertGreaterEqual(step(audition, now, audition.pwm, 94), expected)
+                        self.assertEqual(audition.normal, real.normal)
+                        if mode != "active":
+                            self.assertIsNone(audition.preview)
+                            self.assertIsNone(audition.next_step)
+
+    def test_low_simulation_never_drains_real_history_after_a_peak(self):
+        for board in self.boards:
+            for profile in ("eco", "balanced"):
+                with self.subTest(board=board, profile=profile):
+                    p = self.active(board)
+                    self.assertEqual(step(p, 0, 64, 55, 95), 255)
+                    p.command(preview(p, 1, 1, profile), 1)
+                    for now in (1, 301, 601, 901, 1201, 1801):
+                        self.assertEqual(step(p, now, p.pwm, 55, 94.9, regular=False), 255)
+                        self.assertIsNone(p.next_step)
+                    self.assertIsNone(p.preview)
+                    self.assertEqual(step(p, 3000, p.pwm, 55, 94.9), 249)
+
+    def test_real_current_profile_edit_can_lower_demand_until_cancelled(self):
+        p = self.active(self.boards[0])
+        self.assertEqual(step(p, 0, 64, 65), 64)
+        q = preview(p, 1, 1)
+        q["curve"]["points"][1][1] = 16
+        p.command(q, 1)
+        self.assertEqual(step(p, 1, 64, 65, regular=False), 40)
+        self.assertEqual((p.normal, p.target), (64, 0))
+        p.command(dict(op="cancel"), 2)
+        self.assertEqual(step(p, 2, 40, 65, regular=False), 64)
+        self.assertIsNone(p.next_step)
+
+    def test_real_start_uses_current_profile_boost_and_simulated_start_uses_draft(self):
+        for actual in (True, False):
+            with self.subTest(actual=actual):
+                p = self.active(self.boards[0])
+                p.profiles["balanced"]["boost"] = dict(enabled=True, strength=100, duration_ms=3000)
+                self.assertEqual(step(p, 0, 0, 30), 0)
+                q = preview(p, 2800, 1, "eco")
+                q["curve"]["boost"] = dict(enabled=False, strength=65)
+                p.command(q, 2800)
+                self.assertEqual(step(p, 2800, 0, 30, regular=False), 0)
+                if not actual:
+                    q.update(at_ms=3000, step=7)
+                    p.command(q, 3000)
+                temp = 50 if actual else 30
+                pwm, boost = p.plan(3000, True, 0, (temp, temp), False, 0, .5)
+                self.assertEqual((pwm, boost), (255, (255, 3000)) if actual else (48, (0, 1000)))
+
+    def test_switch_preserves_live_filtered_temperature_until_a_real_tick(self):
+        for board in self.boards:
+            with self.subTest(board=board):
+                p = self.active(board, hot=80)
+                self.assertEqual(step(p, 0, 40, 97, 97), 204)
+                p.switch("performance")
+                self.assertEqual(step(p, 1000, p.pwm, 94, 94, regular=False), 255)
+                self.assertEqual(p.filtered, 97)
+                self.assertEqual(step(p, 3000, p.pwm, 94, 94), 255)
+                self.assertEqual(p.filtered, 95.5)
+                p.reset(p.profile, "sleep")
+                self.assertIsNone(p.filtered)
 
     def test_higher_draft_never_seeds_the_normal_ramp(self):
         for board in self.boards:
@@ -554,8 +641,9 @@ class FakePower:
         (self.fan_hwmon / "name").write_text("pwmfan")
         self.temp_paths = []
         for name, temp in zip(("cpu0", "cpu1", "gpu0", "mem0"), (32000, 34000, 33000, 35000)):
-            zone = root / name
+            zone = root / f"thermal_zone{len(self.temp_paths)}"
             zone.mkdir()
+            (root / name).symlink_to(zone)
             (zone / "type").write_text(name)
             (zone / "temp").write_text(str(temp))
             self.temp_paths.append(zone / "temp")

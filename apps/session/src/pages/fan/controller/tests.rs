@@ -718,6 +718,31 @@ fn renew_does_not_extend_user_activity_and_profile_epoch_resets_preview() {
 }
 
 #[test]
+fn filtered_readout_and_marker_do_not_round_up_to_the_thermal_endpoint() {
+    let mut fan = hot_fixture(true);
+    let editor = Editor::new(&fan).unwrap();
+    for (mc, degree, label) in [
+        (94_900, 94, "滤波 94.9°C"),
+        (94_999, 94, "滤波 94.9°C"),
+        (95_000, 95, "滤波 95.0°C"),
+        (95_100, 95, "滤波 95.1°C"),
+    ] {
+        let status = fan.status.as_mut().unwrap();
+        status.temp_mc = Some(mc);
+        // A real hotspot can trigger even before the filtered mean catches up.
+        status.reason = Reason::Hot;
+        let state = fan.feedback(&editor, 1, false);
+        assert_eq!(state.marker.unwrap().0, degree);
+        assert!(state.text.contains(label));
+        assert!(state.text.contains("高温保护"));
+    }
+    fan.status.as_mut().unwrap().temp_mc = None;
+    let state = fan.feedback(&editor, 1, false);
+    assert!(state.text.contains("滤波 —"));
+    assert!(state.marker.is_none());
+}
+
+#[test]
 fn accepted_is_not_applied_and_feedback_tracks_the_actual_profile() {
     let mut fan = fixture();
     let mut editor = Editor::new(&fan).unwrap();

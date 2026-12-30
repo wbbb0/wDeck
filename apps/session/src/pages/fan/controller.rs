@@ -469,12 +469,16 @@ impl Controller {
         };
         state.active = s.profile.map(|p| p as usize);
         let percent = |v: u8| (i32::from(v) * 100 + 127) / 255;
-        let temp = s.temp_mc.map(|mc| (f64::from(mc) / 1000.).round() as i32);
-        let real = temp.map_or_else(|| "—".to_owned(), |v| format!("{v}°C"));
+        // Keep both the cursor and readout on the measured side of 95°C.
+        let temp = s.temp_mc.map(|mc| mc.div_euclid(1000));
+        let real = s.temp_mc.map_or_else(
+            || "—".to_owned(),
+            |mc| format!("{:.1}°C", f64::from(mc.div_euclid(100)) / 10.),
+        );
         let output = s
             .pwm
             .map_or_else(|| "—".to_owned(), |v| format!("{}%", percent(v)));
-        let mut labels = vec![format!("{real} · 实际 {output}")];
+        let mut labels = vec![format!("滤波 {real} · 实际 {output}")];
         if let Some(a) = self
             .audition
             .as_ref()

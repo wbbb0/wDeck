@@ -183,7 +183,7 @@ class Policy:
     def status(self):
         return dict(profile=self.profile, epoch=self.epoch, accepted=self.accepted,
                     applied=self.applied, pwm=self.pwm, target=self.target,
-                    temp_mc=None if self.filtered is None else round(self.filtered * 1000),
+                    temp_mc=None if self.filtered is None else math.floor(self.filtered * 1000),
                     preview=self.preview and self.preview["profile"], reason=self.reason)
 
     def cancel(self):
@@ -202,10 +202,9 @@ class Policy:
         # A fast return must use the real shadow, not inherit the last
         # audition PWM as a new several-minute normal ramp.
         returning = self.preview is not None or self.next_step is not None
-        previous, last_tick = self.normal, self.last_tick
+        previous, last_tick, filtered = self.normal, self.last_tick, self.filtered
         self.reset(profile, "automatic")
-        self.last_tick = last_tick
-        self.normal = previous
+        self.normal, self.last_tick, self.filtered = previous, last_tick, filtered
         if returning:
             self.next_step = 0
 
@@ -320,7 +319,8 @@ class Policy:
         self.normal = max(self.normal, safety)
         self.target = wanted
         self.reason = "normal"
-        goal = self.normal
+        goal = normal_floor = self.normal
+        start_curve = curve
         required = wanted
         if self.preview:
             draft, name, step = (self.preview[key] for key in ("curve", "profile", "step"))
@@ -332,23 +332,34 @@ class Policy:
             simulated = 15 + 5 * step if step else temp
             self.target, preview_limit = evaluate(self.caps, name, draft, simulated, self.preview_off)
             self.preview_off = self.target == 0
-            demand, demand_limit = (evaluate(self.caps, name, draft, temp, current == 0)
-                                    if name == self.profile else (wanted, limited))
-            effective = draft if name == self.profile else curve
-            if not demand and peak >= effective["points"][0][0] + (effective["h"] if not current else 0):
-                demand = self.caps["min_pwm"]
-            goal = required = max(demand, self.target)
-            self.reason = "demand" if demand > self.target else "preview"
+            demand, demand_limit = wanted, limited
+            if name == self.profile or not self.normal:
+                start_curve = draft
+            if name == self.profile and draft != curve:
+                demand, demand_limit = evaluate(self.caps, name, draft, temp, current == 0)
+                if not demand and peak >= draft["points"][0][0] + (draft["h"] if not current else 0):
+                    demand = self.caps["min_pwm"]
+                # Only a real change to this profile can audition a lower
+                # output. Moving the simulated temperature cannot do so.
+                if demand < wanted:
+                    normal_floor = min(demand, self.normal)
+            required = max(demand, self.target)
+            goal = max(normal_floor, required)
+            self.reason = "demand" if goal > self.target else "preview"
             limited = demand_limit if demand > self.target else preview_limit
         # Compare against the requested target, before the ramp and safety
         # floors. A connected charger or a warm sensor alone is not a limit.
-        if safety > required:
+        # At 95°C the endpoint can equal the curve target while still
+        # overriding the normal ramp. Report that active protection too.
+        if safety > required or (hot and guard and guard == safety == required):
             self.reason = "hot" if guard == safety else "charging"
         elif self.caps.get("linked") or limited == "hot":
             self.reason = limited or self.reason
         if self.caps.get("linked") and self.motion.floor(now) > max(safety, goal, required):
             self.reason = "boost"
-        safety = max(safety, self.motion.floor(now))
+        # Clamp both the goal and the post-ramp write. A periodic increase
+        # can land between preview steps, including while returning to normal.
+        safety = max(safety, self.motion.floor(now), normal_floor)
         goal = max(safety, goal)
         # Keep the boost out of the normal ramp history. Only the hardware
         # readback starts its timer, and later edits cannot change that floor.
@@ -359,7 +370,7 @@ class Policy:
                 self.normal = max(self.normal, wanted)
                 goal = max(goal, wanted)
             boost = (Start(0, 0) if "fixed" in self.caps else
-                     start_floor(self.preview["curve"] if self.preview else curve))
+                     start_floor(start_curve))
             if self.caps.get("linked") and boost.pwm > goal:
                 self.reason = "boost"
             self.next_step = None

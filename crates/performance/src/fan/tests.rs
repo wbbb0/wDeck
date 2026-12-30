@@ -64,6 +64,14 @@ fn guard_interpolation_and_restart_constraints_are_exact() {
         );
     }
     c.boost.strength = 100;
+    for ms in 0..=3100 {
+        c.boost.duration_ms = ms;
+        assert_eq!(
+            caps.allows(p, &c),
+            (200..=3000).contains(&ms) && ms % 100 == 0
+        );
+    }
+    c.boost.duration_ms = 1000;
     c.points[0].0 = 48;
     assert!(caps.allows(p, &c));
     c.h = 4;
@@ -122,11 +130,17 @@ fn negotiate_boost_only_on_hello_and_retry_an_explicit_legacy_rejection_once() {
         assert_eq!(caps.boost, !legacy);
         let mut curve = caps.defaults[Profile::Eco];
         assert!(curve.boost.is_default());
+        assert_eq!(curve.boost.duration_ms, 1000);
         assert!(serde_json::to_value(curve).unwrap().get("boost").is_none());
         curve.boost.enabled = false;
         assert_eq!(
             serde_json::to_value(curve).unwrap()["boost"],
             json!({"enabled":false,"strength":50})
+        );
+        curve.boost.duration_ms = 200;
+        assert_eq!(
+            serde_json::to_value(curve).unwrap()["boost"]["duration_ms"],
+            200
         );
     }
 }

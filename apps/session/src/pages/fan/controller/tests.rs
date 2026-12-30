@@ -105,11 +105,13 @@ fn saved_boost_survives_legacy_edits_and_profiles_restore_independently() -> Res
     let defaults = fan.baseline().unwrap();
     let mut eco = defaults[Eco];
     eco.boost.strength = 75;
+    eco.boost.duration_ms = 200;
     let mut fast = defaults[Performance];
     fast.stop = false;
     fast.boost = Boost {
         enabled: false,
         strength: 90,
+        duration_ms: 3000,
     };
     fan.save(&db, Eco, Some(eco))?;
     fan.save(&db, Performance, Some(fast))?;
@@ -178,6 +180,7 @@ fn legacy_lease_projects_only_unsupported_fields_and_reconnect_restores_them() -
     }
     let mut c = current.defaults[Balanced];
     c.boost.strength = 95;
+    c.boost.duration_ms = 1600;
     c.down = 2;
     fan.save(&db, Balanced, Some(c))?;
     let mut other = current.defaults[Performance];
@@ -204,7 +207,7 @@ fn legacy_lease_projects_only_unsupported_fields_and_reconnect_restores_them() -
     assert!(projected[Balanced].boost.is_default());
     let mut editor = Editor::new(&fan).unwrap();
     let page = editor.page(&fan, fan.caps.as_ref().unwrap());
-    for key in ["stop", "boost", "strength"] {
+    for key in ["stop", "boost", "strength", "duration"] {
         assert!(page.field(key).unwrap().disabled);
     }
     editor.drafts[Balanced].up = 2;
@@ -237,12 +240,21 @@ fn boost_strength_is_a_deferred_percentage_and_preserved_when_disabled() {
     assert!(!strength.preview_checked("21"));
     assert!(!strength.preview_checked("15"));
     editor.drafts[Balanced] = editor.changed(strength, "75", caps).unwrap();
+    let duration = page.field("duration").unwrap();
+    assert!(duration.preview_checked("200"));
+    assert!(duration.preview_checked("3000"));
+    for value in ["100", "250", "3001", "1.5"] {
+        assert!(!duration.preview_checked(value));
+    }
+    editor.drafts[Balanced] = editor.changed(duration, "700", caps).unwrap();
     editor.drafts[Balanced] = editor
         .changed(page.field("boost").unwrap(), "false", caps)
         .unwrap();
     let page = editor.page(&fan, caps);
     assert!(!page.field("strength").unwrap().preview_checked("50"));
     assert_eq!(editor.drafts[Balanced].boost.strength, 75);
+    assert_eq!(editor.drafts[Balanced].boost.duration_ms, 700);
+    assert!(!page.field("duration").unwrap().preview_checked("200"));
     assert!(page.field("boost").unwrap().checked("true"));
     assert!(page.field("fan.save").unwrap().checked(""));
 }

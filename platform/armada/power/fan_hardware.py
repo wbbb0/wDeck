@@ -4,7 +4,7 @@ import math
 import re
 import time
 
-from fan_policy import Motion, floor_at
+from fan_policy import Motion, SAFE_START, floor_at
 from profiles import fan_capabilities
 
 
@@ -109,7 +109,7 @@ class Hardware:
         self.power.last_pwm = self.confirmed = pwm
         self.pending = 0
         if current == 0 and pwm:
-            self.motion.start(now_ms(), boost)
+            self.motion.start(now_ms(), boost or SAFE_START)
 
     def emergency(self):
         """A failed write may have taken effect. Never lower a known protection.
@@ -130,7 +130,7 @@ class Hardware:
             if identity(power) != self.hwmon:
                 raise ValueError("pwm-fan changed")
             current, pwm = None, 255
-        self.confirm(pwm, current, self.vendor.FAN_SAFE_PWM)
+        self.confirm(pwm, current, SAFE_START)
 
     def commit(self, pwm, mean, boost):
         power = self.power
@@ -160,4 +160,4 @@ class Hardware:
         if not current:
             target = max(target, self.vendor.FAN_SAFE_PWM)
         power.smoothed_temp = float(mean or 0)
-        self.commit(max(target, charge, policy.caps["min_pwm"]), mean, self.vendor.FAN_SAFE_PWM)
+        self.commit(max(target, charge, policy.caps["min_pwm"]), mean, SAFE_START)

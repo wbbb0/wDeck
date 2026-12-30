@@ -55,6 +55,32 @@ def step(p, now, current, temp=36, peak=None, regular=True, online=False, charge
 
 
 class PolicyTest(unittest.TestCase):
+    def test_short_preview_expires_without_advancing_normal_clock_or_restarting(self):
+        p = applied(True)
+        self.assertEqual(step(p, 0, 40), 0)
+        draft = preview(p, 100, step=7, profile="eco")
+        draft["curve"]["boost"] = dict(enabled=True, strength=100, duration_ms=200)
+        p.command(draft, 100)
+        self.assertEqual(step(p, 100, 0, regular=False), 255)
+        self.assertEqual(p.motion.until, 300)
+        for now in (150, 250, 299):
+            self.assertEqual(step(p, now, p.pwm, regular=False), 255)
+        self.assertEqual(step(p, 300, p.pwm, regular=False), p.target)
+        self.assertEqual((p.motion.until, p.last_tick), (0, 0))
+        self.assertEqual(step(p, 700, p.pwm, regular=False), p.target)
+        self.assertEqual(p.motion.until, 0)
+
+    def test_late_deadline_and_switched_profile_use_original_confirmed_duration(self):
+        for ms in (200, 300, 1000, 1700, 3000):
+            p = applied()
+            c = p.profiles["balanced"]
+            c["boost"] = dict(enabled=True, strength=100, duration_ms=ms)
+            self.assertEqual(step(p, 100, 0), 255)
+            p.switch("eco")
+            self.assertEqual(step(p, 99 + ms, p.pwm, regular=False), 255)
+            self.assertEqual(step(p, 190 + ms, p.pwm, regular=False), 40)
+            self.assertEqual((p.motion.until, p.last_tick), (0, 100))
+
     def test_boost_is_only_a_starting_floor_never_a_ceiling_or_a_normal_step(self):
         for enabled, strength, floor in ((False, 100, 0), (True, 20, 51),
                                          (True, 50, 128), (True, 75, 191), (True, 100, 255)):
@@ -65,16 +91,16 @@ class PolicyTest(unittest.TestCase):
                 self.assertEqual(step(p, 0, 40, 35), 0)
                 self.assertEqual(step(p, 100, 0, 45, regular=False), 0)
                 self.assertEqual(step(p, 200, 0, 46, regular=False), max(40, floor))
-                self.assertEqual(p.motion.floor(3199), floor)
+                self.assertEqual(p.motion.floor(1199), floor)
                 self.assertEqual(p.normal, 40)
                 curve["boost"] = dict(enabled=True, strength=100)
                 self.assertEqual(step(p, 300, p.pwm, 45, regular=False), max(40, floor))
-                self.assertEqual(p.motion.floor(3200), 0)
-                self.assertEqual(step(p, 3200, p.pwm, 45, regular=False), 40)
+                self.assertEqual(p.motion.floor(1200), 0)
+                self.assertEqual(step(p, 1200, p.pwm, 45, regular=False), 40)
                 self.assertEqual(step(p, 3300, p.pwm, 34, regular=False), 0)
                 self.assertEqual(step(p, 3400, 0, 46, regular=False), 255)
                 self.assertEqual(step(p, 3500, p.pwm, None), 255)
-                self.assertEqual(p.motion.until, 6400)
+                self.assertEqual(p.motion.until, 4400)
 
         for enabled in (False, True):
             p = applied()
@@ -140,6 +166,7 @@ class PolicyTest(unittest.TestCase):
 
     def test_start_hold_survives_cancel_apply_switch_and_rapid_preview(self):
         p = applied(True)
+        p.profiles["balanced"]["boost"] = dict(enabled=True, strength=50, duration_ms=3000)
         self.assertEqual(step(p, 0, 40, 35), 0)
         p.command(preview(p, 100, 7), 100)
         self.assertEqual(step(p, 100, 0, 35, regular=False), 128)
@@ -159,6 +186,7 @@ class PolicyTest(unittest.TestCase):
     def test_start_hold_protects_hot_and_fault_starts_without_limiting_heat(self):
         for mean in (35, None):
             p = applied(True)
+            p.profiles["balanced"]["boost"] = dict(enabled=True, strength=50, duration_ms=3000)
             self.assertEqual(step(p, 0, 40, 35), 0)
             self.assertEqual(step(p, 100, 0, mean, 90), 204)
             step(p, 150, p.pwm, 35, regular=False)
@@ -282,6 +310,10 @@ class PolicyTest(unittest.TestCase):
                            ("boost", dict(enabled=1, strength=50)),
                            ("boost", dict(enabled=True, strength=51)),
                            ("boost", dict(enabled=False, strength=105)),
+                           ("boost", dict(enabled=False, strength=50, duration_ms=100)),
+                           ("boost", dict(enabled=True, strength=50, duration_ms=201)),
+                           ("boost", dict(enabled=True, strength=50, duration_ms=3100)),
+                           ("boost", dict(enabled=True, strength=50, duration_ms=500.0)),
                            ("path", "/tmp"), ("points", [[30, 16]] * 4),
                            ("points", [[30, 16], [32, 19], [40, 60], [79, 100]]),
                            ("points", [[30, 16], [40, 19], [50, 60], [90, 70]]),
@@ -620,8 +652,8 @@ class AdapterTest(unittest.TestCase):
         self.connect(stop=True)
         self.power.fan_config = dict(self.power.fan_config, charging_pwm=175)
         supply = self.root / "supply/usb/online"
-        for name, strength in (("eco", 20), ("balanced", 50), ("performance", 100)):
-            self.profiles[name]["boost"] = dict(enabled=True, strength=strength)
+        for name, strength, ms in (("eco", 20, 200), ("balanced", 50, 1000), ("performance", 100, 3000)):
+            self.profiles[name]["boost"] = dict(enabled=True, strength=strength, duration_ms=ms)
         self.assertEqual(self.ask("apply", rev=1, profiles=self.profiles)["status"]["pwm"], 0)
         rev = 1
         for name, expected in (("eco", 51), ("balanced", 128), ("performance", 255)):
@@ -633,11 +665,12 @@ class AdapterTest(unittest.TestCase):
             c["stop"] = False
             status = self.ask("apply", rev=rev, profiles=self.profiles)["status"]
             self.assertEqual((status["applied"], status["pwm"]), (rev, expected))
-            until = clock.return_value + 3000
+            until = clock.return_value + c["boost"]["duration_ms"]
             self.assertEqual(self.control.motion.until, until)
             clock.return_value += 100
             self.assertTrue(self.ask("apply", rev=rev, profiles=self.profiles)["ok"])
             c["boost"]["strength"] = 60
+            c["boost"]["duration_ms"] = 500
             rev += 1
             self.assertEqual(self.ask("apply", rev=rev, profiles=self.profiles)["status"]["pwm"], expected)
             self.assertEqual(self.control.motion.until, until)
@@ -677,10 +710,35 @@ class AdapterTest(unittest.TestCase):
         self.connect(stop=True)
         self.assertEqual(self.ask("apply", rev=1, profiles=self.profiles)["status"]["pwm"], 128)
         self.assertIsNotNone(self.control.timer)
-        clock.return_value = 3100
+        clock.return_value = 1100
         self.control.update(False)
         self.assertEqual(self.control.io.read(), 0)
         self.assertIsNone(self.control.timer)
+
+    def test_short_start_is_timed_from_confirmation_by_independent_source(self):
+        self.start()
+        clock = self.enterContext(patch.object(adapter, "now_ms", return_value=100))
+        self.enterContext(patch.object(hw, "now_ms", clock))
+        self.connect(stop=True)
+        self.assertEqual(self.ask("apply", rev=1, profiles=self.profiles)["status"]["pwm"], 0)
+        self.profiles["balanced"].update(stop=False, boost=dict(enabled=True, strength=100,
+                                                               duration_ms=200))
+
+        def write(path, value):
+            clock.return_value += 50
+            return path.write_text(str(value))
+
+        self.vendor.write_text.side_effect = write
+        with patch.object(self.glib, "timeout_add", wraps=self.glib.timeout_add) as timer:
+            self.assertEqual(self.ask("apply", rev=2, profiles=self.profiles)["status"]["pwm"], 255)
+            self.assertEqual(self.control.motion.until, 350)
+            self.assertEqual(timer.call_args.args[0], 200)
+        clock.return_value = 350
+        self.glib.source_remove(self.control.timer)
+        self.control.advance()
+        self.assertEqual(self.control.io.read(), 40)
+        self.assertIsNone(self.control.timer)
+        self.power.perf_tick.assert_not_called()
 
     def test_boost_never_seeds_normal_after_switch_reconnect_or_raced_deadline(self):
         self.start()
@@ -689,7 +747,7 @@ class AdapterTest(unittest.TestCase):
         self.connect(stop=True)
         self.assertEqual(self.ask("apply", rev=1, profiles=self.profiles)["status"]["pwm"], 0)
         for c in self.profiles.values():
-            c.update(stop=False, boost=dict(enabled=True, strength=100))
+            c.update(stop=False, boost=dict(enabled=True, strength=100, duration_ms=3000))
         self.assertEqual(self.ask("apply", rev=2, profiles=self.profiles)["status"]["pwm"], 255)
         clock.return_value = 1100
         self.power.profile = "eco"

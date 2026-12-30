@@ -91,6 +91,7 @@ impl Editor {
             "stop" => c.stop = value.parse().ok()?,
             "boost" => c.boost.enabled = value.parse().ok()?,
             "strength" => c.boost.strength = value.parse().ok()?,
+            "duration" => c.boost.duration_ms = value.parse().ok()?,
             "gap" => c.h = value.parse().ok()?,
             "up" => c.up = value.parse().ok()?,
             "down" => c.down = value.parse().ok()?,
@@ -174,6 +175,20 @@ impl Editor {
                     .unavailable_if(!caps.boost, "请更新电源助手"),
                 Field::new("strength", "增压强度 (%)")
                     .range(20, 100, 5, c.boost.strength.into())
+                    .deferred()
+                    .unavailable_if(!caps.boost, "请更新电源助手")
+                    .unavailable_if(!c.boost.enabled, "起转增压已关闭"),
+                Field::new("duration", "增压时长 (ms)")
+                    .range(
+                        200,
+                        3000,
+                        100,
+                        if caps.boost {
+                            c.boost.duration_ms.into()
+                        } else {
+                            3000
+                        },
+                    )
                     .deferred()
                     .unavailable_if(!caps.boost, "请更新电源助手")
                     .unavailable_if(!c.boost.enabled, "起转增压已关闭"),
@@ -411,7 +426,11 @@ impl Core {
             return;
         }
         let Some(field) = permit.wire.field(key).filter(|f| {
-            !f.disabled && matches!(key, "curve" | "gap" | "strength" | "preview_input")
+            !f.disabled
+                && matches!(
+                    key,
+                    "curve" | "gap" | "strength" | "duration" | "preview_input"
+                )
         }) else {
             return;
         };

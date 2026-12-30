@@ -18,6 +18,19 @@ use std::{
 pub struct Boost {
     pub enabled: bool,
     pub strength: u8,
+    #[serde(
+        default = "default_duration",
+        skip_serializing_if = "is_default_duration"
+    )]
+    pub duration_ms: u16,
+}
+
+fn default_duration() -> u16 {
+    1000
+}
+
+fn is_default_duration(value: &u16) -> bool {
+    *value == default_duration()
 }
 
 impl Default for Boost {
@@ -25,6 +38,7 @@ impl Default for Boost {
         Self {
             enabled: true,
             strength: 50,
+            duration_ms: default_duration(),
         }
     }
 }
@@ -136,6 +150,8 @@ impl Capabilities {
             && (self.boost || c.boost.is_default())
             && (20..=100).contains(&c.boost.strength)
             && c.boost.strength.is_multiple_of(5)
+            && (200..=3000).contains(&c.boost.duration_ms)
+            && c.boost.duration_ms.is_multiple_of(100)
             && c.up <= 2
             && c.down <= 2
             && self.guards[p].last().is_some_and(|g| c.points[3].0 <= g.0)

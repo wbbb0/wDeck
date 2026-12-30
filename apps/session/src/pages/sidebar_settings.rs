@@ -45,7 +45,7 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
     // Like a password or first pairing, creating that profile belongs in Settings.
     let new_connection = matches!(view, View::Device(section)
         if (section == "bluetooth" && key == "device.bt.pair")
-            || (section == "wifi" && key == "device.wifi.connect"));
+            || (section == "wifi" && (key == "device.wifi.connect" || key.starts_with("device.wifi.update."))));
     if !matches!(field.control, Control::Text { .. })
         && !layout
         && !game
@@ -106,6 +106,9 @@ fn project_fields(view: &View, fields: &mut [Field]) -> Vec<(String, String)> {
 }
 
 pub(super) fn project(view: &View, page: &mut Page) {
+    if matches!(view, View::Device(section) if section == "wifi") {
+        page.fields.retain(|field| field.key != "device.wifi.save");
+    }
     let replaced = project_fields(view, &mut page.fields);
     if !replaced.is_empty() {
         let remap = |key: &mut String| {
@@ -137,12 +140,13 @@ fn device_cursor(section: &str, page: &Page) -> Option<String> {
     if section == "display" && page.field(BOTTOM_TIMEOUT).is_some() {
         return Some("bottom.seconds".into());
     }
+    let key = page.id.strip_suffix(".actions")?;
     let prefix = match section {
+        "wifi" if key.starts_with("device.wifi.profile.") => "device.wifi.profile.",
         "wifi" => "device.wifi.network.",
         "bluetooth" => "device.bt.device.",
         _ => return None,
     };
-    let key = page.id.strip_suffix(".actions")?;
     key.starts_with(prefix).then(|| key.to_owned())
 }
 
@@ -318,6 +322,28 @@ mod tests {
             assert!(menu.accepts(menu.revision, connect, ""));
             assert_eq!(device_cursor(section, &menu).as_deref(), Some(row));
         }
+    }
+
+    #[test]
+    fn sidebar_hides_save_and_edit_controls_without_issuing_a_password_update() {
+        let view = View::Device("wifi".into());
+        let mut menu = Page::new("device.wifi.profile.uuid.actions", "network").fields([
+            Field::new("device.wifi.save", "保存此网络").toggle(true),
+            Field::new("device.wifi.password", "密码").password(),
+            Field::new("device.wifi.update.uuid", "更新密码").action(),
+            Field::new("device.wifi.saved.uuid", "连接").action(),
+        ]);
+        project(&view, &mut menu);
+        assert_eq!(
+            device_cursor("wifi", &menu).as_deref(),
+            Some("device.wifi.profile.uuid")
+        );
+        assert_eq!(menu.fields.len(), 3);
+        assert!(menu.accepts(menu.revision, "sidebar.settings.open.0", ""));
+        assert!(menu.accepts(menu.revision, "sidebar.settings.open.1", ""));
+        assert!(menu.accepts(menu.revision, "device.wifi.saved.uuid", ""));
+        assert!(!menu.accepts(menu.revision, "device.wifi.save", "true"));
+        assert!(!menu.accepts(menu.revision, "device.wifi.update.uuid", ""));
     }
 
     #[test]

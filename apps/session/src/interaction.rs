@@ -748,6 +748,11 @@ impl Core {
                 self.local_banner("音频设备", &message);
             }
             Update::WifiScanned { role, scan, result } => self.wifi_scanned(role, scan, result),
+            Update::WifiCompleted {
+                role,
+                ticket,
+                result,
+            } => self.wifi_completed(role, ticket, result)?,
             Update::Page {
                 wifi_scan_due,
                 role,

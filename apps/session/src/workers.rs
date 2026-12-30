@@ -71,6 +71,15 @@ pub enum Work {
         scan: audio::Scope,
         automatic: bool,
     },
+    WifiSubmit {
+        role: Role,
+        ticket: u64,
+        revision: u64,
+        key: String,
+        value: String,
+        scope: audio::Scope,
+        operation: audio::Scope,
+    },
     Devices {
         role: Role,
         section: String,
@@ -189,6 +198,11 @@ pub enum Update {
         role: Role,
         scan: audio::Scope,
         result: Result<(), wdeck_device::DeviceError>,
+    },
+    WifiCompleted {
+        role: Role,
+        ticket: u64,
+        result: Result<wdeck_device::WifiOutcome, wdeck_device::DeviceError>,
     },
     Page {
         wifi_scan_due: bool,

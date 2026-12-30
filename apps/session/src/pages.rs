@@ -461,6 +461,7 @@ pub(super) struct Pages {
     quick_toggles: HashMap<system::Setting, (u64, bool, audio::Scope)>,
     pairing: HashMap<Role, PairingView>,
     wifi_scans: HashMap<Role, wifi::Scan>,
+    wifi_jobs: HashMap<u64, DeviceViewScope>,
     reread_display: HashSet<Role>,
     proxy: proxy::State,
     save_picker: save_sync::Picker,
@@ -1630,6 +1631,8 @@ impl Core {
                         if page.field(&key).is_some_and(|field| !field.disabled) {
                             page.cursor = key;
                             page.cursor_request = ticket;
+                        } else if page.id == "device.network" {
+                            page.error = "网络已变化，请重新选择".into();
                         } else {
                             self.inform("目标已更新，请重新选择");
                             self.cancel_settings_target();
@@ -2019,6 +2022,14 @@ impl Core {
                     return Ok(());
                 };
                 let progress = action.pending;
+                if section == "wifi" && key == wifi::CANCEL {
+                    self.cancel_wifi(r);
+                    return Ok(());
+                }
+                if key == "device.wifi.power" && !self.pages.wifi_jobs.is_empty() {
+                    self.inform("请等待当前网络操作完成");
+                    return Ok(());
+                }
                 if let Some(input) = self.pages.volume_action(r, key) {
                     return self.set_volume(r, input, value.parse()?);
                 }
@@ -2045,6 +2056,10 @@ impl Core {
                     let mut page = self.pages.permits[&r].wire.clone();
                     page.revision = inner;
                     self.present(r, view, page);
+                    return Ok(());
+                }
+                if section == "wifi" && wdeck_device::WifiJob::submission(key) {
+                    self.submit_wifi(r, inner, key, value, scope);
                     return Ok(());
                 }
                 if matches!(key, "bottom.timeout" | "bottom.seconds") {
@@ -2095,7 +2110,7 @@ impl Core {
                     self.inform("设备正忙，请稍后重试");
                     return Ok(());
                 }
-                if key == "device.wifi.power" || progress == Some(PendingAction::Connect) {
+                if matches!(key, "device.wifi.power" | "device.wifi.more") {
                     self.pages.wifi_scans.remove(&r);
                 }
                 self.pages.device.insert(r, ticket);

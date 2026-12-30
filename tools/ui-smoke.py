@@ -3626,6 +3626,53 @@ def exercise_deferred_range(app, tmp, role):
         fence()
         print(f"{key} preview, single release, vertical swipe and stale capture passed")
 
+def exercise_wifi_settings(app, out, tmp):
+    """No real network or credentials. Exercise the Settings host and menu grants."""
+    with client(app, {"app": "settings"}, tmp) as (link, win):
+        link.settimeout(4)
+        page = quick_page(1, 40, 40, 0, "device.network", "")["Page"]
+        item = dict(page["fields"][2], key="device.wifi.network.lab", label="Studio",
+                    value="", detail="80% · WPA3 个人", control="Menu")
+        menu_id = item["key"] + ".actions"
+        back = dict(item, key="device.cancel", label="返回", control="Action",
+                    footer=dict(nav="b", emphasis="Normal"))
+        save = dict(item, key="device.wifi.save", label="保存此网络",
+                    detail="保存后自动连接", control={"Toggle": True})
+        password = dict(item, key="device.wifi.password", label="输入密码连接",
+                        icon="edit", detail="", control={"Text": dict(secret=True, limit=63)})
+        page.update(style="List", title="Wi-Fi", fields=[item],
+                    settings_navigation=dict(route={"device": "wifi"}, movement="open"))
+
+        def show(frame):
+            send(link, {"Page": frame})
+            send(link, {"Ping": 43})
+            assert read(link)["command"] == {"Pong": 43}
+
+        for index, (width, height, light) in enumerate([
+                (1280, 720, False), (1280, 720, True), (410, 540, False), (410, 540, True)]):
+            revision = 20 + index * 4
+            xd("windowsize", "--sync", win, width, height)
+            send(link, {"Theme": dict(light=light, reduced=True)})
+            show(dict(page, revision=revision))
+            send(link, {"Navigate": "a"})
+            expect_page_field(link, revision, item["key"])
+            menu = dict(page, id=menu_id, style="Menu", revision=revision+1, title="Studio",
+                        note="WPA3 个人 · 信号 80% · 02:00:12:34:56:78",
+                        settings_navigation=dict(route={"device": "wifi"}, movement="replay"),
+                        fields=[save, password, back])
+            show(menu)
+            screenshot(out, f"wifi-save-{width}-{'light' if light else 'dark'}")
+            send(link, {"Navigate": "a"})
+            expect_page_field(link, revision+1, save["key"], "false")
+            show(dict(menu, revision=revision+2, fields=[
+                dict(save, control={"Toggle": False}), password, back]))
+            key("Return")
+            expect_page_field(link, revision+2, save["key"], "true")
+            send(link, {"Navigate": "b"})
+            expect_page_field(link, revision+2, back["key"])
+        print("Settings Wi-Fi save toggle and Back passed")
+
+
 def exercise_wireless(app, out, tmp, role="shell"):
     with client(app, role, tmp) as (link, _):
         link.settimeout(4)
@@ -3673,7 +3720,7 @@ def exercise_wireless(app, out, tmp, role="shell"):
         trigger(42,forget,"down","a")
         confirm = dict(page,id="device.confirm",style="Confirm",revision=43,title="忘记网络",
                        note="删除「Studio 5G」的已保存配置？再次连接可能需要输入密码。",
-                       fields=[dict(row("device.confirm.apply","忘记网络"),footer=dict(nav="y",emphasis="Danger")),
+                       fields=[dict(row("device.wifi.delete","忘记网络"),footer=dict(nav="y",emphasis="Danger")),
                                dict(cancel,label="取消")])
         show(confirm)
         if role == "home":
@@ -3700,6 +3747,8 @@ def exercise_wireless(app, out, tmp, role="shell"):
         trigger(47,saved,"down","a")
         password=row("device.wifi.password","使用其他密码连接","edit","仅本次连接，不保存密码",
                      control={"Text":dict(secret=True,limit=64)})
+        if role == "shell":
+            password = row("sidebar.settings.open.1", "输入 Wi-Fi 密码", detail="前往设置连接")
         show(dict(menu,id=saved["key"]+".actions",revision=48,title="Library",
                   note="WPA 个人 · 信号 79% · 02:00:12:34:56:79",
                   fields=[row("device.wifi.saved.2","使用已保存的配置连接","wifi"),password,forget,cancel]),"saved")
@@ -5190,6 +5239,7 @@ if __name__=="__main__":
             raise SystemExit(0)
         if args.settings_only:
             exercise_covered_library(home, Path(path))
+            exercise_wifi_settings(home, args.out, Path(path))
             exercise_settings_categories(home, args.out, Path(path))
             exercise_control_center(home.with_name("wdeck-shell"), args.out, Path(path))
             raise SystemExit(0)
@@ -5225,6 +5275,7 @@ if __name__=="__main__":
             exercise_range_bursts(home, Path(path), {"app": "settings"})
             exercise_deferred_range(home, Path(path), {"app": "layouts"})
             exercise_wireless(home, args.out, Path(path), "home")
+            exercise_wifi_settings(home, args.out, Path(path))
         exercise_notices(home.with_name("wdeck-shell"), args.out, Path(path))
         if not args.shell_only:
             exercise_covered_library(home, Path(path))

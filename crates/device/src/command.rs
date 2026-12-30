@@ -173,13 +173,29 @@ pub(crate) fn backend_scoped<T: DeserializeOwned>(
     live: impl Fn() -> bool,
 ) -> Result<T> {
     let output = run_command_scoped(backend_command(), Some(request), timeout, live)?;
-    let mut result: Value =
-        serde_json::from_slice(&output).map_err(|_| DeviceError::Unavailable)?;
+    decode(&output)
+}
+
+fn decode<T: DeserializeOwned>(output: &[u8]) -> Result<T> {
+    let mut result: Value = serde_json::from_slice(output).map_err(|_| DeviceError::Unavailable)?;
     if let Some(error) = result.get("error").and_then(Value::as_str) {
         return Err(DeviceError::from_backend(error));
     }
     let value = result.get_mut("ok").ok_or(DeviceError::Unavailable)?.take();
     serde_json::from_value(value).map_err(|_| DeviceError::Unavailable)
+}
+
+/// A Wi-Fi request has a single writer. EOF revokes uncommitted work, but
+/// a write may already have reached NM. Always collect the terminal receipt.
+pub(crate) fn wifi_job<T: DeserializeOwned>(request: Value, live: impl Fn() -> bool) -> Result<T> {
+    let output = run_process(
+        backend_command(),
+        Some(request),
+        Duration::from_secs(90),
+        live,
+        true,
+    )?;
+    decode(&output)
 }
 
 pub(crate) fn run_command(
@@ -191,10 +207,20 @@ pub(crate) fn run_command(
 }
 
 fn run_command_scoped(
+    command: Command,
+    request: Option<Value>,
+    timeout: Duration,
+    live: impl Fn() -> bool,
+) -> Result<Vec<u8>> {
+    run_process(command, request, timeout, live, false)
+}
+
+fn run_process(
     mut command: Command,
     request: Option<Value>,
     timeout: Duration,
     live: impl Fn() -> bool,
+    cooperative: bool,
 ) -> Result<Vec<u8>> {
     if !live() {
         return Err(DeviceError::Inactive);
@@ -211,6 +237,7 @@ fn run_command_scoped(
         terminate(&mut child);
         return Err(DeviceError::Inactive);
     }
+    let mut control = None;
     if let Some(request) = request {
         let Some(mut input) = child.stdin.take() else {
             terminate(&mut child);
@@ -219,6 +246,9 @@ fn run_command_scoped(
         if write_request(&mut input, request).is_err() {
             terminate(&mut child);
             return Err(DeviceError::Unavailable);
+        }
+        if cooperative {
+            control = Some(input);
         }
     }
     let Some(stdout) = child.stdout.take() else {
@@ -238,8 +268,12 @@ fn run_command_scoped(
     let end = Instant::now() + timeout;
     loop {
         if !live() {
-            terminate(&mut child);
-            return Err(DeviceError::Inactive);
+            if cooperative {
+                control.take();
+            } else {
+                terminate(&mut child);
+                return Err(DeviceError::Inactive);
+            }
         }
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
@@ -247,7 +281,7 @@ fn run_command_scoped(
                     .recv_timeout(end.saturating_duration_since(Instant::now()))
                     .ok()
                     .flatten();
-                return if live() {
+                return if cooperative || live() {
                     output.ok_or(DeviceError::Unavailable)
                 } else {
                     Err(DeviceError::Inactive)
@@ -261,6 +295,32 @@ fn run_command_scoped(
             }
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn wifi_cancellation_closes_control_and_collects_the_final_receipt() {
+    let fixture = tempfile::tempdir().unwrap();
+    let started = fixture.path().join("started");
+    let mut cmd = command(
+        "sh",
+        &[
+            "-c",
+            r#"read -r request; touch "$1"; if ! read -r next; then printf '{"ok":{"status":"saved"}}'; fi"#,
+            "fixture",
+        ],
+    );
+    cmd.arg(&started);
+    let output = run_process(
+        cmd,
+        Some(serde_json::json!({"op":"wifi.connect"})),
+        Duration::from_secs(3),
+        || !started.exists(),
+        true,
+    )
+    .unwrap();
+    assert!(started.exists());
+    assert_eq!(decode::<Value>(&output).unwrap()["status"], "saved");
 }
 
 #[cfg(all(test, unix))]

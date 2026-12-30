@@ -681,6 +681,10 @@ impl Core {
     }
 
     fn queue_toggle(&mut self, setting: Setting, on: bool, scope: audio::Scope) -> Result<()> {
+        if setting == Setting::Wifi && !self.pages.wifi_jobs.is_empty() {
+            self.inform("请等待当前网络操作完成");
+            return Ok(());
+        }
         if !self.managed || self.pages.quick_toggles.contains_key(&setting) {
             return Ok(());
         }

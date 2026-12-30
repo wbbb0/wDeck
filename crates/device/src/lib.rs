@@ -2,9 +2,11 @@ pub mod armada;
 mod command;
 mod pairing;
 mod system;
+mod wifi_job;
 mod wireless;
 pub use system::recovery::recover_interrupted_audio;
 pub use system::thermal::{chip_temperatures, ChipTemperatures};
+pub use wifi_job::{WifiJob, WifiOutcome};
 pub const RESET_AUDIO: &str = "device.audio.reset.apply";
 
 pub use command::PairingScope;
@@ -33,6 +35,8 @@ pub enum DeviceError {
     Changed,
     Busy,
     ConnectFailed,
+    Cancelled,
+    CredentialUnverified,
     ConnectPending,
     Rejected,
     Failed,
@@ -48,7 +52,10 @@ impl DeviceError {
             "unsupported" => Self::Unsupported,
             "changed" => Self::Changed,
             "timeout" => Self::Timeout,
+            "busy" => Self::Busy,
             "connect_failed" => Self::ConnectFailed,
+            "cancelled" => Self::Cancelled,
+            "credential_unverified" => Self::CredentialUnverified,
             "connect_pending" => Self::ConnectPending,
             "rejected" => Self::Rejected,
             _ => Self::Failed,
@@ -68,6 +75,8 @@ impl fmt::Display for DeviceError {
             Self::Changed => "设备状态已变化，请刷新后重试",
             Self::Busy => "设备设置正由其他操作控制",
             Self::ConnectFailed => "连接失败，请检查信号和网络凭据",
+            Self::Cancelled => "已取消网络操作",
+            Self::CredentialUnverified => "无法确认本次输入的密码是否用于连接",
             Self::ConnectPending => "系统仍在尝试连接，请稍后刷新",
             Self::Rejected => "已取消或设备拒绝了配对",
             Self::Failed => "系统未能完成设备操作",
@@ -203,15 +212,33 @@ struct AccessPoint {
     security: String,
     connected: bool,
     #[serde(default)]
+    active_uuid: String,
+    identity: Option<WifiIdentity>,
+    #[serde(default)]
+    profiles_incomplete: bool,
+    #[serde(default)]
     activating: bool,
     profiles: Vec<BoundProfile>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize)]
+struct WifiIdentity {
+    kind: String,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct WifiTarget {
     id: String,
     network: String,
     bssid: String,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    bus: String,
+    #[serde(default)]
+    proof: String,
+    #[serde(default)]
+    active: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -219,6 +246,10 @@ struct ProfileTarget {
     id: String,
     path: String,
     binding: String,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    bus: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -234,6 +265,8 @@ struct WifiProfile {
     target: ProfileTarget,
     name: String,
     ssid: String,
+    #[serde(default)]
+    replace_secret: bool,
 }
 
 #[derive(Deserialize)]
@@ -244,29 +277,9 @@ struct Wifi {
     activating: bool,
     #[serde(default)]
     scan_due: bool,
-    attempt: Option<WifiAttemptStatus>,
+    profile_next: Option<String>,
     points: Vec<AccessPoint>,
     profiles: Vec<WifiProfile>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct WifiAttempt {
-    owner: String,
-    active: String,
-    device: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum WifiAttemptStatus {
-    Pending,
-    Connected,
-    Failed,
-}
-
-#[derive(Deserialize)]
-struct WifiConnectResult {
-    pending: Option<WifiAttempt>,
 }
 
 #[derive(Deserialize)]
@@ -309,6 +322,8 @@ enum Action {
         point: WifiTarget,
         profile: Option<ProfileTarget>,
     },
+    SaveNetwork,
+    WifiPage(String),
     Confirm {
         operation: &'static str,
         id: String,
@@ -419,7 +434,6 @@ pub struct Device {
     current_section: Section,
     active: Option<DevicePage>,
     parents: Vec<DevicePage>,
-    wifi_attempt: Option<WifiAttempt>,
     pairing: Option<Pairing>,
     pairing_scope: PairingScope,
 }
@@ -438,7 +452,6 @@ impl Device {
             current_section: Section::Network,
             active: None,
             parents: Vec::new(),
-            wifi_attempt: None,
             pairing: None,
             pairing_scope: PairingScope::default(),
         }
@@ -491,7 +504,7 @@ impl Device {
 
     pub fn radio_status(&self) -> RadioStatus {
         let wifi =
-            command::backend::<Wifi>(json!({"op":"wifi","quick":true}), Duration::from_secs(4))
+            command::backend::<Wifi>(json!({"op":"wifi","quick":true}), Duration::from_secs(9))
                 .ok();
         let bluetooth = command::backend::<Bluetooth>(
             json!({"op":"bluetooth","quick":true}),
@@ -600,20 +613,28 @@ impl Device {
                     return Ok(self.publish(parent));
                 }
             }
-            Action::Join { point, profile } => {
-                let result: Result<WifiConnectResult> = self.backend_write(
-                    "wifi.connect",
-                    &point.id,
-                    json!({"secret":value, "point":point, "profile":profile}),
-                    26,
-                );
-                return match result {
-                    Ok(result) => {
-                        self.wifi_attempt = result.pending;
-                        Ok(self.reload())
-                    }
-                    Err(error) => self.wifi_write_result(Err(error)),
-                };
+            Action::SaveNetwork => {
+                let mut menu = current.clone();
+                let field = menu
+                    .page
+                    .fields
+                    .iter_mut()
+                    .find(|f| f.key == key)
+                    .ok_or(DeviceError::Invalid)?;
+                field.control = Control::Toggle(value == "true");
+                return Ok(self.publish(menu));
+            }
+            Action::Join { .. }
+            | Action::Backend {
+                operation: "wifi.forget",
+                ..
+            } => {
+                // Only the session's dedicated, cancellable job may commit these.
+                return Err(DeviceError::Inactive);
+            }
+            Action::WifiPage(cursor) => {
+                let page = self.read_wifi_batch(Some(&cursor), live)?;
+                return Ok(self.publish(page));
             }
             Action::WifiRefresh => {
                 let page = self.read_wifi_page(live)?;
@@ -642,7 +663,7 @@ impl Device {
                     args["value"] = json!(value == "true");
                 }
                 let result = self.backend_write::<Value>(operation, &id, args, 16);
-                if matches!(operation, "wifi.disconnect" | "wifi.forget") {
+                if operation == "wifi.disconnect" {
                     return self.wifi_write_result(result);
                 }
                 result?;
@@ -913,7 +934,11 @@ impl Device {
         );
         page.add(
             Field::new(
-                "device.confirm.apply",
+                if op == "wifi.forget" {
+                    wifi_job::FORGET
+                } else {
+                    "device.confirm.apply"
+                },
                 match op {
                     "wifi.forget" => "忘记网络",
                     "bt.remove" => "取消配对",
@@ -1214,16 +1239,20 @@ mod tests {
                 id: "/test/ap".into(),
                 bssid: "".into(),
                 network: "test".into(),
+                ..Default::default()
             },
             name: "Wi-Fi".into(),
             strength: 80,
             security: "wpa-psk".into(),
             connected: false,
+            active_uuid: String::new(),
+            identity: None,
+            profiles_incomplete: false,
             activating: false,
             profiles: Vec::new(),
         };
         let password = device.publish(wireless::wifi_menu(&point, &[], false));
-        let field = &password.fields[0];
+        let field = password.field("device.wifi.password").unwrap();
         assert!(matches!(
             field.control,
             Control::Text {

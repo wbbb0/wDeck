@@ -44,7 +44,6 @@ impl Device {
     pub fn wifi_scan_due(&self) -> bool {
         self.session.is_some()
             && self.parents.is_empty()
-            && self.wifi_attempt.is_none()
             && self.active.as_ref().is_some_and(|page| {
                 page.wifi_scan_due
                     && page
@@ -118,9 +117,17 @@ impl Device {
     }
 
     pub(super) fn read_wifi_page(&mut self, live: impl Fn() -> bool) -> Result<DevicePage> {
+        self.read_wifi_batch(None, live)
+    }
+
+    pub(super) fn read_wifi_batch(
+        &self,
+        cursor: Option<&str>,
+        live: impl Fn() -> bool,
+    ) -> Result<DevicePage> {
         let snapshot = command::backend_scoped(
-            json!({"op":"wifi", "attempt":self.wifi_attempt}),
-            Duration::from_secs(8),
+            json!({"op":"wifi", "profile_cursor":cursor}),
+            Duration::from_secs(10),
             &live,
         )?;
         if !live() {
@@ -129,31 +136,17 @@ impl Device {
         Ok(self.wifi_snapshot_page(snapshot))
     }
 
-    fn wifi_snapshot_page(&mut self, mut snapshot: Wifi) -> DevicePage {
+    fn wifi_snapshot_page(&self, snapshot: Wifi) -> DevicePage {
         let activating = snapshot.activating;
-        let attempt = snapshot.attempt.take();
-        let scan_due = snapshot.scan_due
-            && !activating
-            && !matches!(attempt, Some(WifiAttemptStatus::Pending));
+        let scan_due = snapshot.scan_due && !activating;
         let mut page = wifi_list(snapshot, self.session.is_none());
         page.wifi_scan_due = scan_due;
-        match attempt {
-            Some(WifiAttemptStatus::Connected) => {
-                self.wifi_attempt = None;
-                page.page.note = "连接完成".into();
-            }
-            Some(WifiAttemptStatus::Failed) => {
-                self.wifi_attempt = None;
-                page.page.error = DeviceError::ConnectFailed.to_string();
-            }
-            Some(WifiAttemptStatus::Pending) => {
-                page.page.note = DeviceError::ConnectPending.to_string()
-            }
-            None if activating => page.page.note = DeviceError::ConnectPending.to_string(),
-            None => {}
+        if activating {
+            page.page.note = DeviceError::ConnectPending.to_string();
         }
         page
     }
+
     pub(super) fn bluetooth_page(&self) -> DevicePage {
         match command::backend::<Bluetooth>(json!({"op":"bluetooth"}), Duration::from_secs(5)) {
             Ok(snapshot) => bluetooth_list(snapshot, self.session.is_none()),
@@ -289,7 +282,6 @@ mod wifi_tests {
             ("enabled", json!(false)),
             ("hardware", json!(false)),
             ("activating", json!(true)),
-            ("attempt", json!("pending")),
             ("scan_due", json!(false)),
         ] {
             let mut blocked = snapshot.clone();
@@ -301,18 +293,6 @@ mod wifi_tests {
         legacy.as_object_mut().unwrap().remove("scan_due");
         publish(&mut device, legacy);
         assert!(!device.wifi_scan_due());
-
-        device.wifi_attempt = Some(WifiAttempt {
-            owner: ":1.9".into(),
-            active: "/test/active".into(),
-            device: "/test/device".into(),
-        });
-        publish(&mut device, snapshot.clone());
-        assert!(!device.wifi_scan_due());
-        let mut connected = snapshot;
-        connected["attempt"] = json!("connected");
-        publish(&mut device, connected);
-        assert!(device.wifi_scan_due());
 
         device.publish(DevicePage::new(Section::Bluetooth.page()));
         assert!(!device.wifi_scan_due());
@@ -354,61 +334,27 @@ mod wifi_tests {
     }
 
     #[test]
-    fn wifi_pending_page_refreshes_without_reusing_credentials_and_terminal_pages_can_continue() {
-        let mut device = Device::for_session("25").unwrap();
-        device.wifi_attempt = Some(WifiAttempt {
-            owner: ":1.42".into(),
-            active: "/org/freedesktop/NetworkManager/ActiveConnection/1".into(),
-            device: "/test/adapter".into(),
-        });
-        let snapshot = |status, activating, connected| {
-            serde_json::from_value(json!({
-                "enabled": true, "hardware": true, "activating": activating,
-                "attempt": status, "profiles": [], "points": [{
-                    "id": "/test/ap", "bssid": "00:11:22:33:44:55", "network": "sample",
-                    "name": "示例 Wi-Fi", "strength": 65, "security": "wpa-psk",
-                    "connected": connected, "activating": activating, "profiles": []
-                }],
-            }))
-            .unwrap()
-        };
-        let pending = device.wifi_snapshot_page(snapshot("pending", true, false));
-        assert_eq!(pending.page.note, DeviceError::ConnectPending.to_string());
-        assert!(device.wifi_attempt.is_some());
-        assert!(matches!(
-            pending.actions.get("device.wifi.refresh"),
-            Some(Action::WifiRefresh)
-        ));
-        let Some(Action::Open(menu)) = pending.actions.get("device.wifi.network.sample") else {
-            panic!("network menu missing");
-        };
-        let password = |menu: &DevicePage| {
-            menu.page
-                .fields
-                .iter()
-                .find(|field| field.key == "device.wifi.password")
-                .map(|field| field.disabled)
-        };
-        assert_eq!(password(menu), Some(true));
-
-        let failed = device.wifi_snapshot_page(snapshot("failed", false, false));
-        assert_eq!(failed.page.error, DeviceError::ConnectFailed.to_string());
-        assert!(device.wifi_attempt.is_none());
-        let Some(Action::Open(menu)) = failed.actions.get("device.wifi.network.sample") else {
-            panic!("network menu missing");
-        };
-        assert_eq!(password(menu), Some(false));
-        let connected = device.wifi_snapshot_page(snapshot("connected", false, true));
-        assert_eq!(connected.page.note, "连接完成");
-        assert!(connected
-            .page
-            .fields
-            .iter()
-            .any(|field| field.value == "已连接"));
+    fn activating_adapter_blocks_new_joins_without_owning_connection_results() {
+        let device = Device::for_session("test").unwrap();
+        for activating in [true, false] {
+            let page = device.wifi_snapshot_page(serde_json::from_value(json!({
+                "enabled":true,"hardware":true,"activating":activating,"profiles":[],
+                "points":[{"id":"ap","bssid":"00","network":"sample","security":"wpa-psk",
+                "name":"Test","connected":false,"strength":65,"activating":activating,"profiles":[]}]
+            })).unwrap());
+            let Action::Open(menu) = &page.actions["device.wifi.network.sample"] else {
+                unreachable!()
+            };
+            assert_eq!(
+                menu.page.field("device.wifi.password").unwrap().disabled,
+                activating
+            );
+            assert_eq!(page.page.note.is_empty(), !activating);
+        }
     }
 }
 
-fn wifi_list(wifi: Wifi, read_only: bool) -> DevicePage {
+pub(super) fn wifi_list(wifi: Wifi, read_only: bool) -> DevicePage {
     let mut list = DevicePage::new(Section::Network.page());
     let mut power = Field::new("device.wifi.power", "Wi-Fi")
         .glyph("wifi")
@@ -455,7 +401,11 @@ fn wifi_list(wifi: Wifi, read_only: bool) -> DevicePage {
             .glyph("wifi")
             .note(format!("{}% · {}", point.strength, security(point)))
             .value(if point.connected {
-                "已连接"
+                match point.identity.as_ref().map(|id| id.kind.as_str()) {
+                    Some("temporary") => "已连接 · 仅本次",
+                    Some("saved") => "已连接",
+                    _ => "已连接 · 保存状态待确认",
+                }
             } else if point.activating {
                 "网卡正在连接"
             } else if !profiles.is_empty() {
@@ -481,12 +431,12 @@ fn wifi_list(wifi: Wifi, read_only: bool) -> DevicePage {
         .iter()
         .filter(|p| !shown.contains(p.target.id.as_str()))
     {
-        let name = clean(&profile.name, 64);
+        let name = profile_label(profile);
         let ssid = clean(&profile.ssid, 64);
         let mut field = Field::new(format!("device.wifi.profile.{}", profile.target.id), &name)
             .glyph("wifi")
             .value("已保存");
-        if name != ssid {
+        if clean(&profile.name, 64) != ssid {
             field.detail = ssid.clone();
         }
         if first {
@@ -494,10 +444,24 @@ fn wifi_list(wifi: Wifi, read_only: bool) -> DevicePage {
             first = false;
         }
         let mut menu = DevicePage::menu(&name, format!("已保存 · {ssid}"));
-        forget(&mut menu, profile, None, false, read_only);
+        forget(&mut menu, profile, None, false, false, read_only);
         list.item(field, menu);
     }
+    if let Some(cursor) = wifi.profile_next {
+        list.add(
+            Field::new("device.wifi.more", "下一批已保存网络").action(),
+            Action::WifiPage(cursor),
+        );
+    }
     list
+}
+
+fn profile_label(profile: &WifiProfile) -> String {
+    format!(
+        "{} · {}",
+        clean(&profile.name, 48),
+        clean(&profile.target.id, 8)
+    )
 }
 
 fn forget(
@@ -505,9 +469,15 @@ fn forget(
     profile: &WifiProfile,
     point: Option<&WifiTarget>,
     multiple: bool,
+    active: bool,
     read_only: bool,
 ) {
-    let name = clean(&profile.name, 64);
+    let name = profile_label(profile);
+    let impact = if active {
+        "当前连接会中断。"
+    } else {
+        ""
+    };
     let field = Field::new(
         format!("device.wifi.forget.{}", profile.target.id),
         if multiple {
@@ -522,8 +492,64 @@ fn forget(
         field,
         "wifi.forget",
         &profile.target.id,
-        format!("删除「{name}」的已保存配置？再次连接可能需要输入密码。"),
+        format!("删除「{name}」的已保存配置？{impact}再次连接可能需要输入密码。"),
         json!({"profile":profile.target, "point":point}),
+    );
+}
+
+fn password_field(label: &str, point: &AccessPoint, disabled: bool) -> Field {
+    let mut field = Field::new("device.wifi.password", label)
+        .glyph("edit")
+        .off(disabled);
+    field.control = Control::Text {
+        secret: true,
+        limit: 63 + usize::from(point.security == "wpa-psk"),
+    };
+    field
+}
+
+fn update_password(
+    menu: &mut DevicePage,
+    point: &AccessPoint,
+    profile: &WifiProfile,
+    target: &WifiTarget,
+    disabled: bool,
+) {
+    let id = &profile.target.id;
+    let name = profile_label(profile);
+    let mut editor = DevicePage::menu(
+        "更新网络密码",
+        format!("验证通过后将更新「{name}」并重新连接"),
+    );
+    editor.add(
+        password_field("输入新密码并连接", point, disabled),
+        Action::Join {
+            point: target.clone(),
+            profile: Some(profile.target.clone()),
+        },
+    );
+    editor.add(Field::new("device.cancel", "返回").cancel(), Action::Cancel);
+    let mut confirm = DevicePage::new(
+        Page::new("device.wifi.update", "更新已保存的密码")
+            .style(Style::Confirm)
+            .note(format!(
+                "试连成功后，替换「{name}」的密码并重新连接？其他设置将保留。"
+            )),
+    );
+    confirm.add(
+        Field::new("device.wifi.replace", "继续").confirm(Emphasis::Warning),
+        Action::Open(Box::new(editor)),
+    );
+    confirm.add(Field::new("device.cancel", "取消").cancel(), Action::Cancel);
+    menu.add(
+        Field::new(
+            format!("device.wifi.update.{id}"),
+            format!("更新密码 · {name}"),
+        )
+        .glyph("edit")
+        .action()
+        .off(disabled),
+        Action::Open(Box::new(confirm)),
     );
 }
 
@@ -556,9 +582,20 @@ pub(super) fn wifi_menu(
     if point.activating {
         menu.unavailable("此网卡正在连接。返回列表可刷新连接状态。");
     }
-    for (profile, bound) in profiles.iter().filter(|(_, bound)| !bound.active) {
+    let active = |bound: &BoundProfile| {
+        point.connected && bound.active && point.active_uuid == bound.profile
+    };
+    for (profile, bound) in profiles {
+        if active(bound) {
+            menu.page.note = format!(
+                "已连接 · {} · 信号 {}%",
+                profile_label(profile),
+                point.strength
+            );
+            continue;
+        }
         let label = if profiles.len() > 1 || point.connected {
-            format!("使用配置连接 · {}", clean(&profile.name, 64))
+            format!("使用配置连接 · {}", profile_label(profile))
         } else {
             "使用已保存的配置连接".into()
         };
@@ -574,27 +611,38 @@ pub(super) fn wifi_menu(
             },
         );
     }
-    if !point.connected {
+    let temporary = point
+        .identity
+        .as_ref()
+        .is_some_and(|id| id.kind == "temporary");
+    if !point.connected || temporary {
+        let disabled = read_only || point.activating;
+        let personal = matches!(point.security.as_str(), "wpa-psk" | "sae");
+        let fresh = profiles.is_empty() && !point.profiles_incomplete;
+        if fresh && (personal || matches!(point.security.as_str(), "open" | "owe")) {
+            menu.add(
+                Field::new(wifi_job::SAVE, "保存此网络")
+                    .toggle(true)
+                    .off(disabled)
+                    .note(if personal {
+                        "保存后自动连接"
+                    } else {
+                        "保存后手动连接"
+                    }),
+                Action::SaveNetwork,
+            );
+        }
         let join = Action::Join {
             point: point.target.clone(),
             profile: None,
         };
         match point.security.as_str() {
             "wpa-psk" | "sae" => {
-                let mut password = Field::new(
-                    "device.wifi.password",
-                    if profiles.is_empty() {
-                        "输入密码连接"
-                    } else {
-                        "使用其他密码连接"
-                    },
-                )
-                .glyph("edit")
-                .note("仅本次连接，不保存密码")
-                .off(read_only || point.activating);
-                password.control = Control::Text {
-                    secret: true,
-                    limit: 63 + usize::from(point.security == "wpa-psk"),
+                let password = if fresh {
+                    password_field("输入密码连接", point, disabled)
+                } else {
+                    password_field("使用其他密码连接", point, disabled)
+                        .note("仅本次连接，不修改已保存的密码")
                 };
                 menu.add(password, join);
             }
@@ -602,7 +650,8 @@ pub(super) fn wifi_menu(
                 Field::new("device.wifi.connect", "连接")
                     .glyph("wifi")
                     .action()
-                    .off(read_only || point.activating),
+                    .note(if fresh { "" } else { "仅本次连接" })
+                    .off(disabled),
                 join,
             ),
             "other" if profiles.is_empty() => {
@@ -612,13 +661,31 @@ pub(super) fn wifi_menu(
         }
     }
     for (profile, binding) in profiles {
+        if profile.replace_secret && matches!(point.security.as_str(), "wpa-psk" | "sae") {
+            update_password(
+                &mut menu,
+                point,
+                profile,
+                &binding.target,
+                read_only || point.activating,
+            );
+        }
         forget(
             &mut menu,
             profile,
             Some(&binding.target),
             profiles.len() > 1,
-            read_only,
+            active(binding),
+            read_only || point.activating,
         );
+    }
+    if point.profiles_incomplete && profiles.is_empty() && !point.connected {
+        menu.page.note = "已保存配置尚未全部加载，可返回查看下一批网络".into();
+    } else if !matches!(point.security.as_str(), "open" | "owe")
+        && profiles.iter().any(|(profile, _)| !profile.replace_secret)
+        && !point.activating
+    {
+        menu.unavailable("其他认证或受托管的密码请在桌面模式中修改");
     }
     menu
 }
@@ -749,7 +816,7 @@ mod tests {
     fn menus_scope_actions_and_pop_one_level_with_new_revisions() {
         let snapshot=serde_json::from_value(json!({
             "enabled":true,"hardware":true,
-            "points":[{"id":"ap","name":"Wi-Fi","bssid":"00","network":"active","profiles":[
+            "points":[{"id":"ap","name":"Wi-Fi","bssid":"00","network":"active","active_uuid":"a","profiles":[
                 {"profile":"a","target":{"id":"ap","bssid":"00","network":"active"},"active":true},
                 {"profile":"c","target":{"id":"ap-bound","bssid":"22","network":"active"},"active":false}
             ],"security":"sae","strength":92,"connected":true}],

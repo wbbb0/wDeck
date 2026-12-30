@@ -44,6 +44,7 @@ impl DeviceLane {
     fn for_work(work: &Work) -> Self {
         match work {
             Work::WifiScan { .. } => Self::WifiScan,
+            Work::WifiSubmit { .. } => Self::Wireless,
             Work::Devices { section, .. } => Self::for_section(section),
             Work::Apply { lane, .. } => *lane,
             Work::Volume(_) | Work::VolumeStep { .. } => Self::Audio,
@@ -152,8 +153,30 @@ struct Worker {
     seat: Option<String>,
     device: Device,
     panels: HashMap<Role, Panel>,
+    wifi: WifiSlots,
     report: Sender<Update>,
     status_queued: Arc<AtomicBool>,
+}
+
+/// One join per adapter. Forget conflicts with every adapter, including
+/// those on which the profile is not visible in the current snapshot.
+#[derive(Default)]
+struct WifiSlots(HashMap<Option<String>, std::sync::Weak<()>>);
+
+impl WifiSlots {
+    fn acquire(&mut self, adapter: Option<&str>) -> Result<Arc<()>, DeviceError> {
+        self.0.retain(|_, lease| lease.strong_count() != 0);
+        let key = adapter.map(str::to_owned);
+        if self.0.contains_key(&None)
+            || self.0.contains_key(&key)
+            || (key.is_none() && !self.0.is_empty())
+        {
+            return Err(DeviceError::Busy);
+        }
+        let lease = Arc::new(());
+        self.0.insert(key, Arc::downgrade(&lease));
+        Ok(lease)
+    }
 }
 
 impl Worker {
@@ -168,6 +191,7 @@ impl Worker {
             device: open_device(seat.clone()),
             seat,
             panels: HashMap::new(),
+            wifi: WifiSlots::default(),
             report,
             status_queued,
         }
@@ -288,6 +312,48 @@ impl Worker {
                 }
                 let result = self.device.scan_wifi(automatic, || scan.live());
                 Update::WifiScanned { role, scan, result }
+            }
+            Work::WifiSubmit {
+                role,
+                ticket,
+                revision,
+                key,
+                value,
+                scope,
+                operation,
+            } => {
+                // The session checked the foreground grant before enqueueing.
+                // Dropping the view now affects presentation only. Never use a
+                // replacement panel (even if it happens to have the same revision).
+                let start = (|| {
+                    let panel = self
+                        .panels
+                        .get_mut(&role)
+                        .filter(|p| p.scope == scope)
+                        .ok_or(DeviceError::Changed)?;
+                    let job = panel.device.wifi_job(revision, &key, value)?;
+                    let lease = self.wifi.acquire(job.adapter())?;
+                    let report = self.report.clone();
+                    thread::Builder::new()
+                        .name("wifi-operation".into())
+                        .spawn(move || {
+                            let result = job.run(|| operation.live());
+                            drop(lease);
+                            let _ = report.send(Update::WifiCompleted {
+                                role,
+                                ticket,
+                                result,
+                            });
+                        })
+                        .map_err(|_| DeviceError::Busy)?;
+                    Ok::<_, DeviceError>(())
+                })();
+                let Err(error) = start else { return None };
+                Update::WifiCompleted {
+                    role,
+                    ticket,
+                    result: Err(error),
+                }
             }
             Work::Devices {
                 role,
@@ -474,6 +540,20 @@ fn reload_failed(device: &mut Device, section: &str, error: DeviceError) -> Page
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wifi_leases_keep_cancellation_cleanup_exclusive_without_blocking_another_adapter() {
+        let mut slots = WifiSlots::default();
+        let first = slots.acquire(Some("wifi0")).unwrap();
+        let other = slots.acquire(Some("wifi1")).unwrap();
+        assert_eq!(slots.acquire(Some("wifi0")), Err(DeviceError::Busy));
+        assert_eq!(slots.acquire(None), Err(DeviceError::Busy));
+        drop((first, other));
+        let forget = slots.acquire(None).unwrap();
+        assert_eq!(slots.acquire(Some("wifi1")), Err(DeviceError::Busy));
+        drop(forget);
+        assert!(slots.acquire(Some("wifi1")).is_ok());
+    }
 
     #[test]
     fn reset_owns_audio_writes_until_completion_even_if_the_panel_closes() {

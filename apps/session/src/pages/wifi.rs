@@ -4,7 +4,20 @@ use super::*;
 use wdeck_device::DeviceError;
 
 pub(super) const SCAN: &str = "device.wifi.scan";
+pub(super) const CANCEL: &str = "device.wifi.abort";
 const REFRESH: &str = "device.wifi.refresh";
+const MAX_OPERATIONS: usize = 4;
+
+fn pending(page: &Page, original: u64, message: &str) -> Page {
+    let mut page = page.clone().waiting(message);
+    page.revision = original;
+    page.push(
+        Field::new(CANCEL, "取消操作")
+            .action()
+            .footer(Nav::Select, Emphasis::Warning),
+    );
+    page
+}
 
 #[derive(Default)]
 pub(super) struct Scan {
@@ -78,6 +91,112 @@ impl Pages {
 }
 
 impl Core {
+    pub(super) fn submit_wifi(
+        &mut self,
+        role: Role,
+        revision: u64,
+        key: &str,
+        value: String,
+        scope: audio::Scope,
+    ) {
+        if self.pages.wifi_jobs.len() >= MAX_OPERATIONS
+            || self
+                .pages
+                .quick_toggles
+                .contains_key(&system::Setting::Wifi)
+        {
+            self.inform("无线设备正忙，请稍后重试");
+            return;
+        }
+        let ticket = self.pages.next();
+        let grant = DeviceViewScope::default();
+        let permit = &self.pages.permits[&role];
+        if !scope.live()
+            || !self.workers.queue(Work::WifiSubmit {
+                role,
+                ticket,
+                revision,
+                key: key.into(),
+                value,
+                scope,
+                operation: grant.0.clone(),
+            })
+        {
+            self.inform("无线设备正忙，请稍后重试");
+            return;
+        }
+        let operation = permit
+            .wire
+            .field(key)
+            .and_then(|field| field.pending)
+            .unwrap_or(PendingAction::Apply);
+        let waiting = pending(&permit.wire, revision, operation.label());
+        let view = permit.view.clone();
+        self.pages
+            .busy
+            .insert(role, (operation, permit.wire.clone()));
+        self.pages.wifi_scans.remove(&role);
+        self.pages.wifi_jobs.insert(ticket, grant);
+        self.pages.device.insert(role, ticket);
+        self.present(role, view, waiting);
+    }
+
+    pub(super) fn cancel_wifi(&mut self, role: Role) {
+        if let Some(job) = self
+            .pages
+            .device
+            .get(&role)
+            .and_then(|ticket| self.pages.wifi_jobs.get(ticket))
+        {
+            job.0.revoke();
+            let permit = &self.pages.permits[&role];
+            let mut page = permit.wire.clone().waiting("正在核实网络操作结果…");
+            page.revision = permit.original;
+            self.present(role, permit.view.clone(), page);
+        }
+    }
+
+    pub(crate) fn wifi_completed(
+        &mut self,
+        role: Role,
+        ticket: u64,
+        result: Result<wdeck_device::WifiOutcome, DeviceError>,
+    ) -> Result<()> {
+        if self.pages.wifi_jobs.remove(&ticket).is_none() {
+            return Ok(());
+        }
+        let message = match result {
+            Ok(outcome) => outcome.to_string(),
+            Err(error) => error.to_string(),
+        };
+        self.workers
+            .queue(Work::Refresh(workers::DeviceLane::RadioStatus));
+        if self.pages.device.get(&role) != Some(&ticket) {
+            self.local_banner("Wi-Fi", &message);
+            return Ok(());
+        }
+        self.inform(message);
+        let Some(scope) = self.pages.scope(role).cloned() else {
+            return Ok(());
+        };
+        if !self.workers.queue(Work::Devices {
+            role,
+            ticket,
+            section: "wifi".into(),
+            pairing: None,
+            scope,
+        }) {
+            self.device_page(
+                role,
+                ticket,
+                Ok(Page::new("device.error", "Wi-Fi").note("请重新打开 Wi-Fi 设置")),
+                None,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn start_wifi_scan(&mut self, role: Role, automatic: bool) {
         // The list may finish loading between confirmation and power-off.
         if role == Role::Shell
@@ -171,6 +290,36 @@ mod tests {
         pages.scopes.entry(role).or_default();
         pages.grant(role, view, list());
         pages.wifi_scans.entry(role).or_default().token.0.clone()
+    }
+
+    #[test]
+    fn wifi_submission_outlives_its_panel_and_only_explicit_cancellation_revokes_it() {
+        let mut pages = Pages::default();
+        let role = SETTINGS;
+        let scan = enter(&mut pages, role);
+        let job = DeviceViewScope::default();
+        let control = job.0.clone();
+        pages.wifi_jobs.insert(7, job);
+        pages.device.insert(role, 7);
+        let view = pages.view(role).unwrap();
+        let menu = Page::new("device.wifi.network.ap.actions", "Lab")
+            .style(Style::Menu)
+            .fields([
+                Field::new("device.wifi.password", "密码").password(),
+                Field::new("device.cancel", "返回").cancel(),
+            ]);
+        let wire = pages.grant(role, view, pending(&menu, 1, "正在连接"));
+        assert!(wire.accepts(wire.revision, CANCEL, ""));
+        assert!(wire.accepts(wire.revision, "device.cancel", ""));
+        assert!(!wire.accepts(wire.revision, "device.wifi.password", "resubmit"));
+        pages.retire_device(role);
+        assert!(!scan.live());
+        assert!(control.live());
+        assert!(pages.device.is_empty());
+        enter(&mut pages, role);
+        assert!(control.live());
+        pages.wifi_jobs.remove(&7);
+        assert!(!control.live());
     }
 
     #[test]

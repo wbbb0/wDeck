@@ -552,3 +552,57 @@ fn temporary_pruning_requires_proof_and_keeps_the_active_nonprimary_network() ->
     assert_eq!(settings.temporary_bindings().count(), 0);
     Ok(())
 }
+
+#[test]
+fn launch_direct_clears_only_confirmed_offline_routes() -> io::Result<()> {
+    use network::{Kind, Primary};
+    let mut settings = Settings::default();
+    let id = settings.put_profile(None, "A", "http://proxy.test:80")?;
+    let network = network_fixture(80, Kind::Saved, 1);
+    settings.select_network(&NetworkKey::from(&network), Some(&id))?;
+    settings.set_enabled(Scope::System, true)?;
+    settings.set_enabled(Scope::Steam, true)?;
+    settings.set_enabled(Scope::Wdeck, true)?;
+    assert_eq!(
+        settings.resolve_launch(Scope::System, &Primary::Offline)?,
+        PolicyRoute::Inherit
+    );
+    settings.enable_integration();
+    for scope in [Scope::System, Scope::Steam] {
+        assert_eq!(
+            settings.resolve_launch(scope, &Primary::Offline)?,
+            PolicyRoute::Apply(Route::default())
+        );
+        assert_eq!(
+            settings
+                .resolve(scope, &Primary::Offline)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            settings
+                .resolve_launch(scope, &Primary::Unknown)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let primary = Primary::Known(network.clone());
+        assert_eq!(
+            settings.resolve_launch(scope, &primary)?,
+            settings.resolve(scope, &primary)?
+        );
+    }
+    assert!(
+        settings
+            .resolve_launch(Scope::Wdeck, &Primary::Offline)
+            .is_err()
+    );
+    settings.profiles.clear();
+    assert!(
+        settings
+            .resolve_launch(Scope::Steam, &Primary::Known(network))
+            .is_err()
+    );
+    Ok(())
+}

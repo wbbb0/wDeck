@@ -50,7 +50,7 @@ fn managed_route(scope: Scope) -> io::Result<Route> {
     if !settings.managed(scope) {
         return Err(reject("当前配置未接管此代理入口，请核对受管文件"));
     }
-    match settings.resolve(scope, &primary)? {
+    match settings.resolve_launch(scope, &primary)? {
         PolicyRoute::Apply(route) => Ok(route),
         PolicyRoute::Inherit => Err(reject("当前配置未接管此代理入口，请核对受管文件")),
     }

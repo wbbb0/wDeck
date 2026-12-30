@@ -114,7 +114,7 @@ pub(super) struct Entry {
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Archive {
+struct Archive {
     format: u8,
     config: Payload,
     hooks: Vec<Entry>,
@@ -204,6 +204,13 @@ pub(crate) fn verify(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn restore(path: &Path) -> io::Result<()> {
+    restore_with_paths(path, || Paths::current(path))
+}
+
+pub(super) fn restore_with_paths(
+    path: &Path,
+    paths: impl FnOnce() -> io::Result<Paths>,
+) -> io::Result<()> {
     let _lock = lock_settings(path)?;
     let old = Archive::load(&path.with_file_name(RECOVER_V2), false)?
         .ok_or_else(|| reject("找不到旧代理恢复副本"))?;
@@ -229,10 +236,10 @@ pub(crate) fn restore(path: &Path) -> io::Result<()> {
     let paths = if old.hooks.is_empty() {
         None
     } else {
-        Some(Paths::current(path)?)
+        Some(paths()?)
     };
     let (changes, records) = if let Some(paths) = &paths {
-        restore_hooks(paths, &old.hooks, retained.as_ref())?
+        restore_hooks(paths, &old.hooks, !per_network || retained.is_some())?
     } else {
         (Vec::new(), Vec::new())
     };
@@ -263,7 +270,7 @@ pub(crate) fn restore(path: &Path) -> io::Result<()> {
 pub(super) fn restore_hooks(
     paths: &Paths,
     entries: &[Entry],
-    retained: Option<&Archive>,
+    accept_restored: bool,
 ) -> io::Result<(Vec<Change>, Vec<Entry>)> {
     let mut changes = Vec::new();
     let mut records = Vec::new();
@@ -272,8 +279,8 @@ pub(super) fn restore_hooks(
         let actual = files::read(&paths.home, &path)?;
         let stamp = actual.as_ref().map(Fingerprint::snapshot);
         let restored = entry.before.as_ref().map(|data| data.fingerprint.clone());
-        if stamp == restored && retained.is_some() {
-            // The previous recovery attempt already restored this particular file.
+        if stamp == restored && accept_restored {
+            // The migration may not have installed this hook, or recovery already restored it.
             continue;
         }
         if stamp != entry.after {

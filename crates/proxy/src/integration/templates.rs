@@ -133,10 +133,11 @@ pub(super) fn dynamic_gamescope(
     plasma_hook: &str,
 ) -> io::Result<String> {
     let mut text = format!(
-        "if [[ -r '{plasma_hook}' ]]; then\n  . '{plasma_hook}'\nfi\n_wd_vendor='{LAUNCHER}'\n_wd_wrapper='{wrapper}'\nif [[ \" ${{CLIENTCMD-}} \" == *\" $_wd_vendor \"* ]]; then\n  CLIENTCMD=\"${{CLIENTCMD/\"$_wd_vendor\"/\"$_wd_wrapper\"}}\"\nelif [[ -z ${{CLIENTCMD-}} ]]; then\n",
+        "if [[ -r '{plasma_hook}' ]]; then\n  . '{plasma_hook}'\nfi\n_wd_vendor='{LAUNCHER}'\n_wd_wrapper='{wrapper}'\nif [[ \" ${{CLIENTCMD-}} \" == *\" $_wd_vendor \"* ]]; then\n  CLIENTCMD=\"${{CLIENTCMD/\"$_wd_vendor\"/\"$_wd_wrapper\"}}\"\nelif [[ -z ${{CLIENTCMD-}} && -z ${{STEAMCMD-}} ]]; then\n  if [[ ${{CLIENT-}} = steam ]]; then\n    CLIENTCMD=$_wd_wrapper\n  else\n",
     );
+    // The stock launcher sources environment.d after this hook. Resolve at exec in that session.
     text.push_str(&format!(
-        "  if _wd_steam_proxy=$({}); then\n    eval \"$_wd_steam_proxy\"\n  else\n",
+        "    if _wd_steam_proxy=$({}); then\n      eval \"$_wd_steam_proxy\"\n    else\n",
         resolve(login, config, "steam-env"),
     ));
     text.push_str(&environment(
@@ -146,7 +147,7 @@ pub(super) fn dynamic_gamescope(
         true,
     )?);
     text.push_str(
-        "    printf '%s\\n' 'wDeck: Steam proxy could not be applied' >&2\n  fi\n  unset _wd_steam_proxy\nfi\nunset _wd_vendor _wd_wrapper\n",
+        "      printf '%s\\n' 'wDeck: Steam proxy could not be applied' >&2\n    fi\n    unset _wd_steam_proxy\n  fi\nfi\nunset _wd_vendor _wd_wrapper\n",
     );
     Ok(text)
 }

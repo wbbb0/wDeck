@@ -322,6 +322,17 @@ impl Settings {
             && (scope != Scope::Armada || !self.broken_armada())
     }
 
+    /// A confirmed offline state permits local app startup with an explicit direct route.
+    pub fn resolve_launch(&self, scope: Scope, primary: &Primary) -> io::Result<PolicyRoute> {
+        if matches!(scope, Scope::System | Scope::Steam)
+            && matches!(primary, Primary::Offline)
+            && self.needs_network(scope)
+        {
+            return self.route_for(None).map(PolicyRoute::Apply);
+        }
+        self.resolve(scope, primary)
+    }
+
     pub fn resolve(&self, scope: Scope, primary: &Primary) -> io::Result<PolicyRoute> {
         check_scope(scope)?;
         if scope == Scope::System && !self.managed(scope) {

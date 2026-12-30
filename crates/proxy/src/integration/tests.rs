@@ -478,7 +478,7 @@ fn migration_replaces_static_hooks_and_recovers_the_original_set() -> io::Result
         );
     }
 
-    let (changes, _) = recovery::restore_hooks(&fixture.paths, &archive, None)?;
+    let (changes, _) = recovery::restore_hooks(&fixture.paths, &archive, false)?;
     assert_eq!(changes.len(), 5);
     let rollback = fixture.paths.config.join("wdeck/proxy-backups");
     files::transaction(&fixture.paths.home, &rollback, changes, || Ok(()))?;
@@ -548,7 +548,7 @@ fn restoring_absent_hooks_rolls_back_if_config_publication_fails() -> io::Result
     let initial = fs::read(&wrapper)?;
 
     let restore_once = |success| {
-        let (changes, _) = recovery::restore_hooks(&fixture.paths, &archive, None)?;
+        let (changes, _) = recovery::restore_hooks(&fixture.paths, &archive, false)?;
         let backups = fixture.paths.config.join("wdeck/proxy-backups");
         files::transaction(&fixture.paths.home, &backups, changes, || {
             if success {
@@ -611,5 +611,127 @@ fn missing_helper_clears_the_empty_client_branch_and_refuses_stale_steam_route()
         .output()?;
     assert_eq!(startup.status.code(), Some(78));
     assert!(String::from_utf8_lossy(&startup.stderr).contains("Steam proxy helper is missing"));
+    Ok(())
+}
+
+#[test]
+fn recovery_restores_every_partial_migration_boundary_before_config_publication() -> io::Result<()>
+{
+    for installed in 0..=5 {
+        let fixture = Fixture::new()?;
+        let mut old = settings()?;
+        fixture.install(&old)?;
+        // Include a hook that did not exist before this migration.
+        fs::remove_file(fixture.paths.data.join(WRAPPER))?;
+        let config = fixture.paths.config.join("wdeck/proxy.json");
+        let raw = serde_json::to_vec(&old)?;
+        fixture.seed(&config, str::from_utf8(&raw).unwrap())?;
+        let key = crate::NetworkKey::Saved("72d1d4e5-afca-4087-a8a5-f91b6e1247c3".into());
+        let id = old.selected(Scope::Steam).unwrap().to_owned();
+        old.migrate_to_network(Some((&key, &id)))?;
+        let mut migration = fixture.prepare(&old, true)?;
+        assert_eq!(migration.changes.len(), 5);
+        let originals: Vec<_> = migration
+            .changes
+            .iter()
+            .map(|change| {
+                (
+                    change.path.clone(),
+                    change.original.as_ref().map(|file| file.bytes.clone()),
+                )
+            })
+            .collect();
+        let archive = recovery::entries(&fixture.paths, &migration.changes)?;
+        recovery::capture(&config, &raw, &archive)?;
+        migration.changes.truncate(installed);
+        migration.install(&fixture.paths.home, None, || Ok(()))?;
+
+        // Even a semantically identical external edit revokes recovery authority.
+        let mut edited = raw.clone();
+        edited.push(b' ');
+        fs::write(&config, &edited)?;
+        assert!(
+            recovery::restore_with_paths(&config, || panic!("read hooks after a stale config"))
+                .is_err()
+        );
+        fs::write(&config, &raw)?;
+        let hook = &originals[1].0;
+        let known = fs::read(hook)?;
+        fs::write(hook, b"modified by the user")?;
+        assert!(recovery::restore_hooks(&fixture.paths, &archive, true,).is_err());
+        fs::write(hook, &known)?;
+
+        recovery::restore_with_paths(&config, || Ok(fixture.paths))?;
+        for (path, bytes) in originals {
+            match bytes {
+                Some(expected) => assert_eq!(fs::read(path)?, expected, "boundary {installed}"),
+                None => assert!(!path.exists(), "boundary {installed}"),
+            }
+        }
+        assert_eq!(fs::read(&config)?, raw);
+        assert!(
+            !config
+                .with_file_name("proxy-v3-before-restore.json")
+                .exists()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_stock_steam_command_resolves_after_environment_file() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.paths.home;
+    let login = root.join("cold-helper");
+    let wrapper = root.join("steam-wrapper");
+    let gamescope = root.join("gamescope-hook");
+    let env = root.join("environment");
+    let unset_plasma = root.join("no-plasma-hook");
+    fixture.seed(
+        &login,
+        r#"#!/usr/bin/bash
+[ "$1" = --proxy-entry ] && [ "$2" = steam ] || exit 78
+[ -z "$HTTP_PROXY" ] || exit 79
+printf '%s' 'resolved by cold Steam helper'
+"#,
+    )?;
+    fixture.seed(
+        &wrapper,
+        &format!(
+            "{BASH}{}",
+            dynamic_launcher(absolute(&login)?, absolute(root)?)
+        ),
+    )?;
+    for exe in [&login, &wrapper] {
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o700))?;
+    }
+    fixture.seed(
+        &gamescope,
+        &dynamic_gamescope(
+            absolute(&wrapper)?,
+            absolute(&login)?,
+            absolute(root)?,
+            absolute(&unset_plasma)?,
+        )?,
+    )?;
+    fixture.seed(&env, "HTTP_PROXY=''\n")?;
+    let output = Command::new("/usr/bin/bash")
+        .env_clear()
+        .env("HTTP_PROXY", "http://inherited.test:80")
+        .env("CLIENT", "steam")
+        .args([
+            "-euc",
+            r#"unset CLIENTCMD; . "$1"; set -a; . "$2"; set +a; $CLIENTCMD"#,
+            "test",
+        ])
+        .arg(gamescope)
+        .arg(env)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"resolved by cold Steam helper");
     Ok(())
 }

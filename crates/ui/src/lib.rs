@@ -906,6 +906,9 @@ impl Context {
             .as_ref()
             .zip(p.as_ref())
             .is_some_and(|(old, next)| old.page.revision != next.revision);
+        if !same {
+            window::cancel_slider(&self.w);
+        }
         if !same || renewed {
             self.invalidate_dialog_press();
             if !same
@@ -1430,6 +1433,12 @@ impl Runtime {
             _ => {}
         }
         let c = &mut self.c;
+        if matches!(
+            event,
+            Action::WindowBlur | Action::Resize | Action::Receive(Event::Transition { .. })
+        ) {
+            window::cancel_slider(&c.w);
+        }
         if matches!(event, Action::WindowBlur | Action::Resize) {
             c.interrupt_tune(matches!(event, Action::WindowBlur));
         }

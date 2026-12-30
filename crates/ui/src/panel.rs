@@ -857,27 +857,21 @@ impl Panel {
         if !buttons.is_empty() || actions.row_count() > 0 {
             sync_rows(actions.clone(), buttons, |updated| actions = updated);
         }
+        let mut ranges = false;
         let mut build = |row: &crate::layout::Row, column: usize, i: usize| {
             let field = &p.fields[i];
             let mut item = if let Some(token) = self.range_token(field, input_epoch) {
-                let mut item = if let Some(intent) = self
+                ranges = true;
+                let intent = self
                     .range_intent(&token)
-                    .or_else(|| self.editor.as_ref()?.range(i, field))
-                {
-                    let mut field = field.clone();
-                    if let Control::Range { value, .. } = &mut field.control {
-                        *value = intent;
-                    }
-                    line(&field, cache)
-                } else {
-                    line(field, cache)
-                };
+                    .or_else(|| self.editor.as_ref()?.range(i, field));
+                let mut item = image_line(field, cache, Size::Icon, intent);
                 item.range_token = token.into();
                 item.live_range = field.live_range;
                 item.phased = field.range_edit.is_some();
                 item
             } else if row.image {
-                image_line(field, cache, Size::Cover)
+                image_line(field, cache, Size::Cover, None)
             } else {
                 line(field, cache)
             };
@@ -952,6 +946,7 @@ impl Panel {
         }
         SheetData {
             curve,
+            ranges,
             tunable: self.editor.is_some(),
             control_header: if p.style == Style::ControlDetail {
                 p.fields.first().map(|f| line(f, cache)).unwrap_or_default()
@@ -1040,10 +1035,40 @@ impl Panel {
 }
 
 pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
-    image_line(f, cache, Size::Icon)
+    image_line(f, cache, Size::Icon, None)
 }
 
-fn image_line(f: &Field, cache: &mut Cache, image_size: Size) -> Line {
+pub(crate) fn range_sample(f: &Field, intent: Option<i32>) -> crate::RangeSample {
+    use wdeck_protocol::{RangeEdit, RangeFormat};
+    let Control::Range {
+        min, max, value, ..
+    } = f.control
+    else {
+        return Default::default();
+    };
+    let tick = intent.unwrap_or(value);
+    let label = if let Some(RangeEdit::Preview(labels)) = &f.range_edit {
+        labels.get(tick as usize).map_or("—", String::as_str).into()
+    } else if intent.is_none() && !f.value.is_empty() {
+        // An explicit reading (e.g. a powered-off backlight) is not a tick.
+        f.value.as_str().into()
+    } else {
+        match f.range_format {
+            Some(RangeFormat::Percent) => format!("{tick}%"),
+            Some(RangeFormat::Celsius) => format!("{tick} °C"),
+            Some(RangeFormat::Seconds) => format!("{:.1} 秒", f64::from(tick) / 1000.),
+            None => tick.to_string(),
+        }
+        .into()
+    };
+    crate::RangeSample {
+        value: label,
+        fraction: ((f64::from(tick) - f64::from(min)) / (f64::from(max) - f64::from(min)).max(1.))
+            .clamp(0., 1.) as f32,
+    }
+}
+
+fn image_line(f: &Field, cache: &mut Cache, image_size: Size, intent: Option<i32>) -> Line {
     let mut out = Line {
         id: f.key.as_str().into(),
         title: f.label.as_str().into(),
@@ -1086,19 +1111,10 @@ fn image_line(f: &Field, cache: &mut Cache, image_size: Size) -> Line {
             out.value = items.get(*index).map_or("—", String::as_str).into();
             "choice"
         }
-        Control::Range {
-            min, max, value, ..
-        } => {
-            out.fraction =
-                ((*value as f32 - *min as f32) / (*max as f32 - *min as f32).max(1.)).clamp(0., 1.);
-            if let Some(wdeck_protocol::RangeEdit::Preview(labels)) = &f.range_edit {
-                out.value = labels
-                    .get(*value as usize)
-                    .map_or("—", String::as_str)
-                    .into();
-            } else if f.value.is_empty() {
-                out.value = format!("{value}").into()
-            }
+        Control::Range { .. } => {
+            let sample = range_sample(f, intent);
+            out.fraction = sample.fraction;
+            out.value = sample.value;
             "range"
         }
         Control::Progress { total: 0, .. } => "indeterminate",
@@ -1123,6 +1139,147 @@ fn image_line(f: &Field, cache: &mut Cache, image_size: Size) -> Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::platform::{
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+        Platform, PointerEventButton, WindowAdapter, WindowEvent,
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    pub(super) fn window() -> (Rc<MinimalSoftwareWindow>, Deck) {
+        struct Software(Rc<MinimalSoftwareWindow>);
+        impl Platform for Software {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        slint::platform::set_platform(Box::new(Software(window.clone()))).unwrap();
+        let w = Deck::new().unwrap();
+        w.window().set_size(slint::PhysicalSize::new(960, 536));
+        w.set_role("settings".into());
+        w.set_active(true);
+        w.set_page(true);
+        w.set_subpage(true);
+        w.show().unwrap();
+        (window, w)
+    }
+
+    #[test]
+    fn release_position_offset_native_cancel_and_braking_use_the_pressed_track() {
+        use slint::{LogicalPosition, Model};
+        let (window, w) = window();
+        w.global::<crate::Palette>().set_reduced(true);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let recorded = events.clone();
+        w.on_amount(move |_, q| recorded.borrow_mut().push(q));
+        let mut field = Field::new("value", "").range(0, 100, 1, 50);
+        let mut cache = Cache::new();
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 960 * 536];
+        let mut render = |field: Field| {
+            let mut panel = Panel::new(Page::new("page", "").fields([field]));
+            let data = panel.render(&mut cache, &w, false, true, 1);
+            let row = data.lines.row_data(0).unwrap();
+            let y = 60. + data.fixed + row.top + row.height - 11.;
+            let span = 960. - (data.pad + 18.) * 2.;
+            w.set_data(data);
+            window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, 960);
+            });
+            (y, span)
+        };
+        let (y, span) = render(field.clone());
+        let button = PointerEventButton::Left;
+        let down = |x| {
+            w.window().dispatch_event(WindowEvent::PointerPressed {
+                position: LogicalPosition::new(x, y),
+                button,
+            })
+        };
+        let release = |x| {
+            w.window().dispatch_event(WindowEvent::PointerReleased {
+                position: LogicalPosition::new(x, y),
+                button,
+            })
+        };
+        down(485.);
+        release(485. + span * 0.25);
+        assert_eq!(events.borrow().len(), 1);
+        assert!((events.borrow()[0] - 0.75).abs() < 0.0001);
+        for live in [false, true] {
+            field.live_range = live;
+            render(field.clone());
+            down(480.);
+            crate::window::cancel_slider(&w);
+            release(840.);
+            w.global::<crate::ScrollInput>()
+                .set_stopped_surface("sheet".into());
+            down(400.);
+            release(600.);
+            w.global::<crate::ScrollInput>()
+                .set_stopped_surface("".into());
+            assert_eq!(events.borrow().len(), 1);
+        }
+        down(300.);
+        release(950.);
+        assert_eq!(*events.borrow(), vec![0.75, 1.]);
+        field.disabled = true;
+        render(field);
+        down(300.);
+        release(950.);
+        assert_eq!(events.borrow().len(), 2);
+    }
+
+    #[test]
+    fn only_live_targets_survive_a_new_revision_and_never_a_changed_scale() {
+        let mut panel = Panel::new(Page::new("a", ""));
+        let mut field = Field::new("speed", "").range(50, 4000, 50, 500);
+        field.control_generation = 9;
+        let token = panel.range_token(&field, 2);
+        panel.page.revision += 1;
+        assert_ne!(token, panel.range_token(&field, 2));
+        field.live_range = true;
+        let live = panel.range_token(&field, 2);
+        panel.page.revision += 1;
+        assert_eq!(live, panel.range_token(&field, 2));
+        assert_ne!(live, panel.range_token(&field, 3));
+        assert_ne!(
+            live,
+            panel.range_token(&field.clone().range(1, 4000, 1, 500), 2)
+        );
+        field.control_generation += 1;
+        assert_ne!(live, panel.range_token(&field, 2));
+        field.disabled = true;
+        assert!(panel.range_token(&field, 2).is_none());
+    }
+
+    #[test]
+    fn held_ranges_derive_text_and_fill_from_the_same_tick() {
+        use wdeck_protocol::RangeFormat;
+        let light = Field::new("level", "")
+            .range(1, 100, 1, 1)
+            .range_format(RangeFormat::Percent)
+            .value("背光关闭");
+        assert_eq!(range_sample(&light, None).value, "背光关闭");
+        let held = range_sample(&light, Some(34));
+        assert_eq!(held.value, "34%");
+        assert_eq!(held.fraction, 1. / 3.);
+        let duration = Field::new("duration", "")
+            .range(200, 3000, 100, 1000)
+            .range_format(RangeFormat::Seconds)
+            .deferred();
+        assert_eq!(range_sample(&duration, None).value, "1.0 秒");
+        assert_eq!(range_sample(&duration, Some(2200)).value, "2.2 秒");
+        let simulation = Field::new("temp", "")
+            .range(0, 1, 1, 0)
+            .preview_ticks(vec!["实时".into(), "50 °C".into()]);
+        assert_eq!(range_sample(&simulation, None).value, "实时");
+        assert_eq!(range_sample(&simulation, Some(1)).value, "50 °C");
+        let inherited = Field::new("speed", "")
+            .range(50, 4000, 50, 200)
+            .value("继承");
+        assert_eq!(range_sample(&inherited, Some(250)).value, "250");
+        assert_eq!(range_sample(&inherited, None).value, "继承");
+    }
 
     #[test]
     fn returning_to_the_first_notice_action_preserves_the_end_of_a_long_body() {
@@ -1169,12 +1326,12 @@ mod tests {
         let mut cache = Cache::new();
         let mut field = Field::new("installing", "正在安装");
         field.control = Control::Progress { done: 0, total: 0 };
-        let activity = image_line(&field, &mut cache, Size::Icon);
+        let activity = line(&field, &mut cache);
         assert_eq!(activity.kind.as_str(), "indeterminate");
         assert!(activity.value.is_empty());
 
         field.control = Control::Progress { done: 3, total: 4 };
-        let measured = image_line(&field, &mut cache, Size::Icon);
+        let measured = line(&field, &mut cache);
         assert_eq!(measured.kind.as_str(), "progress");
         assert_eq!(measured.fraction, 0.75);
     }

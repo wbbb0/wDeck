@@ -573,6 +573,7 @@ impl Core {
                     ""
                 })
                 .range(1, 100, 1, light.max(1) as i32)
+                .range_format(wdeck_protocol::RangeFormat::Percent)
                 .default_value_if(s.main_backlight.as_ref().and_then(|r| r.default_percent()))
                 .unavailable_if(!self.managed, "预览模式只读")
                 .unavailable_if(s.main_backlight.is_none(), "未检测到主屏背光")
@@ -590,6 +591,7 @@ impl Core {
                 .glyph("volume")
                 .span(2)
                 .range(0, 100, 5, vol as i32)
+                .range_format(wdeck_protocol::RangeFormat::Percent)
                 .default_value_if(s.output_volume.as_ref().and_then(|r| r.default_percent()))
                 .unavailable_if(!self.managed, "预览模式只读")
                 .unavailable_if(s.output_volume.is_none(), "未找到当前声音输出"),

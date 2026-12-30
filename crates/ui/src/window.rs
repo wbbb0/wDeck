@@ -54,7 +54,7 @@ impl Contacts {
                 return false;
             }
         }
-        if blocked {
+        if blocked || self.list.get().is_some_and(|owner| owner != id) {
             return false;
         }
         if phase == TouchPhase::Started {
@@ -62,6 +62,13 @@ impl Contacts {
         }
         !self.require_start.get()
     }
+}
+
+// Invalidate before Winit turns a cancelled contact into a mouse release.
+// Live sliders deliberately survive ordinary page revision changes.
+pub(super) fn cancel_slider(w: &Deck) {
+    let scroll = w.global::<ScrollInput>();
+    scroll.set_capture_epoch(scroll.get_capture_epoch().wrapping_add(1));
 }
 
 pub fn run(role: Role, app: impl Application) -> Result<()> {
@@ -139,6 +146,26 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     w.on_select(|i| dispatch(Action::Tab(i.max(0) as usize)));
     w.on_click(|s| dispatch(Action::Click(s.to_string())));
     w.on_context(|s| dispatch(Action::Context(s.to_string())));
+    // A local sample only paints the held row. The existing amount callback
+    // checks the captured token against the current page on every submission.
+    w.global::<ScrollInput>().on_sample(|key, q| {
+        RT.with(|slot| {
+            let rt = slot.try_borrow().ok()?;
+            let field = rt.as_ref()?.c.panel()?.page.field(key.as_str())?;
+            let Control::Range {
+                min,
+                max,
+                step,
+                value,
+            } = field.control
+            else {
+                return None;
+            };
+            let tick = input::range_value(min, max, step, value, Some(q), 0)?;
+            Some(panel::range_sample(field, Some(tick)))
+        })
+        .unwrap_or_default()
+    });
     w.on_amount(|s, q| dispatch(Action::Range(s.to_string(), q)));
     w.on_gesture(|op, x, y| dispatch(Action::Gesture(op.to_string(), x, y)));
     w.global::<ScrollInput>()
@@ -171,15 +198,15 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     let on_window_event = move |event: &WindowEvent| {
         let blocked = super::frame::blocked(event);
         if let WindowEvent::Touch(touch) = event {
+            if !native.allow(touch.id, touch.phase, blocked) {
+                return EventResult::PreventDefault;
+            }
             if matches!(touch.phase, TouchPhase::Started | TouchPhase::Cancelled) {
                 // A second finger or a native cancellation may be translated
                 // to a primary-button release by the Slint backend.
                 if let Some(w) = weak.upgrade() {
                     w.invoke_cancel_popups();
                 }
-            }
-            if !native.allow(touch.id, touch.phase, blocked) {
-                return EventResult::PreventDefault;
             }
             let keyboard_contact = &native.keyboard;
             let list_contact = &native.list;
@@ -202,34 +229,38 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
                 && list_contact.get().is_none()
                 && (role == Role::Bottom
                     || weak.upgrade().is_some_and(|w| {
-                        w.get_editing() || w.get_main_keyboard() || w.get_keyboard_backdrop()
+                        // A keyboard backdrop under the sidebar owns no contacts.
+                        w.get_editing() || w.get_main_keyboard() && !w.get_active()
                     }))
             {
                 keyboard_contact.set(Some(touch.id));
             }
-            if let Some(id) = list_contact.get() {
-                if id != touch.id {
-                    return EventResult::PreventDefault;
-                }
+            if list_contact.get().is_some() {
                 if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
                     list_contact.set(None);
                     if touch.phase == TouchPhase::Cancelled {
-                        let op = if weak.upgrade().is_some_and(|w| w.get_data().tunable) {
-                            "tune:cancel-native"
-                        } else {
-                            "order:cancel"
-                        };
-                        dispatch(Action::Gesture(op.into(), 0., 0.));
+                        if let Some(w) = weak.upgrade() {
+                            cancel_slider(&w);
+                            let data = w.get_data();
+                            if data.tunable {
+                                dispatch(Action::Gesture("tune:cancel-native".into(), 0., 0.));
+                            } else if data.order.active {
+                                dispatch(Action::Gesture("order:cancel".into(), 0., 0.));
+                            }
+                        }
                     }
                 }
             } else if touch.phase == TouchPhase::Started
                 && keyboard_contact.get().is_none()
                 && weak.upgrade().is_some_and(|w| {
-                    if !w.get_page() || w.get_modal() {
+                    let data = if w.get_modal() {
+                        w.get_dialog_data()
+                    } else if w.get_page() {
+                        w.get_data()
+                    } else {
                         return false;
-                    }
-                    let data = w.get_data();
-                    data.order.active || data.tunable
+                    };
+                    data.order.active || data.tunable || data.ranges
                 })
             {
                 list_contact.set(Some(touch.id));
@@ -673,6 +704,23 @@ fn mark_window(w: &Deck, role: Role, conn: &x11rb::rust_connection::RustConnecti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_captured_finger_can_move_or_end_a_slider() {
+        let contacts = Contacts::default();
+        contacts.list.set(Some(7));
+        for phase in [
+            TouchPhase::Started,
+            TouchPhase::Moved,
+            TouchPhase::Ended,
+            TouchPhase::Cancelled,
+        ] {
+            assert!(!contacts.allow(8, phase, false));
+            assert_eq!(contacts.list.get(), Some(7));
+        }
+        assert!(contacts.allow(7, TouchPhase::Moved, false));
+        assert!(contacts.allow(7, TouchPhase::Cancelled, false));
+    }
 
     #[test]
     fn interrupted_native_contacts_do_not_own_the_next_frame() {

@@ -74,6 +74,7 @@ export global Palette {
     out property <duration> fast: reduced ? 0ms : 125ms;
     out property <duration> smooth: reduced ? 0ms : 220ms;
     in-out property <length> u: 1px;
+    out property <length> thumb-radius:6.5*self.u;
     out property <length> sidebar-content:337*self.u;
     out property <length> sidebar-rail:65*self.u;
     out property <length> sidebar-status-height:42*self.u;
@@ -146,6 +147,7 @@ export struct CurveView {
     values:[string], selected:int, fine:int, handle-size:float, linked:bool,
 }
 export struct SheetData {
+    ranges: bool,
     curve:CurveView, tunable:bool,
     control-header: Line,
     fixed: float, inset: float, rail: [Line], source: int, preview: PreviewView,
@@ -216,7 +218,7 @@ export component RangeTrack inherits Rectangle {
     }
     if thumb : Rectangle {
         x:parent.width*root.fraction - self.width/2; y:(parent.height - self.height)/2;
-        width:13*Palette.u; height:self.width;border-radius:self.width/2; background:root.ink;
+        width:2*Palette.thumb-radius; height:self.width;border-radius:self.width/2; background:root.ink;
     }
 }
 

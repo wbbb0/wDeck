@@ -404,6 +404,9 @@ fn range_contract(field: &Field) -> Option<Field> {
         *value = 0;
     }
     field.control_generation = 0;
+    // A reading such as "背光关闭" can change with the level. It does not
+    // replace the device, its numeric domain or its write permission.
+    field.value.clear();
     field.default_value = None;
     field.default_label.clear();
     Some(field)

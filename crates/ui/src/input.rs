@@ -30,8 +30,16 @@ pub(super) fn range_value(
     let step = i64::from(step);
     let current = i64::from(value.clamp(min, max)) - base;
     let position = match amount {
-        Some(q) if q >= 0.999 => span,
-        Some(q) => (span as f64 * f64::from(q.clamp(0., 1.)) / step as f64).round() as i64 * step,
+        Some(q) => {
+            let x = span as f64 * f64::from(q.clamp(0., 1.));
+            let lo = x as i64 / step * step;
+            let hi = (lo + step).min(span);
+            if x * 2. < (lo + hi) as f64 {
+                lo
+            } else {
+                hi
+            }
+        }
         None if delta < 0 => (current - 1).max(0) / step * step,
         None => (current / step + 1) * step,
     };
@@ -1031,6 +1039,31 @@ mod tests {
         );
         page.game_preview = None;
         assert!(preview_value(&page, &page.fields[0]).is_none());
+    }
+
+    #[test]
+    fn pointer_uses_nearest_legal_tick_including_partial_last_step() {
+        for (min, max, step) in [
+            (1, 4000, 1),
+            (50, 4000, 50),
+            (21, 100, 1),
+            (0, 41, 1),
+            (2, 10, 3),
+            (200, 3000, 100),
+        ] {
+            let field = Field::new("range", "").range(min, max, step, min);
+            for i in -10..=1010 {
+                let q = i as f32 / 1000.;
+                let tick = range_value(min, max, step, min, Some(q), 0).unwrap();
+                assert!(field.checked(&tick.to_string()));
+                let x = min as f32 + q.clamp(0., 1.) * (max - min) as f32;
+                assert!((x - tick as f32).abs() <= step as f32 * 0.5 + 0.001);
+            }
+        }
+        assert_eq!(range_value(2, 10, 3, 5, Some(0.9), 0), Some(10));
+        assert_eq!(range_value(1, 4000, 1, 5, Some(0.999), 0), Some(3996));
+        assert_eq!(range_value(1, 100, 1, 5, Some(f32::NAN), 0), None);
+        assert_eq!(range_value(1, 1, 1, 1, Some(1.), 0), None);
     }
 
     #[test]

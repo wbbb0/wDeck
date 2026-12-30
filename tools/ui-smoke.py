@@ -3474,11 +3474,18 @@ def exercise_range_bursts(app, tmp, role):
             xd("mousemove", "--sync", "--window", win, 1010, 169, "mousedown", 1,
                "mousemove", "--sync", "--window", win, 1075, 169)
             drag_first, first_amount = adjustment(25)
-            page(26, first_amount)
+            time.sleep(.07)
+            def held():
+                return ImageGrab.grab().convert("RGB").crop((1000, 131, 1250, 181)).tobytes()
+            preview = held()
+            page(26, 5)
+            send(link, {"Adjusted":drag_first})
+            fence()
+            time.sleep(.07)
+            assert held() == preview, "delayed device readback replaced a held tick"
             xd("mousemove", "--sync", "--window", win, 1170, 169, "mouseup", 1)
             drag_last, last_amount = adjustment(26)
             assert first_amount >= 40 and last_amount > first_amount, (first_amount, last_amount)
-            send(link, {"Adjusted":drag_first})
             page(26, last_amount)
             send(link, {"Adjusted":drag_last})
             xd("mousemove", "--sync", "--window", win, 1030, 169, "mousedown", 1)
@@ -3494,6 +3501,24 @@ def exercise_range_bursts(app, tmp, role):
                 fence()
             xd("mousemove", "--sync", "--window", win, 1180, 169, "mouseup", 1)
             fence()  # Reacquiring focus does not revive an old mouse capture.
+
+            page(28, 40, generation=44)
+            time.sleep(.15)
+            drag = ["mousemove", "--window", win, 973, 169, "mousedown", 1]
+            for x in [*range(973, 1214, 8), *range(1213, 972, -8), *range(973, 1214, 8)]:
+                drag.extend(["mousemove", "--window", win, x, 169, "sleep", "0.008"])
+            start = time.monotonic()
+            xd(*drag, "mousemove", "--window", win, 1279, 220, "mouseup", 1)
+            time.sleep(.07)
+            send(link, {"Ping":99})
+            writes = []
+            while (cmd := read(link)["command"]) != {"Pong":99}:
+                change = cmd["Adjust"]
+                assert change["control_generation"] == 44
+                writes.append(int(change["value"]))
+            assert 1 < len(writes) <= 2 + (time.monotonic() - start) / .05, writes
+            assert writes[-1] == 100, writes
+            fence()  # The trailing timer may not overwrite the final release.
         print(f"{role} range gestures, delayed readbacks and control identity passed")
 
 def exercise_deferred_range(app, tmp, role):
@@ -3516,6 +3541,8 @@ def exercise_deferred_range(app, tmp, role):
             fixture = quick_page(revision, 40, 40, 0, ident, key)["Page"]
             fixture["style"] = "List"
             slider = dict(fixture["fields"][0], key=key, control_generation=64,
+                          range_format="Percent" if role == "shell" else None,
+                          value="当前背光关闭" if role == "shell" and revision == 21 else "",
                           label="主屏亮度" if role == "shell" else "移动速度",
                           control={"Range":{"min":1,"max":maximum,"step":1,"value":value}})
             if role == {"app": "layouts"}:
@@ -3537,11 +3564,30 @@ def exercise_deferred_range(app, tmp, role):
         page(21, maximum // 5)
         move(start, row, "mousedown", 1)
         fence()
-        before = ImageGrab.grab().convert("RGB").crop((start, row-15, end, row+15))
+        def reading():
+            # Compare two held positions, not down vs up (press also changes opacity).
+            frame = ImageGrab.grab().convert("RGB")
+            return (frame.crop((1130, row-40, 1250, row-13)).tobytes(),
+                    frame.crop((start, row-8, end, row+10)).tobytes())
+
         move(middle)
         fence()
-        preview = ImageGrab.grab().convert("RGB").crop((start, row-15, end, row+15))
-        assert preview.tobytes() != before.tobytes(), (key, "missing preview")
+        preview = reading()
+        move(end, row+12)
+        fence()
+        second = reading()
+        assert preview[0] != second[0], (key, "stale number")
+        assert preview[1] != second[1], (key, "stale fill")
+        move(1279, row+120)
+        fence()
+        maximum_view = reading()
+        assert maximum_view[0] != second[0], (key, "lost capture at right edge")
+        move(10, row-80)
+        fence()
+        assert reading()[0] != maximum_view[0], (key, "lost capture at left edge")
+        move(middle)
+        fence()
+        assert reading() == preview, (key, "reverse drag did not return to the same tick")
         move(end)
         fence()
         xd("mouseup", 1)

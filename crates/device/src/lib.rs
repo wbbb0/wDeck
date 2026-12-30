@@ -987,6 +987,7 @@ impl Device {
                         if input { "麦克风音量" } else { "音量" },
                     )
                     .range(0, 100, 1, i32::from(volume.percent.min(100)))
+                    .range_format(wdeck_protocol::RangeFormat::Percent)
                     .default_value_if(reading.default_percent())
                     .off(read_only),
                     Action::AudioLevel {
@@ -1051,6 +1052,7 @@ impl Device {
             if let Some((backlight, ally_proof)) = sample {
                 let mut field = Field::new(format!("device.display.{key}"), name)
                     .range(1, 100, 1, i32::from(backlight.percent.max(1)))
+                    .range_format(wdeck_protocol::RangeFormat::Percent)
                     .default_value_if(backlight.default_percent())
                     .off(self.session.is_none() || backlight.write_blocked);
                 if backlight.write_blocked {

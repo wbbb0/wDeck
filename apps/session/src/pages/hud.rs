@@ -52,7 +52,7 @@ pub(super) fn appearance_fields(config: &HudConfig) -> [Field; 3] {
         Field::new("hud.dock", "停靠位置").choice(DOCKS.map(|(_, label)| label), dock),
         Field::new("hud.transparency", "背景透明度")
             .range(0, 100, TRANSPARENCY_STEP.into(), config.transparency.into())
-            .value(format!("{}%", config.transparency))
+            .range_format(wdeck_protocol::RangeFormat::Percent)
             .default_value(HudConfig::default_transparency()),
     ]
 }

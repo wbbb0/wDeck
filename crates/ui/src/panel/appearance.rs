@@ -1,9 +1,6 @@
 use super::*;
 use crate::Palette;
-use slint::platform::{
-    software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
-    Key, Platform, PointerEventButton, WindowAdapter, WindowEvent,
-};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{LogicalPosition, Model, Rgb8Pixel};
 use std::{cell::RefCell, rc::Rc};
 use wdeck_protocol::Theme;
@@ -85,24 +82,9 @@ fn preview_is_outside_navigation_and_remains_visible_when_controls_scroll() {
     }
 }
 
-struct Software(Rc<MinimalSoftwareWindow>);
-impl Platform for Software {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(self.0.clone())
-    }
-}
-
 #[test]
 fn swatch_focus_hover_and_mode_candidates_only_recolor_the_sample() {
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-    slint::platform::set_platform(Box::new(Software(window.clone()))).unwrap();
-    let w = Deck::new().unwrap();
-    w.window().set_size(slint::PhysicalSize::new(960, 536));
-    w.set_role("settings".into());
-    w.set_active(true);
-    w.set_page(true);
-    w.set_subpage(true);
-    w.show().unwrap();
+    let (window, w) = super::tests::window();
     let palette = w.global::<Palette>();
     let clicks = Rc::new(RefCell::new(Vec::new()));
     let recorded = clicks.clone();

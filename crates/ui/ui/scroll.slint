@@ -1,6 +1,9 @@
 import {Curves, Palette} from "theme.slint";
 
+export struct RangeSample { value: string, fraction: float, }
 export global ScrollInput {
+    callback sample(string, float) -> RangeSample;
+    in property <int> capture-epoch;
     callback tune(string,string,float,float);
     in property <string> stopped-surface;
 }
@@ -28,8 +31,14 @@ export component ScrollSurface inherits TouchArea {
     in property <string> identity;
     in property <bool> raw;
     in property <bool> can-slide;
-    in property <bool> live-slide;
-    in property <bool> phased;
+    in property <length> track-left;
+    in property <length> track-width;
+    in property <float> thumb;
+    in property <length> thumb-radius;
+    private property <length> origin;
+    private property <length> span;
+    private property <int> epoch;
+    out property <float> position:clamp((self.absolute-x - self.origin)/max(1px,self.span),0,1);
     callback tune(string,string);
     in property <string> surface;
     in property <int> input-context;
@@ -40,7 +49,8 @@ export component ScrollSurface inherits TouchArea {
     private property <bool> braking;
     private property <string> captured;
     private property <int> captured-context;
-    private property <bool> current-press: self.captured-context==self.input-context;
+    private property <bool> current-press: self.captured-context==self.input-context
+        && (!self.captured-slider || self.epoch==ScrollInput.capture-epoch);
     // Rust keeps the sheet contact across layout-compatible refreshes and
     // retires it on focus, task or layout changes. A new revision can continue
     // that vertical pan, but cannot authorize a tap, slider or raw gesture.
@@ -56,7 +66,6 @@ export component ScrollSurface inherits TouchArea {
     callback tap();
     callback menu();
     callback pan(string,float);
-    callback slide(string);
     callback gesture(string,float,float);
     callback wheel(float,float);
     in property <length> origin-y;
@@ -66,15 +75,14 @@ export component ScrollSurface inherits TouchArea {
         if !self.dragged {
             if (abs(self.absolute-x - self.anchor-x) < 7*Palette.u && abs(self.absolute-y - self.anchor-y) < 7*Palette.u) {return;}
             self.horizontal=abs(self.absolute-x - self.anchor-x)>abs(self.absolute-y - self.anchor-y);
-            if self.phased && self.captured-slider && !self.horizontal {
+            if self.captured-slider && !self.horizontal {
                 self.tune("cancel",self.captured);
                 self.captured-slider=false;
             }
             self.dragged=true;
         }
-        if self.horizontal && self.current-press && self.captured-slider && self.captured==self.identity && (self.live-slide || self.phased || commit) {
-            if self.phased {self.tune(commit ? "up" : "move",self.captured);}
-            else {self.slide(self.captured);}
+        if self.horizontal && self.current-press && self.captured-slider && self.captured==self.identity {
+            self.tune(commit ? "up" : "move",self.captured);
         } else if !self.horizontal && self.previous-y!=self.absolute-y {
             self.delta=self.previous-y - self.absolute-y;
             self.previous-y=self.absolute-y;
@@ -84,7 +92,7 @@ export component ScrollSurface inherits TouchArea {
     pointer-event(e)=>{
         if e.kind==PointerEventKind.down && e.button==PointerEventButton.right {
             if self.raw {self.gesture("context",self.px,self.py);} else {self.menu();}
-        } else if e.kind==PointerEventKind.down {
+        } else if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {
             if !self.raw {self.pan("down",0);}
             self.tracking=true;
             self.dragged=false;
@@ -92,12 +100,21 @@ export component ScrollSurface inherits TouchArea {
             self.captured-context=self.input-context;
             self.braking=self.surface!="" && self.surface==ScrollInput.stopped-surface;
             self.captured-slider=self.can-slide && !self.braking;
-            if self.phased && self.captured-slider {self.tune("down",self.captured);}
+            if self.captured-slider {
+                self.epoch=ScrollInput.capture-epoch;
+                self.span=self.track-width;
+                self.origin=self.absolute-position.x + self.track-left;
+                // Grabbing the disc preserves the finger's horizontal offset.
+                if abs(self.absolute-x - self.origin - self.span*self.thumb)<=self.thumb-radius {
+                    self.origin=self.absolute-x - self.span*self.thumb;
+                }
+                self.tune("down",self.captured);
+            }
             self.anchor-x=self.absolute-x;
             self.anchor-y=self.absolute-y;
             self.previous-y=self.anchor-y;
             if self.raw {self.gesture(self.braking ? "brake" : "down",self.px,self.py);}
-        } else if e.kind==PointerEventKind.up && self.tracking && e.button!=PointerEventButton.right {
+        } else if e.kind==PointerEventKind.up && self.tracking && e.button==PointerEventButton.left {
             self.tracking=false;
             if !self.can-track {
                 self.dragged=false;
@@ -106,18 +123,17 @@ export component ScrollSurface inherits TouchArea {
             if self.raw {self.gesture("up",self.px,self.py);}
             else {
                 self.update-drag(true);
-                if self.phased && self.captured-slider && !(self.dragged && self.horizontal) {
+                if self.captured-slider && !(self.dragged && self.horizontal) {
                     self.tune(self.current-press && !self.dragged && self.captured==self.identity && self.can-slide ? "up" : "cancel",self.captured);
                 }
                 self.pan("up",0);
                 if self.current-press && !self.braking && !self.dragged && self.captured==self.identity && self.mouse-x>=0px && self.mouse-x<self.width && self.mouse-y>=0px && self.mouse-y<self.height {
-                    if self.captured-slider && self.can-slide {if !self.phased {self.slide(self.captured);}}
-                    else {self.tap();}
+                    if !self.captured-slider {self.tap();}
                 }
             }
             self.dragged=false;
         } else if e.kind==PointerEventKind.cancel {
-            if self.tracking && self.phased && self.captured-slider {self.tune("cancel",self.captured);}
+            if self.tracking && self.captured-slider {self.tune("cancel",self.captured);}
             self.tracking=false;
             self.dragged=false;
             if self.raw {self.gesture("cancel",0,0);}

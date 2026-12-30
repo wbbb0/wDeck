@@ -207,6 +207,7 @@ impl Context {
                     return true;
                 }
                 self.contacts.revoke();
+                window::cancel_slider(&self.w);
                 self.cancel_order();
                 self.cancel_tune();
                 self.keyboard.cancel_touch();

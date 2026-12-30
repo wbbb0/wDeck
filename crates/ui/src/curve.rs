@@ -124,6 +124,12 @@ impl Editor {
             if new.revision == old.revision {
                 editor.serial = previous.serial;
                 editor.state = previous.state;
+                // A replay of the same grant can arrive while the slider is held.
+                // Never carry the press to a changed field or a new revision.
+                editor.gesture = previous.gesture.filter(|g| {
+                    matches!(g.value, Value::Tick(_))
+                        && old.fields.get(g.index) == new.fields.get(g.index)
+                });
             }
         }
         if let Some(curve) = new.fields.iter().find_map(|f| {

@@ -4,7 +4,7 @@ import {Palette,Label,Glyph,Line,SheetData,HintTone,Hint,ButtonPrompt,Toggle,Ran
 import {ThemePreview} from "theme-preview.slint";
 
 import {FocusRing} from "focus.slint";
-import {ScrollViewport, ScrollSurface, ScrollInput} from "scroll.slint";
+import {ScrollViewport, ScrollSurface, ScrollInput, RangeSample} from "scroll.slint";
 import {CurveEditor,CurveBounds,CurveLayout} from "curve.slint";
 import {CapacitySummary, CapacityMap} from "capacity.slint";
 import {NoticeContent, NoticeBody} from "notice.slint";
@@ -132,8 +132,23 @@ component ItemRow inherits Rectangle {
     private property <bool> indeterminate: data.kind=="indeterminate";
     private property <bool> disabled-range: data.kind=="range" && data.disabled;
     in property <bool> meter: data.kind=="range" || data.kind=="progress" || indeterminate;
-    property <float> pointer-fraction: clamp((area.mouse-x - root.margin)/max(1px,root.width - root.margin*2),0,1);
-    property <float> fraction: area.sliding && !root.data.live-range && !root.data.phased ? root.pointer-fraction : root.data.fraction;
+    private property <RangeSample> sample;
+    private property <bool> preview: area.sliding && !root.data.phased && self.sample.value!="";
+    private property <string> shown: self.preview ? self.sample.value : self.data.value;
+    private property <bool> cooldown;
+    private property <bool> pending;
+    // Send the leading tick immediately, coalesce subsequent changes and
+    // always submit the release position. Idle controls have no running timer.
+    Timer {
+        interval:50ms;running:root.cooldown && area.sliding && root.interactive;
+        triggered=>{
+            root.cooldown=root.pending;
+            if root.pending && area.sliding && root.interactive {
+                root.pending=false;
+                root.amount(root.data.range-token,area.position);
+            }
+        }
+    }
     callback click(string);
     callback amount(string,float);
     callback menu(string);
@@ -194,13 +209,13 @@ component ItemRow inherits Rectangle {
     private property <bool> forward:data.kind=="link" && !tile && (capacity-row || data.value=="");
     private property <bool> pickable:data.kind=="pick" || data.kind=="check";
     property <length> menu-room: pickable ? 48*Palette.u : data.kind=="menu" || data.kind=="choice" || (capacity-row && forward) ? 24*Palette.u : 0px;
-    property <length> value-room: data.kind=="toggle" ? 57*Palette.u : data.value!="" ? min(trailing.preferred-width + 14*Palette.u, self.width*(compact && data.kind=="choice" ? 0.62 : 0.53)) : data.kind=="link" && !tile ? 25*Palette.u : 0px;
+    property <length> value-room: data.kind=="toggle" ? 57*Palette.u : shown!="" ? min(trailing.preferred-width + 14*Palette.u, self.width*(compact && data.kind=="choice" ? 0.62 : 0.53)) : data.kind=="link" && !tile ? 25*Palette.u : 0px;
     trailing:=Label {
         visible:root.data.kind!="path";
-        text:root.data.value!="" ? root.data.value : "";
+        text:root.shown;
         x:parent.width - self.width - root.margin - root.menu-room;
         y:root.meter ? -6*Palette.u : 0px; width:root.value-room;height:parent.height;
-        font-size:root.data.value=="" ? 21*Palette.u : root.compact ? 12.5*Palette.u : 14*Palette.u;
+        font-size:root.shown=="" ? 21*Palette.u : root.compact ? 12.5*Palette.u : 14*Palette.u;
         color:root.disabled-range ? Palette.low : root.hot ? Palette.on-accent : root.selected ? Palette.accent-ink : Palette.subtle;
         horizontal-alignment:right;
     }
@@ -209,9 +224,10 @@ component ItemRow inherits Rectangle {
         width:17*Palette.u;kind:root.data.kind=="menu" ? "more" : root.data.kind=="choice" ? "down" : "forward";ink:trailing.color;
     }
     if data.kind=="toggle" : Toggle {checked:root.data.on;x:parent.width - root.margin - self.width;y:(parent.height - self.height)/2;}
+    private property <length> track-width:max(1px,root.width - 2*root.margin);
     if meter : RangeTrack {
-        x:root.margin;y:parent.height - 13*Palette.u;width:root.width - 2*self.x;
-        fraction:root.fraction;indeterminate:root.indeterminate;moving:root.interactive;
+        x:root.margin;y:parent.height - 13*Palette.u;width:root.track-width;
+        fraction:root.preview ? root.sample.fraction : root.data.fraction;indeterminate:root.indeterminate;moving:root.interactive;
         ink:root.disabled-range ? Palette.low : root.hot && !root.indeterminate ? Palette.on-accent : Palette.accent;
         thumb:root.data.kind=="range";
     }
@@ -232,10 +248,26 @@ component ItemRow inherits Rectangle {
         menu=>{root.menu(root.data.id);}
         identity:root.data.range-token!="" ? root.data.range-token : root.data.id;
         can-slide:root.data.range-token!="" && self.mouse-y > root.height*0.46;
-        live-slide:root.data.live-range;
-        phased:root.data.phased;
-        tune(phase,key)=>{ScrollInput.tune(phase,key,root.pointer-fraction,0);}
-        slide(token)=>{root.amount(token, root.pointer-fraction);}
+        track-left:root.margin;track-width:root.track-width;
+        thumb:root.data.fraction;thumb-radius:Palette.thumb-radius;
+        tune(phase,key)=>{
+            if root.data.phased {
+                ScrollInput.tune(phase,key,self.position,0);
+            } else if phase=="move" {
+                root.sample=ScrollInput.sample(root.data.id,self.position);
+                if root.data.live-range && root.sample.value!="" && root.sample.fraction!=root.data.fraction {
+                    if root.cooldown {root.pending=true;}
+                    else {
+                        root.cooldown=true;
+                        root.amount(key,self.position);
+                    }
+                }
+            } else {
+                root.cooldown=false;
+                root.pending=false;
+                if phase=="up" {root.amount(key,self.position);}
+            }
+        }
         tap=>{root.click(root.data.id);}
     }
     if root.pickable : Rectangle {

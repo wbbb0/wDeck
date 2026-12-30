@@ -472,6 +472,12 @@ impl Game {
         }
     }
 }
+/// Icon identities change only after a desktop rescan, never on a run or pin update.
+#[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DesktopIcons {
+    pub revision: u64,
+    pub steam: String,
+}
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Application {
     pub id: String,
@@ -575,6 +581,8 @@ impl TaskClose {
 }
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Card {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<WindowPreview>,
     pub id: String,

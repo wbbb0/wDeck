@@ -7,7 +7,7 @@ mod sidebar;
 use wdeck_protocol::*;
 use wdeck_ui::{
     scroll::{Axis, Surface},
-    slint::Image,
+    slint::{ComponentHandle, Image},
     sync_rows, Action, Context, Line, OperationHint, SheetData,
 };
 
@@ -159,6 +159,7 @@ fn task_line(card: &Card) -> Line {
         icon: match card.id.as_str() {
             "files" => "folder",
             "steam" => "steam",
+            _ if card.icon_revision.is_some() => "file",
             s if s.starts_with("import:") => "add",
             _ => "gamepad",
         }
@@ -528,7 +529,7 @@ impl wdeck_ui::Application for Switcher {
         self.scroll = self.rows().reveal(self.scroll, self.index / 3);
     }
     fn render_underlay(&mut self, c: &mut Context) {
-        self.sync_underlay(&c.w);
+        self.sync_underlay(&c.w.clone_strong(), |card| c.task_icon(card));
     }
 
     fn render(&mut self, c: &mut Context) {
@@ -541,7 +542,7 @@ impl wdeck_ui::Application for Switcher {
 }
 
 impl Switcher {
-    fn sync_underlay(&mut self, w: &wdeck_ui::Deck) {
+    fn sync_underlay(&mut self, w: &wdeck_ui::Deck, mut icon: impl FnMut(&Card) -> Option<Image>) {
         // Nested sidebar navigation changes only the foreground panel.
         // Reuse the live model, never a second copy of its sensitive images.
         let pitch = (w.get_switcher_height().max(300.) / 2.).max(1.);
@@ -550,7 +551,17 @@ impl Switcher {
         if stable && self.sidebar_synced && self.pitch == pitch {
             return;
         }
-        self.sidebar_synced = stable;
+        let mut pending = false;
+        let mut decorate = |mut line: Line, card: &Card| {
+            if line.snapshot.size().width == 0 && card.icon_revision.is_some() {
+                if let Some(image) = icon(card) {
+                    line.pix = image;
+                } else {
+                    pending = true;
+                }
+            }
+            line
+        };
         self.pitch = pitch;
         let rows = self.rows().window(self.scroll, 1);
         let first = rows.start * 3;
@@ -568,13 +579,18 @@ impl Switcher {
             lines,
             self.cards[first..(rows.end * 3).min(self.cards.len())]
                 .iter()
-                .map(|card| self.with_preview(card))
+                .map(|card| decorate(self.with_preview(card), card))
                 .collect(),
             |lines| data.lines = lines,
         );
         if let Some(card) = &self.transition {
-            w.set_origin_card(card.source.line.clone());
-            w.set_anchor_card(card.anchor.line.clone());
+            let mut motion =
+                |pin: &MotionCard| match self.cards.iter().find(|card| pin.matches(card)) {
+                    Some(card) => decorate(pin.line.clone(), card),
+                    None => pin.line.clone(),
+                };
+            w.set_origin_card(motion(&card.source));
+            w.set_anchor_card(motion(&card.anchor));
             w.set_origin_index(card.index);
             w.set_origin_scroll(card.scroll);
         } else {
@@ -583,6 +599,7 @@ impl Switcher {
             w.set_origin_index(-1);
             w.set_origin_scroll(0.);
         }
+        self.sidebar_synced = stable && !pending;
         w.set_switcher_data(data);
         if self.presented == Presentation::Sidebar {
             sync_rows(

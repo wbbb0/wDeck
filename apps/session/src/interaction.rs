@@ -702,9 +702,13 @@ impl Core {
                     self.control.nested = n;
                 }
             }
-            Update::Applications(apps) => {
+            Update::Applications(apps, steam) => {
                 self.apps = apps;
+                self.icons.steam = steam;
+                self.icons.revision = self.icons.revision.wrapping_add(1);
                 self.emit_applications();
+                self.cards();
+                self.refresh_activity()?;
             }
             Update::Local(status) => {
                 if self.monitor.entered_low_battery(&status.power) {

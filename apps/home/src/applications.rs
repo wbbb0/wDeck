@@ -33,17 +33,18 @@ impl AppTile {
         })
     }
 
-    fn steam() -> Self {
+    fn steam(icon: &str) -> Self {
         Self {
             id: ":steam".into(),
             title: "Steam".into(),
-            icon: String::new(),
+            icon: icon.into(),
             glyph: "steam",
         }
     }
 }
 
 pub struct AppGrid {
+    pub steam_icon: String,
     pub tiles: Vec<AppTile>,
     pub columns: usize,
     pub selected: usize,
@@ -56,6 +57,7 @@ impl Default for AppGrid {
     fn default() -> Self {
         Self {
             tiles: Vec::new(),
+            steam_icon: String::new(),
             columns: 9,
             selected: 0,
             scroll: 0.,
@@ -67,7 +69,7 @@ impl Default for AppGrid {
 
 impl AppGrid {
     pub fn replace(&mut self, apps: &[Application], all: bool) -> bool {
-        let mut tiles = vec![AppTile::steam()];
+        let mut tiles = vec![AppTile::steam(&self.steam_icon)];
         tiles.extend(
             apps.iter()
                 .filter(|app| all || app.pinned)
@@ -199,7 +201,7 @@ mod tests {
 
     #[test]
     fn application_tiles_only_reuse_current_identity_title_glyph_and_icon() {
-        let mut app = AppTile::steam();
+        let mut app = AppTile::steam("steam");
         let first = app.line(None, Image::default()).unwrap();
         assert!(app.line(Some(&first), Image::default()).is_none());
         app.id = "new".into();

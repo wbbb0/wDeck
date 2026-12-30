@@ -234,7 +234,7 @@ impl Core {
     pub(super) fn task_identity(&self, id: &str) -> (String, String) {
         use tasks::Identity;
         match Identity::resolve(id, &self.games, &self.apps) {
-            Identity::Steam => ("Steam".into(), String::new()),
+            Identity::Steam => ("Steam".into(), self.icons.steam.clone()),
             Identity::Desktop(app) => (app.title.clone(), app.icon.clone()),
             Identity::Game(game) => (game.install.name.clone(), game.install.art.cover.clone()),
             Identity::Unknown => ("应用".into(), String::new()),

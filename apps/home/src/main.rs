@@ -794,7 +794,7 @@ impl Home {
             window,
             |i, old| {
                 let tile = &self.app_grid.tiles[i];
-                tile.line(old, c.image(&tile.icon, Size::Icon))
+                tile.line(old, c.desktop_icon(&tile.icon, tile.id == ":steam"))
             },
             |rows| w.set_application_items(rows),
         );
@@ -841,9 +841,11 @@ impl wdeck_ui::Application for Home {
         match ev {
             Action::Receive(Event::Library {
                 games,
+                icons,
                 apps,
                 blurred_apps,
             }) => {
+                self.app_grid.steam_icon = icons.steam;
                 c.sync_logo_assets(&games);
                 self.task_rows = games
                     .iter()
@@ -863,7 +865,12 @@ impl wdeck_ui::Application for Home {
                     _ => {}
                 }
             }
-            Action::Receive(Event::Applications { apps, blurred_apps }) => {
+            Action::Receive(Event::Applications {
+                icons,
+                apps,
+                blurred_apps,
+            }) => {
+                self.app_grid.steam_icon = icons.steam;
                 self.update_applications(c, apps, blurred_apps);
             }
             Action::Receive(Event::GameTask { id, task }) => self.update_task(id, task),

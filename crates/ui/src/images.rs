@@ -8,6 +8,7 @@ use std::{
     path::Path,
     sync::{Arc, Condvar, Mutex},
 };
+use wdeck_browse::icons::Resolver;
 use wdeck_protocol::Artwork;
 
 mod backdrop;
@@ -20,6 +21,7 @@ pub enum Size {
     Wide,
     Backdrop,
     Icon,
+    Desktop { revision: u64, steam: bool },
     Detail,
     Logo(uuid::Uuid),
 }
@@ -28,6 +30,7 @@ type Key = (String, Size);
 type Decoded = SharedPixelBuffer<Rgba8Pixel>;
 type Job = (u64, Key);
 type Completion = (Job, Option<ArtworkFrame<Decoded>>);
+type DesktopTheme = Mutex<Option<(u64, Arc<Resolver>)>>;
 const MAX_WAITING: usize = 52;
 
 #[derive(Default)]
@@ -119,6 +122,7 @@ struct Entry {
     bytes: usize,
 }
 pub(crate) struct Cache {
+    pub(super) icon_revision: u64,
     logos: Option<logo::assets::Store>,
     ready: HashMap<Key, Entry>,
     work: Arc<DecodeQueue>,
@@ -140,6 +144,21 @@ impl Drop for Cache {
 }
 
 impl super::Context {
+    pub fn desktop_icon(&mut self, name: &str, steam: bool) -> Image {
+        self.art.desktop(name, steam)
+    }
+
+    pub fn task_icon(&mut self, card: &wdeck_protocol::Card) -> Option<Image> {
+        let revision = card.icon_revision?;
+        self.art.request(
+            &card.art,
+            Size::Desktop {
+                revision,
+                steam: card.id == "steam",
+            },
+        )
+    }
+
     pub fn sync_logo_assets(&mut self, games: &[wdeck_protocol::Game]) {
         if let Some(store) = &self.art.logos {
             store.sync(games);
@@ -158,6 +177,24 @@ impl super::Context {
 }
 
 impl Cache {
+    pub(super) fn desktop(&mut self, name: &str, steam: bool) -> Image {
+        self.get(
+            name,
+            Size::Desktop {
+                revision: self.icon_revision,
+                steam,
+            },
+        )
+    }
+
+    pub(super) fn task_art(&mut self, name: &str, task: &str, fallback: Size) -> Image {
+        if task == "steam" || task.starts_with("app:") {
+            self.desktop(name, task == "steam")
+        } else {
+            self.get(name, fallback)
+        }
+    }
+
     pub(super) fn backdrop(&mut self, art: &Artwork) -> Option<Image> {
         if !art.hero.is_empty() {
             let image = self.request(&art.hero, Size::Wide)?;
@@ -205,12 +242,14 @@ impl Cache {
     pub(crate) fn new() -> Self {
         let work = Arc::new(DecodeQueue::default());
         let (writer, completed) = bounded(5);
+        let theme = Arc::new(DesktopTheme::default());
         for _ in 0..2 {
             let (work, writer) = (work.clone(), writer.clone());
+            let theme = theme.clone();
             std::thread::spawn(move || {
                 while let Some(job) = work.next() {
                     let (_, key) = &job;
-                    let result = decode(Path::new(&key.0), key.1).map(|pixels| {
+                    let result = decode_job(key, &theme).map(|pixels| {
                         let shades = if let Size::Logo(id) = key.1 {
                             logo::shades(id, &key.0, &pixels)
                         } else {
@@ -231,6 +270,7 @@ impl Cache {
             });
         }
         Self {
+            icon_revision: 0,
             logos: logo::assets::directory().map(logo::assets::Store::start),
             ready: HashMap::new(),
             work,
@@ -340,6 +380,29 @@ impl Cache {
     }
 }
 
+fn decode_job(key: &Key, theme: &DesktopTheme) -> Option<Pixels> {
+    if let Size::Desktop { revision, steam } = key.1 {
+        // Workers share theme discovery only. File reads and decoding run independently.
+        let resolver = {
+            let mut slot = theme.lock().ok()?;
+            if slot
+                .as_ref()
+                .is_none_or(|(generation, _)| *generation != revision)
+            {
+                *slot = Some((revision, Arc::new(Resolver::environment())));
+            }
+            slot.as_ref()?.1.clone()
+        };
+        let image = resolver.load(&key.0, steam).ok()?;
+        return Some(Pixels {
+            w: image.width(),
+            h: image.height(),
+            rgba: image.into_raw(),
+        });
+    }
+    decode(Path::new(&key.0), key.1)
+}
+
 fn decode(p: &Path, size: Size) -> Option<Pixels> {
     use std::os::unix::fs::OpenOptionsExt;
     const LIMIT: u64 = 24 * 1024 * 1024;
@@ -376,6 +439,7 @@ fn decode(p: &Path, size: Size) -> Option<Pixels> {
         Size::Backdrop => return backdrop::render(&source),
         Size::Wide => (1920, 1080),
         Size::Icon => (112, 112),
+        Size::Desktop { .. } => unreachable!(),
         Size::Detail | Size::Logo(_) => (720, 850),
     };
     let (w, h) = source.dimensions();
@@ -400,6 +464,7 @@ mod tests {
         let (tx, completed) = bounded(5);
         (
             Cache {
+                icon_revision: 0,
                 logos: None,
                 ready: HashMap::new(),
                 work: Arc::new(DecodeQueue::default()),

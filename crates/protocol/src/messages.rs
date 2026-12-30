@@ -510,6 +510,8 @@ pub enum Event {
     Status(Status),
     Library {
         games: Vec<Game>,
+        #[serde(default)]
+        icons: DesktopIcons,
         apps: Vec<Application>,
         #[serde(default)]
         blurred_apps: Vec<String>,
@@ -517,6 +519,8 @@ pub enum Event {
     /// Replace only Home's desktop applications and preview policy.
     /// A new Home client always receives Library first.
     Applications {
+        #[serde(default)]
+        icons: DesktopIcons,
         apps: Vec<Application>,
         blurred_apps: Vec<String>,
     },

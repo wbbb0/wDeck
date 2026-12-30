@@ -1508,6 +1508,12 @@ impl Runtime {
         if matches!(event, Action::WindowBlur) && c.game_launch.is_some() {
             c.w.set_launch_context(c.w.get_launch_context().wrapping_add(1));
         }
+        if let Action::Receive(
+            Event::Library { icons, apps, .. } | Event::Applications { icons, apps, .. },
+        ) = &event
+        {
+            c.sync_desktop_icons(icons, apps);
+        }
         let validate_hidden_home = c.role == Role::Home
             && !c.launch_anchors.is_empty()
             && matches!(
@@ -1649,18 +1655,23 @@ impl Runtime {
                         )
                     {
                         if let Some(v) = visual {
-                            let pix = c.image(&v.art, Size::Cover);
                             let id = v.anchor.as_deref().unwrap_or_default();
+                            let pix = c.art.task_art(&v.art, id, Size::Cover);
                             c.w.set_anchor_card(Line {
                                 id: id.into(),
                                 pix,
-                                kind: if id.starts_with("app:") {
+                                kind: if id.starts_with("app:") || id == "steam" {
                                     "task-icon"
                                 } else {
                                     ""
                                 }
                                 .into(),
-                                icon: if id == "files" { "folder" } else { "gamepad" }.into(),
+                                icon: match id {
+                                    "files" => "folder",
+                                    "steam" => "steam",
+                                    _ => "gamepad",
+                                }
+                                .into(),
                                 ..Default::default()
                             });
                             c.waiting_art = if mode == MotionPhase::LaunchWaiting {
@@ -2419,7 +2430,9 @@ impl Runtime {
             if c.w.get_motion_mode() == MotionPhase::LaunchWaiting {
                 let mut card = c.w.get_anchor_card();
                 if card.pix.size().width == 0 && !c.waiting_art.is_empty() {
-                    card.pix = c.art.get(&c.waiting_art, Size::Cover);
+                    card.pix = c
+                        .art
+                        .task_art(&c.waiting_art, card.id.as_str(), Size::Cover);
                     c.w.set_anchor_card(card);
                 }
             } else {

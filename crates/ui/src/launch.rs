@@ -10,6 +10,35 @@ pub(super) struct GameLaunch {
 }
 
 impl Context {
+    pub(super) fn sync_desktop_icons(
+        &mut self,
+        icons: &wdeck_protocol::DesktopIcons,
+        apps: &[wdeck_protocol::Application],
+    ) {
+        if self.art.icon_revision == icons.revision {
+            return;
+        }
+        self.art.icon_revision = icons.revision;
+        let Some(launch) = self.game_launch.as_mut() else {
+            return;
+        };
+        let Some(key) = launch
+            .anchor
+            .as_deref()
+            .and_then(Self::application_entry_id)
+        else {
+            return;
+        };
+        launch.art.icon = if key == ":steam" {
+            icons.steam.clone()
+        } else {
+            apps.iter()
+                .find(|app| app.id == key)
+                .map(|app| app.icon.clone())
+                .unwrap_or_default()
+        };
+    }
+
     pub(super) fn game_transition(
         &mut self,
         visual: Option<&TransitionSpec>,
@@ -184,8 +213,11 @@ impl Context {
         let art = &game.art;
         let mut frame = self.w.get_launch_art();
         if frame.application {
-            if frame.icon.size().width == 0 {
-                frame.icon = self.art.get(&art.icon, Size::Icon);
+            let current = self
+                .art
+                .desktop(&art.icon, game.anchor.as_deref() == Some("steam"));
+            if frame.icon != current {
+                frame.icon = current;
                 self.w.set_launch_art(frame);
             }
             return;

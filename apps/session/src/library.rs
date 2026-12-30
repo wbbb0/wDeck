@@ -246,6 +246,7 @@ impl Core {
             Role::Home,
             Event::Library {
                 games,
+                icons: self.icons.clone(),
                 apps,
                 blurred_apps,
             },
@@ -273,8 +274,14 @@ impl Core {
 
     pub(super) fn emit_applications(&self) {
         let (apps, blurred_apps) = self.home_applications();
-        self.ui
-            .emit(Role::Home, Event::Applications { apps, blurred_apps });
+        self.ui.emit(
+            Role::Home,
+            Event::Applications {
+                icons: self.icons.clone(),
+                apps,
+                blurred_apps,
+            },
+        );
     }
 
     fn refresh_non_game_run(&mut self, id: &str) {
@@ -469,6 +476,7 @@ impl Core {
             card.close = self.import_close_action(&card.id);
             Some(card)
         }));
+        let native = list.len();
         list.extend(self.tasks.cards(
             &self.games,
             &self.apps,
@@ -476,6 +484,14 @@ impl Core {
             &self.pending_launch,
             |w| self.ui.owns(w),
         ));
+        for c in &mut list[native..] {
+            if c.id == "steam" {
+                c.art.clone_from(&self.icons.steam);
+            }
+            if (c.id == "steam" || c.id.starts_with("app:")) && !c.art.is_empty() {
+                c.icon_revision = Some(self.icons.revision);
+            }
+        }
         let task = self.owner_task();
         for c in &mut list {
             if c.close == Some(TaskClose::Steam) && self.steam_install_pending() {
@@ -2192,7 +2208,10 @@ mod launch_tests {
             comment: String::new(),
             path: Default::default(),
         });
-        core.work(workers::Update::Applications(entries.into()))?;
+        core.work(workers::Update::Applications(
+            entries.into(),
+            "steam".into(),
+        ))?;
         core.application("second", true)?;
         assert!(core.set_preview_blur(":files", true).is_err());
         assert!(core.set_preview_blur(":gallery", true).is_err());

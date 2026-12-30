@@ -171,7 +171,7 @@ pub enum Update {
     },
     Catalog(CatalogScan, RuntimeDiagnostic, SteamRootDiscovery, bool),
     RuntimeChecked(Role, u64, Option<RuntimeFingerprint>),
-    Applications(Vec<DesktopApp>),
+    Applications(Vec<DesktopApp>, String),
     Proxy(u64, proxy::Reply),
     Legacy(u64, crate::legacy::Inventory),
     Nested(wdeck_performance::NestedCapabilities),
@@ -501,7 +501,8 @@ impl Workers {
                     }
                     Work::Apps => {
                         let _ = tx.send(Update::Nested(wdeck_launcher::nested_capabilities()));
-                        Update::Applications(wdeck_browse::scan_apps())
+                        let (apps, steam) = wdeck_browse::scan_desktop();
+                        Update::Applications(apps, steam)
                     }
                     _ => continue,
                 };

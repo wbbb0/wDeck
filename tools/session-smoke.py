@@ -247,7 +247,9 @@ def motion():
     assert active()=="后台","Home must not appear as a task"
     key("Escape")
     wait("主页")
-    key("q","Return")
+    key("e", "e")
+    system_tile("layouts", "files")
+    key("Return")
     wait("文件管理")
     files_window=int(run("xdotool","getwindowfocus"))
     key("alt+Tab")
@@ -314,9 +316,8 @@ def motion():
     return_home()
     width,height=map(int,run("xdotool","getdisplaygeometry").split())
     unit=min(width/960,height/536)
-    columns=min(14,int(width/unit/100))
-    x=round((width-columns*100*unit)/2+50*unit)
-    y=round(144*unit)
+    x=round(width/4)
+    y=round(280*unit)
     run("xdotool","mousemove",x,y,"click",1)
     wait("文件管理")
     assert int(run("xdotool","getwindowfocus"))==files_window

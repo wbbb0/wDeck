@@ -494,7 +494,6 @@ impl Context {
                     action: GameAction::Play,
                 } => Some(id.clone()),
                 Command::Application { id, pin: false } => Some(format!("app:{id}")),
-                Command::Open(Route::Files(_)) => Some("files".into()),
                 Command::Open(Route::Steam) => Some("steam".into()),
                 _ => None,
             };
@@ -563,7 +562,6 @@ impl Context {
 
     fn application_entry_id(task: &str) -> Option<&str> {
         match task {
-            "files" => Some(":files"),
             "steam" => Some(":steam"),
             _ => task.strip_prefix("app:"),
         }

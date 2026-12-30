@@ -581,7 +581,10 @@ impl Core {
         services.input.send(Input::SetDoubleClick(double_home))?;
         let games = db::list(&db)?;
         let maker_aliases = wdeck_workflow::makers::aliases(&db)?;
-        let blurred_apps = db::preference(&db, "blurred_apps")?.unwrap_or_default();
+        let mut blurred_apps: HashSet<String> =
+            db::preference(&db, "blurred_apps")?.unwrap_or_default();
+        blurred_apps.remove(":files");
+        blurred_apps.remove(":gallery");
         let pins = db::preference(&db, "pins")?.unwrap_or_default();
         let stored_steam_roots: Vec<PathBuf> =
             db::preference(&db, "steam_roots")?.unwrap_or_default();

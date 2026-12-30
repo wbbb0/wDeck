@@ -342,7 +342,7 @@ impl Core {
 
     pub(super) fn set_preview_blur(&mut self, id: &str, blurred: bool) -> Result<()> {
         anyhow::ensure!(
-            matches!(id, ":files" | ":steam") || self.apps.iter().any(|a| a.id == id),
+            id == ":steam" || self.apps.iter().any(|a| a.id == id),
             "找不到应用"
         );
         let mut next = self.blurred_apps.clone();
@@ -2194,6 +2194,8 @@ mod launch_tests {
         });
         core.work(workers::Update::Applications(entries.into()))?;
         core.application("second", true)?;
+        assert!(core.set_preview_blur(":files", true).is_err());
+        assert!(core.set_preview_blur(":gallery", true).is_err());
         core.set_preview_blur("second", true)?;
         let (apps, blurred) = core.home_applications();
         assert_eq!(apps[0].id, "second");

@@ -4,8 +4,9 @@
 #![cfg(target_os = "linux")]
 
 mod applications;
+pub mod icons;
 
-pub use applications::{launch_app, scan_apps, DesktopApp};
+pub use applications::{data_dirs, launch_app, scan_apps, scan_desktop, DesktopApp};
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;

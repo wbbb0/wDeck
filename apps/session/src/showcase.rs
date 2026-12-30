@@ -74,6 +74,7 @@ fn serve(channel: &UnixStream) -> Result<()> {
     );
     reply(Event::Library {
         games: examples(),
+        icons: Default::default(),
         apps: vec![],
         blurred_apps: vec![],
     })?;

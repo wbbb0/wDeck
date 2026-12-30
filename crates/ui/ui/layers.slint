@@ -191,10 +191,11 @@ export component TaskArt inherits Rectangle {
     // the caller's rounded corners apply to the children and the border.
     border-radius:0px;
     background:Palette.raised;clip:true;
-    if item.pix.width>0 && item.kind!="task-icon" && item.snapshot.width==0 : Image {
+    private property <bool> app-icon: item.kind=="task-icon" || item.icon=="file" || item.icon=="steam";
+    if item.pix.width>0 && !app-icon && item.snapshot.width==0 : Image {
         x:0px;y:0px;width:parent.width;height:parent.height;source:root.item.pix;image-fit:cover;
     }
-    if item.pix.width>0 && item.kind=="task-icon" && item.snapshot.width==0 : Image {
+    if item.pix.width>0 && app-icon && item.snapshot.width==0 : Image {
         width:min(98*Palette.u,min(parent.width,parent.height)*0.76);height:self.width;
         x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
         source:root.item.pix;image-fit:contain;

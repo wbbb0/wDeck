@@ -564,21 +564,21 @@ mod tests {
         worker.results.try_send(Some(pixels(2, 1))).unwrap();
         switcher.update_previews();
         switcher.presented = Presentation::Sidebar;
-        switcher.sync_underlay(&deck);
+        switcher.sync_underlay(&deck, |_| panic!());
         assert_eq!(width(), 2);
         assert!(switcher.sidebar_synced);
-        switcher.sync_underlay(&deck);
+        switcher.sync_underlay(&deck, |_| panic!());
         assert_eq!(width(), 2);
         capture(&mut switcher.previews, &files, &switcher.cards);
         worker.assert_started(&files);
         worker.results.try_send(Some(pixels(3, 1))).unwrap();
         switcher.update_previews();
         assert!(!switcher.sidebar_synced);
-        switcher.sync_underlay(&deck);
+        switcher.sync_underlay(&deck, |_| panic!());
         assert_eq!(width(), 3);
 
         switcher.forget_preview("files");
-        switcher.sync_underlay(&deck);
+        switcher.sync_underlay(&deck, |_| panic!());
         assert_eq!(width(), 0);
         switcher.cards[0] = files.clone();
         capture(&mut switcher.previews, &files, &switcher.cards);
@@ -588,7 +588,7 @@ mod tests {
         switcher.presented = Presentation::Tasks;
         for kind in [MotionKind::Enter, MotionKind::ExpandTask, MotionKind::Enter] {
             switcher.set_transition(transition(kind, "files", Some("files")));
-            switcher.sync_underlay(&deck);
+            switcher.sync_underlay(&deck, |_| panic!());
             assert_eq!(deck.get_origin_card().snapshot.size().width, 4);
             assert_eq!(deck.get_anchor_card().snapshot.size().width, 4);
         }
@@ -596,7 +596,7 @@ mod tests {
         worker.assert_started(&files);
         switcher.presented = Presentation::Hidden;
         switcher.forget_preview("");
-        switcher.sync_underlay(&deck);
+        switcher.sync_underlay(&deck, |_| panic!());
         assert_eq!(width(), 0);
         assert_eq!(deck.get_origin_card().snapshot.size().width, 0);
         assert_eq!(deck.get_anchor_card().snapshot.size().width, 0);
@@ -605,7 +605,7 @@ mod tests {
         switcher.update_previews();
         switcher.presented = Presentation::Sidebar;
         switcher.set_transition(None);
-        switcher.sync_underlay(&deck);
+        switcher.sync_underlay(&deck, |_| panic!());
         assert_eq!(width(), 0);
         assert!(!switcher.previews.capturing_files());
     }

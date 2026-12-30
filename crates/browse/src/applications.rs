@@ -1,6 +1,6 @@
 use crate::{home, local_path};
 use anyhow::{anyhow, ensure, Result};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
@@ -50,20 +50,7 @@ struct Settings {
 
 impl Settings {
     fn environment() -> Self {
-        let data_home = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|path| local_path(path))
-            .or_else(|| home().map(|home| home.join(".local/share")));
-        let data_dirs = std::env::var_os("XDG_DATA_DIRS")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-        let mut seen = HashSet::new();
-        let data = data_home
-            .into_iter()
-            .chain(std::env::split_paths(&data_dirs))
-            .filter(|path| local_path(path))
-            .filter(|path| seen.insert(path.clone()))
-            .collect();
+        let data = data_dirs();
         let desktops = std::env::var("XDG_CURRENT_DESKTOP")
             .ok()
             .into_iter()
@@ -91,6 +78,23 @@ impl Settings {
             executable_path,
         }
     }
+}
+
+pub fn data_dirs() -> Vec<PathBuf> {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| local_path(path))
+        .or_else(|| home().map(|home| home.join(".local/share")));
+    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let mut seen = HashSet::new();
+    data_home
+        .into_iter()
+        .chain(std::env::split_paths(&data_dirs))
+        .filter(|path| local_path(path))
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
 }
 
 fn locale_candidates(locale: &str) -> Vec<String> {
@@ -227,17 +231,7 @@ fn appears_on_desktop(values: &BTreeMap<String, String>, settings: &Settings) ->
         && !values.get("NotShowIn").is_some_and(|value| matches(value))
 }
 
-fn is_desktop_app(id: &str, values: &BTreeMap<String, String>, settings: &Settings) -> bool {
-    if values.get("Type").is_none_or(|kind| kind != "Application")
-        || read_bool(values, "Hidden")
-        || read_bool(values, "NoDisplay")
-        || !appears_on_desktop(values, settings)
-        || values
-            .get("TryExec")
-            .is_some_and(|path| !find_executable(path, settings))
-    {
-        return false;
-    }
+fn is_desktop_app(id: &str, values: &BTreeMap<String, String>) -> bool {
     let exec = values
         .get("Exec")
         .map(|value| value.to_ascii_lowercase())
@@ -277,60 +271,42 @@ fn is_desktop_app(id: &str, values: &BTreeMap<String, String>, settings: &Settin
     !exec.is_empty() || read_bool(values, "DBusActivatable")
 }
 
-fn icon_path(icon: &str, settings: &Settings) -> String {
-    if icon.is_empty() || icon.len() > 255 || icon.chars().any(char::is_control) {
-        return String::new();
+fn icon_name(values: &BTreeMap<String, String>) -> Option<String> {
+    let name = values.get("Icon")?.trim();
+    if name.is_empty() || name.len() > 512 || name.chars().any(char::is_control) {
+        return None;
     }
-    let supported = |path: &Path| {
-        path.extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|extension| {
-                ["png", "svg", "xpm", "jpg", "jpeg", "webp"]
-                    .iter()
-                    .any(|format| format.eq_ignore_ascii_case(extension))
-            })
+    Some(name.replace("\\s", " "))
+}
+
+fn steam_client(id: &str, values: &BTreeMap<String, String>) -> bool {
+    if !(id.eq_ignore_ascii_case("steam.desktop")
+        || id.eq_ignore_ascii_case("com.valvesoftware.Steam.desktop"))
+    {
+        return false;
+    }
+    let Some(exec) = values.get("Exec") else {
+        return false;
     };
-    let path = Path::new(icon);
-    if local_path(path) && supported(path) && path.is_file() {
-        return icon.into();
+    let lower = exec.to_ascii_lowercase();
+    if lower.contains("steam://") || lower.contains("-applaunch") {
+        return false;
     }
-    if path.components().count() != 1 || path.file_name().is_none() || icon.contains(['/', '\\']) {
-        return String::new();
+    let mut words = lower.split_ascii_whitespace();
+    let command = words.next().unwrap_or("").trim_matches(['"', '\'']);
+    let program = command.rsplit('/').next().unwrap_or("");
+    if id.eq_ignore_ascii_case("steam.desktop") {
+        return matches!(program, "steam" | "launch-steam" | "steam.sh");
     }
-    let names = if supported(path) {
-        vec![icon.to_owned()]
-    } else {
-        ["png", "svg", "xpm"]
-            .into_iter()
-            .map(|extension| format!("{icon}.{extension}"))
-            .collect()
-    };
-    for data in &settings.data {
-        let directories = [
-            "icons/hicolor/128x128/apps",
-            "icons/hicolor/64x64/apps",
-            "icons/hicolor/48x48/apps",
-            "icons/hicolor/scalable/apps",
-            "icons/hicolor/256x256/apps",
-            "icons/hicolor/32x32/apps",
-            "pixmaps",
-        ];
-        for directory in directories {
-            for name in &names {
-                let path = data.join(directory).join(name);
-                if path.is_file() {
-                    return path.to_string_lossy().into_owned();
-                }
-            }
-        }
-    }
-    String::new()
+    program == "flatpak"
+        && words.next() == Some("run")
+        && words.find(|word| !word.starts_with('-')) == Some("com.valvesoftware.steam")
 }
 
 struct Scan<'a> {
     settings: &'a Settings,
     seen: HashSet<String>,
-    icons: HashMap<String, String>,
+    steam_icon: Option<String>,
     apps: Vec<DesktopApp>,
     budget: usize,
 }
@@ -378,7 +354,20 @@ impl Scan<'_> {
             let Some(values) = read_entry(file) else {
                 continue;
             };
-            if !is_desktop_app(&id, &values, self.settings) {
+            if values.get("Type").is_none_or(|kind| kind != "Application")
+                || read_bool(&values, "Hidden")
+                || read_bool(&values, "NoDisplay")
+                || !appears_on_desktop(&values, self.settings)
+                || values
+                    .get("TryExec")
+                    .is_some_and(|path| !find_executable(path, self.settings))
+            {
+                continue;
+            }
+            if self.steam_icon.is_none() && steam_client(&id, &values) {
+                self.steam_icon = icon_name(&values);
+            }
+            if !is_desktop_app(&id, &values) {
                 continue;
             }
             let title = localize(&values, "Name", &self.settings.languages, 120);
@@ -386,15 +375,7 @@ impl Scan<'_> {
                 continue;
             }
             let comment = localize(&values, "Comment", &self.settings.languages, 240);
-            let icon = values
-                .get("Icon")
-                .map(|icon| {
-                    self.icons
-                        .entry(icon.clone())
-                        .or_insert_with(|| icon_path(icon, self.settings))
-                        .clone()
-                })
-                .unwrap_or_default();
+            let icon = icon_name(&values).unwrap_or_default();
             self.apps.push(DesktopApp {
                 id,
                 title,
@@ -406,11 +387,11 @@ impl Scan<'_> {
     }
 }
 
-fn scan(settings: &Settings) -> Vec<DesktopApp> {
+fn scan(settings: &Settings) -> (Vec<DesktopApp>, String) {
     let mut scan = Scan {
         settings,
         seen: HashSet::new(),
-        icons: HashMap::new(),
+        steam_icon: None,
         apps: Vec::new(),
         budget: MAX_DESKTOP_FILES,
     };
@@ -422,10 +403,15 @@ fn scan(settings: &Settings) -> Vec<DesktopApp> {
     }
     scan.apps
         .sort_by_cached_key(|entry| (entry.title.to_lowercase(), entry.id.clone()));
-    scan.apps
+    (scan.apps, scan.steam_icon.unwrap_or_else(|| "steam".into()))
 }
 
 pub fn scan_apps() -> Vec<DesktopApp> {
+    scan_desktop().0
+}
+
+/// The Steam entry supplies artwork only. It never becomes a launchable desktop record.
+pub fn scan_desktop() -> (Vec<DesktopApp>, String) {
     scan(&Settings::environment())
 }
 
@@ -556,7 +542,31 @@ mod tests {
             user.join("applications/export.desktop"),
         )
         .unwrap();
-        let apps = scan(&settings);
+        write(
+            &system,
+            "steam.desktop",
+            "Type=Application\nName=Steam\nExec=/usr/bin/steam %U\nIcon=system",
+        );
+        write(
+            &user,
+            "steam.desktop",
+            "Type=Application\nName=Steam\nExec=/usr/bin/launch-steam --desktop\nIcon=proxy",
+        );
+        let (apps, icon) = scan(&settings);
+        assert_eq!(icon, "proxy");
+        write(
+            &user,
+            "steam.desktop",
+            "Type=Application\nName=Steam\nExec=steam steam://rungameid/10\nIcon=game",
+        );
+        assert_eq!(scan(&settings).1, "steam");
+        write(
+            &user,
+            "steam.desktop",
+            "Type=Application\nName=Steam\nExec=steam -applaunch 15\nIcon=game",
+        );
+        write(&system,"com.valvesoftware.Steam.desktop","Type=Application\nName=Steam\nExec=/usr/bin/flatpak run com.valvesoftware.Steam\nIcon=client");
+        assert_eq!(scan(&settings).1, "client");
         assert_eq!(apps.len(), 2);
         assert!(apps.iter().any(|app| app.id == "nested-app.desktop"));
         let app = apps
@@ -565,12 +575,7 @@ mod tests {
             .unwrap();
         assert_eq!(app.title, "日本語");
         assert_eq!(app.comment, "User description");
-        assert_eq!(
-            app.icon,
-            system
-                .join("icons/hicolor/64x64/apps/test.png")
-                .to_string_lossy()
-        );
+        assert_eq!(app.icon, "test");
         assert!(app.path.starts_with(&user));
     }
 

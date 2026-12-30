@@ -5057,6 +5057,9 @@ name = "wdeck-browse"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "image",
+ "libc",
+ "resvg",
  "tempfile",
  "uuid",
  "wdeck-protocol",
@@ -5352,6 +5355,7 @@ dependencies = [
  "tempfile",
  "uuid",
  "wana_kana",
+ "wdeck-browse",
  "wdeck-protocol",
  "wdeck-video",
  "x11rb",

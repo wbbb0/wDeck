@@ -1004,7 +1004,11 @@ impl Panel {
             notice_body_top: self.flow.notice_body_top(),
             notice_body_height: metrics.notice_body_height,
             notice_extra: self.flow.notice_extra(),
-            image: cache.get(&p.art, Size::Detail),
+            image: cache.task_art(
+                &p.art,
+                p.id.strip_prefix("task.").unwrap_or_default(),
+                Size::Detail,
+            ),
             logo: cache.get(&p.logo, Size::Detail),
             total: p.fields.len() as i32,
             focus: if focus

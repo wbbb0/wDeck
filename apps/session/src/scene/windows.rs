@@ -80,8 +80,7 @@ impl Core {
 
     fn can_switch_window(&self, base: &Target) -> bool {
         !self.ending_task(&base.task)
-            && !self.activity.closing(&base.task)
-            && self.focus.closing != Some(base.window)
+            && !self.activity.closing_task(&base.task)
             && self
                 .tasks
                 .windows
@@ -138,11 +137,7 @@ impl Core {
             return vec![];
         }
         let windows = self.tasks.ordered(id, &self.tasks.windows, None);
-        if windows.len() < 2
-            || windows
-                .iter()
-                .any(|w| self.ui.owns(w) || self.focus.closing == Some(w.window))
-        {
+        if windows.len() < 2 || windows.iter().any(|w| self.ui.owns(w)) {
             return vec![];
         }
         windows
@@ -241,12 +236,6 @@ impl Core {
         if !retired.is_empty() {
             self.tasks.retire_windows(retired);
         }
-        self.activity.retain_window_exits(|task, id| {
-            live(id)
-                && !windows
-                    .iter()
-                    .any(|w| self.tasks.direct_confirmation(task, id.window, w) && !self.ui.owns(w))
-        });
         let base = &self.intended_scene()?.base;
         let old = self
             .tasks
@@ -256,12 +245,23 @@ impl Core {
         (base.role.is_none() && !live(old.into())).then(|| base.clone())
     }
 
+    // Both ownership updates and X11 inventories can retire a close target.
+    pub(crate) fn prune_windows(&mut self) {
+        self.tasks.prune_windows();
+        self.activity.retain_window_exits(|task, id, life| {
+            self.tasks.windows.iter().any(|w| {
+                WindowIdentity::from(w) == id
+                    && application(w)
+                    && !self.ui.owns(w)
+                    && self.tasks.owner(w) == Some(task)
+                    && self.tasks.life(w) == life
+            })
+        });
+    }
+
     fn window_target(&self, w: &WindowInfo) -> Option<Target> {
         let base = self.tasks.mapped_target(w, |w| self.ui.owns(w))?;
-        (!self.ending_task(&base.task)
-            && !self.activity.closing(&base.task)
-            && self.focus.closing != Some(w.window))
-        .then_some(base)
+        (!self.ending_task(&base.task) && !self.activity.closing_task(&base.task)).then_some(base)
     }
 
     fn live_visit(&self, id: WindowIdentity, old: &Target) -> Option<Target> {
@@ -332,25 +332,57 @@ impl Core {
             && self.intended_scene().is_some_and(|s| {
                 s.layer.as_ref().is_none_or(Layer::passthrough)
                     && !self.ending_task(&s.base.task)
-                    && !self.activity.closing(&s.base.task)
-                    && self.focus.closing.is_none_or(|parent| {
-                        s.base.window == parent
-                            && s.base.role.is_none()
-                            && owns_target(&self.ui, &self.tasks, &s.base, &self.tasks.windows)
-                    })
+                    && !self.activity.closing_task(&s.base.task)
             })
     }
 
+    fn closing_parent(&self) -> Option<&Target> {
+        self.intended_scene()
+            .map(|s| &s.base)
+            .filter(|base| self.activity.closing_parent(base))
+    }
+
+    fn confirmation(&self, parent: &Target, w: &WindowInfo) -> bool {
+        !self.ui.owns(w)
+            && (w.app_id == 0 || parent.app_id == 0 || w.app_id == parent.app_id)
+            && self
+                .tasks
+                .direct_confirmation(&parent.task, parent.window, w)
+    }
+
     fn map_candidate(&self, w: &WindowInfo) -> bool {
-        if self.ui.owns(w) {
-            return false;
+        match self.closing_parent() {
+            Some(parent) => self.confirmation(parent, w),
+            None => !self.ui.owns(w) && application(w),
         }
-        if let Some(parent) = self.focus.closing {
-            return self
-                .intended_scene()
-                .is_some_and(|s| self.tasks.direct_confirmation(&s.base.task, parent, w));
+    }
+
+    // Only a qualified direct prompt can resolve a foreground close. Keep the
+    // wait until a handoff has actually been requested, including on scan-only
+    // inventories and when the X focus edge arrives first.
+    pub(super) fn take_window(&mut self, base: Target) -> Result<()> {
+        let resolve = self.closing_parent().map(|parent| parent.task.clone());
+        self.request_window(Scene { base, layer: None })?;
+        if let Some(task) = resolve {
+            self.activity.clear_exit(&task);
         }
-        application(w)
+        Ok(())
+    }
+
+    pub(super) fn external_confirmation(
+        &self,
+        parent: &Target,
+        window: Option<u32>,
+    ) -> Option<Target> {
+        if !self.accepts_new_window() || self.closing_parent() != Some(parent) {
+            return None;
+        }
+        let w = self
+            .tasks
+            .windows
+            .iter()
+            .find(|w| Some(w.window) == window && self.confirmation(parent, w))?;
+        self.window_target(w)
     }
 
     fn map_generations(&self) -> Option<std::ops::RangeInclusive<u64>> {
@@ -393,18 +425,28 @@ impl Core {
         let mut unresolved = None;
         // Resolve against the old scene. Starting even one handoff here
         // would invalidate another, later intent from this same batch.
+        let accepts = self.accepts_new_window();
+        let generations = self.map_generations();
+        let valid = |generation| {
+            generations
+                .as_ref()
+                .is_some_and(|g| g.contains(&generation))
+        };
         let mut explicit = activation
-            .filter(|_| self.accepts_new_window())
+            .filter(|_| accepts)
             .and_then(|request| self.activation_target(request))
-            .filter(|base| !self.ending_task(&base.task) && !self.activity.closing(&base.task));
+            .filter(|base| {
+                !self.ending_task(&base.task)
+                    && !self.activity.closing_task(&base.task)
+                    && self.closing_parent().is_none_or(|parent| {
+                        self.tasks
+                            .windows
+                            .iter()
+                            .any(|w| w.window == base.window && self.confirmation(parent, w))
+                    })
+            });
         let (mapped, before_request) = changes
-            .filter(|c| {
-                !c.mapped.is_empty()
-                    && self.accepts_new_window()
-                    && self
-                        .map_generations()
-                        .is_some_and(|generations| generations.contains(&c.generation))
-            })
+            .filter(|c| !c.mapped.is_empty() && accepts && valid(c.generation))
             .map_or((&[][..], 0), |c| (c.mapped.as_slice(), c.before_request));
         for index in 0..=mapped.len() {
             if index == before_request {
@@ -434,11 +476,12 @@ impl Core {
         // A pre-existing confirmation may have no map edge. With no order
         // evidence only a unique direct dialog can take the closing parent's
         // place. Never choose a modal by XID or reselect it by task name.
-        if self.focus.closing.is_some()
-            && changes.is_none()
-            && activation.is_none()
-            && self.accepts_new_window()
-            && self.map_generations().is_some()
+        if self.closing_parent().is_some()
+            && next.is_none()
+            && accepts
+            && generations.is_some()
+            && changes.is_none_or(|c| valid(c.generation))
+            && activation.is_none_or(|r| valid(r.generation))
         {
             let mut dialogs = self.tasks.windows.iter().filter(|w| self.map_candidate(w));
             if let (Some(w), None) = (dialogs.next(), dialogs.next()) {
@@ -446,8 +489,7 @@ impl Core {
             }
         }
         if let Some(base) = next {
-            self.focus.closing = None;
-            self.request_window(Scene { base, layer: None })?;
+            self.take_window(base)?;
         } else if let Some(scene) = self
             .intended_scene()
             .filter(|s| Some(&s.base) == lost.as_ref())
@@ -469,7 +511,7 @@ impl Core {
             .map(|s| &s.base)
             .filter(|base| base.task.starts_with("window:"));
         if (pending.is_none() && current.is_none())
-            || self.focus.closing.is_some()
+            || self.closing_parent().is_some()
             || !self.accepts_new_window()
             || self.map_generations().is_none()
         {

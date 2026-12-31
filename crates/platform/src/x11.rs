@@ -306,25 +306,17 @@ impl Display {
 
     pub fn scan(&mut self) -> Result<Option<Vec<WindowInfo>>, String> {
         self.refresh_backend();
-        let mut windows: BTreeSet<_> =
-            if let Some(client_list) = self.property(self.root, self.atoms._NET_CLIENT_LIST)? {
-                client_list
-                    .values
+        let mut clients = self
+            .property(self.root, self.atoms._NET_CLIENT_LIST)?
+            .map(|list| {
+                list.values
                     .into_iter()
                     .chain(self.layers.keys().copied())
-                    .collect()
-            } else {
-                self.connection
-                    .query_tree(self.root)
-                    .map_err(xerror)?
-                    .reply()
-                    .map_err(xerror)?
-                    .children
-                    .into_iter()
-                    .collect()
-            };
-        // EWMH client lists omit override-redirect menus. Observe these root
-        // children too, without mistaking a WM's ordinary frames for clients.
+                    .collect::<BTreeSet<_>>()
+            });
+        let mut windows = BTreeMap::new();
+        // EWMH omits override-redirect menus and can list reparented clients.
+        // Reuse attributes only within this scan, never across XID lifetimes.
         for child in self
             .connection
             .query_tree(self.root)
@@ -333,18 +325,22 @@ impl Display {
             .map_err(xerror)?
             .children
         {
-            if self
-                .attributes(child)
-                .is_ok_and(|attrs| attrs.override_redirect)
-            {
-                windows.insert(child);
+            let client = clients.as_mut().is_none_or(|ids| ids.remove(&child));
+            if let Ok(attrs) = self.attributes(child) {
+                if client || attrs.override_redirect {
+                    windows.insert(child, attrs);
+                }
             }
         }
-        self.selected.retain(|window| windows.contains(window));
+        for window in clients.into_iter().flatten() {
+            if let Ok(attrs) = self.attributes(window) {
+                windows.insert(window, attrs);
+            }
+        }
+        self.selected.retain(|window| windows.contains_key(window));
         let observed: Vec<_> = windows
             .into_iter()
-            .filter_map(|window| {
-                let attrs = self.attributes(window).ok()?;
+            .filter_map(|(window, attrs)| {
                 if attrs.class != WindowClass::INPUT_OUTPUT {
                     return None;
                 }
@@ -1510,6 +1506,9 @@ fn process_start(pid: u32) -> Option<u64> {
 fn xerror(error: impl std::fmt::Display) -> String {
     format!("main X11 display: {error}")
 }
+
+#[cfg(test)]
+mod scan_test;
 
 #[cfg(test)]
 mod implicit_window_tests {

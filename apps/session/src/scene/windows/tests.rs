@@ -182,6 +182,7 @@ fn frame_actor_windows_confirmations_and_layer_returns_keep_the_last_real_dialog
             start_ticks: parent.start_time.unwrap(),
         }],
     );
+    core.tasks.prune_windows();
     let base = core.tasks.target(task, |_| false).unwrap();
     present(&mut core, Scene { base, layer: None });
     let close = |core: &mut Core| {
@@ -201,6 +202,17 @@ fn frame_actor_windows_confirmations_and_layer_returns_keep_the_last_real_dialog
         transient_for: Some(parent.window),
         ..window(xid)
     };
+    // An ignored WM_DELETE must stop gating other windows at timeout.
+    close(&mut core)?;
+    assert!(core
+        .activity
+        .expire_at(Instant::now() + Duration::from_secs(13)));
+    windows.push(window(80));
+    snapshot(&mut core, &windows, &[80], &[])?;
+    finish(&mut core, 80)?;
+    windows.pop();
+    snapshot(&mut core, &windows, &[], &[80])?;
+    finish(&mut core, 40)?;
     close(&mut core)?;
     windows.extend([
         WindowInfo {
@@ -217,8 +229,24 @@ fn frame_actor_windows_confirmations_and_layer_returns_keep_the_last_real_dialog
             ..dialog(117)
         },
     ]);
-    snapshot(&mut core, &windows, &[119, 118, 117], &[])?;
+    windows.push(WindowInfo {
+        transient_for: Some(parent.window),
+        ..window(116)
+    });
+    snapshot(&mut core, &windows, &[119, 118, 117, 116], &[])?;
     assert!(core.focus.target.is_none());
+    assert!(core.activity.closing(task));
+    let generation = core.focus.compositor;
+    core.display(X::ExternalFocus { window: Some(117) })?;
+    finish(&mut core, 40)?;
+    core.display(X::FocusVerified {
+        generation,
+        windows: windows.clone(),
+    })?;
+    assert_eq!(core.focus.base().unwrap().window, 40);
+    assert!(core.activity.closing(task));
+    core.display(X::ExternalFocus { window: Some(116) })?;
+    finish(&mut core, 40)?;
     assert!(core.activity.closing(task));
     windows.extend([dialog(90), dialog(70)]);
     let epoch = core.focus.epoch;
@@ -226,9 +254,9 @@ fn frame_actor_windows_confirmations_and_layer_returns_keep_the_last_real_dialog
     assert_eq!(core.focus.epoch, epoch + 1);
     finish(&mut core, 70)?;
     assert!(!core.activity.closing(task));
-    assert_eq!(core.focus.closing, None);
+    assert!(core.closing_parent().is_none());
     windows.retain(|w| w.window < 100);
-    snapshot(&mut core, &windows, &[], &[117, 118, 119])?;
+    snapshot(&mut core, &windows, &[], &[116, 117, 118, 119])?;
     assert_eq!(core.tasks.target(task, |_| false).unwrap().window, 70);
 
     // Both a menu and a sidebar must reveal the same confirmed dialog.
@@ -272,12 +300,99 @@ fn frame_actor_windows_confirmations_and_layer_returns_keep_the_last_real_dialog
     windows.extend([dialog(90), dialog(70)]);
     core.display(X::Windows(windows.clone()))?;
     assert!(core.focus.target.is_none());
+    assert!(core.activity.closing(task));
     windows.retain(|w| w.window != 90);
     core.display(X::Windows(windows.clone()))?;
     finish(&mut core, 70)?;
     windows.retain(|w| w.window != 70);
     snapshot(&mut core, &windows, &[], &[70])?;
     finish(&mut core, 40)?;
+
+    // No map order between these prompts. An actual X focus edge chooses
+    // one of them, but it may not displace a protected layer.
+    close(&mut core)?;
+    windows.extend([dialog(90), dialog(70)]);
+    core.display(X::Windows(windows.clone()))?;
+    core.focus.current.as_mut().unwrap().layer = Some(Layer::keyboard(123));
+    assert!(core
+        .external_confirmation(core.focus.base().unwrap(), Some(90))
+        .is_none());
+    core.route_windows(None, None, None)?;
+    assert!(core.closing_parent().is_some());
+    core.focus.current.as_mut().unwrap().layer = None;
+    core.display(X::ExternalFocus { window: Some(90) })?;
+    finish(&mut core, 90)?;
+    assert!(!core.activity.closing(task));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_close_detaches_on_departure_and_retires_on_reuse() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"));
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+    pages::present_actor(&mut core, Role::Home)?;
+    core.managed = true;
+    let task = "app:fixture";
+    let parent = window(40);
+    let other = WindowInfo {
+        pid: 13,
+        start_time: Some(72),
+        ..window(50)
+    };
+    let mut windows = vec![parent.clone(), other.clone()];
+    for (id, win) in [(task, &parent), ("app:other", &other)] {
+        core.tasks.groups.insert(
+            id.into(),
+            vec![wdeck_launcher::ProcessIdentity {
+                pid: win.pid,
+                start_ticks: win.start_time.unwrap(),
+            }],
+        );
+    }
+    core.tasks.windows = windows.clone();
+    core.prune_windows();
+    core.go(task)?;
+    finish(&mut core, 40)?;
+    let close = |core: &mut Core| {
+        core.send_close(
+            crate::library::CloseRequest::Window {
+                task: task.into(),
+                window: parent.window,
+                pid: parent.pid,
+                start_time: parent.start_time.unwrap(),
+                life: core.tasks.life(&parent),
+            },
+            true,
+        )
+    };
+    close(&mut core)?;
+    core.go("app:other")?;
+    finish(&mut core, 50)?;
+    assert!(core.activity.closing(task));
+    windows.push(WindowInfo {
+        window: 51,
+        ..other.clone()
+    });
+    snapshot(&mut core, &windows, &[51], &[])?;
+    finish(&mut core, 51)?;
+    core.go(task)?;
+    finish(&mut core, 40)?;
+    assert!(core.closing_parent().is_none());
+    assert!(core.activity.closing(task));
+    let life = core.tasks.life(&parent);
+    snapshot(&mut core, &windows, &[40], &[40])?;
+    assert_ne!(core.tasks.life(&parent), life);
+    assert!(!core.activity.closing(task));
+    finish(&mut core, 40)?;
+    close(&mut core)?;
+    let group = core.tasks.groups.remove(task).unwrap();
+    core.tasks.groups.insert("app:replacement".into(), group);
+    core.prune_windows();
+    assert!(!core.activity.closing(task));
     Ok(())
 }
 
@@ -459,12 +574,12 @@ fn frame_actor_windows_return_in_map_order_across_tasks_and_overlapping_handoffs
         },
         true,
     )?;
-    assert_eq!(core.focus.closing, Some(22));
+    assert_eq!(core.closing_parent().unwrap().window, 22);
     windows.retain(|w| w.window != 22);
     snapshot(&mut core, &windows, &[], &[22])?;
     finish(&mut core, 40)?;
     assert!(!core.activity.closing("steam"));
-    assert_eq!(core.focus.closing, None);
+    assert!(core.closing_parent().is_none());
     // The same close request can hand off to a save prompt instead. Cancel
     // the prompt while the original parent remains mapped.
     core.send_close(
@@ -486,7 +601,7 @@ fn frame_actor_windows_return_in_map_order_across_tasks_and_overlapping_handoffs
     snapshot(&mut core, &windows, &[25], &[])?;
     finish(&mut core, 25)?;
     assert!(!core.activity.closing("steam"));
-    assert_eq!(core.focus.closing, None);
+    assert!(core.closing_parent().is_none());
     windows.retain(|w| w.window != 25);
     snapshot(&mut core, &windows, &[], &[25])?;
     finish(&mut core, 40)?;

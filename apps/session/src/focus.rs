@@ -201,7 +201,6 @@ pub struct Focus {
     first_compositor: Option<u64>,
     passive_request: Option<(u64, Option<Layer>)>,
     pub overlay: Option<Layer>,
-    pub closing: Option<u32>,
     pub history: VecDeque<String>,
     pub since: Option<Instant>,
     pub confirmed: bool,

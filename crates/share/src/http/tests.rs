@@ -34,7 +34,7 @@ impl Service for Fixture {
         self.closed.fetch_add(1, Ordering::SeqCst);
     }
 }
-fn send(server: &Server, method: &str, path: &str, headers: &str) -> String {
+fn send(server: &Server, method: &str, path: &str, headers: &str, body: &str) -> String {
     let mut conn = TcpStream::connect(server.address).unwrap();
     conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let root = server
@@ -43,10 +43,15 @@ fn send(server: &Server, method: &str, path: &str, headers: &str) -> String {
         .unwrap();
     write!(
         conn,
-        "{method} {root}{path} HTTP/1.1\r\nHost: {}\r\n{headers}\r\n",
+        "{method} {root}{path} HTTP/1.1\r\nHost: {}\r\n{headers}",
         server.address
     )
     .unwrap();
+    if !body.is_empty() {
+        write!(conn, "Content-Length: {}\r\n", body.len()).unwrap();
+    }
+    conn.write_all(b"\r\n").unwrap();
+    conn.write_all(body.as_bytes()).unwrap();
     let mut b = String::new();
     conn.read_to_string(&mut b).unwrap();
     b
@@ -54,24 +59,28 @@ fn send(server: &Server, method: &str, path: &str, headers: &str) -> String {
 #[test]
 fn one_scope_and_strict_ranges() {
     let srv = serve(Ipv4Addr::LOCALHOST, Arc::new(Fixture::default())).unwrap();
-    let got = send(&srv, "GET", "file/sample", "Range: bytes=1-3\r\n");
+    let get = |path: &str, headers: &str| send(&srv, "GET", path, headers, "");
+    let got = get("file/sample", "Range: bytes=1-3\r\n");
     assert!(
         got.starts_with("HTTP/1.1 206")
             && got.ends_with("bcd")
             && got.contains("Cache-Control: no-store")
             && got.contains("Content-Disposition: attachment")
     );
-    assert!(send(&srv, "GET", "file/sample", "Range: bytes=-2\r\n").ends_with("ef"));
-    assert!(send(&srv, "GET", "file/sample", "Range: bytes=6-\r\n").contains("416 Range"));
-    assert!(send(&srv, "HEAD", "file/sample", "").ends_with("\r\n\r\n"));
-    assert!(send(&srv, "GET", "preview/sample", "").contains("404 Not Found"));
+    assert!(get("file/sample", "Range: bytes=-2\r\n").ends_with("ef"));
+    assert!(get("file/sample", "Range: bytes=6-\r\n").contains("416 Range"));
+    assert!(send(&srv, "HEAD", "file/sample", "", "").ends_with("\r\n\r\n"));
+    assert!(get("preview/sample", "").contains("404 Not Found"));
     let list = r#"{"op":"list","id":"root"}"#;
-    let post = format!(
-        "Content-Length: {}\r\nContent-Type: application/json\r\n\r\n{list}",
-        list.len()
-    );
-    assert!(send(&srv, "POST", "api", &post).contains("收件"));
-    assert!(send(&srv, "GET", "", "").contains("text/html"));
+    assert!(send(
+        &srv,
+        "POST",
+        "api",
+        "Content-Type: application/json\r\n",
+        list
+    )
+    .contains("收件"));
+    assert!(get("", "").contains("text/html"));
     assert_eq!(
         byte_range("bytes=4294967296-", 4294967297),
         Some((4294967296, 4294967296))

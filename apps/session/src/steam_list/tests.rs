@@ -391,6 +391,7 @@ fn client_window(owner: ProcessIdentity) -> wdeck_platform::WindowInfo {
     wdeck_platform::WindowInfo {
         window: 501,
         pid: owner.pid,
+        lifetime: 0,
         pid_verified: true,
         start_time: Some(owner.start_ticks),
         transient_for: None,

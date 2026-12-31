@@ -549,6 +549,7 @@ mod tests {
         let mut main = WindowInfo {
             window: 27,
             pid: 3,
+            lifetime: 0,
             pid_verified: true,
             start_time: Some(4),
             class: String::new(),

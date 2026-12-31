@@ -346,6 +346,7 @@ mod tests {
         let mut w = WindowInfo {
             window: 41,
             pid: 55,
+            lifetime: 0,
             pid_verified: true,
             start_time: Some(112),
             transient_for: None,

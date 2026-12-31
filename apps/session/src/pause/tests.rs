@@ -96,6 +96,7 @@ fn delayed_process_update_does_not_cancel_a_valid_freeze() {
     tasks.windows.push(wdeck_platform::WindowInfo {
         window: 123,
         pid: owner.pid,
+        lifetime: 0,
         pid_verified: true,
         start_time: Some(owner.start_ticks),
         app_id: 0,

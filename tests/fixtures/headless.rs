@@ -366,11 +366,13 @@ fn run() -> Result<()> {
     input.thread.join().expect("input thread completes");
     platform.commands.send(PlatformCommand::Close {
         window: xid,
+        lifetime: window.lifetime,
         pid,
         start_time: evidence.identity.start_ticks,
     })?;
     secondary.commands.send(PlatformCommand::Close {
         window: bottom_xid,
+        lifetime: monitor_window.lifetime,
         pid: bottom_child.0.id(),
         start_time: monitor_window
             .start_time

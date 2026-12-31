@@ -645,6 +645,7 @@ mod tests {
             modal: false,
             mapped: true,
             supports_delete: true,
+            lifetime: 0,
             pid_verified: true,
             overlay: false,
         };

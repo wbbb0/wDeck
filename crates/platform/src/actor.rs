@@ -11,11 +11,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use x11rb::{connection::Connection, protocol::Event as XEvent};
+use x11rb::protocol::Event as XEvent;
 
 const FOCUS_TIMEOUT: Duration = Duration::from_millis(1400);
 const COMMAND_BATCH: usize = 16;
-const X11_EVENT_BATCH: usize = 64;
+pub(super) const X11_EVENT_BATCH: usize = 64;
 
 struct Pending {
     generation: u64,
@@ -211,10 +211,11 @@ impl Actor {
             }
             Command::Close {
                 window,
+                lifetime,
                 pid,
                 start_time,
             } => {
-                if let Err(message) = self.display.close(window, pid, start_time) {
+                if let Err(message) = self.display.close(window, lifetime, pid, start_time) {
                     self.report(Event::Error(message));
                 }
                 return;
@@ -222,6 +223,7 @@ impl Actor {
             Command::CheckedClose {
                 generation,
                 window,
+                lifetime,
                 pid,
                 start_time,
                 request,
@@ -229,7 +231,7 @@ impl Actor {
                 let sent = self.generation == generation
                     && self
                         .display
-                        .close_checked(window, pid, start_time, || request.check())
+                        .close_checked(window, lifetime, pid, start_time, || request.check())
                         .is_ok();
                 request.complete(sent);
                 if !sent {
@@ -244,6 +246,17 @@ impl Actor {
                 return;
             }
             Command::VerifyFocus { generation } => {
+                // Fence all earlier maps and property changes. Their events
+                // must update the inventory before output can be committed.
+                if self.display.focus_control == crate::FocusControl::SessionOwner {
+                    if let Err(message) = self.display.keyboard_focus() {
+                        self.report(Event::Failed {
+                            generation,
+                            message,
+                        });
+                        return;
+                    }
+                }
                 self.verify_requested = Some(generation);
                 return;
             }
@@ -334,22 +347,15 @@ impl Actor {
             if index == X11_EVENT_BATCH && activation.is_none() {
                 break;
             }
-            let Some(event) = self
-                .display
-                .connection
-                .poll_for_event()
-                .map_err(|error| error.to_string())?
-            else {
+            let Some(event) = self.display.next_event()? else {
                 full_batch = false;
                 break;
             };
             // Collapse inventory churn, never a window lifetime boundary.
-            let retired = match &event {
-                XEvent::DestroyNotify(e) => Some(e.window),
-                XEvent::UnmapNotify(e) => Some(e.window),
-                XEvent::ReparentNotify(e) => Some(e.window),
-                _ => None,
-            };
+            let retired = Display::retirement(&event);
+            if let Some(window) = retired {
+                self.display.retire(window);
+            }
             if activation.is_some() && retired == activation {
                 activation = None;
             }
@@ -501,7 +507,11 @@ impl Actor {
                 Err(_) => self.scan(None),
             }
         }
-        let verify = self.verify_requested.take();
+        let verify = if full_batch {
+            None
+        } else {
+            self.verify_requested.take()
+        };
         if let Some(generation) = verify {
             self.verify_focus(generation);
         }

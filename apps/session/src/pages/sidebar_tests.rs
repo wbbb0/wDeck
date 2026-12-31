@@ -98,6 +98,7 @@ fn sidebar_actor_uses_the_verified_application_and_keeps_overrides_separate() ->
         mapped: true,
         supports_delete: true,
         start_time: Some(20),
+        lifetime: 0,
         pid_verified: true,
         overlay: false,
     });

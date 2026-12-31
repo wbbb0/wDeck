@@ -584,18 +584,22 @@ impl Core {
                 pid,
                 start_time,
             } => {
-                if (permit.is_none() && life == 0)
-                    || !self.tasks.owned_window(&task).is_some_and(|w| {
-                        w.window == window
+                let Some(lifetime) = self
+                    .tasks
+                    .owned_window(&task)
+                    .filter(|w| {
+                        (permit.is_some() || life != 0)
+                            && w.window == window
                             && self.tasks.life(w) == life
                             && w.pid == pid
                             && w.start_time == Some(start_time)
                             && w.supports_delete
                     })
-                {
+                    .map(|w| w.lifetime)
+                else {
                     self.inform("窗口已变化，请重新选择");
                     return Ok(None);
-                }
+                };
                 let request = if let Some(permit) = permit {
                     let deadline =
                         x11_valid_until.context("missing seat preflight for window close")?;
@@ -622,6 +626,7 @@ impl Core {
                 if let Err(error) = self.send_x(platform::Command::CheckedClose {
                     generation: self.focus.compositor,
                     window,
+                    lifetime,
                     pid,
                     start_time,
                     request: request.clone(),
@@ -2299,6 +2304,7 @@ mod launch_tests {
             window: 10,
             pid: 4,
             start_time: Some(6),
+            lifetime: 0,
             pid_verified: true,
             transient_for: None,
             kind: platform::WindowKind::Normal,

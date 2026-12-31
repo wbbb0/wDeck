@@ -558,9 +558,28 @@ fn x11_focus_layer_close_and_shortcut() {
         &platform,
         |event| matches!(event, Event::Error(message) if message.contains("recorded process")),
     );
+    let ticket = wdeck_platform::CheckedClose::new(|| false);
     platform
         .commands
-        .send(Command::Close {
+        .send(Command::CheckedClose {
+            generation: 108,
+            window: first,
+            pid: std::process::id(),
+            start_time: info.start_time.unwrap(),
+            request: ticket.clone(),
+        })
+        .unwrap();
+    wait_event(
+        &platform,
+        |event| matches!(event, Event::CloseRejected(rejected) if rejected == &ticket),
+    );
+    assert_eq!(ticket.result(), Some(false));
+    let sent = wdeck_platform::CheckedClose::new(|| true);
+    platform
+        .commands
+        .send(Command::CheckedClose {
+            request: sent.clone(),
+            generation: 108,
             window: first,
             pid: std::process::id(),
             start_time: info.start_time.unwrap(),

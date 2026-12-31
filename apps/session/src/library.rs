@@ -581,45 +581,30 @@ impl Core {
                 pid,
                 start_time,
             } => {
-                if !self.tasks.owned_window(&task).is_some_and(|w| {
-                    w.window == window
-                        && self.tasks.life(w) == life
-                        && w.pid == pid
-                        && w.start_time == Some(start_time)
-                        && w.supports_delete
-                }) {
+                if (permit.is_none() && life == 0)
+                    || !self.tasks.owned_window(&task).is_some_and(|w| {
+                        w.window == window
+                            && self.tasks.life(w) == life
+                            && w.pid == pid
+                            && w.start_time == Some(start_time)
+                            && w.supports_delete
+                    })
+                {
                     self.inform("窗口已变化，请重新选择");
                     return Ok(None);
                 }
-                let command = if let Some(permit) = permit {
+                let request = if let Some(permit) = permit {
                     let deadline =
                         x11_valid_until.context("missing seat preflight for window close")?;
                     let request = platform::CheckedClose::new(move || {
                         permit.current() && Instant::now() < deadline
                     });
                     delivery = Some(Delivery::Window(request.clone()));
-                    platform::Command::CheckedClose {
-                        generation: self.focus.compositor,
-                        window,
-                        pid,
-                        start_time,
-                        request,
-                    }
+                    request
                 } else {
                     if self.wake_before_close(&task, Some(window)) {
                         return Ok(None);
                     }
-                    platform::Command::Close {
-                        window,
-                        pid,
-                        start_time,
-                    }
-                };
-                self.services.display.send(command)?;
-                if delivery.is_some() {
-                    // An update's checked close still waits for the full task.
-                    self.activity.requested_exit(&task);
-                } else {
                     self.activity.requested_window_exit(
                         &task,
                         tasks::WindowIdentity {
@@ -627,10 +612,23 @@ impl Core {
                             pid,
                             start_time: Some(start_time),
                         },
-                    );
+                        life,
+                        foreground,
+                    )
+                };
+                if let Err(error) = self.send_x(platform::Command::CheckedClose {
+                    generation: self.focus.compositor,
+                    window,
+                    pid,
+                    start_time,
+                    request: request.clone(),
+                }) {
+                    self.activity.reject_window_exit(&request);
+                    return Err(error);
                 }
-                if foreground {
-                    self.focus.closing = Some(window);
+                if delivery.is_some() {
+                    // An update's checked close still waits for the full task.
+                    self.activity.requested_exit(&task);
                 }
             }
             CloseRequest::Nested { task, run } => {
@@ -1783,7 +1781,7 @@ impl Core {
                     self.tasks.local_runs.insert(task.clone(), run);
                 }
                 self.tasks.groups.insert(task.clone(), members);
-                self.tasks.prune_windows();
+                self.prune_windows();
                 self.pause.members_changed(&task, &self.tasks);
                 self.find_launch()?;
                 self.cards();
@@ -1812,7 +1810,7 @@ impl Core {
                         group.clear();
                     }
                 }
-                self.tasks.prune_windows();
+                self.prune_windows();
                 self.find_launch()?;
                 self.cards();
             }
@@ -1824,7 +1822,7 @@ impl Core {
                 if started {
                     self.emit_applications();
                 }
-                self.tasks.prune_windows();
+                self.prune_windows();
                 self.mark_switch_desktops_restored()?;
                 self.cards();
             }
@@ -1855,7 +1853,7 @@ impl Core {
                     self.workers.queue(Work::Scan);
                     if self.pending_launch.contains_key(&id) && !self.dispatched.contains(&id) {
                         self.tasks.groups.entry(id).or_default().clear();
-                        self.tasks.prune_windows();
+                        self.prune_windows();
                         self.cards();
                         return Ok(());
                     }
@@ -1909,7 +1907,7 @@ impl Core {
                     self.forget_run(&key)?;
                 }
                 self.tasks.steam_games = fresh;
-                self.tasks.prune_windows();
+                self.prune_windows();
                 self.steam_bindings(isolated);
                 self.pause.verify_windows(&self.tasks);
                 self.find_launch()?;

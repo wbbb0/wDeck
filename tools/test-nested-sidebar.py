@@ -103,6 +103,7 @@ def exercise(link, window, output):
     tasks(game)
     navigate("y")
     ping(105)
+    time.sleep(.24)
     navigate("a")
     expect(link, {"Switch": dict(id=game["id"])}, 1)
 
@@ -247,6 +248,41 @@ def exercise(link, window, output):
     expect(link, {"Switch": {"id": cards[7]["id"]}}, 6)
 
 
+def exercise_invalid_close(link):
+    # The old confirmation is still visible when the task list changes.
+    # Keyboard repeat and pointer release also belong to its original press.
+    original = card(0)
+    replacement = dict(card(1), pause_run="run-2")
+    for serial, key in enumerate(("a", "y", "Return", "pointer"), 211):
+        send(link, {"Tasks": [original, replacement]})
+        send(link, {"Navigate": "left"})
+        send(link, {"Navigate": "x"})
+        time.sleep(.27)
+        if key == "pointer":
+            xd("mousemove", 785, 420, "mousedown", 1)
+        send(link, {"Tasks": [replacement]})
+        if key == "pointer":
+            xd("mouseup", 1)
+        elif key == "Return":
+            xd("keydown", key)
+            time.sleep(.75)
+            xd("keyup", key)
+        else:
+            send(link, {"Navigate": key})
+        time.sleep(.24)
+        send(link, {"Ping": serial})
+        expect(link, {"Pong": serial})
+        if key == "y":
+            send(link, {"Navigate": "y"})
+            expect(link, {"Pause": dict(id=replacement["id"], run="run-2", paused=True)})
+        else:
+            if key == "Return":
+                xd("key", key)
+            else:
+                send(link, {"Navigate": "a"})
+            expect(link, {"Switch": dict(id=replacement["id"])})
+
+
 def exercise_windows(link, output):
     def nav(*buttons):
         for button in buttons:
@@ -319,6 +355,7 @@ def main():
         with client(options.switcher.resolve(), "switcher", Path(work)) as (link, window):
             link.settimeout(4)
             exercise_windows(link, options.screenshots)
+            exercise_invalid_close(link)
         with client(options.switcher.resolve(), "switcher", Path(work)) as (link, window):
             link.settimeout(4)
             exercise(link, window, options.screenshots)

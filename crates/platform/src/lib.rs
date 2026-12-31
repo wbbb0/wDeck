@@ -140,6 +140,9 @@ impl CheckedClose {
         self.0.result.get().copied()
     }
 
+    pub fn cancel(&self) {
+        self.complete(false);
+    }
     fn check(&self) -> bool {
         self.result().is_none() && (self.0.authorized)()
     }
@@ -241,6 +244,7 @@ pub enum Event {
         generation: u64,
         message: String,
     },
+    CloseRejected(CheckedClose),
     ExternalFocus {
         window: Option<u32>,
     },

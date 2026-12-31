@@ -267,7 +267,6 @@ fn activation_scene(focus: &Focus, request: platform::Activation) -> Option<&Sce
     let scene = focus.current.as_ref()?;
     let base = &scene.base;
     if focus.phase != Phase::Idle
-        || focus.closing.is_some()
         || (focus.confirmed && request.generation != focus.compositor)
         || base.window != request.base
         || base.app_id != request.app_id
@@ -540,8 +539,7 @@ impl Core {
                 .map(|w| Target::ui(role, w, task.clone())),
             Some(_) => None,
             None => self.resume_window(&recovery.scene),
-        }
-        .filter(|base| self.focus.closing != Some(base.window));
+        };
         recovery.scans += 1;
         if candidate.is_none() && recovery.scans < 2 {
             self.focus_guard.recovery = Some(recovery);
@@ -766,6 +764,20 @@ impl Core {
             return Ok(());
         };
         self.cancel_launch_intent();
+        if self.activity.closing_parent(&scene.base) {
+            if let Some(prompt) = self.external_confirmation(&scene.base, window) {
+                self.take_window(prompt)?;
+                self.cards();
+                return self.refresh_activity();
+            }
+            // X focus drift revoked the old output. Reconfirm the original
+            // parent or its protected layer, never an unrelated sibling.
+            return if owns_scene(&self.ui, &self.tasks, &scene, &self.tasks.windows) {
+                self.request_focus(scene)
+            } else {
+                self.recover_scene(scene)
+            };
+        }
         // Detach the old parent without cancelling the banner or restarting its clock.
         if scene.layer.as_ref().is_some_and(|l| l.passive()) {
             scene.layer = None;
@@ -803,24 +815,17 @@ impl Core {
                 Some(w.window) == window
                     && tasks::application(w)
                     && !self.tasks.ephemeral(w)
-                    && (self.focus.closing != Some(w.window) || scene.base.window != w.window)
                     && self.tasks.owner(w) == Some(&scene.base.task)
             }) {
                 let mut base = scene.base;
                 base.window = w.window;
-                if self.focus.closing == Some(w.window) {
-                    // Focus returned from a verified same-task dialog.
-                    self.focus.closing = None;
-                }
                 if w.app_id != 0 {
                     base.app_id = w.app_id;
                 }
                 return self.request_focus(Scene { base, layer: None });
             }
         }
-        if self.focus.closing != Some(scene.base.window)
-            && owns_scene(&self.ui, &self.tasks, &scene, &self.tasks.windows)
-        {
+        if owns_scene(&self.ui, &self.tasks, &scene, &self.tasks.windows) {
             // A new game window may take X focus before passing the launch
             // gate. Reconfirm the same Home and reissue its wait to the new
             // input generation. Explicit navigation uses request_focus alone.
@@ -871,9 +876,6 @@ impl Core {
             return self.wait_for(role, id, false);
         }
         if let Some(target) = self.tasks.target(id, |w| self.ui.owns(w)) {
-            if self.focus.closing == Some(target.window) {
-                self.focus.closing = None;
-            }
             self.request_focus(Scene {
                 base: target,
                 layer: None,
@@ -943,7 +945,6 @@ impl Core {
             Some(_) => None,
             None => self.tasks.target(id, |w| self.ui.owns(w)),
         }
-        .filter(|base| self.focus.closing != Some(base.window))
     }
     // A game or desktop window must not be the surface holding up the
     // shutdown dialog. Move the sidebar over Home before granting the first
@@ -1065,6 +1066,9 @@ impl Core {
         self.files_tasks.retire_focus();
         self.waiting = None;
         self.ui.resources.focus(&scene);
+        if let Some(old) = self.focus.base().filter(|old| **old != scene.base) {
+            self.activity.leave_window(old);
+        }
         let generation = self.focus.request(scene);
         self.guard_window_handoff(generation);
         self.suspend_fan();
@@ -1279,18 +1283,8 @@ impl Core {
                 self.tasks.windows = windows;
                 self.retire_preview_windows(changes);
                 self.monitor.playtime.recheck();
-                self.tasks.prune_windows();
+                self.prune_windows();
                 self.pause.verify_windows(&self.tasks);
-                if self.focus.closing.is_some_and(|closing| {
-                    changes.is_some_and(|c| c.retired.contains(&closing))
-                        || !self
-                            .tasks
-                            .windows
-                            .iter()
-                            .any(|w| w.window == closing && w.mapped)
-                }) {
-                    self.focus.closing = None;
-                }
                 self.run.observe_windows(procs);
                 self.ready_window()?;
                 if self.window_handoff_valid(&self.tasks.windows) {
@@ -1473,6 +1467,12 @@ impl Core {
                     self.recover_scene(scene)?;
                 } else {
                     self.go("home")?;
+                }
+            }
+            X::CloseRejected(ticket) => {
+                if self.activity.reject_window_exit(&ticket) {
+                    self.cards();
+                    self.refresh_activity()?;
                 }
             }
             X::ExternalFocus { window } if self.monitor.seat.accepts_input() => {
@@ -1824,7 +1824,7 @@ impl Core {
                             && self.focus.current.as_ref() == Some(&scene)
                             && scene.base.role.is_none()
                             && scene.layer.as_ref().is_none_or(Layer::passthrough)
-                            && self.focus.closing.is_none()
+                            && !self.activity.closing_parent(&scene.base)
                             && owns_scene(&self.ui, &self.tasks, &scene, &self.tasks.windows)
                         {
                             self.tasks
@@ -1870,7 +1870,7 @@ impl Core {
                     .clone()
                     .or_else(|| self.focus.current.clone())
                 {
-                    if self.focus.closing == Some(s.base.window) {
+                    if self.activity.closing_parent(&s.base) {
                         self.recover_scene(s)?;
                     } else {
                         self.request_focus(s)?;
@@ -2693,9 +2693,6 @@ mod tests {
         tasks.groups.insert("other".into(), vec![owner]);
         assert!(request(&focus, &tasks).is_none());
         tasks.groups.remove("other");
-        focus.closing = Some(main.window);
-        assert!(request(&focus, &tasks).is_none());
-        focus.closing = None;
         for role in [Role::Shell, Role::Switcher] {
             focus.current.as_mut().unwrap().layer = Some(Layer::new(role, 19, false));
             assert!(request(&focus, &tasks).is_none());

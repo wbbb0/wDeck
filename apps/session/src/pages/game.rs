@@ -218,11 +218,7 @@ impl Core {
     }
 
     pub(crate) fn refresh_profile_choices(&mut self) -> Result<()> {
-        // Equal labels do not renew a grant across service owners. Revoke the
-        // old indices even if the usual page diff would skip publication.
-        if matches!(self.pages.view_ref(GAME), Some(View::Game(_, GameTab::Run))) {
-            self.pages.permits.remove(&GAME);
-        }
+        // The shelf already uses its source revision for the focus epoch.
         if self.pages.view_ref(Role::Shell) == Some(&View::Shelf(ShelfTab::System)) {
             self.pages.permits.remove(&Role::Shell);
             self.render_page(Role::Shell)?;
@@ -510,6 +506,9 @@ impl Core {
     }
 
     fn run_settings(&self, p: &mut Page, r: &Record) {
+        // Even identical choices need a fresh permit after an owner change.
+        // Keep the previous page available to compare unrelated text edits.
+        p.revision = self.control.profile_generation.unwrap_or_default();
         let options = &r.options;
         let game = &r.install;
         let key = r.id();
@@ -598,12 +597,14 @@ impl Core {
             p.push(
                 Field::new("args", "启动参数")
                     .edit(2048)
+                    .keep_edit()
                     .value(&options.args),
             );
             p.push(
                 Field::new("cwd", "工作目录")
                     .note("相对游戏目录，留空使用程序所在目录")
                     .edit(512)
+                    .keep_edit()
                     .value(&options.working_dir),
             );
         }
@@ -612,6 +613,7 @@ impl Core {
                 Field::new("java", "Java 路径")
                     .note("留空使用系统 Java")
                     .edit(512)
+                    .keep_edit()
                     .value(&options.java),
             );
         }
@@ -1050,6 +1052,42 @@ impl Core {
 mod tests {
     use super::*;
     use wdeck_protocol::{Artwork, Game, Maker};
+
+    #[test]
+    fn run_edits_require_the_same_field_installation_and_management_instance() {
+        let mut pages = Pages::default();
+        let view = View::Game("a".into(), GameTab::Run);
+        let screen = |key: &str| {
+            Page::new("game.a", "运行设置").fields([Field::new(key, "").edit(512).keep_edit()])
+        };
+        pages.bind_tool(GAME, "first", None);
+        pages.replace_tool_root(GAME, view.clone()).unwrap();
+        let old = pages.grant(GAME, view.clone(), screen("cwd"));
+        let next = pages.grant(GAME, view.clone(), screen("cwd"));
+        assert!(pages.authorize(GAME, old.revision, "cwd", "bin").is_some());
+        let mut java = pages.grant(GAME, view.clone(), screen("java"));
+        assert!(!next.preserves_edit(&java, "cwd"));
+        assert!(pages
+            .authorize(GAME, next.revision, "java", "/java")
+            .is_none());
+        pages.tool_wire(GAME, &mut java, SettingsMove::Replay);
+        pages.bind_tool(GAME, "second", None);
+        pages.replace_tool_root(GAME, view.clone()).unwrap();
+        let mut same = pages.grant(GAME, view, screen("java"));
+        pages.tool_wire(GAME, &mut same, SettingsMove::Replay);
+        assert!(!java.preserves_edit(&same, "java"));
+        assert!(pages
+            .authorize(GAME, java.revision, "java", "/java")
+            .is_none());
+        let other = View::Game("b".into(), GameTab::Run);
+        pages.replace_tool_root(GAME, other.clone()).unwrap();
+        let mut page = screen("java");
+        page.id = "game.b".into();
+        pages.grant(GAME, other, page);
+        assert!(pages
+            .authorize(GAME, same.revision, "java", "/java")
+            .is_none());
+    }
 
     #[test]
     fn tabs_wrap_and_pointer_selection_requires_a_different_live_tab() {

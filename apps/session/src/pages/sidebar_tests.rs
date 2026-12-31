@@ -35,7 +35,18 @@ fn sidebar_actor_rejects_a_profile_index_after_rediscovery() -> Result<()> {
     present_actor(&mut core, Role::Home)?;
     core.game_action(&game, GameAction::Settings)?;
     present_actor(&mut core, GAME)?;
+    let run = core.game_permit_for_test().clone();
+    let mut java = core.game(&game)?;
+    java.install.runner = Runner::Java;
+    let java_run = core.game_page(&java, GameTab::Run);
     core.power(unavailable(1))?;
+    let next = core.game_permit_for_test();
+    for key in ["args", "cwd"] {
+        assert!(run.preserves_edit(next, key));
+        assert!(core.game_editor_allowed(next.revision, key));
+        assert!(!core.game_editor_allowed(run.revision, key));
+    }
+    assert!(java_run.preserves_edit(&core.game_page(&java, GameTab::Run), "java"));
     let field = core.game_permit_for_test().field("profile").unwrap();
     assert!(field.disabled && field.value == "暂不可用");
     core.power(profiles(2, vec![Eco, Balanced]))?;
@@ -48,6 +59,11 @@ fn sidebar_actor_rejects_a_profile_index_after_rediscovery() -> Result<()> {
     core.power(profiles(4, vec![Performance, Balanced]))?;
     core.field(GAME, stale, "profile", "0".into())?;
     assert_eq!(core.game(&game)?.options.performance.profile, None);
+    // Confirm was already in flight when the owner changed. Text is
+    // independent of the profile list, but a changed original revokes it.
+    core.field(GAME, stale, "args", "--first".into())?;
+    core.field(GAME, stale, "args", "--replay".into())?;
+    assert_eq!(core.game(&game)?.options.args, "--first");
     let revision = core.game_permit_for_test().revision;
     core.field(GAME, revision, "profile", "0".into())?;
     assert_eq!(
@@ -362,6 +378,8 @@ fn verify_profile_recovery(
         generation: Some(superseded),
         message: "late".into(),
     })?;
+    assert!(!core.monitor.errors.contains("perf"));
+    assert_eq!(core.control.applying.as_ref().unwrap().0, frames);
     core.power(applied(frames, None))?;
     core.power(profiles(3, vec![Balanced]))?;
     assert_eq!(core.control.profile_override, Some(Performance));
@@ -402,6 +420,29 @@ fn verify_profile_recovery(
     let request = command(Some(Performance), Some(8))?;
     core.power(applied(request, Some(Balanced)))?;
     assert!(core.control.applied.is_none());
+    // A failure for the active command is reported before its discovery
+    // update retires the old owner. Only that command may notify the game.
+    core.update_performance()?;
+    let failed = command(Some(Performance), Some(8))?;
+    core.focus.current.as_mut().unwrap().layer = None;
+    let error = || perf::Event::Error {
+        generation: Some(failed),
+        message: "readback failed".into(),
+    };
+    core.power(error())?;
+    assert!(core.control.applying.is_none() && core.control.applied.is_none());
+    assert!(core.monitor.errors.contains("perf"));
+    let notice = core.notices.page(false);
+    assert!(notice
+        .fields
+        .iter()
+        .any(|f| f.detail.contains("性能设置未完全生效")));
+    core.power(unavailable(9))?;
+    let frames = command(None, None)?;
+    core.power(error())?;
+    assert_eq!(core.notices.page(false), notice);
+    assert_eq!(core.control.applying.as_ref().unwrap().0, frames);
+    core.power(applied(frames, None))?;
     Ok(())
 }
 

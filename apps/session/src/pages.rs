@@ -678,6 +678,7 @@ impl Pages {
             .filter(|old| {
                 old.view == view
                     && (r == Role::Import
+                        || (r == GAME && matches!(view, View::Game(_, GameTab::Run)))
                         || (r == SETTINGS && matches!(view, View::SaveSync | View::Proxy)))
             })
             .map(|old| old.retained_edits(&p))

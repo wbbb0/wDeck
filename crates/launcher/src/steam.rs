@@ -365,14 +365,18 @@ impl SteamClient {
         {
             return Ok((processes, SteamStatus::Starting));
         }
-        if self.children.bootstrap().is_some() || self.has_steam_helpers(&processes) {
-            if self.native_profile()
-                && self.children.bootstrap().is_none()
-                && self.started.is_none()
-            {
+        if self.children.bootstrap().is_some() {
+            return Ok((processes, SteamStatus::Starting));
+        }
+        // After a shutdown timeout a lingering command still blocks start()
+        // and shutdown completion, but there is no client being started.
+        if self.has_steam_helpers(&processes) {
+            if self.started.is_some() {
+                return Ok((processes, SteamStatus::Starting));
+            }
+            if self.native_profile() {
                 return Ok((processes, SteamStatus::External));
             }
-            return Ok((processes, SteamStatus::Starting));
         }
         self.started = None;
         Ok((processes, SteamStatus::Stopped))
@@ -904,6 +908,7 @@ impl SteamClient {
         }
         if since.elapsed() >= STEAM_SHUTDOWN_TIMEOUT {
             self.stopping = None;
+            self.started = None;
             return Ok(SteamShutdown::TimedOut);
         }
         Ok(SteamShutdown::Waiting)
@@ -1246,12 +1251,19 @@ impl SteamClient {
     }
 
     fn spawn_control(&self, args: &[&str]) -> Result<Child> {
-        self.control_command(args)?
-            .spawn()
-            .map_err(|_| LauncherError::SteamUnavailable)
+        let mut command = self.control_command(args);
+        if args.is_empty() {
+            let Ok(wdeck_proxy::PolicyRoute::Apply(route)) =
+                wdeck_proxy::network::launch_policy(Scope::Steam)
+            else {
+                return Err(LauncherError::SteamProxyInvalid);
+            };
+            apply_proxy(&mut command, &route);
+        }
+        command.spawn().map_err(|_| LauncherError::SteamUnavailable)
     }
 
-    fn control_command(&self, args: &[&str]) -> Result<Command> {
+    fn control_command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(&self.settings.wrapper);
         sanitize_environment(&mut cmd);
         for (key, _) in std::env::vars_os() {
@@ -1307,19 +1319,13 @@ impl SteamClient {
                 cmd.env("SUPPRESS_STEAM_OVERLAY", "1")
                     .env("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", "0x045e/0x028e");
             }
-            let Ok(wdeck_proxy::PolicyRoute::Apply(route)) =
-                wdeck_proxy::network::launch_policy(Scope::Steam)
-            else {
-                return Err(LauncherError::SteamProxyInvalid);
-            };
-            apply_proxy(&mut cmd, &route);
         }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        Ok(cmd)
+        cmd
     }
 
     fn game_broker_enabled(&self) -> bool {
@@ -1372,7 +1378,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let mut client = fixture_client(temporary.path());
         let args = ["-ifrunning", "-shutdown"];
-        let armada = client.control_command(&args).unwrap();
+        let armada = client.control_command(&args);
         assert_eq!(
             armada.get_args().collect::<Vec<_>>(),
             ["-nojoy", "-ifrunning", "-shutdown"]
@@ -1381,7 +1387,7 @@ mod tests {
             .get_envs()
             .any(|(key, value)| key == "STEAM_ROOT" && value.is_some()));
         client.native = Some(NativeSession::new(client.root.clone()));
-        let native = client.control_command(&args).unwrap();
+        let native = client.control_command(&args);
         assert_eq!(native.get_args().collect::<Vec<_>>(), args);
         assert!(!native
             .get_envs()
@@ -1402,18 +1408,13 @@ mod tests {
             &["-ifrunning", "steam://install/42"],
             &["-ifrunning", "-shutdown"],
         ] {
-            let cmd = client.control_command(request).unwrap();
+            let mut cmd = client.control_command(request);
+            if request.is_empty() {
+                apply_proxy(&mut cmd, &Route::default());
+            }
             let mut args = cmd.get_args();
             assert_eq!(args.next(), Some("-nojoy".as_ref()));
-            if request.is_empty() {
-                if let Some(flag) = args.next() {
-                    assert_eq!(flag, "-bootstrapperproxy");
-                    assert!(args.next().is_some());
-                }
-                assert_eq!(args.next(), None);
-            } else {
-                assert!(args.eq(request.iter().map(std::ffi::OsStr::new)));
-            }
+            assert!(args.eq(request.iter().map(std::ffi::OsStr::new)));
             let env = cmd.get_envs().collect::<BTreeMap<_, _>>();
             let value = |key: &str| env[std::ffi::OsStr::new(key)];
             assert_eq!(value("GAMESCOPE_WAYLAND_DISPLAY"), None);
@@ -1551,6 +1552,34 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none());
         drop(other.stdin.take());
         other.wait().unwrap();
+    }
+
+    #[test]
+    fn timed_out_command_does_not_turn_into_an_unbounded_client_start() {
+        let root = tempfile::tempdir().unwrap();
+        let mut client = fixture_client(root.path());
+        let (mut child, p) = armada_child(&client, &["-nojoy", "-ifrunning", "-shutdown"]);
+        let gate = child.stdin.take();
+        client.children.direct().helpers.push(ControlRequest {
+            child,
+            identity: Some(p.identity),
+        });
+        let census = || Ok(BTreeMap::from([(p.identity.pid, p.clone())]));
+        client.started = Some(Instant::now());
+        client.stopping = Some(Instant::now() - STEAM_SHUTDOWN_TIMEOUT);
+        assert_eq!(
+            client.poll_shutdown_with(census),
+            Ok(SteamShutdown::TimedOut)
+        );
+        for _ in 0..3 {
+            assert_eq!(client.status_with(census), Ok(SteamStatus::Stopped));
+        }
+        assert!(client.has_steam_helpers(&BTreeMap::new()));
+        assert!(!client.children.empty());
+        assert!(process::same_process(p.identity));
+        drop(client);
+        drop(gate);
+        wait_reaped(p.identity);
     }
 
     #[test]

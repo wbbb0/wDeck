@@ -1798,35 +1798,47 @@ mod tests {
         assert_eq!(groups[&other], [replacement]);
     }
 
+    fn with_desktop<T>(token: Uuid, observe: impl FnOnce(Process) -> T) -> anyhow::Result<T> {
+        use std::{
+            io::{Read, Write},
+            process::{Command, Stdio},
+        };
+        let mut child = Command::new("/usr/bin/cat")
+            .env("WDECK_APP_RUN_ID", token.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        // The executable can have a PID before /proc exposes its environment.
+        let result = (|| {
+            child.stdin.as_mut().unwrap().write_all(b"ready")?;
+            let mut echo = [0; 5];
+            child.stdout.as_mut().unwrap().read_exact(&mut echo)?;
+            anyhow::ensure!(&echo == b"ready");
+            Ok(observe(launch::inspect_process(child.id())?))
+        })();
+        // wait closes stdin, letting cat exit even if observation failed.
+        anyhow::ensure!(child.wait()?.success());
+        result
+    }
+
     #[test]
     fn desktop_token_is_tied_to_the_observed_process_identity() -> anyhow::Result<()> {
         let token = Uuid::new_v4();
-        let mut child = std::process::Command::new("/usr/bin/sleep")
-            .env("WDECK_APP_RUN_ID", token.to_string())
-            .arg("30")
-            .spawn()?;
-        let observed = launch::inspect_process(child.id()).map(|id| {
+        let observed = with_desktop(token, |id| {
             let stale = Process {
                 start_ticks: id.start_ticks + 1,
                 ..id
             };
             (desktop_token(id), desktop_token(stale))
-        });
-        let _ = child.kill();
-        child.wait()?;
-        assert_eq!(observed?, (Some(token), None));
+        })?;
+        assert_eq!(observed, (Some(token), None));
         Ok(())
     }
 
     #[test]
     fn restored_desktop_requires_the_original_birth_identity_and_marker() -> anyhow::Result<()> {
         let token = Uuid::new_v4();
-        let mut child = std::process::Command::new("/usr/bin/sleep")
-            .env("WDECK_APP_RUN_ID", token.to_string())
-            .arg("30")
-            .spawn()?;
-        let checked = (|| -> anyhow::Result<_> {
-            let id = launch::inspect_process(child.id())?;
+        let (desktop, id, verified) = with_desktop(token, |id| {
             let mut desktop = HashMap::new();
             let verified = restore_desktops(
                 &mut desktop,
@@ -1851,11 +1863,8 @@ mod tests {
                     },
                 ],
             );
-            Ok((desktop, id, verified))
-        })();
-        let _ = child.kill();
-        child.wait()?;
-        let (desktop, id, verified) = checked?;
+            (desktop, id, verified)
+        })?;
         assert_eq!(desktop.len(), 1);
         assert_eq!(desktop["app:correct.desktop"].last, vec![id]);
         assert_eq!(verified.len(), 1);

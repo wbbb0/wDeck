@@ -596,6 +596,9 @@ mod tests {
 
     #[test]
     fn same_pid_exec_cannot_reuse_the_client_approval() {
+        if !crate::isolated_test() {
+            return;
+        }
         let fixture = Fixture::new();
         let (mut child, mut output) = fixture.launch(
             &fixture.steam,
@@ -623,6 +626,9 @@ mod tests {
 
     #[test]
     fn named_shebang_waits_then_execs_the_known_client() {
+        if !crate::isolated_test() {
+            return;
+        }
         let mut fixture = Fixture::new();
         let wrapper = fixture._home.path().join("steam");
         fs::write(
@@ -666,6 +672,9 @@ echo wrapper; read -r go; exec "$1" -c 'echo client; read -r go'
 
     #[test]
     fn verified_process_group_survives_bootstrap_parent_exit() {
+        if !crate::isolated_test() {
+            return;
+        }
         let fixture = Fixture::new();
         let gate = fixture._home.path().join("start-client");
         let mut boot = Command::new("/bin/bash")
@@ -705,6 +714,9 @@ echo wrapper; read -r go; exec "$1" -c 'echo client; read -r go'
 
     #[test]
     fn control_descendant_is_recognized_after_its_recorded_helper_exits() {
+        if !crate::isolated_test() {
+            return;
+        }
         let fixture = Fixture::new();
         let (mut wrapper, mut output) = fixture.launch(
             Path::new("/bin/bash"),
@@ -732,6 +744,9 @@ echo wrapper; read -r go; exec "$1" -c 'echo client; read -r go'
 
     #[test]
     fn client_and_broker_share_proof_for_a_waiting_wrapper_and_host_service() {
+        if !crate::isolated_test() {
+            return;
+        }
         let mut fixture = Fixture::new();
         let service = fixture.session.root.path().join(
             "steamrt64/pv-runtime/steam-runtime-steamrt/pressure-vessel/bin/steam-runtime-launcher-service",
@@ -797,6 +812,9 @@ wait
 
     #[test]
     fn another_process_group_with_the_same_token_is_external() {
+        if !crate::isolated_test() {
+            return;
+        }
         let fixture = Fixture::new();
         let (mut boot, mut boot_output) =
             fixture.launch(Path::new("/bin/bash"), "echo boot; read -r go");

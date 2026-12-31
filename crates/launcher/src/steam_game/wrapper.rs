@@ -545,6 +545,9 @@ mod tests {
 
     #[test]
     fn peer_dies_or_disconnects_before_a_reservation_is_sent() {
+        if !crate::isolated_test() {
+            return;
+        }
         let (server, client) = UnixStream::pair().unwrap();
         let peer = Peer::inspect(&server).unwrap();
         assert_eq!(peer.pid, std::process::id());

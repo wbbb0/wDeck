@@ -194,3 +194,31 @@ pub fn app_id(input: &str) -> Result<u32> {
         .parse::<u32>()
         .map_err(|_| LauncherError::InvalidAppId)
 }
+
+// Forking in another test can keep a CLOEXEC writer, lock or socket alive
+// until that child execs. Give FD-sensitive fixtures their own test process.
+#[cfg(test)]
+fn isolated_test() -> bool {
+    const CHILD: &str = "WDECK_LAUNCHER_TEST_CHILD";
+    let thread = std::thread::current();
+    let test = thread.name().expect("named test thread");
+    if let Some(expected) = std::env::var_os(CHILD) {
+        assert_eq!(expected, test);
+        // An exact filter matching zero cases would also exit successfully.
+        eprintln!("{test}");
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .any(|line| line == test),
+        "{output:?}"
+    );
+    false
+}

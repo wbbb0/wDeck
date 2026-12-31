@@ -166,6 +166,9 @@ fn x86_runtime_refuses_a_tool_that_escapes_its_installation() {
 
 #[test]
 fn x86_proton_launch_uses_the_pinned_containers_and_private_prefix() {
+    if !crate::isolated_test() {
+        return;
+    }
     let home = tempfile::tempdir().unwrap();
     let steam = home.path().join("Steam library");
     let (proton, slr) = install(&steam, &PAIRS[0]);

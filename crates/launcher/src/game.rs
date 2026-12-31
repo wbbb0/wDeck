@@ -1353,6 +1353,9 @@ printf 'host %s' "$?" > orderly
 
     #[test]
     fn proton_uses_the_slr_entry_with_an_install_scoped_prefix_and_preserves_it() {
+        if !crate::isolated_test() {
+            return;
+        }
         let fixture = tempfile::tempdir().unwrap();
         let steam = fixture.path().join("Steam");
         for (id, name) in [(700, PROTON), (800, SLR4)] {
@@ -1370,15 +1373,12 @@ printf 'host %s' "$?" > orderly
             (&proton, "#!/bin/sh\nexit 1\n"),
             (&entrypoint, "#!/bin/sh\nprintf '%s\\n' \"$@\" \"$STEAM_COMPAT_DATA_PATH\" \"$STEAM_COMPAT_TOOL_PATHS\" > report\nif [ ! -e \"$STEAM_COMPAT_DATA_PATH/保存.sav\" ]; then echo save > \"$STEAM_COMPAT_DATA_PATH/保存.sav\"; fi\n"),
         ] {
-            // A helper writes the executable so parallel tests cannot inherit
-            // its writer while their commands are being spawned.
-            assert!(Command::new("/bin/sh")
-                .args(["-c", "set -e; printf '%s' \"$2\" > \"$1\"; chmod 700 \"$1\"", "fixture"])
-                .arg(path)
-                .arg(script)
-                .status()
-                .unwrap()
-                .success());
+            fs::write(path, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
         let root = fixture.path().join("日本語 directory");
         fs::create_dir(&root).unwrap();

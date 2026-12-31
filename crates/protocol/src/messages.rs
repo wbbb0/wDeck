@@ -204,6 +204,10 @@ pub enum Command {
     Exit,
     Back,
     Refresh,
+    /// Replay authoritative Home data even when the filesystem scan is unchanged.
+    ReloadCatalog {
+        library: bool,
+    },
     /// Read-ahead hint only. Never authorizes a launch or a local write.
     PrefetchGame {
         id: String,
@@ -543,11 +547,13 @@ pub enum Event {
     Theme(Theme),
     Status(Status),
     Library {
+        #[serde(deserialize_with = "crate::snapshot::rows")]
         games: Vec<Game>,
         #[serde(default)]
         icons: DesktopIcons,
+        #[serde(deserialize_with = "crate::snapshot::rows")]
         apps: Vec<Application>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "crate::snapshot::rows")]
         blurred_apps: Vec<String>,
     },
     /// Replace only Home's desktop applications and preview policy.
@@ -555,8 +561,14 @@ pub enum Event {
     Applications {
         #[serde(default)]
         icons: DesktopIcons,
+        #[serde(deserialize_with = "crate::snapshot::rows")]
         apps: Vec<Application>,
+        #[serde(deserialize_with = "crate::snapshot::rows")]
         blurred_apps: Vec<String>,
+    },
+    /// Replaces exactly one undeliverable snapshot, including its content step.
+    SnapshotFailed {
+        library: bool,
     },
     GameState {
         id: String,
@@ -668,6 +680,7 @@ impl Event {
             | Self::OpenPath(_)
             | Self::RestoreFileTab(_)
             | Self::Library { .. }
+            | Self::SnapshotFailed { .. }
             | Self::Applications { .. } => previous + 1,
             _ => previous,
         }

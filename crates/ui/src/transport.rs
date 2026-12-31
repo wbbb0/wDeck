@@ -7,7 +7,9 @@ use std::{
     sync::mpsc::{sync_channel, SyncSender},
     thread,
 };
-use wdeck_protocol::{receive, send, Command, Event, Request, EVENT_LIMIT, REQUEST_LIMIT};
+use wdeck_protocol::{
+    receive, send, Command, Event, EventReader, Request, EVENT_LIMIT, REQUEST_LIMIT,
+};
 
 pub(crate) struct Link {
     out: SyncSender<Request>,
@@ -51,13 +53,30 @@ impl Link {
     pub fn listen(&mut self) {
         // Slint cannot queue callbacks until a platform and an event loop exist.
         // The session may already have sent library and activation events.
-        let Some(mut input) = self.incoming.take() else {
+        let Some(input) = self.incoming.take() else {
             return;
         };
         thread::spawn(move || {
-            while let Ok(event) = receive::<_, Event>(&mut input, EVENT_LIMIT) {
+            let mut reader = EventReader::new(input);
+            let mut previous: Option<std::sync::mpsc::Receiver<()>> = None;
+            while let Ok(event) = reader.receive() {
+                // Only gate another snapshot. Input edges, activation and
+                // heartbeat can follow immediately in the same FIFO.
+                let done = if matches!(event, Event::Library { .. } | Event::Applications { .. }) {
+                    if previous.take().is_some_and(|wait| wait.recv().is_err()) {
+                        return;
+                    }
+                    let (tx, rx) = sync_channel(1);
+                    previous = Some(rx);
+                    Some(tx)
+                } else {
+                    None
+                };
                 if slint::invoke_from_event_loop(move || {
-                    super::dispatch(super::Action::Receive(event))
+                    super::dispatch(super::Action::Receive(event));
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
                 })
                 .is_err()
                 {

@@ -13,6 +13,8 @@ pub use hud::*;
 mod hud_sample;
 pub use hud_sample::HudSample;
 mod messages;
+mod snapshot;
+pub use snapshot::{EventReader, EventWriter};
 mod patch;
 pub use patch::*;
 mod remote;

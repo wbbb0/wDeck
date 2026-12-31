@@ -440,6 +440,15 @@ impl Core {
                 self.workers.queue(Work::Scan);
                 self.workers.queue(Work::Apps);
             }
+            Command::ReloadCatalog { library }
+                if r == Role::Home && self.pages.view(r).is_none() =>
+            {
+                if library {
+                    self.library();
+                } else {
+                    self.emit_applications();
+                }
+            }
             Command::PrefetchGame { id } if r == Role::Home && self.pages.view(r).is_none() => {
                 self.prefetch_selection(&id);
             }

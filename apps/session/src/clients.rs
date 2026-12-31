@@ -9,7 +9,7 @@ use std::{
     path::Path,
     process::{Child, Command as Process, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     thread,
@@ -34,6 +34,7 @@ struct Client {
     epoch: u64,
     socket: UnixStream,
     tx: Sender<Event>,
+    snapshots: Arc<AtomicUsize>,
     child: Child,
     process: ProcessIdentity,
     exit_sent: Arc<AtomicBool>,
@@ -218,14 +219,20 @@ impl Clients {
         let tx_sink = self.sink.clone();
         let rx_sink = self.sink.clone();
         let (tx, rx) = bounded(64);
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let outstanding = snapshots.clone();
         let failed = Arc::new(AtomicBool::new(false));
         let bad = failed.clone();
         let exit_sent = Arc::new(AtomicBool::new(false));
         let delivered = exit_sent.clone();
         thread::spawn(move || {
+            let mut writer = EventWriter::new(&output);
             for event in rx {
-                if send(&output, &event, EVENT_LIMIT).is_err() {
+                if writer.send(&event).is_err() {
                     break;
+                }
+                if matches!(event, Event::Library { .. } | Event::Applications { .. }) {
+                    outstanding.fetch_sub(1, Ordering::Relaxed);
                 }
                 if matches!(event, Event::Exit) {
                     delivered.store(true, Ordering::Release);
@@ -257,6 +264,7 @@ impl Clients {
                 bound: false,
                 standby,
                 tx,
+                snapshots,
                 socket,
                 seq: 0,
                 main_closed: 0,
@@ -419,6 +427,20 @@ impl Clients {
     }
     pub fn emit(&self, role: Role, event: Event) {
         if let Some(c) = self.active.get(&role) {
+            // Reserve before assigning content. Never replace an enqueued
+            // snapshot or let a slow peer retain 64 complete catalogs.
+            let event = if matches!(event, Event::Library { .. } | Event::Applications { .. }) {
+                if c.snapshots.load(Ordering::Relaxed) >= 3 {
+                    Event::SnapshotFailed {
+                        library: matches!(event, Event::Library { .. }),
+                    }
+                } else {
+                    c.snapshots.fetch_add(1, Ordering::Relaxed);
+                    event
+                }
+            } else {
+                event
+            };
             c.content.set(event.frame_content(c.content.get()));
             if c.tx.try_send(event).is_err() && !c.failed.swap(true, Ordering::AcqRel) {
                 let _ = c.socket.shutdown(std::net::Shutdown::Both);

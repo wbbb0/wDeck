@@ -1,4 +1,4 @@
-import {Header, Banner, EdgePopup, Footer} from "chrome.slint";
+import {Header, Banner, EdgePopup, Footer, Pill} from "chrome.slint";
 import {ImportSteps, TransferDetails} from "transfer.slint";
 import {TransferView, PreviewView} from "theme.slint";
 export {TransferView, PreviewView}
@@ -272,7 +272,7 @@ export component Deck inherits Window {
     in property <string> filter;
     in property <string> query;
     in property <bool> condition;
-    in property <string> hero-game-id;
+    in property <int> hero-press-generation;
     in property <bool> hero-import;
     in property <string> grid-task;
     in property <string> favorite-task;
@@ -300,6 +300,8 @@ export component Deck inherits Window {
     in property <float> favorite-scroll;
     in property <string> favorite-sort;
     in property <string> favorite-filter;
+    in property <bool> library-searching;
+    in property <bool> catalog-failed;
     in property <string> favorite-query;
     in property <bool> favorite-condition;
     in property <bool> application-ease;
@@ -669,9 +671,10 @@ export component Deck inherits Window {
         gesture(op,x,y)=>{root.gesture(op,x,y);}
     }
     library:=Library {
+        searching:root.library-searching;
         painted:root.painted-library.valid && !root.painted-library.favorites ? root.painted-library.grid : {count:0};
         opacity:root.home-chrome;
-        visible:root.role=="home" && !root.page && root.tab==1 && root.home-chrome>0;
+        visible:!root.catalog-failed && root.role=="home" && !root.page && root.tab==1 && root.home-chrome>0;
         x:0px;width:parent.width;y:root.head;height:root.content;
         featured:root.featured;grid:root.grid;count:root.count;columns:root.columns;current:root.current;featured-index:root.featured-index;
         grid-first:root.library-grid-first;
@@ -681,7 +684,7 @@ export component Deck inherits Window {
         scroll:root.scroll;shift:root.shift;displacement:root.displacement;sort:root.sort;filter:root.filter;
         query:root.query;condition:root.condition;
         name:root.name;info:root.info;play:root.play;paused:root.game-paused;icon:root.game-icon;logo:root.game-logo;logo-shade:root.logo-shade;
-        game-id:root.hero-game-id;hero-import:root.hero-import;grid-task:root.grid-task;
+        press-generation:root.hero-press-generation;hero-import:root.hero-import;grid-task:root.grid-task;
         hero-focus:root.hero-focus;stoppable:root.game-stoppable;library-entry:root.library-entry;
         focus-direct:root.library-focus-direct;
         focus-active:root.show-focus && !root.modal && !root.editing && !root.page && root.tab==1 && !root.launch-visible;
@@ -691,9 +694,10 @@ export component Deck inherits Window {
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
     favorites:=Library {
+        searching:root.library-searching;
         painted:root.painted-library.valid && root.painted-library.favorites ? root.painted-library.grid : {count:0};
         opacity:root.home-chrome;
-        visible:root.role=="home" && !root.page && root.tab==2 && root.home-chrome>0;
+        visible:!root.catalog-failed && root.role=="home" && !root.page && root.tab==2 && root.home-chrome>0;
         x:0px;width:parent.width;y:root.head;height:root.content;favorites:true;
         focus-direct:root.favorite-focus-direct;
         focus-active:root.show-focus && !root.modal && !root.editing && !root.page && root.tab==2 && !root.launch-visible;
@@ -709,7 +713,7 @@ export component Deck inherits Window {
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
     applications:=AppGrid {
-        visible:root.role=="home" && root.tab==0 && !root.page && root.home-chrome>0;
+        visible:!root.catalog-failed && root.role=="home" && root.tab==0 && !root.page && root.home-chrome>0;
         focus-active:root.show-focus && !root.modal && !root.editing && !root.launch-visible;
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
         launch-source:root.launch-visible && root.launch-source-kind==HomeEntry.applications ? root.launch-source : "";
@@ -722,6 +726,15 @@ export component Deck inherits Window {
         heading-height:root.application-heading-height*Palette.u;
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
         pan(phase,dy)=>{root.scroll-input("applications",phase,dy);} wheel(dy)=>{root.wheel(0,dy);}
+    }
+    if root.catalog-failed && !root.page && root.home-chrome>0 : VerticalLayout {
+        x:(parent.width - self.width)/2;y:root.head + (root.content - self.height)/2;
+        height:116*Palette.u;width:400*Palette.u;spacing:14*Palette.u;
+        Label {text:root.tab==0 ? "应用列表加载失败" : "游戏库加载失败"; font-weight:700; horizontal-alignment:center; font-size:21*Palette.u;}
+        HorizontalLayout {alignment:center; Pill {primary:true;label:"重新加载";
+            interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
+            hit=>{root.action("ReloadCatalog");}
+        }}
     }
     if map-visible : DeviceMapView {
         x:0px;y:root.head;width:parent.width;height:root.content;

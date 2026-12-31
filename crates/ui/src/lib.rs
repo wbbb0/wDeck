@@ -232,6 +232,7 @@ impl Action {
                     | Event::Tabs { .. }
                     | Event::HomeTab(_)
                     | Event::Library { .. }
+                    | Event::SnapshotFailed { .. }
                     | Event::Applications { .. }
                     | Event::GameState { .. }
                     | Event::GameVisited { .. }
@@ -565,6 +566,9 @@ impl Context {
         self.link.send(cmd);
     }
     fn entry_rect(w: &Deck, task: &str, kind: HomeEntry, settled: bool) -> Option<LaunchRect> {
+        if w.get_catalog_failed() {
+            return None;
+        }
         let index = match kind {
             HomeEntry::Applications => {
                 let id = Self::application_entry_id(task)?;
@@ -1556,6 +1560,7 @@ impl Runtime {
                 event,
                 Action::Receive(
                     Event::Library { .. }
+                        | Event::SnapshotFailed { .. }
                         | Event::Applications { .. }
                         | Event::GameState { .. }
                         | Event::GameVisited { .. }

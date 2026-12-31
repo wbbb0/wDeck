@@ -391,18 +391,20 @@ impl Game {
     }
 
     pub fn search_index(&self) -> crate::SearchIndex {
-        crate::SearchIndex::new(
-            [self.name.as_str(), &self.developer]
-                .into_iter()
-                .chain(
-                    self.runner
-                        .platform()
-                        .into_iter()
-                        .flat_map(|platform| platform.aliases().iter().copied()),
-                )
-                .chain(self.aliases.iter().map(String::as_str))
-                .chain(self.makers.iter().flat_map(|m| m.names())),
-        )
+        crate::SearchIndex::new(self.search_names())
+    }
+
+    pub fn search_names(&self) -> impl Iterator<Item = &str> {
+        [self.name.as_str(), &self.developer]
+            .into_iter()
+            .chain(
+                self.runner
+                    .platform()
+                    .into_iter()
+                    .flat_map(|p| p.aliases().iter().copied()),
+            )
+            .chain(self.aliases.iter().map(String::as_str))
+            .chain(self.makers.iter().flat_map(|m| m.names()))
     }
     pub fn access_key(&self) -> std::cmp::Reverse<i64> {
         std::cmp::Reverse(self.added.max(self.last_played))

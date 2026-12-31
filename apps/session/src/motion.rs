@@ -816,7 +816,7 @@ impl Core {
         }
         Ok(())
     }
-    fn finish_window_return(&mut self) -> Result<()> {
+    pub(super) fn finish_window_return(&mut self) -> Result<()> {
         if let Some(Some(base)) = self.switcher_return() {
             self.reveal_window(base)
         } else {

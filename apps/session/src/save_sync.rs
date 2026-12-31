@@ -72,6 +72,19 @@ impl Track {
         self.target.clone_from(target);
         self.pair = next;
     }
+    fn note_exit(&mut self, dir: &RemotePath) {
+        let pair = if self.target.as_ref() == Some(dir) {
+            &mut self.pair
+        } else if let Some(i) = self.parked.iter().position(|(d, _)| d == dir) {
+            &mut self.parked[i].1
+        } else {
+            self.parked.push((dir.clone(), Pair::default()));
+            &mut self.parked.last_mut().unwrap().1
+        };
+        pair.pending = true;
+        pair.review.get_or_insert(Review::Compare);
+    }
+
     fn pair_at(&self, target: &Option<RemotePath>) -> Option<&Pair> {
         if self.target == *target {
             return Some(&self.pair);
@@ -286,18 +299,10 @@ impl Core {
         // If writes recovered on another destination, carry the missed exit
         // into this installation's next transaction without advancing its base.
         if let Some(dirs) = self.sync.unrecorded.get(&id) {
-            for dir in dirs
-                .iter()
-                .filter(|dir| Some(*dir) != track.target.as_ref())
-            {
-                let pair = if let Some(i) = track.parked.iter().position(|(d, _)| d == dir) {
-                    &mut track.parked[i].1
-                } else {
-                    track.parked.push((dir.clone(), Pair::default()));
-                    &mut track.parked.last_mut().unwrap().1
-                };
-                pair.pending = true;
-                pair.review.get_or_insert(Review::Compare);
+            for dir in dirs {
+                if Some(dir) != track.target.as_ref() {
+                    track.note_exit(dir);
+                }
             }
         }
         if track.parked.len() > PARKED_LIMIT {
@@ -510,11 +515,68 @@ impl Core {
         self.sync_refresh(id)
     }
 
-    pub(crate) fn can_park_sync_exits(&self, target: &RemotePath) -> bool {
+    fn switch_updates(&self, target: &Option<RemotePath>) -> Option<Vec<(Uuid, Track)>> {
+        // Binding can add at most one parked pair unless there are missed
+        // exits. Project full tracks too, even when all exits were recorded.
+        for track in self
+            .sync
+            .tracks
+            .values()
+            .filter(|t| t.parked.len() >= PARKED_LIMIT)
+        {
+            let mut projected = track.clone();
+            projected.bind(target);
+            if projected.parked.len() > PARKED_LIMIT {
+                return None;
+            }
+        }
         self.sync
             .unrecorded
-            .values()
-            .all(|dirs| dirs.len() <= PARKED_LIMIT || dirs.contains(target))
+            .iter()
+            .map(|(&id, dirs)| {
+                let mut track = self.sync.tracks.get(&id).cloned().unwrap_or_default();
+                for dir in dirs {
+                    track.note_exit(dir);
+                }
+                track.bind(target);
+                (track.parked.len() <= PARKED_LIMIT).then_some((id, track))
+            })
+            .collect()
+    }
+
+    pub(crate) fn save_sync_config(&mut self, next: crate::save_settings::Config) -> Result<bool> {
+        if next == self.save_config {
+            return Ok(true);
+        }
+        let switching = next.target != self.save_config.target;
+        let updates = if switching {
+            let Some(updates) = self.switch_updates(&next.target) else {
+                self.inform("待处理的同步目录已满，请先核对已有存档");
+                return Ok(false);
+            };
+            updates
+        } else {
+            Vec::new()
+        };
+        let rows = updates
+            .iter()
+            .map(|(id, track)| Ok((Track::key(*id), serde_json::to_string(track)?)))
+            .collect::<Result<Vec<_>>>()?;
+        if !next.store_with_tracks(&self.db, &rows)? {
+            self.inform("暂时无法保存同步设置，请重试");
+            return Ok(false);
+        }
+        if switching {
+            // No decision or retry from the old target belongs to the new one.
+            self.sync.details.clear();
+            self.sync.tracks.extend(updates);
+            self.sync.unrecorded.clear();
+        }
+        self.save_config = next;
+        if self.sync_config_changed().is_err() {
+            self.inform("设置已保存，无法刷新同步状态");
+        }
+        Ok(true)
     }
 
     fn missed_play(&self, id: Uuid) -> bool {

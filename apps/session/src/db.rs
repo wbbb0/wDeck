@@ -352,18 +352,40 @@ pub(super) fn storage_unavailable(error: &anyhow::Error) -> bool {
 /// Persist a small save preference without waiting behind another writer.
 /// A trigger ignoring the update must not count as a durable acknowledgement.
 pub(super) fn save_preference<T: Serialize>(db: &Connection, key: &str, value: &T) -> Result<bool> {
+    save_preference_with(db, key, value, &[])
+}
+
+/// Commit the destination together with any interrupted saves it would leave
+/// behind. Serialize before taking the write lock and verify the final set.
+pub(super) fn save_preference_with<T: Serialize>(
+    db: &Connection,
+    key: &str,
+    value: &T,
+    related: &[(String, String)],
+) -> Result<bool> {
     let encoded = serde_json::to_string(value)?;
+    let entries = || {
+        related
+            .iter()
+            .map(|(name, json)| (name.as_str(), json.as_str()))
+            .chain(std::iter::once((key, encoded.as_str())))
+    };
     let result = (|| -> Result<bool> {
         let tx = try_write(db)?;
-        let count = tx.execute(UPSERT_PREFERENCE, params![key, encoded])?;
-        if count != 1
-            || !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM preferences WHERE name=?1 AND value=?2)",
-                params![key, encoded],
-                |row| row.get::<_, bool>(0),
-            )?
         {
-            return Ok(false);
+            let mut put = tx.prepare(UPSERT_PREFERENCE)?;
+            for (name, json) in entries() {
+                if put.execute(params![name, json])? != 1 {
+                    return Ok(false);
+                }
+            }
+            let mut verify =
+                tx.prepare("SELECT EXISTS(SELECT 1 FROM preferences WHERE name=?1 AND value=?2)")?;
+            for (name, json) in entries() {
+                if !verify.query_row(params![name, json], |row| row.get::<_, bool>(0))? {
+                    return Ok(false);
+                }
+            }
         }
         tx.commit()?;
         Ok(true)

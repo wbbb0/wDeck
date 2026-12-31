@@ -370,29 +370,6 @@ impl Core {
             .is_ok_and(|info| destination(info, target))
     }
 
-    fn save_sync_config(&mut self, next: Config) -> Result<bool> {
-        if next != self.save_config {
-            if next.target != self.save_config.target
-                && next
-                    .target
-                    .as_ref()
-                    .is_some_and(|dir| !self.can_park_sync_exits(dir))
-            {
-                self.inform("请先切回原目录核对未记录的存档");
-                return Ok(false);
-            }
-            if !next.store(&self.db)? {
-                self.inform("暂时无法保存同步设置，请重试");
-                return Ok(false);
-            }
-            self.save_config = next;
-            if self.sync_config_changed().is_err() {
-                self.inform("设置已保存，无法刷新同步状态");
-            }
-        }
-        Ok(true)
-    }
-
     pub(super) fn save_settings_field(&mut self, key: &str, value: String) -> Result<()> {
         if !self.pages.settings_current(SETTINGS, &View::SaveSync) {
             return Ok(());

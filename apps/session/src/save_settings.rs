@@ -61,7 +61,15 @@ pub(crate) fn load(db: &Connection) -> Result<Config> {
 
 impl Config {
     pub(crate) fn store(&self, db: &Connection) -> Result<bool> {
-        db::save_preference(db, KEY, self)
+        self.store_with_tracks(db, &[])
+    }
+
+    pub(crate) fn store_with_tracks(
+        &self,
+        db: &Connection,
+        tracks: &[(String, String)],
+    ) -> Result<bool> {
+        db::save_preference_with(db, KEY, self, tracks)
     }
 }
 

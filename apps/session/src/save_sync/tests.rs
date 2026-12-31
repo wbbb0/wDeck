@@ -684,21 +684,23 @@ fn frame_actor_sync_unrecorded_exit_belongs_to_one_target() -> Result<()> {
     core.sync = State::open(&core.db)?;
     assert_eq!(core.track(id).pair.review, Some(Review::Compare));
     assert_eq!(core.track(id).pair.base, previous.pair.base);
+    // Exercise the all-in-memory limit independently of the durable pairs.
+    core.sync.tracks.clear();
     for n in 0..=PARKED_LIMIT {
         let target = RemotePath {
             parts: vec![n.to_string()],
             ..b.clone()
         };
-        assert!(core.can_park_sync_exits(&target));
+        assert!(core.switch_updates(&Some(target.clone())).is_some());
         core.save_config.target = Some(target);
         core.remember_play(id);
         core.remember_play(id);
     }
-    assert!(!core.can_park_sync_exits(&b));
-    assert!(core.can_park_sync_exits(core.save_config.target.as_ref().unwrap()));
+    assert!(core.switch_updates(&Some(b.clone())).is_none());
+    assert!(core.switch_updates(&core.save_config.target).is_some());
     assert_eq!(core.sync.unrecorded[&id].len(), PARKED_LIMIT + 1);
     core.forget_play(id);
-    assert!(core.can_park_sync_exits(&b));
+    assert!(core.switch_updates(&Some(b)).is_some());
     Ok(())
 }
 
@@ -741,5 +743,155 @@ fn frame_actor_sync_resume_bulk_pending() -> Result<()> {
     assert_eq!(core.sync.queue.len(), 2);
     assert_eq!(core.sync.queue[0], (order[1].1, Kind::Manual, None));
     assert_eq!(core.sync.queue[1], (order[0].1, Kind::Inspect, None));
+    Ok(())
+}
+
+fn failed_local_exit(core: &mut Core, id: Uuid) -> Result<()> {
+    let target = core.save_config.target.clone().unwrap();
+    core.db.execute_batch("PRAGMA query_only=ON")?;
+    core.sync.active.insert(
+        id,
+        Active {
+            serial: 1,
+            kind: Kind::Local,
+            install: Some(core.games[0].install.clone()),
+            target: target.clone(),
+            login: None,
+            stop: Cancellation::default(),
+            started: Instant::now(),
+            committing: false,
+            denied: false,
+            intent: None,
+        },
+    );
+    core.finish_sync(id, Ok(Reply::Local(None, Some(true))))?;
+    assert!(core.missed_play(id));
+    core.sync.launched.insert(id, target);
+    core.sync_exit(id)?;
+    assert!(core.missed_play(id));
+    core.db.execute_batch("PRAGMA query_only=OFF")?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_sync_switch_reopens_before_any_job_at_new_target() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut core, id) = actor(&temp)?;
+    let a = core.save_config.clone();
+    assert!(a.store(&core.db)?);
+    let mut b = a.clone();
+    b.target.as_mut().unwrap().parts.push("other".into());
+    let mut previous = core.track(id);
+    previous.pair.base = Some(wdeck_saves::sync::launch_base(
+        Uuid::new_v4(),
+        None,
+        None,
+        &Cancellation::default(),
+    )?);
+    assert!(core.save_track(id, previous.clone())?);
+    failed_local_exit(&mut core, id)?;
+    assert!(core.save_sync_config(b.clone())?);
+    core.sync = State::open(&core.db)?;
+    core.save_config = crate::save_settings::load(&core.db)?;
+    assert_eq!(core.save_config, b);
+    assert!(core.save_sync_config(a)?);
+    let restored = core.track(id);
+    assert_eq!(restored.pair.base, previous.pair.base);
+    assert!(restored.pair.pending);
+    assert_eq!(restored.pair.review, Some(Review::Compare));
+    core.resume_sync(id, false);
+    assert_eq!(core.sync.queue.front(), Some(&(id, Kind::Inspect, None)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_sync_switch_rolls_back_both_preferences_and_can_retry() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut core, id) = actor(&temp)?;
+    let a = core.save_config.clone();
+    assert!(a.store(&core.db)?);
+    let mut b = a.clone();
+    b.target.as_mut().unwrap().revision += 1;
+    failed_local_exit(&mut core, id)?;
+    let other = Uuid::new_v4();
+    core.remember_play(other);
+    for trigger in [
+        "BEFORE INSERT ON preferences WHEN NEW.name GLOB 'player_sync.*' BEGIN SELECT RAISE(IGNORE); END;",
+        "BEFORE INSERT ON preferences WHEN NEW.name='save_sync' BEGIN SELECT RAISE(IGNORE); END;",
+        "AFTER UPDATE ON preferences WHEN NEW.name='save_sync' BEGIN DELETE FROM preferences WHERE name GLOB 'player_sync.*'; END;",
+    ] {
+        core.db.execute_batch(&format!("CREATE TRIGGER skip {trigger}"))?;
+        assert!(!core.save_sync_config(b.clone())?);
+        assert_eq!(core.save_config, a);
+        assert_eq!(crate::save_settings::load(&core.db)?, a);
+        assert!(State::open(&core.db)?.tracks.is_empty());
+        assert!(core.missed_play(id) && core.missed_play(other));
+        assert!(core.sync.details[&id].retry.is_some());
+        core.db.execute_batch("DROP TRIGGER skip")?;
+    }
+    assert!(core.save_sync_config(b)?);
+    assert!(core.sync.unrecorded.is_empty());
+    let restored = State::open(&core.db)?;
+    for game in [id, other] {
+        assert_eq!(
+            restored.tracks[&game].pair_at(&a.target).unwrap().review,
+            Some(Review::Compare)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_sync_switch_reserves_union_and_reuses_a_parked_slot() -> Result<()> {
+    for (pending, missed) in [(true, false), (false, true), (true, true)] {
+        let temp = tempfile::tempdir()?;
+        let (mut core, id) = actor(&temp)?;
+        let a = core.save_config.clone();
+        assert!(a.store(&core.db)?);
+        let mut b = a.clone();
+        b.target.as_mut().unwrap().parts.push("other".into());
+        let mut full = core.track(id);
+        full.pair.pending = pending;
+        full.parked = (0..PARKED_LIMIT)
+            .map(|n| {
+                (
+                    RemotePath {
+                        parts: vec![n.to_string()],
+                        ..a.target.clone().unwrap()
+                    },
+                    Pair {
+                        pending: true,
+                        ..Pair::default()
+                    },
+                )
+            })
+            .collect();
+        assert!(core.save_track(id, full.clone())?);
+        if missed {
+            failed_local_exit(&mut core, id)?;
+        }
+        let before = core.db.total_changes();
+        assert!(!core.save_sync_config(b.clone())?);
+        assert_eq!(core.db.total_changes(), before);
+        assert_eq!(core.save_config, a);
+        assert_eq!(core.track(id), full);
+        assert_eq!(core.missed_play(id), missed);
+        let mut existing = a.clone();
+        existing.target = Some(full.parked[0].0.clone());
+        assert!(core.save_sync_config(existing)?);
+        let mut active = core.track(id);
+        assert_eq!(active.parked.len(), PARKED_LIMIT);
+        assert!(active.pair.pending);
+        active.pair.pending = false;
+        assert!(core.save_track(id, active)?);
+        assert!(core.save_sync_config(b)?);
+        core.sync = State::open(&core.db)?;
+        assert!(core.save_sync_config(a)?);
+        assert!(core.track(id).pair.pending);
+        assert_eq!(core.track(id).pair.review.is_some(), missed);
+    }
     Ok(())
 }

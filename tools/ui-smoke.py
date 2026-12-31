@@ -3189,9 +3189,43 @@ def exercise_motion(app, tmp):
         print("Switcher rendered entry, expansion, both slides, Home return/reversal and reduced motion passed")
 
 
+def check_task_readings(link, tmp):
+    # The same title, status, art and ring must survive late memory samples.
+    cards = [dict(id=f"app:{i}", title=f"存档管理 · 星空 Chronicle 漫长的旅途 第{i}章",
+                  subtitle="正在结束" if i else "已暂停", ending=i == 1, paused=i == 0,
+                  close={"Internal": dict(label="关闭")}, art="", foreground=i == 0, attention=False)
+             for i in range(2)]
+    send(link, {"Tasks": cards})
+    time.sleep(.35)
+    plain = screenshot(tmp, "tasks-without-readings")
+    unit = min(plain.width / 960, plain.height / 536)
+    edge = (plain.height - 54 * unit) / 2
+    pitch = (plain.width - 48 * unit) / 3
+
+    def sample(name, amount, swap):
+        send(link, {"TaskMemory": [dict(task=c["id"], anonymous=amount, swapped=swap, estimated=True)
+                                   for c in cards]})
+        return screenshot(tmp, name)
+
+    normal = sample("tasks-with-readings", 31 << 30, 231 << 30)
+    largest = (1 << 64) - 1
+    short = sample("tasks-resident", largest, None)
+    both = sample("tasks-large-swap", largest, largest)
+    for i in range(2):
+        x = 32 * unit + i * pitch
+        card = (round(x), 0, round(x + pitch - 16 * unit), round(edge))
+        for frame in (normal, short, both):
+            changed = ImageChops.difference(plain, frame).crop(card).getbbox()
+            assert changed and changed[1] >= edge - 21 * unit and changed[0] > 80 * unit, changed
+        if pitch / unit < 320:
+            assert not ImageChops.difference(short, both).crop(card).getbbox(), "partial swap label"
+    send(link, {"TaskMemory": []})
+
+
 def exercise_switcher(app, tmp):
     with client(app, "switcher", tmp) as (link, _):
         link.settimeout(3)
+        check_task_readings(link, tmp)
         cards = [
             dict(id=f"task-{i}", title=f"Task {i}", subtitle="", art="",
                  foreground=i == 0, attention=False)

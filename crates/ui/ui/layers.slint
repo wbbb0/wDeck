@@ -343,20 +343,31 @@ export component Switcher inherits Rectangle {
                 Rectangle {
                     y:root.art-height;width:parent.width;height:34*Palette.u;
                     property <bool> show-status:parent.show-status;
-                    property <length> title-width:max(0px, usage.x - 39*Palette.u);
+                    property <length> right-edge:parent.width - 9*Palette.u;
+                    property <length> room:max(0px,self.right-edge - (self.show-status ? status.x + status.width : 0px) - 8*Palette.u);
                     opacity:root.task-move && task.id==root.anchor-card.id ? root.shape : 1;
-                    Glyph {x:8*Palette.u;y:8*Palette.u;width:17*Palette.u;kind:task.icon;
+                    Glyph {x:8*Palette.u;y:1*Palette.u;width:17*Palette.u;kind:task.icon;
                         ink:task.on ? Palette.accent-edge : Palette.subtle;}
-                    TaskTitle {x:32*Palette.u;y:0px;width:parent.title-width;
-                        height:parent.show-status ? 19*Palette.u : parent.height;item:task;
+                    TaskTitle {x:32*Palette.u;y:0px;width:max(0px,parent.right-edge - self.x);
+                        height:19*Palette.u;item:task;
                         font-size:14*Palette.u;font-weight:700;}
-                    if self.show-status : Label {
+                    status:=Label {
                         accessible-role:none;accessible-label:"";
-                        x:32*Palette.u;y:18*Palette.u;width:parent.title-width;height:14*Palette.u;
-                        text:task.note;font-size:11*Palette.u;font-weight:700;color:Palette.accent-ink;
+                        x:32*Palette.u;y:19*Palette.u;width:min(self.preferred-width,max(0px,parent.right-edge - self.x));
+                        height:parent.height - self.y;text:parent.show-status ? task.note : "";
+                        font-size:11*Palette.u;font-weight:700;color:Palette.accent-ink;
                     }
-                    usage:=Label {text:task.value;font-size:11*Palette.u;color:Palette.subtle;
-                        width:min(self.preferred-width,parent.width*0.53);x:parent.width - self.width - 9*Palette.u;}
+                    usage:=Label {
+                        text:task.value;font-size:11*Palette.u;color:Palette.subtle;
+                        visible:self.preferred-width<=parent.room;
+                        width:self.preferred-width;x:parent.right-edge - self.width;y:status.y;height:status.height;
+                    }
+                    if task.compact-value!="" && !usage.visible : Label {
+                        accessible-role:none;accessible-label:"";
+                        text:task.compact-value;font-size:usage.font-size;color:usage.color;
+                        visible:self.preferred-width<=parent.room;
+                        width:self.preferred-width;x:parent.right-edge - self.width;y:status.y;height:status.height;
+                    }
                 }
             }
             if root.focus-active && root.data.total>0 : FocusRing {

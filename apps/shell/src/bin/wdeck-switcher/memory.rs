@@ -23,18 +23,18 @@ impl Memory {
             .and_then(|buf| bar(&buf, zram()))
             .unwrap_or_default()
     }
-    pub fn label(&self, id: &str) -> String {
+    // Offer the shorter alternative only when a swap reading is present.
+    pub fn label(&self, id: &str) -> (String, String) {
         let Some(item) = self.cards.get(id) else {
-            return String::new();
+            return Default::default();
         };
-        let label = match item.swapped {
-            Some(s) if s >= MIB => format!("{} · 换出 {}", size(item.anonymous), size(s)),
-            _ => size(item.anonymous),
-        };
+        let mut label = size(item.anonymous);
         if item.estimated {
-            format!("约 {label}")
-        } else {
-            label
+            label.insert_str(0, "约 ");
+        }
+        match item.swapped {
+            Some(s) if s >= MIB => (format!("{label} · 换出 {}", size(s)), label),
+            _ => (label, String::new()),
         }
     }
 }
@@ -130,10 +130,18 @@ mod tests {
                 estimated: false,
             },
         );
-        assert_eq!(m.label("files"), "210 MiB · 换出 1.0 GiB");
+        assert_eq!(
+            m.label("files"),
+            ("210 MiB · 换出 1.0 GiB".into(), "210 MiB".into())
+        );
         m.cards.get_mut("files").unwrap().estimated = true;
-        assert!(m.label("files").starts_with("约 "));
+        assert_eq!(
+            m.label("files"),
+            ("约 210 MiB · 换出 1.0 GiB".into(), "约 210 MiB".into())
+        );
+        m.cards.get_mut("files").unwrap().swapped = Some(0);
+        assert_eq!(m.label("files"), ("约 210 MiB".into(), String::new()));
         m.update(vec![]);
-        assert!(m.label("files").is_empty());
+        assert_eq!(m.label("files"), Default::default());
     }
 }

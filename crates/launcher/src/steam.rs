@@ -1302,6 +1302,104 @@ mod tests {
     }
 
     #[test]
+    fn armada_cold_start_and_requests_share_the_clean_desktop_environment() {
+        let temporary = tempfile::tempdir().unwrap();
+        let client = fixture_client(temporary.path());
+        for request in [
+            &[][..],
+            &["-ifrunning", "steam://open/library"],
+            &["-ifrunning", "steam://rungameid/42"],
+            &["-ifrunning", "steam://install/42"],
+            &["-ifrunning", "-shutdown"],
+        ] {
+            let cmd = client.control_command(request).unwrap();
+            let mut args = cmd.get_args();
+            assert_eq!(args.next(), Some("-nojoy".as_ref()));
+            if request.is_empty() {
+                if let Some(flag) = args.next() {
+                    assert_eq!(flag, "-bootstrapperproxy");
+                    assert!(args.next().is_some());
+                }
+                assert_eq!(args.next(), None);
+            } else {
+                assert!(args.eq(request.iter().map(std::ffi::OsStr::new)));
+            }
+            let env = cmd.get_envs().collect::<BTreeMap<_, _>>();
+            let value = |key: &str| env[std::ffi::OsStr::new(key)];
+            assert_eq!(value("GAMESCOPE_WAYLAND_DISPLAY"), None);
+            assert_eq!(value("STEAM_ROOT"), Some(temporary.path().as_os_str()));
+            assert_eq!(value("DISPLAY"), Some(":19".as_ref()));
+            assert_eq!(value("XDG_SESSION_DESKTOP"), Some("wdeck".as_ref()));
+            assert_eq!(value(STEAM_TOKEN), Some(client.token.as_ref()));
+        }
+    }
+
+    #[test]
+    fn armada_controls_updaters_and_lookalikes_cannot_take_the_client_lease() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut client = fixture_client(temporary.path());
+        let binary = temporary.path().join("steam");
+        assert!(Command::new("/bin/cp")
+            .arg("/bin/bash")
+            .arg(&binary)
+            .status()
+            .unwrap()
+            .success());
+        for (args, owner, control) in [
+            (&["-nojoy"][..], true, false),
+            (&["-nojoy", "-ifrunning", "-shutdown"], false, true),
+            (&["-nojoy", "-child-update-ui"], false, false),
+            (&["-nojoy", "-steamdeck"], false, false),
+            (&["-steamdeck"], false, false),
+            (&["-nojoy-extra"], false, false),
+        ] {
+            let mut child = Command::new(&binary)
+                .args(["-c", "echo ready; read -r line", "steam"])
+                .args(args)
+                .env(STEAM_TOKEN, &client.token)
+                .env("DISPLAY", &client.settings.display)
+                .env("XDG_SESSION_DESKTOP", "wdeck")
+                .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            ready(&mut std::io::BufReader::new(child.stdout.take().unwrap()));
+            let p = process::info(child.id()).unwrap();
+            let sample = BTreeMap::from([(child.id(), p.clone())]);
+            // A matching direct child alone cannot replace the bootstrap.
+            assert_eq!(client.status_in(&sample), SteamStatus::External);
+            assert_eq!(owns_control(&client.settings, &client.token, &p), control);
+            client.bootstrap = Some(child);
+            assert_eq!(client.owns(&p), owner);
+            if owner {
+                assert_eq!(
+                    client.status_in(&sample),
+                    SteamStatus::Ready { client: p.identity }
+                );
+                let mut stale = p.clone();
+                stale.identity.start_ticks += 1;
+                assert!(!client.owns(&stale));
+                let mut detached = p.clone();
+                detached.ppid = 1;
+                assert!(!client.owns(&detached));
+                assert!(!owns_client(&client.settings, "other", &p));
+                let mut other = client.settings.clone();
+                other.display = ":77".into();
+                assert!(!owns_client(&other, &client.token, &p));
+                other = client.settings.clone();
+                other.steam_root = temporary.path().join("other");
+                assert!(!owns_client(&other, &client.token, &p));
+            } else {
+                assert_eq!(client.status_in(&sample), SteamStatus::External);
+            }
+            let mut child = client.bootstrap.take().unwrap();
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        }
+    }
+
+    #[test]
     fn proxy_environment_and_bootstrap_arguments_follow_the_selected_mode() {
         use wdeck_proxy::PROXY_KEYS;
         let mut direct = Command::new("steam");

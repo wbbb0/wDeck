@@ -11,7 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use x11rb::protocol::Event as XEvent;
+use x11rb::{connection::SequenceNumber, protocol::Event as XEvent};
 
 const FOCUS_TIMEOUT: Duration = Duration::from_millis(1400);
 const COMMAND_BATCH: usize = 16;
@@ -21,6 +21,20 @@ struct Pending {
     generation: u64,
     expected: ExpectedFocus,
     deadline: Instant,
+}
+
+struct Verification {
+    generation: u64,
+    fence: SequenceNumber,
+    deadline: Instant,
+}
+
+impl Verification {
+    // A busy display may never drain. Events whose sequence reached our
+    // round trip already follow every map that preceded verification.
+    fn waiting(&self, full: bool, last: SequenceNumber, now: Instant) -> bool {
+        full && last < self.fence && now < self.deadline
+    }
 }
 
 pub(crate) fn spawn(display: Option<String>, control: crate::FocusControl) -> io::Result<Platform> {
@@ -145,7 +159,7 @@ struct Actor {
     hover: Hover,
     last_focus: FocusSignature,
     scan_requested: bool,
-    verify_requested: Option<u64>,
+    verify_requested: Option<Verification>,
 }
 
 impl Actor {
@@ -248,16 +262,25 @@ impl Actor {
             Command::VerifyFocus { generation } => {
                 // Fence all earlier maps and property changes. Their events
                 // must update the inventory before output can be committed.
-                if self.display.focus_control == crate::FocusControl::SessionOwner {
-                    if let Err(message) = self.display.keyboard_focus() {
-                        self.report(Event::Failed {
-                            generation,
-                            message,
-                        });
-                        return;
+                let fence = if self.display.focus_control == crate::FocusControl::SessionOwner {
+                    match self.display.inventory_fence() {
+                        Ok(sequence) => sequence,
+                        Err(message) => {
+                            self.report(Event::Failed {
+                                generation,
+                                message,
+                            });
+                            return;
+                        }
                     }
-                }
-                self.verify_requested = Some(generation);
+                } else {
+                    0
+                };
+                self.verify_requested = Some(Verification {
+                    generation,
+                    fence,
+                    deadline: Instant::now() + FOCUS_TIMEOUT,
+                });
                 return;
             }
             Command::Scan => {
@@ -341,16 +364,18 @@ impl Actor {
         let mut keyboard_mapping = false;
         let mut shortcuts = Vec::new();
         let mut full_batch = true;
+        let mut last_sequence = 0;
         // If an activation straddles the batch boundary, allow at most one
         // more batch to observe a following unmap, destroy or reparent.
         for index in 0..2 * X11_EVENT_BATCH {
             if index == X11_EVENT_BATCH && activation.is_none() {
                 break;
             }
-            let Some(event) = self.display.next_event()? else {
+            let Some((event, sequence)) = self.display.next_event()? else {
                 full_batch = false;
                 break;
             };
+            last_sequence = sequence;
             // Collapse inventory churn, never a window lifetime boundary.
             let retired = Display::retirement(&event);
             if let Some(window) = retired {
@@ -507,13 +532,19 @@ impl Actor {
                 Err(_) => self.scan(None),
             }
         }
-        let verify = if full_batch {
-            None
-        } else {
-            self.verify_requested.take()
-        };
-        if let Some(generation) = verify {
-            self.verify_focus(generation);
+        let now = Instant::now();
+        let verify = self
+            .verify_requested
+            .take_if(|v| !v.waiting(full_batch, last_sequence, now));
+        if let Some(request) = &verify {
+            if now >= request.deadline {
+                self.report(Event::Failed {
+                    generation: request.generation,
+                    message: "X11 inventory verification timed out".into(),
+                });
+            } else {
+                self.verify_focus(request.generation);
+            }
         }
         if self.hover.deadline().is_some_and(|at| at <= Instant::now()) {
             let hover = std::mem::take(&mut self.hover);
@@ -667,4 +698,23 @@ fn wait(x11: i32, wake: i32, timeout: Option<Duration>) -> io::Result<(bool, boo
         fds[1].revents & libc::POLLIN != 0,
         fds[1].revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0,
     ))
+}
+
+#[test]
+fn verification_only_waits_for_events_before_the_fence() {
+    let now = Instant::now();
+    let request = Verification {
+        generation: 1,
+        fence: 70_000,
+        deadline: now + FOCUS_TIMEOUT,
+    };
+    assert!(request.waiting(true, 69_999, now));
+    assert!(!request.waiting(true, 70_000, now));
+    assert!(!request.waiting(false, 69_999, now));
+    assert!(!request.waiting(true, 69_999, request.deadline));
+    assert!(!Verification {
+        fence: 0,
+        ..request
+    }
+    .waiting(true, 0, now));
 }

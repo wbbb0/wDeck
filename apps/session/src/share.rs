@@ -195,7 +195,7 @@ impl Core {
                         && self.monitor.files_preview.authorized(s.epoch, s.id)
                 }
                 None => {
-                    self.gallery.authorized()
+                    self.gallery.can_share()
                         && self.pages.view_ref(pages::GALLERY) == Some(&pages::View::Gallery)
                 }
             }
@@ -271,7 +271,12 @@ impl Core {
                 selection,
             } if role == pages::GALLERY => {
                 let Some(items) = self.share_selection(revision, snapshot, selection) else {
-                    self.reject_share(role, id, "选择已变化，请重新选择");
+                    let note = if self.gallery.can_share() {
+                        "选择已变化，请重新选择"
+                    } else {
+                        "无法持续核对媒体目录，请重新打开图库"
+                    };
+                    self.reject_share(role, id, note);
                     return Ok(());
                 };
                 (id, None, Some(items))

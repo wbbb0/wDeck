@@ -17,6 +17,11 @@ pub struct GalleryCommand {
 pub enum GalleryAction {
     /// Absolute index in the current snapshot.
     Window(usize),
+    /// Restore a grid position within the current snapshot. Never opens media.
+    Restore {
+        id: String,
+        index: usize,
+    },
     Freeze(bool),
     Trash(GallerySelection),
     CancelTrash,

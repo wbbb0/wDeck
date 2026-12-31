@@ -168,14 +168,19 @@ impl Gallery {
                     scroll: self.grid.scroll,
                 });
             }
-            let focus = if let Some(position) = self.resume.take_if(|_| next.total > 0) {
-                next.cursor.unwrap_or_else(|| {
+            if next.cursor.is_some() || next.locate.is_some() {
+                self.resume = None;
+            }
+            let focus = if let Some(position) = &self.resume {
+                if let Some(offset) = next.items.iter().position(|entry| entry.id == position.id) {
                     self.grid.scroll = position.scroll;
-                    next.items
-                        .iter()
-                        .position(|entry| entry.id == position.id)
-                        .map_or(position.index, |offset| next.start + offset)
-                })
+                    self.resume = None;
+                    next.start + offset
+                } else {
+                    // The previous item may now lie outside this window. Wait
+                    // for Session to resolve the ID in the full new snapshot.
+                    next.start
+                }
             } else {
                 anchor(&self.view, next, self.grid.index)
             };
@@ -278,6 +283,16 @@ impl Gallery {
             || self.view.busy
             || self.view.opening.is_some()
         {
+            return;
+        }
+        if let Some(position) = &self.resume {
+            self.send(
+                c,
+                GalleryAction::Restore {
+                    id: position.id.clone(),
+                    index: position.index,
+                },
+            );
             return;
         }
         if let Some(index) = self.adjacent.take() {
@@ -580,6 +595,9 @@ impl Gallery {
             {
                 return;
             }
+        }
+        if self.resume.is_some() && self.view.total > 0 {
+            return;
         }
         if self.view.busy {
             if matches!(event, Action::Nav(Nav::B)) {

@@ -232,7 +232,11 @@ impl State {
         self.message.clear();
     }
 
-    pub(crate) fn authorized(&self) -> bool {
+    pub(crate) fn can_share(&self) -> bool {
+        self.visible && self.access == Access::Live
+    }
+
+    fn can_browse(&self) -> bool {
         self.visible && matches!(self.access, Access::Live | Access::Static)
     }
 
@@ -405,10 +409,13 @@ impl State {
                 self.frozen || self.confirm.is_some() || (!self.dirty && self.scan.is_none())
             }),
             failed: self.failed.take(),
-            note: self
-                .progress
-                .clone()
-                .unwrap_or_else(|| self.message.clone()),
+            note: self.progress.clone().unwrap_or_else(|| {
+                if self.message.is_empty() && self.access == Access::Static {
+                    "目录监听受限，暂时无法分享".into()
+                } else {
+                    self.message.clone()
+                }
+            }),
             viewer: self.viewer.as_ref().map(|(_, v)| v.clone()),
             opening: self.viewing.clone(),
             busy: self.batch.is_some(),
@@ -429,7 +436,7 @@ impl Core {
         let permit = self.pages.permits.get(&GALLERY)?;
         let g = &self.gallery;
         if !self.focus.valid(self.focus.epoch, GALLERY)
-            || !g.authorized()
+            || !g.can_share()
             || permit.view != View::Gallery
             || permit.wire.revision != revision
             || snapshot != g.snapshot
@@ -517,7 +524,7 @@ impl Core {
             }
             return self.gallery_back();
         }
-        if !self.gallery.authorized() {
+        if !self.gallery.can_browse() {
             return Ok(());
         }
         let Some(review) = self.gallery.confirm.take() else {
@@ -591,7 +598,7 @@ impl Core {
             }
             return self.repaint_gallery();
         }
-        if !g.authorized() {
+        if !g.can_browse() {
             return self.repaint_gallery();
         }
         if g.locate.is_some() && !matches!(req.action, GalleryAction::Locate(_)) {
@@ -608,6 +615,20 @@ impl Core {
         match req.action {
             GalleryAction::Window(i) if i < g.listing.len() => {
                 g.center = i;
+                g.fill();
+            }
+            GalleryAction::Restore { id, index }
+                if !g.listing.is_empty()
+                    && !g.frozen
+                    && g.viewer.is_none()
+                    && g.viewing.is_none() =>
+            {
+                g.center = g
+                    .listing
+                    .iter()
+                    .position(|entry| entry.id == id)
+                    .unwrap_or_else(|| index.min(g.listing.len() - 1));
+                g.jump = Some(g.center);
                 g.fill();
             }
             GalleryAction::Freeze(frozen) => {
@@ -729,7 +750,7 @@ impl Core {
         }
         let foreground = self.focus.valid(self.focus.epoch, GALLERY);
         if foreground
-            && g.authorized()
+            && g.can_browse()
             && g.dirty
             && !g.frozen
             && g.batch.is_none()
@@ -765,7 +786,7 @@ impl Core {
                 return self.gallery_unavailable(SCAN_FAILED);
             }
         }
-        if g.work.is_none() && (!g.visible || (foreground && g.authorized())) {
+        if g.work.is_none() && (!g.visible || (foreground && g.can_browse())) {
             let open = g
                 .viewing
                 .as_ref()
@@ -862,9 +883,14 @@ impl Core {
                     WatchEvent::Changed => watch.acknowledge(),
                     WatchEvent::Overflow => (),
                     WatchEvent::Invalid => return self.gallery_unavailable(ROOT_CHANGED),
-                    WatchEvent::Stopped => {
-                        g.listener = None;
+                    WatchEvent::Partial | WatchEvent::Stopped => {
+                        if event == WatchEvent::Stopped {
+                            g.listener = None;
+                        }
                         g.access = Access::Static;
+                        g.dirty = true;
+                        self.check_share();
+                        return self.repaint_gallery();
                     }
                 }
                 g.dirty = true;
@@ -873,7 +899,7 @@ impl Core {
             Report::List(snapshot, list) => {
                 if g.scan_id != snapshot
                     || g.scan.take().is_none_or(|t| t.is_cancelled())
-                    || !g.authorized()
+                    || !g.can_browse()
                 {
                     return Ok(());
                 }
@@ -1143,6 +1169,9 @@ mod tests {
             },
         )?;
         assert!(c.share.sharing_window(GALLERY, epoch));
+        use std::io::Read;
+        let (server, mut file) = c.share.test_gallery_transfer(e.clone())?;
+        file.reader.read_exact(&mut [0; 1])?;
         // Exercise revocation of a pinned playback grant without a decoder.
         let (_, grant) = c.gallery.viewer.as_mut().unwrap();
         grant.video = true;
@@ -1154,6 +1183,7 @@ mod tests {
         let event = c.gallery.reports.recv_timeout(Duration::from_secs(3))?;
         c.gallery_report(event)?;
         assert!(!c.share.sharing_window(GALLERY, epoch));
+        assert!(!server.running() && file.reader.read(&mut [0; 1]).is_err());
         assert!(c.share_selection(revision, snapshot, selection).is_none());
         assert!(c.gallery.viewer.is_none() && c.gallery_page().gallery.unwrap().viewer.is_none());
         assert_ne!(
@@ -1171,35 +1201,93 @@ mod tests {
         use std::io::Read;
         c.ui.start(&c.paths.bin, GALLERY, &c.theme, &c.status)?;
         let epoch = c.ui.epoch(GALLERY).unwrap();
-        request(c, GalleryAction::Freeze(true))?;
-        c.share_command(
-            GALLERY,
-            epoch,
-            ShareCommand::Gallery {
-                id: 2,
-                revision: c.pages.permits[&GALLERY].wire.revision,
-                snapshot: c.gallery.snapshot,
-                selection: GallerySelection {
-                    all: true,
-                    exceptions: vec![],
+        for loss in [Some(WatchEvent::Stopped), Some(WatchEvent::Partial), None] {
+            request(c, GalleryAction::Freeze(true))?;
+            let selection = GallerySelection {
+                all: true,
+                exceptions: vec![],
+            };
+            c.share_command(
+                GALLERY,
+                epoch,
+                ShareCommand::Gallery {
+                    id: 2,
+                    revision: c.pages.permits[&GALLERY].wire.revision,
+                    snapshot: c.gallery.snapshot,
+                    selection: selection.clone(),
                 },
+            )?;
+            let (server, mut file) = c.share.test_gallery_transfer(e.clone())?;
+            file.reader.read_exact(&mut [0; 1])?;
+            if let Some(event) = loss {
+                c.gallery_report(Report::Watch(c.gallery.watch_id, event))?;
+                assert!(c.gallery.can_browse() && !c.gallery.can_share());
+                assert!(c
+                    .share_selection(
+                        c.pages.permits[&GALLERY].wire.revision,
+                        c.gallery.snapshot,
+                        selection
+                    )
+                    .is_none());
+            } else {
+                c.focus.request(focus::Scene {
+                    base: focus::Target::ui(
+                        Role::Home,
+                        Role::Home.app_id(),
+                        Role::Home.task().into(),
+                    ),
+                    layer: None,
+                });
+                c.check_share();
+                assert!(server.running());
+                c.gallery_tick()?;
+            }
+            assert!(!server.running() && !c.share.sharing_window(GALLERY, epoch));
+            assert!(file.reader.read(&mut [0; 1]).is_err());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while c.share.busy() {
+                c.share.events.recv_deadline(deadline)?(c);
+            }
+            c.gallery.pause();
+            c.focus.target = None;
+            c.focus.phase = focus::Phase::Idle;
+            c.focus.confirmed = true;
+            drain(c)?;
+        }
+        Ok(())
+    }
+
+    fn restore_across_windows(c: &mut Core, entry: &Entry) -> Result<()> {
+        let mut entries = Vec::new();
+        for i in 0..210 {
+            let mut item = entry.clone();
+            item.id = format!("media-{i}");
+            entries.push(item);
+        }
+        // One hundred new items precede the old tenth item.
+        c.gallery.scan_id += 1;
+        c.gallery.scan = Some(Cancellation::default());
+        c.gallery_report(Report::List(c.gallery.scan_id, Ok(entries)))?;
+        assert!(!c.gallery.bounds().contains(&109));
+        request(
+            c,
+            GalleryAction::Restore {
+                id: "media-109".into(),
+                index: 9,
             },
         )?;
-        let (server, mut file) = c.share.test_gallery_transfer(e.clone())?;
-        file.reader.read_exact(&mut [0; 1])?;
-        c.focus.request(focus::Scene {
-            base: focus::Target::ui(Role::Home, Role::Home.app_id(), Role::Home.task().into()),
-            layer: None,
-        });
-        c.check_share();
-        assert!(server.running());
-        c.gallery_tick()?;
-        assert!(!server.running() && !c.share.sharing_window(GALLERY, epoch));
-        assert!(file.reader.read(&mut [0; 1]).is_err());
-        c.focus.target = None;
-        c.focus.phase = focus::Phase::Idle;
-        c.focus.confirmed = true;
-        drain(c)?;
+        let page = c.pages.permits[&GALLERY].wire.gallery.as_ref().unwrap();
+        assert_eq!(page.cursor, Some(109));
+        assert_eq!(page.items[109 - page.start].id, "media-109");
+        assert!(page.viewer.is_none() && page.opening.is_none() && !page.frozen);
+        request(
+            c,
+            GalleryAction::Restore {
+                id: "removed".into(),
+                index: usize::MAX,
+            },
+        )?;
+        assert_eq!(c.gallery.center, 209);
         Ok(())
     }
 
@@ -1304,6 +1392,7 @@ mod tests {
         drain(&mut c)?;
         assert_eq!(c.gallery.listing.len(), 1);
         static_refresh_and_late_readers(&mut c, &e)?;
+        restore_across_windows(&mut c, &e)?;
         c.gallery_back()?;
         present_actor(&mut c, Role::Home)?;
         assert!(!c.known_task(&task));

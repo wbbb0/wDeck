@@ -103,6 +103,7 @@ pub(super) fn thumbnail(e: &Entry, cache: &tempfile::TempDir, c: &Cancellation) 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Signal {
     Ready,
+    Partial,
     Changed,
     Overflow,
     Invalid,
@@ -215,6 +216,7 @@ fn listen(
     // themselves. Sibling activity must not trigger gallery scans.
     let identity = (root.identity()?, root.mount_id()?);
     let mut dir = root;
+    let mut coverage = Signal::Ready;
     let mut mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_MOVED_FROM | libc::IN_DELETE;
     loop {
         let descriptor = dir.descriptor_location();
@@ -222,9 +224,23 @@ fn listen(
         let flags =
             mask | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_ONLYDIR | libc::IN_MASK_ADD;
         if unsafe { libc::inotify_add_watch(raw, name.as_ptr(), flags) } < 0 {
-            return Err(io::Error::last_os_error());
+            if mask != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Traversal does not imply permission to watch. Keep the root
+            // and other successful marks, but never grant a lasting share.
+            coverage = Signal::Partial;
         }
-        let parent = wdeck_storage::fs::Dir::from_file(File::open(descriptor.join(".."))?)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let parent = File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(descriptor.join(".."))
+            .and_then(wdeck_storage::fs::Dir::from_file);
+        let Ok(parent) = parent else {
+            coverage = Signal::Partial;
+            break;
+        };
         if parent.identity()? == dir.identity()? && parent.mount_id()? == dir.mount_id()? {
             break;
         }
@@ -239,7 +255,7 @@ fn listen(
         return Ok(Some(Signal::Invalid));
     }
     drop(verified);
-    if !send(Signal::Ready) {
+    if !send(coverage) {
         return Ok(None);
     }
     let mut poll = [stop.as_raw_fd(), raw].map(|fd| libc::pollfd {
@@ -414,6 +430,43 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
         fs::write(root.join("inside"), [])?;
         event(&rx, 2, Signal::Changed)?;
+        Ok(())
+    }
+
+    #[test]
+    fn traverse_only_parent_keeps_child_events_without_full_coverage() -> Result<()> {
+        let (tmp, lib, root) = setup()?;
+        lib.open_root()?;
+        let pictures = root.parent().unwrap();
+        fs::set_permissions(pictures, fs::Permissions::from_mode(0o100))?;
+        if File::open(pictures).is_ok() {
+            // Run the permission check without the root process's DAC bypass.
+            fs::set_permissions(pictures, fs::Permissions::from_mode(0o700))?;
+            ensure!(
+                !crate::enabled("WD_GALLERY_NO_DAC"),
+                "requires ordinary directory permissions"
+            );
+            let status = std::process::Command::new("setpriv")
+                .env("WD_GALLERY_NO_DAC", "1")
+                .arg("--bounding-set=-dac_override,-dac_read_search")
+                .arg(std::env::current_exe()?)
+                .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+                .status()?;
+            ensure!(status.success());
+            return Ok(());
+        }
+        let (tx, rx) = bounded(12);
+        let registrar = Registrar::default();
+        let _watch = registrar.start(lib.clone(), 1, tx)?;
+        lib.open_root()?;
+        assert!(lib.scan(&Cancellation::default())?.is_empty());
+        let ready = rx.recv_timeout(Duration::from_secs(3))?;
+        fs::write(root.join("late"), [])?;
+        fs::set_permissions(pictures, fs::Permissions::from_mode(0o700))?;
+        assert!(matches!(ready, Report::Watch(1, Signal::Partial)));
+        event(&rx, 1, Signal::Changed)?;
+        fs::rename(&root, tmp.path().join("old"))?;
+        event(&rx, 1, Signal::Invalid)?;
         Ok(())
     }
 

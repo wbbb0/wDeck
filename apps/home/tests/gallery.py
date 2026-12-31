@@ -216,11 +216,25 @@ def exercise(link, task, art, out):
     refresh(30, serial=serial, items=shifted, snapshot=6)
     nav("a")
     serial = expect({"View": "id-3"}, 6)
-    refresh(31, serial=serial, items=shifted, snapshot=6)
+    refresh(31, serial=serial, items=shifted, cursor=9, snapshot=6)
+    # A hundred newer captures push the selected ID outside the first window.
+    send(link, {"SuspendPage": dict(revision=31)})
+    smoke["activate_client"](link, task, 6, active=False, visible=False)
+    smoke["activate_client"](link, task, 7, page=page(32, art, total=0, items=[], snapshot=7))
+    newer = [dict(shifted[0], id=f"new-{i}") for i in range(100)]
+    rows = newer + shifted
+    send(link, {"Page": page(33, art, items=rows[:96], total=len(rows), snapshot=8)})
+    nav("a")
+    serial = expect({"Restore": {"id": "id-10", "index": 9}}, 8)
+    fence()
+    refresh(34, serial=serial, items=rows[51:], total=len(rows), start=51, cursor=109, snapshot=8)
+    nav("a")
+    serial = expect({"View": "id-10"}, 8)
+    refresh(35, serial=serial, items=rows[51:], total=len(rows), start=51, snapshot=8)
     nav("b")
     assert read(link)["command"] == "Back"
-    send(link, {"ManagementBack": dict(revision=31)})
-    assert read(link)["command"] == {"ManagementReturn": dict(revision=31, target=None)}
+    send(link, {"ManagementBack": dict(revision=35)})
+    assert read(link)["command"] == {"ManagementReturn": dict(revision=35, target=None)}
     fence()
 
 

@@ -171,6 +171,28 @@ def frames(seconds):
         time.sleep(.008)
 
 
+def sidebar_edge(delta, unit):
+    # At mid-height the rail and its divider can exactly match a gap and
+    # card border in Switcher. The status bar crosses the uniform strip
+    # above the first card (6 units) and the HUD (8 units) on both hosts.
+    strip = delta.crop((0, 0, delta.width, max(1, round(4 * unit)))).getbbox()
+    return strip[0] if strip else delta.width
+
+
+def check_sidebar_frame(delta, unit, role):
+    edge = sidebar_edge(delta, unit)
+    grid = role == "switcher"
+    bottom = delta.height - round(55 * unit) if grid else delta.height
+    box = delta.crop((0, 0, edge - 2, bottom)).getbbox()
+    assert box and abs(edge - box[2] - 8 * unit) < 4, (role, edge, box)
+    width, height = (214, 216) if grid else (415, 32)
+    margin = box[1] if grid else delta.height - box[3]
+    assert abs(margin - 8 * unit) < 3, (role, edge, box)
+    assert abs(box[2] - box[0] - width * unit) < 3, (role, edge, box)
+    assert abs(box[3] - box[1] - height * unit) < 3, (role, edge, box)
+    return edge
+
+
 def motion(binary, tmp, role):
     # Give software X11 time to capture intermediate frames even under load.
     # Keep these checks separate from the normal-speed regression above.
@@ -244,20 +266,10 @@ def motion(binary, tmp, role):
         page = nested["quick_page"](12, 60, 70, 0, "rail.controls", "brightness")["Page"]
         activation = dict(generation=3, active=True, visible=True, task=role, sidebar=grid)
         send(link, {"Activation": activation}, page=page)
-        # Locate the actual rail on an unobstructed scanline, then the HUD
-        # on its left. Both must follow one timeline on both hosts.
+
         def trace(seconds):
-            points = []
-            for frame in frames(seconds):
-                delta = ImageChops.difference(blank, frame)
-                center = delta.crop((0, h//2, w, h//2 + 1)).getbbox()
-                edge = center[0] if center else w
-                box = delta.crop((0, 0, edge - 2, h - round(55 * u) if grid else h)).getbbox()
-                assert box and abs(edge - box[2] - 8 * u) < 4, (role, edge, box)
-                if grid:
-                    assert abs(box[1] - 8*u) < 3, (edge, box)
-                points.append(edge)
-            return points
+            return [check_sidebar_frame(ImageChops.difference(blank, frame), u, role)
+                    for frame in frames(seconds)]
 
         opened = trace(.8)
         assert abs(opened[-1] - w + 402 * u) < 3, opened
@@ -317,7 +329,7 @@ def feedback_motion(binary, tmp):
         gaps = []
         for frame in frames(1.6):
             delta = ImageChops.difference(blank, frame)
-            edge = delta.crop((0, 70, w, 71)).getbbox()[0]
+            edge = sidebar_edge(delta, u)
             side = (w - edge) / u
             if not returning and side < 355:
                 send(link, {"Transition": dict(closing, token=0, destination="")})
@@ -362,8 +374,7 @@ def landing_motion(binary, tmp, left=False):
         gaps = []
         for frame in frames(1.8):
             delta = ImageChops.difference(blank, frame)
-            center = delta.crop((0, h//2, w, h//2 + 1)).getbbox()
-            edge = center[0] if center else w
+            edge = sidebar_edge(delta, u)
             progress = (w - edge) / (402*u)
             if phase == 0 and .48 < progress < .9:
                 send(link, {"Transition": closing})

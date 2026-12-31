@@ -482,20 +482,30 @@ fn entering_and_reversing_notice_use_its_moving_bounds() {
 }
 
 #[test]
-fn sidebar_releases_only_inactive_close_targets_and_clears_both_edges_of_the_notice() {
+fn sidebar_releases_inactive_close_targets_and_clears_popups_from_all_corners() {
     // Include the default six-reading graph, the full graph and the
     // four-reading horizontal panel that just reaches the moving banner.
     for (width, height) in [
         (214., 216.),
+        (214., 282.),
         (214., 304.),
         (280., 120.),
+        (280., 54.),
         (550., 32.),
         (415., 32.),
     ] {
         for (right, bottom) in [(false, false), (true, false), (false, true), (true, true)] {
             for mask in [0, 0b010, 0b010_010, 0b001_100, 0b111_111] {
-                for (notice, volume) in [(false, false), (true, false), (false, true), (true, true)]
-                {
+                for (notice, volume, feedback) in [
+                    (false, false, false),
+                    (true, false, false),
+                    (false, true, false),
+                    (true, true, false),
+                    (false, false, true),
+                    (false, true, true),
+                    (true, false, true),
+                    (true, true, true),
+                ] {
                     let mut area = HudArea {
                         panel_width: width,
                         panel_height: height,
@@ -529,6 +539,14 @@ fn sidebar_releases_only_inactive_close_targets_and_clears_both_edges_of_the_not
                             height: 104.,
                         };
                     }
+                    if feedback {
+                        area.feedback = HudRect {
+                            x: 552.,
+                            y: 421.,
+                            width: 408.,
+                            height: 56.,
+                        };
+                    }
                     let start = place(area.clone());
                     let mut last = start.clone();
                     for step in (0..=402).chain((0..402).rev()) {
@@ -547,10 +565,15 @@ fn sidebar_releases_only_inactive_close_targets_and_clears_both_edges_of_the_not
                         }
                         let frame = place(area.clone());
                         assert!(frame.width > 0. && frame.height > 0.);
+                        if feedback && mask == 0 && bottom && height == 32. {
+                            assert!((frame.y + frame.height + GAP - area.height).abs() < 0.001);
+                        }
                         assert!(frame.x + frame.width + area.side + GAP <= area.width + 0.001);
                         assert!(frame.y + frame.height + area.footer + GAP <= area.height + 0.001);
                         assert!(
-                            !intersects(&frame, &area.volume) && !intersects(&frame, &area.landing)
+                            !intersects(&frame, &area.volume)
+                                && !intersects(&frame, &area.landing)
+                                && !intersects(&frame, &area.feedback)
                         );
                         assert!(
                             (frame.x - last.x).abs() < 3.

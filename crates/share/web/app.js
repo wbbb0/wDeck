@@ -55,7 +55,7 @@
           const data = await response.json().catch(() => ({}));
           if (!response.ok) {
             const error = new Error(data.error || (response.status === 429 ? "设备正忙，请稍后重试。" : "服务已停止或文件发生变化，请在掌机重新打开。"));
-            error.http = response.status; throw error;
+            error.http = response.status; error.op = payload.op; throw error;
           }
           return data;
         }
@@ -110,7 +110,15 @@
         if (!state.listing) { $("title").textContent = "暂时无法连接"; $("empty").hidden = false;
           $("empty").replaceChildren(el("h2", "", "请在掌机打开远程文件管理"), el("p", "", "然后使用本次显示的地址重新访问。")); }
       }
-    } finally { if (generation === state.loading) { $("items").setAttribute("aria-busy", "false"); $("refresh").disabled = false; } }
+    } finally {
+      if (generation === state.loading) {
+        state.listAbort = null;
+        $("items").setAttribute("aria-busy", "false"); $("refresh").disabled = false;
+      }
+    }
+  }
+  function refreshIfIdle(id) {
+    if (!state.closed && !state.listAbort && state.listing?.id === id) return load(id);
   }
   function openItem(item) {
     if (allowed(item, "open")) return load(item.id, { trail: [...state.trail, { id: item.id, name: item.name }] });
@@ -315,7 +323,7 @@
     else { name = await prompt(action === "mkdir" ? "新建文件夹" : "重新命名", "", action === "mkdir" ? "" : items[0].name); if (!name) return; }
     const result = await api({ op: "edit", request: uuid(), action, ids: items.map(item => item.id),
       ...(parent || action === "mkdir" ? { parent: parent || directory.id } : {}), ...(name ? { name } : {}) });
-    message(result.message || "已完成"); if (state.listing.id === directory.id) await load(directory.id);
+    message(result.message || "已完成"); await refreshIfIdle(directory.id);
   }
   // File handles and compact descriptors stay out of the DOM; only group summaries are rendered.
   function descriptor(file, path = file.name) { return { path, size: file.size, file }; }
@@ -323,8 +331,13 @@
     const name = entries[0].path.split("/")[0];
     return { name, directory: true, files: entries.map(entry => ({ ...entry, path: entry.path.slice(name.length + 1) })).filter(entry => entry.path) };
   }
-  async function picked(files, folder, bundle, listing = state.listing) {
-    if (!allowed(listing, "upload")) throw new Error("此目录不允许上传。");
+  // Keep the destination with its full path before yielding to a picker or a
+  // directory reader. Navigation can replace the current listing meanwhile.
+  function uploadTarget({ id, name, actions }) {
+    return { id, name, actions, trail: state.trail.slice() };
+  }
+  async function picked(files, folder, bundle, target) {
+    if (!allowed(target, "upload")) throw new Error("此目录不允许上传。");
     if (files.length > MAX_FILES) throw new Error(`一次最多处理 ${MAX_FILES.toLocaleString()} 项，请拆分目录。`);
     const entries = [];
     for (let index = 0; index < files.length; index++) {
@@ -338,25 +351,24 @@
       if (!name) return; groups = [{ name, directory: true, files: entries }];
     } else if (folder) groups = [stripOuter(entries)];
     else groups = entries.map(entry => ({ name: entry.path, directory: false, files: [entry] }));
-    enqueue(groups, listing);
+    enqueue(groups, target);
   }
   function trimQueue() {
     const retained = state.jobs.filter(job => !archived(job));
     state.jobs = [...retained, ...state.jobs.filter(archived).slice(0, Math.min(8, MAX_GROUPS - retained.length))];
   }
-  function enqueue(groups, listing) {
+  function enqueue(groups, { id, name, trail }) {
     const retained = state.jobs.filter(job => !archived(job));
     const files = list => list.reduce((n, group) => n + group.files.length, 0);
     if (retained.length + groups.length > MAX_GROUPS || files(retained) + files(groups) > MAX_FILES) {
       showQueue(true);
       throw new Error("队列已满，请移除不再需要的记录、等待上传完成或分批选择。");
     }
-    const trail = state.trail.at(-1)?.id === listing.id ? state.trail.slice() : [{ id: listing.id, name: listing.name }];
     const prepared = groups.map(group => {
       const size = group.files.reduce((n, entry) => n + entry.size, 0);
       if (!Number.isSafeInteger(size)) throw new Error("这组文件过大，请拆分后上传。");
       if (group.files.length >= 16384) message("此目录超过普通移动或回收的条目上限。导入时请选择复制，或先分目录处理。", true);
-      return { ...group, trail, bytes: size, parent: listing.id, parentName: listing.name, request: uuid(), group: null,
+      return { ...group, trail, bytes: size, parent: id, parentName: name, request: uuid(), group: null,
         manifestOffset: 0, state: "queued", received: 0, completed: 0, sent: new Map(), controller: null,
         note: "等待上传", cancelRequested: false };
     });
@@ -365,9 +377,9 @@
   }
   async function dropped(transfer, listing) {
     if (!allowed(listing, "upload")) throw new Error("此目录不允许上传。");
-    const items = Array.from(transfer.items || []), groups = []; let total = 0;
+    const target = uploadTarget(listing), items = Array.from(transfer.items || []), groups = []; let total = 0;
     const roots = items.map(item => item.webkitGetAsEntry?.()).filter(Boolean);
-    if (!roots.length) return picked(Array.from(transfer.files), false, false, listing);
+    if (!roots.length) return picked(Array.from(transfer.files), false, false, target);
     if (listing.area !== "inbox" && roots.some(root => root.isDirectory)) throw new Error("此区域只接收单个文件，请选择文件上传。");
     for (const root of roots) {
       const entries = [], pending = [{ entry: root, path: root.name, depth: 0 }];
@@ -387,7 +399,7 @@
       }
       groups.push(root.isDirectory ? stripOuter(entries) : { name: root.name, directory: false, files: entries });
     }
-    enqueue(groups, listing);
+    enqueue(groups, target);
   }
   function beginPayload(job) {
     return { op: "begin", request: job.request, parent: job.parent, name: job.name,
@@ -536,8 +548,12 @@
       }
     } catch (error) {
       if (!live()) return;
-      // A dropped finish/cancel reply or a rejected manifest can mask a
-      // committed result. Never infer the device state from a transport error.
+      // Manifest conflicts terminate the group. Do not let a second, lost
+      // response turn that explicit rejection back into a resumable upload.
+      if (error.op === "manifest" && error.http === 409) {
+        merge({ state: "failed", message: error.message }); return;
+      }
+      // A dropped finish/cancel reply can mask a committed result.
       phase = merge(await request("status"), error.message);
       if (live() && phase !== "publishing") throw error;
     }
@@ -549,7 +565,7 @@
       await processJob(job, controller, cancelNow);
     } catch (error) {
       if (!current(job, controller)) return;
-      if (!job.group && !job.cancelRequested && [400, 409, 507].includes(error.http)) {
+      if (error.op === "begin" && [400, 409, 507].includes(error.http)) {
         updateJob(job, { state: "failed", message: error.message }, controller);
       } else {
         job.state = "interrupted";
@@ -558,7 +574,7 @@
     } finally {
       if (job.controller === controller) {
         job.controller = null; job.sent.clear(); trimQueue(); renderQueue();
-        if (job.state === "done" && state.listing?.id === job.parent && !state.closed) await load(job.parent);
+        if (job.state === "done") await refreshIfIdle(job.parent);
       }
     }
   }
@@ -696,12 +712,19 @@
     if (state.localPage > 0) { state.localPage--; renderItems(); }
     else if (state.page > 0) { const page = state.page - 1; load(state.listing.id, { page, cursor: state.cursors[page] }); }
   });
-  for (const [id, folder] of [["file-input", false], ["folder-input", true]]) $(id).addEventListener("change", async event => {
-    const input = event.target, bundle = input.dataset.bundle === "true", files = Array.from(input.files), listing = state.listing;
-    delete input.dataset.bundle; input.value = "";
-    try { await picked(files, folder, bundle, listing); } catch (error) { message(error.message); }
-  });
-  $("file-input").addEventListener("cancel", () => { delete $("file-input").dataset.bundle; });
+  for (const [id, folder] of [["file-input", false], ["folder-input", true]]) {
+    const input = $(id);
+    let target;
+    const reset = () => { target = null; delete input.dataset.bundle; input.value = ""; };
+    input.addEventListener("click", () => { target = uploadTarget(state.listing); });
+    input.addEventListener("cancel", reset);
+    input.addEventListener("change", async () => {
+      const files = Array.from(input.files), bundle = input.dataset.bundle === "true";
+      const destination = target || uploadTarget(state.listing);
+      reset();
+      try { await picked(files, folder, bundle, destination); } catch (error) { message(error.message); }
+    });
+  }
   function validateReplacement(items) {
     if (!items.length || items.length > MAX_REPLACEMENTS) throw new Error("每次最多回传 64 个已有文件，请缩小选择范围后重试。");
     if (items.some(item => item.kind === "dir" || !allowed(item, "replace")) || new Set(items.map(item => item.id)).size !== items.length)
@@ -722,10 +745,11 @@
   }
   function chooseReplacement(items, parent) {
     validateReplacement(items);
-    state.replacement = { items, parent };
+    state.replacement = { items, target: uploadTarget({ id: parent, name: "存档 · 待恢复" }) };
     $("replacement-input").multiple = items.length > 1;
     $("replacement-input").click();
   }
+  $("replacement-input").addEventListener("cancel", () => { state.replacement = null; });
   $("replacement-input").addEventListener("change", event => {
     const files = Array.from(event.target.files), replacement = state.replacement;
     event.target.value = ""; state.replacement = null;
@@ -734,7 +758,7 @@
       const items = replacement.items;
       const entries = replacementEntries(files, items);
       enqueue([{ name: items.length === 1 ? items[0].name : "存档回传", directory: false, restore: true, files: entries }],
-        { id: replacement.parent, name: "存档 · 待恢复" });
+        replacement.target);
     } catch (error) { message(error.message); }
   });
   let dragging = 0;

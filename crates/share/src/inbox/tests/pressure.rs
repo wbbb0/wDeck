@@ -419,16 +419,43 @@ fn browser_uploads() {
         policy.clone(),
     ));
     let server = serve(Ipv4Addr::LOCALHOST, scope.clone()).unwrap();
-    let run = std::process::Command::new("node")
+    let mut browser = std::process::Command::new("node")
         .arg("web/browser.mjs")
         .env("WDECK_TEST_URL", server.url())
-        .status()
+        .spawn()
         .unwrap();
+    let mut partial = None;
+    while browser.try_wait().unwrap().is_none() {
+        if let Some(t) = inbox
+            .transfers()
+            .into_iter()
+            .find(|t| t.name == "partial.bin" && t.received > 0 && t.received < t.bytes)
+        {
+            eprintln!(
+                "Observed partial browser upload: {}/{} bytes",
+                t.received, t.bytes
+            );
+            partial = Some(t.group);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(browser.wait().unwrap().success());
+    let group = partial.expect("the server must receive part of the browser PUT");
+    wait_for(|| server.clients() == 0 && !scope.active());
+    assert!(server.running());
+    let status = post(&server, json!({"op":"status","group":group}));
+    assert_eq!(status["state"], "ready");
+    assert_eq!(status["completed"], 0);
+    assert_eq!(status["received"], 0);
+    assert_eq!(
+        post(&server, json!({"op":"cancel","group":group}))["state"],
+        "cancelled"
+    );
     server.close();
     wait_for(|| server.clients() == 0 && !scope.active());
     inbox.sweep();
     wait_for(|| policy.active.load(Ordering::SeqCst) == 0);
-    assert!(run.success());
     assert_eq!(
         fs::read(inbox.path().join("receipt.bin")).unwrap(),
         b"upload"

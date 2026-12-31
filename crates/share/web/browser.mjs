@@ -60,6 +60,30 @@ async function receipts() {
   await page.getByRole("button", {name: "移除记录"}).click();
   await page.locator("#items").getByText("receipt.bin").waitFor();
   assert.equal(puts, 1);
+  // A real manifest conflict is final even if the next query would fail.
+  let rejected = false, extraQueries = 0;
+  await page.route("**/api", async route => {
+    const {op} = route.request().postDataJSON();
+    if (op === "manifest") {
+      const response = await route.fetch();
+      assert.equal(response.status(), 409);
+      rejected = true;
+      return route.fulfill({response});
+    }
+    if (rejected && op === "status") { extraQueries++; return route.abort(); }
+    return route.continue();
+  });
+  await page.locator("#folder-input").evaluate(input => {
+    const data = new DataTransfer();
+    for (const name of ["file", "FILE"]) data.items.add(new File(["x"], name));
+    input.files = data.files;
+    for (const file of input.files) Object.defineProperty(file, "webkitRelativePath", {value: "folder/" + file.name});
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await page.getByText("失败 · 清单中的文件名或目录重复").waitFor();
+  assert.ok(rejected);
+  assert.equal(extraQueries, 0);
+  assert.equal(puts, 1);
   await page.close();
 }
 
@@ -71,7 +95,7 @@ async function pages() {
     if (data.op === "begin" && Number(data.name.slice(5)) <= 24) return route.abort();
     return route.continue();
   });
-  // Hold the 25th group on the wire through pagination and page closure.
+  // Freeze the 25th group only for deterministic pagination checks.
   await page.evaluate(() => {
     const send = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.send = function(body) {
@@ -122,9 +146,52 @@ async function pages() {
   await page.close();
 }
 
+async function closeDuringUpload() {
+  // No interception here. Slow a real PUT so the Rust test can observe the
+  // partial bytes independently of Chromium's progress events.
+  const page = await open({ viewport: {width: 1280, height: 800} });
+  const client = await page.context().newCDPSession(page);
+  await client.send("Network.enable");
+  await client.send("Network.emulateNetworkConditions", {
+    offline: false, latency: 0, uploadThroughput: 1024 * 1024, downloadThroughput: -1,
+  });
+  const begin = page.waitForResponse(response => response.request().method() === "POST" &&
+    response.request().postDataJSON().op === "begin");
+  await page.locator("#file-input").evaluate(input => {
+    const data = new DataTransfer();
+    data.items.add(new File([new Uint8Array(8 * 1024 * 1024)], "partial.bin"));
+    input.files = data.files; input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const {group} = await (await begin).json();
+  await page.waitForFunction(() => {
+    const progress = document.querySelector(".transfer.current progress");
+    return progress && progress.value >= 1024 * 1024 && progress.value < progress.max;
+  });
+  await page.close();
+  // Before closing the browser, verify the original slot is available again
+  // and still requires a body. An outstanding PUT would keep returning 429.
+  const post = op => fetch(new URL("api", url), {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({op, group, ...(op === "slot" ? {index: 0} : {})}),
+  });
+  let response = await post("slot");
+  for (let n = 0; response.status === 429 && n < 50; n++) {
+    await response.body.cancel();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    response = await post("slot");
+  }
+  assert.equal(response.status, 200);
+  assert.ok((await response.json()).ticket);
+  const status = await (await post("status")).json();
+  assert.equal(status.state, "ready");
+  assert.equal(status.completed, 0);
+  assert.equal(status.received, 0);
+}
+
 try {
   await receipts();
   await pages();
+  await closeDuringUpload();
   console.log("Browser upload receipts and queue controls passed");
 } catch (error) {
   console.error(String(error.stack).replaceAll(url.pathname, "/…/"));

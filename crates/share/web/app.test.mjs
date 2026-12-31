@@ -401,3 +401,107 @@ test("removing an interrupted record releases the file budget without a request"
   assert.equal(h.state.jobs.length, 0); assert.equal(task.files.length, 0);
   assert.equal(h.calls.length, 0);
 });
+
+test("a rejected manifest remains failed even when the next status query would be lost", async () => {
+  let queried = false;
+  const h = harness(async request => {
+    if (request.op === "status" && !queried) { queried = true; return { state: "listing" }; }
+    if (request.op === "manifest") return { http: 409, error: "清单中的文件名或目录重复" };
+    throw Error("status unavailable");
+  });
+  const task = record(1, "queued"); task.group = "g"; h.state.jobs = [task];
+  await h.runQueue();
+  assert.equal(task.state, "failed");
+  assert.equal(task.note, "清单中的文件名或目录重复");
+  assert.equal(task.files.length, 0);
+  assert.equal(command(cards(h)[0], "重试 / 查询"), undefined);
+  assert.deepEqual(h.calls.map(r => r.op), ["status", "manifest"]);
+});
+
+test("a definitive rejection on the original begin settles a lost registration even during cancellation", async () => {
+  let begins = 0;
+  const h = harness(async request => {
+    assert.equal(request.op, "begin");
+    if (!begins++) throw Error("reply lost");
+    return { http: 409, error: "不支持此格式" };
+  });
+  const task = record(1, "queued"); h.state.jobs = [task];
+  await h.runQueue(); assert.equal(task.state, "interrupted");
+  await h.cancelJob(task); await h.cancelJob(task);
+  assert.equal(task.state, "failed"); assert.equal(task.note, "不支持此格式");
+  assert.equal(task.files.length, 0); assert.equal(h.calls.length, 2);
+  assert.deepEqual(h.calls[0], h.calls[1]);
+  assert.equal(command(cards(h)[0], "查询结果"), undefined);
+});
+
+test("background completion never aborts an in-flight view-target navigation", async () => {
+  const view = deferred(), receipt = deferred();
+  let signal;
+  const h = harness(async (request, options) => {
+    if (request.op === "status") return receipt.promise;
+    if (request.id === "media") { signal = options.signal; return view.promise; }
+    return { id: request.id, area: "inbox", name: "导入区", actions: [], items: [] };
+  });
+  await h.load("inbox1");
+  const failed = record(1, "failed"), done = record(2, "queued");
+  failed.parent = "media"; done.group = "g"; h.state.jobs = [failed, done];
+  const running = h.runQueue();
+  command(cards(h)[1], "查看目标").click(); await tick();
+  receipt.resolve({ state: "done" }); await running;
+  assert.equal(signal.aborted, false);
+  view.resolve({ id: "media", name: "媒体", area: "media", actions: [], items: [] });
+  await tick();
+  assert.equal(h.state.listing.id, "media");
+  assert.deepEqual(h.calls.filter(r => r.op === "list").map(r => r.id), ["inbox1", "media"]);
+});
+
+test("the original breadcrumb survives asynchronous folder enumeration and save selection", async () => {
+  const trail = [{ id: "root", name: "文件" }, { id: "inbox", name: "导入区" }, { id: "nested", name: "目录" }];
+  const h = harness(async r => {
+    if (r.op === "begin") return { http: 409, error: "occupied" };
+    return { id: r.id, area: "inbox", name: r.id, actions: ["upload"], items: [] };
+  });
+  await h.load("nested", {trail: trail.slice()});
+  const batch = deferred();
+  let first = true;
+  const folder = { name: "tree", isDirectory: true, createReader: () => ({
+    readEntries: resolve => {
+      if (first) { first = false; batch.promise.then(resolve); } else resolve([]);
+    },
+  }) };
+  const pending = h.dropped({items: [{webkitGetAsEntry: () => folder}]}, h.state.listing);
+  await h.load("media", {trail: [trail[0], {id: "media", name: "媒体"}]});
+  batch.resolve([]); await pending; await tick();
+  command(cards(h)[0], "查看目标").click(); await tick();
+  assert.deepEqual(Array.from(h.state.trail, entry => entry.id), ["root", "inbox", "nested"]);
+  const items = [{ id: "slot", name: "one.sav", actions: ["replace"], kind:"file" }];
+  await h.load("game", {trail: [trail[0], {id:"saves", name:"存档"}, {id:"game", name:"游戏"}]});
+  h.chooseReplacement(items, "game");
+  await h.load("root", {trail:[trail[0]]});
+  const input = h.nodes.get("replacement-input");
+  input.files = [file(1).file]; input.listeners.get("change")({target:input}); await tick();
+  assert.deepEqual(Array.from(h.state.jobs.at(-1).trail, entry => entry.id), ["root", "saves", "game"]);
+});
+
+test("file and folder dialogs bind the upload target on open and clear it on cancel", async () => {
+  const h = harness(async r => r.op === "begin" ? { http: 409, error: "occupied" } :
+    { id: r.id, area: "inbox", name: r.id, actions: ["upload"], items: [] });
+  const open = id => h.load(id, {trail:[{id:"root", name:"文件"}, {id, name:id}]});
+  for (const [index, id] of [[0, "file-input"], [1, "folder-input"]]) {
+    await open("original");
+    h.nodes.get("directory-actions").children[index].click(); await tick();
+    await open("later");
+    const input = h.nodes.get(id);
+    const change = async () => {
+      input.files = [{ ...file(1).file, webkitRelativePath: "dir/file1" }];
+      await input.listeners.get("change")({target: input}); await tick();
+    };
+    await change();
+    assert.equal(h.state.jobs.at(-1).parent, "original");
+    assert.deepEqual(Array.from(h.state.jobs.at(-1).trail, entry => entry.id), ["root", "original"]);
+    h.nodes.get("directory-actions").children[index].click(); await tick();
+    input.listeners.get("cancel")();
+    await open("different"); await change();
+    assert.equal(h.state.jobs.at(-1).parent, "different");
+  }
+});

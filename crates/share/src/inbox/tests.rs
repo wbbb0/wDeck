@@ -142,6 +142,48 @@ fn complete_group_only_retry_and_lost_receipt() {
 }
 
 #[test]
+fn resume_slot_checks_renew_idle_time_but_passive_and_invalid_queries_do_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let inbox = setup(tmp.path(), Arc::default());
+    let group = begin(&inbox, "resume", 3, 3, true);
+    let files = ["one", "two", "three"].map(|name| json!({"path":name,"size":1}));
+    api(
+        &inbox,
+        json!({"op":"manifest","group":group,"offset":0,"files":files}),
+    )
+    .unwrap();
+    api(&inbox, json!({"op":"seal","group":group})).unwrap();
+    for index in 0..2 {
+        inbox
+            .upload(&slot(&inbox, &group, index), 1, &mut b"x".as_slice())
+            .unwrap();
+    }
+    let status = || api(&inbox, json!({"op":"status","group":group})).unwrap();
+    // A recovery scan can take longer than five minutes overall.
+    for index in 0..2 {
+        inbox.uploads.elapse(&group, Duration::from_secs(200));
+        inbox.sweep();
+        assert_eq!(status()["state"], "ready");
+        assert_eq!(
+            api(&inbox, json!({"op":"slot","group":group,"index":index})).unwrap()["done"],
+            true
+        );
+    }
+    inbox.uploads.elapse(&group, Duration::from_secs(200));
+    inbox.sweep();
+    assert_eq!(status()["completed"], 2);
+    let _ticket = slot(&inbox, &group, 2);
+    inbox.uploads.elapse(&group, Duration::from_secs(200));
+    inbox.sweep();
+    assert_eq!(status()["state"], "ready");
+    assert!(api(&inbox, json!({"op":"slot","group":group,"index":3})).is_err());
+    inbox.uploads.elapse(&group, Duration::from_secs(101));
+    inbox.sweep();
+    assert_eq!(status()["state"], "cancelled");
+    assert!(!inbox.path().join("resume").exists());
+}
+
+#[test]
 fn manifest_rejects_alias_prefix_escape_and_private_names() {
     let tmp = tempfile::tempdir().unwrap();
     let inbox = setup(tmp.path(), Arc::default());

@@ -58,7 +58,7 @@ impl SystemAction {
 
 pub enum Work {
     VerifyFile(u64, Box<crate::file_requests::Check>),
-    Memory(crate::resources::Sample),
+    Memory(crate::memory::Mailbox),
     Startup(Option<bool>),
     QuickToggle {
         ticket: u64,
@@ -161,7 +161,7 @@ pub enum Update {
     VerifiedFile(u64, Option<PickedPath>),
     VerifiedLocal(u64, Option<PickedPath>),
     AudioReset(String),
-    Memory(crate::resources::Reading),
+    Memory(crate::memory::Reading),
     Startup(crate::startup::Readback),
     Listed {
         role: Role,
@@ -444,7 +444,10 @@ impl Workers {
         thread::spawn(move || {
             for job in jobs {
                 let ev = match job {
-                    Work::Memory(sample) => Update::Memory(sample.read()),
+                    Work::Memory(slot) => match slot.read() {
+                        Some(reading) => Update::Memory(reading),
+                        None => continue,
+                    },
                     Work::VerifyFile(request, check) => {
                         Update::VerifiedFile(request, check.verify())
                     }
@@ -526,6 +529,9 @@ impl Workers {
     }
     pub fn finish_audio_reset(&self) {
         self.devices.finish_audio_reset();
+    }
+    pub(super) fn library_full(&self) -> bool {
+        self.library.is_full()
     }
     pub fn queue(&self, w: Work) -> bool {
         let tx = match &w {

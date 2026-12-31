@@ -236,6 +236,86 @@ def start():
 def stop():
     p.terminate();p.wait(timeout=10)
     assert p.returncode==0,p.returncode
+
+
+def memory():
+    """Drive real frame handoffs and verify the resulting 1280x720 Xvfb pixels."""
+    global p
+    p = start()
+    wait("主页", 12)
+    records = out / "smoke.log"
+
+    def times(offset, event):
+        prefix = f"timing {event} "
+        with records.open("rb") as stream:
+            stream.seek(offset)
+            lines = stream.read().decode(errors="replace").splitlines()
+        return [int(line[len(prefix):]) for line in lines
+                if line.startswith(prefix) and line[len(prefix):].isdigit()]
+
+    def grid(name, shortcut, *, files=True, rounds=1):
+        offset = records.stat().st_size
+        client = switch("后台", shortcut)
+        # A fresh commit, including a return from the sidebar on the same XID.
+        committed = times(offset, "session active")[-1]
+        assert times(offset, "session frame-ready")[-1] <= committed
+        for i in range(rounds):
+            deadline = time.monotonic() + (2 if not i else 4)
+            while time.monotonic() < deadline:
+                sent = times(offset, "session memory-published")
+                if len(sent) > i:
+                    frames = times(offset, "switcher render")
+                    if any(frame >= sent[i] for frame in frames):
+                        break
+                time.sleep(.025)
+            else:
+                raise AssertionError((name, i, "missing sample or switcher render", sent))
+            queued = times(offset, "session memory-queued")
+            assert committed <= queued[i] <= sent[i]
+            if i:
+                assert 1_900_000 <= queued[i] - queued[i-1] < 3_500_000, queued
+            else:
+                assert queued[0] - committed < 350_000, "first sample waited for polling"
+                time.sleep(.4)  # opening motion
+            frame = ImageGrab.grab().convert("RGB")
+            frame.save(out / f"{name}-{i}.png")
+            assert frame.size == (1280, 720)
+            footer = frame.crop((730, 660, 1275, 710))
+            # Blue application legend plus the meter track. The Files label
+            # occupies only the lower right of the first card, inside the ring.
+            assert sum(b > 220 and g > 155 and r < 150 for r,g,b in footer.getdata()) > 15, name
+            assert sum(footer.crop((0, 38, 545, 45)).convert("L").histogram()[42:]) > 500, name
+            label = frame.crop((270, 297, 414, 315)).convert("L")
+            assert (sum(label.histogram()[85:]) > 45) == files, name
+            render = next(t for t in frames if t >= sent[i])
+            print(name, i, "commit/queue/publish/render (us)", committed, queued[i], sent[i], render)
+        return client
+
+    def idle():
+        offset = records.stat().st_size
+        time.sleep(2.6)
+        assert not times(offset, "session memory-queued")
+        assert not times(offset, "session memory-published")
+
+    host = grid("empty", "alt+Tab", files=False)
+    switch("主页", "Escape")
+    key("e", "e")
+    system_tile("layouts", "files")
+    files = switch("文件管理", "Return")
+    assert grid("files", "alt+Tab", rounds=3) == host
+    assert switch("后台", "ctrl+alt+q") == host
+    idle()
+    assert grid("uncovered", "Escape") == host
+    assert switch("文件管理", "Escape") == files
+    idle()
+    for _ in range(3):
+        assert switch("后台", "alt+Tab") == host
+        assert switch("文件管理", "Escape") == files
+    assert grid("reopened", "alt+Tab") == host
+    stop()
+    print("Committed Switcher memory, two refreshes, sidebar, hide and rapid reopen passed")
+
+
 def motion():
     global p
     p=start()
@@ -629,6 +709,8 @@ with tempfile.TemporaryDirectory(prefix="wd-home-") as d, (out/"smoke.log").open
             update_center()
         elif "--preferences-only" in sys.argv:
             preferences()
+        elif "--memory-only" in sys.argv:
+            memory()
         elif "--motion-only" in sys.argv:
             motion()
         else:

@@ -26,6 +26,7 @@ mod library;
 mod library_transfer;
 mod local_sources;
 mod management;
+mod memory;
 mod motion;
 mod network;
 mod notices;
@@ -202,6 +203,7 @@ impl Services {
 }
 #[derive(Default)]
 struct Monitoring {
+    memory: memory::Sampling,
     hud_sampling: hud_sample::Sampling,
     playtime: playtime::Clock,
     seat: scene::SeatEvidence,
@@ -817,7 +819,6 @@ impl Core {
         self.switch_tick()?;
         self.power_tick()?;
         self.keyboard_tick()?;
-        self.sample_memory(false);
         self.refresh_focus_guard()?;
         self.check_frame_timeout()?;
         self.checkpoint(false)?;
@@ -997,6 +998,7 @@ impl Core {
             let motion = self.monitor.motion.timer.as_ref().unwrap_or(&never);
             let keyboard = self.control.keyboard.events();
             let keyboard_exit = self.control.keyboard.exit.as_ref().unwrap_or(&never);
+            let mut memory_tick = None;
             crossbeam_channel::select! {
                 recv(self.share.events)->call=>(call?)(self),
                 recv(self.overlays.capture.events)->event=>self.capture_report(event.ok())?,
@@ -1006,7 +1008,10 @@ impl Core {
                 recv(keyboard_exit)->_=>self.finish_keyboard_exit()?,
                 recv(motion)->_=>self.finish_motion()?,
                 recv(preview)->_=>self.capture_stable_preview(),
-                recv(ticker)->_=>self.tick()?,
+                recv(ticker)->_=>{
+                    self.tick()?;
+                    memory_tick = Some(Instant::now());
+                },
                 recv(pause_due)->_=>self.pause_due(),
                 recv(self.pause.events())->event=>self.pause_reply(event?)?,
                 recv(launched)->_=>{
@@ -1087,6 +1092,7 @@ impl Core {
             self.revoke_stale_switch()?;
             self.revoke_stale_power()?;
             self.retire_stale_hud();
+            self.sync_memory(memory_tick);
             self.track_playtime();
         }
         Ok(())

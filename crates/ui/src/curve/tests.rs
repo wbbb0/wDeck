@@ -276,6 +276,88 @@ fn compact_plot_tap_and_returning_drag_end_at_the_same_original_point() {
 }
 
 #[test]
+fn held_point_keeps_axes_and_feedback_but_reprojects_neighbours_and_band() {
+    let mut pg = page(0, 1);
+    let Control::Curve(c) = &mut pg.fields[2].control else {
+        unreachable!()
+    };
+    c.linked = true;
+    c.x.unit = "°C".into();
+    let mut p = Panel::new(pg);
+    let mut editor = p.editor.take().unwrap();
+    let mut m = Metrics::new(&p.page, 960., false, true);
+    m.measure_primary(&p.page, 366.);
+    let mut view = editor.render(&p.page, m, Default::default());
+    let (x_ticks, y_ticks) = (view.x_ticks.clone(), view.y_ticks.clone());
+    let first = view.points.row_data(0).unwrap();
+    let mut out = Vec::new();
+    editor.touch(&mut p, 1, "down:shape", first.x, first.y, &mut out);
+    editor.state.marker = Some((62, 30));
+    editor.state.text = "试听".into();
+    editor.feedback(&p.page, &mut view);
+    let marker = view.marker.clone();
+    let now = Instant::now();
+    for (i, dx) in [85., 90., 90., 0.].into_iter().enumerate() {
+        editor.touch(
+            &mut p,
+            1,
+            "move:shape",
+            first.x + dx,
+            first.y - dx,
+            &mut out,
+        );
+        editor.update(
+            &p.page,
+            now + Duration::from_millis(i as u64 * 50),
+            &mut out,
+        );
+        assert!(editor.drag_point(&p.page, 0, &mut view));
+        assert_eq!(view.x_ticks, x_ticks);
+        assert_eq!(view.y_ticks, y_ticks);
+        assert_eq!(view.marker, marker);
+        assert_eq!(view.status, "试听");
+        let mut reference = Editor::default();
+        assert!(reference.begin(&p.page, 0, None, None));
+        reference.gesture.as_mut().unwrap().value = editor.value(0).unwrap();
+        let expected = reference.render(&p.page, m, Default::default());
+        assert_eq!(
+            (view.path.as_str(), view.floor.as_str()),
+            (expected.path.as_str(), expected.floor.as_str())
+        );
+        assert!(view.points.iter().eq(expected.points.iter()));
+        assert!(view.values.iter().eq(expected.values.iter()));
+        assert_eq!(view.band, expected.band);
+    }
+    editor.touch(&mut p, 1, "up:shape", first.x, first.y, &mut out);
+    assert!(matches!(
+        out.as_slice(),
+        [
+            Command::Preview {
+                phase: PreviewPhase::Update,
+                ..
+            },
+            Command::Preview {
+                phase: PreviewPhase::Update,
+                ..
+            },
+            Command::Preview {
+                phase: PreviewPhase::End,
+                ..
+            },
+        ]
+    ));
+    let Control::Curve(c) = &mut p.page.fields[0].control else {
+        unreachable!()
+    };
+    c.x.max = 200;
+    let m = Metrics::new(&p.page, 380., false, true);
+    let fresh = editor.render(&p.page, m, Default::default());
+    assert!(!editor.drag_point(&p.page, 0, &mut view));
+    assert_ne!(fresh.right, view.right);
+    assert_eq!(fresh.x_ticks.iter().last().unwrap(), "200°C");
+}
+
+#[test]
 fn linked_drag_replays_from_the_grant_and_publishes_only_the_selected_target() {
     let mut pg = page(0, 1);
     let Control::Curve(c) = &mut pg.fields[2].control else {

@@ -324,7 +324,26 @@ pub struct Request {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Reply {
     pub ticket: u64,
-    pub state: Option<State>,
+    pub state: Result<State, Failure>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Failure {
+    Unavailable,
+    Unsupported,
+    Incompatible,
+}
+
+impl From<io::Error> for Failure {
+    fn from(_: io::Error) -> Self {
+        Self::Unavailable
+    }
+}
+
+impl From<serde_json::Error> for Failure {
+    fn from(_: serde_json::Error) -> Self {
+        Self::Unavailable
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -380,7 +399,7 @@ fn round_trip<'a>(
     Ok(&bytes[..n])
 }
 
-fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<State> {
+fn exchange(stream: &mut UnixStream, request: Request) -> Result<State, Failure> {
     let hello = request.action == Action::Hello;
     let mut body = serde_json::to_value(request.action)?;
     body["v"] = 1.into();
@@ -397,18 +416,32 @@ fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<State> {
     let mut bytes = round_trip(stream, &body, deadline, &mut buffer)?;
     // Original v1 keeps the connection in the handshake state when it
     // rejects an unknown hello field. Never retry commands or lost replies.
-    let legacy = hello
-        && serde_json::from_slice::<serde_json::Value>(bytes)?
-            == serde_json::json!({"ok":false,"error":"invalid"});
-    if legacy {
-        bytes = round_trip(
-            stream,
-            &serde_json::json!({"op":"hello","v":1}),
-            deadline,
-            &mut buffer,
-        )?;
+    let mut legacy = false;
+    if hello {
+        let mut response = serde_json::from_slice::<serde_json::Value>(bytes)?;
+        if response == serde_json::json!({"ok":false,"error":"invalid"}) {
+            legacy = true;
+            bytes = round_trip(
+                stream,
+                &serde_json::json!({"op":"hello","v":1}),
+                deadline,
+                &mut buffer,
+            )?;
+            response = serde_json::from_slice(bytes)?;
+        }
+        // Only an explicit refusal is conclusive. A malformed or incomplete
+        // reply might just be a transient transport failure.
+        if response == serde_json::json!({"ok":false,"error":"unsupported"}) {
+            return Err(Failure::Unsupported);
+        }
+        if response == serde_json::json!({"ok":false,"error":"version"}) {
+            return Err(Failure::Incompatible);
+        }
     }
     let state: State = serde_json::from_slice(bytes)?;
+    if hello && state.ok && state.v != 1 {
+        return Err(Failure::Incompatible);
+    }
     let s = &state.status;
     if !state.ok
         || state.v != 1
@@ -427,7 +460,7 @@ fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<State> {
                 || state.caps.is_some()
         }
     {
-        return Err(io::ErrorKind::InvalidData.into());
+        return Err(Failure::Unavailable);
     }
     Ok(state)
 }
@@ -479,22 +512,21 @@ pub(crate) fn handle(
     enabled: bool,
     events: &Sender<crate::Event>,
 ) -> Reply {
-    let state = if request.action == Action::Hello {
+    let state = (|| {
+        if request.action != Action::Hello {
+            let current = socket.as_mut().ok_or(Failure::Unavailable)?;
+            return exchange(&mut current.socket, request);
+        }
         *socket = None;
-        enabled
-            .then(|| lease_socket("fan").ok())
-            .flatten()
-            .and_then(|mut stream| {
-                let state = exchange(&mut stream, request).ok()?;
-                *socket = Some(Lease::watch(stream, state.lease, events.clone()).ok()?);
-                Some(state)
-            })
-    } else {
-        socket
-            .as_mut()
-            .and_then(|s| exchange(&mut s.socket, request).ok())
-    };
-    if state.is_none() {
+        if !enabled {
+            return Err(Failure::Unsupported);
+        }
+        let mut stream = lease_socket("fan")?;
+        let state = exchange(&mut stream, request)?;
+        *socket = Some(Lease::watch(stream, state.lease, events.clone())?);
+        Ok(state)
+    })();
+    if state.is_err() {
         *socket = None;
     }
     Reply {

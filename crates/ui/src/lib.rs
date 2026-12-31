@@ -2070,8 +2070,7 @@ impl Runtime {
             Action::Nav(Nav::A | Nav::B | Nav::X) => c.last_y = None,
             _ => {}
         }
-        let tuning_move = matches!(&event, Action::Gesture(op, ..)
-            if op.starts_with("tune:move:") || op == "tune:flush");
+        let held = c.held_tune(&event);
         if let Some(ev) = c.filter(event, y_press) {
             if c.picker.is_some()
                 && !matches!(
@@ -2083,7 +2082,7 @@ impl Runtime {
             } else {
                 self.app.handle(c, ev);
             }
-        } else if tuning_move && c.repaint_held_tick() {
+        } else if held.is_some_and(|value| c.repaint_held(value)) {
             return;
         }
         let redraw = c.active

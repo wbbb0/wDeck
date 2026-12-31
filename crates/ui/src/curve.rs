@@ -10,7 +10,7 @@ use wdeck_protocol::{
 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Value {
+pub(super) enum Value {
     Point(usize, i32, i32),
     Tick(i32),
 }
@@ -612,26 +612,46 @@ impl Context {
             }
         }
     }
-    // A pointer move changes just the numeric row and, for hysteresis,
-    // the width of the band. Focus and the footer change on down/up.
-    pub(crate) fn repaint_held_tick(&self) -> bool {
+    pub(super) fn held_tune(&self, event: &Action) -> Option<Value> {
+        if !matches!(event, Action::Gesture(op, ..)
+            if op.starts_with("tune:move:") || op == "tune:flush")
+        {
+            return None;
+        }
+        let gesture = self.panel()?.editor.as_ref()?.gesture.as_ref()?;
+        gesture.pointer.as_ref().map(|_| gesture.value)
+    }
+    // Keep preview scheduling in tune_input, including the final timer flush.
+    // Only a changed projection needs painting. Down/up/cancel still own focus.
+    pub(super) fn repaint_held(&mut self, previous: Value) -> bool {
         use slint::Model;
-        let Some(panel) = self.panel() else {
+        let Some(panel) = self.remote.as_mut() else {
             return false;
         };
-        let Some(editor) = &panel.editor else {
+        let Some(editor) = &mut panel.editor else {
             return false;
         };
         let Some(Gesture {
             index,
             pointer: Some(token),
-            value: Value::Tick(tick),
+            value,
             ..
         }) = &editor.gesture
         else {
             return false;
         };
+        // Linked neighbours are projected from the grant, never the last move.
+        if *value == previous {
+            return true;
+        }
         let mut view = self.w.get_data();
+        let Value::Tick(tick) = value else {
+            if !view.tunable || !editor.drag_point(&panel.page, *index, &mut view.curve) {
+                return false;
+            }
+            self.w.set_data(view);
+            return true;
+        };
         let Some(i) = index.checked_sub(view.offset as usize) else {
             return false;
         };

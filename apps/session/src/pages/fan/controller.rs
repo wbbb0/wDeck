@@ -1,5 +1,5 @@
 use super::*;
-use perf::fan::{now_ms, Action, Boost, Reason, Reply, Request, Status};
+use perf::fan::{now_ms, Action, Boost, Failure, Reason, Reply, Request, Status};
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -186,13 +186,22 @@ struct Audition {
     renew: u64,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum Compatibility {
+    #[default]
+    Ready,
+    Unreadable,
+    Rejected,
+}
+
 #[derive(Default)]
 pub(crate) struct Controller {
     enabled: bool,
     pocket: bool,
     pub(super) caps: Option<Box<Capabilities>>,
     saved: Saved,
-    pub(super) incompatible: bool,
+    compatibility: Compatibility,
+    failure: Option<Failure>,
     lease: u64,
     status: Option<Status>,
     ticket: u64,
@@ -215,10 +224,14 @@ impl Controller {
                 .glyph("power")
                 .unavailable_if(
                     !self.connected(),
-                    if self.hello || self.waiting.is_some() {
+                    if self.hello || self.waiting.is_some() || self.retry.is_some() {
                         "正在连接电源助手"
                     } else {
-                        "请更新电源助手"
+                        match self.failure {
+                            Some(Failure::Unsupported) => "当前设备不支持风扇控制",
+                            Some(Failure::Incompatible) => "请更新电源助手",
+                            _ => "电源助手暂时不可用",
+                        }
                     },
                 )
         })
@@ -234,13 +247,25 @@ impl Controller {
         let caps = self.caps.as_ref()?;
         Some(self.saved.resolve(caps).unwrap_or(caps.defaults))
     }
+    pub(super) fn incompatible(&self) -> bool {
+        self.compatibility != Compatibility::Ready
+    }
+    // A fallback is the helper's default revision, never a confirmation
+    // of the policy retained on disk for a different capability set.
+    fn effective_revision(&self) -> u64 {
+        if self.incompatible() {
+            0
+        } else {
+            self.saved.revision
+        }
+    }
     pub(super) fn save(
         &mut self,
         db: &rusqlite::Connection,
         p: Profile,
         curve: Option<Curve>,
     ) -> Result<u64> {
-        ensure!(self.connected() && !self.incompatible);
+        ensure!(self.connected() && !self.incompatible());
         self.saved
             .commit(db, p, curve, self.caps.as_ref().context("控制器未连接")?)?;
         // Apply revokes the audition and installs the new curve in a single
@@ -251,13 +276,15 @@ impl Controller {
         Ok(self.saved.revision)
     }
     pub(super) fn saved_current(&self, editor: &Editor) -> bool {
-        !self.incompatible
+        !self.incompatible()
             && editor.saved == Some((editor.profile, self.saved.revision))
             && !editor.dirty(self, editor.profile)
     }
     fn applied(&self) -> bool {
         self.status.is_some_and(|s| {
-            s.profile.is_some() && s.applied == Some(self.saved.revision) && s.accepted == s.applied
+            s.profile.is_some()
+                && s.applied == Some(self.effective_revision())
+                && s.accepted == s.applied
         })
     }
     pub(super) fn saving(&self) -> bool {
@@ -275,7 +302,7 @@ impl Controller {
         self.connected()
             && !self.saving()
             && self.status.is_some_and(|s| {
-                s.accepted == Some(self.saved.revision)
+                s.accepted == Some(self.effective_revision())
                     && !matches!(
                         s.reason,
                         Reason::Sleep | Reason::Sensor | Reason::Fault | Reason::Power
@@ -323,6 +350,7 @@ impl Controller {
         if self.waiting.is_some() {
             return None;
         }
+        let rev = self.effective_revision();
         let action = if std::mem::take(&mut self.hello) || self.retry.is_some_and(|due| now >= due)
         {
             self.retry = None;
@@ -333,7 +361,7 @@ impl Controller {
             Action::Cancel
         } else if std::mem::take(&mut self.apply) {
             Action::Apply {
-                rev: self.saved.revision,
+                rev,
                 profiles: self.baseline()?,
             }
         } else if let Some(a) = self
@@ -354,7 +382,7 @@ impl Controller {
                 self.last_preview = Some(at_ms);
                 Action::Preview {
                     epoch,
-                    rev: self.saved.revision,
+                    rev,
                     profile: a.profile,
                     curve: a.curve,
                     step: a.step,
@@ -383,6 +411,7 @@ impl Controller {
             self.attempts = 0;
         }
         self.lease = 0;
+        self.failure = None;
         self.status = None;
         self.audition = None;
         self.last_preview = None;
@@ -402,27 +431,34 @@ impl Controller {
         let Some(request) = self.waiting.take_if(|r| r.ticket == reply.ticket) else {
             return false;
         };
-        let Some(mut state) = reply.state else {
-            self.disconnect(request.action != Action::Hello || self.caps.is_some());
-            return true;
+        let mut state = match reply.state {
+            Ok(state) => state,
+            Err(reason) => {
+                self.disconnect(reason == Failure::Unavailable);
+                self.failure = Some(reason);
+                return true;
+            }
         };
         if let Some(caps) = state.caps.take() {
             if self.pocket != caps.fixed.is_some() {
                 self.disconnect(false);
+                self.failure = Some(Failure::Incompatible);
                 return true;
             }
+            self.failure = None;
             self.lease = state.lease;
             self.established = now_ms().unwrap_or_default();
-            if self.saved.resolve(&caps).is_none() {
-                // Keep the original record untouched, including unknown versions
-                // and revisions the v1 helper cannot represent.
-                self.incompatible = true;
-                self.saved = Saved::default();
+            if self.compatibility != Compatibility::Unreadable {
+                self.compatibility = if self.saved.resolve(&caps).is_some() {
+                    Compatibility::Ready
+                } else {
+                    Compatibility::Rejected
+                };
             }
             self.caps = Some(caps);
             self.apply = true;
         } else if state.lease != self.lease
-            || !self.apply && state.status.accepted != Some(self.saved.revision)
+            || !self.apply && state.status.accepted != Some(self.effective_revision())
         {
             self.disconnect(true);
             return true;
@@ -543,7 +579,7 @@ impl Core {
         fan.pocket = pocket;
         match Saved::read(&self.db, pocket) {
             Ok(saved) => fan.saved = saved,
-            Err(_) => fan.incompatible = true,
+            Err(_) => fan.compatibility = Compatibility::Unreadable,
         }
         self.retry_fan();
     }
@@ -643,6 +679,7 @@ impl Core {
         let previous = reply
             .state
             .as_ref()
+            .ok()
             .filter(|s| s.caps.is_some())
             .and_then(|_| fan.baseline());
         let old = (
@@ -670,7 +707,7 @@ impl Core {
         if transition {
             if let Some(editor) = self.pages.fan.as_mut() {
                 editor.dialog = None;
-                if fan.incompatible {
+                if fan.incompatible() {
                     editor.saved = None;
                 }
                 // A renewed lease can advertise different defaults and bounds.

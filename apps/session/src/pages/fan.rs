@@ -183,7 +183,7 @@ impl Editor {
         labels.extend((20..=100).step_by(5).map(|x| format!("{x}°C")));
         let response = ["缓慢", "标准", "快速"];
         let saving = fan.saving();
-        let ready = fan.connected() && !saving && !fan.incompatible;
+        let ready = fan.connected() && !saving && !fan.incompatible();
         let mut page = Page::new("fan.curve", "风扇曲线").fields([
             Field::new("curve", "风扇输出").curve(model(c, caps, p)),
             Field::new("preview_input", "模拟温度")
@@ -269,7 +269,7 @@ impl Editor {
                     "控制器已断开"
                 },
             ));
-        } else if fan.incompatible {
+        } else if fan.incompatible() {
             page.note = "配置不兼容，已使用安全默认值".into();
         } else if !caps.hot {
             page.note = "当前助手使用旧版高温保护，更新后可调节 95°C 末点".into();

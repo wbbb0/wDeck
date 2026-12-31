@@ -6,7 +6,7 @@ use std::{
 };
 use x11rb::{
     atom_manager,
-    connection::Connection,
+    connection::{Connection, EventAndSeqNumber, SequenceNumber},
     errors::ReplyError,
     protocol::{
         res,
@@ -97,7 +97,7 @@ pub(crate) struct Display {
     res_pid: bool,
     selected: BTreeMap<Window, u64>,
     next_lifetime: u64,
-    deferred: VecDeque<XEvent>,
+    deferred: VecDeque<EventAndSeqNumber>,
     windows: Option<Vec<WindowInfo>>,
     resend_windows: bool,
     leases: BTreeMap<(Window, Atom), Lease>,
@@ -302,10 +302,20 @@ impl Display {
         self.resend_windows = true;
     }
 
-    pub(super) fn next_event(&mut self) -> Result<Option<XEvent>, String> {
+    pub(super) fn inventory_fence(&self) -> Result<SequenceNumber, String> {
+        let cookie = self.connection.get_input_focus().map_err(xerror)?;
+        let sequence = cookie.sequence_number();
+        cookie.reply().map_err(xerror)?;
+        Ok(sequence)
+    }
+
+    pub(super) fn next_event(&mut self) -> Result<Option<EventAndSeqNumber>, String> {
         match self.deferred.pop_front() {
             Some(event) => Ok(Some(event)),
-            None => self.connection.poll_for_event().map_err(xerror),
+            None => self
+                .connection
+                .poll_for_event_with_sequence()
+                .map_err(xerror),
         }
     }
 
@@ -731,11 +741,15 @@ impl Display {
     // invoke normal event handlers or drain an unbounded backlog under grab.
     fn check_lifetime(&mut self, window: Window) -> Result<(), String> {
         while self.deferred.len() < crate::actor::X11_EVENT_BATCH {
-            let Some(event) = self.connection.poll_for_event().map_err(xerror)? else {
+            let Some(event) = self
+                .connection
+                .poll_for_event_with_sequence()
+                .map_err(xerror)?
+            else {
                 return if self
                     .deferred
                     .iter()
-                    .any(|event| Self::retirement(event) == Some(window))
+                    .any(|(event, _)| Self::retirement(event) == Some(window))
                 {
                     Err("window was retired before close".into())
                 } else {

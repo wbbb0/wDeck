@@ -1340,6 +1340,11 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
 #[test]
 #[ignore = "requires a local Xvfb executable; launches a private display"]
 fn gamescope_focus_confirmation_during_window_inventory_bursts() {
+    focus_bursts(wdeck_platform::FocusControl::Shared, 24);
+    focus_bursts(wdeck_platform::FocusControl::SessionOwner, 80);
+}
+
+fn focus_bursts(control: wdeck_platform::FocusControl, batch: usize) {
     let server = Server::start();
     let (connection, root) = server.connect();
     let first = window(&connection, root, b"first", true);
@@ -1354,7 +1359,11 @@ fn gamescope_focus_confirmation_during_window_inventory_bursts() {
     set(&connection, root, b"GAMESCOPE_FOCUSED_WINDOW", &[first]);
     set(&connection, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[10]);
     focus(&connection, first);
-    let platform = spawn(Some(server.display.clone())).unwrap();
+    let platform = wdeck_platform::spawn_with_focus(Some(server.display.clone()), control).unwrap();
+    let expected_count = match control {
+        wdeck_platform::FocusControl::Shared => 1,
+        wdeck_platform::FocusControl::SessionOwner => visible.len(),
+    };
     wait_event(
         &platform,
         |event| matches!(event, Event::Windows(windows) if windows.len() == visible.len()),
@@ -1378,7 +1387,7 @@ fn gamescope_focus_confirmation_during_window_inventory_bursts() {
         } else {
             (first, 10)
         };
-        for _ in 0..24 {
+        for _ in 0..batch {
             write(inventory, &visible);
         }
         connection.flush().unwrap();
@@ -1411,7 +1420,7 @@ fn gamescope_focus_confirmation_during_window_inventory_bursts() {
         }
         write(active, &[target]);
         write(graphics, &[app_id]);
-        for _ in 0..24 {
+        for _ in 0..batch {
             write(inventory, &visible);
         }
         focus(&connection, target);
@@ -1429,15 +1438,18 @@ fn gamescope_focus_confirmation_during_window_inventory_bursts() {
             .unwrap();
         wait_event(&platform, |event| {
             matches!(event, Event::FocusVerified { generation: confirmed, windows }
-                if *confirmed == generation && windows.len() == 1 && windows[0].window == target)
+                if *confirmed == generation && windows.len() == expected_count && windows[0].window == target)
         });
         verified_timings.push(start.elapsed());
     }
     timings.sort_unstable();
     verified_timings.sort_unstable();
     eprintln!(
-        "100 focus exchanges with 48 inventory updates each: p50={:?} p95={:?} p99={:?}",
-        timings[49], timings[94], timings[98]
+        "100 focus exchanges with {} inventory updates each: p50={:?} p95={:?} p99={:?}",
+        batch * 2,
+        timings[49],
+        timings[94],
+        timings[98]
     );
     eprintln!(
         "100 exchanges including final verification: p50={:?} p95={:?} p99={:?}",

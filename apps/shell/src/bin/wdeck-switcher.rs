@@ -476,6 +476,11 @@ impl wdeck_ui::Application for Switcher {
                 self.sidebar.close(c);
             }
             if *active && (previous == Presentation::Sidebar || next == Presentation::Sidebar) {
+                // Keep the covered grid still. Returning to it starts a fresh sample.
+                if next == Presentation::Tasks {
+                    self.memory = Default::default();
+                    c.w.set_memory(Default::default());
+                }
                 if previous == Presentation::Hidden {
                     self.dragging = true;
                 }
@@ -495,7 +500,7 @@ impl wdeck_ui::Application for Switcher {
         if self.presented == Presentation::Sidebar
             && !matches!(
                 event,
-                Action::Receive(Event::Tasks(_) | Event::TaskMemory(_))
+                Action::Receive(Event::Tasks(_) | Event::TaskMemory { .. })
             )
         {
             self.sidebar.handle(c, event);
@@ -518,9 +523,11 @@ impl wdeck_ui::Application for Switcher {
                 }
                 self.set_transition(visual);
             }
-            Action::Receive(Event::TaskMemory(entries)) => {
+            Action::Receive(Event::TaskMemory {
+                entries, system, ..
+            }) => {
                 self.sidebar_synced = false;
-                c.w.set_memory(self.memory.update(entries));
+                c.w.set_memory(self.memory.update(entries, system));
             }
             Action::Receive(Event::TaskWindows {
                 request,
@@ -562,6 +569,9 @@ impl wdeck_ui::Application for Switcher {
             }
             Action::Receive(Event::Tasks(list)) => {
                 self.sidebar_synced = false;
+                if self.presented == Presentation::Sidebar && self.targets_changed(&list) {
+                    self.memory = Default::default();
+                }
                 if self.presented == Presentation::Tasks && self.targets_changed(&list) {
                     let context = c.w.get_dialog_context();
                     c.w.set_dialog_context(context.wrapping_add(1));

@@ -3203,8 +3203,9 @@ def check_task_readings(link, tmp):
     pitch = (plain.width - 48 * unit) / 3
 
     def sample(name, amount, swap):
-        send(link, {"TaskMemory": [dict(task=c["id"], anonymous=amount, swapped=swap, estimated=True)
-                                   for c in cards]})
+        send(link, {"TaskMemory": dict(generation=1, system=None, entries=[
+            dict(task=c["id"], anonymous=amount, swapped=swap, estimated=True) for c in cards
+        ])})
         return screenshot(tmp, name)
 
     normal = sample("tasks-with-readings", 31 << 30, 231 << 30)
@@ -3219,7 +3220,7 @@ def check_task_readings(link, tmp):
             assert changed and changed[1] >= edge - 21 * unit and changed[0] > 80 * unit, changed
         if pitch / unit < 320:
             assert not ImageChops.difference(short, both).crop(card).getbbox(), "partial swap label"
-    send(link, {"TaskMemory": []})
+    send(link, {"TaskMemory": dict(generation=1, system=None, entries=[])})
 
 
 def exercise_switcher(app, tmp):

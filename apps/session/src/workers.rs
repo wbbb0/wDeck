@@ -161,7 +161,7 @@ pub enum Update {
     VerifiedFile(u64, Option<PickedPath>),
     VerifiedLocal(u64, Option<PickedPath>),
     AudioReset(String),
-    Memory(u64, Vec<TaskMemory>),
+    Memory(crate::resources::Reading),
     Startup(crate::startup::Readback),
     Listed {
         role: Role,
@@ -444,7 +444,7 @@ impl Workers {
         thread::spawn(move || {
             for job in jobs {
                 let ev = match job {
-                    Work::Memory(sample) => Update::Memory(sample.generation, sample.read()),
+                    Work::Memory(sample) => Update::Memory(sample.read()),
                     Work::VerifyFile(request, check) => {
                         Update::VerifiedFile(request, check.verify())
                     }

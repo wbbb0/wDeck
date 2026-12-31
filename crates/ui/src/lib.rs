@@ -1546,6 +1546,11 @@ impl Runtime {
             Action::Receive(Event::PreviewShielded(token)) => {
                 c.confirm_private_editor(token);
             }
+            Action::Receive(Event::TaskMemory { generation, .. })
+                if !c.active || generation != c.link.generation =>
+            {
+                return
+            }
             Action::Receive(Event::ShowSwitcher) => {
                 if c.role == Role::Switcher
                     && !c.w.window().is_visible()

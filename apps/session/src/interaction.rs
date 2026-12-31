@@ -727,12 +727,12 @@ impl Core {
                 }
                 self.control.snapshot.merge_local(status);
                 self.status();
-                self.update_quick()?;
+                self.update_device_controls()?;
             }
             Update::Radio(status) => {
                 self.control.snapshot.merge_radio(status);
                 self.status();
-                self.update_quick()?;
+                self.update_device_controls()?;
             }
             Update::QuickToggle(ticket, result) => self.quick_toggle_done(ticket, result)?,
             Update::Audio(status) => {
@@ -741,7 +741,7 @@ impl Core {
             }
             Update::Main(light) => {
                 self.control.snapshot.main_backlight = light;
-                self.update_quick()?;
+                self.update_device_controls()?;
             }
             Update::Startup(result) => self.startup_done(result)?,
             Update::MainIdle(reply) => self.idle_main(reply)?,
@@ -759,7 +759,7 @@ impl Core {
                     if let Some(error) = reply.error {
                         self.inform(format!("主屏亮度未调整，{error}"));
                     }
-                    self.update_quick()?;
+                    self.update_device_controls()?;
                 }
             }
             Update::AudioReset(message) => {

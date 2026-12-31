@@ -35,6 +35,23 @@ fn sidebar_actor_uses_the_verified_application_and_keeps_overrides_separate() ->
     assert!(page.fields[2].disabled);
     assert!(page.fields[3].checked(""));
     let first = page.revision;
+    // A sentinel change to the layout is only picked up on the next system
+    // refresh. Hardware observations must not resolve input layouts.
+    core.control.layout_override = Some(Desktop);
+    for event in [
+        crate::workers::Update::Local(Default::default()),
+        crate::workers::Update::Radio(Default::default()),
+        crate::workers::Update::Main(None),
+        crate::workers::Update::Audio(Default::default()),
+    ] {
+        core.work(event)?;
+        assert_eq!(core.pages.permits[&shell].wire.revision, first);
+    }
+    core.update_quick()?;
+    assert_ne!(core.pages.permits[&shell].wire.revision, first);
+    core.control.layout_override = None;
+    core.update_quick()?;
+    let first = core.pages.permits[&shell].wire.revision;
     core.field(shell, first, "layout-override", "1".into())?;
     for role in [
         Role::Home,

@@ -226,21 +226,63 @@ impl Editor {
             return CurveView::default();
         };
         let width = m.column(index).1;
-        let mut plot = Plot {
+        self.plot = Plot {
             left: 70.,
             right: (width - 33.).max(71.),
             top: 54.,
             bottom: m.curve_height - 92.,
             handles: old.points,
         };
+        let [can_x, can_y] = c.editable_axes(self.point);
+        let mut view = CurveView {
+            linked: c.linked,
+            handle_size: HANDLE_SIZE,
+            left: self.plot.left,
+            right: self.plot.right,
+            top: self.plot.top,
+            bottom: self.plot.bottom,
+            baseline: c.baseline,
+            x_ticks: strings(ticks(&c.x, if width > 400. { 4 } else { 2 })),
+            lock_x: !can_x,
+            lock_y: !can_y,
+            fixed_end: if c.editable_axes(c.points.len() - 1) == [false, true] {
+                format!("{}{} 固定", c.points.last().unwrap().0, c.x.unit).into()
+            } else {
+                Default::default()
+            },
+            y_ticks: strings(ticks(&c.y, 4)),
+            selected: self.point as i32,
+            fine: self.fine.map_or(-1, |axis| axis as i32),
+            ..Default::default()
+        };
+        self.draw_points(page, index, c, &mut view);
+        self.feedback(page, &mut view);
+        view
+    }
+
+    pub(super) fn drag_point(&mut self, page: &Page, index: usize, view: &mut CurveView) -> bool {
+        let Control::Curve(c) = &page.fields[index].control else {
+            return false;
+        };
+        if view.points != self.plot.handles || view.selected != self.point as i32 {
+            return false;
+        }
+        self.draw_points(page, index, c, view);
+        true
+    }
+
+    // The authorized page and geometry are fixed for a drag. Reuse its axes,
+    // labels and telemetry. A full render always projects the new layout.
+    fn draw_points(&mut self, page: &Page, index: usize, c: &Curve, view: &mut CurveView) {
         let projected = match self.value(index) {
             Some(Value::Point(i, x, y)) => c.projected(i, x, y),
             _ => None,
         };
         let points = projected.as_deref().unwrap_or(&c.points);
         let (x, y) = points[self.point];
-        let mut path = String::new();
-        let mut floor = String::new();
+        let plot = &mut self.plot;
+        let mut path = String::with_capacity(view.path.len());
+        let mut floor = String::with_capacity(view.floor.len());
         let add = |dst: &mut String, x: f64, y: f64| {
             let op = if dst.is_empty() { "M" } else { "L" };
             let p = plot.point(c, x, y);
@@ -268,35 +310,10 @@ impl Editor {
             plot.handles(c, points, self.point),
             |updated| plot.handles = updated,
         );
-        let [can_x, can_y] = c.editable_axes(self.point);
-        let mut view = CurveView {
-            points: plot.handles.clone(),
-            linked: c.linked,
-            handle_size: HANDLE_SIZE,
-            path: path.into(),
-            floor: floor.into(),
-            left: plot.left,
-            right: plot.right,
-            top: plot.top,
-            bottom: plot.bottom,
-            baseline: c.baseline,
-            x_ticks: strings(ticks(&c.x, if width > 400. { 4 } else { 2 })),
-            lock_x: !can_x,
-            lock_y: !can_y,
-            fixed_end: if c.editable_axes(points.len() - 1) == [false, true] {
-                format!("{}{} 固定", points.last().unwrap().0, c.x.unit).into()
-            } else {
-                Default::default()
-            },
-            y_ticks: strings(ticks(&c.y, 4)),
-            selected: self.point as i32,
-            fine: self.fine.map_or(-1, |axis| axis as i32),
-            values: strings([format!("{x}{}", c.x.unit), format!("{y}{}", c.y.unit)]),
-            ..Default::default()
-        };
-        self.plot = plot;
-        self.update_band(page, &mut view);
-        self.feedback(page, &mut view);
-        view
+        view.points = plot.handles.clone();
+        view.path = path.into();
+        view.floor = floor.into();
+        view.values = strings([format!("{x}{}", c.x.unit), format!("{y}{}", c.y.unit)]);
+        self.update_band(page, view);
     }
 }

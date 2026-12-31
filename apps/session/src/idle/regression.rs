@@ -28,9 +28,9 @@ fn with_idle(check: impl FnOnce(&mut Core) -> Result<()>) -> Result<()> {
     idle.display.dark = true;
     idle.display.gate_closed = true;
     core.idle_power(now, power(Some(false)));
-    core.control.idle.probe = Some(Probe {
+    core.control.idle.probe = Some(SeatPlayback {
         active: true,
-        ..Default::default()
+        playing: Some(false),
     });
     let result = check(&mut core);
     core.managed = false;
@@ -62,6 +62,7 @@ fn frame_actor_unknown_power_does_not_wake_a_dark_panel() -> Result<()> {
             workers::Update::IdleProbe(
                 seat.clone(),
                 Probe {
+                    started_at: sampled_at,
                     sampled_at,
                     active: true,
                     playing: Some(false),
@@ -100,6 +101,61 @@ fn frame_actor_unknown_power_does_not_wake_a_dark_panel() -> Result<()> {
         core.work(local(at(6), Some(true)))?;
         core.idle_tick()?;
         assert!(core.control.idle.display.wake.is_none());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_local_power_cannot_supersede_seat_or_playback() -> Result<()> {
+    with_idle(|core| {
+        let t = Instant::now();
+        let at = |n| t + Duration::from_millis(n);
+        let seat = core.monitor.seat.power_seat().unwrap();
+        let probe = |n, active, playing| {
+            workers::Update::IdleProbe(
+                seat.clone(),
+                Probe {
+                    started_at: at(n),
+                    sampled_at: at(n),
+                    active,
+                    playing,
+                    power: power(Some(true)),
+                },
+            )
+        };
+        core.work(workers::Update::Local(
+            at(5100),
+            wdeck_device::LocalStatus {
+                power: power(Some(false)),
+                ..Default::default()
+            },
+        ))?;
+        for (n, active, playing) in [
+            (4800, false, Some(false)),
+            (4900, true, None),
+            (5000, true, Some(true)),
+        ] {
+            core.work(probe(n, active, playing))?;
+            core.work(probe(n - 1, true, Some(false)))?;
+            core.idle_tick()?;
+            let idle = &core.control.idle;
+            assert_eq!(core.control.snapshot.power.plugged, Some(false));
+            assert!(idle.blocked);
+            let latest = idle.fresh_probe(Instant::now()).unwrap();
+            assert_eq!((latest.active, latest.playing), (active, playing));
+            assert_eq!(idle.display.wake.is_some(), playing == Some(true));
+        }
+        core.control.idle.seat_changed(false, at(5200));
+        core.control.idle.seat_changed(true, at(5300));
+        core.work(probe(5250, true, Some(false)))?;
+        assert!(core.control.idle.probe.is_none());
+        core.work(probe(5400, true, Some(false)))?;
+        assert!(core.control.idle.probe.is_some());
+        let offset = core.control.idle.suspend_offset + Duration::from_secs(2);
+        assert!(core.control.idle.observe_resume(offset, at(5500)));
+        core.work(probe(5450, true, Some(false)))?;
+        assert!(core.control.idle.probe.is_none());
         Ok(())
     })
 }
@@ -163,7 +219,7 @@ fn frame_actor_loss_of_evidence_does_not_substitute_for_activity() -> Result<()>
         core.idle_tick()?;
         assert!(core.control.idle.blocked);
         core.focus.confirmed = false;
-        core.control.idle.probe.as_mut().unwrap().sampled_at = Instant::now() - PROBE_VALID;
+        core.control.idle.observed_at = Instant::now() - PROBE_VALID;
         core.input(InputEvent::DeviceRemoved { device: 2 })?;
         core.input(InputEvent::ActivityCoverage(
             wdeck_input::ActivityCoverage {

@@ -98,43 +98,58 @@ pub fn power() -> PowerState {
 }
 
 fn read_power(root: &Path) -> PowerState {
+    const MAX_SUPPLIES: usize = 32;
     let mut power = PowerState::default();
     let Ok(entries) = fs::read_dir(root) else {
         return power;
     };
-    for item in entries.take(32).flatten() {
+    let mut complete = true;
+    let mut offline = false;
+    let mut charging = false;
+    for (index, item) in entries.enumerate() {
+        if index == MAX_SUPPLIES {
+            complete = false;
+            break;
+        }
+        let Ok(item) = item else {
+            complete = false;
+            continue;
+        };
         let path = item.path();
+        if text(&path.join("scope")).as_deref() == Some("Device") {
+            continue;
+        }
         let Some(kind) = text(&path.join("type")) else {
+            complete = false;
             continue;
         };
         if kind == "Battery" {
-            if text(&path.join("scope")).as_deref() == Some("Device")
-                || power.battery_percent.is_some()
-            {
+            let status = text(&path.join("status"));
+            charging |= status.as_deref() == Some("Charging");
+            if power.battery_percent.is_some() {
                 continue;
             }
             power.battery_percent = text(&path.join("capacity"))
                 .and_then(|value| value.parse().ok())
                 .filter(|level| *level <= 100);
-            power.status = text(&path.join("status")).map(|status| clean(&status, 24));
+            power.status = status.map(|status| clean(&status, 24));
             power.power_microwatts =
                 text(&path.join("power_now")).and_then(|value| value.parse().ok());
             power.temperature_tenths_c = text(&path.join("temp"))
                 .and_then(|value| value.parse().ok())
                 .filter(|temperature| (-400..=1200).contains(temperature));
-        } else if matches!(
-            kind.as_str(),
-            "Mains" | "USB" | "USB_C" | "USB_PD" | "USB_PD_DRP" | "Wireless"
-        ) {
+        } else {
             match text(&path.join("online")).as_deref() {
                 Some("1") => power.plugged = Some(true),
-                Some("0") if power.plugged.is_none() => power.plugged = Some(false),
-                _ => {}
+                Some("0") => offline = true,
+                _ => complete = false,
             }
         }
     }
-    if power.plugged.is_none() && matches!(power.status.as_deref(), Some("Charging" | "Full")) {
-        power.plugged = Some(true);
+    // An online supply is positive evidence on its own. A zero applies only
+    // to that supply. Battery charge state cannot establish external power.
+    if power.plugged.is_none() && complete && offline && !charging {
+        power.plugged = Some(false);
     }
     power
 }
@@ -576,6 +591,53 @@ mod tests {
         }
         assert_eq!(read_power(path.path()).battery_percent, Some(75));
         assert_eq!(read_power(path.path()).plugged, Some(true));
+    }
+
+    #[test]
+    fn offline_requires_complete_noncontradictory_online_readings() {
+        let root = tempfile::tempdir().unwrap();
+        let supply = |name: &str, kind: &str| {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("type"), kind).unwrap();
+            dir
+        };
+        let plugged = || read_power(root.path()).plugged;
+        let battery = supply("battery", "Battery");
+        fs::write(battery.join("status"), "Full").unwrap();
+        assert_eq!(plugged(), None);
+        let wireless = supply("wireless", "Wireless");
+        fs::write(wireless.join("online"), "0").unwrap();
+        assert_eq!(plugged(), Some(false));
+        let usb = supply("port", "USB");
+        assert_eq!(plugged(), None);
+        fs::write(battery.join("status"), "Charging").unwrap();
+        for value in ["", "bad", "0"] {
+            fs::write(usb.join("online"), value).unwrap();
+            assert_eq!(plugged(), None);
+        }
+        fs::write(battery.join("status"), "Discharging").unwrap();
+        assert_eq!(plugged(), Some(false));
+        fs::write(usb.join("online"), "bad").unwrap();
+        assert_eq!(plugged(), None);
+        fs::write(wireless.join("online"), "1").unwrap();
+        assert_eq!(plugged(), Some(true));
+        fs::remove_file(usb.join("type")).unwrap();
+        assert_eq!(plugged(), Some(true));
+        fs::write(wireless.join("online"), "0").unwrap();
+        assert_eq!(plugged(), None);
+    }
+
+    #[test]
+    fn truncated_supply_enumeration_cannot_confirm_offline() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..33 {
+            let dir = root.path().join(index.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("type"), "USB").unwrap();
+            fs::write(dir.join("online"), "0").unwrap();
+        }
+        assert_eq!(read_power(root.path()).plugged, None);
     }
 
     #[test]

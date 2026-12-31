@@ -231,7 +231,8 @@ pub(crate) struct State {
     pub(super) power_key: bool,
     no_wake_since: Option<Instant>,
     probe_at: Option<Instant>,
-    probe: Option<Probe>,
+    observed_at: Instant,
+    probe: Option<SeatPlayback>,
     display: MainDisplay,
     display_control: bool,
     sleeping: Option<PendingSleep>,
@@ -256,6 +257,7 @@ impl Default for State {
             power_key: false,
             no_wake_since: None,
             probe_at: None,
+            observed_at: Instant::now(),
             probe: None,
             display: MainDisplay::default(),
             display_control: controls_display(),
@@ -559,6 +561,7 @@ impl State {
 
     pub(super) fn seat_changed(&mut self, active: bool, observed_at: Instant) {
         self.reset_at(observed_at);
+        self.observed_at = self.observed_at.max(observed_at);
         self.probe = None;
         self.probe_at = (!active).then_some(observed_at);
         self.coverage = None;
@@ -571,6 +574,7 @@ impl State {
         if resumed {
             self.accepted_sleep_until = None;
             self.finish_power_press();
+            self.observed_at = now;
             self.probe = None;
             self.reset_at(now);
             self.wake_for("resume");
@@ -584,7 +588,6 @@ impl State {
         }
         self.power_at = Some(at);
         if prior != plugged {
-            self.probe = None;
             self.reset();
         }
         if let Some(ac) = plugged {
@@ -597,6 +600,12 @@ impl State {
             }
         }
         true
+    }
+
+    fn fresh_probe(&self, now: Instant) -> Option<&SeatPlayback> {
+        self.probe
+            .as_ref()
+            .filter(|_| now.duration_since(self.observed_at) < PROBE_VALID)
     }
 }
 pub(super) fn controls_display() -> bool {
@@ -794,27 +803,35 @@ impl Core {
             _ => {}
         }
     }
-    pub(super) fn idle_power(&mut self, at: Instant, power: wdeck_device::PowerState) -> bool {
+    pub(super) fn idle_power(&mut self, at: Instant, power: wdeck_device::PowerState) {
         if !self
             .control
             .idle
             .observe_power(self.control.snapshot.power.plugged, power.plugged, at)
         {
-            return false;
+            return;
         }
         if self.monitor.entered_low_battery(&power) {
             self.local_banner("电量较低", "请接入电源或保存游戏");
         }
         self.control.snapshot.power = power;
-        true
     }
-    pub(super) fn idle_probe(&mut self, mut probe: Probe) {
-        if self.idle_power(probe.sampled_at, std::mem::take(&mut probe.power)) {
-            if !probe.active || probe.playing != Some(false) {
-                self.control.idle.reset();
-            }
-            self.control.idle.probe = Some(probe);
+    pub(super) fn idle_probe(&mut self, probe: Probe) {
+        // Local status also samples power. It cannot supersede a playback
+        // or seat observation, even if its power sample is more recent.
+        self.idle_power(probe.sampled_at, probe.power);
+        let idle = &mut self.control.idle;
+        if probe.started_at <= idle.observed_at {
+            return;
         }
+        idle.observed_at = probe.started_at;
+        if !probe.active || probe.playing != Some(false) {
+            idle.reset();
+        }
+        idle.probe = Some(SeatPlayback {
+            active: probe.active,
+            playing: probe.playing,
+        });
     }
     pub(super) fn idle_sleep_checked(&mut self, expected: u64, allowed: bool, current: bool) {
         self.control
@@ -887,10 +904,7 @@ impl Core {
     }
     fn idle_display_blockers(&self, now: Instant) -> Blockers {
         let idle = &self.control.idle;
-        let probe = idle
-            .probe
-            .as_ref()
-            .filter(|p| now.duration_since(p.sampled_at) < PROBE_VALID);
+        let probe = idle.fresh_probe(now);
         let application = self
             .focus
             .current
@@ -942,9 +956,10 @@ impl Core {
                 .is_some_and(|s| s.base.role.is_none())
         {
             idle.wake_for("foreground-application");
-        } else if idle.probe.as_ref().is_some_and(|p| {
-            p.active && p.playing == Some(true) && now.duration_since(p.sampled_at) < PROBE_VALID
-        }) {
+        } else if idle
+            .fresh_probe(now)
+            .is_some_and(|p| p.active && p.playing == Some(true))
+        {
             idle.wake_for("playback");
         }
         self.idle_wake();
@@ -1083,8 +1098,14 @@ impl Core {
     }
 }
 
+struct SeatPlayback {
+    active: bool,
+    playing: Option<bool>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Probe {
+    pub started_at: Instant,
     pub sampled_at: Instant,
     pub active: bool,
     pub playing: Option<bool>,
@@ -1094,6 +1115,7 @@ pub(crate) struct Probe {
 impl Default for Probe {
     fn default() -> Self {
         Self {
+            started_at: Instant::now(),
             sampled_at: Instant::now(),
             active: false,
             playing: Some(false),
@@ -1236,8 +1258,10 @@ impl Probe {
 }
 
 pub(crate) fn probe(device: &wdeck_device::Device) -> Probe {
+    let started_at = Instant::now();
     let playing = playing();
     Probe {
+        started_at,
         active: device.active(),
         playing,
         sampled_at: Instant::now(),
@@ -1751,7 +1775,10 @@ mod tests {
             proxy: false,
         });
         state.probe_at = Some(before);
-        state.probe = Some(Probe::default());
+        state.probe = Some(SeatPlayback {
+            active: true,
+            playing: Some(false),
+        });
         state.sleeping = Some(PendingSleep::new(Duration::ZERO));
         let previous = state.generation.load(Ordering::Acquire);
         state.seat_changed(false, edge);

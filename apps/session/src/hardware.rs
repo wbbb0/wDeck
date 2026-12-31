@@ -33,6 +33,7 @@ impl Button {
             "power-menu" => Self::PowerMenu,
             "power-cancel" => Self::PowerCancel,
             "power-ready" => Self::PowerReady,
+            "power-lost" => Self::PowerLost,
             "lid-close" => Self::Lid,
             "stock-power" => Self::StockPower,
             _ => {
@@ -86,10 +87,6 @@ fn monitor(script: &Path, stop: &crossbeam_channel::Receiver<()>, tx: &Sender<Si
     }
     for attempt in 0..2 {
         let stopping = run_bridge(script, stop, tx);
-        if !stopping {
-            // Retire both the wake source and a half gesture before recovery.
-            let _ = tx.send(Signal::Chassis(Button::PowerLost));
-        }
         let restored = recover(script) || recover(script);
         if stopping {
             if !restored {
@@ -163,6 +160,9 @@ fn run_bridge(script: &Path, stop: &crossbeam_channel::Receiver<()>, tx: &Sender
                 }
             }
         }
+        // A broken pipe retires the source even if the child is still
+        // restoring the lease. An explicit power-lost is idempotent.
+        let _ = tx.send(Signal::Chassis(Button::PowerLost));
     });
     let stopping = loop {
         if stop.recv_timeout(Duration::from_millis(70)).is_ok() {
@@ -209,9 +209,10 @@ impl Core {
             | Button::StockPower
             | Button::Disconnected
             | Button::RecoveryFailed => {
-                self.control.idle.power_key = false;
+                if std::mem::take(&mut self.control.idle.power_key) {
+                    self.control.idle.reset();
+                }
                 self.control.idle.finish_power_press();
-                self.control.idle.reset();
                 if self.control.leaving.is_some() {
                     return Ok(());
                 }
@@ -360,6 +361,7 @@ mod tests {
         assert_eq!(Button::parse("power-up"), Some(Button::PowerUp));
         assert_eq!(Button::parse("power-cancel"), Some(Button::PowerCancel));
         assert_eq!(Button::parse("power-ready"), Some(Button::PowerReady));
+        assert_eq!(Button::parse("power-lost"), Some(Button::PowerLost));
         for raw in [
             "KEY_A",
             "shutdown",
@@ -376,6 +378,32 @@ mod tests {
         ] {
             assert_eq!(Button::parse(raw), None);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn power_source_is_retired_before_the_child_finishes_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fixture.py");
+        fs::write(
+            &script,
+            r#"
+import sys
+print("power-ready")
+print("power-lost")
+sys.stdin.read()
+"#,
+        )
+        .unwrap();
+        let (shutdown, stop) = crossbeam_channel::bounded(1);
+        let (tx, events) = crossbeam_channel::unbounded();
+        let worker = thread::spawn(move || run_bridge(&script, &stop, &tx));
+        let next = || events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(next(), Signal::Chassis(Button::PowerReady)));
+        assert!(matches!(next(), Signal::Chassis(Button::PowerLost)));
+        assert!(!worker.is_finished());
+        shutdown.send(()).unwrap();
+        assert!(worker.join().unwrap());
     }
 
     #[cfg(target_os = "linux")]

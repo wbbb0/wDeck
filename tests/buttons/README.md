@@ -7,7 +7,7 @@
 1. 监督进程用 `WDECK_MANAGED=1 /usr/bin/python3 -I -u <release>/platform/armada/buttons.py --probe --power` 检查电源与合盖。替换为 `--probe --volume` 检查两个音量键，也可组合两组参数。探测只检查身份、过滤、时钟和状态快照，全部可用返回 `0`，有缺项或拒绝权限返回 `2`，标准输出为空。探测使用普通会话用户的权限，失败时在标准错误标出设备、步骤及可用的 errno。
 2. 启用 `--lease` 时，桥接器验证电源键和合盖来源，为本次交接持有 logind 低层阻止锁，登记租约后暂停处于运行状态的 `armada-powerbuttond.service`。桥接器主动退出会恢复厂商服务。机身电源键或盖子来源丢失时也结束接管。遭遇强制结束时，会话先确认厂商服务恢复，然后至多重启桥接器一次。监督器在会话启动和清理时也检查遗留租约。[systemd-inhibit](https://www.freedesktop.org/software/systemd/man/latest/systemd-inhibit.html)
 3. 由会话进程直接启动 `/usr/bin/python3 -I -u <release>/platform/armada/buttons.py --parent-pid <会话进程的 PID> --power --volume --lease`，继承 `WDECK_MANAGED=1`。标准输入和输出各接一根私有管道，保持输入写端打开，持续读标准输出。正常结束关闭输入写端，桥接器在 EOF 时结束。父进程先退出时由 pidfd 唤醒回收。桥接器按非阻塞方式发送请求，输出读端长期阻塞或已关闭时会报错退出。
-4. 标准输出以 LF 分隔。接管成功并打开全部必要的机身电源输入后发送一次 `power-ready`，接管未完成时发送 `stock-power`。会话仅在该桥存活期间将已接管的电源键计入主屏唤醒来源。桥退出时先撤销这份证据，再尝试恢复与重连。下表列出按键消息。标准错误用作诊断。正常结束返回 `0`，运行错误返回 `1`，授权参数或管道不满足时返回 `2`。
+4. 标准输出以 LF 分隔。接管成功并打开全部必要的机身电源输入后发送一次 `power-ready`，接管未完成时发送 `stock-power`。退出输入循环时先发送 `power-lost` 撤销电源键唤醒资格，再恢复厂商服务。进程异常退出时由会话补做撤销，重连后重新确认。下表列出按键消息。标准错误用作诊断。正常结束返回 `0`，运行错误返回 `1`，授权参数或管道不满足时返回 `2`。
 
 | 设备和代码 | `id/bustype` | 输出 |
 | --- | --- | --- |

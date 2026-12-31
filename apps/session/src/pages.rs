@@ -1586,13 +1586,25 @@ impl Core {
         Ok(())
     }
 
+    // Device readbacks can change the cards or the header of their detail
+    // page. They never change the system tab's layout or performance policy.
+    pub(super) fn update_device_controls(&mut self) -> Result<()> {
+        if matches!(
+            self.pages.view_ref(Role::Shell),
+            Some(View::Shelf(ShelfTab::Controls) | View::Device(_))
+        ) {
+            self.update_quick()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn update_quick(&mut self) -> Result<()> {
         if self
             .focus
             .displayed_page()
             .is_some_and(|t| t.role == Some(Role::Shell))
         {
-            match self.pages.view(Role::Shell) {
+            match self.pages.view_ref(Role::Shell) {
                 Some(View::Shelf(ShelfTab::Controls | ShelfTab::System) | View::QuickHud) => {
                     self.render_page(Role::Shell)?;
                 }
@@ -2406,7 +2418,7 @@ impl Core {
             self.apply_audio_values(role, &mut page);
             self.present(role, view, page);
         }
-        self.update_quick()
+        self.update_device_controls()
     }
     pub(super) fn choose_root(&mut self, path: PathBuf) -> Result<()> {
         ensure!(!self.share.overlaps(&path), "游戏库与导入区不能重叠");

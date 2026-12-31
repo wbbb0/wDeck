@@ -741,7 +741,7 @@ impl Core {
             if setting == Setting::Wifi {
                 self.supersede_hotspot();
             }
-            self.update_quick()?;
+            self.update_device_controls()?;
         } else {
             self.inform("设备正忙，请稍后重试");
         }
@@ -791,7 +791,7 @@ impl Core {
             }
             Err(error) => self.inform(format!("{}未调整，{error}", setting.label())),
         }
-        self.update_quick()
+        self.update_device_controls()
     }
     pub(super) fn sidebar_system_page(&mut self) -> Page {
         let install = self.displayed_install();
@@ -1132,7 +1132,7 @@ impl Core {
             );
             self.inform("亮度调节繁忙，请稍后重试");
         }
-        self.update_quick()
+        self.update_device_controls()
     }
 
     pub(super) fn execute(&mut self, role: Role, key: &str) -> Result<()> {

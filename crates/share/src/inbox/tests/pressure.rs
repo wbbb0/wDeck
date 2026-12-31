@@ -66,6 +66,10 @@ fn reply(stream: TcpStream) -> Value {
 }
 
 fn post(server: &Server, query: Value) -> Value {
+    post_status(server, query, "200")
+}
+
+fn post_status(server: &Server, query: Value, status: &str) -> Value {
     let body = serde_json::to_vec(&query).unwrap();
     let headers = format!(
         "Content-Type: application/json\r\nContent-Length: {}",
@@ -73,7 +77,36 @@ fn post(server: &Server, query: Value) -> Value {
     );
     let mut stream = request(server, "POST", "api", &headers);
     stream.write_all(&body).unwrap();
-    reply(stream)
+    serde_json::from_reader(response(stream, status).1).unwrap()
+}
+
+#[test]
+fn manifest_rejection_carries_the_group_receipt_only_on_a_terminal_transition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy = Arc::new(Policy::default());
+    let inbox = Arc::new(setup(tmp.path(), policy.clone()));
+    let scope = Arc::new(Scope::management(
+        vec![(Zone::Inbox, inbox.clone())],
+        policy,
+    ));
+    let server = serve(Ipv4Addr::LOCALHOST, scope).unwrap();
+    for (name, path, code) in [
+        ("private", ".trash/file", "400"),
+        ("duplicate", "FILE", "409"),
+    ] {
+        let group = begin(&inbox, name, 2, 0, true);
+        let req = json!({"op":"manifest","group":group,"offset":0,
+            "files":[{"path":"file","size":0},{"path":path,"size":0}]});
+        let failure = post_status(&server, req.clone(), code);
+        let actual = post(&server, json!({"op":"status","group":group}));
+        assert_eq!(actual["state"], "failed");
+        assert_eq!(failure["receipt"], actual);
+        assert_eq!(failure["error"], actual["message"]);
+        // Out-of-phase requests are rejected without making a new decision.
+        assert!(post_status(&server, req, "400").get("receipt").is_none());
+        assert_eq!(post(&server, json!({"op":"cancel","group":group})), actual);
+    }
+    server.close();
 }
 
 fn manifest(server: &Server, name: &str, count: usize, size: u64) -> String {

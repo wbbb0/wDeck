@@ -121,6 +121,11 @@ pub enum Failure {
     Busy,
     Conflict(&'static str),
     Storage,
+    /// The request failed and the upload group itself reached a terminal state.
+    UploadFailed {
+        cause: Box<Failure>,
+        receipt: Value,
+    },
 }
 
 impl Failure {
@@ -131,6 +136,7 @@ impl Failure {
             Self::Busy => "传输繁忙，请稍后重试",
             Self::Conflict(message) => message,
             Self::Storage => "请检查存储位置和可用空间",
+            Self::UploadFailed { cause, .. } => cause.message(),
         }
     }
 }

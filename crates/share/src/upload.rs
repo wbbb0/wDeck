@@ -554,8 +554,12 @@ impl Uploads {
                     // A lost manifest response must not lose its failure reason.
                     g.message = Some(error.message());
                     g.end(State::Failed);
+                    let receipt = g.status();
                     drop(g);
-                    return Err(error);
+                    return Err(Failure::UploadFailed {
+                        cause: Box::new(error),
+                        receipt,
+                    });
                 }
                 g.updated = Instant::now();
                 Ok(g.status())

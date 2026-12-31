@@ -402,20 +402,38 @@ test("removing an interrupted record releases the file budget without a request"
   assert.equal(h.calls.length, 0);
 });
 
-test("a rejected manifest remains failed even when the next status query would be lost", async () => {
-  let queried = false;
-  const h = harness(async request => {
-    if (request.op === "status" && !queried) { queried = true; return { state: "listing" }; }
-    if (request.op === "manifest") return { http: 409, error: "清单中的文件名或目录重复" };
-    throw Error("status unavailable");
-  });
-  const task = record(1, "queued"); task.group = "g"; h.state.jobs = [task];
-  await h.runQueue();
-  assert.equal(task.state, "failed");
-  assert.equal(task.note, "清单中的文件名或目录重复");
-  assert.equal(task.files.length, 0);
-  assert.equal(command(cards(h)[0], "重试 / 查询"), undefined);
-  assert.deepEqual(h.calls.map(r => r.op), ["status", "manifest"]);
+test("a rejected manifest settles from its receipt even when the next status query would be lost", async () => {
+  for (const [http, message] of [[400, "请求无效"], [409, "清单中的文件名或目录重复"], [429, "传输繁忙"]]) {
+    let queried = false;
+    const h = harness(async request => {
+      if (request.op === "status" && !queried) { queried = true; return { state: "listing" }; }
+      if (request.op === "manifest") return { http, error: message, receipt: { state: "failed", message } };
+      throw Error("status unavailable");
+    });
+    const task = record(1, "queued"); task.group = "g"; h.state.jobs = [task];
+    await h.runQueue();
+    assert.equal(task.state, "failed");
+    assert.equal(task.note, message);
+    assert.equal(task.files.length, 0);
+    assert.equal(command(cards(h)[0], "重试 / 查询"), undefined);
+    assert.deepEqual(h.calls.map(r => r.op), ["status", "manifest"]);
+  }
+});
+
+test("HTTP errors without a manifest receipt cannot decide the group result", async () => {
+  for (const http of [400, 409]) {
+    let queried = false;
+    const h = harness(async request => {
+      if (request.op === "manifest") return { http, error: "拒绝请求" };
+      if (!queried) { queried = true; return { state: "listing" }; }
+      throw Error("status unavailable");
+    });
+    const task = record(1, "queued"); task.group = "g"; h.state.jobs = [task];
+    await h.runQueue();
+    assert.equal(task.state, "interrupted");
+    assert.equal(task.files.length, 1);
+    assert.deepEqual(h.calls.map(r => r.op), ["status", "manifest", "status"]);
+  }
 });
 
 test("a definitive rejection on the original begin settles a lost registration even during cancellation", async () => {
@@ -503,5 +521,74 @@ test("file and folder dialogs bind the upload target on open and clear it on can
     input.listeners.get("cancel")();
     await open("different"); await change();
     assert.equal(h.state.jobs.at(-1).parent, "different");
+  }
+});
+
+test("completions during a list request coalesce into one refresh of its visible target", async () => {
+  for (const start of ["inbox1", "media"]) {
+    const pending = deferred(), list = (id, name) => ({ id, area: "inbox", name, actions: [], items: [] });
+    let lists = 0;
+    const h = harness(async r => {
+      if (r.op === "status") return { state: "done" };
+      if (++lists === 2) return pending.promise;
+      return list(r.id, lists === 1 ? "original" : "updated");
+    });
+    await h.load(start);
+    const loading = h.load("inbox1");
+    h.state.jobs = Array.from({length: 25}, (_, i) => ({ ...record(i, "queued"), group: "g" + i }));
+    await h.runQueue();
+    assert.equal(lists, 2);
+    pending.resolve(list("inbox1", "old snapshot")); await loading; await tick();
+    assert.equal(lists, 3);
+    assert.equal(h.state.listing.name, "updated");
+    assert.equal(h.calls.filter(r => r.op === "status").length, 25);
+  }
+});
+
+test("failed navigation refreshes a changed original directory, pagehide discards pending work", async () => {
+  for (const closed of [false, true]) {
+    const pending = deferred();
+    let lists = 0;
+    const h = harness(async r => {
+      if (r.op === "status") return { state: "done" };
+      if (++lists === 2) return pending.promise;
+      return { id:r.id, area:"inbox", name:"inbox", actions:[], items:[] };
+    });
+    await h.load("inbox1");
+    const loading = h.load("media");
+    h.state.jobs = [{ ...record(1, "queued"), group: "g" }];
+    await h.runQueue();
+    if (closed) h.lifecycle.get("pagehide")();
+    pending.reject(Error("navigation failed")); await loading; await tick();
+    assert.equal(lists, closed ? 2 : 3);
+    assert.equal(h.state.listing.id, "inbox1");
+  }
+});
+
+test("superseded lists cannot steal or duplicate a pending refresh", async () => {
+  for (const destination of ["inbox1", "other"]) {
+    const stale = deferred(), next = deferred();
+    let lists = 0;
+    const listing = id => ({id, name:id, area:"inbox", actions:[], items:[]});
+    const h = harness(async r => {
+      if (r.op === "status") return { state: "done" };
+      lists++;
+      if (lists === 2) return stale.promise;
+      if (lists === 3) return next.promise;
+      return listing(r.id);
+    });
+    await h.load("inbox1");
+    const old = h.load("media");
+    h.state.jobs = [{ ...record(1, "queued"), group: "g" }];
+    await h.runQueue();
+    const newest = h.load(destination);
+    stale.resolve(listing("media")); await old;
+    assert.equal(lists, 3);
+    assert.equal(h.state.listing.id, "inbox1");
+    if (destination === "other") next.reject(Error("navigation failed"));
+    else next.resolve(listing(destination));
+    await newest; await tick();
+    assert.equal(lists, destination === "other" ? 4 : 3);
+    assert.equal(h.state.listing.id, "inbox1");
   }
 });

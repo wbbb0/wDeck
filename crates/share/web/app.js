@@ -3,7 +3,7 @@
   const $ = id => document.getElementById(id);
   const MAX_FILES = 150000, MAX_GROUPS = 2048, QUEUE_ROWS = 24, MAX_SELECTION = 256, MAX_REPLACEMENTS = 64, PAGE_ROWS = 120;
   const state = { listing: null, trail: [], cursors: [undefined], page: 0, localPage: 0,
-    selected: new Map(), jobs: [], queuePage: 0, running: false, closed: false, loading: 0, listAbort: null, replacement: null };
+    selected: new Map(), jobs: [], queuePage: 0, running: false, closed: false, loading: null, replacement: null };
   const labels = { root: "文件空间", inbox: "导入区", media: "媒体", games: "游戏", saves: "存档", selection: "选中的媒体" };
   const icons = { dir: "▰", file: "↧", image: "▧", video: "▷" };
   function pause(ms, signal) {
@@ -50,11 +50,13 @@
       try {
         const response = await fetch("api", { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload), cache: "no-store", credentials: "omit", redirect: "error", signal: controller.signal });
-        if (response.status === 429 && wait && attempts++ < 12) await response.body?.cancel();
-        else {
-          const data = await response.json().catch(() => ({}));
+        const data = await response.json().catch(() => ({}));
+        // Only an explicit group receipt settles a rejected manifest. Check
+        // it before deciding whether a busy request can be retried.
+        if (payload.op === "manifest" && data?.receipt?.state === "failed") return data.receipt;
+        if (response.status !== 429 || !wait || attempts++ >= 12) {
           if (!response.ok) {
-            const error = new Error(data.error || (response.status === 429 ? "设备正忙，请稍后重试。" : "服务已停止或文件发生变化，请在掌机重新打开。"));
+            const error = new Error(data?.error || (response.status === 429 ? "设备正忙，请稍后重试。" : "服务已停止或文件发生变化，请在掌机重新打开。"));
             error.http = response.status; error.op = payload.op; throw error;
           }
           return data;
@@ -91,11 +93,17 @@
   }
   function resetSelection() { state.selected.clear(); renderSelection(); }
   async function load(id = state.listing?.id || "root", options = {}) {
-    const generation = ++state.loading; state.listAbort?.abort(); state.listAbort = new AbortController();
+    const previous = state.loading;
+    previous?.controller.abort();
+    const request = { id, controller: new AbortController(), changed: new Set() };
+    // A superseding navigation may still fail and leave the old directory visible.
+    const visible = state.listing?.id;
+    if (visible !== id && previous?.changed.has(visible)) request.changed.add(visible);
+    state.loading = request;
     $("items").setAttribute("aria-busy", "true"); $("refresh").disabled = true;
     try {
-      const listing = await api({ op: "list", id, ...(options.cursor ? { cursor: options.cursor } : {}) }, state.listAbort.signal);
-      if (generation !== state.loading) return;
+      const listing = await api({ op: "list", id, ...(options.cursor ? { cursor: options.cursor } : {}) }, request.controller.signal);
+      if (state.loading !== request || request.controller.signal.aborted) return;
       if (!Array.isArray(listing.items) || !Array.isArray(listing.actions)) throw new Error("目录响应不完整，请重试。");
       if (options.trail) state.trail = options.trail;
       if (!state.trail.length || listing.area === "selection") state.trail = [{ id: listing.id, name: listing.name }];
@@ -105,20 +113,26 @@
       if (options.page === undefined) resetSelection();
       render();
     } catch (error) {
-      if (generation === state.loading && error.name !== "AbortError") {
+      if (state.loading === request && error.name !== "AbortError") {
         message(error.message);
         if (!state.listing) { $("title").textContent = "暂时无法连接"; $("empty").hidden = false;
           $("empty").replaceChildren(el("h2", "", "请在掌机打开远程文件管理"), el("p", "", "然后使用本次显示的地址重新访问。")); }
       }
     } finally {
-      if (generation === state.loading) {
-        state.listAbort = null;
+      if (state.loading === request) {
+        state.loading = null;
         $("items").setAttribute("aria-busy", "false"); $("refresh").disabled = false;
+        if (!state.closed && !request.controller.signal.aborted && request.changed.has(state.listing?.id)) load();
       }
     }
   }
-  function refreshIfIdle(id) {
-    if (!state.closed && !state.listAbort && state.listing?.id === id) return load(id);
+  function refreshAfterChange(id) {
+    if (state.closed) return;
+    // Only the current and incoming directories can remain visible. Coalesce
+    // all changes to either one without interrupting the user's navigation.
+    if (state.loading) {
+      if (id === state.listing?.id || id === state.loading.id) state.loading.changed.add(id);
+    } else if (id === state.listing?.id) return load(id);
   }
   function openItem(item) {
     if (allowed(item, "open")) return load(item.id, { trail: [...state.trail, { id: item.id, name: item.name }] });
@@ -323,7 +337,7 @@
     else { name = await prompt(action === "mkdir" ? "新建文件夹" : "重新命名", "", action === "mkdir" ? "" : items[0].name); if (!name) return; }
     const result = await api({ op: "edit", request: uuid(), action, ids: items.map(item => item.id),
       ...(parent || action === "mkdir" ? { parent: parent || directory.id } : {}), ...(name ? { name } : {}) });
-    message(result.message || "已完成"); await refreshIfIdle(directory.id);
+    message(result.message || "已完成"); await refreshAfterChange(directory.id);
   }
   // File handles and compact descriptors stay out of the DOM; only group summaries are rendered.
   function descriptor(file, path = file.name) { return { path, size: file.size, file }; }
@@ -548,11 +562,6 @@
       }
     } catch (error) {
       if (!live()) return;
-      // Manifest conflicts terminate the group. Do not let a second, lost
-      // response turn that explicit rejection back into a resumable upload.
-      if (error.op === "manifest" && error.http === 409) {
-        merge({ state: "failed", message: error.message }); return;
-      }
       // A dropped finish/cancel reply can mask a committed result.
       phase = merge(await request("status"), error.message);
       if (live() && phase !== "publishing") throw error;
@@ -574,7 +583,7 @@
     } finally {
       if (job.controller === controller) {
         job.controller = null; job.sent.clear(); trimQueue(); renderQueue();
-        if (job.state === "done") await refreshIfIdle(job.parent);
+        if (job.state === "done") await refreshAfterChange(job.parent);
       }
     }
   }
@@ -687,7 +696,7 @@
     });
   }
   globalThis.addEventListener?.("pagehide", () => {
-    state.closed = true; state.listAbort?.abort();
+    state.closed = true; state.loading?.controller.abort();
     for (const job of state.jobs) {
       if (terminal(job) || !job.controller) continue;
       job.controller.abort(); job.controller = null; job.sent.clear();

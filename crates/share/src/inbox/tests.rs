@@ -203,9 +203,11 @@ fn manifest_rejects_alias_prefix_escape_and_private_names() {
         let status = api(&inbox, json!({"op":"status","group":group})).unwrap();
         assert_eq!(status["state"], "failed");
         assert!(status["message"].is_string());
-        if let Failure::Conflict(reason) = error {
-            assert_eq!(status["message"], reason);
-        }
+        let Failure::UploadFailed { cause, receipt } = error else {
+            panic!("manifest failure did not include a receipt");
+        };
+        assert_eq!(receipt, status);
+        assert_eq!(status["message"], cause.message());
         assert_eq!(
             api(&inbox, json!({"op":"cancel","group":group})).unwrap(),
             status

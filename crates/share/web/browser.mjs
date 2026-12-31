@@ -25,9 +25,15 @@ async function open(options) {
 async function receipts() {
   const page = await open({ viewport: {width: 1280, height: 800} });
   const requests = [];
-  let puts = 0, finishes = 0;
+  let puts = 0, finishes = 0, lists = 0, releaseList;
   await page.route("**/api", async route => {
     const data = route.request().postDataJSON();
+    if (data.op === "list" && ++lists === 1) {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      releaseList = () => route.fulfill({response});
+      return;
+    }
     if (data.op === "begin") requests.push(data.request);
     if (data.op === "begin" && requests.length === 1 || data.op === "finish" && ++finishes === 1) {
       const response = await route.fetch();
@@ -44,10 +50,18 @@ async function receipts() {
   const upload = () => page.locator("#file-input").setInputFiles({
     name: "receipt.bin", mimeType: "application/octet-stream", buffer: Buffer.from("upload"),
   });
+  // Delay an actual old snapshot across publication, then require exactly
+  // one follow-up list to reveal the new file.
+  await page.locator("#refresh").click();
+  for (let n = 0; !releaseList && n < 100; n++) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(releaseList);
   await upload();
   await page.getByRole("button", {name: "重试 / 查询"}).click();
   await page.getByText("已完成 · 设备已确认").waitFor();
+  assert.equal(lists, 1);
+  await releaseList();
   await page.locator("#items").getByText("receipt.bin").waitFor();
+  assert.equal(lists, 2);
   assert.equal(requests.length, 2);
   assert.equal(requests[0], requests[1]);
   assert.equal(puts, 1);
@@ -60,28 +74,33 @@ async function receipts() {
   await page.getByRole("button", {name: "移除记录"}).click();
   await page.locator("#items").getByText("receipt.bin").waitFor();
   assert.equal(puts, 1);
-  // A real manifest conflict is final even if the next query would fail.
-  let rejected = false, extraQueries = 0;
+  // Neither a private path nor a duplicate needs a second status query.
+  let rejected, extraQueries = 0;
   await page.route("**/api", async route => {
     const {op} = route.request().postDataJSON();
     if (op === "manifest") {
       const response = await route.fetch();
-      assert.equal(response.status(), 409);
-      rejected = true;
+      rejected = response.status();
       return route.fulfill({response});
     }
     if (rejected && op === "status") { extraQueries++; return route.abort(); }
     return route.continue();
   });
-  await page.locator("#folder-input").evaluate(input => {
-    const data = new DataTransfer();
-    for (const name of ["file", "FILE"]) data.items.add(new File(["x"], name));
-    input.files = data.files;
-    for (const file of input.files) Object.defineProperty(file, "webkitRelativePath", {value: "folder/" + file.name});
-    input.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  await page.getByText("失败 · 清单中的文件名或目录重复").waitFor();
-  assert.ok(rejected);
+  for (const [names, code, message] of [
+    [["file", "FILE"], 409, "清单中的文件名或目录重复"],
+    [[".trash/file"], 400, "请求无效"],
+  ]) {
+    rejected = null;
+    await page.locator("#folder-input").evaluate((input, names) => {
+      const data = new DataTransfer();
+      for (const name of names) data.items.add(new File(["x"], name));
+      input.files = data.files;
+      for (const file of input.files) Object.defineProperty(file, "webkitRelativePath", {value: "folder/" + file.name});
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    }, names);
+    await page.getByText("失败 · " + message).waitFor();
+    assert.equal(rejected, code);
+  }
   assert.equal(extraQueries, 0);
   assert.equal(puts, 1);
   await page.close();

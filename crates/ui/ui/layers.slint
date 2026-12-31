@@ -311,7 +311,11 @@ export component Switcher inherits Rectangle {
         opacity:root.home-entry ? min(1,root.entry*1.7)
             : root.reveal ? min(1,(1-root.travel)*1.55) : root.shrink-home ? max(0,1-root.travel*2.8) : 1;
     }
-    TouchArea { enabled:root.interactive; clicked=>{root.outside();} scroll-event(e)=>{root.wheel(e.delta-y/Palette.u);return accept;} }
+    ScrollSurface {
+        enabled:root.interactive;input-context:root.input-context;
+        tap=>{root.outside();}
+        wheel(dx,dy)=>{root.wheel(dy);}
+    }
     Rectangle {
         x:0px;y:0px;width:root.width;height:root.card-area;clip:true;
         Label {visible:root.data.total==0;opacity:root.cards-opacity;

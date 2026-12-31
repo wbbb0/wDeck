@@ -109,6 +109,45 @@ impl Contacts {
         }
         !self.require_start.get()
     }
+
+    fn list_touch(&self, w: &Deck, id: u64, phase: TouchPhase) {
+        let tasks = || w.get_role() == "switcher" && w.get_active() && !w.get_nested_sidebar();
+        if phase == TouchPhase::Started && self.keyboard.get().is_none() {
+            if !(tasks() || w.get_gallery() && !w.get_modal()) {
+                let data = if w.get_modal() {
+                    w.get_dialog_data()
+                } else if w.get_page() {
+                    w.get_data()
+                } else {
+                    return;
+                };
+                if !data.order.active && !data.tunable && !data.ranges {
+                    return;
+                }
+            }
+            self.list.set(Some(id));
+        } else if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            let owner = self.list.take();
+            if owner.is_none() || phase == TouchPhase::Ended {
+                return;
+            }
+            cancel_slider(w);
+            if tasks() || w.get_gallery() {
+                w.set_footer_context(w.get_footer_context().wrapping_add(1));
+                w.set_dialog_context(w.get_dialog_context().wrapping_add(1));
+                if w.get_gallery() {
+                    dispatch(Action::Gesture("cancel".into(), 0., 0.));
+                }
+            } else {
+                let data = w.get_data();
+                if data.tunable {
+                    dispatch(Action::Gesture("tune:cancel-native".into(), 0., 0.));
+                } else if data.order.active {
+                    dispatch(Action::Gesture("order:cancel".into(), 0., 0.));
+                }
+            }
+        }
+    }
 }
 
 // Invalidate before Winit turns a cancelled contact into a mouse release.
@@ -295,42 +334,10 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
             {
                 keyboard_contact.set(Some(touch.id));
             }
-            if list_contact.get().is_some() {
-                if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
-                    list_contact.set(None);
-                    if touch.phase == TouchPhase::Cancelled {
-                        if let Some(w) = weak.upgrade() {
-                            cancel_slider(&w);
-                            let data = w.get_data();
-                            if w.get_gallery() {
-                                w.set_footer_context(w.get_footer_context().wrapping_add(1));
-                                w.set_dialog_context(w.get_dialog_context().wrapping_add(1));
-                                dispatch(Action::Gesture("cancel".into(), 0., 0.));
-                            } else if data.tunable {
-                                dispatch(Action::Gesture("tune:cancel-native".into(), 0., 0.));
-                            } else if data.order.active {
-                                dispatch(Action::Gesture("order:cancel".into(), 0., 0.));
-                            }
-                        }
-                    }
+            if touch.phase != TouchPhase::Moved {
+                if let Some(w) = weak.upgrade() {
+                    native.list_touch(&w, touch.id, touch.phase);
                 }
-            } else if touch.phase == TouchPhase::Started
-                && keyboard_contact.get().is_none()
-                && weak.upgrade().is_some_and(|w| {
-                    if w.get_gallery() && !w.get_modal() {
-                        return true;
-                    }
-                    let data = if w.get_modal() {
-                        w.get_dialog_data()
-                    } else if w.get_page() {
-                        w.get_data()
-                    } else {
-                        return false;
-                    };
-                    data.order.active || data.tunable || data.ranges
-                })
-            {
-                list_contact.set(Some(touch.id));
             }
         } else if blocked {
             return EventResult::PreventDefault;
@@ -740,6 +747,90 @@ fn mark_window(w: &Deck, role: Role, conn: &x11rb::rust_connection::RustConnecti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_grid_owns_one_finger_and_cancellation_cannot_tap() {
+        use slint::platform::{
+            software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+            Platform, PointerEventButton, WindowAdapter, WindowEvent,
+        };
+        use std::{cell::Cell, rc::Rc};
+        struct Headless;
+        impl Platform for Headless {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+            }
+        }
+        slint::platform::set_platform(Box::new(Headless)).unwrap();
+        let w = Deck::new().unwrap();
+        w.window().set_size(slint::PhysicalSize::new(1200, 675));
+        w.set_role("switcher".into());
+        w.set_active(true);
+        w.set_switcher_ready(true);
+        w.set_switcher_data(SheetData {
+            lines: [Line {
+                id: "app".into(),
+                details: true,
+                ..Default::default()
+            }]
+            .as_slice()
+            .into(),
+            total: 1,
+            ..Default::default()
+        });
+        w.show().unwrap();
+        sample_presentation(&w);
+        let taps = Rc::new(Cell::new(0));
+        let clicks = taps.clone();
+        w.on_click(move |id| {
+            assert_eq!(id, "app");
+            clicks.set(clicks.get() + 1);
+        });
+        let menus = Rc::new(Cell::new(0));
+        let opens = menus.clone();
+        w.on_context(move |id| {
+            assert_eq!(id, "app");
+            opens.set(opens.get() + 1);
+        });
+        let contacts = Contacts::default();
+        let tap = |id, end, position| {
+            let button = PointerEventButton::Left;
+            assert!(contacts.allow(id, TouchPhase::Started, false));
+            contacts.list_touch(&w, id, TouchPhase::Started);
+            w.window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            let second = contacts.allow(8, TouchPhase::Started, false);
+            assert!(contacts.allow(id, end, false));
+            contacts.list_touch(&w, id, end);
+            // Slint emits a primary release for native cancellation as well.
+            w.window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            (second, taps.get(), menus.get())
+        };
+        let card = slint::LogicalPosition::new(160., 120.);
+        let close = slint::LogicalPosition::new(370., 40.);
+        let footer = w.get_footer_context();
+        assert_eq!(tap(7, TouchPhase::Cancelled, card), (false, 0, 0));
+        assert_ne!(w.get_footer_context(), footer);
+        sample_presentation(&w);
+        assert_eq!(tap(9, TouchPhase::Cancelled, close), (false, 0, 0));
+        sample_presentation(&w);
+        assert_eq!(tap(7, TouchPhase::Ended, card), (false, 1, 0));
+        assert_eq!(tap(9, TouchPhase::Ended, close), (false, 1, 1));
+        let backs = Rc::new(Cell::new(0));
+        let count = backs.clone();
+        w.on_action(move |action| {
+            assert_eq!(action, "B");
+            count.set(count.get() + 1);
+        });
+        let outside = slint::LogicalPosition::new(580., 650.);
+        tap(7, TouchPhase::Cancelled, outside);
+        assert_eq!(backs.get(), 0);
+        sample_presentation(&w);
+        tap(7, TouchPhase::Ended, outside);
+        assert_eq!(backs.get(), 1);
+        assert_eq!(contacts.list.get(), None);
+    }
 
     #[test]
     fn only_the_captured_finger_can_move_or_end_a_slider() {

@@ -28,6 +28,12 @@
 - 在发布、选择、删除、撤销或本机替换前后断网或重启，检查重开后只读核对。确认版本及整套内容完全一致后再更新基线。保留原版本数和本机文件作对照，两端都变化时必须重新选择。分别验证没有存档、已知本机清除、有效的空树和远端删除。
 - 定向运行 `cargo test --locked -p wdeck-saves` 和 `cargo test --locked -p wdeck-session save_sync`。隔离 X11 下的 `frame_actor_sync` 系列验证写锁、只读库、退出、撤权、回执遗失、重新上线和预取范围。记录一次回执处理时长和实际写入次数，不能据此推断掌机帧率。
 
+### 中断后的确认与批次
+
+- 本机领先且唯一远端头是本机祖先时，选择远端。在保护性保存发布前、发布后、正式选择获准后分别中断。重开后仍须允许选择原存档。只读核对不得上传或替换本机。重新确认时，旧票据和缺少对应证据的隐藏版本都应被拒绝。
+- 用只读测试库模拟退出记账失败，切换另一目标后分别测试退出记账成功和失败，再切回原目标。原目标的待核对标记和祖先应保留。恢复写入后重开库复核。保存目录失败时确认页应保留，可直接重试。
+- 在「立即同步全部」期间仅核对出本机领先，应仍显示等待上传且批次列出待处理数量。相同情况可放行前台游玩。隔离 X11 的 `frame_actor_sync_resume_bulk_pending` 输出 1000 和 5000 个待办的首次与重复入队时间，核对队列去重和先核对再上传的顺序。
+
 ## 回环联调与验证边界
 
 定向单测可运行 `cargo test --locked -p wdeck-session --bin wdeck-session -- save_settings pages::save_sync pages::settings_navigation`。`bash tools/check-linux --ui` 包含 `storage_actor_save_settings_commits_only_a_confirmed_live_folder` 和 `frame_actor_sync_launch_denies_failures_and_late_downloads`。两者用隔离会话核对目录授权、失败确认及迟到回执，不依赖真实服务器。

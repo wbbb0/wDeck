@@ -312,6 +312,12 @@ fn storage_actor_save_settings_commits_only_a_confirmed_live_folder() -> Result<
         core.field(SETTINGS, review.revision, "apply", String::new())?;
         assert!(core.save_config.target.is_none());
         apply(&mut core, "choose", "")?;
+        core.db.execute_batch("PRAGMA query_only=ON")?;
+        apply(&mut core, "apply", "")?;
+        assert!(core.save_config.target.is_none());
+        assert!(save_settings::load(&core.db)?.target.is_none());
+        assert!(matches!(core.pages.save_picker, Picker::Review(_)));
+        core.db.execute_batch("PRAGMA query_only=OFF")?;
         apply(&mut core, "apply", "")?;
     }
     let saved = save_settings::load(&core.db)?;

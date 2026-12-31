@@ -193,7 +193,9 @@ impl Core {
                     card(GameTaskKind::Idle, "已同步")
                 };
                 permit = !conflict && status != SyncStatus::Behind;
-                success = permit;
+                // Ahead may release play. A read-only check did not finish
+                // the upload on behalf of a manual batch.
+                success = permit && !pending;
                 detail.task = Some(task);
                 detail.result = Some(result);
             }
@@ -223,11 +225,9 @@ impl Core {
                 detail.retry = Some(Instant::now() + scheduler::RETRY);
             }
             attention = Some(message);
-        } else if success || local_only {
+        } else if permit {
             detail.notified = false;
-            if self.missed_play(id) {
-                self.sync.unrecorded.remove(&id);
-            }
+            self.forget_play(id);
             self.notices.retire_task(&format!("save-sync:{id}"));
         }
         self.sync.details.insert(id, detail);

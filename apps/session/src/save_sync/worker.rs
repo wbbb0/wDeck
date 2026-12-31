@@ -429,7 +429,7 @@ impl Job {
                 }
                 return Ok(result);
             }
-            sync::run(rem, req, stop, |done, total| {
+            let report = |done: u64, total: u64| {
                 if !transfers {
                     return;
                 }
@@ -441,7 +441,13 @@ impl Job {
                 if progress.replace(percent) != percent {
                     let _ = self.tx.try_send(Message::Progress(self.serial, percent));
                 }
-            })
+            };
+            if let Some(proof) = proof.filter(|_| matches!(req.operation, Operation::Choose { .. }))
+            {
+                sync::confirm_choice(rem, req, proof, stop, report)
+            } else {
+                sync::run(rem, req, stop, report)
+            }
         };
         let mut result = if matches!(action, Operation::Inspect) {
             let mut answer = run(&mut rem, action)?;

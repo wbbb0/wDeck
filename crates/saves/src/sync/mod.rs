@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use uuid::Uuid;
-pub use worker::{inspect_commit, launch_base, run};
+pub use worker::{confirm_choice, inspect_commit, launch_base, run};
 
 /// All paths are scoped to the configured remote folder. Missing directory
 /// listings are empty. Never silently truncate a list or replace an object.
@@ -129,6 +129,15 @@ pub struct Ticket {
     local: Option<String>,
 }
 
+// A protective Save is an intermediate step of a choice. Its only parent
+// may cease to be a head before the user-selected resolution is published.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct ProtectedChoice {
+    selected: Option<String>,
+    old_head: Option<String>,
+    saved: Option<String>,
+}
+
 /// One immutable record identifies the exact tree, parents, author and action.
 /// A later grant supersedes the first only after the earlier record was read
 /// back and the history validated. No save data or remote credentials here.
@@ -141,6 +150,8 @@ pub struct CommitProof {
     publication: Option<history::Kind>,
     before: Option<String>,
     heads: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protection: Option<ProtectedChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     apply_from: Option<([u8; 32], bool)>,
 }
@@ -178,6 +189,7 @@ impl CommitProof {
             publication: None,
             before: None,
             heads: None,
+            protection: None,
             apply_from: Some((revision, had_tree)),
         })
     }

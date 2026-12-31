@@ -173,7 +173,7 @@ fn frame_actor_sync_launch_denies_failures_and_late_downloads() -> Result<()> {
         launched.try_recv(),
         Ok(crate::run::Start::Game(..))
     ));
-    assert!(launched.is_empty() && core.sync.launched.contains(&id));
+    assert!(launched.is_empty() && core.sync.launched.contains_key(&id));
     Ok(())
 }
 
@@ -384,7 +384,9 @@ fn frame_actor_sync_failed_exit_keeps_ancestry_and_retries_after_unlock() -> Res
     assert!(core.save_track(id, track.clone())?);
     let run = Uuid::new_v4();
     core.pending_player.insert(id.to_string(), run);
-    core.sync.launched.insert(id);
+    core.sync
+        .launched
+        .insert(id, core.save_config.target.clone().unwrap());
     let other = rusqlite::Connection::open(core.db.path().unwrap())?;
     other.execute_batch("BEGIN IMMEDIATE")?;
     let start = Instant::now();
@@ -524,6 +526,25 @@ fn frame_actor_sync_publication_grant_and_lost_final_write_recover_by_inspection
     core.sync_message(done(12))?;
     assert_eq!(core.sync_status(id).detail, "new decision");
     assert_eq!(core.track(id), recorded);
+    // Inspecting an unresolved grant during a manual batch may establish a
+    // pending upload. No version was published by that check.
+    let mut batch = active(17);
+    batch.kind = Kind::Batch;
+    core.sync.active.insert(id, batch);
+    core.sync.manual_all = Some((HashSet::from([id]), 0));
+    let mut ahead = done(17);
+    if let Message::Done(_, reply) = &mut ahead {
+        if let Ok(Reply::Checked { result, .. }) = reply.as_mut() {
+            result.status = SyncStatus::Ahead;
+        }
+    }
+    core.sync_message(ahead)?;
+    assert_eq!(core.sync_summary(), "有 1 款游戏需要处理");
+    assert!(core.track(id).pair.pending);
+    assert!(core.sync.details[&id].retry.is_some());
+    assert_eq!(core.db.total_changes(), writes + 2);
+    assert!(core.save_track(id, recorded.clone())?);
+    let before_inspection = core.db.total_changes();
     let mut inspection = active(13);
     inspection.kind = Kind::Inspect;
     core.sync.active.insert(id, inspection);
@@ -537,7 +558,7 @@ fn frame_actor_sync_publication_grant_and_lost_final_write_recover_by_inspection
     core.sync_message(checked)?;
     assert!(core.track(id).pair.review.is_none());
     assert_eq!(core.track(id).pair.base, outcome.base);
-    assert_eq!(core.db.total_changes(), writes + 2);
+    assert_eq!(core.db.total_changes(), before_inspection + 1);
     let saved = core.track(id);
     let mut current = outcome.clone();
     current.status = SyncStatus::Current;
@@ -558,7 +579,7 @@ fn frame_actor_sync_publication_grant_and_lost_final_write_recover_by_inspection
         ))?;
     }
     assert_eq!(core.track(id), saved);
-    assert_eq!(core.db.total_changes(), writes + 2);
+    assert_eq!(core.db.total_changes(), before_inspection + 1);
     // Even a well-formed late local fallback cannot erase the known ancestor.
     let mut local = active(16);
     local.kind = Kind::Local;
@@ -617,5 +638,108 @@ fn frame_actor_sync_reenable_keeps_pending_and_failed_association_stays_actionab
     assert_eq!(core.track(id), prior);
     assert_eq!(core.sync.queue.pop_front(), Some((id, Kind::Upload, None)));
     assert!(core.sync.queue.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_sync_unrecorded_exit_belongs_to_one_target() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut core, id) = actor(&temp)?;
+    let a = core.save_config.target.clone();
+    let mut b = a.clone().unwrap();
+    b.parts.push("other".into());
+    let mut previous = core.track(id);
+    previous.pair.base = Some(wdeck_saves::sync::launch_base(
+        Uuid::new_v4(),
+        None,
+        None,
+        &Cancellation::default(),
+    )?);
+    assert!(core.save_track(id, previous.clone())?);
+    for fail_b in [true, false] {
+        core.db.execute_batch("PRAGMA query_only=ON")?;
+        core.sync
+            .launched
+            .insert(id, core.save_config.target.clone().unwrap());
+        core.sync_exit(id)?;
+        assert!(core.missed_play(id));
+        core.save_config.target = Some(b.clone());
+        core.sync_config_changed()?;
+        if !fail_b {
+            core.db.execute_batch("PRAGMA query_only=OFF")?;
+        }
+        core.sync
+            .launched
+            .insert(id, core.save_config.target.clone().unwrap());
+        core.sync_exit(id)?;
+        assert_eq!(core.missed_play(id), fail_b);
+        core.save_config.target = a.clone();
+        core.sync_config_changed()?;
+        assert!(core.missed_play(id));
+        assert_eq!(core.track(id).pair.base, previous.pair.base);
+        core.resume_sync(id, false);
+        assert_eq!(core.sync.queue.front(), Some(&(id, Kind::Inspect, None)));
+    }
+    core.sync = State::open(&core.db)?;
+    assert_eq!(core.track(id).pair.review, Some(Review::Compare));
+    assert_eq!(core.track(id).pair.base, previous.pair.base);
+    for n in 0..=PARKED_LIMIT {
+        let target = RemotePath {
+            parts: vec![n.to_string()],
+            ..b.clone()
+        };
+        assert!(core.can_park_sync_exits(&target));
+        core.save_config.target = Some(target);
+        core.remember_play(id);
+        core.remember_play(id);
+    }
+    assert!(!core.can_park_sync_exits(&b));
+    assert!(core.can_park_sync_exits(core.save_config.target.as_ref().unwrap()));
+    assert_eq!(core.sync.unrecorded[&id].len(), PARKED_LIMIT + 1);
+    core.forget_play(id);
+    assert!(core.can_park_sync_exits(&b));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_sync_resume_bulk_pending() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut core, _) = actor(&temp)?;
+    let mut order = Vec::new();
+    for count in [1000, 5000] {
+        for i in order.len()..count {
+            let id = Uuid::new_v4();
+            let mut track = core.track(id);
+            track.pair.pending = true;
+            if i % 2 == 0 {
+                track.pair.review = Some(Review::Compare);
+            }
+            core.sync.tracks.insert(id, track);
+            order.push((i as i64, id));
+        }
+        core.sync.queue.clear();
+        core.sync.details.clear();
+        let start = Instant::now();
+        core.resume_library(&order);
+        let first = start.elapsed();
+        let start = Instant::now();
+        core.resume_library(&order);
+        println!(
+            "resume {count} pending first={first:?} repeat={:?}",
+            start.elapsed()
+        );
+        assert_eq!(core.sync.queue.len(), count);
+        assert_eq!(core.sync.queue.front().unwrap().1, Kind::Inspect);
+        assert_eq!(core.sync.queue.back().unwrap().1, Kind::Upload);
+    }
+    core.sync.queue.clear();
+    core.request_sync(order[0].1, Kind::Prefetch);
+    core.request_sync(order[1].1, Kind::Manual);
+    core.resume_library(&order[..2]);
+    assert_eq!(core.sync.queue.len(), 2);
+    assert_eq!(core.sync.queue[0], (order[1].1, Kind::Manual, None));
+    assert_eq!(core.sync.queue[1], (order[0].1, Kind::Inspect, None));
     Ok(())
 }

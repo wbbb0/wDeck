@@ -21,9 +21,9 @@ impl Core {
 
     // Stable eligibility is checked by callers against the new record, even
     // during a library reload. pump_sync rechecks transient locks at dispatch.
-    pub(super) fn resume_sync(&mut self, id: Uuid, prefetch: bool) {
+    fn resume_kind(&mut self, id: Uuid, prefetch: bool) -> Option<Kind> {
         if self.sync.launch.is_some_and(|(game, _)| game == id) {
-            return;
+            return None;
         }
         if let Some(detail) = self.sync.details.get_mut(&id).filter(|d| d.awaiting_user()) {
             detail.retry = None;
@@ -35,73 +35,83 @@ impl Core {
                     "请选择要关联的游戏"
                 },
             ));
-            return;
+            return None;
         }
         let pair = self
             .sync
             .tracks
             .get(&id)
             .and_then(|t| t.pair_at(&self.save_config.target));
-        let op = if pair.is_some_and(|p| p.review.is_some()) || self.missed_play(id) {
-            Kind::Inspect
+        if pair.is_some_and(|p| p.review.is_some()) || self.missed_play(id) {
+            Some(Kind::Inspect)
         } else if pair.is_some_and(|p| p.pending) {
-            Kind::Upload
-        } else if prefetch {
-            Kind::Prefetch
+            Some(Kind::Upload)
         } else {
-            return;
-        };
-        let queued = match op {
-            Kind::Upload => Some(card(GameTaskKind::PendingUpload, "等待上传")),
-            Kind::Inspect => Some(card(GameTaskKind::Syncing, "等待核对存档")),
-            _ => None,
-        };
-        self.request_sync(id, op);
-        if queued.is_some()
-            && self
-                .sync
-                .queue
-                .iter()
-                .any(|(game, kind, _)| *game == id && matches!(kind, Kind::Upload | Kind::Inspect))
-        {
-            self.sync.details.entry(id).or_default().task = queued;
+            prefetch.then_some(Kind::Prefetch)
+        }
+    }
+
+    pub(super) fn resume_sync(&mut self, id: Uuid, prefetch: bool) {
+        if let Some(kind) = self.resume_kind(id, prefetch) {
+            self.request_sync(id, kind);
         }
     }
 
     pub(super) fn request_sync(&mut self, id: Uuid, kind: Kind) {
         self.queue_sync(id, kind, None)
     }
-    pub(super) fn queue_sync(&mut self, id: Uuid, kind: Kind, intent: Option<Uuid>) {
-        let s = &mut self.sync;
+
+    fn accepts_sync(
+        &self,
+        id: Uuid,
+        kind: &Kind,
+        intent: Option<Uuid>,
+        queued_silent: Option<bool>,
+    ) -> bool {
+        let s = &self.sync;
         if intent.is_none()
             && (s.launch.is_some_and(|(game, _)| game == id)
                 || s.details.get(&id).is_some_and(|d| d.decision.is_some()))
         {
-            return;
+            return false;
         }
-        if matches!(kind, Kind::Batch | Kind::Upload | Kind::Inspect)
-            && (s
-                .queue
-                .iter()
-                .any(|(other, k, _)| *other == id && !k.silent())
-                || s.active
-                    .get(&id)
-                    .is_some_and(|a| !a.kind.silent() && !a.stop.is_cancelled()))
-        {
-            return;
+        let active = s.active.get(&id).filter(|a| !a.stop.is_cancelled());
+        if matches!(kind, Kind::Batch | Kind::Upload | Kind::Inspect) {
+            return queued_silent != Some(false) && active.is_none_or(|a| a.kind.silent());
         }
-        if kind.silent()
-            && (s.queue.iter().any(|(other, _, _)| *other == id)
-                || s.active.get(&id).is_some_and(|a| !a.stop.is_cancelled()))
-        {
-            return;
+        !kind.silent() || queued_silent.is_none() && active.is_none()
+    }
+
+    pub(super) fn queue_sync(&mut self, id: Uuid, kind: Kind, intent: Option<Uuid>) {
+        let queued = self
+            .sync
+            .queue
+            .iter()
+            .find(|v| v.0 == id)
+            .map(|v| v.1.silent());
+        if self.accepts_sync(id, &kind, intent, queued) {
+            if queued.is_some() {
+                self.sync.queue.retain(|(i, _, _)| *i != id);
+            }
+            self.push_sync(id, kind, intent);
         }
+    }
+
+    fn push_sync(&mut self, id: Uuid, kind: Kind, intent: Option<Uuid>) {
+        let s = &mut self.sync;
         if let Some(a) = s.active.get(&id) {
             if !a.committing && (matches!(kind, Kind::Play | Kind::Local) || a.kind.silent()) {
                 a.stop.cancel();
             }
         }
-        s.queue.retain(|(i, _, _)| *i != id);
+        let task = match kind {
+            Kind::Upload => Some(card(GameTaskKind::PendingUpload, "等待上传")),
+            Kind::Inspect => Some(card(GameTaskKind::Syncing, "等待核对存档")),
+            _ => None,
+        };
+        if let Some(task) = task {
+            s.details.entry(id).or_default().task = Some(task);
+        }
         if matches!(
             kind,
             Kind::Play | Kind::Local | Kind::Resolve(_) | Kind::Test
@@ -111,6 +121,7 @@ impl Core {
             s.queue.push_back((id, kind, intent));
         }
     }
+
     pub(super) fn enqueue_library(&mut self, kind: Kind) -> usize {
         let ids: Vec<_> = self
             .games
@@ -157,10 +168,43 @@ impl Core {
     }
 
     pub(super) fn resume_library(&mut self, order: &[(i64, Uuid)]) {
-        for (n, &(_, id)) in order.iter().enumerate() {
-            self.resume_sync(id, n < RECENT);
+        self.resume_batch(
+            order
+                .iter()
+                .enumerate()
+                .map(|(n, &(_, id))| (id, n < RECENT)),
+        );
+    }
+
+    fn resume_batch(&mut self, jobs: impl ExactSizeIterator<Item = (Uuid, bool)>) {
+        if jobs.len() == 0 {
+            return;
         }
-        if !order.is_empty() {
+        // Look up each existing job once. A pending upload or inspection may
+        // replace a silent request, never an explicit action for that game.
+        let mut queued: HashMap<_, _> = self
+            .sync
+            .queue
+            .iter()
+            .map(|(id, kind, _)| (*id, kind.silent()))
+            .collect();
+        let mut ready = Vec::new();
+        for (id, prefetch) in jobs {
+            let Some(kind) = self.resume_kind(id, prefetch) else {
+                continue;
+            };
+            if self.accepts_sync(id, &kind, None, queued.get(&id).copied()) {
+                queued.insert(id, kind.silent());
+                ready.push((id, kind));
+            }
+        }
+        if !ready.is_empty() {
+            self.sync
+                .queue
+                .retain(|(id, kind, _)| !kind.silent() || queued[id]);
+            for (id, kind) in ready {
+                self.push_sync(id, kind, None);
+            }
             self.sync
                 .queue
                 .make_contiguous()
@@ -237,31 +281,37 @@ impl Core {
         }
         if now >= self.sync.retry || reconnect {
             self.sync.retry = now + Duration::from_secs(5);
-            let due: Vec<_> = self
+            let due: HashSet<_> = self
                 .sync
                 .details
                 .iter()
                 .filter_map(|(id, d)| d.retry.filter(|t| *t <= now || reconnect).map(|_| *id))
                 .collect();
-            for id in due {
-                if self
+            if !due.is_empty() {
+                let mut ready: Vec<_> = self
                     .games
                     .iter()
-                    .any(|g| g.install.id == id && self.eligible(g))
-                    && !self.tasks.present(&id.to_string())
-                {
+                    .filter(|g| {
+                        due.contains(&g.install.id)
+                            && self.eligible(g)
+                            && !self.tasks.present(&g.id())
+                    })
+                    .map(|g| g.install.id)
+                    .collect();
+                for &id in &ready {
                     if self.missed_play(id) {
                         let mut track = self.track(id);
                         track.pair.pending = true;
                         track.pair.review.get_or_insert(Review::Compare);
-                        if !self.save_track(id, track)? {
+                        if self.save_track(id, track)? {
+                            self.forget_play(id);
+                        } else {
                             self.remember_play(id);
-                            continue;
                         }
-                        self.sync.unrecorded.remove(&id);
                     }
-                    self.resume_sync(id, false)
                 }
+                ready.retain(|id| !self.missed_play(*id));
+                self.resume_batch(ready.into_iter().map(|id| (id, false)));
             }
         }
         if now >= self.sync.heartbeat {

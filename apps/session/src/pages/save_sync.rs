@@ -370,18 +370,27 @@ impl Core {
             .is_ok_and(|info| destination(info, target))
     }
 
-    fn save_sync_config(&mut self, next: Config) -> Result<()> {
+    fn save_sync_config(&mut self, next: Config) -> Result<bool> {
         if next != self.save_config {
+            if next.target != self.save_config.target
+                && next
+                    .target
+                    .as_ref()
+                    .is_some_and(|dir| !self.can_park_sync_exits(dir))
+            {
+                self.inform("请先切回原目录核对未记录的存档");
+                return Ok(false);
+            }
             if !next.store(&self.db)? {
                 self.inform("暂时无法保存同步设置，请重试");
-                return Ok(());
+                return Ok(false);
             }
             self.save_config = next;
             if self.sync_config_changed().is_err() {
                 self.inform("设置已保存，无法刷新同步状态");
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn save_settings_field(&mut self, key: &str, value: String) -> Result<()> {
@@ -473,11 +482,12 @@ impl Core {
                 Picker::Review(dir) if key == "apply" => {
                     let target = dir.path.clone();
                     if self.can_sync_to(&target) {
-                        self.save_sync_config(Config {
+                        if self.save_sync_config(Config {
                             target: Some(target),
                             ..self.save_config.clone()
-                        })?;
-                        self.pages.save_picker = Picker::Closed;
+                        })? {
+                            self.pages.save_picker = Picker::Closed;
+                        }
                     } else {
                         self.inform("连接已更改，请重新选择");
                         self.pages.save_picker = Picker::Connections;

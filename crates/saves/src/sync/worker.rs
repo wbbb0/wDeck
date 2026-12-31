@@ -56,6 +56,59 @@ pub fn inspect_commit(
     run_inner(store, request, cancel, |_, _| {}, Some(proof))
 }
 
+/// Confirm a fresh user choice after an interrupted publication. The proof
+/// comes from the same installation and target, never from the UI ticket.
+pub fn confirm_choice(
+    store: &mut dyn Store,
+    request: Request<'_>,
+    proof: &CommitProof,
+    cancel: &Cancellation,
+    progress: impl FnMut(u64, u64),
+) -> Result<Outcome> {
+    if !matches!(request.operation, Operation::Choose { .. })
+        || request.game != proof.group
+        || request.device.id != proof.device
+    {
+        return Err(changed());
+    }
+    run_inner(store, request, cancel, progress, Some(proof))
+}
+
+fn protected_choice(
+    proof: &CommitProof,
+    history: &History,
+    base: Option<&Baseline>,
+) -> Result<Option<ProtectedChoice>> {
+    let Some(mut choice) = proof.protection.clone() else {
+        return Ok(None);
+    };
+    // A completed resolution supersedes its protective publication. A
+    // competing descendant must also be offered on its own current terms.
+    if proof.publication == Some(Kind::Resolve) && history.get(&proof.version).is_ok() {
+        return Ok(None);
+    }
+    let saved = choice.saved.get_or_insert_with(|| proof.version.clone());
+    if !history.heads.contains(saved) {
+        return Ok(None);
+    }
+    let record = history.get(saved)?;
+    let parent = base.and_then(|b| b.parent.as_ref());
+    if record.kind != Kind::Save
+        || record.device.id != proof.device
+        || record.parents.iter().ne(parent)
+        || choice
+            .old_head
+            .as_ref()
+            .is_some_and(|id| Some(id) != parent)
+    {
+        return Err(changed());
+    }
+    if let Some(selected) = &choice.selected {
+        history.get(selected)?;
+    }
+    Ok(Some(choice))
+}
+
 fn run_inner(
     store: &mut dyn Store,
     request: Request<'_>,
@@ -76,11 +129,18 @@ fn run_inner(
     let id = local.as_ref().map(Tree::id).transpose()?;
     let history = History::load(store, game, cancel)?;
     history.check_base(request.base)?;
+    let protection = proof
+        .map(|p| protected_choice(p, &history, request.base))
+        .transpose()?
+        .flatten();
     // A missing tip manifest or missing object is a transport/data error,
     // never a reason to silently roll back to an older complete version.
     if !history.heads.is_empty() {
         let available = chunks(store, game)?;
-        for head in &history.heads {
+        let old_head = protection
+            .as_ref()
+            .and_then(|choice| choice.old_head.as_ref());
+        for head in history.heads.iter().chain(old_head) {
             check_cancel(cancel)?;
             let c = history.get(head)?;
             if let Some(tree) = &c.tree {
@@ -97,11 +157,12 @@ fn run_inner(
         },
         request: &request,
         history,
+        protection,
         local,
         id,
         base: request.base.cloned(),
     };
-    if let Some(proof) = proof {
+    if let Some(proof) = proof.filter(|_| request.operation == Operation::Inspect) {
         return worker.reconcile(proof);
     }
     worker.execute()
@@ -111,6 +172,7 @@ struct Worker<'a, 'b> {
     io: Transfer<'a>,
     request: &'a Request<'b>,
     history: History,
+    protection: Option<ProtectedChoice>,
     local: Option<Tree>,
     id: Option<String>,
     base: Option<Baseline>,
@@ -175,6 +237,17 @@ impl Worker<'_, '_> {
     }
 
     fn reconcile(&mut self, proof: &CommitProof) -> Result<Outcome> {
+        if proof.protection.is_some() && proof.publication == Some(Kind::Save)
+            || self.protection.is_some()
+        {
+            // Even a matching unique head only proves that the backup exists.
+            // The prior head remains selectable, but is not a live tip.
+            let mut result = self.outcome(Status::Stale)?;
+            if let Some(id) = self.protection.as_ref().and_then(|p| p.old_head.as_ref()) {
+                result.heads.insert(0, self.history.get(id)?.version(id));
+            }
+            return Ok(result);
+        }
         if let [head] = self.history.heads.as_slice() {
             let record = self.history.get(head)?;
             if head == &proof.version
@@ -297,7 +370,8 @@ impl Worker<'_, '_> {
 
     // Save is a child of the actual parent only, even if another device
     // finished while the game was running. Never absorb an unseen branch.
-    fn save(&mut self, confirmed: bool) -> Result<Option<String>> {
+    fn save(&mut self, protection: Option<ProtectedChoice>) -> Result<Option<String>> {
+        let confirmed = protection.is_some();
         // An unpublished choice needs a protective save and a resolution.
         self.history
             .reserve_versions(self.io.store, if confirmed { 2 } else { 1 })?;
@@ -324,15 +398,19 @@ impl Worker<'_, '_> {
         if confirmed && !unchanged {
             return Ok(None);
         }
-        let id = self
-            .history
-            .commit(self.io.store, record, self.id.clone(), self.io.cancel)?;
+        let id = self.history.commit(
+            self.io.store,
+            record,
+            self.id.clone(),
+            protection,
+            self.io.cancel,
+        )?;
         self.adopt(&id)?;
         Ok(Some(id))
     }
 
     fn upload(&mut self) -> Result<Outcome> {
-        let id = self.save(false)?.ok_or_else(changed)?;
+        let id = self.save(None)?.ok_or_else(changed)?;
         if self.history.heads.len() > 1 {
             self.outcome(Status::Conflict)
         } else if self.history.heads.first() == Some(&id) {
@@ -364,6 +442,7 @@ impl Worker<'_, '_> {
     fn confirm(&mut self, operation: &Operation) -> Result<Outcome> {
         use Status::*;
         let mut parents = self.history.heads.clone();
+        let mut protection = None;
         let (kind, choice) = match operation {
             Operation::Delete { .. } => (Kind::Delete, None),
             Operation::Undo { version, .. } => {
@@ -379,6 +458,17 @@ impl Worker<'_, '_> {
                 (Kind::Undo, Some(version.clone()))
             }
             Operation::Choose { version, .. } => {
+                if let Some(mut earlier) = self.protection.take() {
+                    if let Some(old) = &earlier.old_head {
+                        parents.push(old.clone());
+                    }
+                    let saved = earlier.saved.as_ref().ok_or_else(changed)?;
+                    if self.id == self.history.get(saved)?.tree {
+                        self.adopt(saved)?;
+                    }
+                    earlier.selected.clone_from(version);
+                    protection = Some(earlier);
+                }
                 if parents.is_empty()
                     || version.as_ref().is_some_and(|id| !parents.contains(id))
                     || (version.is_none() && self.id.is_none())
@@ -388,13 +478,21 @@ impl Worker<'_, '_> {
                 // Preserve a previously unpublished local choice before a
                 // remote selection, so either full set can be recovered.
                 if self.dirty() {
-                    let mut expected = parents.clone();
-                    if let Some(parent) = self.parent() {
+                    let mut expected = self.history.heads.clone();
+                    let old_head = self.parent().filter(|id| parents.contains(id)).cloned();
+                    if let Some(parent) = &old_head {
                         expected.retain(|id| id != parent);
                     }
-                    let Some(id) = self.save(true)? else {
+                    let mut evidence = ProtectedChoice {
+                        selected: version.clone(),
+                        old_head,
+                        saved: None,
+                    };
+                    let Some(id) = self.save(Some(evidence.clone()))? else {
                         return self.outcome(Stale);
                     };
+                    evidence.saved = Some(id.clone());
+                    protection = Some(evidence);
                     expected.push(id.clone());
                     expected.sort();
                     if self.history.heads != expected {
@@ -426,9 +524,13 @@ impl Worker<'_, '_> {
             return self.outcome(Stale);
         }
         let record = self.record(kind, parents, tree, bytes);
-        let id = self
-            .history
-            .commit(self.io.store, record, self.id.clone(), self.io.cancel)?;
+        let id = self.history.commit(
+            self.io.store,
+            record,
+            self.id.clone(),
+            protection,
+            self.io.cancel,
+        )?;
         if self.history.heads != [id.clone()] {
             return self.outcome(Conflict);
         }

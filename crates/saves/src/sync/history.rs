@@ -80,7 +80,7 @@ impl Commit {
         Ok(())
     }
 
-    fn version(&self, id: &str) -> Version {
+    pub(super) fn version(&self, id: &str) -> Version {
         Version {
             id: id.into(),
             device: self.device.clone(),
@@ -235,6 +235,7 @@ impl History {
         store: &mut dyn Store,
         record: Commit,
         before: Option<String>,
+        protection: Option<ProtectedChoice>,
         cancel: &Cancellation,
     ) -> Result<String> {
         record.validate(self.game)?;
@@ -263,6 +264,7 @@ impl History {
             tree: record.tree,
             publication: Some(record.kind),
             before,
+            protection,
             apply_from: None,
             heads: Some(digest(&serde_json::to_vec(&self.heads)?)),
         })?;

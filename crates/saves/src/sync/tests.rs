@@ -1053,3 +1053,97 @@ fn tombstone_verification_requires_absence_not_a_valid_empty_tree() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn interrupted_choice_does_not_replace_its_only_remote_candidate() -> Result<()> {
+    let mut peer = Client::new(Uuid::new_v4())?;
+    let mut store = Memory::default();
+    peer.write("remote")?;
+    let initial = peer.do_run(&mut store, Operation::Upload)?;
+    let old = initial.heads[0].id.clone();
+    peer.write("local")?;
+    let prior = peer.do_run(&mut store, Operation::Inspect)?;
+    assert_eq!(prior.status, Status::Ahead);
+    // Interrupted before the backup, after its put, or after the next grant
+    // but before the resolution put. Proofs all round-trip via serde.
+    for phase in 0..3 {
+        let mut interrupted = store.clone();
+        interrupted.fail = (phase == 0).then(|| "versions".into());
+        interrupted.lost = phase == 1;
+        interrupted.refuse = (phase == 2).then_some(3);
+        let choice = Operation::Choose {
+            ticket: prior.ticket.clone(),
+            version: Some(old.clone()),
+        };
+        assert!(peer.do_run(&mut interrupted, choice).is_err());
+        let proof = interrupted.proofs.last().unwrap().clone();
+        assert_eq!(
+            proof.protection.as_ref().unwrap().selected.as_ref(),
+            Some(&old)
+        );
+        let check = peer.inspect_lost(&mut interrupted, &proof)?;
+        assert_eq!(check.status, Status::Stale);
+        assert!(check.heads.iter().any(|v| v.id == old));
+        assert_eq!(check, peer.inspect_lost(&mut interrupted, &proof)?);
+        assert_eq!(fs::read(peer.path().join("slot"))?, b"local");
+        interrupted.fail = None;
+        interrupted.refuse = None;
+        let output = peer._root.path().join(format!("output-{phase}"));
+        let choose = |ticket| Request {
+            game: peer.game,
+            device: &peer.device,
+            now_ms: peer.now + 1,
+            local: peer.local.as_deref(),
+            output: &output,
+            base: peer.base.as_ref(),
+            operation: Operation::Choose {
+                ticket,
+                version: Some(old.clone()),
+            },
+        };
+        let cancel = Cancellation::default();
+        let before = interrupted.proofs.len();
+        if phase != 0 {
+            // The now-hidden ancestor is only available with the original proof.
+            assert_eq!(
+                run(
+                    &mut interrupted,
+                    choose(check.ticket.clone()),
+                    &cancel,
+                    |_, _| {}
+                )?
+                .status,
+                Status::Stale
+            );
+            assert_eq!(
+                confirm_choice(
+                    &mut interrupted,
+                    choose(prior.ticket.clone()),
+                    &proof,
+                    &cancel,
+                    |_, _| {}
+                )?
+                .status,
+                Status::Stale
+            );
+            assert_eq!(before, interrupted.proofs.len());
+            assert!(!output.exists());
+        }
+        let resolved = confirm_choice(
+            &mut interrupted,
+            choose(check.ticket),
+            &proof,
+            &cancel,
+            |_, _| {},
+        )?;
+        assert_eq!(resolved.status, Status::Downloaded);
+        assert_eq!(fs::read(output.join("slot"))?, b"remote");
+        assert_eq!(fs::read(peer.path().join("slot"))?, b"local");
+        assert_eq!(
+            interrupted.list(&namespace(peer.game, "versions"))?.len(),
+            3
+        );
+        assert_eq!(resolved.undo.len(), 2);
+    }
+    Ok(())
+}

@@ -18,6 +18,8 @@ use wdeck_saves::{
 };
 use worker::{Message, Reply};
 
+const PARKED_LIMIT: usize = 8;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Review {
     Commit {
@@ -49,6 +51,10 @@ struct Track {
 }
 impl Track {
     fn bind(&mut self, target: &Option<RemotePath>) {
+        self.bind_preserving(target, false);
+    }
+
+    fn bind_preserving(&mut self, target: &Option<RemotePath>, unrecorded: bool) {
         if self.target == *target {
             return;
         }
@@ -59,7 +65,7 @@ impl Track {
             .map(|i| self.parked.swap_remove(i).1)
             .unwrap_or_default();
         if let Some(old) = self.target.take() {
-            if self.pair.pending || self.pair.review.is_some() {
+            if unrecorded || self.pair.pending || self.pair.review.is_some() {
                 self.parked.push((old, std::mem::take(&mut self.pair)));
             }
         }
@@ -159,9 +165,9 @@ pub(crate) struct State {
     retry: Instant,
     next_tick: Instant,
     initial: bool,
-    launched: HashSet<Uuid>,
+    launched: HashMap<Uuid, RemotePath>,
     // Only for a failed local-play/exit write. Never replaces committed facts.
-    unrecorded: HashMap<Uuid, RemotePath>,
+    unrecorded: HashMap<Uuid, Vec<RemotePath>>,
     manual_all: Option<(HashSet<Uuid>, usize)>,
 }
 
@@ -207,7 +213,7 @@ impl State {
             retry: now,
             next_tick: now,
             initial: true,
-            launched: HashSet::new(),
+            launched: HashMap::new(),
             unrecorded: HashMap::new(),
             manual_all: None,
         })
@@ -273,11 +279,28 @@ impl Core {
     }
     // false means the transaction could not be committed. Keep the last
     // committed mirror intact and let the caller retain the user's decision.
-    fn save_track(&mut self, id: Uuid, track: Track) -> Result<bool> {
+    fn save_track(&mut self, id: Uuid, mut track: Track) -> Result<bool> {
         if self.track(id) == track {
             return Ok(true);
         }
-        if track.parked.len() > 8 {
+        // If writes recovered on another destination, carry the missed exit
+        // into this installation's next transaction without advancing its base.
+        if let Some(dirs) = self.sync.unrecorded.get(&id) {
+            for dir in dirs
+                .iter()
+                .filter(|dir| Some(*dir) != track.target.as_ref())
+            {
+                let pair = if let Some(i) = track.parked.iter().position(|(d, _)| d == dir) {
+                    &mut track.parked[i].1
+                } else {
+                    track.parked.push((dir.clone(), Pair::default()));
+                    &mut track.parked.last_mut().unwrap().1
+                };
+                pair.pending = true;
+                pair.review.get_or_insert(Review::Compare);
+            }
+        }
+        if track.parked.len() > PARKED_LIMIT {
             return Ok(false);
         }
         let key = Track::key(id);
@@ -321,15 +344,17 @@ impl Core {
                     .get(id)
                     .is_some_and(|t| t.target == self.save_config.target)
         });
-        self.sync.launched.retain(|id| {
-            self.sync
-                .tracks
-                .get(id)
-                .is_some_and(|t| t.target == self.save_config.target)
-                || self.sync.unrecorded.get(id) == self.save_config.target.as_ref()
-        });
-        for track in self.sync.tracks.values_mut() {
-            track.bind(&self.save_config.target);
+        self.sync
+            .launched
+            .retain(|_, dir| Some(&*dir) == self.save_config.target.as_ref());
+        for (id, track) in &mut self.sync.tracks {
+            let missed = track.target.as_ref().is_some_and(|dir| {
+                self.sync
+                    .unrecorded
+                    .get(id)
+                    .is_some_and(|dirs| dirs.contains(dir))
+            });
+            track.bind_preserving(&self.save_config.target, missed);
         }
         self.sync.manual_all = None;
         self.sync.summary.clear();
@@ -399,7 +424,13 @@ impl Core {
         }
         self.sync.launch = None;
         if let Some(launch) = self.take_launch_step(id, intent, Step::Sync) {
-            self.sync.launched.insert(id);
+            self.sync.launched.insert(
+                id,
+                self.save_config
+                    .target
+                    .clone()
+                    .context("missing launch target")?,
+            );
             if self.pages.view(Role::Home) == Some(View::LaunchSync(id)) {
                 self.pop(Role::Home)?;
             }
@@ -455,7 +486,7 @@ impl Core {
     }
 
     pub(crate) fn sync_exit(&mut self, id: Uuid) -> Result<()> {
-        if !self.sync.launched.remove(&id) {
+        if self.sync.launched.remove(&id).is_none() {
             return Ok(());
         }
         let mut track = self.track(id);
@@ -468,7 +499,7 @@ impl Core {
             self.sync_notify(id, "暂时无法记录存档状态，将重新核对")?;
             return self.sync_refresh(id);
         }
-        self.sync.unrecorded.remove(&id);
+        self.forget_play(id);
         if self
             .games
             .iter()
@@ -479,16 +510,37 @@ impl Core {
         self.sync_refresh(id)
     }
 
-    fn missed_play(&self, id: Uuid) -> bool {
+    pub(crate) fn can_park_sync_exits(&self, target: &RemotePath) -> bool {
         self.sync
             .unrecorded
-            .get(&id)
-            .is_some_and(|dir| Some(dir) == self.save_config.target.as_ref())
+            .values()
+            .all(|dirs| dirs.len() <= PARKED_LIMIT || dirs.contains(target))
+    }
+
+    fn missed_play(&self, id: Uuid) -> bool {
+        self.sync.unrecorded.get(&id).is_some_and(|dirs| {
+            self.save_config
+                .target
+                .as_ref()
+                .is_some_and(|t| dirs.contains(t))
+        })
+    }
+
+    fn forget_play(&mut self, id: Uuid) {
+        if let Some(dirs) = self.sync.unrecorded.get_mut(&id) {
+            dirs.retain(|dir| Some(dir) != self.save_config.target.as_ref());
+            if dirs.is_empty() {
+                self.sync.unrecorded.remove(&id);
+            }
+        }
     }
 
     fn remember_play(&mut self, id: Uuid) {
-        if let Some(dir) = self.save_config.target.clone() {
-            self.sync.unrecorded.insert(id, dir);
+        if let Some(dir) = &self.save_config.target {
+            let dirs = self.sync.unrecorded.entry(id).or_default();
+            if !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
         }
         let d = self.sync.details.entry(id).or_default();
         d.retry = Some(Instant::now() + scheduler::RETRY);

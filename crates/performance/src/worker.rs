@@ -322,6 +322,54 @@ fn combined_result(first: Result<(), String>, second: Result<(), String>) -> Res
 
 const UNSUPPORTED_CONTROLS: &str = "System performance controls are unavailable on this platform";
 
+fn stale_intent(
+    current: Option<(u64, Option<GameTarget>)>,
+    generation: u64,
+    target: Option<GameTarget>,
+) -> bool {
+    current.is_some_and(|(last, old)| generation < last || generation == last && target != old)
+}
+
+// The current Apply has not started, so adjacent newer intents can replace it.
+// A queued Restore, fan request, or any other command remains a FIFO boundary.
+fn latest_adjacent_apply(
+    mut command: Command,
+    queue: &Receiver<Command>,
+    deferred: &mut Option<Command>,
+    current: Option<(u64, Option<GameTarget>)>,
+) -> Command {
+    for _ in 0..64 {
+        let Command::Apply {
+            generation, target, ..
+        } = command
+        else {
+            break;
+        };
+        if stale_intent(current, generation, target) {
+            break;
+        }
+        match queue.try_recv() {
+            Ok(
+                next @ Command::Apply {
+                    generation: newer,
+                    target: next_target,
+                    ..
+                },
+            ) => {
+                if newer > generation || newer == generation && next_target == target {
+                    command = next;
+                }
+            }
+            Ok(boundary) => {
+                *deferred = Some(boundary);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    command
+}
+
 pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Performance> {
     let mut controller = if system_controls {
         let store = Store::open(options.journal.clone())?;
@@ -338,32 +386,32 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
             let sampling = Arc::new(AtomicBool::new(false));
             let mut cpu = None;
             let mut fan = None;
+            let mut deferred = None;
             loop {
-                if let Some(controller) = controller.as_mut() {
-                    if controller
-                        .profiles
-                        .due()
-                        .is_some_and(|due| due <= Instant::now())
-                    {
-                        controller.poll_profiles(&event_tx);
-                    }
-                }
-                let command = match controller
+                let command = if let Some(command) = deferred.take() {
+                    command
+                } else if let Some(due) = controller
                     .as_ref()
                     .and_then(|controller| controller.profiles.due())
                 {
-                    Some(due) => match command_rx
-                        .recv_timeout(due.saturating_duration_since(Instant::now()))
-                    {
+                    match command_rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
                         Ok(command) => command,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            controller
+                                .as_mut()
+                                .expect("scheduled controller")
+                                .poll_profiles(&event_tx);
+                            continue;
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    },
-                    None => match command_rx.recv() {
+                    }
+                } else {
+                    match command_rx.recv() {
                         Ok(command) => command,
                         Err(_) => break,
-                    },
+                    }
                 };
+                let command = latest_adjacent_apply(command, &command_rx, &mut deferred, current);
                 let event = match command {
                     Command::Fan(request) => Event::Fan(fan::handle(
                         &mut fan,
@@ -399,9 +447,7 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
                         target,
                         settings,
                     } => {
-                        if current.is_some_and(|(last, old)| {
-                            generation < last || generation == last && target != old
-                        }) {
+                        if stale_intent(current, generation, target) {
                             continue;
                         }
                         current = Some((generation, target));
@@ -428,9 +474,7 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
                         target,
                         samples,
                     } => {
-                        if current.is_some_and(|(last, old)| {
-                            generation < last || generation == last && old != Some(target)
-                        }) {
+                        if stale_intent(current, generation, Some(target)) {
                             continue;
                         }
                         if sampling.swap(true, Ordering::AcqRel) {
@@ -550,7 +594,7 @@ mod tests {
             Endpoint::SteamOs
         }
 
-        fn power(&mut self, endpoint: Endpoint) -> Result<Snapshot, ReadError> {
+        fn power(&mut self, endpoint: Endpoint, _deadline: Instant) -> Result<Snapshot, ReadError> {
             if self.absent {
                 return Err(ReadError::Unavailable("fixture disconnects".into()));
             }
@@ -570,6 +614,7 @@ mod tests {
             authority: &PowerAuthority,
             expected: Profile,
             profile: Profile,
+            _deadline: Instant,
         ) -> Result<(), WriteError> {
             assert_eq!(authority.owner, self.active_owner);
             assert_eq!(expected, self.power);
@@ -579,7 +624,7 @@ mod tests {
                 Err(WriteError {
                     message: "fixture loses profile confirmation after write".into(),
                     sent: true,
-                    pending: false,
+                    pending: true,
                     external: false,
                 })
             } else {
@@ -925,5 +970,37 @@ mod tests {
             ["Balanced", "40", "0", "40", "0"]
         );
         assert!(replacement.store.path.exists());
+    }
+
+    #[test]
+    fn queued_apply_coalescing_preserves_fan_and_restore_boundaries() {
+        let apply = |generation| Command::Apply {
+            generation,
+            profile_generation: Some(1),
+            target: None,
+            settings: Settings::default(),
+        };
+        let fan = Command::Fan(fan::Request {
+            ticket: 3,
+            lease: 1,
+            action: fan::Action::Renew { epoch: 1 },
+        });
+        let (send, queue) = mpsc::channel();
+        send.send(apply(2)).unwrap();
+        send.send(apply(3)).unwrap();
+        send.send(fan.clone()).unwrap();
+        send.send(Command::RestoreFrames).unwrap();
+        send.send(apply(4)).unwrap();
+        let mut deferred = None;
+        assert_eq!(
+            latest_adjacent_apply(apply(1), &queue, &mut deferred, None),
+            apply(3)
+        );
+        assert_eq!(deferred.take(), Some(fan));
+        assert_eq!(
+            latest_adjacent_apply(queue.recv().unwrap(), &queue, &mut deferred, None),
+            Command::RestoreFrames
+        );
+        assert_eq!(queue.recv().unwrap(), apply(4));
     }
 }

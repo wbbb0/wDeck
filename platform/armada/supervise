@@ -168,13 +168,17 @@ issue_system_action() {
 }
 
 restore_performance() {
-    local clean=1
-    if ! linux_entry && [[ -f "$WDECK_PERF_JOURNAL" ]]; then
-        if ! timeout -k 2s 20s "$perf_recover" "$WDECK_PERF_JOURNAL" --exclusive-fps; then
-            clean=0
+    # The broker release and EXIT cleanup share the generation's result.
+    if [[ -z ${performance_recovery_result:-} ]]; then
+        performance_recovery_result=1
+        if ! linux_entry && [[ -f "$WDECK_PERF_JOURNAL" ]] &&
+           ! timeout -k 2s 20s "$perf_recover" "$WDECK_PERF_JOURNAL" --exclusive-fps; then
             say 'performance recovery left a pending journal'
+        else
+            performance_recovery_result=0
         fi
     fi
+    local clean=$(( ! performance_recovery_result ))
     if release_power_profiles; then
         power_owner_start=''
     else
@@ -219,6 +223,7 @@ supervise_generations() {
             0:prepare)
                 (( ! stopping )) || exit "$stopping"
                 child_live || exit 1
+                performance_recovery_result=''
                 acquire_power_profiles "$child_pid" "$child_start"
                 active=1
                 ;;
@@ -323,7 +328,7 @@ supervise_with_lock() {
 supervise_main() {
     local startup=$1 stale=$2 resolved_release started now latest last_counter=-1 controller transition=0
     local child_pid='' child_start='' oled_alias='' oled_owner='' created_oled_alias=0 controller_prepared=0
-    local controller_pid='' controller_start=''
+    local controller_pid='' controller_start='' performance_recovery_result=''
     local run_state core perf_recover wayland_socket oled_helper
     local power_helper=/var/usrlocal/libexec/wdeck-power-session power_owner_pid='' power_owner_start=''
     [[ -n ${WDECK_SESSION_ID:-} && -n ${WDECK_RELEASE_DIR:-} && -n ${DISPLAY:-} &&

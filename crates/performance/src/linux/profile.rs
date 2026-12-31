@@ -2,7 +2,11 @@ use crate::Profile;
 use async_io::Timer;
 use futures_lite::future::{block_on, race};
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, future::Future, time::Duration};
+use std::{
+    cell::Cell,
+    future::Future,
+    time::{Duration, Instant},
+};
 use zbus::{
     zvariant::{OwnedValue, Value},
     Connection, Error, Message,
@@ -12,7 +16,7 @@ const DBUS: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const INTERFACE: &str = "com.steampowered.SteamOSManager1.PerformanceProfile1";
-const DEADLINE: Duration = Duration::from_millis(900);
+const DEADLINE: Duration = Duration::from_millis(700);
 const TIMED_OUT: &str = "performance profile service exceeded its operation deadline";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -97,16 +101,37 @@ struct Bus {
     id: String,
 }
 
-fn bounded<T>(operation: impl Future<Output = Result<T, ReadError>>) -> Result<T, ReadError> {
-    block_on(race(operation, async {
-        Timer::after(DEADLINE).await;
-        Err(ReadError::Unavailable(TIMED_OUT.into()))
-    }))
+pub(crate) fn deadline() -> Instant {
+    Instant::now() + DEADLINE
+}
+
+fn timed_out() -> ReadError {
+    ReadError::Unavailable(TIMED_OUT.into())
+}
+
+fn bounded<T>(
+    deadline: Instant,
+    operation: impl Future<Output = Result<T, ReadError>>,
+) -> Result<T, ReadError> {
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    block_on(race(
+        async {
+            Timer::at(deadline).await;
+            Err(timed_out())
+        },
+        operation,
+    ))
 }
 
 impl Client {
-    pub(crate) fn snapshot(&mut self, endpoint: Endpoint) -> Result<Snapshot, ReadError> {
-        let result = bounded(async {
+    pub(crate) fn snapshot(
+        &mut self,
+        endpoint: Endpoint,
+        deadline: Instant,
+    ) -> Result<Snapshot, ReadError> {
+        let result = bounded(deadline, async {
             if self.bus.as_ref().is_none_or(|bus| bus.endpoint != endpoint) {
                 self.bus = Some(Bus::connect(endpoint).await?);
             }
@@ -123,11 +148,12 @@ impl Client {
         authority: &PowerAuthority,
         expected: Profile,
         value: Profile,
+        deadline: Instant,
     ) -> Result<(), WriteError> {
         let pending = Cell::new(false);
         let sent = Cell::new(false);
         let external = Cell::new(false);
-        let result = bounded(async {
+        let result = bounded(deadline, async {
             // A write always uses the exact channel that produced the snapshot. In
             // particular, a restarted bus can reuse the same unique service name.
             let bus = self
@@ -145,6 +171,9 @@ impl Client {
             }
             if bus.owner().await? != *owner {
                 return Err(changed());
+            }
+            if Instant::now() >= deadline {
+                return Err(timed_out());
             }
             sent.set(true);
             pending.set(true);

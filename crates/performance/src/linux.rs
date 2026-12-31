@@ -39,12 +39,13 @@ pub(crate) struct FrameAuthority {
 pub(crate) trait Backend {
     fn capabilities(&mut self) -> Capabilities;
     fn profile_endpoint(&self) -> Endpoint;
-    fn power(&mut self, endpoint: Endpoint) -> Result<Snapshot, ReadError>;
+    fn power(&mut self, endpoint: Endpoint, deadline: Instant) -> Result<Snapshot, ReadError>;
     fn set_profile(
         &mut self,
         authority: &PowerAuthority,
         expected: Profile,
         profile: Profile,
+        deadline: Instant,
     ) -> Result<(), WriteError>;
     fn frames(&mut self) -> Result<(FrameAuthority, bool), String>;
     fn focus(&mut self, target: GameTarget) -> Result<(), String>;
@@ -154,8 +155,8 @@ impl Backend for System {
         self.profile_endpoint
     }
 
-    fn power(&mut self, endpoint: Endpoint) -> Result<Snapshot, ReadError> {
-        self.profiles.snapshot(endpoint)
+    fn power(&mut self, endpoint: Endpoint, deadline: Instant) -> Result<Snapshot, ReadError> {
+        self.profiles.snapshot(endpoint, deadline)
     }
 
     fn set_profile(
@@ -163,8 +164,9 @@ impl Backend for System {
         authority: &PowerAuthority,
         expected: Profile,
         profile: Profile,
+        deadline: Instant,
     ) -> Result<(), WriteError> {
-        self.profiles.set(authority, expected, profile)
+        self.profiles.set(authority, expected, profile, deadline)
     }
 
     fn frames(&mut self) -> Result<(FrameAuthority, bool), String> {

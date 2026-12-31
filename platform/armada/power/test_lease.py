@@ -384,6 +384,65 @@ cleanup_supervisor 0
                 self.assertIn("performance recovery left a pending journal", result.stderr)
                 self.assertTrue(journal.is_file())
 
+    def test_generation_release_and_exit_share_performance_recovery(self):
+        script = Path(__file__).resolve().parents[1] / "supervise"
+        base = self.root / "platform/armada"
+        base.mkdir(parents=True)
+        (base / "core-supervisor.py").write_text(r'''import os
+
+reader = os.fdopen(3, "rb", buffering=0)
+writer = os.fdopen(4, "w", buffering=1)
+for _ in range(2):
+    writer.write("prepare\n")
+    assert reader.read(1) == b"1"
+    writer.write("release\n")
+    assert reader.read(1) == b"1"
+''', encoding="utf-8")
+        (self.root / "performance.json").touch()
+        fixture = r'''
+source "$1"
+HOME=$2 run_state=$2 WDECK_HEARTBEAT=$2/heartbeat WDECK_PERF_JOURNAL=$2/performance.json
+resolved_release=$2 startup=2 stale=4 child_pid='' child_start=''
+oled_owner='' controller_prepared=0 created_oled_alias=0 transition=0
+core=/usr/bin/true perf_recover=/usr/bin/true power_owner_start='' generation=0 attempts=0
+unset WDECK_PLATFORM WDECK_HAS_BOTTOM
+finish_controller_watch() { :; }
+recover_stock_power() { :; }
+acquire_power_profiles() {
+    generation=$((generation + 1))
+    power_owner_start=$generation
+    printf 'prepare %s\n' "$generation"
+}
+release_power_profiles() {
+    [[ -n $power_owner_start ]] || return 0
+    printf 'helper %s\n' "$generation"
+    attempts=$((attempts + 1))
+    if [[ $case == helper && $attempts == 1 ]]; then return 1; fi
+}
+timeout() {
+    [[ $# == 6 && "$1:$2:$3:$4:$5:$6" == "-k:2s:20s:$perf_recover:$WDECK_PERF_JOURNAL:--exclusive-fps" ]] || return 64
+    printf 'performance %s\n' "$generation"
+    if [[ $case == timeout && $generation == 2 ]]; then
+        /usr/bin/timeout 0.05s /usr/bin/sleep 5
+    fi
+}
+case=$3
+trap 'cleanup_supervisor "$?"' EXIT
+supervise_generations
+'''
+        normal = ["prepare 1", "performance 1", "helper 1",
+                  "prepare 2", "performance 2", "helper 2"]
+        for case, code, expected in (
+                ("normal", 0, normal), ("timeout", 1, normal),
+                ("helper", 1, ["prepare 1", "performance 1", "helper 1", "helper 1"])):
+            with self.subTest(case=case):
+                result = subprocess.run(["/usr/bin/bash", "-c", fixture, "test", str(script),
+                                         str(self.root), case], capture_output=True, text=True,
+                                        timeout=5)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected, result.stderr)
+                self.assertTrue((self.root / "performance.json").is_file())
+
     def test_supervisor_distinguishes_sudo_denial_from_uncertain_start(self):
         sudo = self.root / "sudo"
         sudo.write_text(r'''#!/usr/bin/bash

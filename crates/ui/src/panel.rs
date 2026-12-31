@@ -1054,7 +1054,7 @@ fn control_card(field: &Field, cache: &mut Cache, expanded: bool) -> Line {
     let actions = ControlActions::new(field, expanded);
     let mut item = line(field, cache);
     item.details = actions.details;
-    if !actions.toggle {
+    if !actions.toggle && !actions.action {
         item.kind = "read".into();
     }
     item

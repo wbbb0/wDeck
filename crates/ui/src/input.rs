@@ -96,6 +96,7 @@ fn preview_value(page: &Page, field: &Field) -> Option<Page> {
 pub struct ControlActions {
     pub details: bool,
     pub toggle: bool,
+    pub action: bool,
     pub adjust: bool,
 }
 
@@ -104,6 +105,10 @@ impl ControlActions {
         Self {
             details: !field.details.is_empty() && (expanded || !field.disabled),
             toggle: !field.disabled && matches!(field.control, Control::Toggle(_)),
+            action: !expanded
+                && !field.disabled
+                && field.details.is_empty()
+                && matches!(field.control, Control::Action),
             adjust: Adjustment::scale(field).is_some(),
         }
     }
@@ -884,7 +889,7 @@ impl Context {
                     return None;
                 }
                 // Single-action cards and sliders use the ordinary A path.
-                if !actions.adjust && !actions.toggle {
+                if !actions.adjust && !actions.toggle && !actions.action {
                     return None;
                 }
             }
@@ -1055,6 +1060,12 @@ mod tests {
     use super::*;
     #[test]
     fn control_actions_keep_details_separate_from_device_writes() {
+        let action = Field::new("sound", "声音").action();
+        assert!(ControlActions::new(&action, false).action);
+        assert!(!ControlActions::new(&action.clone().off(true), false).action);
+        let detail = ControlActions::new(&action.details("audio"), false);
+        assert!(detail.details && !detail.action);
+
         let field = Field::new("wifi", "Wi-Fi").details("network");
         let read_only = ControlActions::new(&field, false);
         assert!(read_only.details && !read_only.toggle);

@@ -189,6 +189,7 @@ impl wdeck_ui::Application for Sidebar {
                 (false, true, false) => &[(Nav::A, "展开")],
                 (false, false, true) => &[(Nav::A, "切换")],
                 _ if card.adjust => &[(Nav::A, "调整")],
+                _ if card.action => &[(Nav::A, "执行")],
                 _ => &[],
             };
             c.set_base_hints(actions);

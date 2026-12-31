@@ -324,7 +324,7 @@ component ControlCard inherits Rectangle {
         enabled:root.interactive;input-context:root.input-context;
         width:parent.width - root.arrow; height:parent.height;
         surface:"sheet"; identity:root.data.id;
-        tap=>{if root.data.kind=="toggle" {root.click(root.data.id);}}
+        tap=>{if root.data.kind=="toggle" || root.data.kind=="action" {root.click(root.data.id);}}
         menu=>{if root.data.details {root.details(root.data.id);}}
         pan(phase,dy)=>{root.pan(phase,dy);} wheel(dx,dy)=>{root.wheel(dy);}
     }

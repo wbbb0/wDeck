@@ -191,8 +191,11 @@ def exercise(link, tmp, task):
     send(link, {"Page": dict(page(7), cursor="boost", cursor_request=44)})
     nav("down", "up")
     if frame.size == (1280, 720):
-        for light in (True, False):
+        # The previous dialog covers the sampled sliders. Wait for a painted
+        # frame, preserving the selection produced by the navigation above.
+        for generation, light in enumerate((True, False), 6):
             send(link, {"Theme": dict(light=light, reduced=True)})
+            smoke["activate_client"](link, task, generation)
             disabled = smoke["screenshot"](tmp, "disabled")
             for x, y in ((820, 457), (940, 457), (820, 540), (902, 540)):
                 color = disabled.getpixel((x, y))

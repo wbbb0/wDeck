@@ -50,6 +50,7 @@ enum Pending {
 pub(super) struct Gallery {
     pub task: String,
     grid: TileGrid,
+    resume: Option<Position>,
     view: Box<GalleryWindow>,
     revision: u64,
     serial: u64,
@@ -61,6 +62,14 @@ pub(super) struct Gallery {
     offered: Option<String>,
     adjacent: Option<usize>,
     share: wdeck_ui::share::Share,
+}
+
+// The session drops the listing during revalidation. Retain only a local
+// position, never an item, selection, thumbnail or viewer grant.
+struct Position {
+    id: String,
+    index: usize,
+    scroll: f32,
 }
 
 fn item(window: &GalleryWindow, index: usize) -> Option<&GalleryItem> {
@@ -130,6 +139,7 @@ impl Gallery {
             self.last = None;
             self.viewer.cancel_gesture();
         }
+        let resuming = self.revision == 0 || c.staging_management();
         self.revision = panel.page.revision;
         let Some(next) = panel.page.gallery.as_ref() else {
             return;
@@ -151,7 +161,29 @@ impl Gallery {
             c.w.set_painted_gallery(Default::default());
             self.press = None;
             self.last = None;
-            let focus = anchor(&self.view, next, self.grid.index);
+            if resuming && next.total == 0 && self.view.total != 0 {
+                self.resume = item(&self.view, self.grid.index).map(|entry| Position {
+                    id: entry.id.clone(),
+                    index: self.grid.index,
+                    scroll: self.grid.scroll,
+                });
+            }
+            if next.cursor.is_some() || next.locate.is_some() {
+                self.resume = None;
+            }
+            let focus = if let Some(position) = &self.resume {
+                if let Some(offset) = next.items.iter().position(|entry| entry.id == position.id) {
+                    self.grid.scroll = position.scroll;
+                    self.resume = None;
+                    next.start + offset
+                } else {
+                    // The previous item may now lie outside this window. Wait
+                    // for Session to resolve the ID in the full new snapshot.
+                    next.start
+                }
+            } else {
+                anchor(&self.view, next, self.grid.index)
+            };
             self.grid.focus(next.total, focus);
             self.adjacent = None;
         }
@@ -251,6 +283,16 @@ impl Gallery {
             || self.view.busy
             || self.view.opening.is_some()
         {
+            return;
+        }
+        if let Some(position) = &self.resume {
+            self.send(
+                c,
+                GalleryAction::Restore {
+                    id: position.id.clone(),
+                    index: position.index,
+                },
+            );
             return;
         }
         if let Some(index) = self.adjacent.take() {
@@ -553,6 +595,9 @@ impl Gallery {
             {
                 return;
             }
+        }
+        if self.resume.is_some() && self.view.total > 0 {
+            return;
         }
         if self.view.busy {
             if matches!(event, Action::Nav(Nav::B)) {

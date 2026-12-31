@@ -1,7 +1,7 @@
 //! Resource reads run on the existing local worker. Scope accounting costs
 //! no process slots. A deferred fallback keeps its last complete observation
 //! only while the original ownership and the switcher generation still match.
-use super::{owner, Policy};
+use super::Policy;
 use crate::{tasks::Tasks, workers::Work, Core};
 use std::{
     collections::HashMap,
@@ -22,7 +22,8 @@ pub(super) struct Monitor {
     pending: Option<u64>,
     next: Option<String>,
     cache: HashMap<String, Observation>,
-    system: Option<SystemMemory>,
+    system: Option<(Instant, SystemMemory)>,
+    expires: Option<Instant>,
 }
 
 struct Observation {
@@ -166,15 +167,37 @@ impl Policy {
                 .values()
                 .map(|o| o.value.clone())
                 .collect(),
-            system: self.memory.system.clone(),
+            system: self.memory.system.as_ref().map(|(_, v)| v.clone()),
         }
     }
 }
 
 impl Monitor {
+    // The shared worker may be occupied. Expiration must not depend on its reply.
+    fn expire(&mut self, now: Instant) -> bool {
+        if self.expires.is_none_or(|deadline| now < deadline) {
+            return false;
+        }
+        let old = self.cache.len();
+        self.cache.retain(|_, entry| now < entry.measured + EXPIRY);
+        let expired = self.system.take_if(|(at, _)| now >= *at + EXPIRY).is_some();
+        self.schedule_expiry();
+        expired || old != self.cache.len()
+    }
+
+    fn schedule_expiry(&mut self) {
+        self.expires = self
+            .cache
+            .values()
+            .map(|v| v.measured)
+            .chain(self.system.as_ref().map(|(at, _)| *at))
+            .min()
+            .map(|first| first + EXPIRY);
+    }
+
     fn update(&mut self, reading: Reading, now: Instant) {
         self.next = reading.next;
-        self.system = reading.system;
+        self.system = reading.system.map(|v| (now, v));
         for (task, id, outcome) in reading.results {
             match outcome {
                 Outcome::Read(anonymous, swapped, estimated) => {
@@ -211,6 +234,7 @@ impl Monitor {
                 .clone();
             self.cache.remove(&key);
         }
+        self.schedule_expiry();
     }
 }
 
@@ -267,20 +291,17 @@ impl Core {
 
     pub(crate) fn sample_memory(&mut self, opening: bool) {
         let generation = self.focus.epoch;
-        if !self.focus.confirmed
-            || self
-                .focus
-                .current
-                .as_ref()
-                .is_none_or(|s| owner(s) != Role::Switcher.task())
-            || (!opening
-                && (self.ui.resources.memory.pending.is_some()
-                    || self
-                        .ui
-                        .resources
-                        .memory
-                        .sampled
-                        .is_some_and(|t| t.elapsed() < PERIOD)))
+        if !opening
+            && self.ui.resources.memory.expire(Instant::now())
+            && self.focus.page_receiver(generation, Role::Switcher) == Some(Role::Switcher)
+        {
+            self.ui
+                .emit(Role::Switcher, self.ui.resources.snapshot(generation));
+        }
+        let monitor = &self.ui.resources.memory;
+        if (!opening
+            && (monitor.pending.is_some() || monitor.sampled.is_none_or(|t| t.elapsed() < PERIOD)))
+            || self.focus.page_receiver(generation, Role::Switcher) != Some(Role::Switcher)
         {
             return;
         }
@@ -305,9 +326,7 @@ impl Core {
             next,
         })) {
             policy.memory.pending = Some(generation);
-        } else {
-            policy.memory.cache.clear();
-            policy.memory.system = None;
+        } else if opening {
             let event = policy.snapshot(generation);
             self.ui.emit(Role::Switcher, event);
         }
@@ -435,6 +454,39 @@ mod tests {
         core.memory_ready(result(generation));
         assert!(core.ui.resources.memory.pending.is_none());
         assert!(core.ui.resources.memory.next.is_none());
+        let grid = crate::focus::Scene {
+            base: core.focus.base().unwrap().clone(),
+            layer: Some(crate::focus::Layer::new(Role::Switcher, 99, false)),
+        };
+        let nested = grid.with_sidebar(true).unwrap();
+        core.focus.current = Some(nested.clone());
+        core.ui.resources.focus(&nested);
+        core.sample_memory(true);
+        core.sample_memory(false);
+        assert!(core.ui.resources.memory.sampled.is_none());
+        core.focus.current = Some(grid.clone());
+        core.ui.resources.focus(&grid);
+        core.sample_memory(true);
+        assert!(core.ui.resources.memory.sampled.is_some());
+        let state = &mut core.ui.resources.memory;
+        state.pending = Some(generation);
+        let mut blocked = result(generation);
+        blocked
+            .results
+            .push(("task".into(), source(1).id, Outcome::Read(8, None, false)));
+        blocked.system = Some(SystemMemory {
+            anonymous: 8,
+            other: 2,
+            available: 20,
+            compressed: None,
+        });
+        state.update(blocked, Instant::now() - EXPIRY);
+        core.sample_memory(false);
+        let state = &core.ui.resources.memory;
+        assert_eq!(state.pending, Some(generation));
+        assert!(state.cache.is_empty() && state.system.is_none() && state.expires.is_none());
+        core.ui.resources.focus(&nested);
+        assert!(core.ui.resources.memory.sampled.is_none());
         Ok(())
     }
     fn source(n: u32) -> Source {

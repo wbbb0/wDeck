@@ -1,4 +1,5 @@
 import {Curves, Palette,Glyph,Label,Line,SheetData,Hint,ShelfItem,MotionPhase,LaunchBounds} from "theme.slint";
+import {TaskGrid, TaskFrame, TaskHit} from "task-grid.slint";
 import {FocusRing} from "focus.slint";
 import {Footer} from "chrome.slint";
 import {Sheet} from "sheet.slint";
@@ -272,26 +273,16 @@ export component HomeTaskArt inherits TaskArt {
     decoration:root.shape;
 }
 
-// Painting, hit testing and passive overlays use the same close-button bounds.
-export global TaskGrid {
-    out property <length> card-top: 6*Palette.u;
-    out property <length> close-inset: 7*Palette.u;
-    out property <length> close-size: 38*Palette.u;
-    out property <length> entry-shift: 18*Palette.u;
-}
-
 export component Switcher inherits Rectangle {
     in property <bool> focus-active;
     in property <bool> interactive;
     in property <int> input-context;
-    in property <bool> closing;
-    in property <int> origin-index;
-    in property <float> origin-scroll;
+    in property <TaskFrame> frame;
+    in property <TaskFrame> painted;
     in property <SheetData> data;
     in property <MotionPhase> motion-mode;
     in property <float> entry;
     in property <float> travel;
-    in property <length> footer-height;
     in property <Line> origin-card;
     in property <Line> anchor-card;
     in property <LaunchBounds> home-origin;
@@ -300,23 +291,19 @@ export component Switcher inherits Rectangle {
     callback outside();
     callback wheel(float);
     callback pan(string,float);
-    private property <length> card-area:root.height - root.footer-height;
-    private property <length> pitch:(root.width - 48*Palette.u)/3;
-    private property <length> line:max(1px, root.card-area/2);
-    private property <length> card-width:max(1px, root.pitch - 16*Palette.u);
-    private property <length> art-height:max(1px,root.line - 46*Palette.u);
+    private property <length> card-area:root.frame.grid.area;
+    private property <length> card-width:root.frame.grid.card-w;
+    private property <length> art-height:root.frame.grid.art-h;
     private property <length> close-size:TaskGrid.close-size;
     private property <length> close-inset:TaskGrid.close-inset;
     private property <length> close-x:root.card-width - root.close-size - root.close-inset;
     private property <bool> home-entry:root.motion-mode==MotionPhase.enter && root.anchor-card.id=="";
     private property <bool> reveal:root.motion-mode==MotionPhase.reveal-home;
     private property <bool> shrink-home:root.motion-mode==MotionPhase.shrink-home;
-    private property <bool> task-move:((root.motion-mode==MotionPhase.enter && root.entry<1)
-        || (root.motion-mode==MotionPhase.expand-task && root.closing)) && root.anchor-card.id!="";
-    private property <float> shape:root.motion-mode==MotionPhase.enter ? root.entry : 1-root.travel;
-    private property <float> cards-opacity:root.home-entry ? clamp((root.entry - 0.32)/0.68,0,1)
+    private property <bool> task-move:root.frame.moving && root.frame.index>=0;
+    private property <float> shape:root.frame.pose.shape;
+    private property <float> cards-opacity:root.home-entry ? TaskGrid.home-opacity(root.entry)
         : root.reveal ? 1-clamp(root.travel*1.9,0,1) : root.shrink-home ? 0 : 1;
-    private property <length> shift:root.home-entry ? (1-root.entry)*TaskGrid.entry-shift : 0px;
 
     Rectangle {
         x:0px;y:0px;width:root.width;height:root.height;
@@ -328,15 +315,15 @@ export component Switcher inherits Rectangle {
     Rectangle {
         x:0px;y:0px;width:root.width;height:root.card-area;clip:true;
         Label {visible:root.data.total==0;opacity:root.cards-opacity;
-            y:root.shift;width:root.width;height:parent.height;horizontal-alignment:center;
+            y:-root.frame.grid.offset;width:root.width;height:parent.height;horizontal-alignment:center;
             font-size:19*Palette.u;text:"暂无运行中的应用";}
         // Keep entry motion outside the ring's own navigation animation.
-        track:=ScrollViewport {
-            width:parent.width;height:parent.height;top:root.data.scroll*root.line - root.shift;direct:true;
+        ScrollViewport {
+            width:parent.width;height:parent.height;top:root.frame.grid.offset;direct:true;
             for task[i] in root.data.lines : Rectangle {
                 property <bool> show-status:task.kind=="task-paused" || task.kind=="task-ending";
-                x:32*Palette.u + mod(i + root.data.offset,3)*root.pitch;
-                y:TaskGrid.card-top + floor((i + root.data.offset)/3)*root.line;
+                x:TaskGrid.x(root.frame.grid,i + root.data.offset);
+                y:TaskGrid.y(root.frame.grid,i + root.data.offset);
                 width:root.card-width; height:root.art-height + 34*Palette.u;
                 opacity:root.cards-opacity;
                 accessible-role:button;accessible-label:self.show-status ? task.title + " · " + task.note : task.title;
@@ -383,9 +370,10 @@ export component Switcher inherits Rectangle {
                     }
                 }
             }
-            if root.focus-active && root.data.total>0 : FocusRing {
-                x:28*Palette.u + mod(root.data.focus,3)*root.pitch;
-                y:2*Palette.u + floor(root.data.focus/3)*root.line;
+            if root.focus-active && root.data.total>0
+                && (!root.task-move || root.data.focus!=root.frame.index) : FocusRing {
+                x:TaskGrid.x(root.frame.grid,root.data.focus) - 4*Palette.u;
+                y:TaskGrid.y(root.frame.grid,root.data.focus) - 4*Palette.u;
                 width:root.card-width + 8*Palette.u;height:root.art-height + 42*Palette.u;
                 radius:18*Palette.u;direct:surface.dragged || !root.data.ease;
                 opacity:root.home-entry ? root.cards-opacity : root.motion-mode==MotionPhase.enter ? root.entry : 1;
@@ -394,23 +382,15 @@ export component Switcher inherits Rectangle {
         surface:=ScrollSurface {
             enabled:root.interactive;input-context:root.input-context;
             surface:"switcher";
-            property <length> hit-x:self.mouse-x - 32*Palette.u;
-            property <length> hit-y:self.mouse-y + track.offset-y - TaskGrid.card-top;
-            property <int> card-column:floor(self.hit-x/root.pitch);
-            property <int> card-row:floor(self.hit-y/root.line);
-            property <int> index:self.card-row*3 + self.card-column - root.data.offset;
-            property <length> card-x:self.hit-x - self.card-column*root.pitch;
-            property <length> card-y:self.hit-y - self.card-row*root.line;
-            property <bool> on-card: self.card-column>=0 && self.card-column<3 && self.hit-y>=0px
-                && self.card-x<root.card-width && self.card-y<root.art-height + 34*Palette.u
-                && self.index>=0 && self.index<root.data.lines.length;
+            property <TaskHit> hit:TaskGrid.hit(root.painted,root.frame,self.mouse-x,self.mouse-y);
+            property <int> index:self.hit.index - root.data.offset;
+            property <bool> on-card:!self.hit.blocked && self.index>=0 && self.index<root.data.lines.length;
             property <string> card-id:self.on-card ? root.data.lines[self.index].id : "";
-            property <bool> on-close:self.on-card && root.data.lines[self.index].details
-                && self.card-x>=root.close-x && self.card-x<root.close-x + root.close-size
-                && self.card-y>=root.close-inset && self.card-y<root.close-inset + root.close-size;
-            identity:self.on-card ? (self.on-close ? "close:" : "card:") + self.card-id : "";
+            property <bool> on-close:self.on-card && self.hit.close && root.data.lines[self.index].details;
+            identity:self.hit.blocked ? "blocked" : self.on-card ? (self.on-close ? "close:" : "card:") + self.card-id : "";
             pan(phase,dy)=>{root.pan(phase,dy);}
             tap=>{
+                if self.hit.blocked {return;}
                 if self.on-close {root.menu(self.card-id);}
                 else if self.on-card {root.click(self.card-id);}
                 else {root.outside();}
@@ -419,15 +399,16 @@ export component Switcher inherits Rectangle {
             wheel(dx,dy)=>{root.wheel(dy);}
         }
     }
-    if root.task-move : TaskArt {
-        screen-width:root.width;screen-height:root.height;
-        card-width:root.card-width;card-height:root.art-height;
-        x:root.shape*(32*Palette.u + mod(root.origin-index,3)*root.pitch);
-        y:root.shape*clamp(TaskGrid.card-top + (floor(root.origin-index/3) - root.origin-scroll)*root.line,
-            -root.art-height + 8*Palette.u,root.card-area - 8*Palette.u);
-        width:root.width + root.shape*(root.card-width - root.width);
-        height:root.height + root.shape*(root.art-height - root.height);
-        border-radius:root.shape*14*Palette.u;decoration:root.shape;item:root.anchor-card;
+    if root.frame.moving && root.frame.pose.alpha>0 : Rectangle {
+        x:0px;y:0px;width:root.width;height:root.frame.pose.clip-bottom;clip:true;
+        opacity:root.frame.pose.alpha;
+        TaskArt {
+            x:root.frame.pose.x;y:root.frame.pose.y;
+            width:root.frame.pose.width;height:root.frame.pose.height;
+            screen-width:root.width;screen-height:root.height;
+            card-width:root.card-width;card-height:root.art-height;
+            border-radius:root.shape*14*Palette.u;decoration:root.shape;item:root.anchor-card;
+        }
     }
     if root.shrink-home && root.travel<1 : HomeTaskArt {
         screen-width:root.width;screen-height:root.height;origin:root.home-origin;

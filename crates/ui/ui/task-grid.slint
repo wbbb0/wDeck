@@ -1,0 +1,91 @@
+import {Palette} from "theme.slint";
+
+export struct TaskLayout {
+    screen-w:length, screen-h:length, area:length, pitch:length, line:length,
+    card-w:length, art-h:length, offset:length, scroll:float, revision:int,
+}
+export struct TaskPose {
+    x:length, y:length, width:length, height:length,
+    clip-bottom:length, shape:float, alpha:float,
+}
+export struct TaskFrame {
+    valid:bool, serial:int, task:string, index:int, grid:TaskLayout,
+    moving:bool, phase:float, pose:TaskPose,
+}
+
+export struct TaskHit {index:int, close:bool, blocked:bool}
+
+export global TaskGrid {
+    out property <length> left:32*Palette.u;
+    out property <length> card-top:6*Palette.u;
+    out property <length> close-inset:7*Palette.u;
+    out property <length> close-size:38*Palette.u;
+    out property <length> entry-shift:18*Palette.u;
+
+    public pure function home-opacity(entry:float) -> float {return clamp((entry - 0.32)/0.68,0,1);}
+
+    public pure function layout(w:length, h:length, footer:length, scroll:float, shift:length, revision:int) -> TaskLayout {
+        let area = h - footer;
+        let pitch = max(1px,(w - 48*Palette.u)/3);
+        let line = max(1px,area/2);
+        return {screen-w:w,screen-h:h,area:area,pitch:pitch,line:line,
+            card-w:max(1px,pitch - 16*Palette.u),art-h:max(1px,line - 46*Palette.u),
+            offset:scroll*line - shift,scroll:scroll,revision:revision};
+    }
+
+    public pure function x(g:TaskLayout, i:int) -> length {return self.left + mod(i,3)*g.pitch;}
+    public pure function y(g:TaskLayout, i:int) -> length {return self.card-top + floor(i/3)*g.line;}
+
+    // Never shrink a partially clipped card to fit its visible portion.
+    public pure function tile(g:TaskLayout, i:int) -> TaskPose {
+        let top = self.y(g,i) - g.offset;
+        let visible = i>=0 && top<g.area && top + g.art-h>0px;
+        return {x:self.x(g,i),y:top,width:g.card-w,height:g.art-h,
+            clip-bottom:g.area,shape:1,alpha:visible ? 1 : 0};
+    }
+
+    public pure function pose(g:TaskLayout, i:int, phase:float, to-grid:bool,
+        serial:int, id:string, start:TaskFrame) -> TaskPose {
+        let card = self.tile(g,i);
+        let screen = {x:0px,y:0px,width:g.screen-w,height:g.screen-h,clip-bottom:g.screen-h,shape:0.0,alpha:1.0};
+        let resumed = start.valid && start.serial==serial && start.task==id;
+        let origin = resumed ? start.pose : to-grid ? screen
+            : card.alpha>0 ? card
+            : {x:0px,y:0px,width:g.screen-w,height:g.screen-h,clip-bottom:g.screen-h,shape:0.0,alpha:0.0};
+        let at = resumed ? start.phase : to-grid ? 0 : 1;
+        let t = to-grid ? clamp((phase - at)/max(0.00001,1 - at),0,1)
+            : clamp((at - phase)/max(0.00001,at),0,1);
+        // A missing destination fades in place instead of chasing a clamped row.
+        let lost = i<0 || (to-grid && card.alpha==0);
+        let end = lost ? origin : to-grid ? card : screen;
+        return {x:origin.x + (end.x - origin.x)*t, y:origin.y + (end.y - origin.y)*t,
+            width:origin.width + (end.width - origin.width)*t,
+            height:origin.height + (end.height - origin.height)*t,
+            clip-bottom:origin.clip-bottom + (end.clip-bottom - origin.clip-bottom)*t,
+            shape:origin.shape + (end.shape - origin.shape)*t,
+            alpha:lost ? origin.alpha*max(0,1 - 2*t) : origin.alpha + (1 - origin.alpha)*t};
+    }
+
+    public pure function hit(f:TaskFrame, current:TaskFrame, px:length, py:length) -> TaskHit {
+        let g = f.grid;
+        let p = f.pose;
+        let covered = f.moving && p.alpha>0 && px>=p.x && px<p.x+p.width
+            && py>=p.y && py<min(p.clip-bottom,p.y+p.height);
+        if !f.valid || !current.valid || f.serial!=current.serial || g.revision!=current.grid.revision
+            || g.area!=current.grid.area || g.pitch!=current.grid.pitch || g.scroll!=current.grid.scroll
+            || py<0px || py>=g.area || covered {
+            return {index:-1,close:false,blocked:true};
+        }
+        let column = floor((px - self.left)/max(1px,g.pitch));
+        let row = floor((py + g.offset - self.card-top)/max(1px,g.line));
+        let index = row*3 + column;
+        let x = px - self.x(g,index);
+        let y = py + g.offset - self.y(g,index);
+        if column<0 || column>=3 || row<0 || x>=g.card-w || y>=g.art-h + 34*Palette.u {
+            return {index:-1,close:false,blocked:false};
+        }
+        let right = g.card-w - self.close-inset;
+        return {index:index,blocked:f.moving && index==f.index,
+            close:x>=right - self.close-size && x<right && y>=self.close-inset && y<self.close-inset+self.close-size};
+    }
+}

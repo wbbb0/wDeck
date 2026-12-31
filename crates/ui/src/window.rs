@@ -12,8 +12,11 @@ use x11rb::{
 };
 
 fn sample_presentation(w: &Deck) {
-    if w.get_role() == "switcher" && !w.get_modal() && w.get_dialog_progress() <= 0. {
-        w.set_painted_dialog_context(w.get_dialog_context());
+    if w.get_role() == "switcher" {
+        if !w.get_modal() && w.get_dialog_progress() <= 0. {
+            w.set_painted_dialog_context(w.get_dialog_context());
+        }
+        w.set_painted_task(w.get_task_view());
     }
     if w.get_pending_popup() {
         w.invoke_present_popups();

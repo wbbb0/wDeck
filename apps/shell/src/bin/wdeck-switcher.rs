@@ -43,7 +43,6 @@ struct MotionCards {
     source: MotionCard,
     anchor: MotionCard,
     index: i32,
-    scroll: f32,
 }
 
 impl MotionCards {
@@ -54,6 +53,13 @@ impl MotionCards {
     }
 
     fn reconcile(&mut self, cards: &[Card]) {
+        // Once retired, the old motion cannot claim a newly added card.
+        if self.index >= 0 {
+            self.index = cards
+                .iter()
+                .position(|card| self.anchor.same_task(card))
+                .map_or(-1, |i| i as i32);
+        }
         for pin in [&mut self.source, &mut self.anchor] {
             if pin.preview.is_some() && !cards.iter().any(|card| pin.matches(card)) {
                 pin.preview = None;
@@ -76,6 +82,14 @@ impl MotionCards {
 struct MotionCard {
     line: Line,
     preview: Option<WindowPreview>,
+    run: Option<String>,
+}
+
+fn run_id(card: &Card) -> Option<&str> {
+    match &card.close {
+        Some(TaskClose::EndGame { run }) => Some(run),
+        _ => card.pause_run.as_deref(),
+    }
 }
 
 impl MotionCard {
@@ -92,11 +106,16 @@ impl MotionCard {
                 ..task_line(card)
             },
             preview: card.preview.clone(),
+            run: run_id(card).map(str::to_owned),
         }
     }
 
+    fn same_task(&self, card: &Card) -> bool {
+        self.line.id.as_str() == card.id.as_str() && self.run.as_deref() == run_id(card)
+    }
+
     fn matches(&self, card: &Card) -> bool {
-        self.line.id.as_str() == card.id.as_str() && self.preview == card.preview
+        self.same_task(card) && self.preview == card.preview
     }
 }
 
@@ -294,7 +313,6 @@ impl Switcher {
                 source: freeze(source),
                 anchor: freeze(anchor),
                 index: anchor.map_or(-1, |i| i as i32),
-                scroll: self.scroll,
             }
         });
     }
@@ -388,10 +406,10 @@ impl Switcher {
         !self
             .cards
             .iter()
-            .map(|card| (&card.id, &card.close, card.windows))
+            .map(|card| (&card.id, &card.close, card.windows, run_id(card)))
             .eq(cards
                 .iter()
-                .map(|card| (&card.id, &card.close, card.windows)))
+                .map(|card| (&card.id, &card.close, card.windows, run_id(card))))
     }
 }
 impl wdeck_ui::Application for Switcher {
@@ -702,7 +720,7 @@ impl Switcher {
     fn sync_underlay(&mut self, w: &wdeck_ui::Deck, mut icon: impl FnMut(&Card) -> Option<Image>) {
         // Nested sidebar navigation changes only the foreground panel.
         // Reuse the live model, never a second copy of its sensitive images.
-        let pitch = (w.get_switcher_height().max(300.) / 2.).max(1.);
+        let pitch = w.get_switcher_row_height().max(1.);
         let stable =
             self.presented == Presentation::Sidebar && self.transition.is_none() && !self.dragging;
         if stable && self.sidebar_synced && self.pitch == pitch {
@@ -746,15 +764,16 @@ impl Switcher {
                     Some(card) => decorate(pin.line.clone(), card),
                     None => pin.line.clone(),
                 };
+            if w.get_origin_index() != card.index || w.get_switcher_data().scroll != self.scroll {
+                w.set_task_start(w.get_painted_task());
+            }
             w.set_origin_card(motion(&card.source));
             w.set_anchor_card(motion(&card.anchor));
             w.set_origin_index(card.index);
-            w.set_origin_scroll(card.scroll);
         } else {
             w.set_origin_card(Line::default());
             w.set_anchor_card(Line::default());
             w.set_origin_index(-1);
-            w.set_origin_scroll(0.);
         }
         self.sidebar_synced = stable && !pending;
         w.set_switcher_data(data);
@@ -794,6 +813,41 @@ mod tests {
         assert_eq!(switcher.scroll, 0.);
         assert_eq!(switcher.index, 5);
         assert!(!switcher.scroll_by(-240.));
+    }
+
+    #[test]
+    fn retarget_only_the_original_uninterrupted_task() {
+        let game = Card {
+            id: "game".into(),
+            pause_run: Some("first".into()),
+            ..Default::default()
+        };
+        let other = Card {
+            id: "app".into(),
+            ..Default::default()
+        };
+        let motion = || MotionCards {
+            kind: MotionKind::Enter,
+            source: MotionCard::default(),
+            anchor: MotionCard {
+                line: task_line(&game),
+                run: game.pause_run.clone(),
+                ..Default::default()
+            },
+            index: 0,
+        };
+        let mut entry = motion();
+        entry.reconcile(&[other.clone(), game.clone()]);
+        assert_eq!(entry.index, 1);
+        entry.reconcile(&[other]);
+        entry.reconcile(std::slice::from_ref(&game));
+        assert_eq!(entry.index, -1);
+        let mut entry = motion();
+        entry.reconcile(&[Card {
+            pause_run: Some("second".into()),
+            ..game
+        }]);
+        assert_eq!(entry.index, -1);
     }
 
     #[test]

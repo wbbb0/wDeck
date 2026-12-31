@@ -51,9 +51,9 @@ export component LibraryBackdrop inherits Rectangle {
 // the library binds actions and gives the two buttons input authority.
 export component FeaturedHero inherits Rectangle {
     in property <length> left;
-    in property <string> game-id;
+    in property <int> press-generation;
     in property <int> input-context;
-    private property <string> press-id:"" + root.input-context + "/" + root.game-id;
+    private property <string> press-id:"" + root.input-context + "/" + root.press-generation;
     in property <string> name;
     in property <string> info;
     in property <string> play;
@@ -153,7 +153,7 @@ export component Library inherits Rectangle {
     in property <string> query;
     in property <bool> condition;
     in property <bool> searching;
-    in property <string> game-id;
+    in property <int> press-generation;
     in property <string> name;
     in property <string> info;
     in property <string> play;
@@ -211,7 +211,7 @@ export component Library inherits Rectangle {
         stage:=FeaturedHero {
             x:0px;y:0px;width:parent.width;height:parent.height - root.th - 36*Palette.u;
             left:root.side + 14*Palette.u;interactive:root.interactive;input-context:root.input-context;
-            game-id:root.game-id;name:root.name;info:root.info;play:root.play;paused:root.paused;stoppable:root.stoppable;
+            press-generation:root.press-generation;name:root.name;info:root.info;play:root.play;paused:root.paused;stoppable:root.stoppable;
             library-entry:root.library-entry;importing:root.hero-import;icon:root.icon;logo:root.logo;logo-shade:root.logo-shade;
             action(name)=>{root.action(name);}
         }

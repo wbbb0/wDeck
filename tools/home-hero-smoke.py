@@ -292,6 +292,48 @@ def hero_press_keeps_its_target(app, out, tmp):
     print("Hero buttons ignore releases after their game changes and accept fresh clicks")
 
 
+def hero_press_round_trip(app, out, tmp):
+    games = [dict(id=ident, name="Game", runner="native", available=True)
+             for ident in ("held-a", "held-b")]
+    releases = []
+    with ui["client"](app, "home", tmp) as (link, _):
+        def publish(index):
+            send(link, {"Library": dict(games=[games[index]], apps=[])})
+
+        def fence(serial, released=None):
+            send(link, {"Ping": serial})
+            while True:
+                command = read(link)["command"]
+                if command == {"Pong": serial}:
+                    return
+                assert command == {"Game": dict(id="held-a", action="Play")}, command
+                assert released is not None, "launch before release"
+                releases.append(released)
+
+        send(link, {"Theme": {"reduced": True}})
+        publish(0)
+        fence(100)
+        frame = ui["screenshot"](out, "hero-round-trip")
+        point = ui["header_coordinates"](frame, (106, 264))
+        for i, change in enumerate(("state", "identity", "unchanged")):
+            xd("mousemove", *point, "mousedown", 1)
+            time.sleep(.08)
+            if change == "state":
+                for running in (True, False):
+                    send(link, {"GameState": dict(id="held-a", state=dict(running=running))})
+            else:
+                publish(1 if change == "identity" else 0)
+                publish(0)
+            fence(110 + i)
+            xd("mouseup", 1)
+            time.sleep(.12)
+            fence(120 + i, change)
+            xd("click", 1)
+            assert read(link)["command"] == {"Game": dict(id="held-a", action="Play")}
+    assert releases == ["unchanged"], releases
+    print("Hero rejects state and identity round trips and keeps unchanged presses")
+
+
 def grid_reuse(app, out, tmp):
     # The smoke display is 1280x720. Each of the seven columns has a
     # distinct center. Moving up to reveal a row aligns it at the top.
@@ -441,5 +483,6 @@ if __name__ == "__main__":
         pause_updates(args.home.resolve(), args.out, Path(directory))
         visited_and_stop(args.home.resolve(), args.out, Path(directory))
         hero_press_keeps_its_target(args.home.resolve(), args.out, Path(directory))
+        hero_press_round_trip(args.home.resolve(), args.out, Path(directory))
         grid_reuse(args.home.resolve(), args.out, Path(directory))
         entry_and_background(args.home.resolve(), args.out, Path(directory))

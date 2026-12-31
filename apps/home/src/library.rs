@@ -29,12 +29,33 @@ pub struct Target {
     pub item: usize,
 }
 #[derive(Debug, PartialEq)]
+pub struct GameTarget {
+    id: String,
+    action: GameAction,
+    state: GameState,
+}
+
+impl GameTarget {
+    pub fn new(game: &Game) -> Self {
+        Self {
+            id: game.id.clone(),
+            action: game.primary_action(),
+            state: game.state,
+        }
+    }
+
+    pub fn matches(&self, game: &Game) -> bool {
+        self.id == game.id && self.action == game.primary_action() && self.state == game.state
+    }
+}
+
+#[derive(Debug, PartialEq)]
 struct Hit {
     target: Target,
     slot: usize,
     input_context: i32,
     // The overflow entry has no installation or game command.
-    game: Option<(String, GameAction, GameState)>,
+    game: Option<GameTarget>,
 }
 struct Press {
     pan: Pan,
@@ -88,6 +109,7 @@ pub struct Library {
     pub initial: bool,
     last_grid: Option<GridMark>,
     unfiltered: Option<Bookmark>,
+    pending_view: Option<Bookmark>,
 }
 const BY_ACCESS: usize = 1;
 const FEATURED_LIMIT: usize = 32;
@@ -265,7 +287,7 @@ impl Library {
     pub fn state_changed(&mut self, id: &str) {
         // A transient change (for example start, then cancel) also
         // invalidates a pending command. Keep active pans intact.
-        let changed = |hit: &Hit| hit.game.as_ref().is_some_and(|(old, _, _)| old == id);
+        let changed = |hit: &Hit| hit.game.as_ref().is_some_and(|old| old.id == id);
         if self.last.as_ref().is_some_and(|(hit, ..)| changed(hit)) {
             self.last = None;
         }
@@ -445,6 +467,36 @@ impl Library {
         );
     }
 
+    fn bookmark(&mut self) -> Bookmark {
+        Bookmark {
+            featured: self
+                .featured
+                .get(self.featured_index)
+                .map(|&i| self.games.borrow().rows[i].id.clone()),
+            grid: self
+                .last_grid
+                .take()
+                .or_else(|| self.grid_mark(self.view.scroll)),
+            featured_index: self.featured_index,
+            top: self.top,
+        }
+    }
+
+    fn restore_bookmark(&mut self, saved: Bookmark) {
+        self.featured_index = self.anchor(
+            &self.featured,
+            saved.featured.as_deref(),
+            saved.featured_index,
+        );
+        self.top = saved.top && !self.featured.is_empty();
+        if let Some(mark) = saved.grid {
+            self.restore_grid(mark);
+            if self.top {
+                self.last_grid = self.grid_mark(self.view.scroll);
+            }
+        }
+    }
+
     fn apply_conditions(
         &mut self,
         query: String,
@@ -460,19 +512,9 @@ impl Library {
             || !category.is_empty()
             || maker.is_some();
         self.cancel();
+        self.pending_view = None;
         if !self.filtered() && active {
-            self.unfiltered = Some(Bookmark {
-                featured: self
-                    .featured
-                    .get(self.featured_index)
-                    .map(|&i| self.games.borrow().rows[i].id.clone()),
-                grid: self
-                    .last_grid
-                    .take()
-                    .or_else(|| self.grid_mark(self.view.scroll)),
-                featured_index: self.featured_index,
-                top: self.top,
-            });
+            self.unfiltered = Some(self.bookmark());
         }
         self.query = query.to_owned();
         self.filter = filter;
@@ -486,18 +528,7 @@ impl Library {
             self.view.index = 0;
             self.view.scroll = 0.;
         } else if let Some(saved) = self.unfiltered.take() {
-            self.featured_index = self.anchor(
-                &self.featured,
-                saved.featured.as_deref(),
-                saved.featured_index,
-            );
-            self.top = saved.top && !self.featured.is_empty();
-            if let Some(mark) = saved.grid {
-                self.restore_grid(mark);
-                if self.top {
-                    self.last_grid = self.grid_mark(self.view.scroll);
-                }
-            }
+            self.restore_bookmark(saved);
         }
         self.view.column = self.view.index % self.view.cols();
         self.reveal();
@@ -516,6 +547,14 @@ impl Library {
     }
 
     pub fn project(&mut self, next: Option<SharedCatalog>) -> bool {
+        let q = search_key(&self.query);
+        let pending = !q.is_empty() && next.as_ref().unwrap_or(&self.games).borrow().cold();
+        // A replacement may temporarily remove all selectable rows. Keep
+        // each view's last complete position across consecutive replacements.
+        if pending && next.is_some() && !self.pending && !self.grid.is_empty() {
+            self.pending_view = Some(self.bookmark());
+        }
+        self.pending = pending;
         let previous = next.map(|next| std::mem::replace(&mut self.games, next));
         let current = self.games.clone();
         let catalog = current.borrow();
@@ -524,10 +563,11 @@ impl Library {
         let old_games = &old.rows;
         if previous.is_some() {
             let changed = |hit: &Hit| {
-                hit.game.as_ref().is_some_and(|(id, action, state)| {
-                    catalog.by_id.get(id).is_none_or(|&i| {
-                        games[i].state != *state || games[i].primary_action() != *action
-                    })
+                hit.game.as_ref().is_some_and(|target| {
+                    catalog
+                        .by_id
+                        .get(&target.id)
+                        .is_none_or(|&i| !target.matches(&games[i]))
                 })
             };
             if self.last.as_ref().is_some_and(|(hit, ..)| changed(hit)) {
@@ -552,8 +592,6 @@ impl Library {
             .grid
             .get(self.view.index)
             .map(|i| old_games[*i].id.as_str());
-        let q = search_key(&self.query);
-        self.pending = !q.is_empty() && catalog.cold();
         let mut grid: Vec<_> = games
             .iter()
             .take(if self.pending { 0 } else { games.len() })
@@ -651,6 +689,11 @@ impl Library {
             self.initial = true;
         }
         self.top &= !self.featured.is_empty();
+        if !self.pending {
+            if let Some(saved) = self.pending_view.take() {
+                self.restore_bookmark(saved);
+            }
+        }
         self.adjust_hero();
         if !moving || interrupted {
             self.cancel();
@@ -823,11 +866,7 @@ impl Library {
             let (item, slot) = self.view.hit(self.grid.len(), &view.grid, x, y)?;
             (false, item, slot, Some(self.grid.get(item)?))
         };
-        let game = index.map(|&i| {
-            let catalog = self.games.borrow();
-            let g = &catalog.rows[i];
-            (g.id.clone(), g.primary_action(), g.state)
-        });
+        let game = index.map(|&i| GameTarget::new(&self.games.borrow().rows[i]));
         Some(Hit {
             target: Target { featured, item },
             slot,

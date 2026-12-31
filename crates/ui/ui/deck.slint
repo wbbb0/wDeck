@@ -272,7 +272,7 @@ export component Deck inherits Window {
     in property <string> filter;
     in property <string> query;
     in property <bool> condition;
-    in property <string> hero-game-id;
+    in property <int> hero-press-generation;
     in property <bool> hero-import;
     in property <string> grid-task;
     in property <string> favorite-task;
@@ -684,7 +684,7 @@ export component Deck inherits Window {
         scroll:root.scroll;shift:root.shift;displacement:root.displacement;sort:root.sort;filter:root.filter;
         query:root.query;condition:root.condition;
         name:root.name;info:root.info;play:root.play;paused:root.game-paused;icon:root.game-icon;logo:root.game-logo;logo-shade:root.logo-shade;
-        game-id:root.hero-game-id;hero-import:root.hero-import;grid-task:root.grid-task;
+        press-generation:root.hero-press-generation;hero-import:root.hero-import;grid-task:root.grid-task;
         hero-focus:root.hero-focus;stoppable:root.game-stoppable;library-entry:root.library-entry;
         focus-direct:root.library-focus-direct;
         focus-active:root.show-focus && !root.modal && !root.editing && !root.page && root.tab==1 && !root.launch-visible;

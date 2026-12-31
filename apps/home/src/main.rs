@@ -2,7 +2,7 @@ mod applications;
 mod catalog;
 mod library;
 use applications::{AppGrid, CELL_WIDTH, HEADING_HEIGHT, ROW_HEIGHT};
-use library::{can_stop, Gesture, HeroAction, Library, FILTERS, SORTS};
+use library::{can_stop, GameTarget, Gesture, HeroAction, Library, FILTERS, SORTS};
 use std::time::Instant;
 use wdeck_home::tiles::Slots;
 use wdeck_protocol::*;
@@ -57,6 +57,7 @@ fn update_backdrop(c: &mut Context, w: &wdeck_ui::Deck, art: &Artwork, grid: boo
 
 struct Home {
     lib: Library,
+    hero_target: Option<GameTarget>,
     indexer: Option<catalog::Indexer>,
     library_failed: bool,
     apps_failed: bool,
@@ -102,6 +103,7 @@ impl Default for Home {
         favorites.favorite = true;
         Self {
             lib: Library::default(),
+            hero_target: None,
             indexer: None,
             library_failed: false,
             apps_failed: false,
@@ -697,6 +699,22 @@ impl Home {
             _ => self.current().nav(n),
         }
     }
+    fn sync_hero_target(&mut self, w: &wdeck_ui::Deck) {
+        // Advance on every change, even if two updates precede one paint.
+        let hero = (self.tab == 1 && self.lib.top && !self.library_failed)
+            .then(|| self.lib.select())
+            .flatten();
+        let changed = match (self.hero_target.as_ref(), hero.as_deref()) {
+            (Some(old), Some(game)) => !old.matches(game) || w.get_play() != game.action(),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.hero_target = hero.as_deref().map(GameTarget::new);
+            w.set_hero_press_generation(w.get_hero_press_generation().wrapping_add(1));
+        }
+    }
+
     fn draw_library(&mut self, c: &mut Context) {
         let n = self.tab;
         let (width, height) = c.dimensions();
@@ -750,7 +768,6 @@ impl Home {
         }
         if n != 2 {
             let featured = l.featured.get(l.featured_index).map(|&i| &games[i]);
-            w.set_hero_game_id(featured.map_or("", |g| g.id.as_str()).into());
             if let Some(g) = featured {
                 w.set_name(g.name.as_str().into());
                 w.set_play(g.action().into());
@@ -1074,6 +1091,7 @@ impl wdeck_ui::Application for Home {
         w.set_tab(self.tab as i32);
         w.set_page(self.tab == 3);
         self.resolve_search();
+        self.sync_hero_target(&w);
         w.set_catalog_failed(self.failed());
         if self.failed() {
             hints(&w, &[(Nav::A, "重新加载")]);
@@ -1175,6 +1193,59 @@ mod tests {
         assert!(!home.failed());
         assert_eq!(home.lib.select().as_deref(), Some(&game));
         assert_eq!(home.favorites.select().as_deref(), Some(&game));
+    }
+
+    #[test]
+    fn cold_replacement_restores_each_views_filtered_position() {
+        let mut home = Home::default();
+        let mut games: Vec<_> = (0..1000)
+            .map(|i| Game {
+                id: i.to_string(),
+                name: format!("item-{i:04}"),
+                favorite: true,
+                ..Default::default()
+            })
+            .collect();
+        let finish = |home: &mut Home| {
+            let start = Instant::now();
+            while home.current().pending {
+                home.resolve_search();
+                assert!(start.elapsed() < std::time::Duration::from_secs(10));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        home.install_games(games.clone());
+        let mut saved = Vec::new();
+        for (tab, index) in [(1, 632), (2, 315)] {
+            home.go(tab);
+            home.current().resize(960., 426.);
+            home.current().conditions("item".into(), 0);
+            finish(&mut home);
+            let view = home.current();
+            view.view.focus(view.grid.len(), index);
+            assert!(view.view.scroll > 0.);
+            saved.push((tab, view.select().unwrap().id.clone(), view.view.scroll));
+        }
+        for (i, game) in games.iter_mut().enumerate() {
+            if i % 2 == 0 {
+                game.developer = "updated".into();
+            } else {
+                game.aliases = vec!["updated".into()];
+            }
+        }
+        games.reverse();
+        home.install_games(games.clone());
+        assert!(home.lib.pending && home.favorites.pending);
+        assert!(home.lib.select().is_none() && home.favorites.select().is_none());
+        home.resolve_search();
+        home.install_games(games);
+        for (tab, id, scroll) in saved.into_iter().rev() {
+            home.go(tab);
+            finish(&mut home);
+            let view = home.current();
+            assert_eq!(view.select().unwrap().id, id);
+            assert_eq!(view.view.scroll, scroll);
+        }
     }
 
     #[test]

@@ -63,7 +63,7 @@ struct Source {
 }
 struct Sample {
     sources: Vec<Source>,
-    next: Option<String>,
+    next: Option<(usize, String)>,
 }
 pub(crate) struct Reading {
     request: Weak<Sample>,
@@ -131,7 +131,6 @@ impl Mailbox {
         let sample = request.upgrade()?;
         let measured = Instant::now();
         let mut budget = PROCESSES;
-        let mut first_skipped = None;
         let mut results = Vec::with_capacity(sample.sources.len());
         for source in &sample.sources {
             if Arc::strong_count(&sample) == 1 {
@@ -144,9 +143,6 @@ impl Mailbox {
                 }
                 wdeck_launcher::process_memory(pid)
             });
-            if matches!(result, Outcome::Deferred) && first_skipped.is_none() {
-                first_skipped = Some(source.task.clone());
-            }
             let id = Identity {
                 processes: if matches!(result, Outcome::Read(_, _, true)) {
                     source.id.processes.clone()
@@ -166,8 +162,8 @@ impl Mailbox {
         Some(Reading {
             request,
             measured,
+            next: resume_at(sample.next.as_ref(), &results),
             results,
-            next: first_skipped.or_else(|| sample.next.clone()),
             system,
         })
     }
@@ -195,6 +191,11 @@ impl Ownership<'_> {
     fn processes(&self, task: &str) -> &[ProcessIdentity] {
         if task == Role::Files.task() {
             self.files.as_slice()
+        } else if (self.tasks.steam_games.contains(task) && !self.tasks.steam_census_current)
+            || (self.tasks.local_runs.contains_key(task) && self.tasks.local_census_lost)
+        {
+            // Retained windows do not prove the old process list is complete.
+            &[]
         } else {
             self.tasks.groups.get(task).map_or(&[], Vec::as_slice)
         }
@@ -306,7 +307,21 @@ impl Snapshot {
     }
 }
 
-fn rotate<T: AsRef<str>>(keys: &mut Vec<T>, first: Option<&str>) -> Option<String> {
+fn resume_at(
+    tail: Option<&(usize, String)>,
+    results: &[(String, Identity, Outcome)],
+) -> Option<String> {
+    // A reserved Files slot beyond the cutoff must not jump over the tail.
+    results
+        .iter()
+        .take(tail.map_or(results.len(), |(at, _)| *at))
+        .find(|(_, _, outcome)| matches!(outcome, Outcome::Deferred))
+        .map(|(key, _, _)| key)
+        .or_else(|| tail.map(|(_, key)| key))
+        .cloned()
+}
+
+fn rotate<T: AsRef<str>>(keys: &mut Vec<T>, first: Option<&str>) -> Option<(usize, String)> {
     if let Some(at) = first.and_then(|first| keys.iter().position(|k| k.as_ref() == first)) {
         keys.rotate_left(at);
     }
@@ -314,13 +329,16 @@ fn rotate<T: AsRef<str>>(keys: &mut Vec<T>, first: Option<&str>) -> Option<Strin
     // with the other tasks or a complete 64-process sum can never run.
     let mut tasks = 0;
     let mut next = None;
+    let mut position = 0;
     keys.retain(|key| {
+        let at = position;
+        position += 1;
         if key.as_ref() == Role::Files.task() {
             return true;
         }
         tasks += 1;
         if tasks == TASKS + 1 {
-            next = Some(key.as_ref().to_owned());
+            next = Some((at, key.as_ref().to_owned()));
         }
         tasks <= TASKS
     });
@@ -676,6 +694,21 @@ mod tests {
             ..source(2).id
         };
         assert!(!revoked(&tasks, id(), true, true));
+        tasks.local_census_lost = true;
+        assert!(!revoked(&tasks, id(), true, true));
+        tasks.local_runs.insert("task".into(), uuid::Uuid::new_v4());
+        assert!(revoked(&tasks, id(), true, true));
+        assert!(!revoked(&tasks, id(), false, true));
+        tasks.local_census_lost = false;
+        assert!(!revoked(&tasks, id(), true, true));
+        tasks.local_runs.remove("task");
+        tasks.steam_games.insert("task".into());
+        tasks.steam_census_current = true;
+        assert!(!revoked(&tasks, id(), true, true));
+        tasks.expire_steam_census();
+        assert!(revoked(&tasks, id(), true, true));
+        assert!(!revoked(&tasks, id(), false, true));
+        tasks.steam_games.remove("task");
         assert!(revoked(&tasks, id(), true, false));
         assert!(revoked(
             &tasks,
@@ -760,7 +793,7 @@ mod tests {
             assert_eq!(keys.len(), TASKS + 1);
             assert!(keys.iter().any(|id| id == Role::Files.task()));
             let mut budget = PROCESSES;
-            let mut deferred = None;
+            let mut results = Vec::new();
             let mut completed = Vec::new();
             for key in keys {
                 let task = source(if key == Role::Files.task() {
@@ -768,18 +801,47 @@ mod tests {
                 } else {
                     PROCESSES as u32
                 });
-                match task.measure(&mut budget, None, |_| Some((1, 0))) {
-                    Outcome::Read(..) => completed.push(key),
-                    Outcome::Deferred => {
-                        deferred.get_or_insert(key);
-                    }
-                    Outcome::Invalid => panic!(),
+                let outcome = task.measure(&mut budget, None, |_| Some((1, 0)));
+                if matches!(outcome, Outcome::Read(..)) {
+                    completed.push(key.clone());
                 }
+                results.push((key, task.id, outcome));
             }
             assert_eq!(completed.as_slice(), std::slice::from_ref(expected));
-            next = deferred.or(tail);
+            next = resume_at(tail.as_ref(), &results);
         }
         assert_eq!(next.as_deref(), Some(Role::Files.task()));
+    }
+
+    #[test]
+    fn mixed_process_costs_cannot_skip_the_tail_before_files() {
+        let mut ids: Vec<_> = (0..=TASKS).map(|i| i.to_string()).collect();
+        for position in 0..=ids.len() {
+            ids.insert(position, Role::Files.task().to_owned());
+            let mut seen = std::collections::HashSet::new();
+            let mut next = None;
+            for _ in 0..ids.len() {
+                let mut keys = ids.clone();
+                let tail = rotate(&mut keys, next.as_deref());
+                let mut budget = PROCESSES;
+                let mut results = Vec::new();
+                for key in keys {
+                    let (n, group) = match key.as_str() {
+                        "0" => (PROCESSES as u32, None),
+                        id if id == Role::Files.task() => (1, None),
+                        _ => (0, Some((1, None))),
+                    };
+                    let outcome = source(n).measure(&mut budget, group, |_| Some((1, 0)));
+                    if matches!(outcome, Outcome::Read(..)) {
+                        seen.insert(key.clone());
+                    }
+                    results.push((key, Identity::default(), outcome));
+                }
+                next = resume_at(tail.as_ref(), &results);
+            }
+            assert_eq!(seen.len(), ids.len(), "Files at {position}");
+            ids.remove(position);
+        }
     }
 
     #[test]
@@ -789,7 +851,7 @@ mod tests {
         let next = rotate(&mut first, None);
         assert_eq!(first.len(), 31);
         let mut tail = keys;
-        rotate(&mut tail, next.as_deref());
+        rotate(&mut tail, next.as_ref().map(|(_, key)| key.as_str()));
         assert_eq!(tail[0], "31");
         assert_eq!(tail[8], "39");
         let mut monitor = Snapshot::default();

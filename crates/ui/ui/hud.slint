@@ -11,7 +11,7 @@ export struct HudData {
 export struct HudRect { x: float, y: float, width: float, height: float }
 export struct HudArea {
     width: float, height: float, panel-width: float, panel-height: float,
-    right: bool, bottom: bool, side: float, footer: float,
+    right: bool, bottom: bool, side: float, sidebar-progress: float, footer: float,
     keyboard: HudRect, editor: HudRect, controls: HudRect, pitch: float,
     column-pitch: float, close-mask: int,
     dialog: HudRect, notice: HudRect, feedback: HudRect, volume: HudRect,
@@ -159,8 +159,10 @@ export component HudOverlay inherits Rectangle {
     private property <HudRect> bounds:position({
         width:w, height:h, panel-width:data.width, panel-height:data.height,
         right:goal.right, bottom:goal.bottom, origin:origin,
-        remaining:Palette.reduced ? 0 : clamp(abs(phase - end),0,1),
-        side:side*Palette.sidebar-width/Palette.u, footer:footer/Palette.u,
+        // Landing takes over the retiring banner's motion. A manual dock
+        // change still owns its independent timeline.
+        remaining:Palette.reduced || (landing.visible && !changing-corner) ? 0 : clamp(abs(phase - end),0,1),
+        side:side*Palette.sidebar-width/Palette.u, sidebar-progress:side, footer:footer/Palette.u,
         keyboard:{x:0, y:keyboard-y/Palette.u, width:w, height:keyboard-live ? keyboard-height/Palette.u : 0},
         editor:{x:0, y:editor-motion.position/Palette.u, width:w,
             height:editor-motion.progress>0 ? keyboard-height/Palette.u : 0},
@@ -174,7 +176,7 @@ export component HudOverlay inherits Rectangle {
         dialog:{x:(w - dialog-width/Palette.u)/2, y:0, width:goal.dialog ? dialog-width/Palette.u : 0, height:h},
         notice:{x:w - notice-width, y:0, width:notice-width,
             height:goal.reader ? (Palette.notice-margin + reader-height)/Palette.u
-                : goal.notice && !landing.visible ? (Palette.notice-height + Palette.notice-margin)/Palette.u : 0},
+                : goal.notice || landing.visible ? (Palette.notice-height + Palette.notice-margin)/Palette.u : 0},
         feedback:{x:w - notice-width, y:h - 119, width:notice-width, height:goal.feedback ? 56 : 0},
         volume:goal.volume ? indicator : {x:0,y:0,width:0,height:0},
     });

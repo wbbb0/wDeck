@@ -1040,6 +1040,9 @@ impl Core {
     pub(super) fn request_focus(&mut self, mut scene: Scene) -> Result<()> {
         // BeginFocus closes the input gate. A passive banner uses Focus::banner
         // without changing the input generation and never comes through here.
+        if let Some(blocker) = self.blocking_window(&scene, &self.tasks.windows) {
+            scene.base = blocker;
+        }
         self.stop_layout_observation()?;
         self.cancel_frame();
         self.abandon_management_entry(&scene.base.task)?;
@@ -1408,6 +1411,9 @@ impl Core {
                 if self.monitor.route.epoch() == Some(self.focus.epoch)
                     && !same_output_owner(&self.tasks, scene.base.window, &windows)
                 {
+                    return self.recover_scene(scene.clone());
+                }
+                if self.blocking_window(scene, &windows).is_some() {
                     return self.recover_scene(scene.clone());
                 }
                 if !owns_scene(&self.ui, &self.tasks, scene, &windows)

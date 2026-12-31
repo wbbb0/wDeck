@@ -3,6 +3,92 @@ use super::*;
 use crate::focus::{Layer, Scene, Target};
 use wdeck_launcher::ProcessIdentity;
 
+fn profiles(generation: u64, profiles: Vec<perf::Profile>) -> perf::Event {
+    perf::Event::Profiles {
+        generation,
+        status: perf::ProfileStatus::Ready {
+            profiles,
+            current: perf::Profile::Balanced,
+        },
+        reapply: true,
+    }
+}
+
+fn unavailable(generation: u64) -> perf::Event {
+    perf::Event::Profiles {
+        generation,
+        status: perf::ProfileStatus::Unavailable,
+        reapply: false,
+    }
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn sidebar_actor_rejects_a_profile_index_after_rediscovery() -> Result<()> {
+    use perf::Profile::{Balanced, Eco, Performance};
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+    let game = super::disk_tests::publish(&mut core)?.id();
+    present_actor(&mut core, Role::Home)?;
+    core.game_action(&game, GameAction::Settings)?;
+    present_actor(&mut core, GAME)?;
+    core.power(unavailable(1))?;
+    let field = core.game_permit_for_test().field("profile").unwrap();
+    assert!(field.disabled && field.value == "暂不可用");
+    core.power(profiles(2, vec![Eco, Balanced]))?;
+    let stale = core.game_permit_for_test().revision;
+    assert!(core.game_permit_for_test().accepts(stale, "profile", "0"));
+    core.power(profiles(3, vec![Performance, Balanced]))?;
+    core.field(GAME, stale, "profile", "0".into())?;
+    assert_eq!(core.game(&game)?.options.performance.profile, None);
+    let stale = core.game_permit_for_test().revision;
+    core.power(profiles(4, vec![Performance, Balanced]))?;
+    core.field(GAME, stale, "profile", "0".into())?;
+    assert_eq!(core.game(&game)?.options.performance.profile, None);
+    let revision = core.game_permit_for_test().revision;
+    core.field(GAME, revision, "profile", "0".into())?;
+    assert_eq!(
+        core.game(&game)?.options.performance.profile,
+        Some(Performance)
+    );
+
+    core.open(Role::Home, Route::Updates)?;
+    present_actor(&mut core, UPDATES)?;
+    core.push(UPDATES, View::Diagnostics)?;
+    let check = |core: &Core, expected: &str| {
+        assert_eq!(
+            core.pages.permits[&UPDATES]
+                .wire
+                .field("profiles")
+                .unwrap()
+                .value,
+            expected
+        );
+    };
+    check(&core, "可用");
+    core.power(unavailable(5))?;
+    check(&core, "暂不可用");
+    core.power(profiles(4, vec![Eco, Balanced]))?;
+    check(&core, "暂不可用");
+    core.power(profiles(6, vec![Performance, Balanced]))?;
+    check(&core, "可用");
+    core.power(perf::Event::Profiles {
+        generation: 7,
+        status: perf::ProfileStatus::Unsupported,
+        reapply: false,
+    })?;
+    check(&core, "不支持");
+    core.reload()?;
+    assert_eq!(
+        core.game(&game)?.options.performance.profile,
+        Some(Performance)
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
 fn sidebar_actor_uses_the_verified_application_and_keeps_overrides_separate() -> Result<()> {
@@ -21,7 +107,7 @@ fn sidebar_actor_uses_the_verified_application_and_keeps_overrides_separate() ->
         layer: Some(Layer::new(shell, 2, false)),
     });
     core.focus.confirmed = true;
-    core.control.capabilities.profiles = vec![Eco, Balanced, Performance];
+    core.power(profiles(1, vec![Eco, Balanced, Performance]))?;
     core.pages.shelf = ShelfTab::System;
     core.open_shelf(None)?;
     let page = &core.pages.permits[&shell].wire;
@@ -210,8 +296,112 @@ fn sidebar_actor_uses_the_verified_application_and_keeps_overrides_separate() ->
     assert!(core.pages.permits[&shell].wire.field(key).is_none());
     assert_eq!(core.control.profile_override, None);
     assert_eq!(core.games[index].options.performance, game_settings);
+
+    verify_profile_recovery(&mut core, &receiver)?;
+    assert_eq!(core.games[index].options.performance, game_settings);
     core.services.power = power;
     core.managed = false;
+    Ok(())
+}
+
+fn verify_profile_recovery(
+    core: &mut Core,
+    receiver: &std::sync::mpsc::Receiver<perf::Command>,
+) -> Result<()> {
+    use perf::Profile::{Balanced, Eco, Performance};
+    let shell = Role::Shell;
+    // Reprobe must resolve the *current* game, while an explicit sidebar
+    // choice takes precedence and survives disconnection. Neither path
+    // should clear a confirmed limiter or replay a stale policy.
+    let command = |profile, profile_generation| -> Result<u64> {
+        let perf::Command::Apply {
+            generation,
+            profile_generation: authority,
+            target,
+            settings,
+        } = receiver.try_recv()?
+        else {
+            anyhow::bail!("missing performance command")
+        };
+        assert_eq!(authority, profile_generation);
+        assert_eq!(settings.profile, profile);
+        assert_eq!(settings.frame_limit, Some(40));
+        assert_eq!(target, Some(perf::GameTarget { app_id: 100 }));
+        Ok(generation)
+    };
+    let applied = |generation, profile| perf::Event::Applied {
+        generation,
+        state: perf::State {
+            profile,
+            requested_fps: Some(40),
+            limiter_active: Some(true),
+        },
+    };
+    core.power(perf::Event::Capabilities(perf::Capabilities {
+        frame_limits: vec![40],
+        ..Default::default()
+    }))?;
+    let pending = command(Some(Eco), Some(1))?;
+    let stale = core.pages.permits[&shell].wire.revision;
+    core.power(profiles(2, vec![Eco, Balanced, Performance]))?;
+    let fresh = command(Some(Eco), Some(2))?;
+    core.power(applied(pending, Some(Eco)))?;
+    assert_eq!(core.control.applying.as_ref().unwrap().0, fresh);
+    core.power(applied(fresh, Some(Eco)))?;
+    core.field(shell, stale, "profile", "3".into())?;
+    assert_eq!(core.control.profile_override, None);
+    core.power(profiles(3, vec![Eco, Balanced, Performance]))?;
+    let fresh = command(Some(Eco), Some(3))?;
+    core.power(applied(fresh, Some(Eco)))?;
+    let revision = core.pages.permits[&shell].wire.revision;
+    core.field(shell, revision, "profile", "3".into())?;
+    let superseded = command(Some(Performance), Some(3))?;
+    core.power(unavailable(4))?;
+    let frames = command(None, None)?;
+    core.power(perf::Event::Error {
+        generation: Some(superseded),
+        message: "late".into(),
+    })?;
+    core.power(applied(frames, None))?;
+    core.power(profiles(3, vec![Balanced]))?;
+    assert_eq!(core.control.profile_override, Some(Performance));
+    assert!(receiver.try_recv().is_err());
+    core.focus.confirmed = false;
+    core.power(profiles(5, vec![Eco, Balanced, Performance]))?;
+    assert!(receiver.try_recv().is_err());
+    core.focus.confirmed = true;
+    core.update_performance()?;
+    let restored = command(Some(Performance), Some(5))?;
+    core.power(applied(restored, Some(Performance)))?;
+    // Re-selecting the already displayed override or Follow is sufficient
+    // to resume after an external change, with a fresh grant each time.
+    for (generation, index, expected) in [(6, 3, Performance), (7, 0, Eco), (8, 0, Eco)] {
+        let stale = core.pages.permits[&shell].wire.revision;
+        core.power(perf::Event::Profiles {
+            generation,
+            status: perf::ProfileStatus::Ready {
+                profiles: vec![Eco, Balanced, Performance],
+                current: Balanced,
+            },
+            reapply: false,
+        })?;
+        core.update_performance()?;
+        core.field(shell, stale, "profile", index.to_string())?;
+        assert!(receiver.try_recv().is_err());
+        let page = &core.pages.permits[&shell].wire;
+        let field = page.field("profile").unwrap();
+        if generation != 7 {
+            assert!(matches!(field.control, Control::Choice { index: i, .. } if i == index));
+        }
+        core.field(shell, page.revision, "profile", index.to_string())?;
+        let request = command(Some(expected), Some(generation))?;
+        core.power(applied(request, Some(expected)))?;
+    }
+    let revision = core.pages.permits[&shell].wire.revision;
+    core.field(shell, revision, "profile", "3".into())?;
+    let request = command(Some(Performance), Some(8))?;
+    core.power(applied(request, Some(Balanced)))?;
+    assert!(core.control.applied.is_none());
     Ok(())
 }
 

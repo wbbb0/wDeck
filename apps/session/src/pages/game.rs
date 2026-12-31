@@ -1,5 +1,6 @@
 use super::*;
 use crate::db::{PauseMode, Record};
+use crate::interaction::ProfileAccess;
 use perf::{Filter, Profile, Scaler};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -216,6 +217,36 @@ impl Core {
         &self.pages.permits[&GAME].wire
     }
 
+    pub(crate) fn refresh_profile_choices(&mut self) -> Result<()> {
+        // Equal labels do not renew a grant across service owners. Revoke the
+        // old indices even if the usual page diff would skip publication.
+        if matches!(self.pages.view_ref(GAME), Some(View::Game(_, GameTab::Run))) {
+            self.pages.permits.remove(&GAME);
+        }
+        if self.pages.view_ref(Role::Shell) == Some(&View::Shelf(ShelfTab::System)) {
+            self.pages.permits.remove(&Role::Shell);
+            self.render_page(Role::Shell)?;
+        }
+        self.refresh_performance_pages()
+    }
+
+    pub(super) fn profile_status(&self) -> &'static str {
+        match self.control.profile_access {
+            ProfileAccess::Pending if !self.managed => "未检测到",
+            ProfileAccess::Pending if !perf::system_controls_supported() => "不支持",
+            ProfileAccess::Pending => "检测中",
+            ProfileAccess::Unsupported => "不支持",
+            ProfileAccess::Unavailable => "暂不可用",
+            ProfileAccess::Active | ProfileAccess::External => "可用",
+        }
+    }
+
+    fn unavailable_profile(&self) -> Field {
+        Field::new("profile", "性能预设")
+            .value(self.profile_status())
+            .readonly()
+    }
+
     pub(super) fn profile_field(&self, preference: Option<Profile>) -> Field {
         let caps = &self.control.capabilities;
         let profile = caps.effective_profile(preference, None);
@@ -232,21 +263,26 @@ impl Core {
     pub(super) fn profile_override_field(&self, game_profile: Option<Profile>) -> Field {
         let caps = &self.control.capabilities;
         let Some(profile) = caps.effective_profile(game_profile, None) else {
-            return Field::new("profile", "性能预设").value("不可用").readonly();
+            return self.unavailable_profile();
         };
-        select(
+        let mut field = select(
             "profile",
             "性能预设",
             &format!("跟随应用设置（{}）", profile_label(profile)),
             &caps.profiles,
             self.control.profile_override,
             |value| profile_label(value).into(),
-        )
+        );
+        if self.control.profile_access == ProfileAccess::External {
+            field = field.note("自动应用已暂停，重新选择后生效");
+        }
+        field
     }
 
     pub(super) fn set_profile_override(&mut self, value: &str) -> Result<()> {
         if !self.control.capabilities.profiles.is_empty() {
             self.control.profile_override = selected(&self.control.capabilities.profiles, value)?;
+            self.control.profile_access = ProfileAccess::Active;
             self.update_performance()?;
         }
         Ok(())
@@ -486,6 +522,8 @@ impl Core {
         p.push(game_pause_field(options.pause));
         if !self.control.capabilities.profiles.is_empty() {
             p.push(self.profile_field(options.performance.profile));
+        } else if self.control.profile_access == ProfileAccess::Unavailable {
+            p.push(self.unavailable_profile());
         }
         if !self.control.capabilities.frame_limits.is_empty() {
             p.push(self.fps_field(options.performance.frame_limit));

@@ -434,6 +434,8 @@ struct Controls {
     debug_dark: workers::debug_dark::State,
     audio: audio::Controls,
     capabilities: perf::Capabilities,
+    profile_generation: Option<u64>,
+    profile_access: interaction::ProfileAccess,
     nested: perf::NestedCapabilities,
     runtime: catalog::RuntimeState,
     applied: Option<(String, u32, perf::Settings)>,

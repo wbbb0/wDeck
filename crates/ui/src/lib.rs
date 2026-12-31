@@ -329,6 +329,7 @@ pub struct Context {
     last_y: Option<Instant>,
     memory: HashMap<(String, String, Option<usize>), Bookmark>,
     exit_token: Option<u64>,
+    painted_travel: f32,
     launch_anchors: VecDeque<(String, HomeEntry, LaunchRect)>,
     waiting_art: String,
     game_launch: Option<launch::GameLaunch>,
@@ -1587,7 +1588,7 @@ impl Runtime {
                         Some(MotionKind::LaunchWaiting) => MotionPhase::LaunchWaiting,
                         None => MotionPhase::Idle,
                     };
-                    // A cancelled Home transition requests a hold at its
+                    // A cancelled slide or Home transition requests a hold at its
                     // original endpoint. Reverse the same geometry and frame
                     // before acknowledging the new token.
                     if c.role == Role::Switcher
@@ -1597,7 +1598,7 @@ impl Runtime {
                         && visual
                             .as_ref()
                             .is_some_and(|v| match c.w.get_motion_mode() {
-                                MotionPhase::ShrinkHome => {
+                                MotionPhase::ShrinkHome | MotionPhase::Slide => {
                                     v.source == c.w.get_origin_card().id.as_str()
                                 }
                                 MotionPhase::ExpandFromHome => v.source == "home",
@@ -1605,6 +1606,14 @@ impl Runtime {
                             })
                     {
                         c.exit_token = Some(token);
+                        // Slint can advance between the last draw and Back. Rebase
+                        // its eased trip to zero on the frame we actually drew.
+                        let live = c.w.get_slide_progress();
+                        c.w.set_return_scale(if live > 0. {
+                            c.painted_travel / live
+                        } else {
+                            0.
+                        });
                         c.w.set_motion_reversing(true);
                         c.w.window().request_redraw();
                         return;
@@ -1661,6 +1670,7 @@ impl Runtime {
                     c.w.set_motion_width(f32::from(bounds.width) / 1000.);
                     c.w.set_motion_height(f32::from(bounds.height) / 1000.);
                     c.w.set_motion_anchored(rect.is_some());
+                    c.painted_travel = 0.;
                     c.w.set_motion_reversing(false);
                     c.exit_token = (token != 0).then_some(token);
                     if c.role == Role::Home
@@ -1866,8 +1876,11 @@ impl Runtime {
                     }
                     c.task.clone_from(task);
                 }
-                if !retain_hold && (changed || !active || c.game_launch.is_none()) {
+                let reset_motion = !retain_hold && (changed || !active || c.game_launch.is_none());
+                if changed || reset_motion {
                     c.exit_token = None;
+                }
+                if reset_motion {
                     c.waiting_art.clear();
                     if c.role == Role::Home {
                         c.clear_game_launch();

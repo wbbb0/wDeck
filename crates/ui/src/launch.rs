@@ -195,9 +195,16 @@ impl Context {
         }
     }
 
-    pub(super) fn mark_launch_painted(&mut self) {
-        if let Some(game) = &mut self.game_launch {
-            if !game.painted && self.w.get_launch_visible() && self.w.get_launch_progress() > 0. {
+    pub(super) fn pending_launch_paint(&self) -> Option<i32> {
+        (!self.game_launch.as_ref()?.painted
+            && self.w.get_launch_visible()
+            && self.w.get_launch_progress() > 0.)
+            .then(|| self.w.get_launch_context())
+    }
+
+    pub(super) fn mark_launch_painted(&mut self, context: i32) {
+        if self.w.get_launch_context() == context {
+            if let Some(game) = &mut self.game_launch {
                 game.painted = true;
             }
         }

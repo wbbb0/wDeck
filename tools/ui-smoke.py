@@ -3095,6 +3095,34 @@ def exercise_motion(app, tmp):
             send(link, {"Activation": dict(generation=generation, active=active,
                                            visible=active, task="switcher")})
 
+        def retract_slide(generation, direction):
+            token = 500 + 2*generation
+            switcher_motion(link, generation, "slide", "fixture-game", "files", "files", token, direction)
+            # Reverse after an actual intermediate frame. A Hold that simply
+            # swaps in the source would erase the moving gap immediately.
+            end = time.monotonic() + .4
+            while time.monotonic() < end:
+                row = red(.12)
+                gap = row.find(bytes(5))
+                if .2*len(row) < gap < .8*len(row):
+                    break
+                time.sleep(.003)
+            else:
+                raise AssertionError("slide never crossed the viewport")
+            send(link, {"Navigate": "b"})
+            assert read(link)["command"] == "Back"
+            switcher_motion(link, generation, "hold_task", "fixture-game", token=token+1)
+            # Losing either task may revoke a preview. Retain motion geometry
+            # until the session resolves which destination still exists.
+            send(link, {"Tasks": [cards[0 if direction > 0 else 1]]})
+            widths, gaps = frames(.27)
+            assert len(gaps) >= 2 and direction * (gaps[-1] - gaps[0]) > 40, gaps
+            assert widths[-1] > .99
+            assert read(link)["command"] == {"TransitionDone": token+1}
+            send(link, {"Ping": token})
+            assert read(link)["command"] == {"Pong": token}
+            send(link, {"Tasks": cards})
+
         for generation, direction in enumerate([0, 0, 1, -1, 0], 1):
             reduced = generation == 5
             if reduced:
@@ -3126,6 +3154,8 @@ def exercise_motion(app, tmp):
                 assert len({w for w in widths if .69 < w < .99}) >= 2, widths
                 send(link, {"Ping": 1})
                 assert read(link)["command"] == {"Pong": 1}, "reversal completed an obsolete handoff"
+            if direction:
+                retract_slide(generation, direction)
             switcher_motion(link, generation, "slide" if direction else "expand_task",
                             "fixture-game", "files", "files", generation, direction)
             widths, gaps = frames()
@@ -3311,7 +3341,36 @@ def exercise_switcher(app, tmp):
         assert read(link)["command"] == "ShowHome"
         print("Switcher capabilities, empty state, scrolling and cross-page transitions passed")
 
+def exercise_software_handoff(app, tmp):
+    # Winit software has no AfterRendering callback. Wait for a real launch
+    # frame, then check that a reduced-motion handoff keeps it until activation.
+    from unittest.mock import patch
+    hero = tmp / "software-hero.png"
+    Image.new("RGB", (320, 180), "#ec2819").save(hero)
+    with patch.dict(os.environ, SLINT_BACKEND="winit-software"), client(app, "home", tmp) as (link, _):
+        send(link, {"Theme": {"reduced": True}})
+        visual = dict(kind="launch_waiting", source="home", anchor="fixture",
+                      launch=dict(title="测试", status="正在启动…", art=dict(hero=str(hero))))
+        send(link, {"Transition": dict(generation=1, token=0, destination="", direction=0, visual=visual)})
+
+        def launched():
+            frame = ImageGrab.grab().convert("RGB")
+            r, g, b = frame.getpixel((frame.width // 8, frame.height // 2))
+            return r > 75 and r > max(g, b) + 45
+
+        end = time.monotonic() + 4
+        while not launched():
+            assert time.monotonic() < end, "missing software launch frame"
+            time.sleep(.03)
+        switcher_motion(link, 1, "expand_from_home", "home", "fixture", "fixture", 53)
+        assert read(link)["command"] == {"TransitionDone": 53}
+        assert launched(), "launch retired before activation"
+        send(link, {"Ping": 54})
+        assert read(link)["command"] == {"Pong": 54}
+
+
 def exercise_home_motion(app, tmp):
+    exercise_software_handoff(app, tmp)
     with client(app, "home", tmp) as (link, _):
         rect = dict(x=130, y=180, width=160, height=180)
 

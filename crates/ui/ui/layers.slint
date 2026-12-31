@@ -209,35 +209,47 @@ component TaskTitle inherits Rectangle {
 export component TaskArt inherits Rectangle {
     in property <Line> item;
     in property <float> decoration:1;
+    in property <length> screen-width;
+    in property <length> screen-height;
+    in property <length> card-width;
+    in property <length> card-height;
+    private property <bool> captured:item.snapshot.width>0 && item.snapshot.height>0;
     // Slint lowers clip in this component. Bind the radius here too so
     // the caller's rounded corners apply to the children and the border.
     border-radius:0px;
     background:Palette.raised;clip:true;
     private property <bool> app-icon: item.kind=="task-icon" || item.icon=="file" || item.icon=="steam";
-    if item.pix.width>0 && !app-icon && item.snapshot.width==0 : Image {
+    if item.pix.width>0 && !app-icon && !captured : Image {
         x:0px;y:0px;width:parent.width;height:parent.height;source:root.item.pix;image-fit:cover;
     }
-    if item.pix.width>0 && app-icon && item.snapshot.width==0 : Image {
+    if item.pix.width>0 && app-icon && !captured : Image {
         width:min(98*Palette.u,min(parent.width,parent.height)*0.76);height:self.width;
         x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
         source:root.item.pix;image-fit:contain;
     }
-    if item.pix.width==0 && item.snapshot.width==0 && item.title!="" : TaskTitle {
+    if item.pix.width==0 && !captured && item.title!="" : TaskTitle {
         x:parent.width * 0.08; width:parent.width * 0.84; height:parent.height;
         item:root.item;centered:true;font-size:min(22*Palette.u,parent.height*0.14);font-weight:650;
     }
-    if item.pix.width==0 && item.snapshot.width==0 && item.title=="" : Glyph {
+    if item.pix.width==0 && !captured && item.title=="" : Glyph {
         kind:root.item.icon=="" ? "gamepad" : root.item.icon;
         x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
         width:min(82*Palette.u, min(parent.height,parent.width)*0.45);
     }
-    if item.snapshot.width>0 : Image {
+    if captured : Image {
         source:root.item.snapshot;
-        property <float> scale:max(parent.width / max(1px,self.source.width * 1px),
-            parent.height / max(1px,self.source.height * 1px));
-        x:(parent.width - self.width)/2;y:0px;
-        width:self.source.width * self.scale * 1px;
-        height:self.source.height * self.scale * 1px;
+        // X11 supplies window pixels, not their placement in Gamescope.
+        // Interpolate a centred fit to a top-aligned fill in local coordinates.
+        property <length> iw:max(1,self.source.width)*1px;
+        property <length> ih:max(1,self.source.height)*1px;
+        property <length> view-h:root.screen-height>0px ? root.screen-height : root.height;
+        property <float> fit:min((root.screen-width>0px ? root.screen-width : root.width)/self.iw, self.view-h/self.ih);
+        property <float> cover-scale:max((root.card-width>0px ? root.card-width : root.width)/self.iw,
+            (root.card-height>0px ? root.card-height : root.height)/self.ih);
+        property <float> scale:(1-root.decoration)*self.fit + root.decoration*self.cover-scale;
+        x:(root.width - self.width)/2;
+        y:(1-root.decoration)*(self.view-h - self.ih*self.fit)/2;
+        width:self.iw*self.scale;height:self.ih*self.scale;
         image-fit:fill;
     }
     Rectangle {opacity:root.decoration;border-width:1px;border-color:Palette.line;border-radius:parent.border-radius;}
@@ -248,8 +260,10 @@ export component TaskArt inherits Rectangle {
 export component HomeTaskArt inherits TaskArt {
     in property <LaunchBounds> origin;
     in property <float> shape;
-    in property <length> screen-width;
-    in property <length> screen-height;
+    card-width:root.origin.width*root.screen-width;
+    card-height:root.origin.height*root.screen-height;
+    in property <bool> waiting;
+    opacity:root.waiting || root.origin.visible ? 1 : clamp((1-root.shape)*3,0,1);
     x:root.shape * root.origin.x * root.screen-width;
     y:root.shape * root.origin.y * root.screen-height;
     width:root.screen-width * (1-root.shape*(1-root.origin.width));
@@ -271,7 +285,6 @@ export component Switcher inherits Rectangle {
     in property <bool> interactive;
     in property <int> input-context;
     in property <bool> closing;
-    in property <int> direction;
     in property <int> origin-index;
     in property <float> origin-scroll;
     in property <SheetData> data;
@@ -407,6 +420,8 @@ export component Switcher inherits Rectangle {
         }
     }
     if root.task-move : TaskArt {
+        screen-width:root.width;screen-height:root.height;
+        card-width:root.card-width;card-height:root.art-height;
         x:root.shape*(32*Palette.u + mod(root.origin-index,3)*root.pitch);
         y:root.shape*clamp(TaskGrid.card-top + (floor(root.origin-index/3) - root.origin-scroll)*root.line,
             -root.art-height + 8*Palette.u,root.card-area - 8*Palette.u);
@@ -415,20 +430,7 @@ export component Switcher inherits Rectangle {
         border-radius:root.shape*14*Palette.u;decoration:root.shape;item:root.anchor-card;
     }
     if root.shrink-home && root.travel<1 : HomeTaskArt {
-        // Missing entries use the shared bottom-centre fallback bounds.
-        opacity:root.home-origin.visible ? 1 : clamp((1-root.travel)*3,0,1);
         screen-width:root.width;screen-height:root.height;origin:root.home-origin;
         shape:root.travel;item:root.origin-card;
-    }
-    if root.motion-mode==MotionPhase.slide : Rectangle {
-        width:root.width;height:root.height;clip:true;background:Palette.bg;
-        TaskArt {
-            x:-root.direction*root.travel*(root.width+12*Palette.u);
-            width:parent.width;height:parent.height;item:root.origin-card;decoration:0;
-        }
-        TaskArt {
-            x:root.direction*(1-root.travel)*(root.width+12*Palette.u);
-            width:parent.width;height:parent.height;item:root.anchor-card;decoration:0;
-        }
     }
 }

@@ -30,6 +30,44 @@ fn sample_presentation(w: &Deck) {
     }
 }
 
+// Both backend hooks execute inside the redraw. Consume the token only
+// after returning to the event loop, if this draw still belongs to the host.
+fn record_frame(c: &mut Context) {
+    if let Some(regions) = c.shell_regions.as_mut() {
+        regions.publish(&c.w, c.notices.ticket);
+    }
+    sample_presentation(&c.w);
+    if c.role.is_layer() {
+        c.notice_painted();
+    }
+    if c.role == Role::Switcher && c.w.get_closing() && !c.w.get_motion_reversing() {
+        c.painted_travel = c.w.get_slide_progress();
+    }
+    let exit = c.exit_token.filter(|_| c.w.get_exit_painted());
+    let launch = c.pending_launch_paint();
+    if exit.is_none() && launch.is_none() {
+        return;
+    }
+    let generation = c.link.generation;
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        RT.with(|slot| {
+            let mut runtime = slot.borrow_mut();
+            let Some(rt) = runtime.as_mut() else { return };
+            let c = &mut rt.c;
+            if !c.active || c.link.generation != generation {
+                return;
+            }
+            if let Some(context) = launch {
+                c.mark_launch_painted(context);
+            }
+            if let Some(token) = exit.filter(|t| c.exit_token == Some(*t)) {
+                c.exit_token = None;
+                c.send(Command::TransitionDone(token));
+            }
+        });
+    });
+}
+
 #[derive(Default)]
 pub(super) struct Contacts {
     list: std::cell::Cell<Option<u64>>,
@@ -376,68 +414,30 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
                     return;
                 };
                 let Some(rt) = runtime.as_mut() else { return };
-                if let Some(regions) = rt.c.shell_regions.as_mut() {
-                    regions.publish(&rt.c.w, rt.c.notices.ticket);
-                }
-                // Input can advance Slint's animation clock before the next
-                // draw. Retain the transforms that produced this frame.
-                sample_presentation(&rt.c.w);
+                record_frame(&mut rt.c);
                 if rt.c.fling.is_some() {
                     rt.c.schedule_scroll(Duration::ZERO);
-                }
-                rt.c.mark_launch_painted();
-                if role.is_layer() {
-                    rt.c.notice_painted();
-                }
-                if rt.c.exit_token.is_some() && rt.c.w.get_exit_painted() {
-                    if let Some(token) = rt.c.exit_token.take() {
-                        // AfterRendering runs inside the draw call, before the
-                        // backend swaps buffers. Let that call return before
-                        // the session can replace the base under this frame.
-                        let generation = rt.c.link.generation;
-                        slint::Timer::single_shot(Duration::ZERO, move || {
-                            RT.with(|slot| {
-                                let mut runtime = slot.borrow_mut();
-                                if let Some(rt) = runtime
-                                    .as_mut()
-                                    .filter(|rt| rt.c.active && rt.c.link.generation == generation)
-                                {
-                                    rt.c.send(Command::TransitionDone(token));
-                                }
-                            });
-                        });
-                    }
                 }
             });
         }
     });
-    // Winit's software renderer has no AfterRendering notifier. It draws
-    // synchronously on RedrawRequested, before processing any further input.
-    let capture_on_redraw = notifier.is_err();
-    let notices_on_redraw = role.is_layer() && notifier.is_err();
-    let weak = w.as_weak();
+    // The software backend draws synchronously on an accepted redraw. Its
+    // hook is before drawing, so this cannot prove presentation on screen.
     w.window().on_winit_window_event(move |_, event| {
-        let redraw = capture_on_redraw
+        let result = on_window_event(event);
+        if notifier.is_err()
             && matches!(event, WindowEvent::RedrawRequested)
-            && !super::frame::blocked(event);
-        if redraw {
-            if let Some(w) = weak.upgrade() {
-                sample_presentation(&w);
-            }
-        }
-        if notices_on_redraw && redraw {
+            && matches!(result, EventResult::Propagate)
+        {
             RT.with(|slot| {
                 if let Ok(mut runtime) = slot.try_borrow_mut() {
                     if let Some(rt) = runtime.as_mut() {
-                        if let Some(regions) = rt.c.shell_regions.as_mut() {
-                            regions.publish(&rt.c.w, rt.c.notices.ticket);
-                        }
-                        rt.c.notice_painted();
+                        record_frame(&mut rt.c);
                     }
                 }
             });
         }
-        on_window_event(event)
+        result
     });
     let standby = role == Role::Switcher && std::env::var_os("WDECK_SWITCHER_STANDBY").is_some();
     if !standby {
@@ -480,6 +480,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
         status: indicators,
         theme: appearance,
         exit_token: None,
+        painted_travel: 0.,
         launch_anchors: VecDeque::new(),
         waiting_art: String::new(),
         game_launch: None,

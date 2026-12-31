@@ -157,6 +157,34 @@ fn linked_requests_remain_valid_for_strict_v1_readers_after_projection() {
 }
 
 #[test]
+fn only_explicit_handshake_refusals_end_recovery() {
+    let hello = Request {
+        ticket: 1,
+        lease: 0,
+        action: Action::Hello,
+    };
+    for (message, reason) in [
+        (r#"{"ok":false,"error":"version"}"#, Failure::Incompatible),
+        (
+            r#"{"ok":false,"error":"unsupported"}"#,
+            Failure::Unsupported,
+        ),
+        (r#"{"ok":false,"error":"busy"}"#, Failure::Unavailable),
+        ("broken", Failure::Unavailable),
+        ("", Failure::Unavailable),
+    ] {
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        if !message.is_empty() {
+            writeln!(peer, "{message}").unwrap();
+        }
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(exchange(&mut client, hello), Err(reason));
+    }
+    let (mut client, _peer) = UnixStream::pair().unwrap();
+    assert_eq!(exchange(&mut client, hello), Err(Failure::Unavailable));
+}
+
+#[test]
 fn negotiate_complete_fan_capabilities_or_retry_an_explicit_legacy_rejection_once() {
     for (legacy, boost, linked) in [
         (true, false, false),
@@ -219,7 +247,7 @@ fn negotiate_complete_fan_capabilities_or_retry_an_explicit_legacy_rejection_onc
         );
         peer.join().unwrap();
         if boost != linked || boost == legacy {
-            assert_eq!(state.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(state.unwrap_err(), Failure::Unavailable);
             continue;
         }
         let state = state.unwrap();
@@ -252,8 +280,8 @@ fn transact(request: Request, response: &[u8]) -> (Option<State>, serde_json::Va
     let reply = handle(&mut socket, request, true, &tx);
     let mut line = String::new();
     io::BufReader::new(server).read_line(&mut line).unwrap();
-    assert_eq!(socket.is_some(), reply.state.is_some());
-    (reply.state, serde_json::from_str(&line).unwrap())
+    assert_eq!(socket.is_some(), reply.state.is_ok());
+    (reply.state.ok(), serde_json::from_str(&line).unwrap())
 }
 
 #[test]

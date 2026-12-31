@@ -378,7 +378,7 @@ fn legacy_lease_projects_only_unsupported_fields_and_reconnect_restores_them() -
         let mut reply = ack(hello.ticket, lease, 1);
         reply.state.as_mut().unwrap().caps = Some(caps);
         assert!(fan.receive(reply));
-        assert!(!fan.incompatible);
+        assert!(!fan.incompatible());
         let Action::Apply { profiles, .. } = fan.next(1, false).unwrap().action else {
             panic!()
         };
@@ -592,7 +592,7 @@ fn ack(ticket: u64, lease: u64, epoch: u64) -> Reply {
     .unwrap();
     Reply {
         ticket,
-        state: Some(state),
+        state: Ok(state),
     }
 }
 
@@ -675,6 +675,118 @@ fn same_tick_end_and_first_new_tab_input_survive_old_cancel() {
 }
 
 #[test]
+fn refusal_requires_explicit_retry_and_bad_preferences_remain_protected() -> Result<()> {
+    let db = database()?;
+    let mut fan = Controller {
+        enabled: true,
+        ..Default::default()
+    };
+    for reason in [Failure::Incompatible, Failure::Unsupported] {
+        fan.hello = true;
+        let hello = fan.next(0, false).unwrap();
+        assert!(fan.receive(Reply {
+            ticket: hello.ticket,
+            state: Err(reason)
+        }));
+        assert_eq!(fan.failure, Some(reason));
+        assert!(fan.next(u64::MAX, true).is_none());
+    }
+    for unknown in [true, false] {
+        if unknown {
+            fan.saved.version = 9;
+            fan.saved.revision = 43;
+        } else {
+            fan.saved = Saved::default();
+            fan.compatibility = Compatibility::Unreadable;
+        }
+        for lease in 1..=2 {
+            fan.disconnect(false);
+            fan.hello = true;
+            let ticket = fan.next(0, false).unwrap().ticket;
+            let mut response = ack(ticket, lease, 1);
+            response.state.as_mut().unwrap().caps = fixture().caps;
+            assert!(fan.receive(response));
+            assert!(fan.incompatible());
+            assert!(matches!(
+                fan.next(0, false).unwrap().action,
+                Action::Apply { rev: 0, .. }
+            ));
+            assert!(fan.save(&db, Performance, None).is_err());
+            if unknown {
+                assert_eq!(fan.saved.revision, 43);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn first_hello_retries_without_an_open_editor_and_rejects_late_replies() {
+    let mut fan = Controller {
+        enabled: true,
+        hello: true,
+        ..Default::default()
+    };
+    let first = fan.next(0, false).unwrap();
+    assert!(fan.receive(Reply {
+        ticket: first.ticket,
+        state: Err(Failure::Unavailable)
+    }));
+    let due = fan.retry.unwrap();
+    assert!(fan.next(due - 1, false).is_none());
+    let second = fan.next(due, false).unwrap();
+    assert!(!fan.receive(ack(first.ticket, 1, 1)));
+    let mut reply = ack(second.ticket, 2, 1);
+    reply.state.as_mut().unwrap().caps = fixture().caps;
+    assert!(fan.receive(reply));
+    assert!(fan.connected() && fan.retry.is_none());
+    assert!(matches!(
+        fan.next(due, false).unwrap().action,
+        Action::Apply { rev: 0, .. }
+    ));
+}
+
+#[test]
+fn incompatible_lease_keeps_the_original_and_recovers_without_reading_the_db() -> Result<()> {
+    let mut fan = fixture();
+    let db = database()?;
+    let supported = fan.caps.clone().unwrap();
+    let mut curve = supported.defaults[Performance];
+    curve.up = (curve.up + 1) % 3;
+    fan.save(&db, Performance, Some(curve))?;
+    let mut limited = supported.clone();
+    limited.linked = false;
+    limited.guards[Performance][0] = (77, 104);
+    limited.defaults[Performance].points[2] = (77, 41);
+    for (caps, lease, revision) in [(limited, 28, 0), (supported, 29, 1)] {
+        fan.disconnect(false);
+        fan.hello = true;
+        let hello = fan.next(0, false).unwrap();
+        let mut greeting = ack(hello.ticket, lease, 1);
+        greeting.state.as_mut().unwrap().caps = Some(caps);
+        assert!(fan.receive(greeting));
+        let req = fan.next(0, false).unwrap();
+        let Action::Apply { profiles, rev } = req.action else {
+            panic!()
+        };
+        assert_eq!(rev, revision);
+        assert_eq!(fan.saved, Saved::read(&db, false)?);
+        if rev == 1 {
+            assert_eq!(profiles[Performance], curve);
+        }
+        let mut answer = ack(req.ticket, lease, 2);
+        let status = &mut answer.state.as_mut().unwrap().status;
+        status.accepted = Some(rev);
+        status.applied = Some(rev);
+        status.preview = None;
+        assert!(fan.receive(answer));
+        assert!(fan.applied());
+        assert!(fan.next(u64::MAX, false).is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn idle_disconnect_retries_are_bounded_and_never_restore_preview() {
     let mut fan = fixture();
     let c = fan.baseline().unwrap()[Eco];
@@ -688,7 +800,7 @@ fn idle_disconnect_retries_are_bounded_and_never_restore_preview() {
         assert_eq!(hello.action, Action::Hello);
         assert!(fan.receive(Reply {
             ticket: hello.ticket,
-            state: None
+            state: Err(Failure::Unavailable)
         }));
         assert!(fan.audition.is_none());
     }
@@ -864,7 +976,7 @@ fn sidebar_actor_fan_page_rejects_old_edits_and_revokes_on_apply() -> Result<()>
     assert!(matches!(apply_req.action, Action::Apply { rev: 1, .. }));
     core.fan_reply(Reply {
         ticket: apply_req.ticket,
-        state: None,
+        state: Err(Failure::Unavailable),
     })?;
     // The new helper rejects the previous override. Its default rev 0
     // acknowledgement cannot confirm the user's saved rev 1.
@@ -901,7 +1013,7 @@ fn sidebar_actor_fan_page_rejects_old_edits_and_revokes_on_apply() -> Result<()>
     state.status.reason = Reason::Normal;
     core.fan_reply(applied)?;
     let editor = core.pages.fan.as_ref().unwrap();
-    assert!(core.control.fan.incompatible);
+    assert!(core.control.fan.incompatible());
     assert_eq!(editor.saved, None);
     assert!(!core
         .control

@@ -178,7 +178,7 @@ python3 -I -B tools/package-delivery.py arm64 wd-offline-36 dist/arm64
 
 完整交付命令会建立新目录，包含安装包、安装器、恢复工具、桌面快捷方式工具和 `SHA256SUMS`，已有目录不会被覆盖。通过独立可信渠道提供命令最后输出的清单摘要。仅构建压缩包仍可使用 `bash tools/package-arm64 "$PWD/dist/wd-offline-36.tar.xz"`。
 
-基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。
+基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。设备平台测试需要系统 Python、dbus-python、PyGObject 和 `dbus-run-session`。两种检查入口都会为这组测试启动独立的会话总线，无需桌面登录。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。
 
 在隔离 Linux 构建环境可用 `bash tools/check-linux --ui` 追加断网集成和双显示测试。需要能创建私有网络命名空间、Python Pillow、Xvfb、xauth、xdotool、setxkbmap、C 编译器、X11 开发头文件、D-Bus、X11/XTest、Mesa 软件渲染和中日韩字体。只在独立测试显示上运行。WSLg 只读目录由测试脚本在私有挂载命名空间内处理，无需手动更改。
 

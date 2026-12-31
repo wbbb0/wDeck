@@ -84,7 +84,11 @@ impl Watch {
     }
 
     pub fn valid(&mut self) -> bool {
-        self.revoked |= !matches!(self.ready(0), Ok(false));
+        // A duplicate writer can outlive the observer and delay POLLHUP.
+        if !self.revoked {
+            self.revoked =
+                !matches!(self.ready(0), Ok(false)) || !matches!(self.child.try_wait(), Ok(None));
+        }
         !self.revoked
     }
 
@@ -115,7 +119,7 @@ impl Watch {
         Ok((watch, result))
     }
 
-    fn ready(&self, ms: i32) -> Result<bool> {
+    fn ready(&self, ms: i32) -> std::io::Result<bool> {
         if !self.output.buffer().is_empty() {
             return Ok(true);
         }
@@ -126,10 +130,7 @@ impl Watch {
         };
         // SAFETY: fd is writable and the child pipe stays open for this call.
         match unsafe { libc::poll(&mut fd, 1, ms) } {
-            -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {
-                Ok(false)
-            }
-            -1 => Err(DeviceError::Unavailable),
+            -1 => Err(std::io::Error::last_os_error()),
             n => Ok(n > 0),
         }
     }
@@ -142,11 +143,16 @@ impl Watch {
         let end = Instant::now() + timeout;
         let mut line = Vec::new();
         while live() {
-            if Instant::now() >= end {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(DeviceError::Timeout);
             }
-            if !self.ready(50)? {
-                continue;
+            let ms = remaining.as_nanos().div_ceil(1_000_000).min(50) as i32;
+            match self.ready(ms) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(DeviceError::Unavailable),
             }
             let bytes = self
                 .output
@@ -314,6 +320,66 @@ mod tests {
             output,
             revoked: false,
         }
+    }
+
+    #[test]
+    fn a_quiet_pipe_cannot_keep_a_dead_observer_alive() {
+        use std::os::fd::OwnedFd;
+        let (reader, writer) = std::io::pipe().unwrap();
+        let mut child = command::command("sh", &["-c", "exit 0"])
+            .stdout(writer.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let mut observer = Watch {
+            child,
+            output: BufReader::new(ChildStdout::from(OwnedFd::from(reader))),
+            revoked: false,
+        };
+        assert!(observer.output.buffer().is_empty());
+        assert!(!observer.ready(0).unwrap());
+        assert!(
+            !observer.valid(),
+            "child exited, buffer empty, poll returned zero"
+        );
+        drop(writer);
+        assert!(!observer.valid());
+    }
+
+    #[test]
+    fn closed_stdout_revokes_even_while_the_observer_is_running() {
+        let mut observer = watch("exec 1>&-; read -r unused");
+        assert!(observer.ready(2000).unwrap());
+        assert!(observer.child.try_wait().unwrap().is_none());
+        assert!(!observer.valid());
+        assert!(!observer.valid());
+    }
+
+    #[test]
+    fn explicit_stop_still_consumes_the_final_reply() {
+        let hotspot = Hotspot {
+            link: Link {
+                interface: "test".into(),
+                index: 1,
+                address: Ipv4Addr::LOCALHOST,
+                wireless: true,
+                generation: String::new(),
+                device: String::new(),
+            },
+            ssid: String::new(),
+            password: String::new(),
+            watch: watch(r#"read -r op && [ "$op" = stop ] && printf '{"ok":null}\n'"#),
+            activation: Arc::new(()),
+        };
+        let activation = hotspot.activation();
+        hotspot.stop_if(|| true).unwrap();
+        assert!(activation.upgrade().is_none());
+
+        let mut exited = watch(r#"printf '{"ok":null}\n'"#);
+        exited.child.wait().unwrap();
+        exited
+            .receive::<()>(Duration::from_secs(2), || true)
+            .unwrap();
     }
 
     #[test]

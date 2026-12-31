@@ -77,8 +77,10 @@ struct Service(Arc<Mutex<Fixture>>);
 struct Fixture {
     current: String,
     read_delay: Duration,
+    reading: Option<PathBuf>,
     write_delay: Duration,
     ignore_write: bool,
+    reject_write: bool,
     writes: Vec<String>,
 }
 
@@ -87,8 +89,10 @@ impl Service {
         Self(Arc::new(Mutex::new(Fixture {
             current: "Balanced".into(),
             read_delay: Duration::ZERO,
+            reading: None,
             write_delay: Duration::ZERO,
             ignore_write: false,
+            reject_write: false,
             writes: Vec::new(),
         })))
     }
@@ -116,7 +120,13 @@ impl Service {
 impl Service {
     #[zbus(property(emits_changed_signal = "false"))]
     async fn performance_profile(&self) -> String {
-        let delay = self.0.lock().unwrap().read_delay;
+        let (delay, reading) = {
+            let fixture = self.0.lock().unwrap();
+            (fixture.read_delay, fixture.reading.clone())
+        };
+        if let Some(path) = reading {
+            fs::write(path, b"").unwrap();
+        }
         if !delay.is_zero() {
             Timer::after(delay).await;
         }
@@ -129,16 +139,22 @@ impl Service {
     }
 
     #[zbus(property)]
-    async fn set_performance_profile(&self, profile: String) {
+    async fn set_performance_profile(&self, profile: String) -> zbus::fdo::Result<()> {
         let delay = self.0.lock().unwrap().write_delay;
         if !delay.is_zero() {
             Timer::after(delay).await;
         }
         let mut state = self.0.lock().unwrap();
+        if state.reject_write {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "fixture rejects profile".into(),
+            ));
+        }
         if !state.ignore_write {
             state.current.clone_from(&profile);
         }
         state.writes.push(profile);
+        Ok(())
     }
 }
 
@@ -232,30 +248,96 @@ fn child_worker(case: &str, journal: PathBuf) {
         } if case == "unsupported" => return,
         Event::Profiles {
             generation,
-            status:
-                ProfileStatus::Ready {
-                    current: Profile::Balanced,
-                    profiles,
-                },
+            status: ProfileStatus::Ready { current, profiles },
             reapply: true,
         } => {
             assert_eq!(profiles, Profile::ALL);
+            assert_eq!(current, Profile::Balanced);
             generation
         }
         _ => panic!("unexpected profile result {event:?}"),
     };
+    let target = if case == "mismatch-existing" {
+        Profile::Performance
+    } else {
+        Profile::Eco
+    };
+    if case == "slow" {
+        fs::write(journal.with_extension("ready"), b"").unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while !journal.with_extension("slow-fixture").exists() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let sent = Instant::now();
+    let apply = |command_generation, profile| perf::Command::Apply {
+        generation: command_generation,
+        profile_generation: Some(generation),
+        target: None,
+        settings: Settings {
+            profile: Some(profile),
+            frame_limit: None,
+        },
+    };
+    let mut failed_generation = 1;
+    if case == "mismatch-existing" {
+        worker.commands.send(apply(1, Profile::Eco)).unwrap();
+        assert!(matches!(receive(), Event::Applied { .. }));
+        fs::write(journal.with_extension("lease-ready"), b"").unwrap();
+        wait_for(&journal.with_extension("mismatch-fixture"));
+        failed_generation = 2;
+    }
     worker
         .commands
-        .send(perf::Command::Apply {
-            generation: 1,
-            profile_generation: Some(generation),
-            target: None,
-            settings: Settings {
-                profile: Some(Profile::Eco),
-                frame_limit: None,
-            },
-        })
+        .send(apply(failed_generation, target))
         .unwrap();
+    if case == "slow" {
+        let until = Instant::now() + Duration::from_secs(2);
+        while !journal.with_extension("reading").exists() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        worker.commands.send(apply(2, Profile::Balanced)).unwrap();
+        worker
+            .commands
+            .send(apply(3, Profile::Performance))
+            .unwrap();
+        worker
+            .commands
+            .send(perf::Command::Fan(perf::fan::Request {
+                ticket: 4,
+                lease: 1,
+                action: perf::fan::Action::Renew { epoch: 1 },
+            }))
+            .unwrap();
+        assert!(
+            matches!(receive(), Event::Error { generation: Some(1), message } if message.contains("operation deadline"))
+        );
+        assert!(matches!(
+            receive(),
+            Event::Profiles {
+                status: ProfileStatus::Unavailable,
+                ..
+            }
+        ));
+        assert!(matches!(
+            receive(),
+            Event::Error {
+                generation: Some(3),
+                ..
+            }
+        ));
+        assert!(matches!(
+            receive(),
+            Event::Fan(perf::fan::Reply { ticket: 4, .. })
+        ));
+        assert!(
+            sent.elapsed() < Duration::from_millis(1000),
+            "queued fan request exceeded the audition window"
+        );
+        std::process::exit(0);
+    }
     match case {
         "success" => assert!(matches!(
             receive(),
@@ -267,14 +349,15 @@ fn child_worker(case: &str, journal: PathBuf) {
                 ..
             }
         )),
-        "late" | "mismatch" => {
+        "late" | "mismatch" | "mismatch-online" | "mismatch-existing" | "reject" => {
             let Event::Error {
                 message,
-                generation: Some(1),
+                generation: Some(reported_generation),
             } = receive()
             else {
                 panic!("missing transaction error")
             };
+            assert_eq!(reported_generation, failed_generation);
             assert!(matches!(
                 receive(),
                 Event::Profiles {
@@ -283,18 +366,53 @@ fn child_worker(case: &str, journal: PathBuf) {
                     ..
                 }
             ));
-            let expected = if case == "late" {
-                "operation deadline"
-            } else {
-                "readback differs"
+            let expected = match case {
+                "late" => "operation deadline",
+                "reject" => "fixture rejects profile",
+                _ => "readback differs",
             };
             assert!(message.contains(expected), "{message}");
             assert!(started.elapsed() < Duration::from_secs(2));
         }
         _ => panic!("unknown test case {case}"),
     }
+    if case == "mismatch-online" {
+        fs::write(journal.with_extension("failed"), b"").unwrap();
+        assert!(matches!(
+            receive(),
+            Event::Profiles {
+                status: ProfileStatus::Ready {
+                    current: Profile::Eco,
+                    ..
+                },
+                reapply: false,
+                ..
+            }
+        ));
+        assert!(!journal.exists());
+    }
     // Simulate sudden session exit. The supervisor must recover without this worker.
     std::process::exit(0);
+}
+
+fn wait_for(path: &Path) {
+    let until = Instant::now() + Duration::from_secs(4);
+    while !path.exists() {
+        assert!(
+            Instant::now() < until,
+            "worker did not create {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn wait_for_profile(service: &Service, profile: &str) {
+    let until = Instant::now() + Duration::from_secs(4);
+    while service.values().0 != profile {
+        assert!(Instant::now() < until, "fixture did not apply {profile}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 
 #[test]
@@ -354,12 +472,89 @@ fn performance_profiles_on_private_buses() {
     );
     assert!(forwarding.values().1.is_empty());
 
-    native.0.lock().unwrap().ignore_write = true;
-    worker("armada-aarch64", "mismatch", &journal, &session, &system);
-    assert_eq!(read(&journal)["power"]["pending"], false);
-    assert!(restore(&journal, &session, &system).status.success());
+    native.0.lock().unwrap().reject_write = true;
+    worker("armada-aarch64", "reject", &journal, &session, &system);
     assert!(!journal.exists());
-    native.0.lock().unwrap().ignore_write = false;
+    {
+        let mut state = native.0.lock().unwrap();
+        state.reject_write = false;
+        state.current = "Eco".into();
+    }
+    assert!(restore(&journal, &session, &system).status.success());
+    assert_eq!(native.values().0, "Eco");
+    native.0.lock().unwrap().current = "Balanced".into();
+
+    native.0.lock().unwrap().ignore_write = true;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for(&journal.with_extension("failed"));
+            native.0.lock().unwrap().current = "Eco".into();
+        });
+        worker(
+            "armada-aarch64",
+            "mismatch-online",
+            &journal,
+            &session,
+            &system,
+        );
+    });
+    assert_eq!(native.values().0, "Eco");
+    {
+        let mut state = native.0.lock().unwrap();
+        state.ignore_write = false;
+        state.current = "Balanced".into();
+    }
+    let earlier_lease = std::thread::scope(|scope| {
+        let save = scope.spawn(|| {
+            wait_for(&journal.with_extension("lease-ready"));
+            let earlier = fs::read(&journal).unwrap();
+            native.0.lock().unwrap().ignore_write = true;
+            fs::write(journal.with_extension("mismatch-fixture"), b"").unwrap();
+            earlier
+        });
+        worker(
+            "armada-aarch64",
+            "mismatch-existing",
+            &journal,
+            &session,
+            &system,
+        );
+        save.join().unwrap()
+    });
+    assert_eq!(fs::read(&journal).unwrap(), earlier_lease);
+    {
+        let mut state = native.0.lock().unwrap();
+        state.ignore_write = false;
+        state.current = "Performance".into();
+    }
+    assert!(restore(&journal, &session, &system).status.success());
+    assert_eq!(native.values().0, "Performance");
+    assert!(!journal.exists());
+    native.0.lock().unwrap().current = "Balanced".into();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for(&journal.with_extension("ready"));
+            {
+                let mut state = native.0.lock().unwrap();
+                state.read_delay = Duration::from_millis(200);
+                state.reading = Some(journal.with_extension("reading"));
+                state.write_delay = Duration::from_millis(950);
+            }
+            fs::write(journal.with_extension("slow-fixture"), b"").unwrap();
+        });
+        worker("armada-aarch64", "slow", &journal, &session, &system);
+    });
+    assert!(read(&journal)["power"]["pending"].as_bool().unwrap());
+    wait_for_profile(&native, "Eco");
+    {
+        let mut state = native.0.lock().unwrap();
+        state.read_delay = Duration::ZERO;
+        state.reading = None;
+        state.write_delay = Duration::ZERO;
+    }
+    assert!(restore(&journal, &session, &system).status.success());
+    assert_eq!(native.values().0, "Balanced");
 
     native.0.lock().unwrap().write_delay = Duration::from_secs(3);
     worker("armada-aarch64", "late", &journal, &session, &system);

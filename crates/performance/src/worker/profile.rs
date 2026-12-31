@@ -1,5 +1,5 @@
 use super::{Backend, Controller, Event, Profile, ProfileStatus, LEGACY_SCHEMA, SCHEMA};
-use crate::linux::profile::{Endpoint, PowerAuthority, ReadError, Snapshot};
+use crate::linux::profile::{deadline, Endpoint, PowerAuthority, ReadError, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::mpsc::Sender,
@@ -191,7 +191,7 @@ impl<B: Backend> Controller<B> {
         }
 
         let endpoint = self.backend.profile_endpoint();
-        match self.backend.power(endpoint) {
+        match self.backend.power(endpoint, deadline()) {
             Ok(snapshot) => {
                 if let Err(message) = self.accept_snapshot(snapshot) {
                     self.profiles.report_recovery_error(message, events);
@@ -257,7 +257,8 @@ impl<B: Backend> Controller<B> {
             return Err("performance profile capability changed".into());
         }
         let endpoint = self.backend.profile_endpoint();
-        let snapshot = match self.backend.power(endpoint) {
+        let until = deadline();
+        let snapshot = match self.backend.power(endpoint, until) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 let next = match error {
@@ -275,7 +276,7 @@ impl<B: Backend> Controller<B> {
         }
 
         let Some(value) = profile else {
-            let result = self.restore_profile();
+            let result = self.restore_profile_until(until);
             if result.is_ok() {
                 self.profiles.refresh();
             } else {
@@ -320,7 +321,7 @@ impl<B: Backend> Controller<B> {
 
         let result = self
             .backend
-            .set_profile(&snapshot.authority, snapshot.current, value);
+            .set_profile(&snapshot.authority, snapshot.current, value, until);
         let lease = self.journal.power.as_mut().expect("saved profile lease");
         match result {
             Ok(()) => {
@@ -343,13 +344,14 @@ impl<B: Backend> Controller<B> {
                 Ok(())
             }
             Err(error) => {
-                lease.pending = error.pending;
-                if !error.sent {
+                if !error.pending {
+                    // A rejected or disproved intent never becomes a recoverable
+                    // write. Keep only the last profile this session actually set.
                     self.journal.power = previous;
                     self.journal.schema = previous_schema;
                 }
                 let saved = self.store.save(&self.journal);
-                self.profiles.recovery = error.sent || saved.is_err();
+                self.profiles.recovery = error.pending || saved.is_err();
                 // A successfully probed service may still reject this write. Only a
                 // fresh user choice can retry a write with an unsuccessful outcome.
                 let suppress = error.sent || error.external;
@@ -362,12 +364,16 @@ impl<B: Backend> Controller<B> {
     }
 
     pub(super) fn restore_profile(&mut self) -> Result<(), String> {
+        self.restore_profile_until(deadline())
+    }
+
+    fn restore_profile_until(&mut self, until: Instant) -> Result<(), String> {
         let Some(lease) = self.journal.power.clone() else {
             return Ok(());
         };
         let mut snapshot = self
             .backend
-            .power(lease.authority.endpoint)
+            .power(lease.authority.endpoint, until)
             .map_err(|error| error.to_string())?;
         if snapshot.authority != lease.authority {
             return Err("recorded power service owner or bus no longer matches".into());
@@ -406,9 +412,9 @@ impl<B: Backend> Controller<B> {
                 ));
             }
 
-            if let Err(error) = self
-                .backend
-                .set_profile(&lease.authority, actual, lease.original)
+            if let Err(error) =
+                self.backend
+                    .set_profile(&lease.authority, actual, lease.original, until)
             {
                 if error.pending {
                     return Err(error.message);

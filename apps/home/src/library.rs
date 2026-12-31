@@ -39,17 +39,25 @@ struct Hit {
 }
 struct Press {
     pan: Pan,
+    painted: Position,
+    planned: Position,
+    hit: Option<Hit>,
+}
+#[derive(Clone, Copy)]
+struct Position {
     offset: f32,
     shift: f32,
     scroll: f32,
-    hit: Option<Hit>,
+}
+struct GridMark {
+    id: String,
+    index: usize,
+    scroll: f32,
 }
 struct Bookmark {
     featured: Option<String>,
-    grid: Option<String>,
+    grid: Option<GridMark>,
     featured_index: usize,
-    index: usize,
-    scroll: f32,
     top: bool,
 }
 
@@ -79,6 +87,7 @@ pub struct Library {
     pub direct: bool,
     lock: Option<(Nav, Instant)>,
     pub initial: bool,
+    last_grid: Option<GridMark>,
     unfiltered: Option<Bookmark>,
 }
 const BY_ACCESS: usize = 1;
@@ -205,9 +214,36 @@ impl Library {
 
     pub fn open_grid(&mut self) {
         self.cancel();
+        if let Some(mark) = self.last_grid.take() {
+            self.restore_grid(mark);
+        }
         self.top = false;
         self.hero = None;
         self.reveal();
+    }
+
+    fn grid_mark(&self, scroll: f32) -> Option<GridMark> {
+        Some(GridMark {
+            id: self.games[*self.grid.get(self.view.index)?].id.clone(),
+            index: self.view.index,
+            scroll,
+        })
+    }
+
+    fn restore_grid(&mut self, mark: GridMark) {
+        self.view.index = self.anchor(&self.grid, Some(&mark.id), mark.index);
+        self.view.column = self.view.index % self.view.cols();
+        self.view.scroll = mark.scroll;
+        self.view.reveal(self.grid.len());
+    }
+
+    fn first_row(&mut self) {
+        let column = self
+            .featured_index
+            .saturating_sub(self.shift.round() as usize)
+            .min(self.view.cols() - 1);
+        self.view.scroll = 0.;
+        self.view.focus(self.grid.len(), column);
     }
 
     pub fn hero_action(&self) -> Option<HeroAction> {
@@ -434,12 +470,10 @@ impl Library {
                     .get(self.featured_index)
                     .map(|&i| self.games[i].id.clone()),
                 grid: self
-                    .grid
-                    .get(self.view.index)
-                    .map(|&i| self.games[i].id.clone()),
+                    .last_grid
+                    .take()
+                    .or_else(|| self.grid_mark(self.view.scroll)),
                 featured_index: self.featured_index,
-                index: self.view.index,
-                scroll: self.view.scroll,
                 top: self.top,
             });
         }
@@ -449,6 +483,7 @@ impl Library {
         self.category = category;
         self.maker = maker;
         self.reconcile(None);
+        self.last_grid = None;
         if active {
             self.top = false;
             self.view.index = 0;
@@ -459,9 +494,13 @@ impl Library {
                 saved.featured.as_deref(),
                 saved.featured_index,
             );
-            self.view.index = self.anchor(&self.grid, saved.grid.as_deref(), saved.index);
-            self.view.scroll = saved.scroll;
             self.top = saved.top && !self.featured.is_empty();
+            if let Some(mark) = saved.grid {
+                self.restore_grid(mark);
+                if self.top {
+                    self.last_grid = self.grid_mark(self.view.scroll);
+                }
+            }
         }
         self.view.column = self.view.index % self.view.cols();
         self.reveal();
@@ -606,6 +645,7 @@ impl Library {
         if self.view.resize(w, h) {
             self.direct = true;
             self.cancel();
+            self.view.column = self.view.index % self.view.cols();
             self.reveal();
         }
     }
@@ -635,9 +675,9 @@ impl Library {
     pub fn cancel(&mut self) {
         self.last = None;
         if let Some(p) = self.pointer.take() {
-            self.shift = p.shift;
-            self.snap = p.offset;
-            self.view.scroll = p.scroll;
+            self.shift = p.planned.shift;
+            self.snap = p.planned.offset;
+            self.view.scroll = p.planned.scroll;
         }
         self.dragged = false;
         self.lock = None;
@@ -658,6 +698,9 @@ impl Library {
                 .is_some_and(|hit| hit.target.featured == featured)
     }
     pub fn nav(&mut self, nav: Nav) {
+        self.navigate(nav, false);
+    }
+    pub fn navigate(&mut self, nav: Nav, reversing: bool) {
         let now = Instant::now();
         if self.lock.is_some_and(|(old, t)| old == nav && now < t) {
             return;
@@ -667,7 +710,6 @@ impl Library {
             return;
         }
         self.direct = false;
-        let w = self.view.cols();
         let n = self.grid.len();
         let was = self.top;
         if nav == Nav::Lt {
@@ -716,12 +758,11 @@ impl Library {
                         (self.featured_index + 1).min(self.featured_len().saturating_sub(1))
                 }
                 Nav::Down | Nav::Rt => {
-                    self.view.column = self
-                        .featured_index
-                        .saturating_sub(self.shift.round() as usize)
-                        .min(w - 1);
-                    self.view.index = self.view.column.min(n.saturating_sub(1));
-                    self.view.scroll = 0.;
+                    if reversing {
+                        self.view.follow(n);
+                    } else {
+                        self.first_row();
+                    }
                     self.top = false;
                 }
                 _ => {}
@@ -731,7 +772,14 @@ impl Library {
             self.view.scroll = 0.;
         }
         if was != self.top {
-            self.lock = Some((nav, now + Duration::from_millis(240)));
+            self.last_grid = if self.top {
+                self.grid_mark(self.view.scroll)
+            } else {
+                None
+            };
+            if nav != Nav::Rt {
+                self.lock = Some((nav, now + Duration::from_millis(240)));
+            }
         }
         self.reveal();
     }
@@ -771,12 +819,16 @@ impl Library {
     fn focus(&mut self, t: Target) {
         self.direct = false;
         self.hero = None;
+        if t.featured && !self.top {
+            self.last_grid = self.grid_mark(self.view.scroll);
+        }
         self.top = t.featured;
         self.snap = if self.top { 0. } else { 1. };
         if self.top {
             self.featured_index = t.item;
             self.shift = self.strip().reveal(self.shift, t.item);
         } else {
+            self.last_grid = None;
             self.view.focus(self.grid.len(), t.item);
         }
         self.remember_featured();
@@ -820,6 +872,29 @@ impl Library {
             self.remember_featured();
         }
     }
+    fn vertical_pan(&mut self, start: Position, dy: f32) {
+        let height = self.view.height;
+        let line = self.view.line();
+        self.shift = start.shift;
+        // A partially visible grid moves with its page. Consume its depth
+        // before moving the page only when starting within the open grid.
+        let depth = if start.offset == 1. {
+            start.scroll * line
+        } else {
+            0.
+        };
+        let distance = start.offset * height + depth + dy;
+        self.snap = (distance / height).clamp(if self.featured.is_empty() { 1. } else { 0. }, 1.);
+        let pixels = if start.offset == 0. {
+            0.
+        } else if start.offset < 1. {
+            start.scroll * line + (distance - height).max(0.)
+        } else {
+            distance - height
+        };
+        self.view.drag_to(self.grid.len(), pixels);
+    }
+
     pub fn pointer_input(
         &mut self,
         view: &LibraryView,
@@ -855,9 +930,16 @@ impl Library {
                 }
                 self.pointer = Some(Press {
                     pan: Pan::new_at(x, y, now),
-                    offset: self.snap,
-                    shift: self.shift,
-                    scroll: self.view.scroll,
+                    painted: Position {
+                        offset: view.progress,
+                        shift: view.shift,
+                        scroll: view.grid.scroll,
+                    },
+                    planned: Position {
+                        offset: self.snap,
+                        shift: self.shift,
+                        scroll: self.view.scroll,
+                    },
                     hit,
                 });
                 None
@@ -873,7 +955,10 @@ impl Library {
                     match drag {
                         Drag::Horizontal(dx) if self.top => {
                             let axis = self.strip();
-                            self.shift = axis.clamp(p.shift + dx / self.view.pitch());
+                            let page = if release { p.planned } else { p.painted };
+                            self.snap = page.offset;
+                            self.view.scroll = page.scroll;
+                            self.shift = axis.clamp(p.painted.shift + dx / self.view.pitch());
                             if release {
                                 let speed = p.pan.velocity(now);
                                 if speed != 0. {
@@ -884,24 +969,29 @@ impl Library {
                         }
                         Drag::Horizontal(_) => {}
                         Drag::Vertical(dy) => {
-                            let distance =
-                                p.offset * self.view.height + p.scroll * self.view.line() + dy;
-                            self.snap = (distance / self.view.height)
-                                .clamp(if self.featured.is_empty() { 1. } else { 0. }, 1.);
-                            self.view
-                                .drag_to(self.grid.len(), distance - self.view.height);
+                            let start = p.painted;
+                            self.vertical_pan(start, dy);
                             if release {
-                                let quick = p.pan.quick(now) && dy.abs() > 40. && p.scroll <= 0.1;
+                                let quick = p.pan.quick(now)
+                                    && dy.abs() > 40.
+                                    && (start.offset < 1. || start.scroll <= 0.1);
+                                let was = self.top;
                                 self.top = !self.featured.is_empty()
-                                    && self.view.scroll < 0.01
+                                    && (self.snap < 1. || self.view.scroll < 0.01)
                                     && if quick { dy < 0. } else { self.snap < 0.5 };
                                 self.snap = if self.top { 0. } else { 1. };
                                 if self.top {
-                                    self.view.scroll = 0.;
+                                    if !was {
+                                        self.last_grid = self.grid_mark(p.planned.scroll);
+                                    }
+                                } else if start.offset == 0. {
+                                    self.first_row();
+                                    self.last_grid = None;
                                 } else {
+                                    self.last_grid = None;
                                     self.view.follow(self.grid.len());
                                     let speed = p.pan.velocity(now);
-                                    if p.offset == 1. && speed != 0. {
+                                    if start.offset == 1. && speed != 0. {
                                         return Some(Gesture::Fling(Surface::LibraryGrid, speed));
                                     }
                                 }
@@ -959,6 +1049,8 @@ mod tests {
             LibraryView {
                 valid: true,
                 favorites: self.favorite,
+                progress: self.snap,
+                shift: self.shift,
                 featured_x: 36. - self.shift * self.view.pitch(),
                 featured_y: self.view.height
                     - self.view.tile_height()
@@ -976,6 +1068,7 @@ mod tests {
                     x: 36.,
                     y: grid_clip + 5. - self.view.scroll * self.view.line(),
                     clip_y: grid_clip,
+                    scroll: self.view.scroll,
                     first: self.window().start as i32,
                     count: self.window().len() as i32,
                 },
@@ -1004,6 +1097,129 @@ mod tests {
         ));
         l
     }
+    fn back_from_depth() -> Library {
+        let mut l = lib(200);
+        for _ in 0..6 {
+            l.nav(Nav::Right);
+        }
+        l.nav(Nav::Down);
+        l.cancel();
+        for _ in 0..11 {
+            l.nav(Nav::Down);
+        }
+        assert!(l.view.scroll > 9.);
+        l.nav(Nav::Lt);
+        l
+    }
+
+    #[test]
+    fn featured_swipe_starts_at_zero_and_commits_the_same_column_as_down() {
+        let mut l = back_from_depth();
+        l.gesture("down", 370., 310.);
+        l.gesture("move", 372., 300.);
+        assert!((l.snap - 10. / 426.).abs() < 0.001, "progress {}", l.snap);
+        assert_eq!(l.view.scroll, 0.);
+        l.gesture("up", 370., 34.);
+        assert!(!l.top);
+        assert_eq!((l.view.index, l.view.column, l.view.scroll), (3, 3, 0.));
+    }
+
+    #[test]
+    fn featured_tiny_drag_cancel_and_horizontal_leave_the_deep_link_intact() {
+        for horizontal in [false, true] {
+            let mut l = back_from_depth();
+            let depth = l.view.scroll;
+            l.gesture("down", 370., 310.);
+            if horizontal {
+                l.gesture("move", 289., 300.);
+                l.gesture("up", 289., 300.);
+            } else {
+                l.gesture("move", 370., 220.);
+                l.cancel();
+                l.gesture("down", 370., 310.);
+                l.gesture("up", 370., 300.);
+            }
+            assert!(l.top);
+            for _ in 0..32 {
+                l.nav(Nav::Right);
+            }
+            assert!(l.library_entry());
+            l.open_grid();
+            assert_eq!((l.view.index, l.view.scroll), (80, depth));
+        }
+    }
+
+    #[test]
+    fn overflow_reanchors_after_catalog_filter_and_column_changes() {
+        let mut l = back_from_depth();
+        l.conditions("missing".into(), 0);
+        assert!(l.grid.is_empty());
+        let mut games = l.games.clone();
+        games.push(Game {
+            id: "new".into(),
+            name: "first".into(),
+            ..Default::default()
+        });
+        l.reconcile(Some(games));
+        l.clear_conditions();
+        l.resize(840., 426.);
+        assert_eq!(l.view.cols(), 6);
+        l.open_grid();
+        assert_eq!(l.select().unwrap().id, "80");
+        assert_eq!((l.view.index, l.view.column), (81, 3));
+        assert!(l.window().contains(&81));
+        l.nav(Nav::Lt);
+        let games = l.games.iter().filter(|g| g.id != "80").cloned().collect();
+        l.reconcile(Some(games));
+        l.open_grid();
+        assert_eq!(l.select().unwrap().id, "81");
+        assert_eq!(l.view.index, 81);
+        l.nav(Nav::Lt);
+        l.reconcile(Some(l.games[..40].to_vec()));
+        l.open_grid();
+        assert_eq!(l.view.index, 39);
+        assert!(l.window().contains(&39));
+        l.reconcile(Some(vec![]));
+        l.nav(Nav::Rt);
+        assert_eq!((l.view.index, l.view.scroll), (0, 0.));
+    }
+
+    #[test]
+    fn deep_reversal_preserves_the_visible_grid_but_reentry_starts_at_the_top() {
+        let mut l = back_from_depth();
+        let depth = l.view.scroll;
+        l.navigate(Nav::Down, true);
+        assert_eq!((l.view.index, l.view.scroll), (80, depth));
+        l.nav(Nav::Lt);
+        l.nav(Nav::Rt);
+        assert_eq!((l.view.index, l.view.scroll), (3, 0.));
+        l.nav(Nav::Rt);
+        assert_eq!(l.view.index, 17);
+        l.nav(Nav::Lt);
+        l.wheel(0., -100.);
+        assert_eq!((l.view.index, l.view.scroll), (3, 0.));
+    }
+
+    #[test]
+    fn pan_takes_the_painted_transition_and_cancel_restores_the_planned_target() {
+        let mut l = back_from_depth();
+        let depth = l.view.scroll;
+        l.snap = 0.44;
+        l.shift = 2.5;
+        l.view.scroll = depth - 0.25;
+        let painted = l.settled();
+        l.reveal();
+        l.view.scroll = depth;
+        let now = Instant::now();
+        l.pointer_input(&painted, "down", 370., 310., now);
+        l.pointer_input(&painted, "move", 370., 300., now);
+        assert!((l.snap - (0.44 + 10. / 426.)).abs() < 0.001);
+        assert!((l.view.scroll - (depth - 0.25)).abs() < 0.001);
+        assert_eq!(l.shift, 2.5);
+        l.cancel();
+        assert_eq!((l.snap, l.shift, l.view.scroll), (0., 3., depth));
+    }
+
     #[test]
     fn platform_filter_composes_and_invalidation_preserves_the_selected_installation() {
         let mut library = lib(4);

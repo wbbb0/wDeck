@@ -85,7 +85,7 @@ export component Tile inherits Rectangle {
 // In the same local, scaled units as ScrollSurface's raw gestures.
 export struct GridViewport {
     width:float, height:float, pitch:float, line:float, tw:float, th:float,
-    x:float, y:float, clip-y:float, first:int, count:int,
+    x:float, y:float, clip-y:float, first:int, count:int, scroll:float,
 }
 
 // Keep one ring across a host's adjoining regions. Its logical bounds ease,
@@ -152,6 +152,7 @@ export component GameGrid inherits Rectangle {
     in property <int> columns;
     in property <int> current;
     in property <float> scroll;
+    in property <GridViewport> painted;
     in property <bool> dragging;
     in property <bool> interactive;
     in property <int> input-context;
@@ -171,6 +172,12 @@ export component GameGrid inherits Rectangle {
     out property <length> th:landscape ? self.tw*9/16 : min(self.tw*1.48,self.height*0.346);
     private property <length> line:self.th + self.gap;
     private property <float> grid-inset:landscape ? 9 : 69;
+    // The new repeater must cover every visible row at the start of easing.
+    // The last painted position can lag several queued navigation commands.
+    private property <int> slots:landscape ? media.length : items.length;
+    private property <bool> jump:painted.count==0 || painted.line!=line/Palette.u || painted.pitch!=pitch/Palette.u
+        || first>floor(painted.scroll)*columns
+        || first + slots<min(painted.first + painted.count,ceil(painted.scroll + grid-view.height/max(1px,line))*columns);
     pure function card-x(index:int, outline:bool) -> length {
         return self.side + mod(index,max(1,self.columns))*self.pitch - (outline ? 4*Palette.u : 0px);
     }
@@ -192,14 +199,14 @@ export component GameGrid inherits Rectangle {
             width:self.width/Palette.u, height:self.height/Palette.u,
             pitch:self.pitch/Palette.u, line:self.line/Palette.u, tw:self.tw/Palette.u, th:self.th/Palette.u,
             x:grid.x/Palette.u, y:grid.y/Palette.u, clip-y:(self.pane-y + grid-view.y)/Palette.u,
-            first:self.first, count:self.landscape ? self.media.length : self.items.length,
+            first:self.first, count:self.slots, scroll:grid-view.offset-y/max(1px,self.line),
         };
     }
     Rectangle {
         x:0px;y:root.pane-y;height:root.height;width:root.width;clip:true;
         grid-view:=ScrollViewport {
             y:root.grid-inset*Palette.u;width:parent.width;height:parent.height - self.y;
-            top:root.line*root.scroll;direct:root.dragging || !root.shown;
+            top:root.line*root.scroll;direct:root.dragging || !root.shown || root.jump;
             for item in root.media : Thumbnail {
                 x:root.card-x(item.index,false);y:root.card-y(item.index,false);
                 width:root.tw;height:root.th;data:item;marking:root.marking;
@@ -223,7 +230,7 @@ export component GameGrid inherits Rectangle {
         x:root.focus-target.shift-x;y:root.focus-target.shift-y;
         width:root.width;height:root.height;
         FocusRing {
-            direct:root.dragging || root.focus-direct;
+            direct:root.dragging || root.focus-direct || (root.jump && root.focus-target==root.card-focus);
             x:root.focus-target.x;y:root.focus-target.y;
             width:root.focus-target.width;height:root.focus-target.height;
             radius:root.focus-target.pill ? root.focus-target.height/2 : 15*Palette.u;

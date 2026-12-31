@@ -32,6 +32,25 @@ slint::slint! {
         public pure function card-top() -> float {return grid.entry(1,false).y/Palette.u;}
     }
 
+    export component ScrollHost inherits Window {
+        width:960px;height:426px;
+        init => { Palette.u=1px; }
+        in property <GridViewport> painted;
+        in property <[Cover]> covers;
+        in property <int> first;
+        in property <float> scroll;
+        in property <float> displacement:1;
+        private property <float> progress:self.displacement;
+        animate progress { duration:220ms; }
+        grid:=GameGrid {
+            width:root.width;height:root.height;columns:7;
+            items:root.covers;count:200;first:root.first;
+            pane-y:root.height*(1 - root.progress);
+            scroll:root.scroll;painted:root.painted;
+        }
+        public pure function sample() -> GridViewport {return grid.viewport();}
+    }
+
     export component RingHost inherits Window {
         width:160px;height:200px;background:black;
         in property <bool> pill;
@@ -59,6 +78,75 @@ impl Platform for Headless {
     fn duration_since_start(&self) -> Duration {
         self.1.get()
     }
+}
+
+#[test]
+fn replacing_a_distant_grid_window_jumps_only_its_scroll_and_preserves_nearby_easing() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    let clock = Rc::new(Cell::default());
+    slint::platform::set_platform(Box::new(Headless(window.clone(), clock.clone()))).unwrap();
+    let host = ScrollHost::new().unwrap();
+    host.window().set_size(slint::PhysicalSize::new(960, 426));
+    host.show().unwrap();
+    let mut pixels = vec![Rgb8Pixel::default(); 960 * 426];
+    let mut view = GameGrid::default();
+    view.resize(960., 426.);
+    let mut target = |scroll: f32| {
+        view.scroll = scroll;
+        let range = view.window(200);
+        host.set_first(range.start as i32);
+        host.set_scroll(scroll);
+        let covers = range
+            .map(|index| Cover {
+                index: index as i32,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        host.set_covers(Rc::new(slint::VecModel::from(covers)).into());
+    };
+    let mut paint = |ms| {
+        clock.set(Duration::from_millis(ms));
+        slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, 960);
+        });
+        let v = host.invoke_sample();
+        let row = (v.clip_y + 5. - v.y) / v.line;
+        assert!(
+            row + 0.001 >= v.first as f32 / 7.,
+            "missing leading rows at {ms}: {v:?}"
+        );
+        assert!(
+            row + (v.height - 69.) / v.line <= (v.first + v.count) as f32 / 7. + 0.001,
+            "missing trailing rows at {ms}: {v:?}"
+        );
+        host.set_painted(v.clone());
+        v
+    };
+    target(10.);
+    paint(0);
+    host.set_displacement(0.);
+    for time in (0..=224).step_by(8) {
+        assert_eq!(paint(time).scroll, 10.);
+    }
+    target(0.);
+    host.set_displacement(1.);
+    for time in (224..=448).step_by(8) {
+        let frame = paint(time);
+        assert_eq!(frame.scroll, 0.);
+        if time == 304 {
+            assert!((70. ..490.).contains(&frame.clip_y));
+        }
+    }
+    target(1.);
+    paint(448);
+    let middle = paint(496).scroll;
+    assert!(middle > 0. && middle < 1.);
+    target(0.);
+    paint(496);
+    assert!(paint(544).scroll < middle);
+    target(12.);
+    assert_eq!(paint(544).scroll, 12.);
 }
 
 #[test]
@@ -135,6 +223,7 @@ fn scrolled_card_and_gesture_share_the_content_origin() {
         height: v.height,
         x: v.x,
         y: v.y,
+        scroll: v.scroll,
         pitch: v.pitch,
         line: v.line,
         tw: v.tw,

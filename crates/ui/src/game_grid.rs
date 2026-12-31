@@ -484,6 +484,7 @@ mod tests {
             th: grid.tile_height(),
             x: 36.,
             y: 74. - 12.25 * grid.line(),
+            scroll: 12.25,
             clip_y: 69.,
             first: window.start as i32,
             count: window.len() as i32,

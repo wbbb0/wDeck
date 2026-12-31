@@ -1291,6 +1291,14 @@ impl Runtime {
     }
 
     fn handle(&mut self, event: Action) {
+        // Only the main library owns ordinary gamepad RT. Check before stopping
+        // a fling or forwarding to an editor, picker or modal navigation.
+        if matches!(event, Action::Receive(Event::Navigate(Nav::Rt)))
+            && self.c.role == Role::Home
+            && (!self.c.w.get_library_active() || self.c.panel().is_some() || self.c.edit.is_some())
+        {
+            return;
+        }
         // Overlay traffic must not re-enter the current application, rebuild
         // the sheet, disturb a press or participate in first-frame admission.
         if let Action::Receive(Event::Hud(view)) = event {

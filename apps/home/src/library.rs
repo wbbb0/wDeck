@@ -1113,6 +1113,58 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "local library update timing"]
+    fn compare_library_updates() {
+        // Keep catalog replacement and filtering out of the navigation sample.
+        for count in [200, 1_000, 5_000] {
+            let mut l = lib(count);
+            let mut favorites = Library {
+                favorite: true,
+                ..Library::default()
+            };
+            favorites.resize(960., 426.);
+            for (i, g) in l.games.iter_mut().enumerate() {
+                g.favorite = i % 3 == 0;
+            }
+            let mut updates = Vec::new();
+            let mut searches = Vec::new();
+            let mut turns = Vec::new();
+            for _ in 0..31 {
+                let items = l.games.clone();
+                let start = Instant::now();
+                l.reconcile(Some(items.clone()));
+                favorites.reconcile(Some(items));
+                updates.push(start.elapsed().as_micros());
+                assert_eq!(favorites.grid.len(), count.div_ceil(3));
+                let start = Instant::now();
+                l.conditions("item 000".into(), 0);
+                assert_eq!(l.grid.len(), 10);
+                l.clear_conditions();
+                searches.push(start.elapsed().as_micros());
+                let start = Instant::now();
+                for _ in 0..100 {
+                    l.nav(Nav::Down);
+                    l.nav(Nav::Lt);
+                }
+                turns.push(start.elapsed().as_micros());
+                assert!(l.top);
+            }
+            for (name, mut times) in [
+                ("catalog", updates),
+                ("filter", searches),
+                ("100 round trips", turns),
+            ] {
+                let first = times.remove(0);
+                times.sort_unstable();
+                println!(
+                    "{count} {name} in us: first {first}, p50 {}, p95 {}",
+                    times[14], times[28]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn featured_swipe_starts_at_zero_and_commits_the_same_column_as_down() {
         let mut l = back_from_depth();
         l.gesture("down", 370., 310.);

@@ -4,6 +4,24 @@ import {GameGrid, GridViewport, Tile} from "game-grid.slint";
 export {Tile}
 import {Pill} from "chrome.slint";
 
+// Fade the pair as a group only while both images contribute. With one
+// source, multiplying its opacity directly avoids a full-window layer.
+component BackdropPlane inherits Rectangle {
+    in property <image> hero;
+    in property <image> previous;
+    in property <bool> blend;
+    in property <float> strength;
+    private property <float> mix:blend ? 1 : 0;
+    animate mix {duration:Palette.smooth;easing:Curves.fade;}
+    private property <bool> crossing:mix>0 && mix<1;
+    private property <float> weight:crossing ? 1 : strength;
+    Rectangle {
+        opacity:root.crossing ? root.strength : 1;
+        Image {width:parent.width;height:parent.height;source:root.hero;image-fit:cover;opacity:root.weight*root.mix;}
+        Image {width:parent.width;height:parent.height;source:root.previous;image-fit:cover;opacity:root.weight*(1 - root.mix);}
+    }
+}
+
 // One full-window canvas for artwork, including the area behind both bars.
 export component LibraryBackdrop inherits Rectangle {
     in property <image> hero;
@@ -17,17 +35,11 @@ export component LibraryBackdrop inherits Rectangle {
     private property <float> progress:root.displacement;
     animate progress {duration:root.dragging ? 0ms : Palette.smooth;easing:Curves.navigation;}
     clip:true; background:Palette.bg;
-    Rectangle {opacity:1 - root.progress;
-        Image {width:parent.width;height:parent.height;source:root.hero;image-fit:cover;opacity:root.blend ? 1 : 0;
-            animate opacity {duration:Palette.smooth;easing:Curves.fade;}}
-        Image {width:parent.width;height:parent.height;source:root.previous;image-fit:cover;opacity:root.blend ? 0 : 1;
-            animate opacity {duration:Palette.smooth;easing:Curves.fade;}}
+    BackdropPlane {
+        strength:1 - root.progress;hero:root.hero;previous:root.previous;blend:root.blend;
     }
-    Rectangle {opacity:root.progress;
-        Image {width:parent.width;height:parent.height;source:root.grid-hero;image-fit:cover;opacity:root.grid-blend ? 1 : 0;
-            animate opacity {duration:Palette.smooth;easing:Curves.fade;}}
-        Image {width:parent.width;height:parent.height;source:root.grid-previous;image-fit:cover;opacity:root.grid-blend ? 0 : 1;
-            animate opacity {duration:Palette.smooth;easing:Curves.fade;}}
+    BackdropPlane {
+        strength:root.progress;hero:root.grid-hero;previous:root.grid-previous;blend:root.grid-blend;
     }
     Rectangle {background:Palette.light ? @linear-gradient(90deg,#fffc 0%,#fff7 29%,#fff1 60%,#fff0 86%) : @linear-gradient(90deg,#000c 0%,#0008 29%,#0002 60%,#0000 86%);}
     Rectangle {background:Palette.light ? @linear-gradient(0deg,#fffd 0%,#fff5 26%,#fff0 46%,#fff0 65%,#fff6 88%,#fffe 100%) : @linear-gradient(0deg,#000d 0%,#0007 26%,#0000 46%,#0000 65%,#0008 88%,#000e 100%);}

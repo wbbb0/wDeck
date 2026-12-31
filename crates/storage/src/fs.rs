@@ -685,7 +685,9 @@ impl Dir {
         std::fs::read_dir(self.descriptor_location())
     }
 
-    pub(crate) fn descriptor_location(&self) -> PathBuf {
+    /// Process-local path to this open directory. Keep the handle alive until
+    /// the call consuming the path (e.g. inotify_add_watch) returns.
+    pub fn descriptor_location(&self) -> PathBuf {
         Self::descriptor_path(&self.0)
     }
 

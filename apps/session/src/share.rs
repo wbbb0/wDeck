@@ -194,7 +194,10 @@ impl Core {
                     self.ordinary_share_tab(s.epoch, browser)
                         && self.monitor.files_preview.authorized(s.epoch, s.id)
                 }
-                None => self.pages.view_ref(pages::GALLERY) == Some(&pages::View::Gallery),
+                None => {
+                    self.gallery.authorized()
+                        && self.pages.view_ref(pages::GALLERY) == Some(&pages::View::Gallery)
+                }
             }
     }
     fn ordinary_share_tab(&self, epoch: u64, browser: u64) -> bool {

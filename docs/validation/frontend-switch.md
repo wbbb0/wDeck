@@ -13,7 +13,7 @@
 
 ```bash
 cargo test --locked -p wdeck-launcher
-for case_name in armada_ready_client_relaunches steam_list_library_cold; do
+for case_name in armada_ready_client_relaunches armada_cold_game_waits steam_list_library_cold; do
     WD_ISOLATED=1 unshare --fork --pid --mount-proc --net \
         cargo test --locked -p wdeck-session --bin wdeck-session -- \
         --ignored "$case_name" || exit 1
@@ -23,6 +23,7 @@ done
 1. 核对厂商 `launch-steam` 的参数、运行库和 Gamescope 别名分支。试用包按[隔离库说明](../install.md)启动。试用仍使用本机 Steam 游戏、代理和云存档，跳过正式入口的用户服务暂停。先记录用户服务原状态。向总线自身查询名称持有者，避免探测唤起被测服务。
 2. 确认无外部客户端、游戏、同步或更新活动，依次测试桌面冷启、托盘重开库、正常退出、从游戏卡冷启、客户端已启动时打开游戏和客户端重启。核实厂商进程带 `-nojoy`、不带 `-steamdeck`，显示和 Gamescope 别名正确。分阶段记录用户服务激活、系统连接排队及普通请求，区分原本已运行与本次唤起。
 3. 选可安全启动的已装游戏验证 Proton、画面、焦点、手柄实际菜单操作和返回。停留在标题菜单，正常退出后等云同步完成，再退出客户端。分别记录同步状态提示和有证据的真实传输。遇到跨机占用、云冲突或进度覆盖提示时取消，不确认。桌面和模拟夹具的结果不能替代实游验证。
+4. 遇到客户端自更新时，分别核对启动及更新子进程的身份、退出先后、客户端退出码和新版界面助手的归属。核对游戏请求仅在原期限内派发一次，超时、外部实例或更新失败时不补发。托盘状态无需弹出主窗口。
 
 ## 隔离环境
 

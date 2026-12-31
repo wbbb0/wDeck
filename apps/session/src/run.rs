@@ -939,7 +939,12 @@ impl Steam {
         let Some(client) = self.client.as_mut() else {
             return Ok(());
         };
-        let observation = client.observe()?;
+        let observation =
+            if self.lease.is_none() && self.pending.as_ref().is_some_and(|r| r.installed) {
+                client.observe_for_game_start()?
+            } else {
+                client.observe()?
+            };
         match observation.status {
             SteamStatus::Starting => {
                 if self.lease.is_some() {

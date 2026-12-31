@@ -61,18 +61,30 @@ fn armada_ready_client_relaunches_without_dropping_the_new_bootstrap() -> anyhow
     let root = fixture.path();
     fs::create_dir(root.join("steamapps"))?;
     fs::copy("/bin/bash", root.join("steam"))?;
+    fs::copy("/bin/bash", root.join("steamwebhelper"))?;
     let wrapper = root.join("wrapper");
-    fs::write(&wrapper, [WRAPPER, r#"
+    fs::write(
+        &wrapper,
+        [
+            WRAPPER,
+            r#"
 if [[ $2 == -ifrunning ]]; then
     printf '%s\n' "$3" >>"$STEAM_ROOT/uris"
     exit 0
 fi
-if [[ ! -e "$STEAM_ROOT/launched" ]]; then
-    touch "$STEAM_ROOT/launched"
-    exec "$STEAM_ROOT/steam" -c 'for i in {1..250}; do [[ -e "$STEAM_ROOT/restart" ]] && exit 42; sleep .02; done' fixture "$@"
-fi
-exec "$STEAM_ROOT/steam" -c 'for i in {1..250}; do [[ -e "$STEAM_ROOT/finish" ]] && exit 0; sleep .02; done' fixture "$@"
-"#].concat())?;
+exec "$STEAM_ROOT/steam" -c '
+    cd "$STEAM_ROOT"
+    if [[ ! -e launched ]]; then
+        touch launched
+        ./steamwebhelper -c "for i in {1..250}; do [[ -e restart ]] && exit 0; sleep .02; done"
+        exit 42
+    fi
+    for i in {1..250}; do [[ -e finish ]] && exit 0; sleep .02; done
+' fixture "$@"
+"#,
+        ]
+        .concat(),
+    )?;
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
     let mut steam = Steam {
         client: Some(SteamClient::new(SteamSettings {
@@ -134,6 +146,113 @@ exec "$STEAM_ROOT/steam" -c 'for i in {1..250}; do [[ -e "$STEAM_ROOT/finish" ]]
     while steam.live && Instant::now() < limit {
         steam.poll(&tx)?;
         thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!steam.live);
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses a temporary Steam updater in a private PID namespace"]
+fn armada_cold_game_waits_for_the_verified_updater_and_ui() -> anyhow::Result<()> {
+    if !armada_routes()? {
+        return Ok(());
+    }
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    fs::create_dir(root.join("steamapps"))?;
+    let binary = root.join("steam");
+    fs::copy("/bin/bash", &binary)?;
+    fs::copy("/bin/bash", root.join("steamwebhelper"))?;
+    let wrapper = root.join("wrapper");
+    fs::write(&wrapper, [WRAPPER, r#"
+cd "$STEAM_ROOT"
+if [[ $2 == -ifrunning ]]; then
+    printf '%s\n' "$3" >>uris
+elif [[ -e boot ]]; then
+    exec ./steam -c 'echo $$ >replacement; ./steamwebhelper wait finish; exit 0' steam "$@"
+else
+    exec ./steam -c 'echo $$ >boot; bash wait update; ./steam wait close -child-update-ui "$@" & bash wait quit; exit 42' steam "$@"
+fi
+"#].concat())?;
+    fs::write(
+        root.join("wait"),
+        r#"
+[[ $1 == close ]] && echo $$ >updater
+for i in {1..500}; do [[ -e $1 ]] && exit 0; sleep .02; done
+exit 2
+"#,
+    )?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+    let mut steam = Steam {
+        client: Some(SteamClient::new(SteamSettings {
+            steam_root: root.to_owned(),
+            wrapper,
+            display: ":199".into(),
+        })?),
+        ..Default::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let wait = |done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    steam.start(
+        Some(SteamOpen {
+            task: "game".into(),
+            app: "42".into(),
+            installed: true,
+            expected_root: None,
+            deadline,
+        }),
+        &tx,
+    )?;
+    wait(&|| fs::read_to_string(root.join("boot")).is_ok_and(|s| !s.is_empty()));
+    let main = launch::inspect_process(fs::read_to_string(root.join("boot"))?.trim().parse()?)?;
+    let waiting = |steam: &mut Steam| -> anyhow::Result<()> {
+        steam.poll(&tx)?;
+        assert!(steam.live && steam.pending.is_some() && steam.lease.is_none());
+        assert!(!root.join("uris").exists());
+        Ok(())
+    };
+    waiting(&mut steam)?;
+    // Main still executes the unlinked image. Its UI uses the replacement.
+    fs::remove_file(&binary)?;
+    fs::copy("/bin/bash", &binary)?;
+    fs::write(root.join("update"), b"")?;
+    wait(&|| root.join("updater").exists());
+    waiting(&mut steam)?;
+    fs::write(root.join("quit"), b"")?;
+    wait(&|| launch::process_exited(main));
+    waiting(&mut steam)?;
+    assert!(!root.join("replacement").exists());
+    fs::write(root.join("close"), b"")?;
+    while !root.join("uris").exists() && Instant::now() < deadline {
+        steam.poll(&tx)?;
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(root.join("replacement").exists());
+    assert_ne!(steam.lease.as_ref().unwrap().client, main);
+    assert!(steam.pending.is_none());
+    for _ in 0..3 {
+        steam.poll(&tx)?;
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("uris"))?,
+        "steam://rungameid/42\n"
+    );
+    assert_eq!(
+        rx.try_iter()
+            .filter(|e| matches!(e, Update::Dispatched(_)))
+            .count(),
+        1
+    );
+    fs::write(root.join("finish"), b"")?;
+    while steam.live && Instant::now() < deadline {
+        steam.poll(&tx)?;
+        thread::sleep(Duration::from_millis(5));
     }
     assert!(!steam.live);
     Ok(())

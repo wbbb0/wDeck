@@ -185,6 +185,7 @@ pub struct SteamClient {
     children: SteamChildren,
     started: Option<Instant>,
     restart_requested: Option<Instant>,
+    update_ui: Option<(ProcessIdentity, ProcessIdentity)>,
     relaunched: u8,
     stopping: Option<Instant>,
     #[cfg(target_os = "linux")]
@@ -247,6 +248,7 @@ impl SteamClient {
             children: SteamChildren::default(),
             started: None,
             restart_requested: None,
+            update_ui: None,
             relaunched: 0,
             stopping: None,
             #[cfg(target_os = "linux")]
@@ -270,7 +272,10 @@ impl SteamClient {
         mut snapshot: impl FnMut() -> Result<BTreeMap<u32, Process>>,
     ) -> Result<(BTreeMap<u32, Process>, SteamStatus)> {
         self.reap_helpers();
-        let (processes, state) = self.census_with(&mut snapshot)?;
+        let (processes, mut state) = self.census_with(&mut snapshot)?;
+        if !self.native_profile() && self.stopping.is_none() {
+            state = self.armada_progress(&processes, state);
+        }
         #[cfg(target_os = "linux")]
         if state == SteamStatus::Stopped
             && self.native.as_ref().is_some_and(NativeSession::had_owner)
@@ -309,9 +314,10 @@ impl SteamClient {
         if let Some(since) = self.restart_requested {
             if since.elapsed() >= STEAM_SHUTDOWN_TIMEOUT {
                 self.restart_requested = None;
+                self.update_ui = None;
                 return Err(LauncherError::SteamNotReady);
             }
-            if self.has_steam_helpers(&processes) {
+            if processes.values().any(main_candidate) || self.has_steam_helpers(&processes) {
                 return Ok((processes, SteamStatus::Starting));
             }
             let (fresh, state) = self.census_with(snapshot)?;
@@ -323,6 +329,7 @@ impl SteamClient {
                 return Ok((fresh, SteamStatus::Starting));
             }
             self.restart_requested = None;
+            self.update_ui = None;
             self.relaunched += 1;
             let child = self.spawn_control(&[])?;
             self.children.direct().bootstrap = Some(child);
@@ -700,13 +707,21 @@ impl SteamClient {
 
     #[cfg(target_os = "linux")]
     pub fn observe(&mut self) -> Result<SteamObservation> {
-        self.observe_with(process::snapshot)
+        self.observe_with(process::snapshot, false)
+    }
+
+    /// The bootstrap executable can be live before its updater even starts.
+    /// A first game URI must wait for the client's UI, including in the tray.
+    #[cfg(target_os = "linux")]
+    pub fn observe_for_game_start(&mut self) -> Result<SteamObservation> {
+        self.observe_with(process::snapshot, true)
     }
 
     #[cfg(target_os = "linux")]
     fn observe_with(
         &mut self,
         snapshot: impl FnMut() -> Result<BTreeMap<u32, Process>>,
+        wait_for_ui: bool,
     ) -> Result<SteamObservation> {
         let (sample, status) = self.sample_with(snapshot)?;
         let mut observation = SteamObservation {
@@ -716,6 +731,10 @@ impl SteamClient {
             isolated: Vec::new(),
         };
         if let SteamStatus::Ready { client } = observation.status {
+            if wait_for_ui && !self.native_profile() && !self.has_client_ui(&sample, client) {
+                observation.status = SteamStatus::Starting;
+                return Ok(observation);
+            }
             observation.processes = self.owned_in(&sample, &observation.status)?;
             if !observation
                 .processes
@@ -1070,19 +1089,118 @@ impl SteamClient {
         main_candidate(root)
             && root.ppid == std::process::id()
             && binary.starts_with(&self.settings.steam_root)
-            && (binary.ends_with("steam") || binary.ends_with("steam (deleted)"))
+            && update_binary(&binary)
             && armada_client_args(root)
             && armada_session(&self.settings, &self.token, root)
             && processes
                 .values()
                 .filter(|p| main_candidate(p) && p.identity != root.identity)
                 .all(|p| {
+                    let updater = update_ui_args(p);
                     process::is_descendant(processes, p, root.identity)
-                        && (armada_client_args(p)
-                            || p.matches_args(&["-child-update-ui"], &["-steamdeck", "-ifrunning"]))
+                        && (armada_client_args(p) || updater)
                         && armada_session(&self.settings, &self.token, p)
-                        && p.exe().as_ref() == Some(&binary)
+                        && p.exe().is_some_and(|child| {
+                            child == binary
+                                || updater
+                                    && child.parent() == binary.parent()
+                                    && update_binary(&child)
+                        })
                 })
+    }
+
+    fn armada_progress(
+        &mut self,
+        processes: &BTreeMap<u32, Process>,
+        state: SteamStatus,
+    ) -> SteamStatus {
+        // A gap in a census is not evidence that a known updater exited.
+        if let Some((_, child)) = self.update_ui {
+            if !processes
+                .get(&child.pid)
+                .is_some_and(|p| p.identity == child && main_candidate(p))
+                && !process::exited(child)
+            {
+                self.update_ui = None;
+                return SteamStatus::External;
+            }
+        }
+        if state == SteamStatus::External
+            && self.retiring_armada_tree(processes)
+            && self.started.get_or_insert_with(Instant::now).elapsed() < START_TIMEOUT
+        {
+            // This can only defer a decision. The command, lease and shutdown
+            // paths still use the full census. Only waitpid can prove exit 42.
+            return SteamStatus::Starting;
+        }
+        self.update_ui = match state {
+            SteamStatus::Starting => self.observed_update_ui(processes),
+            _ => None,
+        };
+        state
+    }
+
+    // Only called after starting_tree validated every Steam candidate in
+    // this snapshot. Retain one explicit updater, never a whole process group.
+    fn observed_update_ui(
+        &self,
+        processes: &BTreeMap<u32, Process>,
+    ) -> Option<(ProcessIdentity, ProcessIdentity)> {
+        let root = processes.get(&self.children.bootstrap()?)?;
+        let mut children = processes
+            .values()
+            .filter(|p| main_candidate(p) && p.identity != root.identity);
+        let child = children.next()?;
+        (children.next().is_none() && update_ui_args(child))
+            .then_some((root.identity, child.identity))
+    }
+
+    fn retiring_armada_tree(&self, processes: &BTreeMap<u32, Process>) -> bool {
+        let bootstrap = self.children.bootstrap();
+        let known = self
+            .update_ui
+            .filter(|(root, _)| bootstrap == Some(root.pid) || self.restart_requested.is_some());
+        let mut waiting = false;
+        for p in processes.values().filter(|p| main_candidate(p)) {
+            let direct = bootstrap == Some(p.identity.pid) && p.ppid == std::process::id();
+            let updater = known.is_some_and(|(_, child)| p.identity == child);
+            if !direct && !updater {
+                return false;
+            }
+            let Some(binary) = p.exe() else {
+                // Linux can drop exe, cmdline and environ before the direct
+                // child becomes waitable. Never lose its actual exit status.
+                waiting = true;
+                continue;
+            };
+            if !binary.starts_with(&self.settings.steam_root)
+                || !update_binary(&binary)
+                || !armada_session(&self.settings, &self.token, p)
+                || (direct && !armada_client_args(p))
+                || (updater && !update_ui_args(p))
+            {
+                return false;
+            }
+            if updater && known.is_some_and(|(root, _)| process::exited(root)) {
+                waiting = true;
+            }
+        }
+        waiting
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_client_ui(&self, processes: &BTreeMap<u32, Process>, client: ProcessIdentity) -> bool {
+        processes.values().any(|p| {
+            p.comm == "steamwebhelper"
+                && !p.dead()
+                && p.identity.start_ticks >= client.start_ticks
+                && p.exe().is_some_and(|path| path.ends_with("steamwebhelper"))
+                && process::environment(p).is_some_and(|env| {
+                    env.get(GAME_TOKEN).is_none()
+                        && (process::is_descendant(processes, p, client)
+                            || p.pgrp == client.pid && env.matches(STEAM_TOKEN, &self.token))
+                })
+        })
     }
 
     fn owner_from(state: SteamStatus) -> Result<ProcessIdentity> {
@@ -1703,6 +1821,78 @@ mod tests {
     }
 
     #[test]
+    fn cold_game_ui_must_belong_to_the_current_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = fixture_client(dir.path());
+        let root = process::info(std::process::id()).unwrap();
+        let mut helper = blocked_process(&dir.path().join("steamwebhelper"));
+        let p = process::info(helper.id()).unwrap();
+        let mut sample =
+            BTreeMap::from([(root.identity.pid, root.clone()), (helper.id(), p.clone())]);
+        assert!(client.has_client_ui(&sample, root.identity));
+        assert!(!client.has_client_ui(
+            &sample,
+            ProcessIdentity {
+                start_ticks: p.identity.start_ticks + 1,
+                ..root.identity
+            }
+        ));
+        sample.get_mut(&helper.id()).unwrap().ppid = 0;
+        assert!(!client.has_client_ui(&sample, root.identity));
+        drop(helper.stdin.take());
+        helper.wait().unwrap();
+        sample.insert(helper.id(), p);
+        assert!(!client.has_client_ui(&sample, root.identity));
+    }
+
+    #[test]
+    fn an_update_ui_cannot_authorize_restart_or_hide_a_missing_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = fixture_client(dir.path());
+        let (mut bootstrap, root) = armada_child(&client, &["-nojoy"]);
+        let (mut helper, mut ui) = armada_child(&client, &["-nojoy", "-child-update-ui"]);
+        let gate = bootstrap.stdin.take();
+        // A verified tree followed by a reparented updater while the
+        // original executable exits with a failure, not a restart request.
+        ui.ppid = bootstrap.id();
+        let sample = BTreeMap::from([(bootstrap.id(), root.clone()), (helper.id(), ui.clone())]);
+        client.children.direct().bootstrap = Some(bootstrap);
+        assert_eq!(
+            client.status_with(|| Ok(sample.clone())),
+            Ok(SteamStatus::Starting)
+        );
+        assert_eq!(client.update_ui, Some((root.identity, ui.identity)));
+        assert_eq!(
+            client.status_with(|| Ok(BTreeMap::from([(root.identity.pid, root.clone())]))),
+            Ok(SteamStatus::External)
+        );
+        assert_eq!(
+            client.status_with(|| Ok(sample.clone())),
+            Ok(SteamStatus::Starting)
+        );
+        drop(gate);
+        client.children.wait_for_bootstrap();
+        ui.ppid = 1;
+        let orphan = BTreeMap::from([(helper.id(), ui.clone())]);
+        let mut stale = ui.clone();
+        stale.identity.start_ticks += 1;
+        assert!(!client.retiring_armada_tree(&BTreeMap::from([(helper.id(), stale)])));
+        assert!(client.retiring_armada_tree(&orphan));
+        assert_eq!(
+            client.status_with(|| Ok(orphan.clone())),
+            Ok(SteamStatus::Stopped)
+        );
+        assert!(client.restart_requested.is_none() && client.children.empty());
+        assert_eq!(client.relaunched, 0);
+        assert_eq!(
+            client.status_with(|| Ok(orphan.clone())),
+            Ok(SteamStatus::External)
+        );
+        drop(helper.stdin.take());
+        helper.wait().unwrap();
+    }
+
+    #[test]
     fn replacement_and_relaunch_wait_for_the_owned_updater_and_helpers() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
@@ -1741,6 +1931,13 @@ mod tests {
         assert!(client.started.unwrap().elapsed() < START_TIMEOUT);
         drop(input);
         client.children.wait_for_bootstrap();
+        // Both censuses captured stat before exit. By the time ownership
+        // is checked /proc has dropped exe, arguments and environment.
+        assert_eq!(
+            client.status_with(|| Ok(BTreeMap::from([(p.identity.pid, p.clone())]))),
+            Ok(SteamStatus::Starting)
+        );
+        assert!(client.restart_requested.is_some());
         let mut helper = blocked_process(&root.join("steamwebhelper"));
         let h = process::info(helper.id()).unwrap();
         assert_eq!(
@@ -1907,6 +2104,14 @@ fn armada_client_args(client: &Process) -> bool {
         &["-nojoy"],
         &["-steamdeck", "-ifrunning", "-child-update-ui"],
     )
+}
+
+fn update_binary(path: &Path) -> bool {
+    path.ends_with("steam") || path.ends_with("steam (deleted)")
+}
+
+fn update_ui_args(p: &Process) -> bool {
+    p.matches_args(&["-child-update-ui"], &["-steamdeck", "-ifrunning"])
 }
 
 fn armada_child(settings: &SteamSettings, token: &str, child: &Process) -> bool {

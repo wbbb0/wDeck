@@ -181,7 +181,7 @@ fn guarded_publication() -> Result<()> {
     }
     // Discovery takes HOME from the process. Never change it for sibling tests.
     let temp = tempfile::tempdir()?;
-    let status = Command::new(std::env::current_exe()?)
+    let status = crate::test_process::with_private_proc(std::env::current_exe()?)
         .args([
             "--exact",
             "patch_jobs::tests::guarded_publication",

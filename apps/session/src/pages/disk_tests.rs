@@ -207,6 +207,9 @@ fn finish_archive(core: &mut Core) -> Result<()> {
 #[ignore = "needs isolated Xvfb, network namespace and built Home"]
 fn storage_actor_archive_replies_follow_the_install_and_generation() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let (tx, _signals) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
@@ -286,6 +289,9 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
         core.field(GAME, page.revision, key, String::new())
     }
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let (tx, _signals) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
@@ -491,6 +497,9 @@ fn storage_editor_requires_the_current_plain_transfer_name_permit() {
 #[ignore = "needs isolated Xvfb, network namespace and built Home"]
 fn storage_actor_root_back_waits_for_home_and_retires_only_its_instance() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let (tx, _signals) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
@@ -556,6 +565,9 @@ fn storage_actor_root_back_waits_for_home_and_retires_only_its_instance() -> Res
 #[ignore = "needs isolated Xvfb, network namespace and built Home"]
 fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let (tx, _signals) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
@@ -658,6 +670,9 @@ fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Res
 #[ignore = "needs isolated Xvfb, network namespace and built Home"]
 fn storage_actor_file_delegates_settle_independently_and_forget_a_lost_owner() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let (tx, _signals) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
@@ -740,6 +755,9 @@ fn storage_actor_file_delegates_settle_independently_and_forget_a_lost_owner() -
 #[ignore = "needs isolated Xvfb, network namespace and built Home"]
 fn storage_actor_files_retirement_revokes_the_ticket_before_window_teardown() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let (tx, _signals) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
@@ -797,6 +815,9 @@ fn storage_actor_files_retirement_revokes_the_ticket_before_window_teardown() ->
 #[ignore = "needs isolated Xvfb, network namespace and built Home"]
 fn storage_actor_uninstall_and_reassociate() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    if !crate::test_process::isolated_proc()? {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let paths = actor_paths(&temp)?;
     let (tx, _signals) = crossbeam_channel::unbounded();
@@ -908,6 +929,9 @@ fn storage_actor_uninstall_and_reassociate() -> Result<()> {
 #[ignore = "needs isolated Xvfb, network namespace and built Home"]
 fn storage_actor_external_game_routes_a_move_without_authorizing_publication() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"));
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let (tx, _signals) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
@@ -976,6 +1000,9 @@ fn storage_actor_external_game_routes_a_move_without_authorizing_publication() -
 #[ignore = "needs isolated Xvfb, network namespace and a second local volume"]
 fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    if !crate::test_process::isolated_proc()? {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let paths = actor_paths(&temp)?;
     let (tx, _signals) = crossbeam_channel::unbounded();

@@ -9,6 +9,9 @@ use crate::nup;
 
 #[test]
 fn nup_repair_checks_the_file_and_retains_only_a_matching_native_identity() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let mut fixture = Fixture::new()?;
     fs::set_permissions(&fixture.paths.data, fs::Permissions::from_mode(0o700))?;
     let id = 0x0400_0000_0000_1234;
@@ -191,6 +194,9 @@ impl Fixture {
 
 #[test]
 fn covering_a_read_keeps_the_inspection_and_its_protection() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let f = Fixture::new()?;
     let id = Uuid::new_v4();
     let request = Uuid::new_v4();
@@ -231,6 +237,9 @@ fn covering_a_read_keeps_the_inspection_and_its_protection() -> Result<()> {
 
 #[test]
 fn covering_a_confirmation_revokes_it_even_if_the_user_returns_before_completion() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let f = Fixture::new()?;
     let id = Uuid::new_v4();
     let request = Uuid::new_v4();
@@ -268,6 +277,9 @@ fn covering_a_confirmation_revokes_it_even_if_the_user_returns_before_completion
 
 #[test]
 fn changing_entry_cannot_invalidate_a_registered_save_directory() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let fixture = Fixture::new()?;
     let record = &fixture.record;
     let roots = record.roots(&fixture.paths);
@@ -299,6 +311,9 @@ fn changing_entry_cannot_invalidate_a_registered_save_directory() -> Result<()> 
 
 #[test]
 fn relocation_and_entry_check_loose_siblings_before_commit() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let fixture = Fixture::new()?;
     let game = &fixture.record.install.root;
     fs::write(game.join("Save01.dat"), b"progress")?;
@@ -328,6 +343,9 @@ fn relocation_and_entry_check_loose_siblings_before_commit() -> Result<()> {
 
 #[test]
 fn replacement_entry_requires_directory_scope_and_preserves_record_options() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let fixture = Fixture::new()?;
     let change = fixture.change(
         Kind::Entry,
@@ -353,6 +371,9 @@ fn replacement_entry_requires_directory_scope_and_preserves_record_options() -> 
 
 #[test]
 fn relocated_game_releases_library_management_and_keeps_metadata_editable() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let fixture = Fixture::new()?;
     let original = &fixture.record.install;
     assert!(original.managed_location());
@@ -381,6 +402,9 @@ fn relocated_game_releases_library_management_and_keeps_metadata_editable() -> R
 
 #[test]
 fn relocated_native_install_launches_with_its_recorded_working_directory() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let mut fixture = Fixture::new()?;
     let original = &mut fixture.record.install;
     original.runner = Runner::Native;
@@ -426,6 +450,9 @@ fn relocated_native_install_launches_with_its_recorded_working_directory() -> Re
 
 #[test]
 fn same_name_copy_and_occupied_old_location_do_not_rebind() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let fixture = Fixture::new()?;
     let original = &fixture.record.install;
     let parked = fixture.paths.home.join("parked");
@@ -448,6 +475,9 @@ fn same_name_copy_and_occupied_old_location_do_not_rebind() -> Result<()> {
 
 #[test]
 fn conflicts_and_busy_store_reject_repair() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let mut fixture = Fixture::new()?;
     let change = fixture.change(
         Kind::Entry,
@@ -468,6 +498,9 @@ fn conflicts_and_busy_store_reject_repair() -> Result<()> {
 
 #[test]
 fn changed_file_or_record_invalidates_confirmation() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let fixture = Fixture::new()?;
     let change = fixture.change(
         Kind::Entry,
@@ -494,6 +527,9 @@ fn changed_file_or_record_invalidates_confirmation() -> Result<()> {
 
 #[test]
 fn entry_or_ancestor_renamed_after_worker_proof_rolls_back_the_record() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let fixture = Fixture::new()?;
     let change = fixture.change(
         Kind::Entry,
@@ -519,6 +555,9 @@ fn entry_or_ancestor_renamed_after_worker_proof_rolls_back_the_record() -> Resul
 
 #[test]
 fn incompatible_or_linked_entries_and_invalid_working_path_fail_safely() -> Result<()> {
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let mut fixture = Fixture::new()?;
     let invalid = fixture.record.install.root.join("other.jar");
     fs::write(&invalid, b"PK\x03\x04")?;

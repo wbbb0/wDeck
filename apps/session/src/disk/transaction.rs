@@ -229,6 +229,9 @@ mod tests {
 
     #[test]
     fn restart_rolls_back_precommit_and_retries_postcommit_cleanup() -> Result<()> {
+        if !crate::test_process::isolated_proc()? {
+            return Ok(());
+        }
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("library.sqlite");
         let db = open(&path)?;
@@ -311,6 +314,9 @@ mod tests {
 
     #[test]
     fn reattach_accepts_an_untouched_seed_and_keeps_the_original_players_progress() -> Result<()> {
+        if !crate::test_process::isolated_proc()? {
+            return Ok(());
+        }
         use super::super::actions::{prepare, verify_attachment};
         use std::os::unix::fs::PermissionsExt;
         use wdeck_saves::SaveStore;
@@ -437,6 +443,9 @@ mod tests {
 
     #[test]
     fn explicit_reattachment_preserves_identity_and_retires_candidate_approvals() -> Result<()> {
+        if !crate::test_process::isolated_proc()? {
+            return Ok(());
+        }
         let tmp = tempfile::tempdir()?;
         let db = open(&tmp.path().join("library.sqlite"))?;
         let library = tmp.path().join("Games");

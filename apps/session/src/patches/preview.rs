@@ -243,6 +243,9 @@ mod tests {
 
     #[test]
     fn write_permission_is_exclusive_to_the_summary_not_the_detail_tree() -> Result<()> {
+        if !crate::test_process::isolated()? {
+            return Ok(());
+        }
         let tmp = tempfile::tempdir()?;
         let source = tmp.path().join("patch");
         let game = tmp.path().join("game");

@@ -111,7 +111,17 @@ fn isolated(test: &str) -> Result<()> {
     ensure!(crate::enabled("WD_ISOLATED"), "isolated only");
     let home = tempfile::tempdir()?;
     let xdg = tempfile::tempdir()?;
-    let status = std::process::Command::new(std::env::current_exe()?)
+    // XRes and _NET_WM_PID must refer to the same PID namespace when
+    // Session authenticates the first frame of a real management client.
+    let status = crate::test_process::with_private_proc("dbus-run-session")
+        .args([
+            "--",
+            "xvfb-run",
+            "-a",
+            "-s",
+            "-screen 0 1280x720x24 -nolisten tcp +extension RANDR +extension GLX",
+        ])
+        .arg(std::env::current_exe()?)
         .args(["--ignored", "--exact", test, "--nocapture"])
         .env("HOME", home.path())
         .env("WD_PATCH_TEST_HOME", home.path())

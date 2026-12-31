@@ -56,6 +56,8 @@ mod startup;
 mod steam_list;
 mod switch_tasks;
 mod tasks;
+#[cfg(test)]
+mod test_process;
 mod update_guard;
 mod updater;
 mod warnings;

@@ -1109,6 +1109,9 @@ mod tests {
     #[ignore = "isolated Xvfb, network namespace and built Home"]
     fn storage_actor_game_menu_tabs_revoke_edits_and_hide_only_on_confirmation() -> Result<()> {
         ensure!(enabled("WD_ISOLATED"));
+        if !crate::test_process::isolated()? {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let (tx, _signals) = crossbeam_channel::unbounded();
         let (updates, _clients) = crossbeam_channel::unbounded();

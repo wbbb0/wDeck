@@ -20,16 +20,18 @@ for suite in tools/test-theme.py tools/test-handoff.py tests/updates/test_guard.
     tests/buttons/test_buttons.py tests/buttons/test_odin_controller.py tests/buttons/test_ally_controller.py \
     tests/notifications/test_notifications.py tests/session-launch/test_session_launch.py \
     platform/armada/power/test_lease.py platform/armada/power/test_profiles.py platform/armada/power/test_fan.py platform/armada/power/test_pocket_fan.py \
-    tests/session-launch/test_focus_guard.py crates/device/tests/platform_test.py; do
+    tests/session-launch/test_focus_guard.py; do
     python3 -I -B "$suite"
 done
+command -v dbus-run-session >/dev/null || { echo "required: dbus-run-session" >&2; exit 1; }
+dbus-run-session -- python3 -I -B crates/device/tests/platform_test.py
 if (( $# == 0 )); then
     exit 0
 fi
 cargo build --workspace --locked
 target=$(cargo metadata --format-version 1 --locked --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 bin="$target/debug"
-for tool in Xvfb xauth xdotool xvfb-run dbus-run-session unshare setxkbmap cc; do
+for tool in Xvfb xauth xdotool xvfb-run unshare setxkbmap cc; do
     command -v "$tool" >/dev/null || { echo "required: $tool" >&2; exit 1; }
 done
 ns=(unshare --net)

@@ -123,6 +123,7 @@ pub enum Work {
         plugged: bool,
     },
     SleepMain {
+        seat: PowerSeat,
         generation: Arc<AtomicU64>,
         expected: u64,
         plugged: bool,
@@ -175,7 +176,7 @@ pub enum Update {
     Proxy(u64, proxy::Reply),
     Legacy(u64, crate::legacy::Inventory),
     Nested(wdeck_performance::NestedCapabilities),
-    Local(LocalStatus),
+    Local(std::time::Instant, LocalStatus),
     Radio(RadioStatus),
     QuickToggle(u64, Result<QuickReadback, wdeck_device::DeviceError>),
     Audio(AudioStatus),
@@ -312,6 +313,7 @@ impl Workers {
                             && device.local_status().power.plugged == Some(plugged)
                             && current()
                             && claim.take()
+                            && current()
                         {
                             SleepReply::Requested(suspend(&runtime, false).unwrap_or(false))
                         } else {
@@ -382,12 +384,16 @@ impl Workers {
                     let _guard = backlight::main_transaction();
                     let reply = match action {
                         Work::SleepMain {
+                            seat,
                             generation,
                             expected,
                             plugged,
                         } => {
-                            let dark = if lease.panel_active(plugged)
+                            let dark = if seat.current()
+                                && lease.panel_active(plugged)
                                 && !crate::idle::developer_dark(&runtime)
+                                && seat.still_active()
+                                && !crate::STOP.load(Ordering::Acquire)
                                 && generation.load(Ordering::Acquire) == expected
                             {
                                 lease.dimmed() && lease.owns_override()

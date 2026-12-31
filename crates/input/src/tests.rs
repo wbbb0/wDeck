@@ -168,6 +168,39 @@ fn focus(engine: &mut Engine, target: Target, preset: Preset) {
 }
 
 #[test]
+fn coverage_reports_survive_the_main_gate_without_signalling_activity() {
+    let mut engine = Engine::default();
+    let now = Instant::now();
+    engine.configure(InputCommand::SetIdleTracking(true), now);
+    engine.configure(InputCommand::SetMainAwake(false), now);
+    engine.effects.clear();
+    for (reliable, direct, proxy) in [
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let coverage = ActivityCoverage {
+            observed_at: now,
+            reliable,
+            direct,
+            proxy,
+        };
+        engine.physical(
+            PhysicalEvent::LocalActivity {
+                active: false,
+                coverage,
+            },
+            now,
+        );
+        assert!(matches!(
+            engine.effects.as_slice(),
+            [Effect::Event(InputEvent::ActivityCoverage(received))] if *received == coverage
+        ));
+        engine.effects.clear();
+    }
+}
+
+#[test]
 fn main_wake_consumes_button_until_release_and_ignores_stick_drift() {
     let mut engine = Engine::default();
     let now = Instant::now();

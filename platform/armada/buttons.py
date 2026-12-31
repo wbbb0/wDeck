@@ -357,7 +357,14 @@ class Bridge:
             selector.register(parent_fd, selectors.EVENT_READ, "parent")
             try:
                 self.scan(selector)
-                self.loop(selector, input_fd)
+                if self.handoff_sources:
+                    self.buttons.emit(b"power-ready\n")
+                try:
+                    self.loop(selector, input_fd)
+                finally:
+                    # Lease recovery may wait for the vendor service.
+                    if self.handoff_sources:
+                        self.buttons.emit(b"power-lost\n")
             finally:
                 for source in list(self.streams):
                     self.close_stream(selector, source)

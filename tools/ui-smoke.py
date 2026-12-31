@@ -271,6 +271,56 @@ def exercise_frame_gate(app, tmp):
             write(link, {"Navigate": "x"})
             assert read(link)["command"] == {"Open": "Power"}
 
+        # Keep the same window, generation and item through the wake reply.
+        # An X11 click commits at release, after Session has reopened input.
+        page = quick_page(22, 42, 40, 0, "settings", "")["Page"]
+        page.update(title="设置", style="List")
+        page["fields"] = [dict(page["fields"][2], key=f"f{i}", label=f"设置 {i+1}", icon="")
+                          for i in range(30)]
+        send(link, {"Page": page})
+        time.sleep(.4)
+        width, height = ImageGrab.grab().size
+        xd("mousemove", "--window", window, 8, 8, "sleep", .08)
+        for ticket, already_held in [(12, False), (13, True)]:
+            if already_held:
+                xd("mousedown", 1, "sleep", .08)
+            send(link, {"MainInput": dict(ticket=ticket, blocked=True)})
+            assert read(link)["command"] == {"MainInputClosed": dict(ticket=ticket)}
+            send(link, {"MainInput": dict(ticket=ticket-1, blocked=False)})
+            send(link, {"Navigate": "a"})
+            if not already_held:
+                xd("mousemove", "--window", window, int(width*.33), int(height*.52),
+                   "mousedown", 1, "sleep", .08)
+            send(link, {"MainInput": dict(ticket=ticket, blocked=False)})
+            send(link, {"Ping": ticket})
+            assert read(link)["command"] == {"Pong": ticket}
+            xd("mouseup", 1, "sleep", .08)
+            send(link, {"Ping": ticket+1})
+            assert read(link)["command"] == {"Pong": ticket+1}, "wake press activated a field"
+            xd("click", 1)
+            expect_page_field(link, 22, "f3", generation=3)
+
+        # A held key continues to generate real X repeat events after wake.
+        for ticket, held in [(14, "Down"), (15, "BackSpace")]:
+            fields = list(page["fields"])
+            if held == "BackSpace":
+                fields[0] = dict(fields[0], control={"Text": dict(secret=False, limit=64)},
+                                 value="abcdefghijklmnopqrst")
+            send(link, {"Page": dict(page, id=f"wake-{held}", revision=ticket+10,
+                                     cursor="f0", fields=fields)})
+            time.sleep(.25)
+            if held == "BackSpace":
+                xd("key", "Return", "sleep", .18, "key", "End")
+            send(link, {"MainInput": dict(ticket=ticket, blocked=True)})
+            assert read(link)["command"] == {"MainInputClosed": dict(ticket=ticket)}
+            xd("keydown", held, "sleep", .1)
+            send(link, {"MainInput": dict(ticket=ticket, blocked=False)})
+            xd("sleep", .96, "keyup", held, "key", held, "key", "Return")
+            if held == "Down":
+                expect_page_field(link, ticket+10, "f1")
+            else:
+                expect_page_field(link, ticket+10, "f0", "abcdefghijklmnopqrs")
+
 
 def exercise_home_composition(app, tmp):
     with client(app, "home", tmp) as (link, _):

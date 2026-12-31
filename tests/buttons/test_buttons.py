@@ -453,7 +453,16 @@ class BridgeTest(unittest.TestCase):
         self.start((POWER, LID), power_handoff=True)
         for _ in range(2):
             self.devices.opens.get(timeout=2)
+        self.assertEqual(self.actions.get(timeout=2), b"power-ready\n")
         self.devices.remove(LID)
+        self.assertIsInstance(self.errors.get(timeout=2), buttons.HandoffLost)
+        self.assert_stopped()
+        self.assertEqual(self.actions.get_nowait(), b"power-lost\n")
+        self.assertTrue(self.actions.empty())
+
+    def test_missing_required_source_never_grants_a_power_wake_path(self):
+        self.devices.insert(POWER, "event1")
+        self.start((POWER, LID), power_handoff=True)
         self.assertIsInstance(self.errors.get(timeout=2), buttons.HandoffLost)
         self.assert_stopped()
         self.assertTrue(self.actions.empty())
@@ -462,6 +471,7 @@ class BridgeTest(unittest.TestCase):
         write = self.devices.insert(POWER, "event1", initial=True)
         self.start((POWER,), power_handoff=True, power_sources=(POWER,))
         self.assertIs(self.devices.opens.get(timeout=2), POWER)
+        self.assertEqual(self.actions.get(timeout=2), b"power-ready\n")
         pressed = buttons.boottime()
         os.write(write, record(POWER, 0, pressed) + record(POWER, 1, pressed) + record(POWER, 0, pressed))
         self.assertEqual(self.actions.get(timeout=2), power_down(pressed))
@@ -477,6 +487,7 @@ class BridgeTest(unittest.TestCase):
         self.devices.remove(POWER)
         self.assertIsInstance(self.errors.get(timeout=2), buttons.HandoffLost)
         self.assert_stopped()
+        self.assertEqual(self.actions.get_nowait(), b"power-lost\n")
         self.assertTrue(self.actions.empty())
 
 

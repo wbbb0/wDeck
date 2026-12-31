@@ -162,6 +162,9 @@ pub struct Frame {
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Command {
     Share(crate::ShareCommand),
+    MainInputClosed {
+        ticket: u64,
+    },
     FramePrepared(FrameTarget),
     FrameReady(Frame),
     FrameFailed {
@@ -456,6 +459,12 @@ pub enum Event {
     },
     Preview(crate::PreviewState),
     Hud(Option<Box<crate::HudView>>),
+    /// The matching close must be applied on the window event loop before
+    /// blanking. This does not transfer focus or suspend frame presentation.
+    MainInput {
+        ticket: u64,
+        blocked: bool,
+    },
     PrepareFrame(FrameTarget),
     PresentFrame(Frame),
     CommitFrame(Frame),

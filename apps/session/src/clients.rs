@@ -38,6 +38,7 @@ struct Client {
     process: ProcessIdentity,
     exit_sent: Arc<AtomicBool>,
     seq: u64,
+    main_closed: u64,
     content: std::cell::Cell<u64>,
     failed: Arc<AtomicBool>,
     window: u32,
@@ -80,6 +81,7 @@ pub struct Clients {
     pub(super) artwork: Option<std::path::PathBuf>,
     pub resources: crate::resources::Policy,
     next: u64,
+    main_gate: Option<u64>,
     active: HashMap<Role, Client>,
     starts: HashMap<Role, VecDeque<(u64, Instant)>>,
     retiring: HashMap<(Role, u64), Retiring>,
@@ -96,6 +98,7 @@ impl Clients {
             artwork: None,
             resources: Default::default(),
             next: 0,
+            main_gate: None,
             active: HashMap::new(),
             starts: HashMap::new(),
             retiring: HashMap::new(),
@@ -256,6 +259,7 @@ impl Clients {
                 tx,
                 socket,
                 seq: 0,
+                main_closed: 0,
                 content: Default::default(),
                 failed,
                 spawned: Instant::now(),
@@ -271,7 +275,59 @@ impl Clients {
                 status: status.clone(),
             },
         );
+        // A replacement or a new passive layer inherits the gate before it
+        // can receive activation, a keyboard, or a clickable notification.
+        if let Some(ticket) = self.main_gate.filter(|_| role != Role::Bottom) {
+            self.emit(
+                role,
+                Event::MainInput {
+                    ticket,
+                    blocked: true,
+                },
+            );
+        }
         Ok(())
+    }
+    pub(super) fn set_main_input_blocked(&mut self, blocked: bool) {
+        if self.main_gate.is_some() == blocked {
+            return;
+        }
+        let ticket = if blocked {
+            self.next += 1;
+            self.main_gate = Some(self.next);
+            self.next
+        } else {
+            self.main_gate.take().unwrap()
+        };
+        for &role in self.active.keys() {
+            if role != Role::Bottom {
+                self.emit(role, Event::MainInput { ticket, blocked });
+            }
+        }
+    }
+    pub(super) fn main_input_closed(&mut self, role: Role, epoch: u64, ticket: u64) -> bool {
+        if role == Role::Bottom || self.main_gate != Some(ticket) {
+            return false;
+        }
+        let Some(c) = self.active.get_mut(&role) else {
+            return false;
+        };
+        if c.epoch != epoch || c.main_closed == ticket || c.failed.load(Ordering::Acquire) {
+            return false;
+        }
+        c.main_closed = ticket;
+        true
+    }
+    pub(super) fn main_input_ready(&self) -> bool {
+        self.main_gate.is_some_and(|ticket| {
+            self.active.iter().all(|(&role, c)| {
+                role == Role::Bottom || c.main_closed == ticket && !c.failed.load(Ordering::Acquire)
+            })
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn main_input_ticket(&self) -> Option<u64> {
+        self.main_gate
     }
     pub fn alive(&self, role: Role) -> bool {
         self.active.contains_key(&role)

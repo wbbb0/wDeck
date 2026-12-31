@@ -1056,9 +1056,9 @@ impl Core {
                     && self.focus.current.as_ref().and_then(Scene::active_host)
                         != Some(Role::Switcher)),
         );
-        if self.focus.current.as_ref().map(Scene::owner).as_ref() != Some(&scene.owner()) {
-            self.idle_activity()?;
-        }
+        // Retire pending idle work before focus verification. A recovery or
+        // host change alone does not mean the user asked to light the panel.
+        self.control.idle.reset();
         let cold_switcher = self.waiting.as_ref().is_some_and(|w| w.0 == Role::Switcher)
             && scene.owner().role == Some(Role::Switcher);
         let previous = self.focus.epoch;
@@ -1621,12 +1621,15 @@ impl Core {
     }
 
     pub(super) fn input(&mut self, ev: InputEvent) -> Result<()> {
+        if let InputEvent::MainGate { awake } = ev {
+            return self.idle_gate(awake);
+        }
         if let InputEvent::SeatActivity(activity) = ev {
             return self.seat_activity(activity);
         }
         let seat_active = self.monitor.seat.accepts_input();
         if seat_active {
-            self.idle_input(&ev)?;
+            self.idle_input(&ev);
         }
         if let InputEvent::SidebarGesture { press, fn_held } = ev {
             return self.sidebar_gesture(press, fn_held);

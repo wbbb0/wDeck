@@ -71,43 +71,144 @@ fn record_frame(c: &mut Context) {
     });
 }
 
+#[derive(Default, Clone, Copy, PartialEq)]
+enum TouchDrain {
+    #[default]
+    Idle,
+    Pending,
+    Cancelling,
+}
+
 #[derive(Default)]
 pub(super) struct Contacts {
     list: std::cell::Cell<Option<u64>>,
     keyboard: std::cell::Cell<Option<u64>>,
-    require_start: std::cell::Cell<bool>,
-    interrupted: std::cell::Cell<Option<u64>>,
+    pointer: std::cell::Cell<Option<Touch>>,
+    drain: std::cell::Cell<TouchDrain>,
+    mouse: std::cell::Cell<u8>,
+    keys: std::cell::RefCell<
+        std::collections::HashSet<i_slint_backend_winit::winit::keyboard::PhysicalKey>,
+    >,
 }
 
 impl Contacts {
     // A same-window handoff need not generate Focused(false). Never feed
     // Slint a release when its press belonged to the previous binding.
     pub(super) fn revoke(&self) {
-        if let Some(id) = self.list.take().or(self.keyboard.take()) {
-            self.interrupted.set(Some(id));
-        }
-        self.require_start.set(true);
+        self.list.set(None);
+        self.keyboard.set(None);
+        self.pointer.set(None);
+        self.mouse.set(0);
+        self.keys.borrow_mut().clear();
     }
 
+    pub(super) fn interrupt(&self, w: &Deck) {
+        let touch = self.pointer.take();
+        let pressed = self.mouse.get() != 0;
+        self.revoke();
+        if pressed || touch.is_some() {
+            w.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerExited);
+        }
+        // PointerExited clears the grab, but Winit and Slint both keep the
+        // admitted finger until they receive its terminal native event.
+        let Some(mut touch) = touch else { return };
+        self.drain.set(TouchDrain::Pending);
+        touch.phase = TouchPhase::Cancelled;
+        touch.location = (-1., -1.).into();
+        let result = i_slint_backend_winit::invoke_from_active_event_loop(move |el| {
+            let Some((w, contacts)) = RT.with(|slot| {
+                let rt = slot.borrow();
+                let c = &rt.as_ref()?.c;
+                Some((c.w.clone_strong(), c.contacts.clone()))
+            }) else {
+                return;
+            };
+            contacts.drain.set(TouchDrain::Cancelling);
+            let result = w
+                .window()
+                .dispatch_winit_window_event(el, &WindowEvent::Touch(touch));
+            contacts.drain.set(TouchDrain::Idle);
+            if result.is_err() {
+                let _ = slint::quit_event_loop();
+            }
+        });
+        if result.is_err() {
+            let _ = slint::quit_event_loop();
+        }
+    }
+
+    #[cfg(test)]
     fn allow(&self, id: u64, phase: TouchPhase, blocked: bool) -> bool {
+        self.allow_touch(
+            Touch {
+                id,
+                phase,
+                device_id: i_slint_backend_winit::winit::event::DeviceId::dummy(),
+                location: (0., 0.).into(),
+                force: None,
+            },
+            blocked,
+        )
+    }
+
+    fn allow_touch(&self, touch: Touch, blocked: bool) -> bool {
+        let Touch { id, phase, .. } = touch;
         if blocked {
-            self.revoke();
+            return false;
         }
-        if self.interrupted.get() == Some(id) {
-            if phase != TouchPhase::Moved {
-                self.interrupted.set(None);
-            }
-            if phase != TouchPhase::Started {
-                return false;
-            }
-        }
-        if blocked || self.list.get().is_some_and(|owner| owner != id) {
+        // Slint emulates one pointer. Only a contact admitted on this side
+        // of the gate may finish it, even after a fresh finger has arrived.
+        let owner = self
+            .pointer
+            .get()
+            .map(|t| t.id)
+            .or(self.list.get())
+            .or(self.keyboard.get());
+        if owner.is_some_and(|owner| owner != id)
+            || self
+                .pointer
+                .get()
+                .is_some_and(|t| t.device_id != touch.device_id)
+        {
             return false;
         }
         if phase == TouchPhase::Started {
-            self.require_start.set(false);
+            self.pointer.set(Some(touch));
+            return true;
         }
-        !self.require_start.get()
+        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.pointer.set(None);
+        }
+        owner == Some(id)
+    }
+
+    fn allow_key(&self, key: &KeyEvent, synthetic: bool) -> bool {
+        let mut held = self.keys.borrow_mut();
+        match key.state {
+            ElementState::Pressed if key.repeat || synthetic => held.contains(&key.physical_key),
+            ElementState::Pressed => held.insert(key.physical_key),
+            ElementState::Released => held.remove(&key.physical_key),
+        }
+    }
+
+    fn allow_mouse(&self, button: MouseButton, state: ElementState) -> bool {
+        let mask = match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 2,
+            MouseButton::Middle => 4,
+            MouseButton::Back => 8,
+            MouseButton::Forward => 16,
+            MouseButton::Other(_) => 32,
+        };
+        let buttons = self.mouse.get();
+        if state == ElementState::Pressed {
+            self.mouse.set(buttons | mask);
+            true
+        } else {
+            self.mouse.set(buttons & !mask);
+            buttons & mask != 0
+        }
     }
 
     fn list_touch(&self, w: &Deck, id: u64, phase: TouchPhase) {
@@ -297,7 +398,10 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     let on_window_event = move |event: &WindowEvent| {
         let blocked = super::frame::blocked(event);
         if let WindowEvent::Touch(touch) = event {
-            if !native.allow(touch.id, touch.phase, blocked) {
+            if native.drain.get() == TouchDrain::Cancelling {
+                return EventResult::Propagate;
+            }
+            if native.drain.get() == TouchDrain::Pending || !native.allow_touch(*touch, blocked) {
                 return EventResult::PreventDefault;
             }
             if matches!(touch.phase, TouchPhase::Started | TouchPhase::Cancelled) {
@@ -341,6 +445,19 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
             }
         } else if blocked {
             return EventResult::PreventDefault;
+        } else if let WindowEvent::KeyboardInput {
+            event,
+            is_synthetic,
+            ..
+        } = event
+        {
+            if !native.allow_key(event, *is_synthetic) {
+                return EventResult::PreventDefault;
+            }
+        } else if let WindowEvent::MouseInput { button, state, .. } = event {
+            if native.drain.get() != TouchDrain::Idle || !native.allow_mouse(*button, *state) {
+                return EventResult::PreventDefault;
+            }
         }
         match event {
             // Slint's X11 TextInput uses the primary selection on middle click.
@@ -354,8 +471,8 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
                 return EventResult::PreventDefault;
             }
             WindowEvent::Focused(false) => {
-                native.revoke();
                 if let Some(w) = weak.upgrade() {
+                    native.interrupt(&w);
                     w.invoke_cancel_popups();
                 }
                 dispatch(Action::WindowBlur);
@@ -847,6 +964,26 @@ mod tests {
         }
         assert!(contacts.allow(7, TouchPhase::Moved, false));
         assert!(contacts.allow(7, TouchPhase::Cancelled, false));
+    }
+
+    #[test]
+    fn wake_contacts_cannot_release_a_later_press() {
+        let contacts = Contacts::default();
+        assert!(contacts.allow(1, TouchPhase::Started, false));
+        assert!(contacts.allow_mouse(MouseButton::Left, ElementState::Pressed));
+        contacts.revoke();
+        assert!(!contacts.allow(2, TouchPhase::Started, true));
+        assert!(!contacts.allow(3, TouchPhase::Started, true));
+        assert!(contacts.allow(4, TouchPhase::Started, false));
+        for id in 1..=3 {
+            assert!(!contacts.allow(id, TouchPhase::Ended, false));
+        }
+        assert!(contacts.allow(4, TouchPhase::Ended, false));
+        assert!(contacts.allow_mouse(MouseButton::Right, ElementState::Pressed));
+        assert!(!contacts.allow_mouse(MouseButton::Left, ElementState::Released));
+        assert!(contacts.allow_mouse(MouseButton::Right, ElementState::Released));
+        assert!(contacts.allow_mouse(MouseButton::Left, ElementState::Pressed));
+        assert!(contacts.allow_mouse(MouseButton::Left, ElementState::Released));
     }
 
     #[test]

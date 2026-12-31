@@ -144,6 +144,14 @@ impl Core {
         // These replies carry no user action. The private channel, serial,
         // navigation and window must all match even before the first heartbeat.
         match msg.command {
+            Command::MainInputClosed { ticket } => {
+                // The gate covers inactive windows too. The private client
+                // epoch and ticket, not its last focused page, own this reply.
+                if self.ui.main_input_closed(r, epoch, ticket) {
+                    self.idle_hosts_closed()?;
+                }
+                return Ok(());
+            }
             Command::FramePrepared(target) => return self.frame_prepared(r, epoch, target),
             Command::FrameReady(frame) => return self.frame_ready(r, epoch, msg.generation, frame),
             Command::FrameFailed { target, content } => {
@@ -295,12 +303,25 @@ impl Core {
                 return Ok(());
             }
         }
-        if let Command::OpenBanner(ticket) = msg.command {
-            return self.tap_banner(r, epoch, generation, ticket);
-        }
         if let Command::NoticePresented { revision, key } = msg.command {
             self.notice_presented(r, generation, revision, key);
             return Ok(());
+        }
+        if let Command::TransitionDone(token) = msg.command {
+            if let Some(receiver) = self.focus.page_receiver(generation, r) {
+                if self.monitor.motion.accepts(generation, receiver, token) {
+                    self.motion_painted()?;
+                }
+            }
+            return Ok(());
+        }
+        // Main panel input includes passive banner regions and the on-screen
+        // keyboard. Bottom and non-interactive receipts have their own paths.
+        if self.control.idle.input_blocked() {
+            return Ok(());
+        }
+        if let Command::OpenBanner(ticket) = msg.command {
+            return self.tap_banner(r, epoch, generation, ticket);
         }
         if matches!(
             msg.command,
@@ -314,21 +335,10 @@ impl Core {
         let Some(r) = self.focus.page_receiver(generation, r) else {
             return Ok(());
         };
-        if let Command::TransitionDone(token) = msg.command {
-            if self.monitor.motion.accepts(generation, r, token) {
-                self.motion_painted()?;
-            }
-            return Ok(());
-        }
         if self.monitor.motion.closing(generation) {
             if matches!(msg.command, Command::Back | Command::Home) {
                 self.reverse_exit(r)?;
             }
-            return Ok(());
-        }
-        // Commands already queued by the first wake gesture must not activate
-        // a control behind the dark main screen. Keep Bottom's own gate intact.
-        if self.control.idle.input_blocked() {
             return Ok(());
         }
         // Home can have queued another action before it received the launch
@@ -771,11 +781,10 @@ impl Core {
                 self.cards();
                 self.refresh_activity()?;
             }
-            Update::Local(status) => {
-                if self.monitor.entered_low_battery(&status.power) {
-                    self.local_banner("电量较低", "请接入电源或保存游戏");
-                }
-                self.control.snapshot.merge_local(status);
+            Update::Local(at, status) => {
+                self.idle_power(at, status.power);
+                self.control.snapshot.main_backlight = status.main_backlight;
+                self.control.snapshot.bottom_backlight = status.bottom_backlight;
                 self.status();
                 self.update_device_controls()?;
             }
@@ -803,7 +812,7 @@ impl Core {
             Update::IdleSleepChecked(seat, expected, allowed) => {
                 self.idle_sleep_checked(expected, allowed, seat.current());
             }
-            Update::AutoSleepRequested(seat, ok) => self.idle_sleep_report(ok, seat.current())?,
+            Update::AutoSleepRequested(seat, ok) => self.idle_sleep_report(ok, seat.current()),
             Update::Brightness(reply) => {
                 if self.control.record_brightness(reply.ticket, reply.light) {
                     if let Some(error) = reply.error {
@@ -867,7 +876,7 @@ impl Core {
                 // in-flight request but never navigate a different page/seat.
                 self.control.idle.finish_explicit_sleep(ok);
                 if seat.current() {
-                    self.idle_activity()?;
+                    self.control.idle.reset();
                     if !ok {
                         self.inform("系统未接受休眠请求");
                     } else if let Some(dialog) = menu {

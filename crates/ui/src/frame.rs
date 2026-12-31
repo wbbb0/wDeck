@@ -40,6 +40,7 @@ struct WatchState {
 
 #[derive(Default)]
 pub(super) struct Gate {
+    main: Option<u64>,
     target: Option<FrameTarget>,
     ready: Option<Frame>,
     content: u64,
@@ -175,23 +176,39 @@ pub(super) fn blocked(event: &WindowEvent) -> bool {
             return false;
         };
         let gate = &rt.c.frame;
-        gate.pending()
+        (gate.pending() || gate.main.is_some())
             && match event {
                 // Keep software renderer damage until the fenced draw. The
                 // backend otherwise consumes it on an earlier partial redraw.
-                WindowEvent::RedrawRequested => !gate.draw && gate.ready.is_none(),
+                WindowEvent::RedrawRequested => {
+                    gate.pending() && !gate.draw && gate.ready.is_none()
+                }
+                // Winit uses its last cursor position for the next button
+                // event. The panel gate cancels the grab, so passive moves
+                // can keep that position fresh without committing a press.
+                WindowEvent::CursorMoved { .. } => gate.pending(),
                 WindowEvent::KeyboardInput { .. }
                 | WindowEvent::MouseInput { .. }
                 | WindowEvent::MouseWheel { .. }
                 | WindowEvent::Touch(_)
-                | WindowEvent::Ime(_)
-                | WindowEvent::CursorMoved { .. } => true,
+                | WindowEvent::Ime(_) => true,
                 _ => false,
             }
     })
 }
 
 impl Context {
+    fn release_input(&mut self) {
+        window::cancel_slider(&self.w);
+        self.cancel_order();
+        self.cancel_tune();
+        self.keyboard.cancel_touch();
+        self.w
+            .global::<ScrollInput>()
+            .set_stopped_surface(Default::default());
+        self.contacts.interrupt(&self.w);
+    }
+
     fn preview_open(&self) -> bool {
         self.public_surface()
             && !self.remote_suspended()
@@ -395,6 +412,24 @@ impl Context {
     pub(super) fn frame_event(&mut self, event: &Event, app: &mut dyn Application) -> bool {
         self.frame.content = event.frame_content(self.frame.content);
         match event {
+            Event::MainInput { ticket, blocked } => {
+                if self.role != Role::Bottom && *ticket != 0 {
+                    if *blocked {
+                        self.frame.main = Some(*ticket);
+                        self.release_input();
+                        self.w.invoke_cancel_popups();
+                        self.cancel_picker_press();
+                        self.contact = None;
+                        if let Some((surface, _)) = self.fling.take() {
+                            self.scroll_timer.stop();
+                            app.finish_scroll(surface);
+                        }
+                        self.link.send(Command::MainInputClosed { ticket: *ticket });
+                    } else if self.frame.main == Some(*ticket) {
+                        self.frame.main = None;
+                    }
+                }
+            }
             Event::WatchPreview { target, client } => {
                 if self.active
                     && !self.frame.pending()
@@ -430,14 +465,7 @@ impl Context {
                     });
                     return true;
                 }
-                self.contacts.revoke();
-                window::cancel_slider(&self.w);
-                self.cancel_order();
-                self.cancel_tune();
-                self.keyboard.cancel_touch();
-                self.w
-                    .global::<ScrollInput>()
-                    .set_stopped_surface(Default::default());
+                self.release_input();
                 if self.frame.pending() {
                     // A new preparation supersedes an uncommitted navigation.
                     self.active = false;
@@ -533,6 +561,12 @@ impl Context {
                 }
             }
             Event::Navigate(_) if self.frame.pending() => {}
+            Event::Navigate(_)
+            | Event::KeyboardPad { .. }
+            | Event::EditorContact { .. }
+            | Event::EditorKey { .. }
+            | Event::ToggleKeyboard
+                if self.frame.main.is_some() => {}
             _ => return false,
         }
         true

@@ -387,6 +387,31 @@ impl Context {
         sample();
     }
 
+    // Reversals retain their serial. A request interrupting a cancellation
+    // may carry the same live task into a new transition of this activation.
+    fn resume_task_grid(&self, serial: i32, mode: MotionPhase) {
+        if !matches!(mode, MotionPhase::Enter | MotionPhase::ExpandTask) {
+            return;
+        }
+        let mut sample = self.w.get_painted_task();
+        if sample.valid
+            && sample.moving
+            && sample.serial == serial
+            && sample.task == self.w.get_anchor_card().id
+            && (serial == self.w.get_task_serial()
+                || (sample.index >= 0 && self.w.get_origin_index() >= 0))
+        {
+            // The animation clock can be ahead of the last actual draw.
+            sample.serial = self.w.get_task_serial();
+            sample.phase = if mode == MotionPhase::Enter {
+                self.w.get_enter_progress()
+            } else {
+                1. - self.w.get_slide_progress()
+            };
+            self.w.set_task_start(sample);
+        }
+    }
+
     pub fn start_scroll(&mut self, surface: Surface, speed: f32) -> bool {
         if !self.active || self.theme.reduced {
             return false;
@@ -1619,6 +1644,7 @@ impl Runtime {
                             _ => false,
                         })
                     {
+                        c.resume_task_grid(c.w.get_task_serial(), c.w.get_motion_mode());
                         c.exit_token = (token != 0).then_some(token);
                         c.layer_state(true, token != 0, 0);
                         c.w.set_motion_entered(token == 0);
@@ -1635,6 +1661,7 @@ impl Runtime {
                                 | MotionPhase::RevealHome
                         )
                     {
+                        c.resume_task_grid(c.w.get_task_serial(), c.w.get_motion_mode());
                         c.exit_token = None;
                         c.w.set_motion_reversing(true);
                         c.layer_state(true, false, i32::from(direction));
@@ -1693,10 +1720,14 @@ impl Runtime {
                         c.waiting_art.clear();
                     }
                     if c.role == Role::Switcher && !c.sidebar() {
+                        let serial = c.w.get_task_serial();
+                        c.w.set_task_serial(serial.wrapping_add(1));
+                        c.invalidate_dialog_press();
                         c.w.set_hold_home(visual.as_ref().is_some_and(|v| v.source == "home"));
                         c.w.set_switcher_ready(true);
                         self.app.handle(c, event);
                         self.render();
+                        self.c.resume_task_grid(serial, mode);
                     }
                     let c = &mut self.c;
                     c.w.set_motion_mode(mode);
@@ -1829,6 +1860,10 @@ impl Runtime {
                     if c.edit.is_some() {
                         c.words.clear(&c.w);
                         c.keyboard.render(&c.w);
+                    }
+                    if c.role == Role::Switcher {
+                        c.w.set_task_serial(c.w.get_task_serial().wrapping_add(1));
+                        c.w.set_task_start(Default::default());
                     }
                     c.input_epoch = c.input_epoch.saturating_add(1);
                     c.invalidate_dialog_press();

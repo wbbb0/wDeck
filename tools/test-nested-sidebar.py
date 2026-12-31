@@ -248,6 +248,101 @@ def exercise(link, window, output):
     expect(link, {"Switch": {"id": cards[7]["id"]}}, 6)
 
 
+def exercise_grid_motion(link):
+    motion = smoke["switcher_motion"]
+    cards = [dict(card(i), close=None) for i in range(6)]
+    anchor = cards[0]["id"]
+
+    def fence(serial):
+        send(link, {"Ping": serial})
+        expect(link, {"Pong": serial})
+
+    with smoke["motion_scanline"]() as red:
+        width = len(red(.11))
+        send(link, {"Tasks": cards})
+        motion(link, 1, "hold_task", anchor, token=81)
+        expect(link, {"TransitionDone": 81})
+        motion(link, 1, "enter", anchor, anchor)
+        time.sleep(.055)
+        # Neither the moving substitute nor its hidden tile accepts a tap.
+        xd("mousemove", width // 9, width // 12, "mousedown", 1, "mouseup", 1)
+        fence(82)
+        send(link, {"Tasks": [cards[1], cards[2], cards[0], *cards[3:]]})
+        # The solid background above the title must arrive in the new
+        # column before the static grid replaces the moving substitute.
+        edge = width * 2 // 3
+        end = time.monotonic() + .36
+        spans = []
+        while time.monotonic() < end:
+            spans.append(red(.11)[edge:].count(37))
+            time.sleep(.006)
+        assert spans[-1] > width / 4, spans
+        assert len({w for w in spans if 0 < w < spans[-1] - 2}) >= 2, spans
+
+    # A press spanning a reorder must not activate either occupant.
+    xd("mousedown", 1)
+    send(link, {"Tasks": cards})
+    fence(83)
+    xd("mouseup", 1)
+    fence(84)
+    time.sleep(.12)
+    xd("click", 1)
+    expect(link, {"Switch": dict(id=anchor)})
+
+    # Warm entries. Leave enough rows to scroll the source completely away.
+    activate = smoke["activate_client"]
+    cards.extend(dict(card(i), close=None) for i in range(6, 12))
+    for generation, fraction in enumerate((.25, .5, .75), 2):
+        activate(link, "switcher", generation - 1, active=False, visible=False)
+        activate(link, "switcher", generation)
+        send(link, {"Tasks": cards})
+        token = 100 + generation
+        motion(link, generation, "hold_task", anchor, token=token)
+        expect(link, {"TransitionDone": token})
+        motion(link, generation, "enter", anchor, anchor)
+        time.sleep(.25 * fraction)
+        if generation == 2:
+            send(link, {"Tasks": [cards[1], cards[0], *cards[2:]]})
+        else:
+            for _ in range(3):
+                send(link, {"Navigate": "down"})
+            send(link, {"Navigate": "a"})
+            expect(link, {"Switch": dict(id=cards[9]["id"])})
+            if generation == 4:
+                send(link, {"Tasks": cards[1:]})
+        send(link, {"Navigate": "b"})
+        expect(link, "Back")
+        if generation < 4:
+            motion(link, generation, "expand_task", anchor, anchor, anchor, token + 10)
+            expect(link, {"TransitionDone": token + 10})
+        else:
+            # With the old source removed, the actual grid remains interactive.
+            time.sleep(.27)
+            send(link, {"Navigate": "a"})
+            expect(link, {"Switch": dict(id=cards[9]["id"])})
+
+    # A single moving tile must not expose the static selection's upper edge.
+    activate(link, "switcher", 4, active=False, visible=False)
+    activate(link, "switcher", 5)
+    send(link, {"Tasks": cards[:1]})
+    motion(link, 5, "hold_task", anchor, token=115)
+    expect(link, {"TransitionDone": 115})
+    with smoke["motion_scanline"]() as red:
+        motion(link, 5, "enter", anchor, anchor)
+        end = time.monotonic() + .36
+        edges = []
+        while time.monotonic() < end:
+            # Read the edge first so a final settled frame between these
+            # two reads never attributes its ring to a wider moving tile.
+            edge = red(.006)[width // 6]
+            span = red(.11).count(37)
+            if span > width * .34:
+                edges.append(edge)
+            time.sleep(.006)
+        assert edges and max(edges) <= 45, edges
+        assert edge > 100, edge
+
+
 def exercise_invalid_close(link):
     # The old confirmation is still visible when the task list changes.
     # Keyboard repeat and pointer release also belong to its original press.
@@ -352,6 +447,9 @@ def main():
     if options.screenshots is not None:
         options.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="wdeck-nested-sidebar-") as work:
+        with client(options.switcher.resolve(), "switcher", Path(work), standby=True) as (link, _):
+            link.settimeout(4)
+            exercise_grid_motion(link)
         with client(options.switcher.resolve(), "switcher", Path(work)) as (link, window):
             link.settimeout(4)
             exercise_windows(link, options.screenshots)
@@ -359,7 +457,7 @@ def main():
         with client(options.switcher.resolve(), "switcher", Path(work)) as (link, window):
             link.settimeout(4)
             exercise(link, window, options.screenshots)
-    print("Window selection, task close and pause, nested sidebar input, card selection, old text rejection, and same-window transitions passed")
+    print("Grid retargeting, window selection, task close and pause, nested sidebar input, card selection, old text rejection, and same-window transitions passed")
 
 
 if __name__ == "__main__":

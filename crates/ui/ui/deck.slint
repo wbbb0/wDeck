@@ -32,7 +32,8 @@ import {DeviceMapView, MapData, MapFace} from "device-map.slint";
 import {MapKey} from "device-keys.slint";
 export {MapData, MapKey, MapFace}
 export {LaunchVisual}
-import {TaskGrid} from "layers.slint";
+import {TaskGrid,TaskLayout,TaskFrame} from "task-grid.slint";
+export {TaskFrame}
 import {HudPanel, HudData, HudReading, HudArea, HudRect} from "hud.slint";
 export {HudData, HudReading, HudArea, HudRect}
 export {Palette, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect}
@@ -54,7 +55,9 @@ export component Deck inherits Window {
     private property <bool> show-focus: active || (scene-visible && !sidebar-view);
     in property <bool> closing;
     in property <int> origin-index;
-    in property <float> origin-scroll;
+    in property <int> task-serial;
+    in property <TaskFrame> painted-task;
+    in property <TaskFrame> task-start;
     in property <int> direction;
     in property <Line> origin-card;
     in property <Line> anchor-card;
@@ -411,7 +414,6 @@ export component Deck inherits Window {
     property <bool> sheet-mode:wide-editor || (role!="shell" && role!="bottom" && role!="switcher");
     property <length> head:sheet-mode ? 60*Palette.u : 0px;
     private property <length> switcher-footer:54*Palette.u;
-    out property <float> switcher-height:(self.height - switcher-footer)/Palette.u;
     property <length> foot:(sidebar-view && !wide-editor) || role=="bottom" ? 0px : 54*Palette.u;
     property <length> content:self.height - head - foot;
     out property <float> view-w:self.width/Palette.u;
@@ -524,13 +526,33 @@ export component Deck inherits Window {
         displacement:root.displacement;dragging:root.dragging;
     }
     private property <bool> task-grid: switcher-visible && !resume-from-home && motion-mode!=MotionPhase.hold-task;
+    private property <length> task-shift:root.motion-mode==MotionPhase.enter && root.anchor-card.id==""
+        ? (1 - root.enter-progress)*TaskGrid.entry-shift : 0px;
+    private property <TaskLayout> grid-layout:TaskGrid.layout(root.width,root.height,
+        root.switcher-footer,root.switcher-data.scroll,root.task-shift,root.dialog-context);
+    out property <float> switcher-row-height:root.grid-layout.line/Palette.u;
+    out property <float> task-phase:root.motion-mode==MotionPhase.enter ? root.enter-progress : 1-root.slide-progress;
+    out property <TaskFrame> task-view: {
+        let entering = root.motion-mode==MotionPhase.enter;
+        let moving = ((entering && root.entry-unsettled)
+            || (root.motion-mode==MotionPhase.expand-task && root.motion-busy)) && root.anchor-card.id!="";
+        let to-grid = entering ? root.motion-entered : root.motion-reversing;
+        {valid:root.task-grid && !root.nested-sidebar
+            && (!entering || root.anchor-card.id!="" || TaskGrid.home-opacity(root.enter-progress)>0),
+            serial:root.task-serial,
+            task:root.anchor-card.id,index:root.origin-index,grid:root.grid-layout,
+            moving:moving,phase:root.task-phase,
+            pose:TaskGrid.pose(root.grid-layout,root.origin-index,root.task-phase,to-grid,
+                root.task-serial,root.anchor-card.id,root.task-start)}
+    };
+    private property <bool> entry-unsettled:root.enter-progress<1 || !root.motion-entered;
     if task-grid : Switcher {
         y:0px;width:root.width;height:root.height;data:root.switcher-data;
-        closing:root.motion-busy && !root.nested-sidebar;direction:root.direction;footer-height:root.switcher-footer;
+        direction:root.direction;
         motion-mode:root.motion-mode;entry:root.enter-progress;travel:root.slide-progress;
         origin-card:root.origin-card;anchor-card:root.anchor-card;
         home-origin:root.task-origin;
-        origin-index:root.origin-index;origin-scroll:root.origin-scroll;
+        frame:root.task-view;painted:root.painted-task;
         focus-active:root.show-focus && (root.nested-sidebar || (!root.modal && !root.editing && !root.motion-busy));
         interactive:root.active && !root.nested-sidebar && !root.modal && !root.editing && !root.motion-busy;
         input-context:root.dialog-context;
@@ -567,10 +589,8 @@ export component Deck inherits Window {
         private property <float> notice: (Palette.notice-margin + Palette.notice-width) / Palette.u;
         // Switcher uses two equal rows and a direct, fractional row scroll.
         // A partially visible third row may also expose its close controls.
-        private property <float> row-height: root.switcher-height / 2;
-        private property <float> row-top: (floor(root.switcher-data.scroll) - root.switcher-data.scroll) * row-height
-            + (root.motion-mode==MotionPhase.enter && root.anchor-card.id==""
-                ? (1 - root.enter-progress)*TaskGrid.entry-shift/Palette.u : 0);
+        private property <float> row-height: root.switcher-row-height;
+        private property <float> row-top: floor(root.switcher-data.scroll)*row-height - root.grid-layout.offset/Palette.u;
         private property <float> controls: root.task-grid && root.switcher-data.total>0
             ? (TaskGrid.card-top + TaskGrid.close-inset + TaskGrid.close-size)/Palette.u : 0;
         editor-motion := KeyboardMotion {

@@ -38,6 +38,7 @@ pub(crate) struct Metrics {
     pub height: f32,
     pub gap: f32,
     pub head: f32,
+    pub note_height: f32,
     pub pad: f32,
     pub columns: usize,
     /// Outside the scrolling viewport. Shared with tab and dropdown geometry.
@@ -174,6 +175,7 @@ impl Metrics {
             control_center: p.style == Style::ControlCenter,
             pinned_card,
             theme_preview,
+            note_height: note,
             document: p.style == Style::Reader,
             notice_body_height: 0.,
             binding_width: if binding::is_picker(&p.id) {
@@ -185,6 +187,13 @@ impl Metrics {
             available,
             split: 0.,
             curve_height: 350.,
+        }
+    }
+    pub fn measure_confirmation(&mut self, height: f32) {
+        if height > self.note_height {
+            self.head += height - self.note_height;
+            self.note_height = height;
+            self.document = true;
         }
     }
     pub fn measure_primary(&mut self, page: &Page, view: f32) {

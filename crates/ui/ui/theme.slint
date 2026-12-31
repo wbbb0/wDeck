@@ -99,6 +99,7 @@ export struct LaunchBounds { x: float, y: float, width: float, height: float, vi
 export enum HintTone { normal, primary, warning, danger }
 export struct Hint { key: string, label: string, action: string, tone: HintTone, disabled: bool, priority: bool, }
 export struct Line {
+    title-tail: string,
     phased: bool, pinned: bool,
     range-token: string,
     live-range: bool,
@@ -148,6 +149,7 @@ export struct CurveView {
     lock-x:bool, lock-y:bool, fixed-end:string,
 }
 export struct SheetData {
+    note-height: float,
     ranges: bool,
     curve:CurveView, tunable:bool,
     control-header: Line,

@@ -14,6 +14,7 @@ pub(super) struct History {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Visit {
     life: u64,
+    lifetime: u64,
     confirmed: u64,
     app: u32,
     parent: Option<u32>,
@@ -73,7 +74,7 @@ impl Tasks {
                 .get(task)
                 .filter(|h| h.incarnation == history.incarnation)
                 .and_then(|h| h.windows.get(&id))
-                .filter(|v| v.app == w.app_id);
+                .filter(|v| v.app == w.app_id && v.lifetime == w.lifetime);
             let life = old.map_or_else(
                 || {
                     serial += 1;
@@ -85,6 +86,7 @@ impl Tasks {
                 id,
                 Visit {
                     life,
+                    lifetime: w.lifetime,
                     confirmed: old.map_or(0, |v| v.confirmed),
                     app: w.app_id,
                     parent: w.transient_for,
@@ -152,7 +154,7 @@ impl Tasks {
             .get(task)?
             .windows
             .get(&w.into())
-            .filter(|v| v.app == w.app_id)
+            .filter(|v| v.app == w.app_id && v.lifetime == w.lifetime)
     }
 
     pub(crate) fn life(&self, w: &WindowInfo) -> u64 {

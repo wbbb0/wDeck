@@ -575,6 +575,7 @@ pub(crate) mod tests {
         WindowInfo {
             window: 501,
             pid: 12,
+            lifetime: 0,
             pid_verified: true,
             start_time: Some(48),
             transient_for: None,

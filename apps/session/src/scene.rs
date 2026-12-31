@@ -2905,6 +2905,7 @@ mod tests {
             mapped: true,
             supports_delete: false,
             start_time: Some(20),
+            lifetime: 0,
             pid_verified: true,
             overlay: false,
         };
@@ -2993,6 +2994,7 @@ mod tests {
             mapped: true,
             supports_delete: true,
             start_time: Some(20),
+            lifetime: 0,
             pid_verified: true,
             overlay: false,
         };

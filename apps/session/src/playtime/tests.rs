@@ -293,6 +293,7 @@ fn passive_notifications_keep_time_only_for_the_verified_main_window() {
     tasks.windows.push(WindowInfo {
         window: 501,
         pid: 12,
+        lifetime: 0,
         pid_verified: true,
         start_time: Some(48),
         transient_for: None,

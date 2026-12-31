@@ -1,6 +1,6 @@
 use crate::{LayerMode, WindowInfo, WindowKind};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     os::fd::{AsRawFd, RawFd},
 };
@@ -17,7 +17,7 @@ use x11rb::{
             GetWindowAttributesReply, InputFocus, MapState, PropMode, Property as PropertyState,
             Rectangle, StackMode, Window, WindowClass,
         },
-        ErrorKind,
+        ErrorKind, Event as XEvent,
     },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
@@ -95,7 +95,9 @@ pub(crate) struct Display {
     pub(super) focus_control: crate::FocusControl,
     window_manager: bool,
     res_pid: bool,
-    selected: BTreeSet<Window>,
+    selected: BTreeMap<Window, u64>,
+    next_lifetime: u64,
+    deferred: VecDeque<XEvent>,
     windows: Option<Vec<WindowInfo>>,
     resend_windows: bool,
     leases: BTreeMap<(Window, Atom), Lease>,
@@ -144,7 +146,9 @@ impl Display {
             focus_control: crate::FocusControl::Shared,
             window_manager: false,
             res_pid,
-            selected: BTreeSet::new(),
+            selected: BTreeMap::new(),
+            next_lifetime: 0,
+            deferred: VecDeque::new(),
             windows: None,
             resend_windows: false,
             leases: BTreeMap::new(),
@@ -298,8 +302,27 @@ impl Display {
         self.resend_windows = true;
     }
 
-    pub fn forget(&mut self, window: Window) {
+    pub(super) fn next_event(&mut self) -> Result<Option<XEvent>, String> {
+        match self.deferred.pop_front() {
+            Some(event) => Ok(Some(event)),
+            None => self.connection.poll_for_event().map_err(xerror),
+        }
+    }
+
+    pub(super) fn retirement(event: &XEvent) -> Option<Window> {
+        match event {
+            XEvent::UnmapNotify(e) if e.response_type & 0x80 == 0 => Some(e.window),
+            XEvent::DestroyNotify(e) if e.response_type & 0x80 == 0 => Some(e.window),
+            XEvent::ReparentNotify(e) if e.response_type & 0x80 == 0 => Some(e.window),
+            _ => None,
+        }
+    }
+
+    pub(super) fn retire(&mut self, window: Window) {
         self.selected.remove(&window);
+    }
+
+    pub fn forget(&mut self, window: Window) {
         self.layers.remove(&window);
         self.leases.retain(|(candidate, _), _| *candidate != window);
     }
@@ -337,14 +360,15 @@ impl Display {
                 windows.insert(window, attrs);
             }
         }
-        self.selected.retain(|window| windows.contains_key(window));
+        self.selected
+            .retain(|window, _| windows.contains_key(window));
         let observed: Vec<_> = windows
             .into_iter()
             .filter_map(|(window, attrs)| {
                 if attrs.class != WindowClass::INPUT_OUTPUT {
                     return None;
                 }
-                if !self.selected.contains(&window) {
+                if !self.selected.contains_key(&window) {
                     let select = self.connection.change_window_attributes(
                         window,
                         &ChangeWindowAttributesAux::new().event_mask(
@@ -356,7 +380,8 @@ impl Display {
                     if !select.is_ok_and(|cookie| cookie.check().is_ok()) {
                         return None;
                     }
-                    self.selected.insert(window);
+                    self.next_lifetime = self.next_lifetime.checked_add(1)?;
+                    self.selected.insert(window, self.next_lifetime);
                 }
                 self.window_info(window, attrs).ok()
             })
@@ -469,6 +494,7 @@ impl Display {
             );
         Ok(WindowInfo {
             window,
+            lifetime: self.selected.get(&window).copied().unwrap_or_default(),
             pid,
             pid_verified,
             class,
@@ -620,54 +646,105 @@ impl Display {
         if let Some(layer) = expected.layer {
             result.push(self.window_info(layer, self.ensure_window(layer, true)?)?);
         }
+        if self.focus_control == crate::FocusControl::SessionOwner {
+            let inventory = self
+                .windows
+                .as_ref()
+                .filter(|_| !self.resend_windows)
+                .ok_or("missing current X11 inventory")?;
+            result.extend(
+                inventory
+                    .iter()
+                    .filter(|w| {
+                        w.mapped && w.window != expected.base && Some(w.window) != expected.layer
+                    })
+                    .cloned(),
+            );
+        }
         Ok(result)
     }
 
-    pub fn close(&self, window: Window, pid: u32, start_time: u64) -> Result<(), String> {
-        self.close_checked(window, pid, start_time, || true)
+    pub fn close(
+        &mut self,
+        window: Window,
+        lifetime: u64,
+        pid: u32,
+        start_time: u64,
+    ) -> Result<(), String> {
+        self.close_checked(window, lifetime, pid, start_time, || true)
     }
 
     pub(super) fn close_checked(
-        &self,
+        &mut self,
         window: Window,
+        lifetime: u64,
         pid: u32,
         start_time: u64,
         authorize: impl FnOnce() -> bool,
     ) -> Result<(), String> {
-        let (current, verified) = self.pid(window);
         let cached = self
             .windows
             .as_ref()
-            .and_then(|windows| windows.iter().find(|info| info.window == window));
-        let start = process_start(pid);
-        if pid == 0
-            || current != pid
-            || start != Some(start_time)
-            || !cached.is_some_and(|info| {
-                info.pid == current && info.start_time == start && (!info.pid_verified || verified)
+            .and_then(|windows| windows.iter().find(|info| info.window == window))
+            .filter(|info| {
+                lifetime != 0
+                    && self.selected.get(&window) == Some(&lifetime)
+                    && info.lifetime == lifetime
+                    && info.mapped
+                    && info.supports_delete
+                    && pid != 0
+                    && info.pid == pid
+                    && info.start_time == Some(start_time)
+                    && process_start(pid) == Some(start_time)
             })
-        {
-            return Err(format!(
-                "window {window} no longer matches its recorded process"
-            ));
+            .ok_or_else(|| format!("window {window} no longer matches its recorded process"))?;
+        let verified = cached.pid_verified;
+        // The PID lookup on disk stays outside the grab. X replies below
+        // fence pending retirements before the checked send to this XID.
+        self.with_server_grab(|display| {
+            let (current, proven) = display.pid(window);
+            if current != pid || (verified && !proven) || !display.supports_delete(window) {
+                return Err(format!(
+                    "window {window} no longer accepts WM_DELETE_WINDOW"
+                ));
+            }
+            display.check_lifetime(window)?;
+            if !authorize() {
+                return Err("window close authorization expired".into());
+            }
+            let event = ClientMessageEvent::new(
+                32,
+                window,
+                display.atoms.WM_PROTOCOLS,
+                [display.atoms.WM_DELETE_WINDOW, CURRENT_TIME, 0, 0, 0],
+            );
+            display
+                .connection
+                .send_event(false, window, EventMask::NO_EVENT, event)
+                .map_err(xerror)?
+                .check()
+                .map_err(xerror)
+        })
+    }
+
+    // Keep unrelated events in order for the actor. Do not scan windows,
+    // invoke normal event handlers or drain an unbounded backlog under grab.
+    fn check_lifetime(&mut self, window: Window) -> Result<(), String> {
+        while self.deferred.len() < crate::actor::X11_EVENT_BATCH {
+            let Some(event) = self.connection.poll_for_event().map_err(xerror)? else {
+                return if self
+                    .deferred
+                    .iter()
+                    .any(|event| Self::retirement(event) == Some(window))
+                {
+                    Err("window was retired before close".into())
+                } else {
+                    Ok(())
+                };
+            };
+            self.deferred.push_back(event);
         }
-        if !self.supports_delete(window) {
-            return Err(format!("window {window} does not support WM_DELETE_WINDOW"));
-        }
-        if !authorize() {
-            return Err("window close authorization expired".into());
-        }
-        let event = ClientMessageEvent::new(
-            32,
-            window,
-            self.atoms.WM_PROTOCOLS,
-            [self.atoms.WM_DELETE_WINDOW, CURRENT_TIME, 0, 0, 0],
-        );
-        self.connection
-            .send_event(false, window, EventMask::NO_EVENT, event)
-            .map_err(xerror)?
-            .check()
-            .map_err(xerror)
+        Err("pending X11 events prevent window identification".into())
     }
 
     pub fn focus(&mut self, window: Window, app_id: u32) -> Result<ExpectedFocus, String> {
@@ -1258,7 +1335,7 @@ impl Display {
         }
         let mut child = focus;
         for _ in 0..32 {
-            if self.selected.contains(&child) || self.layers.contains_key(&child) {
+            if self.selected.contains_key(&child) || self.layers.contains_key(&child) {
                 return Ok(Some(child));
             }
             let reply = self.connection.query_tree(child).map_err(xerror)?.reply();

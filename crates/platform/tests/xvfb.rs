@@ -115,6 +115,11 @@ fn get(connection: &RustConnection, window: Window, name: &[u8]) -> Vec<u32> {
 
 fn window(connection: &RustConnection, root: Window, name: &[u8], mapped: bool) -> Window {
     let id = connection.generate_id().unwrap();
+    window_at(connection, root, id, name, mapped);
+    id
+}
+
+fn window_at(connection: &RustConnection, root: Window, id: Window, name: &[u8], mapped: bool) {
     connection
         .create_window(
             COPY_DEPTH_FROM_PARENT,
@@ -174,7 +179,139 @@ fn window(connection: &RustConnection, root: Window, name: &[u8], mapped: bool) 
     if mapped {
         connection.map_window(id).unwrap().check().unwrap();
     }
-    id
+}
+
+#[test]
+#[ignore = "requires a local Xvfb executable"]
+fn checked_close_rejects_same_client_reuse_before_and_after_retirement() {
+    for queued in [true, false] {
+        let server = Server::start();
+        let (c, root) = server.connect();
+        let home = window(&c, root, b"home", true);
+        let target = window(&c, root, b"target", true);
+        let platform = wdeck_platform::spawn_with_focus(
+            Some(server.display.clone()),
+            wdeck_platform::FocusControl::SessionOwner,
+        )
+        .unwrap();
+        let Event::Windows(windows) = wait_event(&platform, |e| matches!(e, Event::Windows(_)))
+        else {
+            unreachable!()
+        };
+        let info = windows.iter().find(|w| w.window == target).unwrap();
+        platform
+            .commands
+            .send(Command::Focus {
+                generation: 1,
+                window: home,
+                app_id: 0,
+            })
+            .unwrap();
+        wait_event(&platform, |e| {
+            matches!(e, Event::Focused { generation: 1, .. })
+        });
+        let ticket = wdeck_platform::CheckedClose::new(|| true);
+        let send = || {
+            platform
+                .commands
+                .send(Command::CheckedClose {
+                    generation: 1,
+                    window: target,
+                    lifetime: info.lifetime,
+                    pid: info.pid,
+                    start_time: info.start_time.unwrap(),
+                    request: ticket.clone(),
+                })
+                .unwrap()
+        };
+        c.grab_server().unwrap().check().unwrap();
+        if queued {
+            // Let the actor begin the old command while X replies are paused.
+            send();
+            thread::sleep(Duration::from_millis(40));
+        }
+        c.destroy_window(target).unwrap().check().unwrap();
+        window_at(&c, root, target, b"target", true);
+        c.ungrab_server().unwrap().check().unwrap();
+        if !queued {
+            wait_event(&platform, |e| {
+                matches!(e,Event::WindowChanges{changes,windows,..}
+                if changes.retired.contains(&target) && windows.iter().any(|w|w.window==target && w.mapped))
+            });
+            send();
+        }
+        let until = Instant::now() + Duration::from_secs(2);
+        while ticket.result().is_none() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ticket.result(), Some(false), "queued={queued}");
+        while let Some(event) = c.poll_for_event().unwrap() {
+            assert!(!matches!(event,XEvent::ClientMessage(m) if m.window==target));
+        }
+        platform.commands.send(Command::Shutdown).unwrap();
+        platform.thread.join().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a local Xvfb executable"]
+fn owner_verification_includes_a_newly_mapped_modal() {
+    let server = Server::start();
+    let (c, root) = server.connect();
+    let base = window(&c, root, b"base", true);
+    let modal = window(&c, root, b"dialog", false);
+    let platform = wdeck_platform::spawn_with_focus(
+        Some(server.display.clone()),
+        wdeck_platform::FocusControl::SessionOwner,
+    )
+    .unwrap();
+    platform
+        .commands
+        .send(Command::Focus {
+            generation: 1,
+            window: base,
+            app_id: 0,
+        })
+        .unwrap();
+    wait_event(&platform, |e| {
+        matches!(e, Event::Focused { generation: 1, .. })
+    });
+    c.change_property32(
+        PropMode::REPLACE,
+        modal,
+        AtomEnum::WM_TRANSIENT_FOR,
+        AtomEnum::WINDOW,
+        &[base],
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    c.change_property32(
+        PropMode::REPLACE,
+        modal,
+        atom(&c, b"_NET_WM_STATE"),
+        AtomEnum::ATOM,
+        &[atom(&c, b"_NET_WM_STATE_MODAL")],
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    c.map_window(modal).unwrap().check().unwrap();
+    platform
+        .commands
+        .send(Command::VerifyFocus { generation: 1 })
+        .unwrap();
+    let Event::FocusVerified { windows, .. } = wait_event(&platform, |e| {
+        matches!(e, Event::FocusVerified { generation: 1, .. })
+    }) else {
+        unreachable!()
+    };
+    assert_eq!(windows[0].window, base);
+    assert!(windows
+        .iter()
+        .any(|w| w.window == modal && w.modal && w.mapped && w.transient_for == Some(base)));
+    platform.commands.send(Command::Shutdown).unwrap();
+    platform.thread.join().unwrap();
 }
 
 #[track_caller]
@@ -550,6 +687,7 @@ fn x11_focus_layer_close_and_shortcut() {
         .commands
         .send(Command::Close {
             window: first,
+            lifetime: info.lifetime,
             pid: std::process::id(),
             start_time: info.start_time.unwrap() + 1,
         })
@@ -564,6 +702,7 @@ fn x11_focus_layer_close_and_shortcut() {
         .send(Command::CheckedClose {
             generation: 108,
             window: first,
+            lifetime: info.lifetime,
             pid: std::process::id(),
             start_time: info.start_time.unwrap(),
             request: ticket.clone(),
@@ -581,6 +720,7 @@ fn x11_focus_layer_close_and_shortcut() {
             request: sent.clone(),
             generation: 108,
             window: first,
+            lifetime: info.lifetime,
             pid: std::process::id(),
             start_time: info.start_time.unwrap(),
         })
@@ -1418,6 +1558,10 @@ fn mapped_dialog_is_cataloged_before_external_focus_and_retires_old_confirmation
         .commands
         .send(Command::Close {
             window: dialog,
+            lifetime: match &fresh {
+                Event::FocusVerified { windows, .. } => windows[0].lifetime,
+                _ => unreachable!(),
+            },
             pid: std::process::id(),
             start_time: match fresh {
                 Event::FocusVerified { windows, .. } => windows[0].start_time.unwrap(),

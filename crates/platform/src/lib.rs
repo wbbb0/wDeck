@@ -66,6 +66,9 @@ pub enum WindowKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WindowInfo {
     pub window: u32,
+    /// Display-local incarnation of this selected X window. Zero is never
+    /// accepted for delivery, even if the PID and XID still match.
+    pub lifetime: u64,
     pub pid: u32,
     pub app_id: u32,
     pub class: String,
@@ -129,6 +132,8 @@ struct CloseCheck {
 }
 
 impl CheckedClose {
+    /// The final check runs inside the short X11 send transaction. It must
+    /// only read local flags or clocks, never wait or perform I/O.
     pub fn new(authorized: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self(std::sync::Arc::new(CloseCheck {
             authorized: Box::new(authorized),
@@ -189,12 +194,14 @@ pub enum Command {
     },
     Close {
         window: u32,
+        lifetime: u64,
         pid: u32,
         start_time: u64,
     },
     CheckedClose {
         generation: u64,
         window: u32,
+        lifetime: u64,
         pid: u32,
         start_time: u64,
         request: CheckedClose,
@@ -236,6 +243,8 @@ pub enum Event {
         generation: u64,
         window: u32,
     },
+    /// The freshly checked base and optional layer come first. Session
+    /// owners also receive the rest of the event-refreshed inventory.
     FocusVerified {
         generation: u64,
         windows: Vec<WindowInfo>,
@@ -324,6 +333,7 @@ fn close_inner(display: &str, owners: &[(u32, u64)], switch: bool) -> Result<(),
     }
     inner.close(
         picked.window,
+        picked.lifetime,
         picked.pid,
         picked.start_time.ok_or("no process identity")?,
     )

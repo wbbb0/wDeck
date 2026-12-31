@@ -262,7 +262,8 @@ fn child_worker(case: &str, journal: PathBuf) {
     } else {
         Profile::Eco
     };
-    if case == "slow" {
+    let slow = matches!(case, "slow" | "slow-success");
+    if slow {
         fs::write(journal.with_extension("ready"), b"").unwrap();
         let until = Instant::now() + Duration::from_secs(3);
         while !journal.with_extension("slow-fixture").exists() {
@@ -292,7 +293,7 @@ fn child_worker(case: &str, journal: PathBuf) {
         .commands
         .send(apply(failed_generation, target))
         .unwrap();
-    if case == "slow" {
+    if slow {
         let until = Instant::now() + Duration::from_secs(2);
         while !journal.with_extension("reading").exists() {
             assert!(Instant::now() < until);
@@ -311,31 +312,59 @@ fn child_worker(case: &str, journal: PathBuf) {
                 action: perf::fan::Action::Renew { epoch: 1 },
             }))
             .unwrap();
+        if case == "slow-success" {
+            assert!(matches!(
+                receive(),
+                Event::Applied {
+                    generation: 1,
+                    state: perf::State {
+                        profile: Some(Profile::Eco),
+                        ..
+                    },
+                }
+            ));
+        } else {
+            assert!(
+                matches!(receive(), Event::Error { generation: Some(1), message } if message.contains("operation deadline"))
+            );
+            assert!(matches!(
+                receive(),
+                Event::Profiles {
+                    status: ProfileStatus::Unavailable,
+                    ..
+                }
+            ));
+        }
+        let next = receive();
         assert!(
-            matches!(receive(), Event::Error { generation: Some(1), message } if message.contains("operation deadline"))
+            matches!(next, Event::Fan(perf::fan::Reply { ticket: 4, .. })),
+            "fan request must precede queued writes, got {next:?} at {:?}",
+            sent.elapsed(),
         );
-        assert!(matches!(
-            receive(),
-            Event::Profiles {
-                status: ProfileStatus::Unavailable,
-                ..
-            }
-        ));
-        assert!(matches!(
-            receive(),
-            Event::Error {
-                generation: Some(3),
-                ..
-            }
-        ));
-        assert!(matches!(
-            receive(),
-            Event::Fan(perf::fan::Reply { ticket: 4, .. })
-        ));
         assert!(
             sent.elapsed() < Duration::from_millis(1000),
             "queued fan request exceeded the audition window"
         );
+        if case == "slow-success" {
+            assert!(matches!(
+                receive(),
+                Event::Applied {
+                    generation: 3,
+                    state: perf::State {
+                        profile: Some(Profile::Performance),
+                        ..
+                    },
+                }
+            ));
+        } else {
+            assert!(matches!(
+                receive(),
+                Event::Error {
+                    generation: Some(3),
+                    ..
+                }
+            ));
+        }
         std::process::exit(0);
     }
     match case {
@@ -531,6 +560,38 @@ fn performance_profiles_on_private_buses() {
     assert_eq!(native.values().0, "Performance");
     assert!(!journal.exists());
     native.0.lock().unwrap().current = "Balanced".into();
+
+    let success = files.path().join("slow-success.json");
+    let previous_writes = native.values().1.len();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for(&success.with_extension("ready"));
+            {
+                let mut state = native.0.lock().unwrap();
+                state.read_delay = Duration::from_millis(200);
+                state.reading = Some(success.with_extension("reading"));
+            }
+            fs::write(success.with_extension("slow-fixture"), b"").unwrap();
+        });
+        worker(
+            "armada-aarch64",
+            "slow-success",
+            &success,
+            &session,
+            &system,
+        );
+    });
+    assert_eq!(
+        &native.values().1[previous_writes..],
+        ["Eco", "Performance"]
+    );
+    {
+        let mut state = native.0.lock().unwrap();
+        state.read_delay = Duration::ZERO;
+        state.reading = None;
+    }
+    assert!(restore(&success, &session, &system).status.success());
+    assert_eq!(native.values().0, "Balanced");
 
     std::thread::scope(|scope| {
         scope.spawn(|| {

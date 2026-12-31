@@ -1,4 +1,4 @@
-//! Run alone with --ignored --nocapture --test-threads=1. Metrics include both
+//! Run the load test alone with --ignored --nocapture --test-threads=1. Metrics include both
 //! ends of the loopback connections and the sampler in the same Linux process.
 use super::*;
 use crate::{serve, Admission, Scope, Server, Zone};
@@ -66,6 +66,10 @@ fn reply(stream: TcpStream) -> Value {
 }
 
 fn post(server: &Server, query: Value) -> Value {
+    post_status(server, query, "200")
+}
+
+fn post_status(server: &Server, query: Value, status: &str) -> Value {
     let body = serde_json::to_vec(&query).unwrap();
     let headers = format!(
         "Content-Type: application/json\r\nContent-Length: {}",
@@ -73,7 +77,36 @@ fn post(server: &Server, query: Value) -> Value {
     );
     let mut stream = request(server, "POST", "api", &headers);
     stream.write_all(&body).unwrap();
-    reply(stream)
+    serde_json::from_reader(response(stream, status).1).unwrap()
+}
+
+#[test]
+fn manifest_rejection_carries_the_group_receipt_only_on_a_terminal_transition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy = Arc::new(Policy::default());
+    let inbox = Arc::new(setup(tmp.path(), policy.clone()));
+    let scope = Arc::new(Scope::management(
+        vec![(Zone::Inbox, inbox.clone())],
+        policy,
+    ));
+    let server = serve(Ipv4Addr::LOCALHOST, scope).unwrap();
+    for (name, path, code) in [
+        ("private", ".trash/file", "400"),
+        ("duplicate", "FILE", "409"),
+    ] {
+        let group = begin(&inbox, name, 2, 0, true);
+        let req = json!({"op":"manifest","group":group,"offset":0,
+            "files":[{"path":"file","size":0},{"path":path,"size":0}]});
+        let failure = post_status(&server, req.clone(), code);
+        let actual = post(&server, json!({"op":"status","group":group}));
+        assert_eq!(actual["state"], "failed");
+        assert_eq!(failure["receipt"], actual);
+        assert_eq!(failure["error"], actual["message"]);
+        // Out-of-phase requests are rejected without making a new decision.
+        assert!(post_status(&server, req, "400").get("receipt").is_none());
+        assert_eq!(post(&server, json!({"op":"cancel","group":group})), actual);
+    }
+    server.close();
 }
 
 fn manifest(server: &Server, name: &str, count: usize, size: u64) -> String {
@@ -313,4 +346,152 @@ fn loopback_transfers() {
         pss(),
         fds()
     );
+}
+
+// Pause the destination on either side of its real publication permit. No
+// wall-clock race is needed to compare the HTTP and handheld receipts.
+struct Paused {
+    room: Dir,
+    before: bool,
+    fail: bool,
+    entered: Arc<AtomicBool>,
+    resume: Arc<AtomicBool>,
+}
+
+impl Destination for Paused {
+    fn room(&self) -> &Dir {
+        &self.room
+    }
+    fn validate(&self, _: &Member) -> Result<()> {
+        Ok(())
+    }
+    fn publish(&self, _: &[Member], permit: &dyn Fn() -> Result<()>) -> Result<()> {
+        if !self.before {
+            permit()?;
+        }
+        self.entered.store(true, Ordering::Release);
+        wait_for(|| self.resume.load(Ordering::Acquire));
+        if self.before {
+            permit()?;
+        }
+        if self.fail {
+            return Err(Failure::Storage);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn http_cancel_on_both_sides_of_publication_preserves_the_final_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let inbox = Arc::new(setup(tmp.path(), Arc::default()));
+    let server = serve(Ipv4Addr::LOCALHOST, inbox.clone()).unwrap();
+    for (before, fail, expected) in [
+        (true, false, "cancelled"),
+        (false, false, "done"),
+        (false, true, "failed"),
+    ] {
+        let entered = Arc::new(AtomicBool::new(false));
+        let resume = Arc::new(AtomicBool::new(false));
+        let room = tempfile::tempdir().unwrap();
+        let start = Begin {
+            request: Uuid::new_v4(),
+            parent: ROOT.into(),
+            name: expected.into(),
+            directory: true,
+            count: 0,
+            bytes: 0,
+        };
+        let result = inbox
+            .uploads
+            .begin(start, || {
+                Ok(Box::new(Paused {
+                    room: Dir::open(room.path())?,
+                    before,
+                    fail,
+                    entered: entered.clone(),
+                    resume: resume.clone(),
+                }))
+            })
+            .unwrap();
+        let group = result["group"].as_str().unwrap();
+        let send = |op: &str| post(&server, json!({"op":op,"group":group}));
+        assert_eq!(send("seal")["state"], "ready");
+        let final_status = thread::scope(|s| {
+            let finish = s.spawn(|| send("finish"));
+            wait_for(|| entered.load(Ordering::Acquire));
+            assert_eq!(send("status")["state"], "publishing");
+            assert_eq!(inbox.transfers()[0].cancellable, before);
+            let cancelled = send("cancel");
+            resume.store(true, Ordering::Release);
+            assert_eq!(
+                cancelled["state"],
+                if before { "cancelled" } else { "publishing" }
+            );
+            finish.join().unwrap()
+        });
+        assert_eq!(final_status["state"], expected);
+        assert_eq!(inbox.transfers()[0].status, expected);
+        if fail {
+            assert_eq!(final_status["message"], "发布结果待核对，请刷新目录");
+        }
+        for op in ["cancel", "cancel", "finish", "status"] {
+            assert_eq!(send(op), final_status);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Node, Playwright and a Chromium browser"]
+fn browser_uploads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy = Arc::new(Policy::default());
+    let inbox = Arc::new(setup(tmp.path(), policy.clone()));
+    let scope = Arc::new(Scope::management(
+        vec![(Zone::Inbox, inbox.clone())],
+        policy.clone(),
+    ));
+    let server = serve(Ipv4Addr::LOCALHOST, scope.clone()).unwrap();
+    let mut browser = std::process::Command::new("node")
+        .arg("web/browser.mjs")
+        .env("WDECK_TEST_URL", server.url())
+        .spawn()
+        .unwrap();
+    let mut partial = None;
+    while browser.try_wait().unwrap().is_none() {
+        if let Some(t) = inbox
+            .transfers()
+            .into_iter()
+            .find(|t| t.name == "partial.bin" && t.received > 0 && t.received < t.bytes)
+        {
+            eprintln!(
+                "Observed partial browser upload: {}/{} bytes",
+                t.received, t.bytes
+            );
+            partial = Some(t.group);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(browser.wait().unwrap().success());
+    let group = partial.expect("the server must receive part of the browser PUT");
+    wait_for(|| server.clients() == 0 && !scope.active());
+    assert!(server.running());
+    let status = post(&server, json!({"op":"status","group":group}));
+    assert_eq!(status["state"], "ready");
+    assert_eq!(status["completed"], 0);
+    assert_eq!(status["received"], 0);
+    assert_eq!(
+        post(&server, json!({"op":"cancel","group":group}))["state"],
+        "cancelled"
+    );
+    server.close();
+    wait_for(|| server.clients() == 0 && !scope.active());
+    inbox.sweep();
+    wait_for(|| policy.active.load(Ordering::SeqCst) == 0);
+    assert_eq!(
+        fs::read(inbox.path().join("receipt.bin")).unwrap(),
+        b"upload"
+    );
+    assert_eq!(fs::read_dir(inbox.path()).unwrap().count(), 1);
 }

@@ -412,6 +412,11 @@ impl Uploads {
             })
             .collect()
     }
+    #[cfg(test)]
+    pub(crate) fn elapse(&self, id: &str, duration: Duration) {
+        let entry = self.get(id).unwrap();
+        lock(&entry.group).updated -= duration;
+    }
     pub fn sweep(&self) {
         let active = {
             let mut b = lock(&self.budget.0);
@@ -546,9 +551,15 @@ impl Uploads {
                 }
                 let stage = g.stage.clone().ok_or(Failure::Expired)?;
                 if let Err(error) = g.manifest.append(&e.begin, &stage, offset, files) {
+                    // A lost manifest response must not lose its failure reason.
+                    g.message = Some(error.message());
                     g.end(State::Failed);
+                    let receipt = g.status();
                     drop(g);
-                    return Err(error);
+                    return Err(Failure::UploadFailed {
+                        cause: Box::new(error),
+                        receipt,
+                    });
                 }
                 g.updated = Instant::now();
                 Ok(g.status())
@@ -589,7 +600,7 @@ impl Uploads {
     }
     fn slot(&self, id: &str, index: usize) -> Result<Value> {
         let e = self.get(id)?;
-        let g = lock(&e.group);
+        let mut g = lock(&e.group);
         if g.state == State::Done {
             return Ok(json!({"done":true}));
         }
@@ -598,6 +609,9 @@ impl Uploads {
         }
         let item = g.manifest.files.get(index).ok_or(Failure::Invalid)?;
         if item.directory || g.manifest.stamps[index].is_some() {
+            // Recovery walks acknowledged slots before the first new PUT.
+            // Renew the normal idle window only after a valid slot check.
+            g.updated = Instant::now();
             return Ok(json!({"done":true}));
         }
         let mut b = lock(&self.budget.0);
@@ -616,12 +630,13 @@ impl Uploads {
         }
         b.waiting.pop_front();
         let ticket = token(self.prefix);
+        g.updated = Instant::now();
         b.tickets.insert(
             ticket.clone(),
             Slot {
                 group: id.into(),
                 index,
-                created: Instant::now(),
+                created: g.updated,
                 running: false,
             },
         );

@@ -215,19 +215,28 @@ fn headers(
     out.write_all(b"\r\n")
 }
 
-fn respond(out: &mut dyn Write, result: Result<Value>) -> io::Result<()> {
+fn failure_status(error: &Failure) -> &'static str {
     use Failure::*;
+    match error {
+        Invalid => "400 Bad Request",
+        Expired => "404 Not Found",
+        Busy => "429 Too Many Requests",
+        Conflict(_) => "409 Conflict",
+        Storage => "507 Insufficient Storage",
+        UploadFailed { cause, .. } => failure_status(cause),
+    }
+}
+
+fn respond(out: &mut dyn Write, result: Result<Value>) -> io::Result<()> {
     let (status, value) = match result {
         Ok(value) => ("200 OK", value),
         Err(e) => {
-            let (status, message) = match e {
-                Invalid => ("400 Bad Request", "请求无效"),
-                Expired => ("404 Not Found", "链接或文件已失效"),
-                Busy => ("429 Too Many Requests", "传输繁忙，请稍后重试"),
-                Conflict(msg) => ("409 Conflict", msg),
-                Storage => ("507 Insufficient Storage", "请检查存储位置和可用空间"),
-            };
-            (status, serde_json::json!({"error":message}))
+            let status = failure_status(&e);
+            let mut value = serde_json::json!({"error":e.message()});
+            if let Failure::UploadFailed { receipt, .. } = e {
+                value["receipt"] = receipt;
+            }
+            (status, value)
         }
     };
     let bytes = serde_json::to_vec(&value)?;

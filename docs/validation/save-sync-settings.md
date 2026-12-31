@@ -34,6 +34,12 @@
 - 用只读测试库模拟退出记账失败，切换另一目标后分别测试退出记账成功和失败，再切回原目标。原目标的待核对标记和祖先应保留。恢复写入后重开库复核。保存目录失败时确认页应保留，可直接重试。
 - 在「立即同步全部」期间仅核对出本机领先，应仍显示等待上传且批次列出待处理数量。相同情况可放行前台游玩。隔离 X11 的 `frame_actor_sync_resume_bulk_pending` 输出 1000 和 5000 个待办的首次与重复入队时间，核对队列去重和先核对再上传的顺序。
 
+## 历史缓存
+
+运行 `cargo test --locked -p wdeck-session save_sync::worker::cache_tests`。测试在会话缓存下方分别统计实时列举、版本、清单和块的读取次数。按相同顺序检查 4095、4096、4097 条各 512 字节的有效版本时，单个作业的第二轮应分别补读 0、0、1 条。2048 条共计 8 MiB 的历史在总量少一字节、恰好达到及多一字节时，也应分别补读 0、0、1 条。
+
+每轮仍需实时列举完整目录、核对父链和头版本清单。仅在版本目录内优先消费已缓存项，重复、异常和缺失记录仍须报错。交替游戏和并发检查共用 4096 条、8 MiB 的限额，单条缓存最多 64 KiB。竞争时可跳过缓存，不要求相同命中率。另用下方回环夹具验证真实传输，合成数据的计数不能推算网络耗时。
+
 ## 回环联调与验证边界
 
 定向单测可运行 `cargo test --locked -p wdeck-session --bin wdeck-session -- save_settings pages::save_sync pages::settings_navigation`。`bash tools/check-linux --ui` 包含 `storage_actor_save_settings_commits_only_a_confirmed_live_folder` 和 `frame_actor_sync_launch_denies_failures_and_late_downloads`。两者用隔离会话核对目录授权、失败确认及迟到回执，不依赖真实服务器。

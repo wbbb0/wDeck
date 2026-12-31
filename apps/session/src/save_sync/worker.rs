@@ -5,7 +5,7 @@ use anyhow::ensure;
 use std::{
     cell::Cell,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
 };
 use wdeck_saves::{
     sync::{self, Store},
@@ -13,7 +13,7 @@ use wdeck_saves::{
 };
 
 #[derive(Clone, Default)]
-pub(super) struct Cache(Arc<Mutex<HistoryCache>>);
+pub(super) struct Cache(Arc<RwLock<HistoryCache>>);
 
 #[derive(Default)]
 struct HistoryCache {
@@ -23,24 +23,58 @@ struct HistoryCache {
 }
 
 impl Cache {
-    fn key(path: &[String]) -> Option<&str> {
-        match path {
-            [_, _, dir, id]
-                if dir == "versions"
-                    && id.len() == 64
-                    && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                Some(id)
-            }
-            _ => None,
-        }
+    fn versions(path: &[String]) -> bool {
+        matches!(path, [root, game, kind] if root == "sync-v1" && kind == "versions"
+            && game.len() == 32 && !game.bytes().any(|b| b.is_ascii_uppercase())
+            && Uuid::try_parse(game).is_ok_and(|id| !id.is_nil()))
     }
+
+    fn key(path: &[String]) -> Option<&str> {
+        let (id, parent) = path.split_last()?;
+        (id.len() == 64 && Self::versions(parent) && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(id)
+    }
+
+    // Read hits before a miss can evict the next record in a FIFO sweep.
+    // Preserve every name, including duplicates and invalid entries. History
+    // remains responsible for validation against the complete live listing.
+    fn hits_first(&self, path: &[String], names: &mut [String], stop: &Cancellation) -> Result<()> {
+        if !Self::versions(path) || names.len() < 2 {
+            return Ok(());
+        }
+        // Only classify against a single view of the keys. Drop the guard
+        // before moving names and never wait behind another job's admission.
+        let mut hits = Vec::with_capacity(names.len());
+        {
+            let Ok(map) = self.0.try_read() else {
+                return Ok(());
+            };
+            if map.by_id.is_empty() {
+                return Ok(());
+            }
+            for name in names.iter() {
+                if stop.is_cancelled() {
+                    anyhow::bail!(NetworkError::Cancelled);
+                }
+                hits.push(name.len() == 64 && map.by_id.contains_key(name));
+            }
+        }
+        let mut next = 0;
+        for (index, hit) in hits.into_iter().enumerate() {
+            if hit {
+                names.swap(index, next);
+                next += 1;
+            }
+        }
+        Ok(())
+    }
+
     fn remember(&self, key: &str, bytes: &[u8]) {
         use sha2::{Digest, Sha256};
         if bytes.len() > 64 * 1024 || format!("{:x}", Sha256::digest(bytes)) != key {
             return;
         }
-        if let Ok(mut map) = self.0.lock() {
+        if let Ok(mut map) = self.0.try_write() {
             if map.by_id.contains_key(key) {
                 return;
             }
@@ -100,8 +134,29 @@ pub(crate) enum Reply {
     },
 }
 
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod cache_tests;
+
+// Keep the counting fixture below Store, including cache lookup and admission.
+enum Transport<'a> {
+    Server(&'a wdeck_remote::SaveRemote),
+    #[cfg(test)]
+    Fixture(&'a cache_tests::Fixture),
+}
+
+impl Transport<'_> {
+    fn server(&self) -> &wdeck_remote::SaveRemote {
+        match self {
+            Self::Server(server) => server,
+            #[cfg(test)]
+            Self::Fixture(_) => panic!("read-only history fixture"),
+        }
+    }
+}
+
 struct Remote<'a> {
-    inner: &'a wdeck_remote::SaveRemote,
+    inner: Transport<'a>,
     stop: &'a Cancellation,
     deadline: &'a Cell<Instant>,
     cache: &'a Cache,
@@ -122,7 +177,7 @@ fn test_remote<'a>(
     cache: &'a Cache,
 ) -> Remote<'a> {
     Remote {
-        inner,
+        inner: Transport::Server(inner),
         stop,
         deadline,
         cache,
@@ -159,9 +214,15 @@ impl Remote<'_> {
 impl Store for Remote<'_> {
     fn list(&mut self, p: &[String]) -> Result<Vec<String>> {
         self.start_io()?;
-        let rows = self.inner.list(p, &|| self.stopped())?;
+        let rows = match self.inner {
+            Transport::Server(server) => server.list(p, &|| self.stopped())?,
+            #[cfg(test)]
+            Transport::Fixture(fixture) => fixture.list(p)?,
+        };
         self.check()?;
-        Ok(rows.into_iter().map(|r| r.name).collect())
+        let mut names: Vec<_> = rows.into_iter().map(|r| r.name).collect();
+        self.cache.hits_first(p, &mut names, self.stop)?;
+        Ok(names)
     }
     fn get(&mut self, p: &[String], limit: usize) -> Result<Option<Vec<u8>>> {
         ensure!(!self.stop.is_cancelled());
@@ -169,7 +230,7 @@ impl Store for Remote<'_> {
         if let Some(hit) = key.and_then(|id| {
             self.cache
                 .0
-                .lock()
+                .try_read()
                 .ok()?
                 .by_id
                 .get(id)
@@ -179,7 +240,11 @@ impl Store for Remote<'_> {
             return Ok(Some(hit));
         }
         self.start_io()?;
-        let data = self.inner.read(p, limit, &|| self.stopped())?;
+        let data = match self.inner {
+            Transport::Server(server) => server.read(p, limit, &|| self.stopped())?,
+            #[cfg(test)]
+            Transport::Fixture(fixture) => fixture.read(p, limit, self.stop)?,
+        };
         self.check()?;
         if let (Some(key), Some(bytes)) = (key, &data) {
             self.cache.remember(key, bytes)
@@ -195,13 +260,13 @@ impl Store for Remote<'_> {
     }
     fn put(&mut self, p: &[String], data: &[u8]) -> Result<bool> {
         self.check()?;
-        let created = self.inner.put(p, data, &|| self.stopped())?;
+        let created = self.inner.server().put(p, data, &|| self.stopped())?;
         self.check()?;
         Ok(created)
     }
     fn replace(&mut self, p: &[String], data: &[u8]) -> Result<()> {
         self.check()?;
-        self.inner.heartbeat(p, data, &|| self.stopped())?;
+        self.inner.server().heartbeat(p, data, &|| self.stopped())?;
         self.check()
     }
 }
@@ -292,7 +357,7 @@ impl Job {
         let deadline = Cell::new(Instant::now() + Duration::from_secs(8));
         let remote = || -> Result<Remote<'_>> {
             Ok(Remote {
-                inner: self.remote.as_ref().map_err(|e| *e)?,
+                inner: Transport::Server(self.remote.as_ref().map_err(|e| *e)?),
                 stop: &self.stop,
                 deadline: &deadline,
                 cache: &self.cache,
@@ -304,7 +369,7 @@ impl Job {
         let stop = &self.stop;
         if matches!(self.kind, Kind::Test) {
             let client = remote()?;
-            client.inner.test(&|| client.stopped())?;
+            client.inner.server().test(&|| client.stopped())?;
             return Ok(Reply::Tested);
         }
         if let Kind::Heartbeat(active) = self.kind {

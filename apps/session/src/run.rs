@@ -345,6 +345,7 @@ impl SteamGroups {
 #[derive(Default)]
 struct Steam {
     client: Option<SteamClient>,
+    retired_commands: std::sync::Weak<()>,
     lease: Option<launch::SteamClientLease>,
     live: bool,
     ready: bool,
@@ -673,12 +674,15 @@ impl Steam {
     }
 
     fn init(&mut self) -> launch::Result<&mut SteamClient> {
+        if self.retired_commands.strong_count() != 0 {
+            return Err(launch::LauncherError::SteamBusy);
+        }
         if self.client.is_none() {
             self.client = Some(SteamClient::new(SteamSettings::for_current_session()?)?);
         }
         Ok(self.client.as_mut().unwrap())
     }
-    fn start_client(&mut self) -> launch::Result<SteamStatus> {
+    fn start_client(&mut self, tx: &Sender<Update>) -> launch::Result<SteamStatus> {
         let lease = self.lease.clone();
         let follow_existing = launch::gamescope_x86() && self.live;
         let client = self.init()?;
@@ -694,7 +698,17 @@ impl Steam {
                 _ => Err(launch::LauncherError::SteamExternalClient),
             };
         }
-        client.start()
+        let state = client.start()?;
+        // start() can reap an updater and start its replacement before the
+        // next poll. Retire the old requests before queuing one for this boot.
+        if lease.is_some_and(|old| match state {
+            SteamStatus::Starting => launch::process_exited(old.client),
+            SteamStatus::Ready { client } => client != old.client,
+            _ => false,
+        }) {
+            self.retire_previous(tx);
+        }
+        Ok(state)
     }
 
     fn start(&mut self, game: Option<SteamOpen>, tx: &Sender<Update>) -> launch::Result<()> {
@@ -704,7 +718,7 @@ impl Steam {
         if let Some(request) = &game {
             request.verify_root()?;
         }
-        let state = self.start_client()?;
+        let state = self.start_client(tx)?;
         if game.is_none() {
             if let SteamStatus::Ready { client } = state {
                 self.init()?
@@ -724,7 +738,7 @@ impl Steam {
         if self.shutdown || Instant::now() >= deadline {
             return Err(launch::LauncherError::SteamNotReady);
         }
-        match self.start_client()? {
+        match self.start_client(tx)? {
             SteamStatus::Ready { client } => self.init()?.open_library_before(client, deadline)?,
             SteamStatus::Starting => {
                 self.library = Some(deadline);
@@ -861,7 +875,15 @@ impl Steam {
             let _ = tx.send(request.result(Some("Steam 未能完成启动")));
         }
         self.switch_result(Err("Steam 客户端失去归属，无法确认已退出"));
-        *self = Self::default();
+        let retired_commands = self
+            .client
+            .take()
+            .map(SteamClient::detach)
+            .unwrap_or_else(|| std::mem::take(&mut self.retired_commands));
+        *self = Self {
+            retired_commands,
+            ..Self::default()
+        };
         if was_live {
             let _ = tx.send(match restart {
                 Some(ticket) => Update::SteamRestartReady(ticket),

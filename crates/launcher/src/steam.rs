@@ -14,7 +14,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -194,26 +194,44 @@ pub struct SteamClient {
 
 impl Drop for SteamClient {
     fn drop(&mut self) {
+        self.reap_detached();
+    }
+}
+
+impl SteamClient {
+    /// Revoke the client immediately. While any command reaper is alive a
+    /// wrapper can still exec -ifrunning against a newly started client.
+    pub fn detach(self) -> Weak<()> {
+        self.reap_detached()
+    }
+
+    fn reap_detached(&self) -> Weak<()> {
         // Detach revokes ownership immediately. A long-lived bootstrap must
         // not prevent a short-lived command from being reaped, or vice versa.
         let children = std::mem::take(&mut *self.children.direct());
-        for mut child in children
-            .bootstrap
-            .into_iter()
-            .chain(children.helpers.into_iter().map(|r| r.child))
-        {
+        let reap = |mut child: Child, command: Option<Arc<()>>| {
             if matches!(child.try_wait(), Ok(None)) {
                 let _ = std::thread::Builder::new()
                     .name("steam-reap".into())
                     .spawn(move || {
                         let _ = child.wait();
+                        drop(command);
                     });
             }
+        };
+        if let Some(child) = children.bootstrap {
+            reap(child, None);
         }
+        if children.helpers.is_empty() {
+            return Weak::new();
+        }
+        let pending = Arc::new(());
+        for request in children.helpers {
+            reap(request.child, Some(pending.clone()));
+        }
+        Arc::downgrade(&pending)
     }
-}
 
-impl SteamClient {
     pub fn new(mut settings: SteamSettings) -> Result<Self> {
         settings.steam_root = settings
             .steam_root
@@ -1127,10 +1145,14 @@ impl SteamClient {
         }
         if state == SteamStatus::External
             && self.retiring_armada_tree(processes)
-            && self.started.get_or_insert_with(Instant::now).elapsed() < START_TIMEOUT
+            && (self.restart_requested.is_some()
+                || self.started.get_or_insert_with(Instant::now).elapsed() < START_TIMEOUT
+                || self
+                    .update_ui
+                    .is_some_and(|(root, _)| process::exited(root)))
         {
-            // This can only defer a decision. The command, lease and shutdown
-            // paths still use the full census. Only waitpid can prove exit 42.
+            // A verified updater can outlive its parent at the startup
+            // deadline. Only waitpid can start the bounded exit-42 handoff.
             return SteamStatus::Starting;
         }
         self.update_ui = match state {
@@ -1167,17 +1189,18 @@ impl SteamClient {
             if !direct && !updater {
                 return false;
             }
+            // Read exe last. The process can drop its mm between these
+            // reads, leaving both environ and cmdline inaccessible.
+            let matches = armada_session(&self.settings, &self.token, p)
+                && (!direct || armada_client_args(p))
+                && (!updater || update_ui_args(p));
             let Some(binary) = p.exe() else {
                 // Linux can drop exe, cmdline and environ before the direct
                 // child becomes waitable. Never lose its actual exit status.
                 waiting = true;
                 continue;
             };
-            if !binary.starts_with(&self.settings.steam_root)
-                || !update_binary(&binary)
-                || !armada_session(&self.settings, &self.token, p)
-                || (direct && !armada_client_args(p))
-                || (updater && !update_ui_args(p))
+            if !matches || !binary.starts_with(&self.settings.steam_root) || !update_binary(&binary)
             {
                 return false;
             }
@@ -1922,6 +1945,8 @@ mod tests {
         ready(&mut std::io::BufReader::new(child.stdout.take().unwrap()));
         let p = process::info(child.id()).unwrap();
         let input = child.stdin.take();
+        let (mut updater, mut ui) = armada_child(&client, &["-nojoy", "-child-update-ui"]);
+        ui.ppid = child.id();
         client.children.direct().bootstrap = Some(child);
         client.started = Some(Instant::now() - START_TIMEOUT);
         // Linux appends " (deleted)" to the running executable during an update.
@@ -1929,15 +1954,33 @@ mod tests {
         let state = client.status_with(|| Ok(BTreeMap::from([(p.identity.pid, p.clone())])));
         assert_eq!(state, Ok(SteamStatus::Starting));
         assert!(client.started.unwrap().elapsed() < START_TIMEOUT);
+        let tree = BTreeMap::from([(p.identity.pid, p.clone()), (updater.id(), ui.clone())]);
+        assert_eq!(
+            client.status_with(|| Ok(tree.clone())),
+            Ok(SteamStatus::Starting)
+        );
+        assert_eq!(client.update_ui, Some((p.identity, ui.identity)));
+        client.started = Some(Instant::now() - START_TIMEOUT);
         drop(input);
         client.children.wait_for_bootstrap();
         // Both censuses captured stat before exit. By the time ownership
         // is checked /proc has dropped exe, arguments and environment.
         assert_eq!(
-            client.status_with(|| Ok(BTreeMap::from([(p.identity.pid, p.clone())]))),
+            client.status_with(|| Ok(tree.clone())),
             Ok(SteamStatus::Starting)
         );
-        assert!(client.restart_requested.is_some());
+        let since = client
+            .restart_requested
+            .expect("direct child requested restart");
+        ui.ppid = 1;
+        let orphan = BTreeMap::from([(updater.id(), ui)]);
+        assert_eq!(
+            client.status_with(|| Ok(orphan.clone())),
+            Ok(SteamStatus::Starting)
+        );
+        assert_eq!(client.restart_requested, Some(since));
+        drop(updater.stdin.take());
+        updater.wait().unwrap();
         let mut helper = blocked_process(&root.join("steamwebhelper"));
         let h = process::info(helper.id()).unwrap();
         assert_eq!(

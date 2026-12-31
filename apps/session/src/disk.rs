@@ -257,10 +257,34 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn invalidate_usage(&mut self, id: Uuid) -> Result<()> {
+    fn clear_usage(db: &rusqlite::Connection, id: Uuid) -> Result<()> {
         for part in PARTS {
-            index::invalidate(&self.db, &part.resource(id))?;
+            index::invalidate(db, &part.resource(id))?;
         }
+        Ok(())
+    }
+
+    // Save settlement cannot wait behind a database writer. Cache entries
+    // also expire independently when storage is temporarily unavailable.
+    pub(super) fn try_invalidate_save_usage(&mut self, id: Uuid) -> Result<bool> {
+        let clear = (|| -> Result<()> {
+            let tx = db::try_write(&self.db)?;
+            Self::clear_usage(&tx, id)?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if clear.as_ref().is_err_and(db::storage_unavailable) {
+            return Ok(false);
+        }
+        clear?;
+        if self.disk.active {
+            self.scan_disk(true)?;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn invalidate_usage(&mut self, id: Uuid) -> Result<()> {
+        Self::clear_usage(&self.db, id)?;
         if self.disk.active {
             self.scan_disk(true)?;
         }

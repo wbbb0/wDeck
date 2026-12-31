@@ -332,11 +332,48 @@ pub fn preference<T: DeserializeOwned>(db: &Connection, key: &str) -> Result<Opt
         .optional()?;
     Ok(s.map(|s| serde_json::from_str(&s)).transpose()?)
 }
+const UPSERT_PREFERENCE: &str = "INSERT INTO preferences VALUES (?1,?2)
+    ON CONFLICT(name) DO UPDATE SET value=excluded.value";
+
 pub fn set<T: Serialize>(db: &Connection, key: &str, v: &T) -> Result<()> {
-    db.execute("INSERT INTO preferences VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
-        params![key,serde_json::to_string(v)?])?;
+    db.execute(UPSERT_PREFERENCE, params![key, serde_json::to_string(v)?])?;
     Ok(())
 }
+pub(super) fn storage_unavailable(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::*;
+    matches!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(|e| e.sqlite_error_code()),
+        Some(DatabaseBusy | DatabaseLocked | ReadOnly | DiskFull)
+    )
+}
+
+/// Persist a small save preference without waiting behind another writer.
+/// A trigger ignoring the update must not count as a durable acknowledgement.
+pub(super) fn save_preference<T: Serialize>(db: &Connection, key: &str, value: &T) -> Result<bool> {
+    let encoded = serde_json::to_string(value)?;
+    let result = (|| -> Result<bool> {
+        let tx = try_write(db)?;
+        let count = tx.execute(UPSERT_PREFERENCE, params![key, encoded])?;
+        if count != 1
+            || !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM preferences WHERE name=?1 AND value=?2)",
+                params![key, encoded],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    })();
+    match result {
+        Err(error) if storage_unavailable(&error) => Ok(false),
+        other => other,
+    }
+}
+
 pub fn theme(db: &Connection) -> Result<Theme> {
     Ok(preference(db, "theme")?.unwrap_or_default())
 }

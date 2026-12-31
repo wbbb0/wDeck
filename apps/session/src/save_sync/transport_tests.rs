@@ -235,7 +235,7 @@ impl Installation {
             let worker = scope.spawn(move || job.execute(&Cell::new(None), false));
             for event in rx {
                 match event {
-                    Message::Commit(1, grant) => {
+                    Message::Commit(1, _, grant) => {
                         grants += 1;
                         grant.send(true).expect("live commit request");
                     }

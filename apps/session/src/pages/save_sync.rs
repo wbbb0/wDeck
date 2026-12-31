@@ -372,7 +372,10 @@ impl Core {
 
     fn save_sync_config(&mut self, next: Config) -> Result<()> {
         if next != self.save_config {
-            next.store(&self.db)?;
+            if !next.store(&self.db)? {
+                self.inform("暂时无法保存同步设置，请重试");
+                return Ok(());
+            }
             self.save_config = next;
             if self.sync_config_changed().is_err() {
                 self.inform("设置已保存，无法刷新同步状态");

@@ -13,6 +13,8 @@ struct Memory {
     downloads: usize,
     fail: Option<String>,
     lost: bool,
+    proofs: Vec<CommitProof>,
+    refuse: Option<usize>,
     competing_chunks: bool,
     race: Option<BTreeMap<Vec<String>, Vec<u8>>>,
 }
@@ -37,6 +39,15 @@ impl Store for Memory {
             return Err(limit());
         }
         Ok(data)
+    }
+
+    fn authorize(&mut self, proof: &CommitProof) -> Result<()> {
+        self.proofs
+            .push(serde_json::from_slice(&serde_json::to_vec(proof)?)?);
+        if self.refuse == Some(self.proofs.len()) {
+            return Err(changed());
+        }
+        Ok(())
     }
 
     fn put(&mut self, path: &[String], data: &[u8]) -> Result<bool> {
@@ -130,6 +141,30 @@ impl Client {
             &Cancellation::default(),
         )?);
         Ok(())
+    }
+    fn inspect_lost(&self, store: &mut Memory, proof: &CommitProof) -> Result<Outcome> {
+        let output = self._root.path().join("must-not-download");
+        let before = (store.data.len(), store.proofs.len(), store.downloads);
+        let answer = inspect_commit(
+            store,
+            Request {
+                game: self.game,
+                device: &self.device,
+                now_ms: self.now,
+                local: self.local.as_deref(),
+                output: &output,
+                base: self.base.as_ref(),
+                operation: Operation::Inspect,
+            },
+            proof,
+            &Cancellation::default(),
+        )?;
+        assert_eq!(
+            before,
+            (store.data.len(), store.proofs.len(), store.downloads)
+        );
+        assert!(!output.exists());
+        Ok(answer)
     }
     fn do_run(&mut self, store: &mut Memory, operation: Operation) -> Result<Outcome> {
         let output = self._root.path().join(Uuid::new_v4().to_string());
@@ -403,10 +438,19 @@ fn interrupted_publication_retries_orphans_and_lost_receipt_without_extra_branch
     store.fail = Some("versions".into());
     assert!(a.do_run(&mut store, Operation::Sync).is_err());
     assert!(games(&mut store)?.is_empty());
+    let unissued = store.proofs.last().unwrap().clone();
+    assert_eq!(a.inspect_lost(&mut store, &unissued)?.status, Status::Ahead);
     store.fail = None;
     store.lost = true;
     assert!(a.do_run(&mut store, Operation::Sync).is_err());
     assert!(a.base.is_none());
+    let issued = store.proofs.last().unwrap().clone();
+    let checked = a.inspect_lost(&mut store, &issued)?;
+    assert_eq!(checked.status, Status::Current);
+    assert_eq!(
+        checked.base.as_ref().unwrap().parent.as_ref(),
+        Some(&issued.version)
+    );
     let retry = a.do_run(&mut store, Operation::Sync)?;
     assert_eq!(retry.status, Status::Current);
     assert_eq!(store.puts, 1);
@@ -919,5 +963,93 @@ fn invalid_resolution_cannot_invent_a_deletion_or_replace_a_parent() -> Result<(
     publish(&mut store, game, "versions", &serde_json::to_vec(&fake)?)?;
     assert!(a.do_run(&mut store, Operation::Sync).is_err());
     assert_eq!(fs::read(a.path().join("slot"))?, b"good");
+    Ok(())
+}
+
+#[test]
+fn uncertain_choice_rechecks_each_grant_and_never_replays_a_decision() -> Result<()> {
+    let game = Uuid::new_v4();
+    let mut store = Memory::default();
+    let mut a = Client::new(game)?;
+    let mut b = Client::new(game)?;
+    a.write("remote")?;
+    a.do_run(&mut store, Operation::Upload)?;
+    b.write("local")?;
+    let conflict = b.do_run(&mut store, Operation::Inspect)?;
+    let choose = Operation::Choose {
+        ticket: conflict.ticket,
+        version: Some(conflict.heads[0].id.clone()),
+    };
+    // A protective save succeeds, then the second grant is withdrawn.
+    let mut denied = store.clone();
+    denied.refuse = Some(3);
+    assert!(b.do_run(&mut denied, choose.clone()).is_err());
+    assert_eq!(denied.proofs.len(), 3);
+    assert_eq!(denied.list(&namespace(game, "versions"))?.len(), 2);
+    for proof in std::mem::take(&mut denied.proofs).into_iter().skip(1) {
+        assert_eq!(b.inspect_lost(&mut denied, &proof)?.status, Status::Stale);
+    }
+    let original = b.local.clone();
+    let merged = b.do_run(&mut store, choose)?;
+    assert_eq!(merged.status, Status::Downloaded);
+    let applied = b.local.clone();
+    let commit = store.proofs.last().unwrap().clone();
+    let apply = CommitProof::apply(&merged, [1; 32], true)?;
+    b.base = None;
+    b.local = original;
+    assert_eq!(b.inspect_lost(&mut store, &commit)?.status, Status::Stale);
+    assert_eq!(b.inspect_lost(&mut store, &apply)?.status, Status::Stale);
+    assert_eq!(fs::read(b.path().join("slot"))?, b"local");
+    b.local = applied;
+    let recovered = b.inspect_lost(&mut store, &apply)?;
+    assert_eq!(recovered.status, Status::Current);
+    assert_eq!(recovered.base, merged.base);
+    b.base = recovered.base;
+    let prior = merged.undo.iter().find(|v| v.device == b.device).unwrap();
+    let undone = b.do_run(
+        &mut store,
+        Operation::Undo {
+            ticket: merged.ticket,
+            version: prior.id.clone(),
+        },
+    )?;
+    let undo = CommitProof::apply(&undone, [1; 32], true)?;
+    assert_eq!(b.inspect_lost(&mut store, &undo)?.status, Status::Current);
+    b.write("new local")?;
+    assert_eq!(b.inspect_lost(&mut store, &undo)?.status, Status::Stale);
+    a.write("new remote")?;
+    a.do_run(&mut store, Operation::Upload)?;
+    assert_eq!(b.inspect_lost(&mut store, &undo)?.status, Status::Stale);
+    assert_eq!(fs::read(b.path().join("slot"))?, b"new local");
+    Ok(())
+}
+
+#[test]
+fn tombstone_verification_requires_absence_not_a_valid_empty_tree() -> Result<()> {
+    let mut store = Memory::default();
+    let mut a = Client::new(Uuid::new_v4())?;
+    a.write("old")?;
+    let sync = a.do_run(&mut store, Operation::Upload)?;
+    let old = a.local.clone();
+    let deleted = a.do_run(
+        &mut store,
+        Operation::Delete {
+            ticket: sync.ticket,
+        },
+    )?;
+    let apply = CommitProof::apply(&deleted, [1; 32], true)?;
+    assert!(apply.has_tree_at([1; 32]));
+    assert!(!apply.has_tree_at([2; 32]));
+    let publication = store.proofs.last().unwrap().clone();
+    a.base = sync.base;
+    for proof in [publication, apply] {
+        a.local = None;
+        assert_eq!(a.inspect_lost(&mut store, &proof)?.status, Status::Current);
+        a.local = old.clone();
+        if a.path().join("slot").exists() {
+            fs::remove_file(a.path().join("slot"))?;
+        }
+        assert_eq!(a.inspect_lost(&mut store, &proof)?.status, Status::Stale);
+    }
     Ok(())
 }

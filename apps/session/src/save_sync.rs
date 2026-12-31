@@ -4,6 +4,7 @@ mod association;
 #[path = "save_sync/pages.rs"]
 mod presentation;
 mod scheduler;
+mod settlement;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -12,31 +13,69 @@ use crate::{library::intent::Step, pages::View};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wdeck_saves::{
-    sync::{Baseline, Device, Operation, Outcome, Status as SyncStatus},
+    sync::{Baseline, CommitProof, Device, Operation, Outcome, Status as SyncStatus},
     Cancellation,
 };
 use worker::{Message, Reply};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Review {
+    Commit {
+        origin: wdeck_storage::RootIdentity,
+        position: u64,
+        proof: Box<CommitProof>,
+    },
+    // Local play was allowed without a trustworthy launch snapshot.
+    Compare,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Pair {
     group: Option<Uuid>,
     base: Option<Baseline>,
     last: u64,
     pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<Review>,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Track {
     disabled: bool,
     target: Option<RemotePath>,
     pair: Pair,
+    // Only unfinished work is kept when writing a different destination.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parked: Vec<(RemotePath, Pair)>,
 }
 impl Track {
     fn bind(&mut self, target: &Option<RemotePath>) {
-        if self.target != *target {
-            self.target.clone_from(target);
-            self.pair = Pair::default();
+        if self.target == *target {
+            return;
         }
+        let next = self
+            .parked
+            .iter()
+            .position(|(dir, _)| Some(dir) == target.as_ref())
+            .map(|i| self.parked.swap_remove(i).1)
+            .unwrap_or_default();
+        if let Some(old) = self.target.take() {
+            if self.pair.pending || self.pair.review.is_some() {
+                self.parked.push((old, std::mem::take(&mut self.pair)));
+            }
+        }
+        self.target.clone_from(target);
+        self.pair = next;
     }
+    fn pair_at(&self, target: &Option<RemotePath>) -> Option<&Pair> {
+        if self.target == *target {
+            return Some(&self.pair);
+        }
+        self.parked
+            .iter()
+            .find(|(dir, _)| Some(dir) == target.as_ref())
+            .map(|(_, p)| p)
+    }
+
     fn key(id: Uuid) -> String {
         format!("player_sync.{id}")
     }
@@ -48,6 +87,7 @@ enum Kind {
     Local,
     Upload,
     Prefetch,
+    Inspect,
     Batch,
     Manual,
     Resolve(Operation),
@@ -70,9 +110,11 @@ struct Active {
     kind: Kind,
     install: Option<wdeck_workflow::Installation>,
     login: Option<wdeck_remote::LoginRevision>,
+    target: RemotePath,
     stop: Cancellation,
     started: Instant,
     committing: bool,
+    denied: bool,
     intent: Option<Uuid>,
 }
 
@@ -87,6 +129,17 @@ struct Detail {
     checked: Option<Instant>,
     retry: Option<Instant>,
     notified: bool,
+}
+
+impl Detail {
+    fn awaiting_user(&self) -> bool {
+        self.decision.is_some()
+            || !self.groups.is_empty()
+            || self
+                .result
+                .as_ref()
+                .is_some_and(|out| matches!(out.status, SyncStatus::Conflict | SyncStatus::Stale))
+    }
 }
 
 pub(crate) struct State {
@@ -107,6 +160,8 @@ pub(crate) struct State {
     next_tick: Instant,
     initial: bool,
     launched: HashSet<Uuid>,
+    // Only for a failed local-play/exit write. Never replaces committed facts.
+    unrecorded: HashMap<Uuid, RemotePath>,
     manual_all: Option<(HashSet<Uuid>, usize)>,
 }
 
@@ -153,6 +208,7 @@ impl State {
             next_tick: now,
             initial: true,
             launched: HashSet::new(),
+            unrecorded: HashMap::new(),
             manual_all: None,
         })
     }
@@ -173,17 +229,11 @@ impl State {
     fn cancel(&mut self, id: Uuid) {
         self.queue.retain(|(i, _, _)| *i != id);
         if let Some(a) = self.active.get(&id) {
-            a.stop.cancel()
+            a.stop.cancel();
+            if let Some(d) = self.details.get_mut(&id) {
+                d.task = None;
+            }
         }
-    }
-    fn status(&self, id: Uuid) -> GameTask {
-        if let Some(task) = self.details.get(&id).and_then(|d| d.task.as_ref()) {
-            return task.clone();
-        }
-        if self.tracks.get(&id).is_some_and(|t| t.pair.pending) {
-            return card(GameTaskKind::PendingUpload, "等待上传");
-        }
-        card(GameTaskKind::Idle, "")
     }
 }
 
@@ -201,14 +251,41 @@ impl Core {
             && self.save_config.target.is_some()
             && !self.sync.tracks.get(&id).is_some_and(|t| t.disabled)
     }
-    pub(crate) fn save_badge(&self, r: &db::Record) -> Option<GameTask> {
-        (r.steam.is_none() && r.install.runner != Runner::Steam && self.sync_enabled(r.install.id))
-            .then(|| self.sync.status(r.install.id))
+    fn sync_status(&self, id: Uuid) -> GameTask {
+        if let Some(task) = self.sync.details.get(&id).and_then(|d| d.task.as_ref()) {
+            return task.clone();
+        }
+        let pair = self
+            .sync
+            .tracks
+            .get(&id)
+            .and_then(|t| t.pair_at(&self.save_config.target));
+        if self.missed_play(id) || pair.is_some_and(|p| p.review.is_some()) {
+            return card(GameTaskKind::Failed, "存档有待核对");
+        }
+        if pair.is_some_and(|p| p.pending) {
+            return card(GameTaskKind::PendingUpload, "等待上传");
+        }
+        card(GameTaskKind::Idle, "")
     }
-    fn save_track(&mut self, id: Uuid, track: Track) -> Result<()> {
-        db::set(&self.db, &Track::key(id), &track)?;
+    pub(crate) fn save_badge(&self, r: &db::Record) -> Option<GameTask> {
+        self.eligible(r).then(|| self.sync_status(r.install.id))
+    }
+    // false means the transaction could not be committed. Keep the last
+    // committed mirror intact and let the caller retain the user's decision.
+    fn save_track(&mut self, id: Uuid, track: Track) -> Result<bool> {
+        if self.track(id) == track {
+            return Ok(true);
+        }
+        if track.parked.len() > 8 {
+            return Ok(false);
+        }
+        let key = Track::key(id);
+        if !db::save_preference(&self.db, &key, &track)? {
+            return Ok(false);
+        }
         self.sync.tracks.insert(id, track);
-        Ok(())
+        Ok(true)
     }
     fn track(&self, id: Uuid) -> Track {
         let mut t = self.sync.tracks.get(&id).cloned().unwrap_or_default();
@@ -229,20 +306,30 @@ impl Core {
         devices
     }
     pub(crate) fn sync_config_changed(&mut self) -> Result<()> {
-        self.cancel_sync_launch();
+        if self.sync.launch.is_some() {
+            self.cancel_launch_intent();
+        }
         for a in self.sync.active.values() {
             a.stop.cancel()
         }
         self.sync.queue.clear();
-        self.sync.details.clear();
+        self.sync.details.retain(|id, d| {
+            d.awaiting_user()
+                && self
+                    .sync
+                    .tracks
+                    .get(id)
+                    .is_some_and(|t| t.target == self.save_config.target)
+        });
         self.sync.launched.retain(|id| {
             self.sync
                 .tracks
                 .get(id)
                 .is_some_and(|t| t.target == self.save_config.target)
+                || self.sync.unrecorded.get(id) == self.save_config.target.as_ref()
         });
-        for t in self.sync.tracks.values_mut() {
-            t.bind(&self.save_config.target);
+        for track in self.sync.tracks.values_mut() {
+            track.bind(&self.save_config.target);
         }
         self.sync.manual_all = None;
         self.sync.summary.clear();
@@ -297,6 +384,10 @@ impl Core {
                 d.decision = None;
             }
             self.sync.cancel(id);
+            let pair = self.track(id).pair;
+            if pair.pending || pair.review.is_some() || self.missed_play(id) {
+                self.sync.details.entry(id).or_default().retry = Some(Instant::now());
+            }
         }
     }
     fn launch_active(&self, id: Uuid, intent: Uuid) -> bool {
@@ -317,58 +408,110 @@ impl Core {
         Ok(())
     }
     pub(crate) fn game_sync_reload(&mut self, games: &[db::Record]) {
+        // Called before Core.games is replaced. Compare the complete binding,
+        // including volume proof and position, not just installation UUIDs.
+        let prior: HashMap<_, _> = self.games.iter().map(|g| (g.install.id, g)).collect();
+        let current: HashMap<_, _> = games.iter().map(|g| (g.install.id, g)).collect();
+        let same = |id: &Uuid| {
+            prior
+                .get(id)
+                .zip(current.get(id))
+                .is_some_and(|(a, b)| a.install == b.install)
+        };
         let live: HashSet<_> = games
             .iter()
-            .filter(|g| g.steam.is_none() && !g.hidden && g.available)
+            .filter(|g| self.eligible(g))
             .map(|g| g.install.id)
             .collect();
-        self.sync.details.retain(|i, _| live.contains(i));
-        self.sync.launched.retain(|id| live.contains(id));
+        self.sync
+            .details
+            .retain(|id, d| same(id) && (live.contains(id) || d.awaiting_user()));
+        self.sync
+            .unrecorded
+            .retain(|id, _| current.contains_key(id));
         self.sync
             .queue
-            .retain(|(i, _, _)| i.is_nil() || live.contains(i));
+            .retain(|(id, _, _)| id.is_nil() || live.contains(id) && same(id));
         for (id, a) in &self.sync.active {
             if !id.is_nil()
-                && !games
-                    .iter()
-                    .any(|g| live.contains(id) && a.install.as_ref() == Some(&g.install))
+                && (!live.contains(id) || current.get(id).map(|g| &g.install) != a.install.as_ref())
             {
-                a.stop.cancel()
+                a.stop.cancel();
             }
         }
-        if self.save_config.enabled && !self.sync.initial {
-            let prior: HashSet<_> = self.games.iter().map(|g| g.install.id).collect();
-            for id in live.difference(&prior) {
-                if self.sync_enabled(*id) {
-                    self.request_sync(*id, Kind::Prefetch)
-                }
-            }
+        if !self.sync.initial {
+            let mut changed = games
+                .iter()
+                .filter(|g| {
+                    let id = g.install.id;
+                    live.contains(&id)
+                        && (!same(&id) || !prior.get(&id).is_some_and(|old| self.eligible(old)))
+                })
+                .map(|g| (g.last_played, g.install.id))
+                .collect::<Vec<_>>();
+            changed.sort_unstable_by(|a, b| b.cmp(a));
+            self.resume_library(&changed);
         }
     }
+
     pub(crate) fn sync_exit(&mut self, id: Uuid) -> Result<()> {
-        if !self.sync.launched.remove(&id)
-            || !self.sync_enabled(id)
-            || !self
-                .games
-                .iter()
-                .any(|r| r.install.id == id && r.steam.is_none())
-        {
+        if !self.sync.launched.remove(&id) {
             return Ok(());
         }
         let mut track = self.track(id);
         track.pair.pending = true;
-        self.save_track(id, track)?;
-        self.request_sync(id, Kind::Upload);
+        if self.missed_play(id) {
+            track.pair.review.get_or_insert(Review::Compare);
+        }
+        if !self.save_track(id, track)? {
+            self.remember_play(id);
+            self.sync_notify(id, "暂时无法记录存档状态，将重新核对")?;
+            return self.sync_refresh(id);
+        }
+        self.sync.unrecorded.remove(&id);
+        if self
+            .games
+            .iter()
+            .any(|g| g.install.id == id && self.eligible(g))
+        {
+            self.resume_sync(id, false);
+        }
         self.sync_refresh(id)
     }
-    pub(crate) fn shared_save_changed(&mut self, id: Uuid) -> Result<()> {
+
+    fn missed_play(&self, id: Uuid) -> bool {
+        self.sync
+            .unrecorded
+            .get(&id)
+            .is_some_and(|dir| Some(dir) == self.save_config.target.as_ref())
+    }
+
+    fn remember_play(&mut self, id: Uuid) {
+        if let Some(dir) = self.save_config.target.clone() {
+            self.sync.unrecorded.insert(id, dir);
+        }
+        let d = self.sync.details.entry(id).or_default();
+        d.retry = Some(Instant::now() + scheduler::RETRY);
+        d.task = Some(card(
+            GameTaskKind::Failed,
+            "暂时无法记录存档状态，将重新核对",
+        ));
+    }
+
+    pub(crate) fn shared_save_changed(&mut self, id: Uuid) -> Result<bool> {
         if self.sync_enabled(id) {
             let mut track = self.track(id);
             track.pair.pending = true;
-            self.save_track(id, track)?;
+            if !self.save_track(id, track)? {
+                return Ok(false);
+            }
         }
         self.sync.details.remove(&id);
-        self.sync_refresh(id)
+        if self.sync_enabled(id) {
+            self.resume_sync(id, false);
+        }
+        self.sync_refresh(id)?;
+        Ok(true)
     }
     pub(crate) fn sync_notice_game(&self, route: &str) -> Option<db::Record> {
         let id = route.strip_prefix("save-sync:")?.parse::<Uuid>().ok()?;

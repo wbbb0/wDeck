@@ -45,7 +45,10 @@ fn add_versions(page: &mut Page, detail: &Detail, home: bool) {
         return;
     };
     if matches!(outcome.status, SyncStatus::Conflict | SyncStatus::Stale) {
-        if detail.local == Some(true) {
+        if outcome.heads.is_empty() {
+            // No remote parent exists for a whole-tree choice.
+            page.push(choice("separate", "作为独立游戏同步"));
+        } else if detail.local == Some(true) {
             page.push(choice("choose", "保留本机进度").note(detail.local_description.clone()));
         }
         for v in outcome.heads.iter().take(64) {
@@ -121,7 +124,7 @@ impl Core {
         if !self.sync_enabled(id) {
             return "存档同步已关闭".into();
         }
-        let task = self.sync.status(id);
+        let task = self.sync_status(id);
         if task.detail.is_empty() {
             return "跟随全局设置".into();
         }
@@ -135,7 +138,7 @@ impl Core {
         if id.is_nil() {
             return Ok(());
         }
-        let badge = self.sync_enabled(id).then(|| self.sync.status(id));
+        let badge = self.sync_enabled(id).then(|| self.sync_status(id));
         self.set_home_task(&id.to_string(), badge);
         if self.pages.view(Role::Home) == Some(View::LaunchSync(id)) {
             self.render_page(Role::Home)?;
@@ -238,7 +241,11 @@ impl Core {
                         add_versions(&mut block, d, false)
                     }
                 }
-                if let Some(group) = t.pair.group {
+                if let Some(group) = t
+                    .pair
+                    .group
+                    .filter(|_| block.field("sync.separate").is_none())
+                {
                     block.push(
                         choice("separate", "分开同步")
                             .note(format!("当前存档组 {}", &group.simple().to_string()[..8])),
@@ -304,12 +311,27 @@ impl Core {
         let mut track = self.track(id);
         if !home && action == "mode" {
             ensure!(matches!(value, "0" | "1"));
+            if track.disabled == (value == "1") {
+                return Ok(());
+            }
             track.disabled = value == "1";
-            self.save_track(id, track)?;
+            if !self.save_track(id, track)? {
+                self.inform("无法保存存档同步设置，请重试");
+                return self.render_page(role);
+            }
             self.sync.cancel(id);
-            self.sync.details.remove(&id);
-            if self.sync_enabled(id) {
-                self.request_sync(id, Kind::Prefetch)
+            if let Some(detail) = self.sync.details.get_mut(&id) {
+                detail.decision = None;
+                if !detail.awaiting_user() {
+                    self.sync.details.remove(&id);
+                }
+            }
+            if self
+                .games
+                .iter()
+                .any(|g| g.install.id == id && self.eligible(g))
+            {
+                self.resume_sync(id, true);
             }
             return self.sync_refresh(id);
         }
@@ -318,11 +340,15 @@ impl Core {
         }
         let d = self.sync.details.entry(id).or_default();
         let op = match action {
-            "accept" => match d.decision.take() {
-                Some(Decision::Resolve(op, _)) => Kind::Resolve(op),
+            "accept" => match d.decision.as_ref() {
+                Some(Decision::Resolve(op, _)) => {
+                    let op = op.clone();
+                    d.decision = None;
+                    Kind::Resolve(op)
+                }
                 Some(decision) => {
                     let group = match decision {
-                        Decision::Join(group, _) => group,
+                        Decision::Join(group, _) => *group,
                         Decision::Separate => Uuid::new_v4(),
                         _ => unreachable!(),
                     };
@@ -330,7 +356,10 @@ impl Core {
                         group: Some(group),
                         ..Pair::default()
                     };
-                    self.save_track(id, track)?;
+                    if !self.save_track(id, track)? {
+                        self.inform("无法保存存档关联，请重试");
+                        return self.render_page(role);
+                    }
                     self.sync.details.remove(&id);
                     if home {
                         Kind::Play

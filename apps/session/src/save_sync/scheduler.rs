@@ -3,10 +3,71 @@ use super::*;
 // At most one worker per installation. Leave a slot free for an explicit
 // launch when warming the library. Never let a retry overtake a later play.
 const WORKERS: usize = 2;
+const RECENT: usize = 12;
 const CHECK_AGE: Duration = Duration::from_secs(30);
-const RETRY: Duration = Duration::from_secs(60);
+pub(super) const RETRY: Duration = Duration::from_secs(60);
 
 impl Core {
+    pub(super) fn eligible(&self, r: &db::Record) -> bool {
+        !r.hidden
+            && r.available
+            && r.steam.is_none()
+            && r.install.runner != Runner::Steam
+            && !r.install.id.is_nil()
+            && r.install.origin.is_some()
+            && r.install.relative_entry().is_ok()
+            && self.sync_enabled(r.install.id)
+    }
+
+    // Stable eligibility is checked by callers against the new record, even
+    // during a library reload. pump_sync rechecks transient locks at dispatch.
+    pub(super) fn resume_sync(&mut self, id: Uuid, prefetch: bool) {
+        if self.sync.launch.is_some_and(|(game, _)| game == id) {
+            return;
+        }
+        if let Some(detail) = self.sync.details.get_mut(&id).filter(|d| d.awaiting_user()) {
+            detail.retry = None;
+            detail.task = Some(card(
+                GameTaskKind::Conflict,
+                if detail.groups.is_empty() {
+                    "请选择存档"
+                } else {
+                    "请选择要关联的游戏"
+                },
+            ));
+            return;
+        }
+        let pair = self
+            .sync
+            .tracks
+            .get(&id)
+            .and_then(|t| t.pair_at(&self.save_config.target));
+        let op = if pair.is_some_and(|p| p.review.is_some()) || self.missed_play(id) {
+            Kind::Inspect
+        } else if pair.is_some_and(|p| p.pending) {
+            Kind::Upload
+        } else if prefetch {
+            Kind::Prefetch
+        } else {
+            return;
+        };
+        let queued = match op {
+            Kind::Upload => Some(card(GameTaskKind::PendingUpload, "等待上传")),
+            Kind::Inspect => Some(card(GameTaskKind::Syncing, "等待核对存档")),
+            _ => None,
+        };
+        self.request_sync(id, op);
+        if queued.is_some()
+            && self
+                .sync
+                .queue
+                .iter()
+                .any(|(game, kind, _)| *game == id && matches!(kind, Kind::Upload | Kind::Inspect))
+        {
+            self.sync.details.entry(id).or_default().task = queued;
+        }
+    }
+
     pub(super) fn request_sync(&mut self, id: Uuid, kind: Kind) {
         self.queue_sync(id, kind, None)
     }
@@ -18,17 +79,20 @@ impl Core {
         {
             return;
         }
-        if matches!(kind, Kind::Batch | Kind::Upload)
+        if matches!(kind, Kind::Batch | Kind::Upload | Kind::Inspect)
             && (s
                 .queue
                 .iter()
                 .any(|(other, k, _)| *other == id && !k.silent())
-                || s.active.get(&id).is_some_and(|a| !a.kind.silent()))
+                || s.active
+                    .get(&id)
+                    .is_some_and(|a| !a.kind.silent() && !a.stop.is_cancelled()))
         {
             return;
         }
         if kind.silent()
-            && (s.queue.iter().any(|(other, _, _)| *other == id) || s.active.contains_key(&id))
+            && (s.queue.iter().any(|(other, _, _)| *other == id)
+                || s.active.get(&id).is_some_and(|a| !a.stop.is_cancelled()))
         {
             return;
         }
@@ -51,22 +115,11 @@ impl Core {
         let ids: Vec<_> = self
             .games
             .iter()
-            .filter(|r| {
-                !r.hidden
-                    && r.steam.is_none()
-                    && r.available
-                    && self.sync_enabled(r.install.id)
-                    && self.launch_step_available(r)
-            })
+            .filter(|r| self.eligible(r) && (kind != Kind::Batch || self.launch_step_available(r)))
             .map(|r| (r.last_played, r.install.id))
             .collect();
         let mut order = ids;
         order.sort_unstable_by(|a, b| b.cmp(a));
-        let limit = if kind == Kind::Prefetch {
-            12
-        } else {
-            order.len()
-        };
         if kind == Kind::Batch {
             let mut queued: HashSet<_> = self
                 .sync
@@ -88,11 +141,7 @@ impl Core {
                 .filter(|id| {
                     !queued.contains(id)
                         && !self.sync.launch.is_some_and(|(g, _)| g == *id)
-                        && !self
-                            .sync
-                            .details
-                            .get(id)
-                            .is_some_and(|d| d.decision.is_some())
+                        && !self.sync.details.get(id).is_some_and(Detail::awaiting_user)
                 })
                 .collect();
             self.sync.queue.retain(|(id, _, _)| !batch.contains(id));
@@ -103,15 +152,25 @@ impl Core {
             }
             return batch.len();
         }
-        for &(_, id) in order.iter().take(limit) {
-            let op = if kind == Kind::Prefetch && self.track(id).pair.pending {
-                Kind::Upload
-            } else {
-                kind.clone()
-            };
-            self.request_sync(id, op)
+        self.resume_library(&order);
+        RECENT.min(order.len())
+    }
+
+    pub(super) fn resume_library(&mut self, order: &[(i64, Uuid)]) {
+        for (n, &(_, id)) in order.iter().enumerate() {
+            self.resume_sync(id, n < RECENT);
         }
-        limit.min(order.len())
+        if !order.is_empty() {
+            self.sync
+                .queue
+                .make_contiguous()
+                .sort_by_key(|(_, kind, _)| match kind {
+                    Kind::Inspect => 1,
+                    Kind::Upload => 2,
+                    Kind::Prefetch => 3,
+                    _ => 0,
+                });
+        }
     }
     pub(crate) fn prefetch_game(&mut self, id: Uuid) {
         if !self.sync_enabled(id)
@@ -122,12 +181,14 @@ impl Core {
         {
             return;
         }
-        if !self.games.iter().any(|r| {
-            r.install.id == id && r.steam.is_none() && r.available && self.launch_step_available(r)
-        }) {
+        if !self
+            .games
+            .iter()
+            .any(|r| r.install.id == id && self.eligible(r) && self.launch_step_available(r))
+        {
             return;
         }
-        self.request_sync(id, Kind::Prefetch);
+        self.resume_sync(id, true);
         if let Some(i) = self
             .sync
             .queue
@@ -173,22 +234,6 @@ impl Core {
         if self.sync.initial || reconnect {
             self.sync.initial = false;
             self.enqueue_library(Kind::Prefetch);
-            // A failed upload survives restarts even for games outside the recent row.
-            for game in &self.games {
-                let id = game.install.id;
-                if !game.hidden
-                    && game.available
-                    && game.steam.is_none()
-                    && self.sync_enabled(id)
-                    && self
-                        .sync
-                        .tracks
-                        .get(&id)
-                        .is_some_and(|t| t.target == self.save_config.target && t.pair.pending)
-                {
-                    self.sync.details.entry(id).or_default().retry = Some(now);
-                }
-            }
         }
         if now >= self.sync.retry || reconnect {
             self.sync.retry = now + Duration::from_secs(5);
@@ -199,12 +244,23 @@ impl Core {
                 .filter_map(|(id, d)| d.retry.filter(|t| *t <= now || reconnect).map(|_| *id))
                 .collect();
             for id in due {
-                if !self.sync.active.contains_key(&id)
-                    && !self.sync.queue.iter().any(|x| x.0 == id)
-                    && self.sync_enabled(id)
+                if self
+                    .games
+                    .iter()
+                    .any(|g| g.install.id == id && self.eligible(g))
                     && !self.tasks.present(&id.to_string())
                 {
-                    self.request_sync(id, Kind::Upload)
+                    if self.missed_play(id) {
+                        let mut track = self.track(id);
+                        track.pair.pending = true;
+                        track.pair.review.get_or_insert(Review::Compare);
+                        if !self.save_track(id, track)? {
+                            self.remember_play(id);
+                            continue;
+                        }
+                        self.sync.unrecorded.remove(&id);
+                    }
+                    self.resume_sync(id, false)
                 }
             }
         }
@@ -249,7 +305,7 @@ impl Core {
             }) else {
                 break;
             };
-            let (id, kind, intent) = self.sync.queue.remove(pos).unwrap();
+            let (id, mut kind, intent) = self.sync.queue.remove(pos).unwrap();
             if !self.sync_enabled(id) {
                 continue;
             }
@@ -265,32 +321,37 @@ impl Core {
             let game = self
                 .games
                 .iter()
-                .find(|r| {
-                    r.install.id == id
-                        && r.steam.is_none()
-                        && r.install.runner != Runner::Steam
-                        && !r.hidden
-                })
+                .find(|r| r.install.id == id && self.eligible(r))
                 .cloned();
             if !matches!(kind, Kind::Test | Kind::Heartbeat(_))
-                && !game
-                    .as_ref()
-                    .is_some_and(|r| r.available && self.launch_step_available(r))
+                && !game.as_ref().is_some_and(|r| {
+                    self.launch_step_available(r) && !self.share.saves.busy_for(id)
+                })
             {
                 if let Some(token) = intent {
                     self.cancel_sync_launch();
                     self.cancel_launch_step(id, token, Step::Sync);
                     self.inform("当前游戏状态已变化");
                 }
-                if kind == Kind::Upload && self.track(id).pair.pending {
+                if self.track(id).pair.pending
+                    || self.track(id).pair.review.is_some()
+                    || self.missed_play(id)
+                {
                     self.sync.details.entry(id).or_default().retry = Some(Instant::now() + RETRY);
                 }
                 self.finish_manual(id, &kind, false)?;
                 continue;
             }
-            let remote = self
-                .network
-                .sync_remote(self.save_config.target.as_ref().context("no target")?);
+            let target = self.save_config.target.clone().context("no target")?;
+            let mut pair = self.track(id).pair;
+            if self.missed_play(id) {
+                pair.review.get_or_insert(Review::Compare);
+                pair.pending = true;
+            }
+            if pair.review.is_some() && matches!(kind, Kind::Upload | Kind::Prefetch) {
+                kind = Kind::Inspect;
+            }
+            let remote = self.network.sync_remote(&target);
             let login = remote.as_ref().ok().map(|r| r.login_revision());
             let serial = self.sync.serial.wrapping_add(1);
             self.sync.serial = serial;
@@ -306,7 +367,7 @@ impl Core {
                     name: self.save_config.name.clone(),
                 },
                 remote,
-                pair: self.track(id).pair,
+                pair,
                 cache: self.sync.cache.clone(),
                 stop: stop.clone(),
                 tx: self.sync.tx.clone(),
@@ -316,6 +377,8 @@ impl Core {
                 Active {
                     serial,
                     login,
+                    target,
+                    denied: false,
                     kind: kind.clone(),
                     install: game.map(|g| g.install),
                     stop,
@@ -329,10 +392,8 @@ impl Core {
                 .spawn(move || task.perform())
                 .is_err()
             {
-                let active = self.sync.active.remove(&id).unwrap();
-                self.sync_done(
+                self.finish_sync(
                     id,
-                    active,
                     Err(worker::Failure {
                         message: "无法启动同步任务",
                         local: None,
@@ -342,8 +403,10 @@ impl Core {
             }
             if !kind.silent() && kind != Kind::Test {
                 let detail = self.sync.details.entry(id).or_default();
+                detail.retry = None;
                 detail.task = Some(match kind {
                     Kind::Upload => card(GameTaskKind::Uploading, "正在上传存档"),
+                    Kind::Inspect => card(GameTaskKind::Syncing, "正在核对存档"),
                     Kind::Local => card(GameTaskKind::Idle, "正在准备本地存档"),
                     _ => card(GameTaskKind::Syncing, "正在检查存档"),
                 });
@@ -352,43 +415,76 @@ impl Core {
         }
         Ok(())
     }
-    fn live_sync(&self, id: Uuid, a: &Active) -> bool {
+    pub(super) fn live_sync(&self, id: Uuid, a: &Active) -> bool {
         !a.stop.is_cancelled()
+            && self.save_config.target.as_ref() == Some(&a.target)
             && self.sync_enabled(id)
             && a.intent.is_none_or(|key| self.launch_active(id, key))
-            && (matches!(a.kind, Kind::Test | Kind::Heartbeat(_))
+            && (a.kind == Kind::Test
                 || self.games.iter().any(|g| {
                     Some(&g.install) == a.install.as_ref()
-                        && g.steam.is_none()
-                        && g.available
-                        && !g.hidden
-                        && self.launch_step_available(g)
+                        && self.eligible(g)
+                        && (matches!(a.kind, Kind::Heartbeat(_))
+                            || self.launch_step_available(g) && !self.share.saves.busy_for(id))
                 }))
+    }
+    pub(super) fn login_current(&self, a: &Active) -> bool {
+        a.login
+            .as_ref()
+            .is_some_and(|auth| auth.current() && self.network.available(&a.target).is_ok())
     }
 
     pub(crate) fn sync_message(&mut self, msg: Message) -> Result<()> {
         let serial = match &msg {
-            Message::Commit(s, _) | Message::Done(s, _) | Message::Progress(s, _) => *s,
+            Message::Commit(s, ..) | Message::Done(s, _) | Message::Progress(s, _) => *s,
         };
         let Some((&id, active)) = self.sync.active.iter().find(|(_, a)| a.serial == serial) else {
             return Ok(());
         };
         let live = self.live_sync(id, active);
-        let current = active.login.as_ref().is_none_or(|auth| {
-            auth.current()
-                && self
-                    .save_config
-                    .target
-                    .as_ref()
-                    .is_some_and(|dir| self.network.available(dir).is_ok())
-        });
+        let current = self.login_current(active);
         match msg {
-            Message::Commit(_, grant) => {
-                let allow = live && current && active.kind.can_commit();
+            Message::Commit(_, proof, grant) => {
+                let mut allow = live
+                    && current
+                    && active.kind.can_commit()
+                    && !active.denied
+                    && proof.device() == self.save_config.device;
+                let mut track = self.track(id);
+                allow &= (track.pair.review.is_none()
+                    || active.committing
+                    || matches!(active.kind, Kind::Resolve(_)))
+                    && track.pair.group.is_none_or(|group| group == proof.group())
+                    && !matches!(&track.pair.review, Some(Review::Commit { proof: first, .. }) if first.group() != proof.group());
                 if allow {
-                    self.sync.active.get_mut(&id).unwrap().committing = true
+                    let install = active
+                        .install
+                        .as_ref()
+                        .context("missing sync installation")?;
+                    track.pair.review = Some(Review::Commit {
+                        origin: install
+                            .origin
+                            .clone()
+                            .context("missing installation origin")?,
+                        position: install.position_version,
+                        proof,
+                    });
+                    allow =
+                        self.save_track(id, track)? && self.login_current(&self.sync.active[&id]);
+                    let active = self.sync.active.get_mut(&id).unwrap();
+                    active.denied = !allow;
+                    active.committing |= allow;
+                    if allow {
+                        // The next stage can invalidate every previously offered
+                        // choice. Cancellation must resume inspection, never that ticket.
+                        if let Some(detail) = self.sync.details.get_mut(&id) {
+                            detail.result = None;
+                            detail.groups.clear();
+                            detail.decision = None;
+                        }
+                    }
                 }
-                let _ = grant.send(allow);
+                let _ = grant.try_send(allow);
             }
             Message::Progress(_, percent) if live && current && !active.kind.silent() => {
                 let mut task = if matches!(active.kind, Kind::Play) {
@@ -410,29 +506,7 @@ impl Core {
                 self.sync_refresh(id)?;
             }
             Message::Done(_, reply) => {
-                let a = self.sync.active.remove(&id).unwrap();
-                if live {
-                    let out = if current || matches!(&*reply, Ok(Reply::Local(..))) {
-                        *reply
-                    } else {
-                        Err(worker::Failure {
-                            message: "连接已更改，请重试",
-                            local: self.sync.details.get(&id).and_then(|d| d.local),
-                        })
-                    };
-                    self.sync_done(id, a, out)?;
-                } else {
-                    self.finish_manual(id, &a.kind, false)?;
-                    if let Some(token) = a.intent.filter(|key| self.sync.launch == Some((id, *key)))
-                    {
-                        self.cancel_sync_launch();
-                        self.cancel_launch_step(id, token, Step::Sync);
-                    }
-                    if let Some(d) = self.sync.details.get_mut(&id) {
-                        d.task = None;
-                    }
-                    self.sync_refresh(id)?;
-                }
+                self.finish_sync(id, *reply)?;
                 self.pump_sync()?;
             }
             _ => (),
@@ -460,7 +534,7 @@ impl Core {
         }
         Ok(())
     }
-    fn finish_manual(&mut self, id: Uuid, kind: &Kind, success: bool) -> Result<()> {
+    pub(super) fn finish_manual(&mut self, id: Uuid, kind: &Kind, success: bool) -> Result<()> {
         if *kind == Kind::Batch {
             if let Some((ids, failures)) = &mut self.sync.manual_all {
                 if !ids.remove(&id) {
@@ -484,146 +558,5 @@ impl Core {
             }
         }
         Ok(())
-    }
-    fn sync_done(
-        &mut self,
-        id: Uuid,
-        a: Active,
-        out: Result<Reply, worker::Failure>,
-    ) -> Result<()> {
-        if a.kind == Kind::Test {
-            self.sync.summary = match out {
-                Ok(_) => "连接测试成功",
-                Err(e) => e.message,
-            }
-            .into();
-            return self.refresh_save_settings();
-        }
-        if matches!(a.kind, Kind::Heartbeat(_)) {
-            return Ok(());
-        }
-        let mut track = self.track(id);
-        let mut detail = self.sync.details.remove(&id).unwrap_or_default();
-        detail.checked = Some(Instant::now());
-        detail.retry = None;
-        let mut permit = false;
-        let mut attention = None;
-        let mut success = false;
-        match out {
-            Err(failure) => {
-                detail.local = failure.local;
-                detail.groups.clear();
-                detail.result = None;
-                detail.decision = None;
-                detail.task = Some(card(GameTaskKind::Failed, failure.message));
-                if a.kind == Kind::Upload || track.pair.pending {
-                    detail.retry = Some(Instant::now() + RETRY);
-                    attention = Some(failure.message);
-                }
-            }
-            Ok(Reply::Associate(groups, local)) => {
-                detail.local = Some(local);
-                detail.groups = groups;
-                detail.result = None;
-                detail.task = Some(card(GameTaskKind::Conflict, "请选择要关联的游戏"));
-                attention = Some("请选择要关联的游戏");
-            }
-            Ok(Reply::Local(base, local)) => {
-                detail.local = local;
-                // An offline first play must still discover other editions on reconnect.
-                track.pair.base = base;
-                track.pair.pending = true;
-                detail.task = Some(card(GameTaskKind::PendingUpload, "本机游玩，稍后上传"));
-                permit = true;
-            }
-            Ok(Reply::Checked {
-                group,
-                result,
-                peers,
-                local,
-                registered,
-                local_description,
-            }) => {
-                for device in peers.iter().chain(result.heads.iter().map(|v| &v.device)) {
-                    if self.sync.devices.len() < 128 && device.id != self.save_config.device {
-                        self.sync.devices.insert(device.id, device.name.clone());
-                    }
-                }
-                let status = result.status;
-                detail.local_description = local_description;
-                if matches!(status, SyncStatus::Downloaded | SyncStatus::Deleted) {
-                    self.archives.close_view(id);
-                }
-                detail.groups.clear();
-                detail.local = Some(match status {
-                    SyncStatus::Deleted => false,
-                    SyncStatus::Downloaded => true,
-                    _ => local,
-                });
-                let conflict = matches!(status, SyncStatus::Conflict | SyncStatus::Stale);
-                let pending = matches!(status, SyncStatus::Ahead);
-                if !matches!(a.kind, Kind::Prefetch)
-                    || status == SyncStatus::Current && registered && !track.pair.pending
-                {
-                    if registered {
-                        track.pair.group = Some(group);
-                    }
-                    if result.base.is_some() {
-                        track.pair.base.clone_from(&result.base)
-                    }
-                    if !conflict {
-                        track.pair.pending = pending
-                    }
-                    if matches!(
-                        status,
-                        SyncStatus::Current
-                            | SyncStatus::Uploaded
-                            | SyncStatus::Downloaded
-                            | SyncStatus::Deleted
-                    ) {
-                        track.pair.last = worker::now_ms();
-                    }
-                }
-                let task = if conflict {
-                    attention = Some("两边都有进度，请选择要保留的存档");
-                    card(GameTaskKind::Conflict, "请选择存档")
-                } else if pending {
-                    card(GameTaskKind::PendingUpload, "等待上传")
-                } else if status == SyncStatus::Behind {
-                    card(GameTaskKind::Idle, "有更新的存档")
-                } else if let Some(device) = peers.first() {
-                    card(GameTaskKind::Idle, format!("{} 正在游玩", device.name))
-                } else {
-                    card(GameTaskKind::Idle, "已同步")
-                };
-                permit = !conflict && status != SyncStatus::Behind;
-                success = permit;
-                detail.task = Some(task);
-                detail.result = Some(result);
-                if success {
-                    detail.notified = false;
-                    self.notices.retire_task(&format!("save-sync:{id}"));
-                }
-            }
-            _ => return Ok(()),
-        }
-        if a.kind != Kind::Prefetch || success && track.pair.group.is_some() {
-            self.save_track(id, track)?;
-        }
-        self.sync.details.insert(id, detail);
-        self.finish_manual(id, &a.kind, success)?;
-        if let Some(intent) = a.intent {
-            if permit {
-                self.sync_refresh(id)?;
-                self.sync.heartbeat = Instant::now();
-                return self.release_sync_launch(id, intent);
-            }
-            if self.pages.view(Role::Home) != Some(View::LaunchSync(id)) {
-                self.push(Role::Home, View::LaunchSync(id))?;
-            }
-        } else if let Some(text) = attention.filter(|_| a.kind != Kind::Prefetch) {
-            self.sync_notify(id, text)?;
-        }
-        self.sync_refresh(id)
     }
 }

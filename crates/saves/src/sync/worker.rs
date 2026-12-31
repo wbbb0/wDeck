@@ -34,7 +34,34 @@ pub fn run(
     store: &mut dyn Store,
     request: Request<'_>,
     cancel: &Cancellation,
+    progress: impl FnMut(u64, u64),
+) -> Result<Outcome> {
+    run_inner(store, request, cancel, progress, None)
+}
+
+/// Reconcile a lost acknowledgement without ever staging a download, choosing
+/// a branch, or writing a remote object.
+pub fn inspect_commit(
+    store: &mut dyn Store,
+    request: Request<'_>,
+    proof: &CommitProof,
+    cancel: &Cancellation,
+) -> Result<Outcome> {
+    if request.operation != Operation::Inspect
+        || request.game != proof.group
+        || request.device.id != proof.device
+    {
+        return Err(changed());
+    }
+    run_inner(store, request, cancel, |_, _| {}, Some(proof))
+}
+
+fn run_inner(
+    store: &mut dyn Store,
+    request: Request<'_>,
+    cancel: &Cancellation,
     mut progress: impl FnMut(u64, u64),
+    proof: Option<&CommitProof>,
 ) -> Result<Outcome> {
     check_cancel(cancel)?;
     request.device.validate()?;
@@ -74,6 +101,9 @@ pub fn run(
         id,
         base: request.base.cloned(),
     };
+    if let Some(proof) = proof {
+        return worker.reconcile(proof);
+    }
     worker.execute()
 }
 
@@ -142,6 +172,32 @@ impl Worker<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    fn reconcile(&mut self, proof: &CommitProof) -> Result<Outcome> {
+        if let [head] = self.history.heads.as_slice() {
+            let record = self.history.get(head)?;
+            if head == &proof.version
+                && record.tree == proof.tree
+                && self.id == proof.tree
+                && proof
+                    .publication
+                    .is_none_or(|kind| kind == record.kind && record.device.id == proof.device)
+            {
+                self.adopt(&proof.version)?;
+                return self.outcome(Status::Current);
+            }
+        }
+        // Only an unissued ordinary save with both inputs unchanged may be
+        // scheduled again. Decisions, tombstones and applies need a fresh ticket.
+        if proof.publication == Some(Kind::Save)
+            && self.id == proof.before
+            && self.history.get(&proof.version).is_err()
+            && proof.heads == Some(digest(&serde_json::to_vec(&self.history.heads)?))
+        {
+            return self.execute();
+        }
+        self.outcome(Status::Stale)
     }
 
     fn execute(&mut self) -> Result<Outcome> {
@@ -268,7 +324,9 @@ impl Worker<'_, '_> {
         if confirmed && !unchanged {
             return Ok(None);
         }
-        let id = self.history.commit(self.io.store, record, self.io.cancel)?;
+        let id = self
+            .history
+            .commit(self.io.store, record, self.id.clone(), self.io.cancel)?;
         self.adopt(&id)?;
         Ok(Some(id))
     }
@@ -368,7 +426,9 @@ impl Worker<'_, '_> {
             return self.outcome(Stale);
         }
         let record = self.record(kind, parents, tree, bytes);
-        let id = self.history.commit(self.io.store, record, self.io.cancel)?;
+        let id = self
+            .history
+            .commit(self.io.store, record, self.id.clone(), self.io.cancel)?;
         if self.history.heads != [id.clone()] {
             return self.outcome(Conflict);
         }

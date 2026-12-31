@@ -1198,6 +1198,17 @@ fn web_save_receipt_restores_only_one_file_after_restart() -> Result<()> {
     assert_eq!(fs::read(live.join("config.ini"))?, b"mixed");
     assert!(live.join("empty").is_dir());
     assert!(p.web_restore([42; 32], &receipt, &c, || Ok(())).is_err());
+    use std::os::unix::fs::MetadataExt;
+    let inode = fs::metadata(live.join("slot1.sav"))?.ino();
+    assert!(p
+        .web_restore_or_confirm([42; 32], &receipt, &c, || anyhow::bail!("revoked"))
+        .is_err());
+    p.web_restore_or_confirm([42; 32], &receipt, &c, || Ok(()))?;
+    assert_eq!(fs::metadata(live.join("slot1.sav"))?.ino(), inode);
+    fs::write(live.join("slot2.sav"), b"newer")?;
+    assert!(p
+        .web_restore_or_confirm([42; 32], &receipt, &c, || Ok(()))
+        .is_err());
     receipt.discard(&store)?;
     assert!(!store
         .path

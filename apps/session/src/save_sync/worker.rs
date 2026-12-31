@@ -75,7 +75,7 @@ pub(super) struct Job {
 
 pub(crate) enum Message {
     Progress(u64, Option<u8>),
-    Commit(u64, Sender<bool>),
+    Commit(u64, Box<CommitProof>, Sender<bool>),
     Done(u64, Box<Result<Reply, Failure>>),
 }
 
@@ -186,13 +186,15 @@ impl Store for Remote<'_> {
         }
         Ok(data)
     }
+    fn authorize(&mut self, proof: &CommitProof) -> Result<()> {
+        self.check()?;
+        if let Some(job) = self.job {
+            job.grant(proof)?;
+        }
+        Ok(())
+    }
     fn put(&mut self, p: &[String], data: &[u8]) -> Result<bool> {
         self.check()?;
-        if matches!(p,[_,_,kind,_] if kind=="versions") {
-            if let Some(job) = self.job {
-                job.grant()?;
-            }
-        }
         let created = self.inner.put(p, data, &|| self.stopped())?;
         self.check()?;
         Ok(created)
@@ -267,9 +269,10 @@ impl Job {
         let _ = self.tx.send(Message::Done(self.serial, Box::new(result)));
     }
 
-    fn grant(&self) -> Result<()> {
+    fn grant(&self, proof: &CommitProof) -> Result<()> {
         let (grant, ack) = bounded(1);
-        self.tx.send(Message::Commit(self.serial, grant))?;
+        self.tx
+            .send(Message::Commit(self.serial, Box::new(proof.clone()), grant))?;
         ensure!(ack.recv_timeout(Duration::from_secs(2))? && !self.stop.is_cancelled());
         Ok(())
     }
@@ -310,7 +313,7 @@ impl Job {
             return Ok(Reply::Heartbeat);
         }
 
-        if self.kind == Kind::Upload {
+        if self.kind == Kind::Upload && self.pair.review.is_none() {
             if let (Some(group), Ok(mut client)) = (self.pair.group, remote()) {
                 // Absence is also bounded by expiry. Failed hint removal
                 // must never block publishing the actual save.
@@ -344,9 +347,20 @@ impl Job {
         let revision = player.export(&exported, stop)?;
         let exists = has_file(&exported, stop)?;
         known.set(Some(exists));
-        let initial = self.pair.group.unwrap_or_else(|| identity.default_id());
+        let proof = match &self.pair.review {
+            Some(Review::Commit { proof, .. }) => Some(proof.as_ref()),
+            _ => None,
+        };
+        let initial = proof
+            .map(CommitProof::group)
+            .or(self.pair.group)
+            .unwrap_or_else(|| identity.default_id());
         let previous = self.pair.base.as_ref();
-        let keep_empty = !report.local_clear && previous.is_some_and(Baseline::has_tree);
+        let keep_empty = !report.local_clear
+            && proof.map_or_else(
+                || previous.is_some_and(Baseline::has_tree),
+                |p| p.has_tree_at(revision),
+            );
         let local = (exists || keep_empty).then_some(exported.as_path());
         if local_only {
             let base = sync::launch_base(
@@ -366,17 +380,24 @@ impl Job {
             Duration::from_secs(8)
         };
         deadline.set(Instant::now() + check);
-        let (group, mut registered) = if let Some(id) = self.pair.group {
-            (id, true)
-        } else {
-            match identity.discover(&mut rem)? {
-                Ok(id) => id,
-                Err(groups) => return Ok(Reply::Associate(groups, exists)),
-            }
-        };
+        let (group, mut registered) =
+            if let Some(id) = proof.map(CommitProof::group).or(self.pair.group) {
+                (id, true)
+            } else {
+                match identity.discover(&mut rem)? {
+                    Ok(id) => id,
+                    Err(groups) => return Ok(Reply::Associate(groups, exists)),
+                }
+            };
         let base = previous.filter(|b| b.game() == group);
+        let review = self
+            .pair
+            .review
+            .as_ref()
+            .filter(|_| !matches!(self.kind, Kind::Resolve(_)));
         let action = match &self.kind {
-            Kind::Play | Kind::Prefetch => Operation::Inspect,
+            _ if review.is_some() => Operation::Inspect,
+            Kind::Play | Kind::Inspect | Kind::Prefetch => Operation::Inspect,
             Kind::Upload => Operation::Upload,
             Kind::Resolve(op) => op.clone(),
             _ => Operation::Sync,
@@ -394,6 +415,20 @@ impl Job {
                 base,
                 operation,
             };
+            if let Some(Review::Commit {
+                origin,
+                position,
+                proof,
+            }) = review
+            {
+                let mut result = sync::inspect_commit(rem, req, proof, stop)?;
+                if Some(origin) != record.install.origin.as_ref()
+                    || *position != record.install.position_version
+                {
+                    result.status = SyncStatus::Stale;
+                }
+                return Ok(result);
+            }
             sync::run(rem, req, stop, |done, total| {
                 if !transfers {
                     return;
@@ -409,12 +444,18 @@ impl Job {
             })
         };
         let mut result = if matches!(action, Operation::Inspect) {
-            let answer = run(&mut rem, action)?;
+            let mut answer = run(&mut rem, action)?;
             ensure!(
                 registered || answer.heads.is_empty(),
                 "unregistered save group"
             );
-            if foreground && answer.status == SyncStatus::Behind {
+            if matches!(review, Some(Review::Compare))
+                && !answer.heads.is_empty()
+                && answer.status != SyncStatus::Current
+            {
+                answer.status = SyncStatus::Stale;
+            }
+            if review.is_none() && foreground && answer.status == SyncStatus::Behind {
                 run(&mut rem, Operation::Sync)?
             } else {
                 answer
@@ -442,12 +483,12 @@ impl Job {
         }
         if matches!(result.status, SyncStatus::Downloaded | SyncStatus::Deleted) {
             ensure!(!stop.is_cancelled());
-            self.grant()?;
+            let proof = CommitProof::apply(&result, revision, local.is_some())?;
             if result.status == SyncStatus::Deleted && !output.exists() {
                 private_dir(&output)?;
             }
             let owned = crate::run::owned_game(&record.install);
-            player.apply_checked(&output, revision, owned, stop)?;
+            player.apply_authorized(&output, revision, owned, stop, || self.grant(&proof))?;
         }
         let peers = if matches!(self.kind, Kind::Prefetch | Kind::Manual | Kind::Batch) {
             rem.checking = true;

@@ -79,6 +79,7 @@ impl Player<'_> {
         expected: Digest32,
         owned_game: bool,
         cancel: &Cancellation,
+        authorize: impl FnOnce() -> Result<()>,
     ) -> Result<Report> {
         let state = self.read(cancel)?;
         if state.revision()? != expected
@@ -97,7 +98,7 @@ impl Player<'_> {
             }),
             expected,
             cancel,
-            || Ok(()),
+            authorize,
         )
     }
 

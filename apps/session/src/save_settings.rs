@@ -55,13 +55,13 @@ pub(crate) fn load(db: &Connection) -> Result<Config> {
         name: default_name(device),
         target: None,
     };
-    config.store(db)?;
+    anyhow::ensure!(config.store(db)?, "cannot create sync settings");
     Ok(config)
 }
 
 impl Config {
-    pub(crate) fn store(&self, db: &Connection) -> Result<()> {
-        db::set(db, KEY, self)
+    pub(crate) fn store(&self, db: &Connection) -> Result<bool> {
+        db::save_preference(db, KEY, self)
     }
 }
 

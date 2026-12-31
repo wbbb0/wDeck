@@ -9,13 +9,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use uuid::Uuid;
-pub use worker::{launch_base, run};
+pub use worker::{inspect_commit, launch_base, run};
 
 /// All paths are scoped to the configured remote folder. Missing directory
 /// listings are empty. Never silently truncate a list or replace an object.
 pub trait Store {
     fn list(&mut self, path: &[String]) -> Result<Vec<String>>;
     fn get(&mut self, path: &[String], limit: usize) -> Result<Option<Vec<u8>>>;
+    /// Called only at the irreversible version boundary, after staging and
+    /// validation. Session-backed stores persist this proof before granting.
+    fn authorize(&mut self, _proof: &CommitProof) -> Result<()> {
+        Ok(())
+    }
     /// Publish complete bytes atomically. False means the name already exists.
     fn put(&mut self, path: &[String], data: &[u8]) -> Result<bool>;
     /// Only for this device's expiring activity hint.
@@ -122,6 +127,60 @@ pub struct Ticket {
     heads: Vec<String>,
     base: Option<Baseline>,
     local: Option<String>,
+}
+
+/// One immutable record identifies the exact tree, parents, author and action.
+/// A later grant supersedes the first only after the earlier record was read
+/// back and the history validated. No save data or remote credentials here.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CommitProof {
+    group: Uuid,
+    device: Uuid,
+    version: String,
+    tree: Option<String>,
+    publication: Option<history::Kind>,
+    before: Option<String>,
+    heads: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apply_from: Option<([u8; 32], bool)>,
+}
+
+impl CommitProof {
+    pub fn group(&self) -> Uuid {
+        self.group
+    }
+
+    pub fn device(&self) -> Uuid {
+        self.device
+    }
+
+    /// When a local exchange did not change the revision, the pre-image
+    /// still distinguishes an absent save from a valid set with zero files.
+    pub fn has_tree_at(&self, revision: [u8; 32]) -> bool {
+        match self.apply_from {
+            Some((prior, present)) if prior == revision => present,
+            Some(_) => self.tree.is_some(),
+            None => self.before.is_some(),
+        }
+    }
+
+    /// Only the worker holding the installation guard may apply this outcome.
+    pub fn apply(result: &Outcome, revision: [u8; 32], had_tree: bool) -> Result<Self> {
+        if !matches!(result.status, Status::Downloaded | Status::Deleted) {
+            return Err(invalid());
+        }
+        let base = result.base.as_ref().ok_or_else(invalid)?;
+        Ok(Self {
+            group: base.game,
+            device: result.ticket.device,
+            version: base.parent.clone().ok_or_else(invalid)?,
+            tree: base.tree.clone(),
+            publication: None,
+            before: None,
+            heads: None,
+            apply_from: Some((revision, had_tree)),
+        })
+    }
 }
 
 impl Baseline {

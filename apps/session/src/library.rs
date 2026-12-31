@@ -2173,7 +2173,9 @@ impl Core {
     }
 
     fn refresh_save_summary(&mut self, install: uuid::Uuid) -> Result<()> {
-        self.invalidate_usage(install)?;
+        if !self.try_invalidate_save_usage(install)? {
+            self.inform("暂时无法刷新存档用量");
+        }
         let id = install.to_string();
         for role in [Role::App(ManagementKind::Game), Role::Shell] {
             if self.pages.view(role) == Some(View::Game(id.clone(), pages::GameTab::Info)) {

@@ -84,7 +84,21 @@ fn storage_actor_web_save_confirmation_rechecks_revision_and_persists_only_local
         press(&mut core, key)?;
     }
     assert!(core.share.saves.busy());
+    // The replacement succeeds but its final pending write is refused.
+    // A new registry reader must still offer the same receipt for checking.
+    core.db.execute_batch("PRAGMA query_only=ON")?;
     finish(&mut core)?;
+    core.db.execute_batch("PRAGMA query_only=OFF")?;
+    core.share.saves = State::default();
+    assert_eq!(core.shared_candidates()?.len(), 1);
+    assert_eq!(fs::read(live.join("slot1.sav"))?, b"new");
+    use std::os::unix::fs::MetadataExt;
+    let applied = fs::metadata(live.join("slot1.sav"))?.ino();
+    for key in ["shared-open", "shared-apply", "shared-confirm"] {
+        press(&mut core, key)?;
+    }
+    finish(&mut core)?;
+    assert_eq!(fs::metadata(live.join("slot1.sav"))?.ino(), applied);
     assert_eq!(fs::read(live.join("slot1.sav"))?, b"new");
     assert_eq!(fs::read(live.join("slot2.sav"))?, b"kept");
     assert_eq!(

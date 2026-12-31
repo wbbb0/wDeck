@@ -372,6 +372,29 @@ impl Player<'_> {
         cancel: &Cancellation,
         authorize: impl FnOnce() -> Result<()>,
     ) -> Result<Report> {
+        self.restore_receipt(binding, receipt, cancel, authorize, false)
+    }
+
+    /// The session may retry a retained receipt after losing its final
+    /// acknowledgement. Verify the whole post-image before settling it.
+    pub fn web_restore_or_confirm(
+        &self,
+        binding: Digest32,
+        receipt: &Candidate,
+        cancel: &Cancellation,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<Report> {
+        self.restore_receipt(binding, receipt, cancel, authorize, true)
+    }
+
+    fn restore_receipt(
+        &self,
+        binding: Digest32,
+        receipt: &Candidate,
+        cancel: &Cancellation,
+        authorize: impl FnOnce() -> Result<()>,
+        confirm_applied: bool,
+    ) -> Result<Report> {
         ensure!(
             self.roots.emulator.is_none()
                 && self.lock.install == receipt.install
@@ -384,15 +407,43 @@ impl Player<'_> {
         ensure!(source.proof == receipt.room);
         let payload = source.dir.child(PAYLOAD.as_ref())?;
         ensure!(payload.entries(MAX_CHANGES)?.len() == receipt.changes.len());
-        let state = self.read(cancel)?;
-        ensure!(
-            !state.dirty
-                && state.revision()? == receipt.version.revision
-                && !state.slots.iter().any(|s| !s.row.disabled && s.conflict)
-                && self.web_roots()? == receipt.version.roots
-        );
+        let mut state = self.read(cancel)?;
+        ensure!(!state.dirty && !state.slots.iter().any(|s| !s.row.disabled && s.conflict));
         let (_room, directory, version, mut tree) = self.web_copy(binding, cancel)?;
-        ensure!(version == receipt.version);
+        if version != receipt.version {
+            ensure!(confirm_applied && state.revision()? == version.revision);
+            let report = self.report(&state)?;
+            // The player transaction may have committed before Session saved
+            // its acknowledgement. Prove the entire post-image by substituting
+            // the old entries in memory. Never replay a replacement on retry.
+            let mut seen = BTreeSet::new();
+            for change in &receipt.changes {
+                let target = Path::new(&change.name);
+                let current = tree.entries.get_mut(target).ok_or_else(changed)?;
+                ensure!(
+                    seen.insert(target) && *current == Some(change.new) && change.old != change.new
+                );
+                let stored = state
+                    .slots
+                    .iter_mut()
+                    .find_map(|slot| slot.live.entries.get_mut(target))
+                    .ok_or_else(changed)?;
+                ensure!(*stored == Some(change.new));
+                *stored = Some(change.old);
+                *current = Some(change.old);
+            }
+            // Exchanging the player directory changes its root identity.
+            // The binding, room and full original revision still have to match.
+            ensure!(
+                tree.digest()? == receipt.version.tree
+                    && state.revision()? == receipt.version.revision
+            );
+            source.verify()?;
+            ensure!(self.web_roots()? == version.roots);
+            self.verify_revision(version.revision, cancel)?;
+            authorize()?;
+            return Ok(report);
+        }
         let mut seen = BTreeSet::new();
         for change in &receipt.changes {
             let target = Path::new(&change.name);

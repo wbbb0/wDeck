@@ -234,6 +234,7 @@ impl History {
         &mut self,
         store: &mut dyn Store,
         record: Commit,
+        before: Option<String>,
         cancel: &Cancellation,
     ) -> Result<String> {
         record.validate(self.game)?;
@@ -254,6 +255,17 @@ impl History {
         for p in &record.parents {
             self.get(p)?;
         }
+        check_cancel(cancel)?;
+        store.authorize(&CommitProof {
+            group: self.game,
+            device: record.device.id,
+            version: digest(&data),
+            tree: record.tree,
+            publication: Some(record.kind),
+            before,
+            apply_from: None,
+            heads: Some(digest(&serde_json::to_vec(&self.heads)?)),
+        })?;
         check_cancel(cancel)?;
         let id = publish(store, self.game, "versions", &data)?;
         self.refresh(store, cancel)?;

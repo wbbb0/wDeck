@@ -278,7 +278,10 @@ impl Core {
         Ok(items)
     }
     fn save_shared_candidates(&mut self, items: Vec<Candidate>) -> Result<()> {
-        db::set(&self.db, KEY, &items)?;
+        ensure!(
+            db::save_preference(&self.db, KEY, &items)?,
+            "cannot record save receipt"
+        );
         self.share.saves.receipts = items.into();
         Ok(())
     }
@@ -407,18 +410,23 @@ impl Core {
                             let player = store.player(&guard, &game.roots)?;
                             let expected = receipt.clone();
                             let current = game.clone();
-                            player.web_restore(game.binding, &receipt, &cancel, || {
-                                let (reply, rx) = bounded(1);
-                                tx.send(Box::new(move |core| {
-                                    let allowed = core
-                                        .shared_action_ready(action, &current, &expected)
-                                        && core.admit_task();
-                                    let _ = reply.try_send(allowed);
-                                }))
-                                .map_err(|_| anyhow::anyhow!("session closed"))?;
-                                ensure!(rx.recv_timeout(Duration::from_secs(3))?);
-                                Ok(())
-                            })?;
+                            player.web_restore_or_confirm(
+                                game.binding,
+                                &receipt,
+                                &cancel,
+                                || {
+                                    let (reply, rx) = bounded(1);
+                                    tx.send(Box::new(move |core| {
+                                        let allowed = core
+                                            .shared_action_ready(action, &current, &expected)
+                                            && core.admit_task();
+                                        let _ = reply.try_send(allowed);
+                                    }))
+                                    .map_err(|_| anyhow::anyhow!("session closed"))?;
+                                    ensure!(rx.recv_timeout(Duration::from_secs(3))?);
+                                    Ok(())
+                                },
+                            )?;
                             return Ok(Some(guard));
                         }
                         Ok(None)
@@ -485,10 +493,12 @@ impl Core {
             return Ok(false);
         };
         if action.apply {
-            self.shared_save_changed(action.owner.install)?;
+            let recorded = self.shared_save_changed(action.owner.install)?;
             let changes = self.archives.after_restore(action.owner.install);
             self.save_result(changes)?;
-            self.invalidate_usage(action.owner.install)?;
+            if !recorded || !self.try_invalidate_save_usage(action.owner.install)? {
+                return Ok(false);
+            }
         }
         items.remove(at);
         self.save_shared_candidates(items)?;

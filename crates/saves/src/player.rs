@@ -112,7 +112,20 @@ impl Player<'_> {
         owned_game: bool,
         cancel: &Cancellation,
     ) -> Result<Report> {
-        self.apply_files(incoming, expected, owned_game, cancel)
+        self.apply_authorized(incoming, expected, owned_game, cancel, || Ok(()))
+    }
+
+    /// Recheck the session grant after staging and revision validation, just
+    /// before creating the local transaction's durable publication marker.
+    pub fn apply_authorized(
+        &self,
+        incoming: &Path,
+        expected: [u8; 32],
+        owned_game: bool,
+        cancel: &Cancellation,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<Report> {
+        self.apply_files(incoming, expected, owned_game, cancel, authorize)
     }
 }
 

@@ -131,14 +131,18 @@ impl Match {
         path.push(id.simple().to_string());
         let mut group = self.group.clone();
         group.id = id;
-        if !store.put(&path, &serde_json::to_vec(&group)?)? {
-            let bytes = store.get(&path, 4096)?.context("missing group")?;
-            let old: Group = serde_json::from_slice(&bytes)?;
-            ensure!(
-                old.id == id && (linked || (group.verified && group == old)),
-                "unconfirmed association"
-            );
-        }
+        let created = store.put(&path, &serde_json::to_vec(&group)?)?;
+        let bytes = store.get(&path, 4096)?.context("missing group")?;
+        let actual: Group = serde_json::from_slice(&bytes)?;
+        ensure!(
+            actual.id == id
+                && if created {
+                    actual == group
+                } else {
+                    linked || group.verified && group == actual
+                },
+            "unconfirmed association"
+        );
         Ok(())
     }
 }

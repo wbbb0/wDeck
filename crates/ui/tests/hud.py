@@ -260,7 +260,8 @@ def motion(binary, tmp, role):
         assert abs(reverse[-1] - opened[-1]) < 3, reverse
         print(role, "sidebar edge", min(opened), max(opened), max(retreat), reverse[-1], flush=True)
         assert int(xd("getwindowfocus")) == window
-        xd("mousemove", 60, h - round(74*u), "click", 1)
+        # Click through the middle of the HUD to the sidebar's outside target.
+        xd("mousemove", opened[-1] - round(215*u), h - round((78 if grid else 24)*u), "click", 1)
         expect(link, "Quick", 3)
         if not grid:
             # A short floating reader occupies only the top right.

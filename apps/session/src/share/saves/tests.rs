@@ -16,6 +16,9 @@ fn finish(core: &mut Core) -> Result<()> {
 fn storage_actor_web_save_confirmation_rechecks_revision_and_persists_only_local_change(
 ) -> Result<()> {
     ensure!(enabled("WD_ISOLATED"));
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
     let root = tempfile::tempdir()?;
     let (signals, _signals) = crossbeam_channel::unbounded();
     let (updates, _updates) = crossbeam_channel::unbounded();

@@ -165,6 +165,9 @@ mod tests {
     #[test]
     fn active_reattachment_uses_the_adopted_job_and_does_not_create_save_data() -> anyhow::Result<()>
     {
+        if !crate::test_process::isolated()? {
+            return Ok(());
+        }
         let temp = tempfile::tempdir()?;
         let home = temp.path();
         let data = home.join("data");

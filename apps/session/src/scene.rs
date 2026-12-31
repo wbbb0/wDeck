@@ -1572,8 +1572,10 @@ impl Core {
             Action::Sidebar | Action::Screenshot => Ok(()), // Require typed press evidence.
             // Only open the menu. Selection and confirmation still belong to the shell.
             Action::PowerMenu => self.chassis(hardware::Button::Power),
-            Action::VolumeUp => self.chassis(hardware::Button::Up),
-            Action::VolumeDown => self.chassis(hardware::Button::Down),
+            Action::VolumeUp | Action::VolumeDown => {
+                self.volume_step(action == Action::VolumeUp, None);
+                Ok(())
+            }
             Action::Mute => self.toggle_game_mute(),
             Action::BrightnessUp | Action::BrightnessDown => {
                 self.step_main_brightness(action == Action::BrightnessUp)
@@ -1591,6 +1593,7 @@ impl Core {
             return Ok(());
         }
         let active = self.monitor.seat.active();
+        self.control.audio.retire_steps();
         self.control.idle.seat_changed(active, observed_at);
         if !active {
             self.cancel_launch_intent();

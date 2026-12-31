@@ -32,6 +32,7 @@ WORD_BYTES = struct.calcsize("@L")
 WORD_BITS = WORD_BYTES * 8
 RETRY_SECONDS = 3.0
 LONG_SECONDS = 1.0
+VOLUME_DELAY_SECONDS = 0.36
 VOLUME_REPEAT_SECONDS = 0.12
 RESUME_GUARD_SECONDS = 1.0
 SUSPEND_DELTA_SECONDS = 0.02
@@ -165,27 +166,39 @@ def suspend_delta():
 
 
 class Buttons:
-    def __init__(self, emit, *, require_lid=True):
+    def __init__(self, emit, *, require_lid=True, clock=None):
         self.emit = emit
+        self.clock = clock
         self.require_lid = require_lid
         self.states = {}
         self.power_deadline = None
-        self.repeat_at = {}
+        self.volume = None
+        self.volume_deadline = None
+        self.volume_since = 0.0
         self.lid_changed_at = 0.0
         self.resume_until = 0.0
 
     def replace(self, source, state=None):
+        if state is None and source in (VOLUME_UP, VOLUME_DOWN) and source in self.states:
+            self.stop_volume(lost=True)
         if state is None:
             self.states.pop(source, None)
         else:
             self.states[source] = state
         if source in (POWER, LID):
             self.cancel_power()
-        self.repeat_at.pop(source, None)
 
     def resumed(self, now):
         self.cancel_power()
+        if VOLUME_UP in self.states or VOLUME_DOWN in self.states:
+            self.stop_volume(lost=True)
+        self.volume_since = now
         self.resume_until = now + RESUME_GUARD_SECONDS
+
+    def stop_volume(self, *, lost=False):
+        if self.volume is not None or lost:
+            self.volume = self.volume_deadline = None
+            self.emit(b"volume-lost\n" if lost else b"volume-stop\n")
 
     def cancel_power(self):
         if self.power_deadline is not None:
@@ -196,6 +209,9 @@ class Buttons:
         if self.power_deadline is not None and now >= self.power_deadline:
             self.power_deadline = None
             self.emit(b"power-menu\n")
+        if self.volume_deadline is not None and now >= self.volume_deadline:
+            self.volume_deadline = now + VOLUME_REPEAT_SECONDS
+            self.emit(b"volume-repeat %d\n" % int(now * 1_000_000))
 
     def event(self, source, value, event_us):
         if source not in self.states:
@@ -206,11 +222,14 @@ class Buttons:
             self.states[source] = bool(value)
             if previous == bool(value):
                 return
-        elif value != 2 or source in (POWER, LID):
+        else:
+            # EV_KEY autorepeat varies by driver. One timer owns both keys.
             return
         if source == LID:
             self.lid_changed_at = when
             self.cancel_power()
+            if value:
+                self.stop_volume()
             if value and when >= self.resume_until:
                 self.emit(source.action)
         elif source == POWER:
@@ -224,10 +243,15 @@ class Buttons:
                 self.power_deadline = None
                 self.emit(action)
         elif value == 0:
-            self.repeat_at.pop(source, None)
-        elif value == 1 or (previous and when >= self.repeat_at.get(source, float("inf"))):
-            self.repeat_at[source] = when + VOLUME_REPEAT_SECONDS
-            self.emit(source.action)
+            if self.volume == source:
+                self.stop_volume()
+        elif when >= self.volume_since:
+            # A newer press takes over. Releasing it never resumes a previous
+            # direction. A buffered press cannot spend its delay in the queue.
+            self.volume = source
+            now = max(when, self.clock()) if self.clock else when
+            self.volume_deadline = now + VOLUME_DELAY_SECONDS
+            self.emit(b"%s %d\n" % (source.action.rstrip(), event_us))
 
 
 class EvdevStream:
@@ -237,7 +261,7 @@ class EvdevStream:
         self.node = node
         self.desynced = False
 
-    def consume(self, buttons):
+    def consume(self, buttons, volume=None):
         try:
             data = os.read(self.fd, INPUT_EVENT.size * 128)
         except BlockingIOError:
@@ -247,6 +271,8 @@ class EvdevStream:
         for seconds, micros, event_type, code, value in INPUT_EVENT.iter_unpack(data):
             if event_type == EV_SYN:
                 if code == SYN_DROPPED:
+                    if volume:
+                        volume[:] = [item for item in volume if item[1] != self.source]
                     buttons.replace(self.source)
                     self.desynced = True
                 elif code == SYN_REPORT and self.desynced:
@@ -255,7 +281,11 @@ class EvdevStream:
                     # The snapshot also covers changes in the rest of this read.
                     break
             elif not self.desynced and (event_type, code) == (self.source.event_type, self.source.code):
-                buttons.event(self.source, value, seconds * 1_000_000 + micros)
+                when = seconds * 1_000_000 + micros
+                if volume is not None and self.source in (VOLUME_UP, VOLUME_DOWN):
+                    volume.append((when, self.source, value))
+                else:
+                    buttons.event(self.source, value, when)
 
 
 IN_ATTRIB, IN_MOVED_FROM, IN_MOVED_TO = 0x00000004, 0x00000040, 0x00000080
@@ -294,7 +324,7 @@ class Bridge:
                  power_handoff=False, *, power_sources=(POWER, LID)):
         self.devices = devices
         self.wanted = wanted
-        self.buttons = Buttons(emit, require_lid=LID in power_sources)
+        self.buttons = Buttons(emit, require_lid=LID in power_sources, clock=clock)
         self.clock = clock
         self.sleep_delta = sleep_delta
         self.delta = sleep_delta()
@@ -373,7 +403,8 @@ class Bridge:
 
     def loop(self, selector, input_fd):
         while True:
-            deadlines = [at for at in (self.retry_at, self.buttons.power_deadline) if at is not None]
+            deadlines = [at for at in (self.retry_at, self.buttons.power_deadline,
+                                        self.buttons.volume_deadline) if at is not None]
             timeout = max(0, min(deadlines) - self.clock()) if deadlines else None
             ready = [key.data for key, _ in selector.select(timeout)]
             if "parent" in ready:
@@ -395,18 +426,29 @@ class Bridge:
                 self.scan(selector)
             # A close or disappearance of the lid wins over a queued power action.
             streams = [event for event in ready if isinstance(event, EvdevStream)]
+            volume = []
             for stream in sorted(streams, key=lambda stream: stream.source != LID):
                 if self.streams.get(stream.source) is not stream:
                     continue
                 try:
-                    stream.consume(self.buttons)
+                    stream.consume(self.buttons, volume)
                 except OutputClosed:
                     raise
                 except OSError:
                     self.close_stream(selector, stream.source)
                     self.check_handoff()
                     self.retry_at = self.clock() + RETRY_SECONDS
-            self.buttons.tick(self.clock())
+            # The two volume keys use different fds. Process rapid alternations
+            # in event order, not in selector or per-fd read order.
+            for when, source, value in sorted(volume, key=lambda item: item[0]):
+                self.buttons.event(source, value, when)
+            now = self.clock()
+            deadline = self.buttons.volume_deadline
+            # A release or invalidation may already be in a second read or
+            # have arrived during discovery. Drain it before issuing a step.
+            if deadline is not None and now >= deadline and selector.select(0):
+                continue
+            self.buttons.tick(now)
 
 
 class OutputClosed(Exception):

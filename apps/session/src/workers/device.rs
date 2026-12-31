@@ -63,6 +63,15 @@ struct Lane {
     status_queued: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
+impl Workers {
+    pub(crate) fn fixture_audio(&mut self) -> Receiver<Work> {
+        let (jobs, pending) = bounded(64);
+        self.devices.lanes[DeviceLane::Audio as usize].jobs = jobs;
+        pending
+    }
+}
+
 impl Lane {
     fn queue_status(&self) -> bool {
         if self.status_queued.swap(true, Ordering::AcqRel) {
@@ -247,14 +256,23 @@ impl Worker {
                 _ => None,
             };
             let reset = reset_audio(&action);
-            let update = if let Work::VolumeStep { target, up } = action {
+            let update = if let Work::VolumeStep { target, up, permit } = action {
+                if permit.as_ref().is_some_and(|p| !p.live()) {
+                    continue;
+                }
                 let mut steps = vec![up];
                 while steps.len() < 32 {
                     match jobs.try_recv() {
                         Ok(Work::VolumeStep {
                             target: following,
                             up,
-                        }) if following == target => steps.push(up),
+                            permit: next,
+                        }) if following == target
+                            && next.as_ref().map(|p| &p.scope)
+                                == permit.as_ref().map(|p| &p.scope) =>
+                        {
+                            steps.push(up)
+                        }
                         Ok(other) => {
                             next_job = Some(other);
                             break;
@@ -262,7 +280,7 @@ impl Worker {
                         Err(_) => break,
                     }
                 }
-                Some(self.volume(target, AudioCommand::Steps(&steps), None))
+                Some(self.volume(target, AudioCommand::Steps(&steps), None, permit))
             } else {
                 self.apply(action, runtime)
             };
@@ -482,6 +500,7 @@ impl Worker {
                     target.device,
                     AudioCommand::Absolute(level),
                     Some((ticket, target.scope)),
+                    None,
                 )
             }
             Work::QuickToggle {
@@ -528,10 +547,13 @@ impl Worker {
         target: AudioTarget,
         change: AudioCommand<'_>,
         origin: Option<(u64, audio::Scope)>,
+        permit: Option<audio::StepPermit>,
     ) -> Update {
         let input = target.input();
         let result = match change {
-            AudioCommand::Steps(steps) => self.device.step_output_volume(&target, steps),
+            AudioCommand::Steps(steps) => self.device.step_output_volume(&target, steps, || {
+                permit.as_ref().is_none_or(audio::StepPermit::live)
+            }),
             _ => self
                 .device
                 .change_audio(&target, change, || {
@@ -543,8 +565,10 @@ impl Worker {
             Ok((reading, stepped)) => (Some(reading), None, stepped),
             Err(error) => (self.device.audio_reading(input), Some(error), false),
         };
-        let (ticket, scope) =
-            origin.map_or((None, None), |(ticket, scope)| (Some(ticket), Some(scope)));
+        let (ticket, scope) = match origin {
+            Some((ticket, scope)) => (Some(ticket), Some(scope)),
+            None => (None, permit.map(|p| p.scope)),
+        };
         Update::Volume(audio::Readback {
             input,
             ticket,
@@ -628,6 +652,7 @@ mod tests {
         let step = || Work::VolumeStep {
             target: audio::tests::target(47),
             up: true,
+            permit: None,
         };
         assert!(workers.queue(reset()));
         scope.revoke();
@@ -696,7 +721,8 @@ mod tests {
         assert!(workers.queue(Work::ReadMain));
         assert!(workers.queue(Work::VolumeStep {
             target: audio::tests::target(47),
-            up: true
+            up: true,
+            permit: None,
         }));
         let mut lanes = std::collections::HashSet::new();
         while lanes.len() < 2 {

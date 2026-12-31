@@ -13,10 +13,14 @@
 | --- | --- | --- |
 | `pmic_pwrkey` / `KEY_POWER` | `0000` | 确认按下后发 `power-down <微秒>`，时间直接来自 evdev 的 `CLOCK_BOOTTIME`。1 秒内释放发 `power-up`，长按发一次 `power-menu`。设备丢报、合盖或恢复使手势失效时发 `power-cancel`。唤醒时会话记录输入恢复的时间，晚到的按下仍按实际按下时的屏幕状态处理。旧 `power-down` 消息按到达时的状态处理。 |
 | `gpio-keys-lid` / `SW_LID` | `0019` | 从打开变为闭合发 `lid-close`，取消待发电源请求。电源键需要已知的打开状态。 |
-| `gpio-keys` / `KEY_VOLUMEUP` | `0019` | 新按下发 `volume-up`。 |
-| `pmic_resin` / `KEY_VOLUMEDOWN` | `0000` | 新按下发 `volume-down`。 |
+| `gpio-keys` / `KEY_VOLUMEUP` | `0019` | 新按下发 `volume-up <内核按下时刻>`。 |
+| `pmic_resin` / `KEY_VOLUMEDOWN` | `0000` | 新按下发 `volume-down <内核按下时刻>`。 |
 
-音量动作沿用内核的按下重复事件，单个方向的重复输出上限约每 120 毫秒一次。桥接器只读 `/sys/devices/platform/` 下已匹配身份与能力的 evdev，内核过滤应用在它自己的读取端。`pds-oled` 仍可在原读取端看到同一次音量按压并恢复亮度。当前实机核对只有厂商电源服务，音量由受管会话处理。[Linux 输入事件定义](https://docs.kernel.org/input/event-codes.html) · [evdev 过滤接口](https://github.com/torvalds/linux/blob/master/include/uapi/linux/input.h)
+音量键按下立即调节 5 个百分点，持续按住 360 毫秒后由同一个事件循环每 120 毫秒发一次 `volume-repeat <发送时刻>`。时刻统一采用 `CLOCK_BOOTTIME` 微秒值。忽略内核重复包。到点先处理已到达的松手和设备变化，错过的间隔不补发。两键交替时最后一次新按下接管，松开它发送 `volume-stop`，仍按住的另一键要重新按下才会生效。丢报、断连和睡眠恢复发送 `volume-lost`。
+
+会话只给机身按压开启连发。普通松手保留已排队的短按，撤销未执行的连发。按键来源、座席或主屏输入授权失效时，排队的首按也作废。每次长按只对按下时的输出有效，最多有一次连发等待处理或读回。音频线程在实际写入和解除静音前分别重验目标及授权。已经交给音频服务的写入仍可能完成，浮层只显示实际变化的读回值。
+
+桥接器只读 `/sys/devices/platform/` 下已匹配身份与能力的 evdev，内核过滤应用在它自己的读取端。`pds-oled` 仍可在原读取端看到同一次音量按压并恢复亮度。当前实机核对只有厂商电源服务，音量由受管会话处理。[Linux 输入事件定义](https://docs.kernel.org/input/event-codes.html) · [evdev 过滤接口](https://github.com/torvalds/linux/blob/master/include/uapi/linux/input.h)
 
 进程初次打开或重连时先采样当前状态，已按住的键和已闭合的盖子只用于同步。设备丢报后恢复到内核快照，热拔插由 `/dev/input` 的 inotify 事件触发，暂缺或权限尚未就绪时每 3 秒重试。来源齐全时无周期扫描。实际睡眠后，`CLOCK_BOOTTIME` 与 `CLOCK_MONOTONIC` 的差增大时，桥接器取消挂起的电源动作并抑制约 1 秒的电源及合盖请求。会话仍需对自身的休眠中和唤醒后状态去重，避免多次收到请求时重复休眠。硬件唤醒由原电源与内核机制负责。
 
@@ -24,7 +28,7 @@
 
 在仓库根目录的 Linux 环境运行 `python3 -I -B tests/buttons/test_buttons.py`。测试用合成 evdev 记录、临时目录、私有管道及真实 inotify 和 pidfd，覆盖短按和长按、合盖争用、音量重复、过滤错误、流掉报、持键时拔插、恢复抑制、父进程退出、EOF 和输出背压。模拟验证只读打开与 ioctl 参数。Pocket DS 上已通过 `--probe --power --volume`，实体事件和休眠恢复留待受管会话验收。
 
-实机验收依次检查两组 `--probe`、短按一次休眠、长按只打开一次菜单、合盖和重新开盖、通过实体电源键唤醒后保持清醒、分别按两个音量键只调整一次，以及启用 `pds-oled` 暗屏时音量键可同时恢复亮度。退出受管会话后，确认厂商会话重获电源和合盖处理。
+实机验收依次检查两组 `--probe`、短按一次休眠、长按只打开一次菜单、合盖和重新开盖、通过实体电源键唤醒后保持清醒。音量验收先记录原输出、静音及音量，在没有音频播放时分别短按、快点、长按、交替按住和松开，核对读回与浮层，确认没有松手后追调。切换输出后旧按压不得继续调节。自动息屏时首按只唤醒，插电调试暗屏仍由 `pds-oled` 独立恢复亮度。测完恢复原输出、音量和静音。退出受管会话后，确认厂商会话重获电源和合盖处理。
 
 如果只验收超时熄屏后的实体短按，可先确认受管会话持有机身按键租约，并关闭空闲睡眠计时。用 SSH 查看当前系统的 `suspend.target` 状态。测试原本未屏蔽的设备时，可用 `sudo systemctl mask --runtime suspend.target` 临时阻止休眠，确认返回 `masked-runtime` 后再测试。等待空闲日志出现 `phase=dark`，只短按一次，核对主屏亮起、日志为 `short=wake-only`。随后亮屏短按一次可验证 `short=suspend-request` 分支，休眠目标仍受屏蔽。测试结束用 `sudo systemctl unmask --runtime suspend.target` 移除本次添加的屏蔽。开发暗屏的状态文件及恢复路径独立验证。[systemctl](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html)
 

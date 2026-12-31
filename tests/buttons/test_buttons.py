@@ -129,20 +129,73 @@ class PolicyTest(unittest.TestCase):
         self.event(POWER, 1, 2)
         self.event(POWER, 0, 3)
         self.event(DOWN, 1, 4)
-        self.assertEqual(self.actions, [b"volume-down\n"])
+        self.assertEqual(self.actions, [b"volume-down 4000000\n"])
 
-    def test_volume_repeats_only_after_a_fresh_press_and_at_bounded_rate(self):
+    def test_volume_timer_is_the_only_repeat_source_and_never_catches_up(self):
+        for kernel_repeat in (False, True):
+            with self.subTest(kernel_repeat=kernel_repeat):
+                actions = []
+                policy = buttons.Buttons(actions.append, clock=lambda: 10)
+                policy.replace(UP, False)
+                policy.event(UP, 1, event_us(2))
+                self.assertEqual(actions, [b"volume-up 2000000\n"])
+                self.assertAlmostEqual(policy.volume_deadline, 10.36)
+                if kernel_repeat:
+                    for at in (10.1, 10.2, 10.3, 10.35):
+                        policy.event(UP, 2, event_us(at))
+                        policy.event(UP, 1, event_us(at))
+                policy.tick(10.359)
+                self.assertEqual(actions, [b"volume-up 2000000\n"])
+                policy.tick(policy.volume_deadline)
+                self.assertAlmostEqual(policy.volume_deadline, 10.48)
+                policy.tick(10.479)
+                self.assertEqual(actions, [b"volume-up 2000000\n", b"volume-repeat 10360000\n"])
+                policy.tick(90)
+                policy.tick(90)
+                self.assertAlmostEqual(policy.volume_deadline, 90.12)
+                policy.event(UP, 0, event_us(90.12))
+                policy.tick(91)
+                self.assertIsNone(policy.volume_deadline)
+                self.assertEqual(actions, [b"volume-up 2000000\n", b"volume-repeat 10360000\n",
+                                           b"volume-repeat 90000000\n", b"volume-stop\n"])
+
+    def test_volume_startup_and_direction_change_require_a_fresh_press(self):
         self.policy.replace(UP, True)
         self.event(UP, 2, 2)
+        self.policy.tick(2)
         self.event(UP, 0, 3)
         self.event(UP, 1, 4)
         self.event(UP, 2, 4.10)
         self.event(UP, 1, 4.15)
         self.event(DOWN, 1, 4.15)
         self.event(UP, 2, 4.20)
-        self.event(UP, 0, 5)
+        self.policy.tick(4.36)
+        self.assertEqual(self.actions, [b"volume-up 4000000\n", b"volume-down 4150000\n"])
+        self.policy.tick(4.52)
+        self.event(DOWN, 0, 5)
         self.event(UP, 2, 6)
-        self.assertEqual(self.actions, [b"volume-up\n", b"volume-down\n", b"volume-up\n"])
+        self.policy.tick(6)
+        self.assertIsNone(self.policy.volume_deadline)
+        self.event(UP, 0, 6.1)
+        self.event(UP, 1, 6.2)
+        self.assertEqual(self.actions, [b"volume-up 4000000\n", b"volume-down 4150000\n",
+                                        b"volume-repeat 4520000\n", b"volume-stop\n", b"volume-up 6200000\n"])
+
+    def test_volume_resume_discards_buffered_and_still_held_presses(self):
+        self.event(UP, 1, 2)
+        self.policy.resumed(5)
+        self.event(UP, 2, 5.1)
+        self.event(DOWN, 1, 4)
+        self.policy.tick(6)
+        self.assertEqual(self.actions, [b"volume-up 2000000\n", b"volume-lost\n"])
+        self.event(DOWN, 0, 6.1)
+        self.event(DOWN, 1, 6.2)
+        self.event(UP, 0, 6.3)
+        self.policy.tick(7)
+        self.event(LID, 1, 7.1)
+        self.policy.tick(8)
+        self.assertEqual(self.actions[2:], [b"volume-down 6200000\n", b"volume-repeat 7000000\n",
+                                           b"volume-stop\n", b"lid-close\n"])
 
     def test_resume_consumes_wake_press_and_leaves_volume_live(self):
         self.event(POWER, 1, 2)
@@ -156,7 +209,8 @@ class PolicyTest(unittest.TestCase):
         self.event(LID, 0, 4.5)
         self.event(POWER, 1, 5)
         self.event(POWER, 0, 5.5)
-        self.assertEqual(self.actions, [power_down(2), b"power-cancel\n", b"volume-up\n", power_down(5), b"power-up\n"])
+        self.assertEqual(self.actions, [power_down(2), b"power-cancel\n", b"volume-lost\n",
+                                        b"volume-up 3400000\n", power_down(5), b"power-up\n"])
 
 
 class DeviceTest(unittest.TestCase):
@@ -305,7 +359,7 @@ class StreamTest(unittest.TestCase):
         self.addCleanup(os.close, wfd)
         os.write(wfd, record(POWER, 1, 1) + record(DOWN, 1, 1) + ev(buttons.EV_KEY, 30, 1, 1) + record(UP, 1, 1))
         buttons.EvdevStream(UP, rfd, None).consume(policy)
-        self.assertEqual(actions, [b"volume-up\n"])
+        self.assertEqual(actions, [b"volume-up 1000000\n"])
 
 
 class PipeDevices:
@@ -394,22 +448,86 @@ class BridgeTest(unittest.TestCase):
         if not self.errors.empty():
             raise self.errors.get_nowait()
 
+    def expect_volume(self, action):
+        message = self.actions.get(timeout=2)
+        self.assertRegex(message, b"^" + action + rb" [0-9]+\n$")
+
     def test_hotplug_replaces_held_device_and_recovers_without_busy_polling(self):
         previous = self.devices.insert(UP, "event1")
         self.start((UP,))
         self.assertIs(self.devices.opens.get(timeout=2), UP)
         os.write(previous, record(UP, 1))
-        self.assertEqual(self.actions.get(timeout=2), b"volume-up\n")
+        self.expect_volume(b"volume-up")
         scans = self.devices.scans
         time.sleep(0.05)
         self.assertEqual(self.devices.scans, scans)
         self.devices.remove(UP)
         replacement = self.devices.insert(UP, "event7", initial=True)
         self.assertIs(self.devices.opens.get(timeout=2), UP)
+        self.assertEqual(self.actions.get(timeout=2), b"volume-lost\n")
         os.write(replacement, record(UP, 2) + record(UP, 0) + record(UP, 1))
-        self.assertEqual(self.actions.get(timeout=2), b"volume-up\n")
+        self.expect_volume(b"volume-up")
         with self.assertRaises(queue.Empty):
             self.actions.get(timeout=0.05)
+
+    def test_sparse_volume_hold_wakes_selector_and_release_cancels(self):
+        write = self.devices.insert(DOWN, "event1")
+        self.start((DOWN,))
+        self.devices.opens.get(timeout=2)
+        os.write(write, record(DOWN, 1))
+        self.expect_volume(b"volume-down")
+        self.expect_volume(b"volume-repeat")
+        os.write(write, record(DOWN, 0))
+        self.assertEqual(self.actions.get(timeout=2), b"volume-stop\n")
+        with self.assertRaises(queue.Empty):
+            self.actions.get(timeout=0.18)
+
+    def test_volume_release_past_first_read_wins_deadline(self):
+        write = self.devices.insert(UP, "event1")
+        now = 1.0
+        bridge = buttons.Bridge(self.devices, (UP,), self.actions.put, clock=lambda: now)
+        with buttons.selectors.DefaultSelector() as selector:
+            bridge.scan(selector)
+            try:
+                bridge.buttons.event(UP, 1, event_us(1))
+                now = 3.0
+                os.write(write, record(UP, 2, 2) * 64 + record(UP, 0, 3))
+                take = selector.select
+                def ready(timeout):
+                    if bridge.buttons.volume_deadline is None:
+                        return [(SimpleNamespace(data="parent"), None)]
+                    return take(timeout)
+                with patch.object(selector, "select", ready):
+                    bridge.loop(selector, self.stdin)
+                self.assertEqual(list(self.actions.queue), [b"volume-up 1000000\n", b"volume-stop\n"])
+            finally:
+                bridge.close_stream(selector, UP)
+                bridge.close_watch(selector)
+
+    def test_volume_drop_requires_release_after_resync(self):
+        write = self.devices.insert(UP, "event1")
+        self.start((UP,))
+        self.devices.opens.get(timeout=2)
+        os.write(write, record(UP, 1))
+        self.expect_volume(b"volume-up")
+        with patch.object(buttons, "snapshot", return_value=True):
+            os.write(write, ev(buttons.EV_SYN, buttons.SYN_DROPPED, 0, 1)
+                     + record(UP, 0) + record(UP, 1))
+            self.assertEqual(self.actions.get(timeout=2), b"volume-lost\n")
+            with self.assertRaises(queue.Empty):
+                self.actions.get(timeout=0.4)
+        os.write(write, record(UP, 2) + record(UP, 0) + record(UP, 1))
+        self.expect_volume(b"volume-up")
+
+    def test_prequeued_quick_taps_across_both_fds_follow_kernel_order(self):
+        up = self.devices.insert(UP, "event1")
+        down = self.devices.insert(DOWN, "event2")
+        os.write(up, record(UP, 1, 1) + record(UP, 0, 1.1) + record(UP, 1, 1.4) + record(UP, 0, 1.5))
+        os.write(down, record(DOWN, 1, 1.2) + record(DOWN, 0, 1.3))
+        self.start((UP, DOWN))
+        for action in (b"volume-up 1000000\n", b"volume-down 1200000\n", b"volume-up 1400000\n"):
+            self.assertEqual(self.actions.get(timeout=2), action)
+            self.assertEqual(self.actions.get(timeout=2), b"volume-stop\n")
 
     def test_running_bridge_wakes_on_sparse_held_power_and_eof_cancels_pending(self):
         write = self.devices.insert(POWER, "event1")
@@ -434,10 +552,13 @@ class BridgeTest(unittest.TestCase):
         self.start((POWER, LID, UP))
         for _ in range(3):
             self.devices.opens.get(timeout=2)
+        os.write(volume, record(UP, 1))
+        self.expect_volume(b"volume-up")
         self.delta = 2.0
         os.write(write, record(POWER, 1) + record(POWER, 0))
-        os.write(volume, record(UP, 1))
-        self.assertEqual(self.actions.get(timeout=2), b"volume-up\n")
+        self.assertEqual(self.actions.get(timeout=2), b"volume-lost\n")
+        os.write(volume, record(UP, 0) + record(UP, 1))
+        self.expect_volume(b"volume-up")
         with self.assertRaises(queue.Empty):
             self.actions.get(timeout=0.05)
 

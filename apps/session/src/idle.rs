@@ -125,7 +125,7 @@ impl MainDisplay {
         self.gate_closed = closed;
     }
 
-    fn power_press_needs_wake(&self, pressed_at: Option<Duration>) -> bool {
+    fn press_needs_wake(&self, pressed_at: Option<Duration>) -> bool {
         self.blocked()
             || pressed_at
                 .zip(self.lit_since)
@@ -339,7 +339,7 @@ struct Diagnostic {
     phase: &'static str,
     deadlines: (u32, u32),
 }
-fn clock_time(clock: libc::clockid_t) -> Option<Duration> {
+pub(super) fn clock_time(clock: libc::clockid_t) -> Option<Duration> {
     let mut t = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -410,6 +410,9 @@ impl State {
     pub fn input_blocked(&self) -> bool {
         self.display.blocked()
     }
+    pub(super) fn volume_needs_wake(&self, pressed_at: Duration) -> bool {
+        self.display.press_needs_wake(Some(pressed_at))
+    }
     pub(super) fn power_down(&mut self, now: Instant, pressed_at: Option<Duration>) {
         let press = if self.explicit_sleep_pending(now)
             || self
@@ -418,7 +421,7 @@ impl State {
                 .is_some_and(|pending| pending.claim.taken())
         {
             PowerPress::SleepInProgress
-        } else if self.display.power_press_needs_wake(pressed_at) {
+        } else if self.display.press_needs_wake(pressed_at) {
             PowerPress::WakeOnly
         } else {
             PowerPress::Lit
@@ -752,6 +755,7 @@ impl Core {
         self.idle_wake();
     }
     pub(super) fn restore_main_on_control_loss(&mut self) {
+        self.control.audio.retire_steps();
         self.control.idle.wake_for("control-timeout");
         self.idle_wake();
     }
@@ -835,6 +839,9 @@ impl Core {
                 }
             }
             InputEvent::DeviceAdded(_) | InputEvent::DeviceRemoved { .. } => {
+                if !self.monitor.controls_ready() {
+                    self.control.audio.retire_steps();
+                }
                 self.control.idle.reset();
             }
             InputEvent::OutputLost { generation, .. } if *generation == self.focus.epoch => {
@@ -929,6 +936,7 @@ impl Core {
         }
         if self.control.idle.display.gate_closed != blocked {
             if blocked {
+                self.control.audio.retire_steps();
                 self.stop_layout_observation()?;
             }
             self.ui.set_main_input_blocked(blocked);
@@ -974,6 +982,7 @@ impl Core {
         let now = Instant::now();
         let offset = suspend_offset();
         if self.control.idle.observe_resume(offset, now) {
+            self.control.audio.retire_steps();
             self.sync.wake();
             self.monitor.hud_sampling.retire();
             self.stop_layout_observation()?;
@@ -1124,6 +1133,7 @@ impl Core {
                 let generation = self.control.idle.generation.clone();
                 let expected = generation.load(Ordering::Acquire);
                 let pending = PendingSleep::new(offset);
+                self.control.audio.retire_steps();
                 self.stop_layout_observation()?;
                 if self.workers.queue(Work::AutoSleep {
                     claim: pending.claim.clone(),

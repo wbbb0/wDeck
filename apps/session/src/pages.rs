@@ -2247,6 +2247,7 @@ impl Core {
                 }
                 self.pages.device.insert(r, ticket);
                 if lane == workers::DeviceLane::Audio {
+                    self.control.audio.stop_hold();
                     self.control.audio.seal();
                 }
                 if key == "device.display.main" {
@@ -2385,6 +2386,9 @@ impl Core {
 
     pub(super) fn update_audio_views(&mut self) -> Result<()> {
         let current = self.audio_snapshot();
+        self.control
+            .audio
+            .observe_output(current.output.as_ref().map(|reading| &reading.target));
         for role in [Role::Home, Role::Shell, SETTINGS] {
             let Some(view) = self.pages.view(role) else {
                 continue;

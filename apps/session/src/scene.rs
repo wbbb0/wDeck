@@ -773,7 +773,7 @@ impl Core {
             // X focus drift revoked the old output. Reconfirm the original
             // parent or its protected layer, never an unrelated sibling.
             return if owns_scene(&self.ui, &self.tasks, &scene, &self.tasks.windows) {
-                self.request_focus(scene)
+                self.request_window(scene)
             } else {
                 self.recover_scene(scene)
             };
@@ -1217,7 +1217,7 @@ impl Core {
     }
     pub(super) fn map(&mut self) -> Result<()> {
         if !self.window_handoff_valid(&self.tasks.windows) {
-            return self.home_under_switcher();
+            return self.interrupted_window_handoff();
         }
         if self.wait_for_thaw()? {
             return Ok(());
@@ -1293,7 +1293,7 @@ impl Core {
                 if self.window_handoff_valid(&self.tasks.windows) {
                     self.route_windows(changes, activation, lost)?;
                 } else {
-                    self.home_under_switcher()?;
+                    self.interrupted_window_handoff()?;
                 }
                 self.find_launch()?;
                 if self
@@ -1406,14 +1406,20 @@ impl Core {
                     return Ok(());
                 };
                 if !self.window_handoff_valid(&windows) {
-                    return self.home_under_switcher();
+                    // Only SessionOwner includes a full inventory in the reply.
+                    if self.managed {
+                        return self.display(X::Windows(windows));
+                    }
+                    return self.interrupted_window_handoff();
                 }
                 if self.monitor.route.epoch() == Some(self.focus.epoch)
                     && !same_output_owner(&self.tasks, scene.base.window, &windows)
                 {
                     return self.recover_scene(scene.clone());
                 }
-                if self.blocking_window(scene, &windows).is_some() {
+                if self.blocking_window(scene, &windows).is_some()
+                    || (self.unique_confirmation(&windows).is_some() && self.accepts_new_window())
+                {
                     return self.recover_scene(scene.clone());
                 }
                 if !owns_scene(&self.ui, &self.tasks, scene, &windows)

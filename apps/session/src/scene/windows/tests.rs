@@ -837,7 +837,8 @@ fn frame_actor_windows_return_skips_unconfirmed_siblings() -> Result<()> {
 fn frame_actor_windows_external_focus_respects_only_the_requested_modal_chain() -> Result<()> {
     with_parent(|core| {
         let mut windows = vec![window(40), blocking(70, 40), window(90)];
-        core.display(X::Windows(windows.clone()))?;
+        core.tasks.windows = windows.clone();
+        core.prune_windows();
         core.display(X::ExternalFocus { window: Some(40) })?;
         finish(core, 70)?;
         core.display(X::ExternalFocus { window: Some(90) })?;
@@ -880,5 +881,171 @@ fn frame_actor_windows_new_blocker_at_verification_revokes_parent_focus() -> Res
         assert!(!core.focus.confirmed);
         core.display(X::Windows(windows))?;
         finish(core, 70)
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_confirmation_can_replace_a_reasserted_parent() -> Result<()> {
+    for verify in [false, true] {
+        with_parent(|core| {
+            let parent = window(40);
+            let task = "app:fixture";
+            core.send_close(
+                crate::library::CloseRequest::Window {
+                    task: task.into(),
+                    life: core.tasks.life(&parent),
+                    window: 40,
+                    pid: parent.pid,
+                    start_time: parent.start_time.unwrap(),
+                },
+                true,
+            )?;
+            let mut windows = vec![parent, blocking(117, 999)];
+            snapshot(core, &windows, &[117], &[])?;
+            core.display(X::ExternalFocus { window: Some(117) })?;
+            assert_eq!(core.focus.target.as_ref().unwrap().base.window, 40);
+            windows.push(WindowInfo {
+                kind: WindowKind::Dialog,
+                transient_for: Some(40),
+                ..window(70)
+            });
+            if verify {
+                // The verification inventory can get ahead of the next scan.
+                core.focus.commands();
+                core.focus.phase = Phase::Verify;
+                core.display(X::FocusVerified {
+                    generation: core.focus.compositor,
+                    windows: windows.clone(),
+                })?;
+                assert!(!core.focus.confirmed && core.activity.closing(task));
+                core.display(X::Windows(windows))?;
+            } else {
+                snapshot(core, &windows, &[70], &[])?;
+            }
+            finish(core, 70)?;
+            assert!(!core.activity.closing(task));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn enter_picker(core: &mut Core) -> Result<()> {
+    core.display(X::Windows(vec![window(40), window(90)]))?;
+    let base = core.focus.base().unwrap().clone();
+    core.pin_switcher_origin(&base);
+    let s = Scene {
+        base,
+        layer: Some(Layer::new(Role::Switcher, 999, false)),
+    };
+    present(core, s.clone());
+    core.activated(s)
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_return_rechecks_the_origin_during_handoff() -> Result<()> {
+    with_parent(|core| {
+        enter_picker(core)?;
+        core.return_from_layer()?;
+        assert_eq!(core.focus.target.as_ref().unwrap().base.window, 40);
+        snapshot(core, &[window(90)], &[], &[40])?;
+        finish(core, 90)
+    })?;
+    with_parent(|core| {
+        enter_picker(core)?;
+        core.return_from_layer()?;
+        core.focus.commands();
+        core.focus.phase = Phase::Verify;
+        let generation = core.focus.compositor;
+        core.display(X::FocusVerified {
+            generation,
+            windows: vec![window(40), window(90), blocking(70, 40)],
+        })?;
+        finish(core, 70)
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_failed_choice_keeps_the_picker_and_return_origin() -> Result<()> {
+    with_parent(|core| {
+        enter_picker(core)?;
+        let revision = core.tasks.revision("app:fixture").unwrap();
+        core.choose_window("app:fixture", revision, core.tasks.life(&window(90)))?;
+        assert_eq!(core.focus.target.as_ref().unwrap().base.window, 90);
+        snapshot(core, &[window(40)], &[], &[90])?;
+        assert_eq!(
+            core.focus.target.as_ref().and_then(Scene::switcher),
+            Some(999)
+        );
+        let picker = core.focus.target.as_ref().unwrap().clone();
+        present(core, picker.clone());
+        core.activated(picker)?;
+        core.return_from_layer()?;
+        finish(core, 40)
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_property_only_blocker_takes_focus_once() -> Result<()> {
+    with_parent(|core| {
+        let mut windows = vec![window(40), window(70)];
+        core.display(X::Windows(windows.clone()))?;
+        assert!(core.focus.target.is_none());
+        windows[1] = blocking(70, 40);
+        core.display(X::Windows(windows.clone()))?;
+        let epoch = core.focus.epoch;
+        core.display(X::Windows(windows.clone()))?;
+        assert_eq!(core.focus.epoch, epoch);
+        finish(core, 70)?;
+        core.display(X::Windows(windows))?;
+        assert_eq!(core.focus.epoch, epoch);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_property_blockers_obey_layer_capture() -> Result<()> {
+    with_parent(|core| {
+        let windows = vec![window(40), blocking(70, 40)];
+        core.tasks.windows = windows.clone();
+        core.prune_windows();
+        for layer in [Layer::keyboard(999), Layer::new(Role::Shell, 999, false)] {
+            core.focus.current.as_mut().unwrap().layer = Some(layer);
+            core.route_windows(None, None, None)?;
+            assert!(core.focus.confirmed && core.focus.target.is_none());
+        }
+        core.focus.current.as_mut().unwrap().layer = None;
+        core.focus.banner(999, true).unwrap();
+        assert_eq!(core.focus.ack_banner(core.focus.compositor, 40), Some(true));
+        core.display(X::Windows(windows))?;
+        finish(core, 70)
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_return_leaves_the_picker_when_the_task_disappears() -> Result<()> {
+    with_parent(|core| {
+        enter_picker(core)?;
+        core.return_from_layer()?;
+        let home = core.ui.fixture_window(Role::Home, 777);
+        let windows = [WindowInfo {
+            app_id: Role::Home.app_id(),
+            pid: home.pid,
+            start_time: Some(home.start_ticks),
+            ..window(777)
+        }];
+        core.tasks.remove("app:fixture");
+        snapshot(core, &windows, &[], &[40, 90])?;
+        assert_eq!(
+            core.focus.target.as_ref().unwrap().owner().role,
+            Some(Role::Home)
+        );
+        finish(core, 777)
     })
 }

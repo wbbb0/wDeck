@@ -11,7 +11,7 @@ mod tests;
 #[derive(Default)]
 pub(super) struct Visits {
     origin: Option<WindowPin>,
-    handoff: Option<(u64, WindowPin)>,
+    handoff: Option<Handoff>,
     recent: VecDeque<(WindowIdentity, Target)>,
     // Another map can supersede an automatic handoff before its compositor
     // acknowledgement. Any explicit navigation advances the epoch.
@@ -26,6 +26,12 @@ impl Visits {
         self.origin = None;
         self.handoff = None;
     }
+}
+
+struct Handoff {
+    epoch: u64,
+    pin: WindowPin,
+    returning: bool,
 }
 
 struct WindowPin {
@@ -97,7 +103,7 @@ impl Core {
     ) -> Option<Target> {
         let base = &scene.base;
         if base.role.is_some()
-            || scene.layer.is_some()
+            || scene.layer.as_ref().is_some_and(|l| !l.passthrough())
             || base.task.starts_with("window:")
             || !inventory.iter().any(|w| w.modal)
             || self
@@ -141,19 +147,24 @@ impl Core {
                     .is_some()
             })
             .and_then(|s| self.pin_window(&s.base))
-            .map(|pin| (epoch, pin));
+            .map(|pin| Handoff {
+                epoch,
+                pin,
+                returning: false,
+            });
     }
 
     pub(super) fn window_handoff_valid(&self, inventory: &[WindowInfo]) -> bool {
-        let Some((_, pin)) = self
+        let Some(handoff) = self
             .focus_guard
             .windows
             .handoff
             .as_ref()
-            .filter(|(epoch, _)| *epoch == self.focus.epoch)
+            .filter(|h| h.epoch == self.focus.epoch)
         else {
             return true;
         };
+        let pin = &handoff.pin;
         self.can_switch_window(&pin.target)
             && inventory
                 .iter()
@@ -163,6 +174,37 @@ impl Core {
                 .restored(&pin.target, inventory, Some(pin.identity))
                 .as_ref()
                 == Some(&pin.target)
+    }
+
+    pub(super) fn interrupted_window_handoff(&mut self) -> Result<()> {
+        // Only B follows a replacement in the original task. A stale user
+        // selection returns control to the picker without changing its origin.
+        if self
+            .focus_guard
+            .windows
+            .handoff
+            .as_ref()
+            .is_some_and(|h| h.returning)
+        {
+            return self.finish_window_return();
+        }
+        let Some(mut scene) = self
+            .focus
+            .current
+            .clone()
+            .filter(|s| s.switcher().is_some())
+        else {
+            return self.home_under_switcher();
+        };
+        let base = match self.switcher_return() {
+            Some(Some(base)) => base,
+            None if owns_target(&self.ui, &self.tasks, &scene.base, &self.tasks.windows) => {
+                return self.request_focus(scene);
+            }
+            _ => return self.home_under_switcher(),
+        };
+        scene.base = base;
+        self.request_focus(scene)
     }
 
     fn window_options(&self, id: &str, revision: u64) -> Vec<&WindowInfo> {
@@ -228,15 +270,21 @@ impl Core {
         };
         // The task card may depict a different window. Do not expand its
         // pixels or rewrite selection until the new input owner is verified.
-        self.reveal_window(base)
+        self.request_focus(self.window_scene(base))
+    }
+
+    fn window_scene(&self, base: Target) -> Scene {
+        self.keyboard_return_scene(&base.task)
+            .filter(|s| s.base == base)
+            .unwrap_or(Scene { base, layer: None })
     }
 
     pub(crate) fn reveal_window(&mut self, base: Target) -> Result<()> {
-        let scene = self
-            .keyboard_return_scene(&base.task)
-            .filter(|s| s.base == base)
-            .unwrap_or(Scene { base, layer: None });
-        self.request_focus(scene)
+        self.request_focus(self.window_scene(base))?;
+        if let Some(handoff) = self.focus_guard.windows.handoff.as_mut() {
+            handoff.returning = true;
+        }
+        Ok(())
     }
 
     pub(super) fn remember_window(&mut self, target: &Target) {
@@ -363,7 +411,7 @@ impl Core {
         Some(Scene { base, layer })
     }
 
-    fn accepts_new_window(&self) -> bool {
+    pub(super) fn accepts_new_window(&self) -> bool {
         self.managed
             && self.monitor.seat.accepts_input()
             && self.launch_handoff_allowed()
@@ -394,6 +442,16 @@ impl Core {
             && self
                 .tasks
                 .direct_confirmation(&parent.task, parent.window, w)
+    }
+
+    pub(super) fn unique_confirmation(&self, inventory: &[WindowInfo]) -> Option<Target> {
+        let parent = self.closing_parent()?;
+        let mut dialogs = inventory.iter().filter(|w| self.confirmation(parent, w));
+        let first = dialogs.next()?;
+        if dialogs.next().is_some() {
+            return None;
+        }
+        self.window_target(first)
     }
 
     fn map_candidate(&self, w: &WindowInfo) -> bool {
@@ -522,16 +580,23 @@ impl Core {
         // A pre-existing confirmation may have no map edge. With no order
         // evidence only a unique direct dialog can take the closing parent's
         // place. Never choose a modal by XID or reselect it by task name.
-        if self.closing_parent().is_some()
-            && next.is_none()
+        if next.is_none()
             && accepts
             && generations.is_some()
             && changes.is_none_or(|c| valid(c.generation))
             && activation.is_none_or(|r| valid(r.generation))
         {
-            let mut dialogs = self.tasks.windows.iter().filter(|w| self.map_candidate(w));
-            if let (Some(w), None) = (dialogs.next(), dialogs.next()) {
-                next = self.window_target(w);
+            next = self.unique_confirmation(&self.tasks.windows);
+            // WM_TRANSIENT_FOR and the modal state can change without a map.
+            if next.is_none()
+                && lost.is_none()
+                && (self.focus.unobstructed() || self.focus.passive_shell_visible())
+            {
+                next = self
+                    .focus
+                    .current
+                    .as_ref()
+                    .and_then(|s| self.blocking_window(s, &self.tasks.windows));
             }
         }
         if let Some(base) = next {

@@ -881,6 +881,65 @@ prepare_vendor "$stock_launcher" "$stock_session" "$2" "$stock_launcher_hash" "$
         self.assertLess(main.index("export WDECK_HAS_BOTTOM"), main.index("LEASE_CONNECTOR_OPTION="))
         self.assertLess(main.index('"/.config/environment.d/'), main.index("export WDECK_HAS_BOTTOM"))
 
+    def test_generated_launcher_leaves_gamescope_to_an_accepted_desktop_switch(self):
+        # Exercise the generated launcher even without copies of the vendor scripts.
+        launcher = self.runtime / "stock-launcher"
+        launcher.write_text(r'''export GAMESCOPE_MODE_SAVE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/gamescope/modes.cfg"
+export GAMESCOPE_PATCHED_EDID_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/gamescope/edid.bin"
+for i in ${CLIENT_CONFIG_DIR_USR}/${CLIENT} ${CLIENT_CONFIG_DIR_ETC}/${CLIENT} ${CLIENT_CONFIG_DIR_LOCAL}/${CLIENT}; do
+	[[ -f "${i}" ]] && . "${i}"
+done
+# Setup socket for gamescope
+short_session_tracker_file="/tmp/chimeraos-short-session-tracker"
+GAMESCOPECMD=:
+$GAMESCOPECMD &
+gamescope_pid=fixture
+post_client_shutdown() { echo shutdown; }
+kill() { echo "kill $*"; }
+# If we have mangoapp binary start it
+# Handle Galileo Mura Correction
+# For compatibility with older user configuration overrides
+exit 111
+if [[ "$SECONDS" -lt "$short_session_duration" ]]; then
+    :
+fi
+post_client_shutdown
+kill $gamescope_pid
+# Catch reboot and powerof sentinels here
+# Wait for gamescope or the sleep
+''')
+        steam = self.runtime / "stock-steam"
+        steam.write_text('''function short_session_recover {
+# Show VRR controls in Steam
+# Set up first time bootstrap status
+# Support for gamescope tearing
+export QT_IM_MODULE=steam
+export GTK_IM_MODULE=Steam
+if command -v kwriteconfig6 >/dev/null; then
+export GAMESCOPE_FALLBACK_APPID=0
+CLIENTCMD='/usr/libexec/armada/launch-steam -gamepadui'
+# If we have steam_notif_daemon binary start it
+if command -v steam_notif_daemon > /dev/null; then
+    steam_notif_daemon &
+fi
+''')
+        digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (launcher, steam)]
+        self.assert_command(self.shell(self.scripts / "entry", 'prepare_vendor "$@"',
+                                       str(launcher), str(steam), str(self.runtime), *digests, "single"))
+        stub = self.runtime / "supervisor"
+        stub.write_text('echo supervisor\nexit "$STATUS"\n')
+        for status in (90, 0, 1, 91, 92, 93, 143):
+            with self.subTest(status=status):
+                result = subprocess.run(
+                    ["/usr/bin/bash", str(self.runtime / "launcher")],
+                    env={**self.environment, "WDECK_RUN_DIR": str(self.runtime),
+                         "WDECK_PATCHED_STEAM": str(self.runtime / "steam"),
+                         "WDECK_SUPERVISOR": str(stub), "STATUS": str(status)},
+                    capture_output=True, text=True, timeout=5)
+                self.assert_command(result)
+                tail = [] if status == 90 else ["shutdown", "kill fixture"]
+                self.assertEqual(result.stdout.splitlines(), ["supervisor", *tail])
+
     def test_core_heartbeat_and_ordered_cleanup(self):
         self.make_executable(self.scripts / "controller.sh", '''
 wdeck_prepare() { printf 'prepare\n' >>"$WDECK_FIXTURE_LOG"; }
@@ -992,7 +1051,8 @@ printf '%s 1\n' "${READY_PID:-$$}" >"$WDECK_HEARTBEAT"
 exit "$STATUS"
 ''')
         for status, restore, seat, pid, probe, code, expected in [
-            (90, 0, 0, "", 0, 0, ["seat", "probe", "action 90"]),
+            (90, 0, 0, "", 0, 90, ["seat", "probe", "action 90"]),
+            (90, 0, 0, "1", 0, 1, []),
             (91, 0, 0, "", 0, 0, ["seat", "probe", "action 91"]),
             (92, 0, 0, "", 0, 0, ["seat", "probe", "action 92"]),
             (90, 0, 0, "", 1, 0, ["seat", "probe"]),

@@ -116,7 +116,11 @@ done''', '. "$WDECK_PATCHED_STEAM"')
     text = replace_block(text, '# If we have mangoapp binary start it', '# Handle Galileo Mura Correction', '')
     text = replace_block(text, '# For compatibility with older user configuration overrides',
                          'if [[ "$SECONDS" -lt "$short_session_duration" ]]; then', '''# Run the pinned wDeck supervisor as the main client.
-/usr/bin/bash "$WDECK_SUPERVISOR" 9>&-
+# On an accepted desktop switch, let the unit stop Gamescope as it does
+# for Steam. An extra TERM here powers down the panel during seat handoff.
+/usr/bin/bash "$WDECK_SUPERVISOR" 9>&- || {
+    if [[ $? == 90 ]]; then exit 0; fi
+}
 
 ''')
     # Avoid changing the stock power or reboot sentinels during the trial.

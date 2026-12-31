@@ -299,31 +299,32 @@ restore_user_manager
         source = (ROOT / "platform/armada/supervise").read_text()
         self.assertIn("prepare_user_manager || say", source)
 
-    def test_cleanup_restores_manager_before_desktop_and_cancels_on_pending(self):
+    def test_cleanup_hands_off_only_after_manager_restore_and_desktop_acceptance(self):
         script = r'''
 source "$1/platform/armada/supervise"
 run_state=$2 HOME=$2 WDECK_HEARTBEAT=$2/heartbeat WDECK_HAS_BOTTOM=0
 resolved_release=$1 core=/usr/bin/true oled_owner='' controller_prepared=1
-created_oled_alias=0 transition=90
+created_oled_alias=0 transition=90 manager_status=$3 desktop_status=$4
 linux_entry() { return 1; }
 finish_controller_watch() { :; }
 finish_child() { :; }
 recover_stock_power() { :; }
 restore_performance() { echo performance; }
 wdeck_restore() { echo controller; }
-restore_user_manager() { echo manager; return "$3"; }
+restore_user_manager() { echo manager; return "$manager_status"; }
 owns_current_seat() { echo seat; }
-issue_system_action() { echo desktop; }
+issue_system_action() { echo "action $1"; return "$desktop_status"; }
 cleanup_supervisor 0
 '''
-        # The injected failure is an operation result, without any actual system call.
-        script = script.replace('return "$3"', 'return ' + '"$result"')
-        for result, expected, code in ((0, ["performance", "controller", "manager", "seat", "desktop"], 0),
-                                       (1, ["performance", "controller", "manager"], 1)):
-            process = subprocess.run(["bash", "-c", 'result=$3\n' + script, "test", str(ROOT), str(self.root), str(result)],
-                                     capture_output=True, text=True)
-            self.assertEqual(process.returncode, code, process.stderr)
-            self.assertEqual(process.stdout.splitlines(), expected)
+        for manager, desktop, code in ((0, 0, 90), (0, 1, 0), (0, 124, 0), (1, 0, 1)):
+            with self.subTest(manager=manager, desktop=desktop):
+                process = subprocess.run(["bash", "-c", script, "test", str(ROOT), str(self.root),
+                                          str(manager), str(desktop)], capture_output=True, text=True, timeout=5)
+                self.assertEqual(process.returncode, code, process.stderr)
+                expected = ["performance", "controller", "manager"]
+                if not manager:
+                    expected.extend(["seat", "action 90"])
+                self.assertEqual(process.stdout.splitlines(), expected)
 
 
 # Run the actual event loop, pidfd and signal self-pipe in an isolated process.

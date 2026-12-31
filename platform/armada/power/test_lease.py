@@ -377,8 +377,9 @@ cleanup_supervisor 0
 '''
         for code, last in (("0", ["desktop"]), ("1", []), ("signal", []), ("timeout", [])):
             result = subprocess.run(["/usr/bin/bash", "-c", fixture, "test", str(script),
-                                     str(self.root), code], check=True, capture_output=True,
+                                     str(self.root), code], capture_output=True,
                                     text=True, timeout=5)
+            self.assertEqual(result.returncode, 90 if last else 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), ["game recovery", "power restore"] + last)
             if code == "timeout":
                 self.assertIn("performance recovery left a pending journal", result.stderr)

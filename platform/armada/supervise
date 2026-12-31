@@ -327,8 +327,13 @@ cleanup_supervisor() {
             say '系统正在更新或无法确认更新状态，已取消系统操作，将返回原版入口'
         elif linux_entry && ! owns_current_seat; then
             say 'system request cancelled after a seat change'
-        elif (( transition != 0 )) && ! issue_system_action "$transition"; then
-            say 'system request declined; returning to the original session entry'
+        elif (( transition != 0 )); then
+            if ! issue_system_action "$transition"; then
+                say 'system request declined; returning to the original session entry'
+            elif (( transition == 90 )); then
+                # The desktop switch now owns the Gamescope unit stop.
+                exit 90
+            fi
         fi
     fi
     say "core result $exit_code; returning to the original session entry"

@@ -740,6 +740,8 @@ impl Core {
                 .insert(setting, (ticket, actual, scope));
             if setting == Setting::Wifi {
                 self.supersede_hotspot();
+            } else if setting == Setting::Mute {
+                self.control.audio.stop_hold();
             }
             self.update_device_controls()?;
         } else {

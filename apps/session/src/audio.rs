@@ -38,10 +38,42 @@ pub(super) struct Target {
 
 pub(super) type Write = absolute::Write<Target>;
 
+struct Hold {
+    target: AudioTarget,
+    up: bool,
+    repeat: StepPermit,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.repeat.scope.revoke();
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct StepPermit {
+    pub scope: Scope,
+    seat: crate::scene::PowerSeat,
+}
+
+impl StepPermit {
+    pub fn live(&self) -> bool {
+        self.scope.live() && self.seat.current()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Controls {
     outputs: absolute::Pending<Target>,
     inputs: absolute::Pending<Target>,
+    hold: Option<Hold>,
+    presses: Scope,
+}
+
+impl Drop for Controls {
+    fn drop(&mut self) {
+        self.presses.revoke();
+    }
 }
 
 pub(super) struct Readback {
@@ -168,6 +200,62 @@ impl Core {
 }
 
 impl Controls {
+    pub fn begin_hold(
+        &mut self,
+        target: AudioTarget,
+        up: bool,
+        seat: crate::scene::PowerSeat,
+    ) -> StepPermit {
+        // Taps survive ordinary release and can batch within one input lease.
+        // Each hold has its own, shorter lifetime.
+        if !self.presses.live() {
+            self.presses = Scope::default();
+        }
+        self.hold = Some(Hold {
+            target,
+            up,
+            repeat: StepPermit {
+                scope: Scope::default(),
+                seat: seat.clone(),
+            },
+        });
+        StepPermit {
+            scope: self.presses.clone(),
+            seat,
+        }
+    }
+
+    pub fn retire_steps(&mut self) {
+        self.presses.revoke();
+        self.stop_hold();
+    }
+
+    pub fn stop_hold(&mut self) {
+        self.hold = None;
+    }
+
+    pub fn observe_output(&mut self, current: Option<&AudioTarget>) {
+        if self
+            .hold
+            .as_ref()
+            .is_some_and(|held| Some(&held.target) != current || !held.repeat.live())
+        {
+            self.stop_hold();
+        }
+    }
+
+    pub fn repeat(
+        &mut self,
+        current: Option<&AudioTarget>,
+    ) -> Option<(AudioTarget, bool, StepPermit)> {
+        self.observe_output(current);
+        let held = self.hold.as_ref()?;
+        // Only one extra reference can be in the queue, worker or readback.
+        // Skip elapsed ticks instead of queuing a burst behind slow audio I/O.
+        (Arc::strong_count(&held.repeat.scope.0) == 1)
+            .then(|| (held.target.clone(), held.up, held.repeat.clone()))
+    }
+
     pub fn displayed(&self, reading: &AudioReading, scope: &Scope) -> u8 {
         let slot = if reading.target.input() {
             &self.inputs
@@ -190,7 +278,8 @@ impl Controls {
         level: u8,
         enqueue: impl FnOnce(Write) -> bool,
     ) -> bool {
-        let (slot, other) = if target.device.input() {
+        let input = target.device.input();
+        let (slot, other) = if input {
             (&mut self.inputs, &mut self.outputs)
         } else {
             (&mut self.outputs, &mut self.inputs)
@@ -199,6 +288,9 @@ impl Controls {
             return false;
         }
         other.seal();
+        if !input {
+            self.stop_hold();
+        }
         true
     }
 
@@ -228,6 +320,46 @@ pub(super) mod tests {
             "server":"/test/pulse/native", "cookie":"abcd:1234",
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn slow_audio_has_one_repeat_until_readback_and_never_retargets() {
+        let mut controls = Controls::default();
+        let seat = crate::scene::SeatEvidence::new(false).power_seat().unwrap();
+        let output = target(47);
+        let first = controls.begin_hold(output.clone(), true, seat.clone());
+        let (bound, up, pending) = controls.repeat(Some(&output)).unwrap();
+        assert!(up && pending.live());
+        assert_eq!(bound, output);
+        assert_ne!(first.scope, pending.scope);
+        for _ in 0..100 {
+            assert!(controls.repeat(Some(&output)).is_none());
+        }
+        let readback = pending.scope;
+        assert!(controls.repeat(Some(&output)).is_none());
+        drop(readback);
+        let (_, _, pending) = controls.repeat(Some(&output)).unwrap();
+        let second = controls.begin_hold(output.clone(), false, seat.clone());
+        assert_eq!(first.scope, second.scope);
+        assert!(first.live() && !pending.live());
+        let (_, up, reverse) = controls.repeat(Some(&output)).unwrap();
+        assert!(!up);
+        controls.stop_hold();
+        assert!(first.live() && second.live() && !reverse.live());
+        assert!(controls.repeat(Some(&output)).is_none());
+        for next in [Some(target(48)), None] {
+            controls.begin_hold(output.clone(), false, seat.clone());
+            let (_, _, pending) = controls.repeat(Some(&output)).unwrap();
+            controls.observe_output(next.as_ref());
+            assert!(!pending.live());
+            assert!(controls.repeat(Some(&output)).is_none());
+        }
+        controls.retire_steps();
+        let fresh = controls.begin_hold(output, true, seat);
+        assert!(fresh.live() && !first.live() && !second.live());
+        assert_ne!(first.scope, fresh.scope);
+        drop(controls);
+        assert!(!fresh.live());
     }
 
     #[test]

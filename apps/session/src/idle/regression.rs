@@ -45,6 +45,90 @@ fn power(plugged: Option<bool>) -> wdeck_device::PowerState {
     }
 }
 
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_delayed_volume_press_does_not_survive_bridge_recovery() -> Result<()> {
+    use hardware::Button;
+    with_idle(|core| {
+        let pending = core.workers.fixture_audio();
+        let now = || clock_time(libc::CLOCK_BOOTTIME).unwrap();
+        core.control.snapshot.output_volume = Some(wdeck_device::AudioReading {
+            target: audio::tests::target(47),
+            level: wdeck_device::AudioLevel {
+                percent: 20,
+                muted: false,
+            },
+        });
+        let dark = now();
+        core.chassis(Button::VolumePress(true, dark))?;
+        core.idle_main(MainReply::Woke(false))?;
+        // Independent activity can complete the wake before the pipe delivers a press.
+        core.chassis(Button::VolumePress(true, dark))?;
+        core.chassis(Button::VolumeRepeat(now()))?;
+        assert!(pending.try_recv().is_err());
+        core.chassis(Button::VolumePress(true, now()))?;
+        core.chassis(Button::VolumeStop)?;
+        let Work::VolumeStep { permit, .. } = pending.try_recv()? else {
+            panic!("expected first step");
+        };
+        let permit = permit.unwrap();
+        assert!(permit.live());
+        core.chassis(Button::PowerLost)?;
+        core.chassis(Button::PowerReady)?;
+        assert!(!permit.live());
+        core.chassis(Button::VolumeRepeat(now()))?;
+        assert!(pending.try_recv().is_err());
+        let step = |direction| -> Result<audio::StepPermit> {
+            let Work::VolumeStep {
+                up,
+                permit: Some(p),
+                ..
+            } = pending.try_recv()?
+            else {
+                panic!("expected physical volume step");
+            };
+            assert_eq!(up, direction);
+            Ok(p)
+        };
+        core.chassis(Button::VolumePress(false, now()))?;
+        let tap = step(false)?;
+        core.chassis(Button::VolumeRepeat(now() - Duration::from_secs(1)))?;
+        assert!(pending.try_recv().is_err());
+        for _ in 0..100 {
+            core.chassis(Button::VolumeRepeat(now()))?;
+        }
+        let repeat = step(false)?;
+        assert!(pending.try_recv().is_err());
+        core.chassis(Button::VolumeStop)?;
+        assert!(tap.live() && !repeat.live());
+        for up in [true, true, false, true] {
+            core.chassis(Button::VolumePress(up, now()))?;
+            core.chassis(Button::VolumeStop)?;
+            assert_eq!(step(up)?.scope, tap.scope);
+        }
+        core.control.idle.display.dark = true;
+        core.idle_sync_main()?;
+        core.idle_main(MainReply::Woke(false))?;
+        assert!(!tap.live());
+        core.chassis(Button::VolumePress(true, now()))?;
+        let tap = step(true)?;
+        core.chassis(Button::VolumeLost)?;
+        assert!(!tap.live());
+        core.volume_step(false, None);
+        assert!(matches!(
+            pending.try_recv()?,
+            Work::VolumeStep {
+                up: false,
+                permit: None,
+                ..
+            }
+        ));
+        core.chassis(Button::VolumeRepeat(now()))?;
+        assert!(pending.try_recv().is_err());
+        Ok(())
+    })
+}
+
 fn close_host(core: &mut Core, role: Role, seq: u64, ticket: u64) -> Result<()> {
     core.request(
         role,

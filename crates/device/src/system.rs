@@ -852,6 +852,31 @@ mod tests {
     }
 
     #[test]
+    fn release_during_slow_step_check_cancels_volume_or_subsequent_unmute() {
+        let endpoint = audio_fixture(47, 40, true);
+        for released_at in [1, 2] {
+            let reads = std::cell::Cell::new(0);
+            let mut writes = Vec::new();
+            let result = change_audio_with(
+                &endpoint.target,
+                AudioCommand::Steps(&[true]),
+                || reads.get() < released_at,
+                || Ok(command::WritePermit::default()),
+                || {
+                    reads.set(reads.get() + 1);
+                    Ok(endpoint.clone())
+                },
+                |_, command| {
+                    writes.push(command);
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Err(DeviceError::Changed));
+            assert_eq!(writes.len(), released_at - 1);
+        }
+    }
+
+    #[test]
     fn audio_authorization_precedes_the_final_endpoint_check_for_each_write() {
         use std::cell::Cell;
 

@@ -850,12 +850,13 @@ impl Device {
         &self,
         target: &AudioTarget,
         steps: &[bool],
+        live: impl Fn() -> bool,
     ) -> Result<(AudioReading, bool)> {
         if target.input() {
             return Err(DeviceError::Invalid);
         }
         self.ensure_active()?;
-        system::change_audio(target, AudioCommand::Steps(steps), || true)
+        system::change_audio(target, AudioCommand::Steps(steps), live)
     }
 
     pub fn active(&self) -> bool {

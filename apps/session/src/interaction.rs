@@ -863,6 +863,9 @@ impl Core {
                 }
                 if reply.scope.as_ref().is_none_or(|scope| scope.live()) {
                     if let Some(error) = reply.error {
+                        if reply.ticket.is_none() && reply.scope.is_some() {
+                            self.control.audio.stop_hold();
+                        }
                         self.inform(format!("音量未调整，{error}"));
                     }
                 }

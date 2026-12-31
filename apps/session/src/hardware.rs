@@ -9,8 +9,10 @@ use std::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Button {
-    Up,
-    Down,
+    VolumePress(bool, Duration),
+    VolumeRepeat(Duration),
+    VolumeStop,
+    VolumeLost,
     Power,
     PowerDown(Option<Duration>),
     PowerUp,
@@ -26,8 +28,8 @@ pub enum Button {
 impl Button {
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
-            "volume-up" => Self::Up,
-            "volume-down" => Self::Down,
+            "volume-stop" => Self::VolumeStop,
+            "volume-lost" => Self::VolumeLost,
             "power-down" => Self::PowerDown(None),
             "power-up" => Self::PowerUp,
             "power-menu" => Self::PowerMenu,
@@ -37,11 +39,18 @@ impl Button {
             "lid-close" => Self::Lid,
             "stock-power" => Self::StockPower,
             _ => {
-                let micros = s.strip_prefix("power-down ")?;
+                let (action, micros) = s.split_once(' ')?;
                 if micros.len() > 20 || !micros.bytes().all(|byte| byte.is_ascii_digit()) {
                     return None;
                 }
-                Self::PowerDown(Some(Duration::from_micros(micros.parse().ok()?)))
+                let at = Duration::from_micros(micros.parse().ok()?);
+                match action {
+                    "power-down" => Self::PowerDown(Some(at)),
+                    "volume-up" => Self::VolumePress(true, at),
+                    "volume-down" => Self::VolumePress(false, at),
+                    "volume-repeat" => Self::VolumeRepeat(at),
+                    _ => return None,
+                }
             }
         })
     }
@@ -209,6 +218,7 @@ impl Core {
             | Button::StockPower
             | Button::Disconnected
             | Button::RecoveryFailed => {
+                self.control.audio.retire_steps();
                 if std::mem::take(&mut self.control.idle.power_key) {
                     self.control.idle.reset();
                 }
@@ -230,9 +240,11 @@ impl Core {
                 }
             }
             _ if self.control.leaving.is_some() => {
+                self.control.audio.retire_steps();
                 self.control.idle.finish_power_press();
             }
             Button::PowerDown(pressed_at) => {
+                self.control.audio.stop_hold();
                 // Classify before activity can wake the panel or cancel blanking.
                 self.control.idle.power_down(Instant::now(), pressed_at);
                 self.idle_activity();
@@ -251,26 +263,48 @@ impl Core {
             Button::PowerCancel => {
                 self.control.idle.finish_power_press();
             }
-            Button::Up | Button::Down => {
-                self.idle_activity();
-                let target = self
+            Button::VolumeStop => self.control.audio.stop_hold(),
+            Button::VolumeLost => self.control.audio.retire_steps(),
+            Button::VolumeRepeat(at) => {
+                if self.control.idle.input_blocked()
+                    || self.control.idle.sleep_in_progress(Instant::now())
+                {
+                    self.control.audio.retire_steps();
+                    return Ok(());
+                }
+                if idle::clock_time(libc::CLOCK_BOOTTIME)
+                    .and_then(|now| now.checked_sub(at))
+                    .is_none_or(|age| age >= Duration::from_millis(120))
+                {
+                    return Ok(());
+                }
+                let current = self
                     .control
                     .snapshot
                     .output_volume
                     .as_ref()
-                    .map(|reading| reading.target.clone());
-                if target.is_some_and(|target| {
+                    .map(|reading| &reading.target);
+                if let Some((target, up, repeat)) = self.control.audio.repeat(current) {
+                    self.idle_activity();
                     self.workers.queue(Work::VolumeStep {
                         target,
-                        up: button == Button::Up,
-                    })
-                }) {
-                    self.control.audio.seal();
-                } else {
-                    self.workers
-                        .queue(Work::Refresh(crate::workers::DeviceLane::Audio));
-                    self.inform("音量调节暂不可用");
+                        up,
+                        permit: Some(repeat),
+                    });
                 }
+            }
+            Button::VolumePress(up, pressed_at) => {
+                self.control.audio.stop_hold();
+                let Some(seat) = self.monitor.seat.power_seat() else {
+                    return Ok(());
+                };
+                if self.control.idle.volume_needs_wake(pressed_at)
+                    || self.control.idle.sleep_in_progress(Instant::now())
+                {
+                    self.idle_activity();
+                    return Ok(());
+                }
+                self.volume_step(up, Some(seat));
             }
             Button::Power | Button::PowerMenu => {
                 if button == Button::PowerMenu
@@ -298,11 +332,29 @@ impl Core {
         Ok(())
     }
 
+    pub(super) fn volume_step(&mut self, up: bool, physical: Option<scene::PowerSeat>) {
+        self.idle_activity();
+        if let Some(reading) = &self.control.snapshot.output_volume {
+            let target = reading.target.clone();
+            let permit =
+                physical.map(|seat| self.control.audio.begin_hold(target.clone(), up, seat));
+            if self.workers.queue(Work::VolumeStep { target, up, permit }) {
+                self.control.audio.seal();
+                return;
+            }
+            self.control.audio.stop_hold();
+        }
+        self.workers
+            .queue(Work::Refresh(crate::workers::DeviceLane::Audio));
+        self.inform("音量调节暂不可用");
+    }
+
     pub(super) fn sleep_request(
         &mut self,
         lid: bool,
         menu: Option<pages::SleepDialog>,
     ) -> Result<()> {
+        self.control.audio.retire_steps();
         let Some(seat) = self.monitor.seat.power_seat() else {
             return Ok(());
         };
@@ -351,7 +403,21 @@ mod tests {
     #[test]
     fn rejects_arbitrary_key_actions() {
         assert_eq!(Button::parse("lid-close"), Some(Button::Lid));
-        assert_eq!(Button::parse("volume-up"), Some(Button::Up));
+        let at = Duration::from_micros(123);
+        assert_eq!(
+            Button::parse("volume-up 123"),
+            Some(Button::VolumePress(true, at))
+        );
+        assert_eq!(
+            Button::parse("volume-down 123"),
+            Some(Button::VolumePress(false, at))
+        );
+        assert_eq!(
+            Button::parse("volume-repeat 123"),
+            Some(Button::VolumeRepeat(at))
+        );
+        assert_eq!(Button::parse("volume-stop"), Some(Button::VolumeStop));
+        assert_eq!(Button::parse("volume-lost"), Some(Button::VolumeLost));
         assert_eq!(Button::parse("stock-power"), Some(Button::StockPower));
         assert_eq!(Button::parse("power-down"), Some(Button::PowerDown(None)));
         assert_eq!(
@@ -364,6 +430,9 @@ mod tests {
         assert_eq!(Button::parse("power-lost"), Some(Button::PowerLost));
         for raw in [
             "KEY_A",
+            "volume-up",
+            "volume-down -1",
+            "volume-repeat 11 22",
             "shutdown",
             "sleep",
             "suspend",

@@ -102,6 +102,7 @@ pub enum Work {
     VolumeStep {
         target: AudioTarget,
         up: bool,
+        permit: Option<audio::StepPermit>,
     },
     Sleep {
         lid: bool,

@@ -91,6 +91,24 @@ fn preview_value(page: &Page, field: &Field) -> Option<Page> {
     Some(reader)
 }
 
+/// The detail header can still be collapsed while its device is busy.
+#[derive(Default)]
+pub struct ControlActions {
+    pub details: bool,
+    pub toggle: bool,
+    pub adjust: bool,
+}
+
+impl ControlActions {
+    pub fn new(field: &Field, expanded: bool) -> Self {
+        Self {
+            details: !field.details.is_empty() && (expanded || !field.disabled),
+            toggle: !field.disabled && matches!(field.control, Control::Toggle(_)),
+            adjust: Adjustment::scale(field).is_some(),
+        }
+    }
+}
+
 pub(crate) struct Adjustment {
     page: String,
     field: String,
@@ -98,9 +116,9 @@ pub(crate) struct Adjustment {
     scale: (i32, i32, i32),
 }
 impl Adjustment {
-    fn scale(field: &Field) -> Option<(i32, i32, i32)> {
+    pub(super) fn scale(field: &Field) -> Option<(i32, i32, i32)> {
         match field.control {
-            Control::Range { min, max, step, .. } if min < max && step > 0 => {
+            Control::Range { min, max, step, .. } if !field.disabled && min < max && step > 0 => {
                 Some((min, max, step))
             }
             _ => None,
@@ -558,9 +576,9 @@ impl Context {
             return None;
         }
         let panel = self.remote.as_ref()?;
-        panel.field().filter(|field| {
-            !panel.page.dialog() && !field.disabled && Adjustment::scale(field).is_some()
-        })
+        panel
+            .field()
+            .filter(|field| !panel.page.dialog() && Adjustment::scale(field).is_some())
     }
 
     pub fn adjusted_control(&self) -> Option<&Field> {
@@ -832,35 +850,43 @@ impl Context {
             )
         {
             let panel = self.remote.as_ref()?;
+            let expanded = panel.page.style == Style::ControlDetail;
             let card = match &event {
                 Action::Custom(action) => action
                     .strip_prefix("Details:")
                     .and_then(|key| panel.page.field(key)),
-                Action::Nav(Nav::A | Nav::Y) if !rail && self.adjusting.is_none() => panel.field(),
+                Action::Nav(Nav::A | Nav::Y)
+                    if !rail && self.adjusting.is_none() && (!expanded || panel.index == 0) =>
+                {
+                    panel.field()
+                }
                 _ => None,
             };
-            if let Some(card) = card.filter(|field| !field.details.is_empty()) {
+            if let Some(card) = card {
+                let actions = ControlActions::new(card, expanded);
                 if matches!(event, Action::Nav(Nav::Y)) {
-                    if y_press.is_some() && matches!(card.control, Control::Toggle(_)) {
+                    if y_press.is_some() && actions.details && actions.toggle {
                         return self.field(None, 0);
                     }
                     return None;
                 }
-                let expanded = panel.page.style == Style::ControlDetail;
-                if !expanded && card.disabled {
+                if actions.details {
+                    let revision = panel.page.revision;
+                    let key = card.key.clone();
+                    self.remote.as_mut()?.locate(&key);
+                    self.adjusting = None;
+                    self.w.set_sidebar_focus(SidebarFocus::Content);
+                    self.send(if expanded {
+                        Command::Back
+                    } else {
+                        Command::Details { revision, key }
+                    });
                     return None;
                 }
-                let revision = panel.page.revision;
-                let key = card.key.clone();
-                self.remote.as_mut()?.locate(&key);
-                self.adjusting = None;
-                self.w.set_sidebar_focus(SidebarFocus::Content);
-                self.send(if expanded {
-                    Command::Back
-                } else {
-                    Command::Details { revision, key }
-                });
-                return None;
+                // Single-action cards and sliders use the ordinary A path.
+                if !actions.adjust && !actions.toggle {
+                    return None;
+                }
             }
         }
         // Context requests can edit metadata text or open a declared menu.
@@ -1027,6 +1053,28 @@ pub fn navigation(name: &str) -> Option<Nav> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_actions_keep_details_separate_from_device_writes() {
+        let field = Field::new("wifi", "Wi-Fi").details("network");
+        let read_only = ControlActions::new(&field, false);
+        assert!(read_only.details && !read_only.toggle);
+        let mut field = field.toggle(true);
+        let available = ControlActions::new(&field, false);
+        assert!(available.details && available.toggle);
+        field.disabled = true;
+        let pending = ControlActions::new(&field, false);
+        let header = ControlActions::new(&field, true);
+        assert!(!pending.details && !pending.toggle);
+        assert!(header.details && !header.toggle);
+
+        let mut range = Field::new("volume", "音量").range(0, 100, 5, 20);
+        assert!(ControlActions::new(&range, false).adjust);
+        range.disabled = true;
+        assert!(!ControlActions::new(&range, false).adjust);
+        range.disabled = false;
+        assert!(!ControlActions::new(&range.range(10, 10, 1, 10), false).adjust);
+    }
+
     #[test]
     fn preview_reader_recombines_the_selected_path_even_on_a_continuation() {
         let mut page = Page::new("preview", "入库预览");

@@ -2,7 +2,7 @@ use crate::{
     binding, capacity,
     images::{Cache, Size},
     layout::{Flow, Metrics},
-    strings, sync_rows, Cover, Deck, Line, PreviewView, SheetData,
+    strings, sync_rows, ControlActions, Cover, Deck, Line, PreviewView, SheetData,
 };
 use slint::ComponentHandle;
 use std::collections::{HashMap, HashSet};
@@ -143,29 +143,25 @@ impl Panel {
     }
 
     pub(crate) fn range_token(&self, field: &Field, focus: u64) -> Option<String> {
-        let Control::Range { min, max, step, .. } = field.control else {
-            return None;
-        };
-        (!field.disabled && step > 0 && min < max).then(|| {
-            format!(
-                "{}:{}:{}:{}:{}:{}:{}:{:?}:{}:{}:{}",
-                focus,
-                field.control_generation,
-                field.live_range,
-                if field.live_range {
-                    0
-                } else {
-                    self.page.revision
-                },
-                min,
-                max,
-                step,
-                self.page.style,
-                self.page.id.len(),
-                self.page.id,
-                field.key
-            )
-        })
+        let (min, max, step) = crate::input::Adjustment::scale(field)?;
+        Some(format!(
+            "{}:{}:{}:{}:{}:{}:{}:{:?}:{}:{}:{}",
+            focus,
+            field.control_generation,
+            field.live_range,
+            if field.live_range {
+                0
+            } else {
+                self.page.revision
+            },
+            min,
+            max,
+            step,
+            self.page.style,
+            self.page.id.len(),
+            self.page.id,
+            field.key
+        ))
     }
 
     pub(crate) fn range_intent(&self, token: &str) -> Option<i32> {
@@ -874,6 +870,10 @@ impl Panel {
                 item.live_range = field.live_range;
                 item.phased = field.range_edit.is_some();
                 item
+            } else if p.style == Style::ControlCenter
+                && !matches!(field.control, Control::Range { .. })
+            {
+                control_card(field, cache, false)
             } else if row.image {
                 image_line(field, cache, Size::Cover, None)
             } else {
@@ -957,7 +957,10 @@ impl Panel {
             ranges,
             tunable: self.editor.is_some(),
             control_header: if p.style == Style::ControlDetail {
-                p.fields.first().map(|f| line(f, cache)).unwrap_or_default()
+                p.fields
+                    .first()
+                    .map(|f| control_card(f, cache, true))
+                    .unwrap_or_default()
             } else {
                 Default::default()
             },
@@ -1045,6 +1048,16 @@ impl Panel {
             ..Default::default()
         }
     }
+}
+
+fn control_card(field: &Field, cache: &mut Cache, expanded: bool) -> Line {
+    let actions = ControlActions::new(field, expanded);
+    let mut item = line(field, cache);
+    item.details = actions.details;
+    if !actions.toggle {
+        item.kind = "read".into();
+    }
+    item
 }
 
 pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {

@@ -1,18 +1,57 @@
 use wdeck_protocol::*;
-use wdeck_ui::{model, Action, Context, ShelfItem, SidebarFocus};
+use wdeck_ui::{model, Action, Context, ControlActions, Panel, ShelfItem, SidebarFocus};
 
 #[derive(Default)]
 pub(crate) struct Sidebar {
     tab: ShelfTab,
     page: Option<String>,
-    saved_focus: Option<SidebarFocus>,
+    origin: Option<(ShelfTab, String, SidebarFocus)>,
 }
 impl Sidebar {
     pub(crate) fn close(&mut self, c: &mut Context) {
         self.page = None;
         c.w.set_previous_control(Default::default());
-        if let Some(rail) = self.saved_focus.take() {
-            c.w.set_sidebar_focus(rail);
+        self.origin = None;
+        // Ordinary tab selection survives reopening. Power is an action.
+        if c.w.get_sidebar_focus() == SidebarFocus::Power {
+            c.w.set_sidebar_focus(SidebarFocus::Content);
+        }
+    }
+
+    fn page_focus(&mut self, panel: &mut Panel, current: SidebarFocus) -> SidebarFocus {
+        if panel.page.dialog() || panel.page.floating_reader() {
+            // Replacing one dialog with another keeps the first caller.
+            if let Some(id) = self.page.take() {
+                self.origin = Some((self.tab, id, current));
+            }
+            return SidebarFocus::Content;
+        }
+        let changed = self.page.as_ref() != Some(&panel.page.id);
+        if changed {
+            self.page = Some(panel.page.id.clone());
+        }
+        if let Some((tab, id, focus)) = self.origin.take() {
+            if tab != self.tab || id != panel.page.id {
+                return SidebarFocus::Content;
+            }
+            // Panel already restores the surviving key or its neighbour.
+            if focus == SidebarFocus::Content && panel.field().is_some_and(|f| f.disabled) {
+                let fields = &panel.page.fields;
+                let Some(next) = fields[panel.index..]
+                    .iter()
+                    .chain(fields[..panel.index].iter().rev())
+                    .find(|f| !f.disabled)
+                else {
+                    return SidebarFocus::Tab;
+                };
+                panel.locate(&next.key.clone());
+            }
+            return focus;
+        }
+        if changed && !panel.page.shelf_root() {
+            SidebarFocus::Content
+        } else {
+            current
         }
     }
 
@@ -21,6 +60,7 @@ impl Sidebar {
         if tab == self.tab && c.remote.as_ref().is_some_and(|p| p.page.shelf_root()) {
             return;
         }
+        self.origin = None;
         self.tab = tab;
         c.send(Command::Shelf { tab });
     }
@@ -72,23 +112,18 @@ impl wdeck_ui::Application for Sidebar {
             Action::Receive(Event::Activation { active: false, .. }) => self.close(c),
             Action::Receive(Event::Tabs { tab }) => {
                 if self.tab != tab {
+                    self.origin = None;
                     c.w.set_sidebar_focus(SidebarFocus::Content);
                 }
                 self.tab = tab;
                 c.end_adjustment();
             }
             Action::Receive(Event::Page(_)) => {
-                let next = c.remote.as_ref().map(|panel| &panel.page);
-                if next.map(|p| p.id.as_str()) != self.page.as_deref() {
-                    if next.is_some_and(|p| p.floating_reader() || p.dialog()) {
-                        self.saved_focus.get_or_insert(c.w.get_sidebar_focus());
-                    } else if let Some(rail) = self.saved_focus.take() {
-                        c.w.set_sidebar_focus(rail);
-                    }
-                    if next.is_some_and(|p| !p.shelf_root()) {
-                        c.w.set_sidebar_focus(SidebarFocus::Content);
-                    }
-                    self.page = next.map(|p| p.id.clone());
+                if let Some(panel) = c.remote.as_mut() {
+                    let focus = self.page_focus(panel, c.w.get_sidebar_focus());
+                    c.w.set_sidebar_focus(focus);
+                } else {
+                    self.close(c);
                 }
             }
             Action::Tab(i) => {
@@ -141,20 +176,19 @@ impl wdeck_ui::Application for Sidebar {
             .filter(|p| matches!(p.page.style, Style::ControlCenter | Style::ControlDetail))
         {
             let expanded = panel.page.style == Style::ControlDetail;
-            let field = panel.field().filter(|f| !c.w.get_on_rail() && !f.disabled);
-            let actions: &[(Nav, &str)] = match field {
-                Some(f) if !f.details.is_empty() && matches!(f.control, Control::Toggle(_)) => {
-                    if expanded {
-                        &[(Nav::Y, "切换"), (Nav::B, "收起")]
-                    } else {
-                        &[(Nav::A, "展开"), (Nav::Y, "切换")]
-                    }
-                }
+            let card = panel
+                .field()
+                .filter(|_| !c.w.get_on_rail())
+                .map(|f| ControlActions::new(f, expanded))
+                .unwrap_or_default();
+            let actions: &[(Nav, &str)] = match (expanded, card.details, card.toggle) {
                 _ if c.adjusted_control().is_some() => &[(Nav::B, "完成")],
-                _ if expanded => &[(Nav::B, "收起")],
-                Some(f) if !f.details.is_empty() => &[(Nav::A, "展开")],
-                Some(f) if matches!(f.control, Control::Range { .. }) => &[(Nav::A, "调整")],
-                Some(f) if matches!(f.control, Control::Toggle(_)) => &[(Nav::A, "切换")],
+                (true, true, true) => &[(Nav::Y, "切换"), (Nav::B, "收起")],
+                (true, ..) => &[(Nav::B, "收起")],
+                (false, true, true) => &[(Nav::A, "展开"), (Nav::Y, "切换")],
+                (false, true, false) => &[(Nav::A, "展开")],
+                (false, false, true) => &[(Nav::A, "切换")],
+                _ if card.adjust => &[(Nav::A, "调整")],
                 _ => &[],
             };
             c.set_base_hints(actions);
@@ -167,6 +201,50 @@ impl wdeck_ui::Application for Sidebar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_original_page_and_tab_can_restore_a_dialog_source() {
+        use SidebarFocus::{Content, Power, Tab};
+        let mut sidebar = Sidebar::default();
+        let mut panel = Panel::new(Page::new("controls.hud", "").style(Style::ControlDetail));
+        let mut dialog = Panel::new(Page::new("power", "").style(Style::Dialog));
+        assert_eq!(sidebar.page_focus(&mut panel, Tab), Content);
+        assert_eq!(sidebar.page_focus(&mut dialog, Power), Content);
+        dialog.replace(Page::new("confirm", "").style(Style::Confirm));
+        assert_eq!(sidebar.page_focus(&mut dialog, Content), Content);
+        assert_eq!(sidebar.page_focus(&mut panel, Content), Power);
+
+        sidebar.page_focus(&mut dialog, Power);
+        sidebar.tab = ShelfTab::System;
+        assert_eq!(sidebar.page_focus(&mut panel, Content), Content);
+        sidebar.page_focus(&mut dialog, Power);
+        panel.replace(Page::new("rail.system", ""));
+        assert_eq!(sidebar.page_focus(&mut panel, Content), Content);
+    }
+
+    #[test]
+    fn returning_to_an_unavailable_row_selects_a_survivor_or_the_rail() {
+        use SidebarFocus::{Content, Tab};
+        let mut sidebar = Sidebar::default();
+        let mut page = Page::new("rail.controls", "").fields([
+            Field::new("one", ""),
+            Field::new("two", ""),
+            Field::new("three", ""),
+        ]);
+        let mut panel = Panel::new(page.clone());
+        let mut dialog = Panel::new(Page::new("power", "").style(Style::Dialog));
+        sidebar.page_focus(&mut panel, Content);
+        sidebar.page_focus(&mut dialog, Content);
+        page.fields.remove(0);
+        page.fields[0].disabled = true;
+        panel.replace(page.clone());
+        assert_eq!(sidebar.page_focus(&mut panel, Content), Content);
+        assert_eq!(panel.field().unwrap().key, "three");
+        sidebar.page_focus(&mut dialog, Content);
+        page.fields[1].disabled = true;
+        panel.replace(page);
+        assert_eq!(sidebar.page_focus(&mut panel, Content), Tab);
+    }
 
     #[test]
     fn power_is_an_action_outside_the_shoulder_cycle() {

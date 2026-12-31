@@ -29,6 +29,7 @@ pub mod uri;
 mod window;
 pub use images::Size;
 pub use import_context::ImportContext;
+pub use input::ControlActions;
 pub use panel::Panel;
 pub use settings::SettingsSnapshot;
 pub use slint;

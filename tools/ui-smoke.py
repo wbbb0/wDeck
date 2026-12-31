@@ -5252,7 +5252,86 @@ def exercise_binding_picker(app, out, tmp, role):
         print(role, "binding tabs, physical rows, group entry and combo editing passed")
 
 
+def exercise_card_return(app, role, out, tmp):
+    with client(app, role, tmp) as (link, win):
+        link.settimeout(4)
+        def nav(*buttons):
+            for button in buttons:
+                send(link, {"Navigate": button})
+
+        def expect(command):
+            actual = read(link)["command"]
+            assert actual == command, (role, command, actual)
+
+        def idle():
+            send(link, {"Ping": 51})
+            expect({"Pong": 51})
+
+        nested = role == "switcher"
+        if not nested:
+            activate_client(link, role, 2, active=False)
+            send(link, {"TouchKeyboard": {"token": 53}})
+            time.sleep(.28)
+            send(link, "KeyboardBackdrop")
+        active = dict(generation=3, active=True, visible=True, sidebar=nested, task=role)
+        send(link, {"Activation": active})
+        send(link, {"Tabs": {"tab": "controls"}})
+        sample = quick_page(1, 45, 50, 0, "rail.controls", "")["Page"]
+        label = sample["fields"][2]
+        hud = dict(label, key="quick.hud", label="性能浮层", icon="gamepad",
+                   control={"Toggle": False}, value="关", details="hud", span=1)
+        grid = dict(sample, style="ControlCenter", fields=[hud])
+        detail = dict(sample, id="controls.hud", revision=2, style="ControlDetail",
+                      fields=[hud, dict(label, key="settings", label="设置", icon="", value="", control="Action")])
+        power = dict(sample, id="power", revision=3, style="Dialog",
+                     fields=[dict(label, key="sleep", label="睡眠")])
+        send(link, {"Page": grid})
+        time.sleep(.38)
+        xd("mousemove", 930, 110)
+        nav("a")
+        expect({"Details": dict(revision=1, key="quick.hud")})
+        send(link, {"Page": detail})
+        idle()
+        # A moving title must reject taps and drags across its underlying card.
+        time.sleep(.05)
+        xd("mousedown", 1, "mouseup", 1, "mousedown", 1, "mousemove", 1025, 120)
+        time.sleep(.24)
+        xd("mouseup", 1)
+        idle()
+        xd("mousemove", 930, 110, "click", 1)
+        expect_page_field(link, 2, "quick.hud", "true")
+        xd("mousemove", 786, 660, "click", 1)
+        expect({"Open": "Power"})
+        send(link, {"Page": power})
+        send(link, {"Page": dict(power, id="power.confirm", revision=4)})
+        nav("b")
+        expect("Back")
+        send(link, {"Page": power})
+        nav("b")
+        expect("Back")
+        send(link, {"Page": dict(detail, revision=5)})
+        time.sleep(.25)
+        screenshot(out, role + "-power-return")
+        nav("a")
+        expect({"Open": "Power"})
+
+        # Closing this host during the dialog must forget Power. With every
+        # tile hidden the remaining brightness slider still accepts A/Right.
+        send(link, {"Page": power})
+        send(link, {"Activation": dict(active, generation=4, active=False, sidebar=False)})
+        send(link, {"Activation": dict(active, generation=5)})
+        send(link, {"Tabs": {"tab": "controls"}})
+        send(link, {"Page": dict(grid, revision=6, fields=[dict(sample["fields"][1], span=2)])})
+        nav("a", "right")
+        expect_page_field(link, 6, "brightness", "46", generation=5)
+        idle()
+        print(role, "moving card, nested Power return and reactivation passed")
+
+
 def exercise_control_center(app, out, tmp):
+    for role in ("shell", "switcher"):
+        exercise_card_return(app.with_name("wdeck-" + role), role, out, tmp)
+
     def card_corners(frame, right):
         # The 12-unit card and its 4-unit outset must share a corner centre.
         # Six units along each axis lands on the 16-unit ring, in the gap

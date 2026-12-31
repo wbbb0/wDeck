@@ -207,11 +207,7 @@ impl Core {
                 "副屏",
                 available(self.ui.alive(Role::Bottom)).to_owned(),
             ),
-            (
-                "profiles",
-                "性能预设",
-                available(!self.control.capabilities.profiles.is_empty()).to_owned(),
-            ),
+            ("profiles", "性能预设", self.profile_status().to_owned()),
             (
                 "scale",
                 "渲染比例",
@@ -621,20 +617,23 @@ impl Core {
         Ok(())
     }
 
+    pub(crate) fn refresh_performance_pages(&mut self) -> Result<()> {
+        if matches!(self.pages.view_ref(GAME), Some(View::Game(_, GameTab::Run))) {
+            self.render_page(GAME)?;
+        }
+        if self.pages.view_ref(UPDATES) == Some(&View::Diagnostics) {
+            self.render_page(UPDATES)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn refresh_updates(&mut self) -> Result<()> {
         for role in [Role::Home, Role::Shell, Role::App(ManagementKind::Game)] {
-            let refresh = match self.pages.view(role) {
-                Some(View::Runtime(_)) => true,
-                Some(View::Game(id, GameTab::Run)) => self.games.iter().any(|game| game.id() == id),
-                _ => false,
-            };
-            if refresh {
+            if matches!(self.pages.view_ref(role), Some(View::Runtime(_))) {
                 self.render_page(role)?;
             }
         }
-        if self.pages.view(UPDATES) == Some(View::Diagnostics) {
-            self.render_page(UPDATES)?;
-        }
+        self.refresh_performance_pages()?;
         self.refresh_update_catalog()
     }
 }

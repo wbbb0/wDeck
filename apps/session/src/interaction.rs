@@ -2,6 +2,56 @@ use super::*;
 use wdeck_input::{BottomAction as B, BottomState as Light, MouseButton};
 use workers::Update;
 
+#[derive(Default, PartialEq, Eq)]
+pub(super) enum ProfileAccess {
+    #[default]
+    Pending,
+    Unsupported,
+    Unavailable,
+    Active,
+    External,
+}
+
+impl Controls {
+    fn receive_profiles(
+        &mut self,
+        generation: u64,
+        status: perf::ProfileStatus,
+        reapply: bool,
+    ) -> bool {
+        if self.profile_generation.is_some_and(|old| old >= generation) {
+            return false;
+        }
+        self.profile_generation = Some(generation);
+        self.capabilities.profiles.clear();
+        self.profile_access = match status {
+            perf::ProfileStatus::Unsupported => ProfileAccess::Unsupported,
+            perf::ProfileStatus::Unavailable => ProfileAccess::Unavailable,
+            perf::ProfileStatus::Ready { profiles, .. } => {
+                self.capabilities.profiles = profiles;
+                if reapply {
+                    ProfileAccess::Active
+                } else {
+                    ProfileAccess::External
+                }
+            }
+        };
+        // A new owner may advertise identical choices. Retire the entire
+        // combined receipt, but leave independent frame work and leases alone.
+        if self
+            .applying
+            .as_ref()
+            .is_some_and(|t| t.3.profile.is_some())
+        {
+            self.applying = None;
+            self.applied = None;
+        } else if let Some((_, _, settings)) = &mut self.applied {
+            settings.profile = None;
+        }
+        true
+    }
+}
+
 fn seat_allows_inactive(command: &Command) -> bool {
     matches!(
         command,
@@ -964,7 +1014,11 @@ impl Core {
             .map_or((None, Default::default()), |(game, config)| {
                 (Some(game), config)
             });
-        config.profile = caps.effective_profile(config.profile, self.control.profile_override);
+        config.profile = if self.control.profile_access == ProfileAccess::Active {
+            caps.effective_profile(config.profile, self.control.profile_override)
+        } else {
+            None
+        };
         config.frame_limit = config
             .frame_limit
             .filter(|fps| caps.frame_limits.contains(fps));
@@ -989,6 +1043,7 @@ impl Core {
         if config == Default::default()
             && self.control.applied.is_none()
             && self.control.applying.is_none()
+            && self.control.frame_target.is_none()
         {
             return Ok(());
         }
@@ -996,6 +1051,7 @@ impl Core {
         let generation = self.control.control_serial;
         self.services.power.send(perf::Command::Apply {
             generation,
+            profile_generation: config.profile.and(self.control.profile_generation),
             target: game,
             settings: config,
         })?;
@@ -1010,9 +1066,21 @@ impl Core {
             perf::Event::Fan(reply) => self.fan_reply(reply)?,
             perf::Event::FanClosed(lease) => self.fan_closed(lease)?,
             perf::Event::Capabilities(c) => {
-                self.control.capabilities = c;
+                self.control.capabilities.frame_limits = c.frame_limits;
+                self.control.capabilities.cpu_acceleration = c.cpu_acceleration;
                 self.update_performance()?;
                 self.update_quick()?;
+                self.refresh_performance_pages()?;
+            }
+            perf::Event::Profiles {
+                generation,
+                status,
+                reapply,
+            } => {
+                if self.control.receive_profiles(generation, status, reapply) {
+                    self.update_performance()?;
+                    self.refresh_profile_choices()?;
+                }
             }
             perf::Event::CpuAcceleration(mode) => {
                 self.control.cpu_pending = false;
@@ -1030,6 +1098,11 @@ impl Core {
                     .is_some_and(|t| t.0 == generation) =>
             {
                 if let Some((_, id, app, config)) = self.control.applying.take() {
+                    if config.profile.is_some() && state.profile != config.profile {
+                        self.control.applied = None;
+                        self.inform("性能预设未生效，请检查设备状态");
+                        return Ok(());
+                    }
                     if state.requested_fps.is_none() {
                         self.control.frame_target = None;
                     }
@@ -1057,17 +1130,16 @@ impl Core {
                 generation,
                 message,
             } => {
+                if generation.is_some() && generation != self.control.applying.as_ref().map(|v| v.0)
+                {
+                    return Ok(());
+                }
                 if self.monitor.errors.insert("perf") {
                     eprintln!("Performance: {message}");
                 }
                 if generation.is_none() {
                     self.inform("性能恢复未完成，将在退出时重试");
-                } else if self
-                    .control
-                    .applying
-                    .as_ref()
-                    .is_some_and(|v| Some(v.0) == generation)
-                {
+                } else {
                     self.control.applying = None;
                     self.control.applied = None;
                     self.inform("性能设置未完全生效，请检查设备状态");
@@ -1102,6 +1174,46 @@ impl Core {
 mod readback_tests {
     use super::*;
     use wdeck_device::{AudioLevel, AudioReading, Backlight};
+
+    #[test]
+    fn profile_discovery_preserves_independent_frame_and_cpu_requests() {
+        use perf::{CpuAcceleration, Profile, ProfileStatus};
+        let settings = perf::Settings {
+            frame_limit: Some(40),
+            profile: None,
+        };
+        let mut controls = Controls {
+            applying: Some((9, "game".into(), 42, settings)),
+            frame_target: Some(("game".into(), 42)),
+            cpu_pending: true,
+            profile_override: Some(Profile::Performance),
+            capabilities: perf::Capabilities {
+                frame_limits: vec![40],
+                cpu_acceleration: Some(CpuAcceleration::Auto),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let status = ProfileStatus::Ready {
+            profiles: vec![Profile::Balanced],
+            current: Profile::Balanced,
+        };
+        assert!(controls.receive_profiles(1, status.clone(), true));
+        assert!(!controls.receive_profiles(1, ProfileStatus::Unavailable, false));
+        assert_eq!(controls.capabilities.profiles, [Profile::Balanced]);
+        assert!(controls.receive_profiles(2, ProfileStatus::Unavailable, false));
+        assert!(!controls.receive_profiles(1, status, true));
+        assert!(controls.capabilities.profiles.is_empty());
+        assert_eq!(controls.profile_override, Some(Profile::Performance));
+        assert_eq!(controls.frame_target, Some(("game".into(), 42)));
+        assert_eq!(controls.applying, Some((9, "game".into(), 42, settings)));
+        assert_eq!(controls.capabilities.frame_limits, [40]);
+        assert_eq!(
+            controls.capabilities.cpu_acceleration,
+            Some(CpuAcceleration::Auto)
+        );
+        assert!(controls.cpu_pending);
+    }
 
     #[test]
     fn superseded_volume_cannot_overwrite_a_newer_snapshot_across_hosts() {

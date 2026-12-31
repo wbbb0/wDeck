@@ -8,7 +8,8 @@ import {SidebarStatus,StatusIndicators} from "sidebar-status.slint";
 
 // Warnings and other standalone readers retain their own scroll area.
 export component ReaderCard inherits Rectangle {
-    in property <float> progress;
+    in property <length> full-height;
+    in property <length> card-height;
     in property <bool> opened;
     in property <SheetData> data;
     in property <[Hint]> hints;
@@ -23,15 +24,13 @@ export component ReaderCard inherits Rectangle {
     card:=Rectangle {
         x:parent.width - self.width - Palette.notice-margin;y:Palette.notice-margin;
         width:Palette.notice-width;
-        private property <length> full-height:min(root.height - 2*Palette.notice-margin,
-            (root.data.extent + root.data.foot + 53)*Palette.u + 2px);
-        height:Palette.notice-height + (full-height - Palette.notice-height)*root.progress;
+        height:root.card-height;
         clip:true; border-radius:14*Palette.u;
         background:Palette.paper; border-color:Palette.line; border-width:1px;
         TouchArea {}
         Sheet {
             x:1px;y:1px;width:parent.width - 2px;
-            height:card.full-height - 53*Palette.u - 2px;
+            height:root.full-height - 53*Palette.u - 2px;
             compact:true;data:root.data;interactive:root.opened;focus-active:root.opened;
             input-context:root.input-context;
             pan(phase,dy)=>{root.pan(phase,dy);}click(id)=>{root.click(id);}
@@ -39,7 +38,7 @@ export component ReaderCard inherits Rectangle {
         }
         Footer {
             x:1px;width:parent.width - 2px;
-            height:53*Palette.u;y:card.full-height - self.height - 1px;
+            height:53*Palette.u;y:root.full-height - self.height - 1px;
             actions:root.hints;compact:true;context:root.footer-context;
             hit(action,context)=>{root.hit(action,context);}
         }
@@ -103,7 +102,7 @@ export component Sidebar inherits Rectangle {
     // in the panel or in a menu's full-width footer above it.
     TouchArea {x:0px;width:max(0px,panel.x);enabled:panel.interactive;clicked=>{root.dismiss();}}
     panel:=Rectangle {
-        width:Palette.sidebar-content + Palette.sidebar-rail;
+        width:Palette.sidebar-width;
         x:root.width - root.progress*self.width;
         background:Palette.paper;
         property <bool> focus-active:root.focus-active && !root.modal;
@@ -296,7 +295,7 @@ export component Switcher inherits Rectangle {
     private property <length> art-height:root.frame.grid.art-h;
     private property <length> close-size:TaskGrid.close-size;
     private property <length> close-inset:TaskGrid.close-inset;
-    private property <length> close-x:root.card-width - root.close-size - root.close-inset;
+    private property <length> close-x:TaskGrid.close-x(root.frame.grid);
     private property <bool> home-entry:root.motion-mode==MotionPhase.enter && root.anchor-card.id=="";
     private property <bool> reveal:root.motion-mode==MotionPhase.reveal-home;
     private property <bool> shrink-home:root.motion-mode==MotionPhase.shrink-home;
@@ -334,7 +333,7 @@ export component Switcher inherits Rectangle {
                 if !root.task-move || task.id!=root.anchor-card.id : TaskArt {
                     y:0px;x:0px;width:parent.width;height:root.art-height;item:task;border-radius:14*Palette.u;
                 }
-                if task.details && (!root.task-move || task.id!=root.anchor-card.id) : Rectangle {
+                if TaskGrid.show-close(task,root.task-move ? root.anchor-card.id : "") : Rectangle {
                     x:root.close-x;y:root.close-inset;width:root.close-size;height:self.width;
                     border-radius:9*Palette.u;background:Palette.paper;border-width:1px;border-color:Palette.line;
                     accessible-role:button;accessible-label:"关闭任务 " + task.title;

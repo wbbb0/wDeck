@@ -1,4 +1,5 @@
 use super::*;
+use slint::Model;
 
 fn view(layout: HudLayout) -> HudView {
     HudView {
@@ -254,10 +255,7 @@ fn requested_dock_returns_after_temporary_obstacles_disappear() {
                     dialog.clone(),
                 ],
             ] {
-                let result = place(HudArea {
-                    blocked: model(bounds.clone()),
-                    ..area.clone()
-                });
+                let result = solve(&area, &bounds, &[], None);
                 assert!(result.width > 0. && result.height > 0.);
                 assert!(result.x >= 0. && result.y >= 0.);
                 assert!(result.x + result.width <= screen.width);
@@ -266,5 +264,219 @@ fn requested_dock_returns_after_temporary_obstacles_disappear() {
                 assert_eq!(place(area.clone()), original);
             }
         }
+    }
+}
+
+#[test]
+fn both_tracks_follow_the_visible_edges_on_reversal_during_corner_travel() {
+    for layout in HudLayout::ALL {
+        let panel = project(&view(layout));
+        let mut area = HudArea {
+            width: 960.,
+            height: 540.,
+            right: true,
+            bottom: true,
+            panel_width: panel.width,
+            panel_height: panel.height,
+            ..Default::default()
+        };
+        let original = place(area.clone());
+        for amount in [0., 0.25, 0.6, 0.45, 0.9, 1., 0.55, 0.] {
+            area.side = amount * 402.;
+            let frame = place(area.clone());
+            assert!((frame.x + frame.width + area.side + GAP - area.width).abs() < 0.001);
+            assert!((frame.y + frame.height + GAP - area.height).abs() < 0.001);
+            let scale = ((area.width - area.side - 2. * GAP) / panel.width).min(1.);
+            assert!((frame.height - panel.height * scale).abs() < 0.001);
+            let keyboard = HudRect {
+                x: 0.,
+                y: area.height * (1. - 0.51 * amount),
+                width: area.width,
+                height: area.height * 0.51,
+            };
+            for local in [true, false] {
+                let mut moving = area.clone();
+                if local {
+                    moving.keyboard = keyboard.clone();
+                } else {
+                    moving.editor = keyboard.clone();
+                }
+                let above = place(moving.clone());
+                assert!((above.y + above.height + GAP - keyboard.y).abs() < 0.001);
+                moving.origin = original.clone();
+                moving.remaining = 0.9;
+                moving.bottom = false;
+                moving.right = false;
+                let pose = place(moving);
+                assert!(pose.x + pose.width + GAP <= area.width - area.side + 0.001);
+                assert!(pose.y + pose.height + GAP <= keyboard.y + 0.001);
+                assert!(pose.width > 0. && pose.height > 0.);
+            }
+        }
+        assert_eq!(place(area), original);
+    }
+}
+
+#[test]
+fn interrupted_travel_continues_at_the_current_pose_and_avoids_partial_rows() {
+    let mut area = HudArea {
+        width: 960.,
+        height: 540.,
+        panel_width: 415.,
+        panel_height: 32.,
+        ..Default::default()
+    };
+    area.origin = place(area.clone());
+    area.right = true;
+    area.bottom = true;
+    area.remaining = 0.75;
+    let current = place(area.clone());
+    assert!(current.x > GAP && current.x < 200.);
+    assert!(current.y > GAP && current.y < 150.);
+    area.origin = current.clone();
+    area.remaining = 1.;
+    area.right = false;
+    area.bottom = false;
+    assert_eq!(place(area.clone()), current);
+    area.controls = HudRect {
+        x: 0.,
+        y: -32.,
+        width: 960.,
+        height: 51.,
+    };
+    area.pitch = 243.;
+    area.close_mask = 0b001_001_001;
+    area.footer = 54.;
+    area.bottom = true;
+    for step in 0..=100 {
+        area.remaining = step as f32 / 100.;
+        let pose = place(area.clone());
+        assert!(pose.y + pose.height <= area.height - area.footer);
+        for i in 0..3 {
+            let strip = HudRect {
+                y: area.controls.y + i as f32 * area.pitch,
+                ..area.controls
+            };
+            assert!(!intersects(&pose, &strip));
+        }
+    }
+}
+
+fn upper_right() -> HudArea {
+    HudArea {
+        width: 960.,
+        height: 540.,
+        right: true,
+        rail: 65.,
+        panel_width: 415.,
+        panel_height: 32.,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn sidebar_turns_the_corner_before_the_volume_gap_closes() {
+    let mut area = HudArea {
+        volume: HudRect {
+            x: 18.,
+            y: 18.,
+            width: 220.,
+            height: 44.,
+        },
+        ..upper_right()
+    };
+    let mut previous = place(area.clone());
+    assert_eq!(previous.y, GAP);
+    for pixel in (0..=402).chain((0..402).rev()) {
+        area.side = pixel as f32;
+        let pose = place(area.clone());
+        assert!(!intersects(&pose, &area.volume));
+        assert_eq!(pose.x + pose.width + GAP, area.width - area.side);
+        assert!(
+            (pose.y - previous.y).abs() <= 1.001,
+            "{pixel} {previous:?} {pose:?}"
+        );
+        if pixel >= 291 {
+            assert_eq!(pose.y, 70.);
+        }
+        previous = pose;
+    }
+    assert_eq!(previous.y, GAP);
+}
+
+#[test]
+fn scroll_only_avoids_the_visible_close_buttons() {
+    let mut area = HudArea {
+        width: 960.,
+        height: 540.,
+        panel_width: 214.,
+        panel_height: 216.,
+        footer: 54.,
+        controls: HudRect {
+            x: 275.,
+            y: 13.,
+            width: 38.,
+            height: 38.,
+        },
+        pitch: 243.,
+        column_pitch: 304.,
+        close_mask: 0b001_111_111,
+        ..Default::default()
+    };
+    for scroll in (0..=243).chain((0..243).rev()) {
+        area.controls.y = 13. - scroll as f32;
+        let frame = place(area.clone());
+        assert_eq!(
+            (frame.x, frame.y, frame.width, frame.height),
+            (8., 8., 214., 216.),
+            "{scroll}"
+        );
+    }
+    area.right = true;
+    area.controls.y = 13.;
+    area.close_mask = 0b011;
+    assert_eq!(place(area.clone()).y, GAP);
+    area.close_mask = 0b111;
+    let frame = place(area);
+    assert!(frame.y >= 59. || frame.x + frame.width <= 875.);
+}
+
+#[test]
+fn entering_and_reversing_notice_use_its_moving_bounds() {
+    let mut area = upper_right();
+    let mut previous = 112.;
+    for pixel in (0..=402).chain((0..402).rev()) {
+        area.side = pixel as f32;
+        let t = area.side / 402.;
+        area.landing = HudRect {
+            x: 552. + 83. * t,
+            y: 18. + 36. * t,
+            width: 390. - 77. * t,
+            height: 86.,
+        };
+        let pose = place(area.clone());
+        assert!(!intersects(&pose, &area.landing), "{pixel} {pose:?}");
+        assert!(
+            (pose.y - previous).abs() < 3.,
+            "{pixel} {previous} {pose:?}"
+        );
+        if pixel == 201 {
+            assert_eq!(pose.y, 130.);
+        }
+        if pixel == 402 {
+            assert_eq!(pose.y, GAP);
+        }
+        previous = pose.y;
+        let travel = place(HudArea {
+            origin: HudRect {
+                x: 537.,
+                y: 8.,
+                width: 415.,
+                height: 32.,
+            },
+            remaining: 0.7,
+            ..area.clone()
+        });
+        assert!(!intersects(&travel, &area.landing));
     }
 }

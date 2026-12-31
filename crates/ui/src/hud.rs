@@ -2,7 +2,7 @@
 //! Session supplies already validated readings. Nothing here samples a target,
 //! opens a window, injects input, or advances a frame or focus generation.
 use crate::{model, sync_rows, Deck, HudArea, HudData, HudReading, HudRect};
-use slint::{Image, Model, Rgba8Pixel, SharedPixelBuffer};
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use wdeck_protocol::{HudDock, HudEditor, HudItem, HudLayout, HudSample, HudView, KeyboardEdge};
 
 #[cfg(test)]
@@ -254,61 +254,124 @@ fn intersects(a: &HudRect, b: &HudRect) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 
-// Split the available rectangle only at actual obstructions. At each leaf
-// prefer full size, then the nearest position to the user's persistent dock.
-// All coordinates are logical Palette units. No position is written back.
+const GAP: f32 = 8.;
+
 pub(super) fn place(area: HudArea) -> HudRect {
-    const GAP: f32 = 8.;
+    let mut tracks: [HudRect; 14] = Default::default();
+    tracks[0] = HudRect {
+        x: area.width - area.side,
+        y: 0.,
+        width: area.side,
+        height: area.height,
+    };
+    tracks[1] = HudRect {
+        x: 0.,
+        y: area.height - area.footer,
+        width: area.width,
+        height: area.footer,
+    };
+    tracks[2] = area.keyboard.clone();
+    tracks[3] = area.editor.clone();
+    tracks[4] = area.landing.clone();
+    let mut count = 5;
+    for i in 0..9 {
+        if area.close_mask & (1 << i) != 0 {
+            tracks[count] = HudRect {
+                x: area.controls.x + (i % 3) as f32 * area.column_pitch,
+                y: area.controls.y + (i / 3) as f32 * area.pitch,
+                ..area.controls
+            };
+            count += 1;
+        }
+    }
+    let tracks = &tracks[..count];
+    let popups = [
+        area.dialog.clone(),
+        area.notice.clone(),
+        area.feedback.clone(),
+        area.volume.clone(),
+    ];
+    let target = solve(&area, tracks, &popups, None);
+    let t = area.remaining;
+    if t <= 0. || area.origin.width <= 0. || target.width <= 0. {
+        return target;
+    }
+    // Popups paint above the panel as it moves away. Reproject every
+    // intermediate pose against live tracks so that a moving sidebar, the
+    // keyboard and the switcher's close controls never have to catch up.
+    let mix = |a: f32, b: f32| a * t + b * (1. - t);
+    let pose = HudRect {
+        x: mix(area.origin.x, target.x),
+        y: mix(area.origin.y, target.y),
+        width: mix(area.origin.width, target.width),
+        height: mix(area.origin.height, target.height),
+    };
+    solve(&area, tracks, &[], Some(&pose))
+}
+
+// A right dock tracks the sidebar horizontally. Use the available clearance
+// before contact to approach the top obstacle's lower edge, and release it
+// along the same path. The landing card clears at least one rail at rest.
+fn dock_top(area: &HudArea, width: f32) -> f32 {
+    let right = area.width - area.side - GAP;
+    let left = right - width;
+    let below = |b: &HudRect| {
+        if b.width <= 0. || b.height <= 0. {
+            return 0.;
+        }
+        let clearance = (left - b.x - b.width).max(b.x - right) - GAP;
+        let rise = b.y + b.height;
+        let distance = area.rail.min(rise).max(1.);
+        rise * (1. - clearance / distance).clamp(0., 1.)
+    };
+    GAP + below(&area.volume).max(below(&area.landing))
+}
+
+// Prefer full size, then the position nearest the dock or moving pose.
+// Coordinates are logical Palette units. No position is written back.
+fn solve(
+    area: &HudArea,
+    tracks: &[HudRect],
+    popups: &[HudRect],
+    pose: Option<&HudRect>,
+) -> HudRect {
     let screen = HudRect {
         x: GAP,
         y: GAP,
         width: area.width - 2. * GAP,
         height: area.height - 2. * GAP,
     };
-    if area.panel_width <= 0. || area.panel_height <= 0. {
+    let (pw, ph) = pose.map_or((area.panel_width, area.panel_height), |p| {
+        (p.width, p.height)
+    });
+    if pw <= 0. || ph <= 0. {
         return HudRect::default();
     }
-    let blocked = area
-        .blocked
-        .iter()
-        .filter(|b| b.width > 0. && b.height > 0.)
-        .map(|b| HudRect {
-            x: b.x - GAP,
-            y: b.y - GAP,
-            width: b.width + 2. * GAP,
-            height: b.height + 2. * GAP,
-        })
-        .collect::<Vec<_>>();
     let mut best = HudRect::default();
     let mut best_scale = 0.;
     let mut nearest = f32::INFINITY;
-    free_regions(screen, &blocked, &mut |r| {
-        let scale = (r.width / area.panel_width)
-            .min(r.height / area.panel_height)
-            .min(1.);
-        let width = area.panel_width * scale;
-        let height = area.panel_height * scale;
-        let x = if area.right {
-            r.x + r.width - width
-        } else {
-            r.x
-        };
-        let y = if area.bottom {
-            r.y + r.height - height
-        } else {
-            r.y
-        };
-        let dx = if area.right {
-            area.width - width - x
-        } else {
-            x
-        };
-        let dy = if area.bottom {
-            area.height - height - y
-        } else {
-            y
-        };
-        let distance = dx * dx + dy * dy;
+    let mut visit = |r: HudRect| {
+        let scale = (r.width / pw).min(r.height / ph).min(1.);
+        let width = pw * scale;
+        let height = ph * scale;
+        let (sx, sy) = pose.map_or_else(
+            || {
+                (
+                    if area.right { area.width - width } else { 0. },
+                    if area.bottom {
+                        area.height - height
+                    } else if area.right {
+                        dock_top(area, width)
+                    } else {
+                        GAP
+                    },
+                )
+            },
+            |p| (p.x, p.y),
+        );
+        let x = sx.min(r.x + r.width - width).max(r.x);
+        let y = sy.min(r.y + r.height - height).max(r.y);
+        let distance = (sx - x).powi(2) + (sy - y).powi(2);
         if scale > best_scale || (scale == best_scale && distance < nearest) {
             best = HudRect {
                 x,
@@ -319,7 +382,8 @@ pub(super) fn place(area: HudArea) -> HudRect {
             best_scale = scale;
             nearest = distance;
         }
-    });
+    };
+    free_regions(screen, tracks, &mut |r| free_regions(r, popups, &mut visit));
     best
 }
 
@@ -329,11 +393,21 @@ fn free_regions(space: HudRect, blocked: &[HudRect], visit: &mut impl FnMut(HudR
     if space.width <= 0. || space.height <= 0. {
         return;
     }
-    let Some(index) = blocked.iter().position(|b| intersects(&space, b)) else {
+    let Some((index, cut)) = blocked.iter().enumerate().find_map(|(index, b)| {
+        if b.width <= 0. || b.height <= 0. {
+            return None;
+        }
+        let cut = HudRect {
+            x: b.x - GAP,
+            y: b.y - GAP,
+            width: b.width + 2. * GAP,
+            height: b.height + 2. * GAP,
+        };
+        intersects(&space, &cut).then_some((index, cut))
+    }) else {
         visit(space);
         return;
     };
-    let cut = &blocked[index];
     let rest = &blocked[index + 1..];
     let right = cut.x + cut.width;
     let bottom = cut.y + cut.height;

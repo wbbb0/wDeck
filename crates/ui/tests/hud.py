@@ -28,7 +28,14 @@ def shot(link, serial, generation=2):
     send(link, {"Ping": serial})
     expect(link, {"Pong": serial}, generation)
     time.sleep(.25)
-    return ImageGrab.grab().convert("RGB")
+    last = ImageGrab.grab().convert("RGB")
+    for _ in range(20):
+        time.sleep(.05)
+        current = ImageGrab.grab().convert("RGB")
+        if not difference(last, current):
+            return current
+        last = current
+    raise AssertionError(f"unsettled frame after ping {serial}")
 
 
 def difference(a, b):
@@ -154,6 +161,213 @@ def switcher(binary, tmp):
         expect(link, {"Switch": {"id": cards[1]["id"]}}, 1)
 
 
+def frames(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        yield ImageGrab.grab().convert("RGB")
+        time.sleep(.008)
+
+
+def motion(binary, tmp, role):
+    # Give software X11 time to capture intermediate frames even under load.
+    # Keep these checks separate from the normal-speed regression above.
+    with client(binary, role, tmp) as (link, window):
+        grid = role == "switcher"
+        if grid:
+            send(link, {"Tasks": [card(0), card(1)]})
+        else:
+            send(link, {"Activation": dict(generation=2, active=False, visible=True, task="home")})
+        time.sleep(.95)
+        blank = ImageGrab.grab().convert("RGB")
+        w, h = blank.size
+        u = min(w / 960, h / 536)
+        right = w - 8 * u
+        send(link, hud(dock="bottom_right"))
+        first = [b for f in frames(.4) if (b := difference(blank, f))]
+        assert first and all(abs(b[2] - right) < 3 for b in first), first
+        if grid:
+            assert all(b[3] < h - 54 * u for b in first), first
+        else:
+            assert all(abs(b[3] - (h - 8 * u)) < 3 for b in first), first
+            # Reverse during a corner change, including repeated reading updates.
+            send(link, hud(dock="bottom_left"))
+            outward = []
+            for frame in frames(.55):
+                b = difference(blank, frame)
+                assert b, "lost HUD during travel"
+                outward.append(b[0])
+                if b[0] < first[-1][0] * .7:
+                    break
+            assert 15 * u < outward[-1] < first[-1][0] * .7, outward
+            send(link, hud(dock="bottom_right"))
+            back = []
+            for i, frame in enumerate(frames(.85)):
+                b = difference(blank, frame)
+                assert b
+                back.append(b[0])
+                if i % 3 == 0:
+                    send(link, hud(dock="bottom_right", fps=600+i))
+            assert min(back) > 10 * u and abs(back[-1] - first[-1][0]) < 3, back
+            assert any(min(back) + 5 < x < back[-1] - 5 for x in back), back
+            print("Dock reversal", outward[-1], min(back), back[-1], flush=True)
+            send(link, {"Theme": dict(light=True, reduced=True)})
+            for layout in ("horizontal", "compact", "vertical"):
+                for dock in ("top_left", "bottom_right", "bottom_left", "top_right"):
+                    send(link, hud(layout, dock))
+                    box = difference(blank, shot(link, 51))
+                    assert box, (layout, dock)
+                    dx = w - box[2] if dock.endswith("right") else box[0]
+                    dy = h - box[3] if dock.startswith("bottom") else box[1]
+                    assert max(abs(dx-8*u), abs(dy-8*u)) < 3, (layout, dock, box)
+            send(link, hud())
+            time.sleep(.2)
+            send(link, {"Theme": dict(light=True)})
+            # The right end of the panel remains visible beside the indicator.
+            strip = (round(300*u), 0, round(370*u), round(130*u))
+            for level in (dict(percent=60, muted=False), None):
+                send(link, {"VolumeIndicator": level})
+                heights = [difference(blank.crop(strip), f.crop(strip))[1] / u for f in frames(.6)]
+                assert any(12 < y < 66 for y in heights), heights
+                assert abs(heights[-1] - (70 if level else 8)) < 2, heights
+            send(link, hud(dock="bottom_right"))
+            time.sleep(.85)
+
+        page = nested["quick_page"](12, 60, 70, 0, "rail.controls", "brightness")["Page"]
+        activation = dict(generation=3, active=True, visible=True, task=role, sidebar=grid)
+        send(link, {"Activation": activation}, page=page)
+        # Locate the actual rail on an unobstructed scanline, then the HUD
+        # on its left. Both must follow one timeline on both hosts.
+        def trace(seconds):
+            points = []
+            for frame in frames(seconds):
+                delta = ImageChops.difference(blank, frame)
+                center = delta.crop((0, h//2, w, h//2 + 1)).getbbox()
+                edge = center[0] if center else w
+                box = delta.crop((0, 0, edge - 2, h - round(55 * u) if grid else h)).getbbox()
+                assert box and abs(edge - box[2] - 8 * u) < 4, (role, edge, box)
+                points.append(edge)
+            return points
+
+        opened = trace(.8)
+        assert abs(opened[-1] - w + 402 * u) < 3, opened
+        assert any(opened[-1] + 4 < x < w - 4 for x in opened), opened
+        closing = dict(generation=3, destination="switcher" if grid else "home", direction=0, token=73)
+        send(link, {"Transition": closing})
+        retreat = trace(.17)
+        send(link, {"Transition": dict(closing, token=0, destination="")})
+        reverse = trace(.8)
+        assert opened[-1] + 5 < max(retreat + reverse) < w - 3, (retreat, reverse)
+        assert abs(reverse[-1] - opened[-1]) < 3, reverse
+        print(role, "sidebar edge", min(opened), max(opened), max(retreat), reverse[-1], flush=True)
+        assert int(xd("getwindowfocus")) == window
+        # Click through the middle of the HUD to the sidebar's outside target.
+        xd("mousemove", opened[-1] - round(215*u), h - round((78 if grid else 24)*u), "click", 1)
+        expect(link, "Quick", 3)
+        if not grid:
+            # A short floating reader occupies only the top right.
+            reader = dict(page, id="popup.warnings", title="系统警告", revision=13,
+                          body="存储空间不足", fields=[], style="Reader")
+            send(link, {"Page": reader})
+            time.sleep(.6)
+            bottom = (0, h-round(50*u), w, h)
+            settled = ImageGrab.grab().convert("RGB")
+            box = difference(blank.crop(bottom), settled.crop(bottom))
+            assert box and abs(box[2] - right) < 3, box
+            send(link, {"Theme": dict(light=True, reduced=True)})
+            time.sleep(.3)
+            send(link, hud(dock="bottom_left"))
+            left = [difference(blank.crop(bottom), f.crop(bottom)) for f in frames(.25)]
+            assert left and left[-1][0] < 12*u, left
+            assert all(b[0] < 12*u or abs(b[2] - right) < 3 for b in left), left
+
+
+
+def landing_motion(binary, tmp):
+    with client(binary, "shell", tmp) as (link, _):
+        send(link, {"Tabs": {"tab": "notices"}})
+        send(link, {"Activation": dict(generation=2, active=False, visible=True, task="shell")})
+        time.sleep(.8)
+        blank = ImageGrab.grab().convert("RGB")
+        w, h = blank.size
+        u = min(w / 960, h / 536)
+        send(link, hud(dock="top_right"))
+        send(link, {"Toast": dict(id="0", generation=7, title="Task", body="OK",
+                                  ticket=71, remaining_ms=5000, enter=False)})
+        time.sleep(.55)
+        key = "notices.open.0"
+        page = nested["quick_page"](32, 40, 40, 0, "rail.notices", key)["Page"]
+        row = dict(page["fields"][2], key=key, icon="", label="Task", value="App",
+                   detail="OK", control="Action")
+        page.update(title="Inbox", style="Feed", notice_banner=7, body="OK",
+                    notice_expanded=key, cursor_request=1, fields=[row, dict(row, key="notices.close")])
+        send(link, {"Toast": None})
+        send(link, {"Page": page})
+        send(link, {"Activation": dict(generation=3, active=True, visible=True, task="shell")})
+        closing = dict(generation=3, destination="home", direction=0, token=91)
+        phase = 0
+        gaps = []
+        for frame in frames(1.8):
+            delta = ImageChops.difference(blank, frame)
+            center = delta.crop((0, h//2, w, h//2 + 1)).getbbox()
+            edge = center[0] if center else w
+            progress = (w - edge) / (402*u)
+            if phase == 0 and .48 < progress < .9:
+                send(link, {"Transition": closing})
+                phase = 1
+            elif phase == 1 and progress < .3:
+                send(link, {"Transition": dict(closing, token=0, destination="")})
+                phase = 2
+            if .25 < progress < .7:
+                # One column crosses the HUD only, another crosses both.
+                x = round(edge - 350*u)
+                y = delta.crop((x, 0, x+1, h)).getbbox()[1]
+                x = round(edge - 30*u)
+                header = delta.crop((x, 0, x+1, y)).getbbox()
+                gaps.append((y - header[3]) / u if header else -1)
+            if progress >= .98:
+                # Retiring the moving card must not resurrect the old banner.
+                assert abs((edge - delta.getbbox()[0]) / u - 423) < 2
+        assert phase == 2 and gaps and all(6 <= gap <= 10 for gap in gaps), (phase, gaps)
+        print("Landing reversal gaps", min(gaps), max(gaps), flush=True)
+
+
+def task_motion(binary, tmp):
+    with client(binary, "switcher", tmp) as (link, _):
+        cards = [card(i) for i in range(7)]
+        send(link, {"Tasks": cards})
+        time.sleep(1.)
+        original = shot(link, 1, 1)
+        u = min(original.width / 960, original.height / 536)
+        panel = hud("vertical")
+        panel["Hud"].update(items=["fps", "frame_time", "gpu", "gpu_frame", "cpu", "battery"],
+                            transparency=0)
+        send(link, panel)
+        frame = shot(link, 2, 1)
+        box = difference(frame, original)
+        assert abs(box[1]/u - 8) < 2 and abs(box[3]/u - 224) < 2, box
+        # The opaque interior stays fixed to the left of all three columns.
+        sub = tuple(round(v*u) for v in (24, 12, 210, 220))
+        strip = frame.crop(sub)
+        xd("mousemove", round(340*u), round(340*u), "mousedown", 1)
+        for n in (25, 51, 52, 80, 115, 160, 210, 243):
+            xd("mousemove", round(340*u), round((340-n)*u))
+            time.sleep(.08)
+            sample = ImageGrab.grab().convert("RGB")
+            assert not difference(sample.crop(sub), strip), n
+        assert difference(frame, sample)
+        xd("mousemove", round(340*u), round(340*u), "sleep", .2, "mouseup", 1)
+        time.sleep(.6)
+        panel["Hud"].update(dock="bottom_left")
+        send(link, panel)
+        for sample in frames(.45):
+            if difference(sample.crop(sub), strip):
+                xd("mousemove", round(104*u), round(170*u), "click", 1)
+                expect(link, {"Switch": dict(id=cards[0]["id"])}, 1)
+                break
+        else:
+            raise AssertionError("missing vertical travel")
+
+
 if __name__ == "__main__":
     if os.environ.get("WD_ISOLATED") != "1":
         raise SystemExit("Use a private Xvfb display.")
@@ -161,4 +375,10 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="wdeck-hud-") as root:
         shell(binaries / "wdeck-shell", Path(root))
         switcher(binaries / "wdeck-switcher", Path(root))
+        os.environ["SLINT_SLOW_ANIMATIONS"] = "3"
+        motion(binaries / "wdeck-shell", Path(root), "shell")
+        motion(binaries / "wdeck-switcher", Path(root), "switcher")
+        task_motion(binaries / "wdeck-switcher", Path(root))
+        os.environ["SLINT_SLOW_ANIMATIONS"] = "4"
+        landing_motion(binaries / "wdeck-shell", Path(root))
     print("HUD updates, layout, avoidance, focus, clear and task selection passed")

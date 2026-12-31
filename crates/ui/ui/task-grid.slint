@@ -1,4 +1,4 @@
-import {Palette} from "theme.slint";
+import {Line,Palette} from "theme.slint";
 
 export struct TaskLayout {
     screen-w:length, screen-h:length, area:length, pitch:length, line:length,
@@ -35,6 +35,13 @@ export global TaskGrid {
 
     public pure function x(g:TaskLayout, i:int) -> length {return self.left + mod(i,3)*g.pitch;}
     public pure function y(g:TaskLayout, i:int) -> length {return self.card-top + floor(i/3)*g.line;}
+
+    public pure function close-x(g:TaskLayout) -> length {
+        return g.card-w - self.close-inset - self.close-size;
+    }
+    public pure function show-close(task:Line, moving:string) -> bool {
+        return task.details && (moving=="" || task.id!=moving);
+    }
 
     // Never shrink a partially clipped card to fit its visible portion.
     public pure function tile(g:TaskLayout, i:int) -> TaskPose {
@@ -84,8 +91,8 @@ export global TaskGrid {
         if column<0 || column>=3 || row<0 || x>=g.card-w || y>=g.art-h + 34*Palette.u {
             return {index:-1,close:false,blocked:false};
         }
-        let right = g.card-w - self.close-inset;
+        let left = self.close-x(g);
         return {index:index,blocked:f.moving && index==f.index,
-            close:x>=right - self.close-size && x<right && y>=self.close-inset && y<self.close-inset+self.close-size};
+            close:x>=left && x<left + self.close-size && y>=self.close-inset && y<self.close-inset+self.close-size};
     }
 }

@@ -16,7 +16,7 @@ import {EditorTabs} from "editor-tabs.slint";
 import {Sheet,Document,SheetNote} from "sheet.slint";
 import {ShareSurface} from "share.slint";
 import {SettingsFocus} from "settings-focus.slint";
-import {Curves, Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
+import {Curves, Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, EntryBounds, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar, KeyboardMotion} from "keyboard.slint";
 export {WordBar}
 import {Sidebar,Switcher,TaskArt,HomeTaskArt,ReaderCard} from "layers.slint";
@@ -34,7 +34,7 @@ export {MapData, MapKey, MapFace}
 export {LaunchVisual}
 import {TaskGrid,TaskLayout,TaskFrame} from "task-grid.slint";
 export {TaskFrame}
-import {HudPanel, HudData, HudReading, HudArea, HudRect} from "hud.slint";
+import {HudPanel, HudOverlay, HudData, HudReading, HudArea, HudRect} from "hud.slint";
 export {HudData, HudReading, HudArea, HudRect}
 export {Palette, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect}
 
@@ -590,52 +590,25 @@ export component Deck inherits Window {
     if nested-sidebar : TouchArea {
         scroll-event(e)=>{return accept;}
     }
-    // Paint between the switcher and the keyboard. The other surfaces keep
-    // their own paint and input; this panel only uses their occupied bounds.
-    if hud.rows.length > 0 && (role=="shell" || role=="switcher") : HudPanel {
-        data: root.hud;
-        private property <float> side: root.sidebar-view && root.active
-            ? (Palette.sidebar-content + Palette.sidebar-rail) / Palette.u : 0;
-        private property <float> footer: root.switcher-visible ? root.switcher-footer / Palette.u
-            : root.modal ? root.dialog-foot / Palette.u : 0;
-        private property <float> dialog: root.modal || root.dialog-progress > 0
-            ? root.dialog-width / Palette.u : 0;
-        private property <float> notice: (Palette.notice-margin + Palette.notice-width) / Palette.u;
-        // Switcher uses two equal rows and a direct, fractional row scroll.
-        // A partially visible third row may also expose its close controls.
-        private property <float> row-height: root.switcher-row-height;
-        private property <float> row-top: floor(root.switcher-data.scroll)*row-height - root.grid-layout.offset/Palette.u;
-        private property <float> controls: root.task-grid && root.switcher-data.total>0
-            ? (TaskGrid.card-top + TaskGrid.close-inset + TaskGrid.close-size)/Palette.u : 0;
-        editor-motion := KeyboardMotion {
-            screen-height:root.height; panel-height:root.keyboard-height;
-            shown:root.hud.editor-visible; top:root.hud.editor-top;
-        }
-        private property <HudRect> bounds: root.hud-position({
-            width: root.view-w, height: root.full-h,
-            panel-width: root.hud.width, panel-height: root.hud.height,
-            right: root.hud.right, bottom: root.hud.bottom,
-            blocked: [
-                {x: root.view-w - self.side, y: 0, width: self.side, height: root.full-h},
-                {x: 0, y: root.full-h - self.footer, width: root.view-w, height: self.footer},
-                {x: 0, y: root.keyboard-y / Palette.u, width: root.view-w,
-                    height: root.keyboard-progress > 0 ? root.keyboard-height / Palette.u : 0},
-                {x: 0, y: editor-motion.position / Palette.u, width: root.view-w,
-                    height: editor-motion.progress > 0 ? root.keyboard-height / Palette.u : 0},
-                {x: (root.view-w - self.dialog) / 2, y: 0, width: self.dialog, height: root.full-h},
-                {x: root.view-w - self.notice, y: 0, width: self.notice,
-                    height: root.toast-visible ? (Palette.notice-height + Palette.notice-margin) / Palette.u : 0},
-                {x: root.view-w - self.notice, y: root.full-h - 119, width: self.notice,
-                    height: feedback.showing ? 56 : 0},
-                {x: root.volume-left / Palette.u, y: root.volume-top / Palette.u, width: root.volume-width / Palette.u,
-                    height: root.volume-visible ? root.volume-height / Palette.u : 0},
-                {x: 0, y: self.row-top, width: root.view-w, height: self.controls},
-                {x: 0, y: self.row-top + self.row-height, width: root.view-w, height: self.controls},
-                {x: 0, y: self.row-top + 2*self.row-height, width: root.view-w, height: self.controls},
-            ],
-        });
-        x: self.bounds.x * Palette.u; y: self.bounds.y * Palette.u;
-        width: self.bounds.width * Palette.u; height: self.bounds.height * Palette.u;
+    private property <bool> reader-shown: sidebar-view && floating-reader && active;
+    private property <bool> sidebar-shown: sidebar-view && active && !wide-editor && !floating-reader;
+    // Passive, between the task grid and the keyboard on either host.
+    if hud.rows.length > 0 && (role=="shell" || role=="switcher") : HudOverlay {
+        width:root.width; height:root.height; data:root.hud;
+        position(area)=>{return root.hud-position(area);}
+        side:root.sidebar-shown ? root.sidebar-progress : 0;
+        reader:root.reader-shown;
+        reader-height:root.reader-height;
+        footer:root.switcher-visible ? root.switcher-footer : root.modal ? root.dialog-foot : 0px;
+        grid:root.grid-layout; tasks:root.switcher-data.lines; offset:root.switcher-data.offset;
+        controls:root.task-grid && root.switcher-data.total>0;
+        moving:root.task-view.moving && root.task-view.index>=0 ? root.anchor-card.id : "";
+        keyboard-y:root.keyboard-y; keyboard-height:root.keyboard-height; keyboard-live:root.keyboard-progress>0;
+        dialog:root.modal || root.dialog-progress>0; dialog-width:root.dialog-width;
+        notice:root.toast-visible; landing:root.landing; feedback:feedback.showing;
+        volume:root.volume-visible;
+        indicator:{x:root.volume-left/Palette.u, y:root.volume-top/Palette.u,
+            width:root.volume-width/Palette.u, height:root.volume-height/Palette.u};
     }
     if keyboard-backdrop : PrimaryKeyboard {
         x:0px; width:parent.width; height:root.keyboard-height;
@@ -851,14 +824,18 @@ export component Deck inherits Window {
         width:root.detail-width*Palette.u;height:root.content;data:root.detail-data;
         Rectangle {x:0px;y:0px;width:1px;height:parent.height;background:Palette.line;}
     }
-    if sidebar-view && floating-reader && active : ReaderCard {
-        data:root.data;hints:root.hints;progress:root.sidebar-progress;
+    private property <length> reader-full-height:min(root.height - 2*Palette.notice-margin,
+        (root.data.extent + root.data.foot + 53)*Palette.u + 2px);
+    private property <length> reader-height:Palette.notice-height + (reader-full-height - Palette.notice-height)*sidebar-progress;
+    if reader-shown : ReaderCard {
+        full-height:root.reader-full-height; card-height:root.reader-height;
+        data:root.data;hints:root.hints;
         opened:!root.closing;input-context:root.dialog-context;footer-context:root.footer-context;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
         click(id)=>{root.click(id);}dismiss=>{root.action("B");}
         hit(id,context)=>{root.footer-action(id,context);}wheel(n)=>{root.wheel(0,n);}
     }
-    if sidebar-view && active && !wide-editor && !floating-reader : Sidebar {
+    if sidebar-shown : Sidebar {
         actions-height:root.sidebar-actions-height;notice-progress:root.notice-progress;
         notice-disclosure:root.notice-disclosure;
         previous-control:root.previous-control;
@@ -1075,17 +1052,22 @@ export component Deck inherits Window {
             wave:root.banner-enter && !Palette.reduced ? clamp(1 - abs(root.ripple-target - root.ripple),0,1) : 1;
         }
     }
-    if root.joining-notice && root.notice-progress<1 : NoticeContent {
-        private property <float> t:root.notice-progress;
-        private property <length> pad:root.data.pad*Palette.u;
-        private property <length> target-width:Palette.sidebar-content - 2*pad;
-        private property <length> target-y:Palette.sidebar-status-height + (root.data.lines[0].top - root.data.scroll)*Palette.u;
-        width:Palette.notice-width + (target-width - Palette.notice-width)*t;
-        height:Palette.notice-height + (root.data.lines[0].height*Palette.u - Palette.notice-height)*t;
-        x:root.width - self.width - Palette.notice-margin - (pad - Palette.notice-margin)*t;
-        y:Palette.notice-margin + (target-y - Palette.notice-margin)*t;
+    private property <EntryBounds> landing: landing-bounds();
+    pure function landing-bounds() -> EntryBounds {
+        if !root.joining-notice { return {visible:false,x:0px,y:0px,width:0px,height:0px}; }
+        let t = root.notice-progress;
+        let pad = root.data.pad*Palette.u;
+        let target-y = Palette.sidebar-status-height + (root.data.lines[0].top - root.data.scroll)*Palette.u;
+        let w = Palette.notice-width + (Palette.sidebar-content - 2*pad - Palette.notice-width)*t;
+        return {visible:true,
+            x:root.width - w - Palette.notice-margin - (pad - Palette.notice-margin)*t,
+            y:Palette.notice-margin + (target-y - Palette.notice-margin)*t,
+            width:w, height:Palette.notice-height + (root.data.lines[0].height*Palette.u - Palette.notice-height)*t};
+    }
+    if root.landing.visible && root.notice-progress<1 : NoticeContent {
+        x:root.landing.x; y:root.landing.y; width:root.landing.width; height:root.landing.height;
         picture:root.data.notice-thumbnail;
-        data:root.data.lines[0];prompt:1 - t;expanded:true;selected:root.data.focus==0;
+        data:root.data.lines[0];prompt:1 - root.notice-progress;expanded:true;selected:root.data.focus==0;
     }
     if volume-visible : Rectangle {
         x:root.volume-left; y:root.volume-top;

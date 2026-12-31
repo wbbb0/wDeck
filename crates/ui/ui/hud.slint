@@ -1,4 +1,6 @@
-import { Label, Palette } from "theme.slint";
+import { KeyboardMotion } from "keyboard.slint";
+import { TaskGrid, TaskLayout } from "task-grid.slint";
+import { Curves, EntryBounds, Label, Line, Palette } from "theme.slint";
 
 export struct HudReading { label: string, value: string, available: bool }
 export struct HudData {
@@ -9,7 +11,12 @@ export struct HudData {
 export struct HudRect { x: float, y: float, width: float, height: float }
 export struct HudArea {
     width: float, height: float, panel-width: float, panel-height: float,
-    right: bool, bottom: bool, blocked: [HudRect],
+    right: bool, bottom: bool, side: float, footer: float,
+    keyboard: HudRect, editor: HudRect, controls: HudRect, pitch: float,
+    column-pitch: float, close-mask: int,
+    dialog: HudRect, notice: HudRect, feedback: HudRect, volume: HudRect,
+    landing: HudRect, rail: float,
+    origin: HudRect, remaining: float,
 }
 
 // The editor and overlay both provide a rectangle. Preserve the template's
@@ -79,5 +86,101 @@ export component HudPanel inherits Rectangle {
                 color: reading.available ? Palette.accent-ink : Palette.subtle;
             }
         }
+    }
+}
+
+// Only edges and discrete surfaces start a new transition. Live geometry
+// (including a reversing sidebar) stays on its owner's clock.
+struct HudIntent {
+    right:bool, bottom:bool, dialog:bool, notice:bool, reader:bool, feedback:bool, volume:bool,
+}
+
+export component HudOverlay inherits Rectangle {
+    in property <HudData> data;
+    in property <float> side;
+    in property <length> footer;
+    in property <bool> controls;
+    in property <TaskLayout> grid;
+    in property <[Line]> tasks;
+    in property <int> offset;
+    in property <string> moving;
+    in property <bool> keyboard-live;
+    in property <length> keyboard-y;
+    in property <length> keyboard-height;
+    in property <bool> dialog;
+    in property <length> dialog-width;
+    in property <bool> reader;
+    in property <length> reader-height;
+    in property <bool> notice;
+    in property <EntryBounds> landing;
+    in property <bool> feedback;
+    in property <bool> volume;
+    in property <HudRect> indicator;
+    pure callback position(HudArea) -> HudRect;
+
+    private property <HudIntent> request:{
+        right:data.right, bottom:data.bottom, dialog:dialog, notice:notice,
+        reader:reader, feedback:feedback, volume:volume,
+    };
+    private property <HudIntent> goal;
+    private property <HudRect> origin;
+    private property <bool> changing-corner;
+    private property <float> end;
+    private property <float> phase:end;
+    animate phase {duration:root.changing-corner ? Palette.smooth : Palette.fast; easing:Curves.surface;}
+    init => { goal = request; }
+    changed request => {
+        let corner = goal.right != request.right || goal.bottom != request.bottom;
+        // Read the current frame with the old goal before redirecting it.
+        origin = bounds;
+        changing-corner = corner;
+        end = phase + (phase>0 ? -1 : 1);
+        goal = request;
+    }
+
+    editor-motion := KeyboardMotion {
+        screen-height:root.height; panel-height:root.keyboard-height;
+        shown:root.data.editor-visible; top:root.data.editor-top;
+    }
+    private property <float> w:self.width/Palette.u;
+    private property <float> h:self.height/Palette.u;
+    private property <float> notice-width:(Palette.notice-margin + Palette.notice-width)/Palette.u;
+    // Three columns and up to three partially visible rows. Only rendered
+    // close buttons participate, including a short final row.
+    private property <int> first:3*floor(grid.scroll);
+    pure function close-bit(i:int) -> int {
+        let index = first + i - offset;
+        return index>=0 && index<tasks.length && TaskGrid.show-close(tasks[index],moving) ? 1 : 0;
+    }
+    pure function close-row(i:int) -> int {
+        return close-bit(i) + 2*close-bit(i+1) + 4*close-bit(i+2);
+    }
+    private property <int> close-mask:controls ? close-row(0) + 8*close-row(3) + 64*close-row(6) : 0;
+    private property <HudRect> bounds:position({
+        width:w, height:h, panel-width:data.width, panel-height:data.height,
+        right:goal.right, bottom:goal.bottom, origin:origin,
+        remaining:Palette.reduced ? 0 : clamp(abs(phase - end),0,1),
+        side:side*Palette.sidebar-width/Palette.u, footer:footer/Palette.u,
+        keyboard:{x:0, y:keyboard-y/Palette.u, width:w, height:keyboard-live ? keyboard-height/Palette.u : 0},
+        editor:{x:0, y:editor-motion.position/Palette.u, width:w,
+            height:editor-motion.progress>0 ? keyboard-height/Palette.u : 0},
+        controls:{x:(TaskGrid.x(grid,first) + TaskGrid.close-x(grid))/Palette.u,
+            y:(TaskGrid.y(grid,first) + TaskGrid.close-inset - grid.offset)/Palette.u,
+            width:TaskGrid.close-size/Palette.u, height:TaskGrid.close-size/Palette.u},
+        pitch:grid.line/Palette.u, column-pitch:grid.pitch/Palette.u, close-mask:close-mask,
+        landing:{x:landing.x/Palette.u, y:landing.y/Palette.u, width:landing.width/Palette.u,
+            height:landing.visible ? landing.height/Palette.u : 0},
+        rail:Palette.sidebar-rail/Palette.u,
+        dialog:{x:(w - dialog-width/Palette.u)/2, y:0, width:goal.dialog ? dialog-width/Palette.u : 0, height:h},
+        notice:{x:w - notice-width, y:0, width:notice-width,
+            height:goal.reader ? (Palette.notice-margin + reader-height)/Palette.u
+                : goal.notice && !landing.visible ? (Palette.notice-height + Palette.notice-margin)/Palette.u : 0},
+        feedback:{x:w - notice-width, y:h - 119, width:notice-width, height:goal.feedback ? 56 : 0},
+        volume:goal.volume ? indicator : {x:0,y:0,width:0,height:0},
+    });
+    HudPanel {
+        data:root.data;
+        x:root.bounds.x*Palette.u; y:root.bounds.y*Palette.u;
+        width:root.bounds.width*Palette.u; height:root.bounds.height*Palette.u;
     }
 }

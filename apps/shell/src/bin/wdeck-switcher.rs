@@ -371,6 +371,13 @@ impl Switcher {
         });
     }
 
+    fn invalidate_dialog(&mut self, c: &mut Context) {
+        self.dialog = TaskDialog::Stale {
+            painted: c.w.get_painted_dialog_context(),
+        };
+        c.clear();
+    }
+
     fn confirm_close(&mut self, c: &mut Context) {
         if matches!(self.dialog, TaskDialog::Confirm(_)) {
             return;
@@ -525,7 +532,7 @@ impl wdeck_ui::Application for Switcher {
             return;
         }
         if let TaskDialog::Stale { painted } = self.dialog {
-            // A queued confirm must not switch to or pause the replacement.
+            // A queued dialog action must not switch to or pause the replacement.
             // End this guard when the uncovered grid has actually been drawn.
             if c.w.get_painted_dialog_context() != painted {
                 self.dialog = TaskDialog::None;
@@ -566,8 +573,7 @@ impl wdeck_ui::Application for Switcher {
                     return;
                 }
                 if choices.is_empty() {
-                    self.dialog = TaskDialog::None;
-                    c.clear();
+                    self.invalidate_dialog(c);
                 } else {
                     let mut page = Page::new("task-windows", "选择窗口")
                         .style(Style::Dialog)
@@ -611,16 +617,12 @@ impl wdeck_ui::Application for Switcher {
                             c.show(dialog.page(card));
                         }
                     } else {
-                        self.dialog = TaskDialog::Stale {
-                            painted: c.w.get_painted_dialog_context(),
-                        };
-                        c.clear();
+                        self.invalidate_dialog(c);
                     }
                 } else if matches!(&self.dialog, TaskDialog::Windows {id, revision, ..}
                     if !list.get(self.index).is_some_and(|c| c.id == *id && c.windows == Some(*revision)))
                 {
-                    self.dialog = TaskDialog::None;
-                    c.clear();
+                    self.invalidate_dialog(c);
                 }
                 self.cards = list;
             }

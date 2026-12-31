@@ -400,7 +400,8 @@ def exercise_windows(link, output):
         assert message["id"] == multi["id"] and message["revision"] == 12, message
         return message["request"]
 
-    multi, single = dict(card(0), windows=12), card(1)
+    multi = dict(card(0), windows=12, pause_run="run-1")
+    single = dict(card(1), pause_run="run-2")
     send(link, {"Tasks": [multi, single]})
     time.sleep(.4)
     frame = ImageGrab.grab()
@@ -434,12 +435,47 @@ def exercise_windows(link, output):
     reply(request(), 12)
     nav("b", "a")
     expect(link, {"Switch": dict(id=multi["id"])})
-    nav("select")
-    reply(request(), 12)
-    send(link, {"Tasks": [single, dict(multi, windows=13)]})
-    fence(202)
-    nav("a")
-    expect(link, {"Switch": dict(id=multi["id"])})
+    # Losing the picker is not an explicit Back. A pending selection must
+    # never turn into a switch or pause on the grid underneath it.
+    for serial, (reason, key) in enumerate((
+        ("removed", "a"), ("removed", "y"), ("revision", "a"),
+        ("empty", "a"), ("removed", "Return"), ("removed", "pointer"),
+    ), 202):
+        send(link, {"Tasks": [multi, single]})
+        nav("left", "select")
+        token = request()
+        if reason != "empty":
+            reply(token, 12)
+        time.sleep(.27)
+        if key == "pointer":
+            xd("mousemove", frame.width // 2, frame.height // 2, "mousedown", 1)
+        if reason == "removed":
+            send(link, {"Tasks": [single]})
+        elif reason == "revision":
+            send(link, {"Tasks": [single, dict(multi, windows=13)]})
+        else:
+            send(link, {"TaskWindows": dict(request=token, revision=12,
+                                             more=False, choices=[])})
+        if key == "pointer":
+            xd("mouseup", 1)
+        elif key == "Return":
+            xd("keydown", key)
+            time.sleep(.75)
+            xd("keyup", key)
+        else:
+            nav(key)
+        time.sleep(.24)
+        fence(serial)
+        target = single if reason == "removed" else multi
+        if key == "y":
+            nav("y")
+            expect(link, {"Pause": dict(id=target["id"], run=target["pause_run"], paused=True)})
+        else:
+            if key == "Return":
+                xd("key", key)
+            else:
+                nav("a")
+            expect(link, {"Switch": dict(id=target["id"])})
 
 
 def main():

@@ -368,7 +368,7 @@ impl<B: Backend> Controller<B> {
     }
 
     fn restore_profile_until(&mut self, until: Instant) -> Result<(), String> {
-        let Some(lease) = self.journal.power.clone() else {
+        let Some(mut lease) = self.journal.power.clone() else {
             return Ok(());
         };
         let mut snapshot = self
@@ -384,8 +384,14 @@ impl<B: Backend> Controller<B> {
         } else {
             lease.value
         };
-        if lease.pending && actual != submitted {
-            return Err("the service has not resolved the previous profile write".into());
+        if lease.pending {
+            if actual != submitted {
+                return Err("the service has not resolved the previous profile write".into());
+            }
+            // The newly observed value supersedes any older value owned by
+            // this lease, even if restoration is rejected before dispatch.
+            lease.pending = false;
+            lease.prior = None;
         }
         let external =
             actual != lease.original && actual != lease.value && lease.prior != Some(actual);

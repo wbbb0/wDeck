@@ -330,9 +330,10 @@ fn stale_intent(
     current.is_some_and(|(last, old)| generation < last || generation == last && target != old)
 }
 
-// The current Apply has not started, so adjacent newer intents can replace it.
-// A queued Restore, fan request, or any other command remains a FIFO boundary.
-fn latest_adjacent_apply(
+// Adjacent Apply commands can replace an intent that has not started. Service
+// time-sensitive fan requests before starting that intent, without crossing a
+// restore or any other queue boundary.
+fn schedule_apply(
     mut command: Command,
     queue: &Receiver<Command>,
     deferred: &mut Option<Command>,
@@ -359,6 +360,16 @@ fn latest_adjacent_apply(
                 if newer > generation || newer == generation && next_target == target {
                     command = next;
                 }
+            }
+            Ok(
+                urgent @ Command::Fan(fan::Request {
+                    action:
+                        fan::Action::Preview { .. } | fan::Action::Renew { .. } | fan::Action::Cancel,
+                    ..
+                }),
+            ) => {
+                *deferred = Some(command);
+                return urgent;
             }
             Ok(boundary) => {
                 *deferred = Some(boundary);
@@ -411,7 +422,7 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
                         Err(_) => break,
                     }
                 };
-                let command = latest_adjacent_apply(command, &command_rx, &mut deferred, current);
+                let command = schedule_apply(command, &command_rx, &mut deferred, current);
                 let event = match command {
                     Command::Fan(request) => Event::Fan(fan::handle(
                         &mut fan,
@@ -563,6 +574,7 @@ mod tests {
         focus: u32,
         active_owner: String,
         fail_profile: Option<Profile>,
+        external_on_set: Option<Profile>,
         absent: bool,
         fail_fps: bool,
         writes: Vec<String>,
@@ -576,6 +588,7 @@ mod tests {
                 focus: 123,
                 active_owner: ":1.30".into(),
                 fail_profile: None,
+                external_on_set: None,
                 absent: false,
                 fail_fps: false,
                 writes: Vec::new(),
@@ -618,6 +631,15 @@ mod tests {
         ) -> Result<(), WriteError> {
             assert_eq!(authority.owner, self.active_owner);
             assert_eq!(expected, self.power);
+            if let Some(external) = self.external_on_set.take() {
+                self.power = external;
+                return Err(WriteError {
+                    message: "fixture changes profile before write".into(),
+                    sent: false,
+                    pending: false,
+                    external: true,
+                });
+            }
             self.power = profile;
             self.writes.push(profile.service_name().into());
             if self.fail_profile == Some(profile) {
@@ -973,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_apply_coalescing_preserves_fan_and_restore_boundaries() {
+    fn queued_fan_renewal_precedes_coalesced_apply_without_crossing_restore() {
         let apply = |generation| Command::Apply {
             generation,
             profile_generation: Some(1),
@@ -992,15 +1014,48 @@ mod tests {
         send.send(Command::RestoreFrames).unwrap();
         send.send(apply(4)).unwrap();
         let mut deferred = None;
+        assert_eq!(schedule_apply(apply(1), &queue, &mut deferred, None), fan);
+        assert_eq!(deferred.take(), Some(apply(3)));
         assert_eq!(
-            latest_adjacent_apply(apply(1), &queue, &mut deferred, None),
-            apply(3)
-        );
-        assert_eq!(deferred.take(), Some(fan));
-        assert_eq!(
-            latest_adjacent_apply(queue.recv().unwrap(), &queue, &mut deferred, None),
+            schedule_apply(queue.recv().unwrap(), &queue, &mut deferred, None),
             Command::RestoreFrames
         );
         assert_eq!(queue.recv().unwrap(), apply(4));
+    }
+
+    #[test]
+    fn observed_pending_profile_revokes_prior_if_recovery_loses_the_current_value() {
+        let (_directory, mut controller) = setup(Fake {
+            power: Profile::Balanced,
+            ..Fake::default()
+        });
+        let settings = |profile| Settings {
+            profile: Some(profile),
+            frame_limit: None,
+        };
+        controller
+            .apply(Some(1), None, settings(Profile::Eco))
+            .unwrap();
+        controller.backend.fail_profile = Some(Profile::Performance);
+        assert!(controller
+            .apply(Some(1), None, settings(Profile::Performance))
+            .is_err());
+
+        controller.backend.external_on_set = Some(Profile::Eco);
+        assert!(controller.restore_profile().is_err());
+        let disk: serde_json::Value =
+            serde_json::from_slice(&fs::read(&controller.store.path).unwrap()).unwrap();
+        assert_eq!(disk["power"]["value"], "performance");
+        assert!(disk["power"]["prior"].is_null());
+        assert_eq!(disk["power"]["pending"], false);
+
+        let Controller { backend, store, .. } = controller;
+        let path = store.path.clone();
+        drop(store);
+        let mut independent = Controller::new(backend, Store::open(path.clone()).unwrap()).unwrap();
+        independent.restore().unwrap();
+        assert_eq!(independent.backend.power, Profile::Eco);
+        assert_eq!(independent.backend.writes, ["Eco", "Performance"]);
+        assert!(!path.exists());
     }
 }

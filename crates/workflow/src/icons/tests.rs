@@ -194,6 +194,9 @@ fn remote_selection_cannot_expand_a_single_file_or_escape_a_directory() {
 fn manifest_after_a_late_preview_failure_fills_the_missing_receipt_only_once() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use wdeck_metadata::WorkerResponse;
+    if !crate::isolated_worker_test()? {
+        return Ok(());
+    }
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let (mut workflow, key) = fixture(root)?;
@@ -294,6 +297,9 @@ fn fake_decoder(root: &Path, script: &str) -> Result<LocalBackend> {
 
 #[test]
 fn changing_entry_stops_the_decoder_and_resumes_the_new_gallery() -> Result<()> {
+    if !crate::isolated_worker_test()? {
+        return Ok(());
+    }
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let (mut workflow, key) = fixture(root)?;
@@ -392,6 +398,9 @@ fn program(kind: u8) -> Vec<u8> {
 #[test]
 fn formal_copy_compares_the_selected_version_even_after_permanent_rejection() -> Result<()> {
     use wdeck_metadata::{inspect_pe_bound, WorkerResponse};
+    if !crate::isolated_worker_test()? {
+        return Ok(());
+    }
     for (old, new) in [
         (0, 0),
         (1, 1),

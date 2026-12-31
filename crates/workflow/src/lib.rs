@@ -82,6 +82,33 @@ fn shown_task(outcomes: Vec<Outcome>) -> String {
     key.clone()
 }
 
+// Another test's fork can retain a staging lock or an executable writer
+// until exec, even with CLOEXEC. Keep fake worker launches in their own process.
+#[cfg(test)]
+fn isolated_worker_test() -> Result<bool> {
+    const CHILD: &str = "WDECK_WORKFLOW_TEST_CHILD";
+    let thread = std::thread::current();
+    let test = thread.name().expect("named test thread");
+    if let Some(expected) = std::env::var_os(CHILD) {
+        assert_eq!(expected, test);
+        eprintln!("{test}");
+        return Ok(true);
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test)
+        .output()?;
+    // A filter matching zero tests also exits successfully.
+    ensure!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .any(|line| line == test),
+        "{output:?}"
+    );
+    Ok(false)
+}
+
 /// Decryption passwords are scoped to the selected archive, not to the
 /// temporary copy's random path or to a filename shared across servers.
 #[derive(Eq, PartialEq)]

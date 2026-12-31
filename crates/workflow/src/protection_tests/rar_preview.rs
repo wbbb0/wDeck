@@ -37,6 +37,9 @@ fn receive(w: &mut Workflow, db: &Connection) -> Result<()> {
 
 #[test]
 fn rar_preview_survives_only_its_own_successful_attempt() -> Result<()> {
+    if !crate::isolated_worker_test()? {
+        return Ok(());
+    }
     for end in ["cancel", "same", "replace", "repair", "failure"] {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();

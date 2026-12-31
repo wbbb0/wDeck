@@ -7,6 +7,7 @@ fn with_idle(check: impl FnOnce(&mut Core) -> Result<()>) -> Result<()> {
     let (updates, _clients) = crossbeam_channel::unbounded();
     let mut core = Core::create(pages::fixture_paths(temp.path())?, false, signals, updates)?;
     pages::present_actor(&mut core, Role::Home)?;
+    core.ui.fixture_window(Role::Home, Role::Home.app_id());
     core.managed = true;
     core.monitor
         .controller_nodes
@@ -42,6 +43,18 @@ fn power(plugged: Option<bool>) -> wdeck_device::PowerState {
         plugged,
         ..Default::default()
     }
+}
+
+fn close_host(core: &mut Core, role: Role, seq: u64, ticket: u64) -> Result<()> {
+    core.request(
+        role,
+        core.ui.epoch(role).unwrap(),
+        Request {
+            generation: 0,
+            seq,
+            command: Command::MainInputClosed { ticket },
+        },
+    )
 }
 
 #[test]
@@ -287,6 +300,12 @@ fn frame_actor_gate_cancellation_running_wake_and_startup_recovery() -> Result<(
             core.control.idle.display.blank,
             Some(Blank::Gate { .. })
         ));
+        let ticket = core.ui.main_input_ticket().unwrap();
+        close_host(core, Role::Home, 1, ticket)?;
+        assert!(matches!(
+            core.control.idle.display.blank,
+            Some(Blank::Gate { .. })
+        ));
         core.input(InputEvent::MainGate { awake: false })?;
         assert_eq!(core.control.idle.display.blank, Some(Blank::Running));
         core.input(InputEvent::Activity)?;
@@ -296,6 +315,7 @@ fn frame_actor_gate_cancellation_running_wake_and_startup_recovery() -> Result<(
         core.idle_main(MainReply::Blanked(true))?;
         core.idle_main(MainReply::Woke(true))?;
         assert!(core.control.idle.input_blocked());
+        assert_eq!(core.ui.main_input_ticket(), Some(ticket));
         assert!(core
             .control
             .idle
@@ -303,6 +323,7 @@ fn frame_actor_gate_cancellation_running_wake_and_startup_recovery() -> Result<(
             .wake_due(Instant::now() + WAKE_RETRY));
         core.idle_main(MainReply::Woke(false))?;
         assert!(!core.control.idle.input_blocked());
+        assert!(core.ui.main_input_ticket().is_none());
         core.control.idle.settings.enabled = false;
         core.idle_main(MainReply::Recovery(true))?;
         core.idle_tick()?;
@@ -310,6 +331,82 @@ fn frame_actor_gate_cancellation_running_wake_and_startup_recovery() -> Result<(
         assert_eq!(core.control.idle.display.wake, Some(Wake::Running));
         core.idle_main(MainReply::Woke(false))?;
         assert!(!core.control.idle.display.gate_closed);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home and Shell"]
+fn frame_actor_close_requires_all_main_clients_and_a_current_ack() -> Result<()> {
+    with_idle(|core| {
+        core.idle_main(MainReply::Woke(false))?;
+        core.ui
+            .start(&core.paths.bin, Role::Shell, &core.theme, &core.status)?;
+        core.ui.fixture_window(Role::Shell, 820);
+        core.focus.current.as_mut().unwrap().layer = Some(focus::Layer::keyboard(820));
+        core.control.idle.last = Instant::now() - Duration::from_secs(61);
+        core.idle_tick()?;
+        let ticket = core.ui.main_input_ticket().unwrap();
+        core.input(InputEvent::MainGate { awake: false })?;
+        close_host(core, Role::Home, 1, ticket)?;
+        assert!(matches!(
+            core.control.idle.display.blank,
+            Some(Blank::Hosts { .. })
+        ));
+        let old = core.ui.epoch(Role::Shell).unwrap();
+        assert!(core.ui.lost(Role::Shell, old));
+        core.ui
+            .start(&core.paths.bin, Role::Shell, &core.theme, &core.status)?;
+        core.ui.fixture_window(Role::Shell, 820);
+        assert!(!core.ui.main_input_closed(Role::Shell, old, ticket));
+        assert!(!core.ui.main_input_closed(Role::Bottom, old, ticket));
+        close_host(core, Role::Shell, 1, ticket + 1)?;
+        core.ui
+            .standby_switcher(&core.paths.bin, &core.theme, &core.status)?;
+        close_host(core, Role::Shell, 2, ticket)?;
+        assert!(matches!(
+            core.control.idle.display.blank,
+            Some(Blank::Hosts { .. })
+        ));
+        close_host(core, Role::Switcher, 1, ticket)?;
+        assert_eq!(core.control.idle.display.blank, Some(Blank::Running));
+        core.idle_main(MainReply::Blanked(true))?;
+        core.input(InputEvent::Activity)?;
+        assert!(core.ui.main_input_ticket().is_some());
+        core.idle_main(MainReply::Woke(false))?;
+        assert!(core.ui.main_input_ticket().is_none());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_missing_host_receipt_or_lost_focus_cannot_hold_or_reuse_the_gate() -> Result<()> {
+    with_idle(|core| {
+        core.idle_main(MainReply::Woke(false))?;
+        let mut prior = 0;
+        for n in 1..=3 {
+            core.focus.confirmed = true;
+            core.control.idle.blocked = false;
+            core.control.idle.last = Instant::now() - Duration::from_secs(61);
+            core.idle_tick()?;
+            let ticket = core.ui.main_input_ticket().unwrap();
+            assert_ne!(ticket, prior);
+            core.input(InputEvent::MainGate { awake: false })?;
+            close_host(core, Role::Home, n, prior)?;
+            let Some(Blank::Hosts { until, .. }) = &mut core.control.idle.display.blank else {
+                panic!("missing host close");
+            };
+            match n {
+                1 => *until = Instant::now(),
+                2 => core.focus.confirmed = false,
+                _ => core.input(InputEvent::Activity)?,
+            }
+            core.idle_tick()?;
+            assert!(!core.control.idle.input_blocked());
+            assert!(core.ui.main_input_ticket().is_none());
+            prior = ticket;
+        }
         Ok(())
     })
 }

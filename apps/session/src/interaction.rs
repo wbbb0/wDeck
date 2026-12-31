@@ -144,6 +144,14 @@ impl Core {
         // These replies carry no user action. The private channel, serial,
         // navigation and window must all match even before the first heartbeat.
         match msg.command {
+            Command::MainInputClosed { ticket } => {
+                // The gate covers inactive windows too. The private client
+                // epoch and ticket, not its last focused page, own this reply.
+                if self.ui.main_input_closed(r, epoch, ticket) {
+                    self.idle_hosts_closed()?;
+                }
+                return Ok(());
+            }
             Command::FramePrepared(target) => return self.frame_prepared(r, epoch, target),
             Command::FrameReady(frame) => return self.frame_ready(r, epoch, msg.generation, frame),
             Command::FrameFailed { target, content } => {
@@ -295,12 +303,25 @@ impl Core {
                 return Ok(());
             }
         }
-        if let Command::OpenBanner(ticket) = msg.command {
-            return self.tap_banner(r, epoch, generation, ticket);
-        }
         if let Command::NoticePresented { revision, key } = msg.command {
             self.notice_presented(r, generation, revision, key);
             return Ok(());
+        }
+        if let Command::TransitionDone(token) = msg.command {
+            if let Some(receiver) = self.focus.page_receiver(generation, r) {
+                if self.monitor.motion.accepts(generation, receiver, token) {
+                    self.motion_painted()?;
+                }
+            }
+            return Ok(());
+        }
+        // Main panel input includes passive banner regions and the on-screen
+        // keyboard. Bottom and non-interactive receipts have their own paths.
+        if self.control.idle.input_blocked() {
+            return Ok(());
+        }
+        if let Command::OpenBanner(ticket) = msg.command {
+            return self.tap_banner(r, epoch, generation, ticket);
         }
         if matches!(
             msg.command,
@@ -314,21 +335,10 @@ impl Core {
         let Some(r) = self.focus.page_receiver(generation, r) else {
             return Ok(());
         };
-        if let Command::TransitionDone(token) = msg.command {
-            if self.monitor.motion.accepts(generation, r, token) {
-                self.motion_painted()?;
-            }
-            return Ok(());
-        }
         if self.monitor.motion.closing(generation) {
             if matches!(msg.command, Command::Back | Command::Home) {
                 self.reverse_exit(r)?;
             }
-            return Ok(());
-        }
-        // Commands already queued by the first wake gesture must not activate
-        // a control behind the dark main screen. Keep Bottom's own gate intact.
-        if self.control.idle.input_blocked() {
             return Ok(());
         }
         // Home can have queued another action before it received the launch

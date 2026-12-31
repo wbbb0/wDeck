@@ -82,7 +82,15 @@ pub(crate) enum SleepReply {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Blank {
-    Gate { expected: u64, plugged: bool },
+    Gate {
+        expected: u64,
+        plugged: bool,
+    },
+    Hosts {
+        expected: u64,
+        plugged: bool,
+        until: Instant,
+    },
     Running,
 }
 
@@ -93,6 +101,7 @@ enum Wake {
 }
 
 const WAKE_RETRY: Duration = Duration::from_millis(500);
+const HOST_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const RESUME_DELTA: Duration = Duration::from_millis(20);
 const SLEEP_REQUEST_GRACE: Duration = Duration::from_secs(15);
 
@@ -762,19 +771,50 @@ impl Core {
         if awake {
             return Ok(());
         }
+        // The input worker and the application event loops close in parallel.
+        // Only the worker lacks a ticket, so always drain it before rearming.
+        self.control.idle.display.blank = Some(Blank::Hosts {
+            expected,
+            plugged,
+            until: Instant::now() + HOST_CLOSE_TIMEOUT,
+        });
+        self.idle_hosts_closed()
+    }
+    pub(super) fn idle_hosts_closed(&mut self) -> Result<()> {
+        let Some(Blank::Hosts {
+            expected,
+            plugged,
+            until,
+        }) = self.control.idle.display.blank
+        else {
+            return Ok(());
+        };
         let generation = self.control.idle.generation.clone();
-        let queued = self.monitor.seat.power_seat().is_some_and(|seat| {
-            generation.load(Ordering::Acquire) == expected
-                && self.control.idle.settings.enabled
-                && !self.control.idle.display.dark
-                && self.control.idle.display.wake.is_none()
-                && !self.idle_display_blockers(Instant::now()).any()
-                && self.workers.queue(Work::SleepMain {
-                    seat,
-                    generation,
-                    expected,
-                    plugged,
-                })
+        let now = Instant::now();
+        let valid = now < until
+            && generation.load(Ordering::Acquire) == expected
+            && self.control.idle.settings.enabled
+            && !self.control.idle.display.dark
+            && self.control.idle.display.wake.is_none()
+            && !self.idle_display_blockers(now).any()
+            && self.focus.current.as_ref().is_some_and(|scene| {
+                scene.base.role.and_then(|role| self.ui.window(role)) == Some(scene.base.window)
+                    && scene
+                        .layer
+                        .as_ref()
+                        .is_none_or(|layer| self.ui.window(layer.host()) == Some(layer.window))
+            });
+        let seat = self.monitor.seat.power_seat().filter(|_| valid);
+        if seat.is_some() && !self.ui.main_input_ready() {
+            return Ok(());
+        }
+        let queued = seat.is_some_and(|seat| {
+            self.workers.queue(Work::SleepMain {
+                seat,
+                generation,
+                expected,
+                plugged,
+            })
         });
         self.control.idle.display.blank = queued.then_some(Blank::Running);
         if !queued {
@@ -891,6 +931,7 @@ impl Core {
             if blocked {
                 self.stop_layout_observation()?;
             }
+            self.ui.set_main_input_blocked(blocked);
             self.send_input(Input::SetMainAwake(!blocked))?;
             if blocked {
                 self.suspend_keyboard_input()?;
@@ -936,6 +977,19 @@ impl Core {
             self.sync.wake();
             self.monitor.hud_sampling.retire();
             self.stop_layout_observation()?;
+        }
+        if let Some(Blank::Hosts {
+            expected, until, ..
+        }) = self.control.idle.display.blank
+        {
+            if now >= until
+                || self.control.idle.generation.load(Ordering::Acquire) != expected
+                || !self.monitor.seat.accepts_input()
+                || !self.focus.confirmed
+            {
+                self.control.idle.display.blank = None;
+                self.idle_sync_main()?;
+            }
         }
         let plugged = self.control.snapshot.power.plugged;
         let Some(seat) = self.monitor.seat.power_seat() else {

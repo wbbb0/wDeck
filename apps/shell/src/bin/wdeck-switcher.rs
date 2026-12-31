@@ -261,8 +261,10 @@ impl Switcher {
             .map(|pin| pin.line.snapshot.clone())
             .or_else(|| self.previews.image(card))
             .unwrap_or_default();
+        let (value, compact) = self.memory.label(&card.id);
         Line {
-            value: self.memory.label(&card.id).into(),
+            value: value.into(),
+            compact_value: compact.into(),
             snapshot,
             ..task_line(card)
         }

@@ -99,7 +99,7 @@ export struct LaunchBounds { x: float, y: float, width: float, height: float, vi
 export enum HintTone { normal, primary, warning, danger }
 export struct Hint { key: string, label: string, action: string, tone: HintTone, disabled: bool, priority: bool, }
 export struct Line {
-    title-tail: string,
+    title-tail: string, compact-value: string,
     phased: bool, pinned: bool,
     range-token: string,
     live-range: bool,

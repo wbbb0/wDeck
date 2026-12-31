@@ -9,13 +9,15 @@
 
 ## 受管 Armada Steam
 
-隔离测试用临时客户端验证游戏、库、安装请求和更新重启。以下命令需要独立的 PID、挂载和网络命名空间。
+隔离测试用临时客户端验证游戏、库、安装请求和更新重启。每项会话测试分别使用直连和代理配置。启动器另测未登记的同父同令牌进程、控制命令延迟退出及失去归属后的回收。以下命令需要独立的 PID、挂载和网络命名空间。
 
 ```bash
 cargo test --locked -p wdeck-launcher
-WD_ISOLATED=1 unshare --fork --pid --mount-proc --net \
-    cargo test --locked -p wdeck-session --bin wdeck-session -- \
-    --ignored --test-threads=1 armada_ready_client_relaunches steam_list_library_cold
+for case_name in armada_ready_client_relaunches steam_list_library_cold; do
+    WD_ISOLATED=1 unshare --fork --pid --mount-proc --net \
+        cargo test --locked -p wdeck-session --bin wdeck-session -- \
+        --ignored "$case_name" || exit 1
+done
 ```
 
 1. 核对厂商 `launch-steam` 的参数、运行库和 Gamescope 别名分支。试用包按[隔离库说明](../install.md)启动。试用仍使用本机 Steam 游戏、代理和云存档，跳过正式入口的用户服务暂停。先记录用户服务原状态。向总线自身查询名称持有者，避免探测唤起被测服务。

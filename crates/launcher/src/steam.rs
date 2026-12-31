@@ -14,6 +14,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -121,6 +122,59 @@ struct ControlRequest {
     identity: Option<ProcessIdentity>,
 }
 
+impl ControlRequest {
+    fn matches(&self, p: &Process) -> bool {
+        self.identity == Some(p.identity)
+            && self.child.id() == p.identity.pid
+            && p.ppid == std::process::id()
+    }
+}
+
+#[derive(Default)]
+struct DirectChildren {
+    bootstrap: Option<Child>,
+    helpers: Vec<ControlRequest>,
+}
+
+// The broker and the client consult the same unreaped handles. Never hold
+// this lock across a process scan, spawn, or blocking wait.
+#[derive(Clone, Default)]
+pub(crate) struct SteamChildren(Arc<Mutex<DirectChildren>>);
+
+impl SteamChildren {
+    fn direct(&self) -> std::sync::MutexGuard<'_, DirectChildren> {
+        self.0.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    fn wait_for_bootstrap(&self) {
+        let mut child = self.direct().bootstrap.take().unwrap();
+        child.wait().unwrap();
+        self.direct().bootstrap = Some(child);
+    }
+
+    fn bootstrap(&self) -> Option<u32> {
+        self.direct().bootstrap.as_ref().map(Child::id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_control(&self, p: &Process) -> bool {
+        self.direct()
+            .helpers
+            .iter()
+            .any(|request| request.matches(p))
+    }
+
+    pub(crate) fn owns_armada(&self, settings: &SteamSettings, token: &str, p: &Process) -> bool {
+        owns_client(settings, token, p) && self.bootstrap() == Some(p.identity.pid)
+    }
+
+    fn empty(&self) -> bool {
+        let children = self.direct();
+        children.bootstrap.is_none() && children.helpers.is_empty()
+    }
+}
+
 pub struct SteamClient {
     settings: SteamSettings,
     root: SteamRoot,
@@ -128,14 +182,34 @@ pub struct SteamClient {
     token: String,
     #[cfg(target_os = "linux")]
     native: Option<NativeSession>,
-    bootstrap: Option<Child>,
+    children: SteamChildren,
     started: Option<Instant>,
     restart_requested: Option<Instant>,
     relaunched: u8,
-    helpers: Vec<ControlRequest>,
     stopping: Option<Instant>,
     #[cfg(target_os = "linux")]
     game_broker: Option<SteamGameBroker>,
+}
+
+impl Drop for SteamClient {
+    fn drop(&mut self) {
+        // Detach revokes ownership immediately. A long-lived bootstrap must
+        // not prevent a short-lived command from being reaped, or vice versa.
+        let children = std::mem::take(&mut *self.children.direct());
+        for mut child in children
+            .bootstrap
+            .into_iter()
+            .chain(children.helpers.into_iter().map(|r| r.child))
+        {
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = std::thread::Builder::new()
+                    .name("steam-reap".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
+        }
+    }
 }
 
 impl SteamClient {
@@ -170,11 +244,10 @@ impl SteamClient {
             token: generation.to_string(),
             #[cfg(target_os = "linux")]
             native,
-            bootstrap: None,
+            children: SteamChildren::default(),
             started: None,
             restart_requested: None,
             relaunched: 0,
-            helpers: Vec::new(),
             stopping: None,
             #[cfg(target_os = "linux")]
             game_broker: None,
@@ -208,8 +281,9 @@ impl SteamClient {
         }
         match state {
             SteamStatus::External | SteamStatus::Ready { .. } | SteamStatus::Stopping => {
-                #[cfg(target_os = "linux")]
                 if state == SteamStatus::External {
+                    self.reap_bootstrap()?;
+                    #[cfg(target_os = "linux")]
                     if let Some(native) = &self.native {
                         native.retire();
                     }
@@ -250,7 +324,8 @@ impl SteamClient {
             }
             self.restart_requested = None;
             self.relaunched += 1;
-            self.bootstrap = Some(self.spawn_control(&[])?);
+            let child = self.spawn_control(&[])?;
+            self.children.direct().bootstrap = Some(child);
             self.started = Some(Instant::now());
             return Ok((processes, SteamStatus::Starting));
         }
@@ -278,7 +353,7 @@ impl SteamClient {
                 native.retire();
                 return Err(LauncherError::SteamNotReady);
             }
-            if self.bootstrap.is_some() {
+            if self.children.bootstrap().is_some() {
                 return Err(LauncherError::SteamNotReady);
             }
         }
@@ -290,8 +365,11 @@ impl SteamClient {
         {
             return Ok((processes, SteamStatus::Starting));
         }
-        if self.bootstrap.is_some() || self.has_steam_helpers(&processes) {
-            if self.native_profile() && self.bootstrap.is_none() && self.started.is_none() {
+        if self.children.bootstrap().is_some() || self.has_steam_helpers(&processes) {
+            if self.native_profile()
+                && self.children.bootstrap().is_none()
+                && self.started.is_none()
+            {
                 return Ok((processes, SteamStatus::External));
             }
             return Ok((processes, SteamStatus::Starting));
@@ -307,7 +385,10 @@ impl SteamClient {
                 // Check again immediately before invoking a wrapper that may hand off to an
                 // existing client. Any remaining Steam helpers also make the instance ambiguous.
                 let (processes, state) = self.census()?;
-                if state != SteamStatus::Stopped || self.has_steam_helpers(&processes) {
+                if state != SteamStatus::Stopped
+                    || !self.children.empty()
+                    || self.has_steam_helpers(&processes)
+                {
                     return Err(LauncherError::SteamExternalClient);
                 }
                 let current_root = SteamRoot::capture(&self.settings.steam_root)
@@ -336,6 +417,7 @@ impl SteamClient {
                                 self.settings.clone(),
                                 self.token.clone(),
                                 self.native.clone(),
+                                self.children.clone(),
                             )
                             .map_err(|_| LauncherError::ControllerIsolation)?,
                         );
@@ -346,7 +428,7 @@ impl SteamClient {
                 if let Some(native) = &self.native {
                     native.set_bootstrap(child.id());
                 }
-                self.bootstrap = Some(child);
+                self.children.direct().bootstrap = Some(child);
                 self.started = Some(Instant::now());
                 Ok(SteamStatus::Starting)
             }
@@ -727,7 +809,12 @@ impl SteamClient {
         let state = if let Some(expected) = expected {
             let (processes, state) = self.census()?;
             if state == SteamStatus::Stopped {
-                if !process::exited(expected) || self.has_steam_helpers(&processes) {
+                self.reap_helpers();
+                self.reap_bootstrap()?;
+                if !process::exited(expected)
+                    || !self.children.empty()
+                    || self.has_steam_helpers(&processes)
+                {
                     return Err(LauncherError::SteamNotReady);
                 }
                 crate::steam_paths::verify_native_game_activity(&processes, None)?;
@@ -739,7 +826,7 @@ impl SteamClient {
         };
         let SteamStatus::Ready { client } = state else {
             return match state {
-                SteamStatus::Stopped => Ok(SteamShutdown::Complete),
+                SteamStatus::Stopped if self.children.empty() => Ok(SteamShutdown::Complete),
                 SteamStatus::External => Err(LauncherError::SteamExternalClient),
                 _ => Err(LauncherError::SteamNotReady),
             };
@@ -796,7 +883,7 @@ impl SteamClient {
         self.reap_helpers();
         let _ = self.reap_bootstrap()?;
         let Some(since) = self.stopping else {
-            return if self.status()? == SteamStatus::Stopped {
+            return if self.status()? == SteamStatus::Stopped && self.children.empty() {
                 Ok(SteamShutdown::Complete)
             } else {
                 Err(LauncherError::SteamNotReady)
@@ -809,7 +896,7 @@ impl SteamClient {
         }
         if !processes.values().any(main_candidate)
             && !self.has_steam_helpers(&processes)
-            && self.bootstrap.is_none()
+            && self.children.empty()
         {
             self.stopping = None;
             self.started = None;
@@ -841,15 +928,10 @@ impl SteamClient {
         let sample = |mut processes: BTreeMap<u32, Process>| {
             // Control children never own windows, games, or shutdown authority.
             // Filter every snapshot, including the retry and shutdown census.
-            for helper in &self.helpers {
-                if let Some(id) = helper.identity {
-                    if processes.get(&id.pid).is_some_and(|p| {
-                        p.identity == id
-                            && p.ppid == std::process::id()
-                            && helper.child.id() == id.pid
-                    }) {
-                        processes.remove(&id.pid);
-                    }
+            for helper in &self.children.direct().helpers {
+                let pid = helper.child.id();
+                if processes.get(&pid).is_some_and(|p| helper.matches(p)) {
+                    processes.remove(&pid);
                 }
             }
             #[cfg(target_os = "linux")]
@@ -926,7 +1008,7 @@ impl SteamClient {
                 self.stopping.is_some(),
             );
             return if status == SteamStatus::Stopped
-                && self.bootstrap.is_some()
+                && self.children.bootstrap().is_some()
                 && !native.had_owner()
             {
                 SteamStatus::Starting
@@ -960,7 +1042,7 @@ impl SteamClient {
         }
         if self.stopping.is_some() {
             SteamStatus::Stopping
-        } else if self.bootstrap.is_some() {
+        } else if self.children.bootstrap().is_some() {
             SteamStatus::Starting
         } else {
             SteamStatus::Stopped
@@ -968,7 +1050,11 @@ impl SteamClient {
     }
 
     fn starting_tree(&self, processes: &BTreeMap<u32, Process>) -> bool {
-        let Some(root) = self.bootstrap.as_ref().and_then(|c| processes.get(&c.id())) else {
+        let Some(root) = self
+            .children
+            .bootstrap()
+            .and_then(|pid| processes.get(&pid))
+        else {
             return false;
         };
         // During replacement /proc reports the deleted original executable.
@@ -1020,10 +1106,8 @@ impl SteamClient {
         }
         // Armada execs the client in place. The unreaped Child pins its PID
         // through startup, the ready state and each exit-42 replacement.
-        self.bootstrap
-            .as_ref()
-            .is_some_and(|child| child.id() == client.identity.pid)
-            && owns_client(&self.settings, &self.token, client)
+        self.children
+            .owns_armada(&self.settings, &self.token, client)
     }
 
     fn owned_member(
@@ -1043,6 +1127,9 @@ impl SteamClient {
     }
 
     fn has_steam_helpers(&self, processes: &BTreeMap<u32, Process>) -> bool {
+        if !self.children.direct().helpers.is_empty() {
+            return true;
+        }
         processes.values().any(|process| {
             !process.dead()
                 && steam_helper(process)
@@ -1120,7 +1207,7 @@ impl SteamClient {
         check: impl FnOnce() -> Result<()>,
         final_check: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<ProcessIdentity> {
-        if self.helpers.len() >= 8 {
+        if self.children.direct().helpers.len() >= 8 {
             return Err(LauncherError::SteamNotReady);
         }
         let (_, state) = self.census()?;
@@ -1146,7 +1233,7 @@ impl SteamClient {
         let mut child = self.spawn_control(args)?;
         let identity = process::inspect_process(child.id());
         if !matches!(child.try_wait(), Ok(Some(_))) {
-            self.helpers.push(ControlRequest {
+            self.children.direct().helpers.push(ControlRequest {
                 child,
                 identity: identity.as_ref().ok().copied(),
             });
@@ -1247,19 +1334,22 @@ impl SteamClient {
     }
 
     fn reap_helpers(&mut self) {
-        self.helpers
+        self.children
+            .direct()
+            .helpers
             .retain_mut(|request| !matches!(request.child.try_wait(), Ok(Some(_))));
     }
 
     fn reap_bootstrap(&mut self) -> Result<Option<ExitStatus>> {
-        let Some(child) = self.bootstrap.as_mut() else {
+        let mut children = self.children.direct();
+        let Some(child) = children.bootstrap.as_mut() else {
             return Ok(None);
         };
         let status = child
             .try_wait()
             .map_err(|_| LauncherError::SteamUnavailable)?;
         if status.is_some() {
-            self.bootstrap = None;
+            children.bootstrap = None;
         }
         Ok(status)
     }
@@ -1334,17 +1424,36 @@ mod tests {
         }
     }
 
+    fn armada_child(client: &SteamClient, args: &[&str]) -> (Child, Process) {
+        let binary = client.settings.steam_root.join("steam");
+        if !binary.exists() {
+            assert!(Command::new("/bin/cp")
+                .arg("/bin/bash")
+                .arg(&binary)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let mut child = Command::new(&binary)
+            .args(["-c", "echo ready; read -r line", "steam"])
+            .args(args)
+            .env(STEAM_TOKEN, &client.token)
+            .env("DISPLAY", &client.settings.display)
+            .env("XDG_SESSION_DESKTOP", "wdeck")
+            .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        ready(&mut std::io::BufReader::new(child.stdout.take().unwrap()));
+        let process = process::info(child.id()).unwrap();
+        (child, process)
+    }
+
     #[test]
     fn armada_controls_updaters_and_lookalikes_cannot_take_the_client_lease() {
         let temporary = tempfile::tempdir().unwrap();
-        let mut client = fixture_client(temporary.path());
-        let binary = temporary.path().join("steam");
-        assert!(Command::new("/bin/cp")
-            .arg("/bin/bash")
-            .arg(&binary)
-            .status()
-            .unwrap()
-            .success());
+        let client = fixture_client(temporary.path());
         for (args, owner, control) in [
             (&["-nojoy"][..], true, false),
             (&["-nojoy", "-ifrunning", "-shutdown"], false, true),
@@ -1353,24 +1462,12 @@ mod tests {
             (&["-steamdeck"], false, false),
             (&["-nojoy-extra"], false, false),
         ] {
-            let mut child = Command::new(&binary)
-                .args(["-c", "echo ready; read -r line", "steam"])
-                .args(args)
-                .env(STEAM_TOKEN, &client.token)
-                .env("DISPLAY", &client.settings.display)
-                .env("XDG_SESSION_DESKTOP", "wdeck")
-                .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            ready(&mut std::io::BufReader::new(child.stdout.take().unwrap()));
-            let p = process::info(child.id()).unwrap();
+            let (child, p) = armada_child(&client, args);
             let sample = BTreeMap::from([(child.id(), p.clone())]);
             // A matching direct child alone cannot replace the bootstrap.
             assert_eq!(client.status_in(&sample), SteamStatus::External);
             assert_eq!(owns_control(&client.settings, &client.token, &p), control);
-            client.bootstrap = Some(child);
+            client.children.direct().bootstrap = Some(child);
             assert_eq!(client.owns(&p), owner);
             if owner {
                 assert_eq!(
@@ -1393,10 +1490,97 @@ mod tests {
             } else {
                 assert_eq!(client.status_in(&sample), SteamStatus::External);
             }
-            let mut child = client.bootstrap.take().unwrap();
+            let mut child = client.children.direct().bootstrap.take().unwrap();
             drop(child.stdin.take());
             child.wait().unwrap();
         }
+    }
+
+    fn wait_reaped(id: ProcessIdentity) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process::info(id.pid).is_some_and(|p| p.identity == id) {
+            assert!(Instant::now() < deadline, "unreaped child {id:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn armada_broker_and_client_reject_unregistered_controls_and_detach_without_killing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut client = fixture_client(root.path());
+        let (mut main, p) = armada_child(&client, &["-nojoy"]);
+        let args = ["-nojoy", "-ifrunning", "-shutdown"];
+        let (mut command, c) = armada_child(&client, &args);
+        let (mut other, foreign) = armada_child(&client, &args);
+        let (main_gate, command_gate) = (main.stdin.take(), command.stdin.take());
+        let broker = crate::steam_game::fixture_owner(
+            p.identity,
+            client.settings.clone(),
+            client.token.clone(),
+            client.children.clone(),
+        );
+        let mut sample = BTreeMap::from([(main.id(), p.clone())]);
+        assert!(!broker(&sample));
+        client.children.direct().bootstrap = Some(main);
+        assert!(broker(&sample));
+        sample.insert(command.id(), c.clone());
+        assert!(!broker(&sample));
+        client.children.direct().helpers.push(ControlRequest {
+            child: command,
+            identity: Some(c.identity),
+        });
+        assert!(broker(&sample));
+        assert_eq!(
+            client.status_with(|| Ok(sample.clone())),
+            Ok(SteamStatus::Ready { client: p.identity })
+        );
+        sample.insert(other.id(), foreign);
+        assert!(!broker(&sample));
+        assert_eq!(
+            client.status_with(|| Ok(sample.clone())),
+            Ok(SteamStatus::External)
+        );
+        sample.remove(&other.id());
+        drop(client);
+        assert!(!broker(&sample));
+        drop(command_gate);
+        wait_reaped(c.identity);
+        assert!(process::same_process(p.identity));
+        drop(main_gate);
+        wait_reaped(p.identity);
+        assert!(other.try_wait().unwrap().is_none());
+        drop(other.stdin.take());
+        other.wait().unwrap();
+    }
+
+    #[test]
+    fn shutdown_waits_for_the_direct_command_even_after_the_client_has_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let mut client = fixture_client(root.path());
+        let (mut child, p) = armada_child(&client, &["-nojoy", "-ifrunning", "-shutdown"]);
+        let gate = child.stdin.take();
+        client.children.direct().helpers.push(ControlRequest {
+            child,
+            identity: Some(p.identity),
+        });
+        client.stopping = Some(Instant::now());
+        assert_eq!(
+            client.poll_shutdown_with(|| Ok(BTreeMap::new())),
+            Ok(SteamShutdown::Waiting)
+        );
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let state = client.poll_shutdown_with(|| Ok(BTreeMap::new())).unwrap();
+            if state == SteamShutdown::Complete {
+                break;
+            }
+            assert_eq!(state, SteamShutdown::Waiting);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.children.empty());
+        assert!(process::info(p.identity.pid).is_none());
     }
 
     #[test]
@@ -1519,7 +1703,7 @@ mod tests {
         ready(&mut std::io::BufReader::new(child.stdout.take().unwrap()));
         let p = process::info(child.id()).unwrap();
         let input = child.stdin.take();
-        client.bootstrap = Some(child);
+        client.children.direct().bootstrap = Some(child);
         client.started = Some(Instant::now() - START_TIMEOUT);
         // Linux appends " (deleted)" to the running executable during an update.
         fs::remove_file(binary).unwrap();
@@ -1527,7 +1711,7 @@ mod tests {
         assert_eq!(state, Ok(SteamStatus::Starting));
         assert!(client.started.unwrap().elapsed() < START_TIMEOUT);
         drop(input);
-        client.bootstrap.as_mut().unwrap().wait().unwrap();
+        client.children.wait_for_bootstrap();
         let mut helper = blocked_process(&root.join("steamwebhelper"));
         let h = process::info(helper.id()).unwrap();
         assert_eq!(
@@ -1544,7 +1728,7 @@ mod tests {
         );
         assert!(client.restart_requested.is_none());
         assert_eq!(client.relaunched, 1);
-        client.bootstrap.as_mut().unwrap().wait().unwrap();
+        client.children.wait_for_bootstrap();
         assert_eq!(
             client.status_with(|| Ok(BTreeMap::new())),
             Ok(SteamStatus::Stopped)
@@ -1587,13 +1771,13 @@ mod tests {
             .spawn()
             .unwrap();
         child.wait().unwrap();
-        client.bootstrap = Some(child);
+        client.children.direct().bootstrap = Some(child);
         assert_eq!(
             client.status_with(|| Ok(BTreeMap::new())),
             Err(LauncherError::SteamNotReady)
         );
         assert!(client.restart_requested.is_none());
-        assert!(client.bootstrap.is_none());
+        assert!(client.children.bootstrap().is_none());
         assert_eq!(
             client.status_with(|| Ok(BTreeMap::new())),
             Ok(SteamStatus::Stopped)

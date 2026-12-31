@@ -374,6 +374,7 @@ mod tests {
             settings: SteamSettings::armada("/unused".into(), ":0".into()),
             token: "managed-client".into(),
             native: None,
+            children: Default::default(),
             bwrap: Executable::open(Path::new("/bin/sh")).unwrap(),
         };
         let group = "/wdeck-test.scope";

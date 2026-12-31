@@ -1,28 +1,78 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+// Each route gets its own home. The fixture must neither consult the user's
+// profiles nor change the environment shared by other tests.
+pub(super) fn armada_routes() -> anyhow::Result<bool> {
+    use wdeck_proxy::{Scope, Settings};
+    anyhow::ensure!(crate::enabled("WD_ISOLATED"));
+    const CASE: &str = "WD_TEST_ARMADA_ROUTE";
+    if std::env::var_os(CASE).is_some() {
+        return Ok(true);
+    }
+    let thread = thread::current();
+    for route in ["direct", "proxy"] {
+        let home = tempfile::tempdir()?;
+        let config = home.path().join("config");
+        fs::create_dir_all(config.join("wdeck"))?;
+        let mut settings = Settings::legacy();
+        if route == "proxy" {
+            let id = settings.put_profile(None, "fixture", "http://proxy.test:7890")?;
+            settings.assign(Scope::Steam, Some(&id))?;
+        }
+        fs::write(
+            config.join("wdeck/proxy.json"),
+            serde_json::to_vec(&settings)?,
+        )?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", thread.name().unwrap()])
+            .env(CASE, route)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_RUNTIME_DIR", home.path())
+            .env("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-primary")
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{route}: {output:?}"
+        );
+    }
+    Ok(false)
+}
+
+pub(super) const WRAPPER: &str = r#"#!/bin/bash
+[[ $1 == -nojoy && -z ${GAMESCOPE_WAYLAND_DISPLAY+x} ]] || exit 2
+if [[ $2 == -ifrunning ]]; then
+    [[ $# == 3 ]] || exit 2
+elif [[ $WD_TEST_ARMADA_ROUTE == proxy ]]; then
+    [[ $# == 3 && $2 == -bootstrapperproxy && $3 == proxy.test:7890 && $https_proxy == http://proxy.test:7890 ]] || exit 2
+else
+    [[ $# == 1 && -z ${https_proxy+x} ]] || exit 2
+fi
+"#;
+
 #[test]
 #[ignore = "uses fake Steam binaries in a private PID namespace"]
 fn armada_ready_client_relaunches_without_dropping_the_new_bootstrap() -> anyhow::Result<()> {
-    anyhow::ensure!(crate::enabled("WD_ISOLATED"));
+    if !armada_routes()? {
+        return Ok(());
+    }
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();
     fs::create_dir(root.join("steamapps"))?;
     fs::copy("/bin/bash", root.join("steam"))?;
     let wrapper = root.join("wrapper");
-    fs::write(&wrapper, br#"#!/bin/bash
-[[ $1 == -nojoy && -z ${GAMESCOPE_WAYLAND_DISPLAY+x} ]] || exit 2
-if [[ $# == 3 && $2 == -ifrunning ]]; then
+    fs::write(&wrapper, [WRAPPER, r#"
+if [[ $2 == -ifrunning ]]; then
     printf '%s\n' "$3" >>"$STEAM_ROOT/uris"
     exit 0
 fi
-[[ $# == 1 ]] || exit 2
 if [[ ! -e "$STEAM_ROOT/launched" ]]; then
     touch "$STEAM_ROOT/launched"
     exec "$STEAM_ROOT/steam" -c 'for i in {1..250}; do [[ -e "$STEAM_ROOT/restart" ]] && exit 42; sleep .02; done' fixture "$@"
 fi
 exec "$STEAM_ROOT/steam" -c 'for i in {1..250}; do [[ -e "$STEAM_ROOT/finish" ]] && exit 0; sleep .02; done' fixture "$@"
-"#)?;
+"#].concat())?;
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
     let mut steam = Steam {
         client: Some(SteamClient::new(SteamSettings {

@@ -1,27 +1,31 @@
 use super::*;
-use std::{io::Write, os::unix::fs::PermissionsExt, process::Command};
+use std::{os::unix::fs::PermissionsExt, process::Command};
 
 #[test]
 #[ignore = "uses a disposable fake Steam process in a private PID namespace"]
 fn steam_list_library_cold_start_and_already_open_client() -> anyhow::Result<()> {
-    anyhow::ensure!(crate::enabled("WD_ISOLATED"));
+    if !steam_runtime_tests::armada_routes()? {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     fs::create_dir(root.join("steamapps"))?;
     fs::copy("/bin/bash", root.join("steam"))?;
     let wrapper = root.join("fake-wrapper");
-    let mut script = fs::File::create(&wrapper)?;
-    script.write_all(
-        br#"#!/bin/sh
-case "$#" in
-1) exec "$STEAM_ROOT/steam" -c 'sleep 8; :' -fixture "$@" ;;
-3) [ "$1" = -nojoy ] && [ "$2" = -ifrunning ] || exit 2
-   printf '%s\n' "$3" >>"$STEAM_ROOT/uris"; sleep .08 ;;
-*) exit 2 ;;
-esac
+    fs::write(
+        &wrapper,
+        [
+            steam_runtime_tests::WRAPPER,
+            r#"
+if [[ $2 == -ifrunning ]]; then
+    printf '%s\n' "$3" >>"$STEAM_ROOT/uris"; sleep .08
+else
+    exec "$STEAM_ROOT/steam" -c 'sleep 8; :' -fixture "$@"
+fi
 "#,
+        ]
+        .concat(),
     )?;
-    drop(script);
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
     let mut steam = Steam {
         client: Some(SteamClient::new(SteamSettings {

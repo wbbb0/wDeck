@@ -10,7 +10,7 @@ use crate::{
     process::{self, Process, ProcessIdentity, GAME_TOKEN, STEAM_TOKEN},
     read_bounded,
     steam::{
-        game_app_matches, main_candidate, owns_client, owns_control, NativeSession, SteamProcess,
+        game_app_matches, main_candidate, owns_control, NativeSession, SteamChildren, SteamProcess,
         SteamSettings,
     },
     EndDelivery, LauncherError, Result,
@@ -69,6 +69,7 @@ impl SteamGameBroker {
         settings: SteamSettings,
         token: String,
         native: Option<NativeSession>,
+        children: SteamChildren,
     ) -> io::Result<Self> {
         let location = if native.is_some() {
             native_runtime_dir()?
@@ -99,6 +100,7 @@ impl SteamGameBroker {
             settings,
             token,
             native,
+            children,
             wrapper,
             bwrap,
         };
@@ -367,6 +369,7 @@ struct SteamOwner {
     settings: SteamSettings,
     token: String,
     native: Option<NativeSession>,
+    children: SteamChildren,
     bwrap: Executable,
 }
 
@@ -398,7 +401,8 @@ impl SteamOwner {
                 found_owner = if let Some(native) = &self.native {
                     native.owns_client(&self.settings, &self.token, process)
                 } else {
-                    owns_client(&self.settings, &self.token, process)
+                    self.children
+                        .owns_armada(&self.settings, &self.token, process)
                 };
             } else {
                 let startup_helper = self.native.as_ref().is_some_and(|native| {
@@ -410,6 +414,7 @@ impl SteamOwner {
                         &self.settings,
                         &self.token,
                         self.native.as_ref(),
+                        &self.children,
                         process,
                     )
                 {
@@ -421,17 +426,36 @@ impl SteamOwner {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_owner(
+    client: ProcessIdentity,
+    settings: SteamSettings,
+    token: String,
+    children: SteamChildren,
+) -> impl Fn(&BTreeMap<u32, Process>) -> bool {
+    let owner = SteamOwner {
+        client,
+        settings,
+        token,
+        children,
+        native: None,
+        bwrap: Executable::open(Path::new("/bin/sh")).unwrap(),
+    };
+    move |processes| owner.still_owned(processes)
+}
+
 fn control_process(
     processes: &BTreeMap<u32, Process>,
     settings: &SteamSettings,
     token: &str,
     native: Option<&NativeSession>,
+    children: &SteamChildren,
     process: &Process,
 ) -> bool {
     if let Some(native) = native {
         return native.control_process(processes, settings, token, process);
     }
-    owns_control(settings, token, process)
+    children.is_control(process) && owns_control(settings, token, process)
 }
 
 struct BrokerWorker {
@@ -442,6 +466,7 @@ struct BrokerWorker {
     settings: SteamSettings,
     token: String,
     native: Option<NativeSession>,
+    children: SteamChildren,
     wrapper: Executable,
     bwrap: Option<Executable>,
 }
@@ -562,6 +587,7 @@ impl BrokerWorker {
                     &self.settings,
                     &self.token,
                     self.native.as_ref(),
+                    &self.children,
                     process,
                 )
                 && if let Some(native) = &self.native {
@@ -581,6 +607,7 @@ impl BrokerWorker {
             settings: self.settings.clone(),
             token: self.token.clone(),
             native: self.native.clone(),
+            children: self.children.clone(),
             bwrap,
         };
         if !owner.still_owned(&processes) {

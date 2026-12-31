@@ -13,6 +13,12 @@ pub(super) fn armada_routes() -> anyhow::Result<bool> {
     let thread = thread::current();
     for route in ["direct", "proxy"] {
         let home = tempfile::tempdir()?;
+        // A forked sleep briefly inherits the fake updater's "steam" comm.
+        // Use bash's timed read so this fixture never fabricates a third client.
+        anyhow::ensure!(std::process::Command::new("mkfifo")
+            .arg(home.path().join("timer"))
+            .status()?
+            .success());
         let config = home.path().join("config");
         fs::create_dir_all(config.join("wdeck"))?;
         let mut settings = Settings::legacy();
@@ -41,6 +47,7 @@ pub(super) fn armada_routes() -> anyhow::Result<bool> {
 }
 
 pub(super) const WRAPPER: &str = r#"#!/bin/bash
+exec 3<>"$HOME/timer" || exit 2
 [[ $1 == -nojoy && -z ${GAMESCOPE_WAYLAND_DISPLAY+x} ]] || exit 2
 if [[ $2 == -ifrunning ]]; then
     [[ $# == 3 ]] || exit 2
@@ -57,6 +64,11 @@ fn armada_ready_client_relaunches_without_dropping_the_new_bootstrap() -> anyhow
     if !armada_routes()? {
         return Ok(());
     }
+    ready_client_relaunch(false)?;
+    ready_client_relaunch(true)
+}
+
+fn ready_client_relaunch(request_before_poll: bool) -> anyhow::Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();
     fs::create_dir(root.join("steamapps"))?;
@@ -75,11 +87,12 @@ fi
 exec "$STEAM_ROOT/steam" -c '
     cd "$STEAM_ROOT"
     if [[ ! -e launched ]]; then
-        touch launched
-        ./steamwebhelper -c "for i in {1..250}; do [[ -e restart ]] && exit 0; sleep .02; done"
+        : >launched
+        ./steamwebhelper -c "for i in {1..250}; do [[ -e restart ]] && exit 0; read -r -t .02 -u 3; done"
         exit 42
     fi
-    for i in {1..250}; do [[ -e finish ]] && exit 0; sleep .02; done
+    ./steamwebhelper -c "for i in {1..250}; do [[ -e finish ]] && exit 0; read -r -t .02 -u 3; done"
+    exit 0
 ' fixture "$@"
 "#,
         ]
@@ -97,8 +110,7 @@ exec "$STEAM_ROOT/steam" -c '
     let (tx, rx) = crossbeam_channel::unbounded();
     let limit = Instant::now() + Duration::from_secs(3);
     let mut requests = String::new();
-    for app in ["42", "43"] {
-        let previous = steam.lease.clone();
+    let mut launch = |steam: &mut Steam, app: &str| -> anyhow::Result<()> {
         steam.start(
             Some(SteamOpen {
                 task: app.into(),
@@ -120,12 +132,20 @@ exec "$STEAM_ROOT/steam" -c '
         assert!(rx
             .try_iter()
             .any(|update| matches!(update, Update::Dispatched(task) if task == app)));
-        if previous.is_some() {
-            assert_eq!(steam.lease, previous);
-        }
-    }
+        Ok(())
+    };
+    launch(&mut steam, "42")?;
     let old = steam.lease.clone().expect("first client became ready");
+    launch(&mut steam, "43")?;
+    assert_eq!(steam.lease.as_ref(), Some(&old));
     fs::write(root.join("restart"), b"update completed")?;
+    if request_before_poll {
+        while !launch::process_exited(old.client) {
+            assert!(Instant::now() < limit);
+            thread::sleep(Duration::from_millis(5));
+        }
+        launch(&mut steam, "44")?;
+    }
     while steam.lease.as_ref() == Some(&old) && Instant::now() < limit {
         steam.poll(&tx)?;
         thread::sleep(Duration::from_millis(10));
@@ -148,6 +168,107 @@ exec "$STEAM_ROOT/steam" -c '
         thread::sleep(Duration::from_millis(10));
     }
     assert!(!steam.live);
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses a paused Steam control wrapper in a private PID namespace"]
+fn armada_unfinished_shutdown_blocks_only_the_next_launch() -> anyhow::Result<()> {
+    use std::{
+        fs::{File, FileTimes},
+        time::SystemTime,
+    };
+    if !armada_routes()? {
+        return Ok(());
+    }
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    fs::create_dir(root.join("steamapps"))?;
+    fs::write(
+        root.join("steamapps/libraryfolders.vdf"),
+        format!(
+            r#""libraryfolders" {{ "0" {{ "path" "{}" }} }}"#,
+            root.display()
+        ),
+    )?;
+    fs::create_dir(root.join("logs"))?;
+    let old = SystemTime::now() - Duration::from_secs(90);
+    for log in ["cloud_log.txt", "content_log.txt"] {
+        File::create(root.join("logs").join(log))?.set_times(FileTimes::new().set_modified(old))?;
+    }
+    fs::copy("/bin/bash", root.join("steam"))?;
+    let wrapper = root.join("wrapper");
+    fs::write(
+        &wrapper,
+        [
+            WRAPPER,
+            r#"
+cd "$STEAM_ROOT"
+if [[ $2 == -ifrunning && $3 == -shutdown ]]; then
+    echo $$ >control
+    for i in {1..500}; do [[ -e resume ]] && exit 0; read -r -t .02 -u 3; done
+    exit 2
+fi
+exec ./steam -c 'for i in {1..500}; do [[ -e quit ]] && exit 0; read -r -t .02 -u 3; done' steam "$@"
+"#,
+        ]
+        .concat(),
+    )?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+    let settings = SteamSettings {
+        steam_root: root.to_owned(),
+        wrapper,
+        display: ":199".into(),
+    };
+    let mut steam = Steam {
+        client: Some(SteamClient::new(settings.clone())?),
+        ..Default::default()
+    };
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let tick = || {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    };
+    steam.start(None, &tx)?;
+    while !steam.ready {
+        tick();
+        steam.poll(&tx)?;
+    }
+    let main = steam.lease.as_ref().unwrap().client;
+    let request = steam.client.as_mut().unwrap().shutdown(false)?;
+    assert_eq!(request, SteamShutdown::Requested);
+    steam.shutdown_state(request, &tx);
+    while !fs::read_to_string(root.join("control")).is_ok_and(|s| !s.is_empty()) {
+        tick();
+    }
+    let control =
+        launch::inspect_process(fs::read_to_string(root.join("control"))?.trim().parse()?)?;
+    fs::write(root.join("quit"), b"")?;
+    while !launch::process_exited(main) {
+        tick();
+    }
+    // The launcher unit test drives the 60s deadline. Inject that receipt
+    // here while the real wrapper is still blocked before exec.
+    steam.shutdown_state(SteamShutdown::TimedOut, &tx);
+    steam.detach(&tx);
+    assert!(!steam.live && steam.client.is_none() && steam.lease.is_none());
+    assert!(!launch::process_exited(control));
+    steam.client = Some(SteamClient::new(settings)?);
+    assert_eq!(
+        steam.start(None, &tx),
+        Err(launch::LauncherError::SteamBusy)
+    );
+    assert!(!steam.live);
+    fs::write(root.join("resume"), b"")?;
+    while steam.start(None, &tx) == Err(launch::LauncherError::SteamBusy) {
+        tick();
+    }
+    assert!(steam.live && launch::process_exited(control));
+    while steam.live {
+        tick();
+        steam.poll(&tx)?;
+    }
     Ok(())
 }
 
@@ -178,7 +299,7 @@ fi
         root.join("wait"),
         r#"
 [[ $1 == close ]] && echo $$ >updater
-for i in {1..500}; do [[ -e $1 ]] && exit 0; sleep .02; done
+for i in {1..500}; do [[ -e $1 ]] && exit 0; read -r -t .02 -u 3; done
 exit 2
 "#,
     )?;

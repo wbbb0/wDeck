@@ -13,7 +13,7 @@
 
 ```bash
 cargo test --locked -p wdeck-launcher
-for case_name in armada_ready_client_relaunches armada_cold_game_waits steam_list_library_cold; do
+for case_name in armada_ready_client_relaunches armada_cold_game_waits armada_unfinished_shutdown steam_list_library_cold; do
     WD_ISOLATED=1 unshare --fork --pid --mount-proc --net \
         cargo test --locked -p wdeck-session --bin wdeck-session -- \
         --ignored "$case_name" || exit 1

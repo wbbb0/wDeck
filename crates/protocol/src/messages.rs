@@ -425,6 +425,14 @@ pub struct TransitionSpec {
     pub launch: Option<Box<LaunchArt>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
+pub struct SystemMemory {
+    pub anonymous: u64,
+    pub other: u64,
+    pub compressed: Option<u64>,
+    pub available: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TaskMemory {
     pub task: String,
     pub anonymous: u64,
@@ -584,7 +592,11 @@ pub enum Event {
         ticket: u64,
         proof: PublicPresentation,
     },
-    TaskMemory(Vec<TaskMemory>),
+    TaskMemory {
+        generation: u64,
+        entries: Vec<TaskMemory>,
+        system: Option<SystemMemory>,
+    },
     /// Cosmetic only. The session still validates every input and focus handoff.
     Transition {
         generation: u64,

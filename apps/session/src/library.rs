@@ -490,22 +490,25 @@ impl Core {
             self.pause_card(c);
         }
         self.activity.mark_closing(&mut list);
-        list.sort_by_key(|c| {
-            (
-                self.focus
-                    .history
-                    .iter()
-                    .position(|x| x == &c.id)
-                    .unwrap_or(usize::MAX),
-                c.id.clone(),
-            )
-        });
+        list.sort_by(|a, b| self.task_order(&a.id).cmp(&self.task_order(&b.id)));
         list
+    }
+    pub(super) fn task_order<'a>(&self, task: &'a str) -> (usize, &'a str) {
+        (
+            self.focus
+                .history
+                .iter()
+                .position(|id| id == task)
+                .unwrap_or(usize::MAX),
+            task,
+        )
     }
     pub(super) fn cards(&mut self) {
         self.sync_home_runs();
         if self.ui.alive(Role::Switcher) {
-            self.ui.emit(Role::Switcher, Event::Tasks(self.card_list()));
+            let cards = self.card_list();
+            self.reconcile_memory(&cards);
+            self.ui.emit(Role::Switcher, Event::Tasks(cards));
         }
     }
     pub(super) fn stop_game_run(&mut self, task: &str, run: uuid::Uuid) -> Result<()> {

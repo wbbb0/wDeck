@@ -639,7 +639,7 @@ impl Core {
     }
     pub(super) fn work(&mut self, event: Update) -> Result<()> {
         match event {
-            Update::Memory(generation, tasks) => self.memory_ready(generation, tasks),
+            Update::Memory(reading) => self.memory_ready(reading),
             Update::VerifiedFile(request, result) => self.verified_file(request, result)?,
             Update::VerifiedLocal(ticket, result) => self.verified_local(ticket, result)?,
             Update::Listed {

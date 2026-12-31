@@ -131,12 +131,15 @@ def exercise(link, window, output):
 
     cards = [card(i) for i in range(14)]
     send(link, {"Tasks": cards})
-    send(link, {"TaskMemory": [
+    send(link, {"TaskMemory": dict(generation=2, system=None, entries=[
         dict(task=task["id"], anonymous=49152, swapped=0, estimated=False) for task in cards
-    ]})
+    ])})
     navigate("down", "down", "right")
     ping(1)
     original = shot("switcher")
+    send(link, {"TaskMemory": dict(generation=1, system=None, entries=[])})
+    ping(109)
+    assert original.tobytes() == shot("late-memory").tobytes()
 
     # A close confirmation belongs to the cards and must not survive the overlay.
     navigate("x")

@@ -219,6 +219,17 @@ pub enum Command {
     },
     Open(Route),
     Gallery(crate::GalleryCommand),
+    TaskWindows {
+        id: String,
+        offset: usize,
+        revision: u64,
+        request: u64,
+    },
+    ChooseWindow {
+        id: String,
+        revision: u64,
+        key: u64,
+    },
     Switch {
         id: String,
     },
@@ -544,6 +555,12 @@ pub enum Event {
         at: i64,
     },
     Tasks(Vec<Card>),
+    TaskWindows {
+        request: u64,
+        revision: u64,
+        more: bool,
+        choices: Vec<(u64, String)>,
+    },
     ShowSwitcher,
     CapturePreview {
         id: String,

@@ -32,6 +32,7 @@ struct Exit {
 
 enum ExitStep {
     Depart,
+    ReturnWindow,
     Prepared(Move),
     ReplaceBase { source: String },
 }
@@ -141,7 +142,7 @@ impl Motion {
                 && exit.role == Role::Switcher
                 && match &exit.step {
                     ExitStep::Prepared(motion) => motion.visual.kind == MotionKind::ExpandFromHome,
-                    ExitStep::Depart => exit
+                    ExitStep::Depart | ExitStep::ReturnWindow => exit
                         .visual
                         .as_ref()
                         .is_some_and(|v| v.kind == MotionKind::ExpandFromHome),
@@ -212,7 +213,7 @@ impl Motion {
             return;
         };
         let timeout = match exit.step {
-            ExitStep::Depart => Duration::from_millis(500),
+            ExitStep::Depart | ExitStep::ReturnWindow => Duration::from_millis(500),
             _ => Duration::from_millis(250),
         };
         self.timer
@@ -446,7 +447,7 @@ impl Core {
         let source = match &exit.step {
             ExitStep::Prepared(motion) => Some(motion.visual.source.as_str()),
             ExitStep::ReplaceBase { source } => Some(source.as_str()),
-            ExitStep::Depart => exit.visual.as_ref().and_then(|v| {
+            ExitStep::Depart | ExitStep::ReturnWindow => exit.visual.as_ref().and_then(|v| {
                 (v.source != "home"
                     && matches!(
                         v.kind,
@@ -724,6 +725,7 @@ impl Core {
                 ExitStep::ReplaceBase { .. } => {
                     return self.change_switcher_base(&exit.destination, AfterBase::Depart);
                 }
+                ExitStep::ReturnWindow => return self.finish_window_return(),
                 ExitStep::Depart => {}
             }
             if let Some(target) = &exit.launch_target {
@@ -781,9 +783,37 @@ impl Core {
         }
         Ok(())
     }
+    fn finish_window_return(&mut self) -> Result<()> {
+        if let Some(Some(base)) = self.switcher_return() {
+            self.reveal_window(base)
+        } else {
+            self.go("home")
+        }
+    }
+
     pub(super) fn return_from_layer(&mut self) -> Result<()> {
         if self.focus.nested_sidebar() {
             return self.motion_exit(Role::Shell, Role::Switcher.task(), 0, None);
+        }
+        if self.focus.valid(self.focus.epoch, Role::Switcher) {
+            if let Some(target) = self.switcher_return() {
+                let Some(base) = target else {
+                    return self.go("home");
+                };
+                if self.theme.reduced || self.switcher_target(&base.task).as_ref() != Some(&base) {
+                    return self.finish_window_return();
+                }
+                self.start_motion(Exit {
+                    generation: self.focus.epoch,
+                    role: Role::Switcher,
+                    destination: base.task.clone(),
+                    direction: 0,
+                    visual: Some(visual(MotionKind::ExpandTask, &base.task, Some(&base.task))),
+                    launch_target: None,
+                    step: ExitStep::ReturnWindow,
+                });
+                return Ok(());
+            }
         }
         let key = self
             .owner_task()

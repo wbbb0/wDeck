@@ -417,6 +417,17 @@ impl Core {
             {
                 self.open(r, route)?
             }
+            Command::TaskWindows {
+                id,
+                offset,
+                revision,
+                request,
+            } if r == Role::Switcher => {
+                self.offer_windows(&id, offset, revision, request);
+            }
+            Command::ChooseWindow { id, revision, key } if r == Role::Switcher => {
+                self.choose_window(&id, revision, key)?;
+            }
             Command::Switch { id } if r == Role::Switcher => {
                 if let Some(target) = self.updater.work_target(&id) {
                     self.open_updates(target)?;

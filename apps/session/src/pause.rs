@@ -21,7 +21,7 @@ enum Actual {
 }
 
 enum Close {
-    Window(WindowIdentity),
+    Window(WindowIdentity, u64),
     Terminate,
 }
 
@@ -254,6 +254,7 @@ impl Core {
         if run.close.is_some() {
             card.close = None;
             card.ending = true;
+            card.windows = None;
             card.subtitle = "正在结束".into();
             return;
         }
@@ -436,7 +437,7 @@ impl Core {
                 else {
                     return true;
                 };
-                Close::Window(w.into())
+                Close::Window(w.into(), self.tasks.life(w))
             }
             None => Close::Terminate,
         };
@@ -476,7 +477,7 @@ impl Core {
     fn deliver_close(&mut self, task: &str, run: Uuid, action: Close) -> Result<()> {
         match action {
             Close::Terminate => self.stop_game_run(task, run),
-            Close::Window(identity) => {
+            Close::Window(identity, life) => {
                 let w = self
                     .tasks
                     .owned_window(task)
@@ -484,6 +485,7 @@ impl Core {
                     .context("changed close target")?;
                 self.send_close(
                     library::CloseRequest::Window {
+                        life,
                         task: task.into(),
                         window: w.window,
                         pid: w.pid,

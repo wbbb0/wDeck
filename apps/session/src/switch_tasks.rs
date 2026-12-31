@@ -85,6 +85,7 @@ impl Entry {
 
     fn close_request(&self) -> Option<CloseRequest> {
         let TaskClose::Window {
+            life,
             window,
             pid,
             start_time,
@@ -98,6 +99,7 @@ impl Entry {
                 run,
             },
             None => CloseRequest::Window {
+                life,
                 task: self.task.clone(),
                 window,
                 pid,
@@ -447,7 +449,7 @@ impl Core {
             } else {
                 window
                     .filter(|w| !w.dialog())
-                    .and_then(crate::tasks::Tasks::window_close)
+                    .and_then(|w| self.tasks.window_close(w))
             };
             if let Some((proof, action)) = proof.zip(action) {
                 let detail = if matches!(action, TaskClose::EndGame { .. }) {

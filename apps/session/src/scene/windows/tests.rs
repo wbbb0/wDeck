@@ -110,7 +110,7 @@ fn finish(core: &mut Core, window: u32) -> Result<()> {
 }
 
 #[test]
-fn automatic_launch_filters_before_ranking_without_changing_manual_selection() {
+fn automatic_and_manual_selection_reject_auxiliary_windows() {
     let mut tasks = Tasks::default();
     let normal = window(40);
     tasks.groups.insert(
@@ -140,7 +140,7 @@ fn automatic_launch_filters_before_ranking_without_changing_manual_selection() {
     assert!(tasks.launch_target("steam").is_none());
     tasks.windows.push(normal);
     assert_eq!(tasks.launch_target("steam").unwrap().window, 40);
-    assert_eq!(tasks.target("steam", |_| false).unwrap().window, 70);
+    assert_eq!(tasks.target("steam", |_| false).unwrap().window, 40);
 }
 
 fn close_menu(core: &mut Core, windows: &[WindowInfo]) -> Result<u64> {
@@ -188,6 +188,7 @@ fn frame_actor_windows_confirmations_and_layer_returns_keep_the_last_real_dialog
         core.send_close(
             crate::library::CloseRequest::Window {
                 task: task.into(),
+                life: core.tasks.life(&parent),
                 window: parent.window,
                 pid: parent.pid,
                 start_time: parent.start_time.unwrap(),
@@ -228,10 +229,9 @@ fn frame_actor_windows_confirmations_and_layer_returns_keep_the_last_real_dialog
     assert_eq!(core.focus.closing, None);
     windows.retain(|w| w.window < 100);
     snapshot(&mut core, &windows, &[], &[117, 118, 119])?;
-    assert_eq!(core.tasks.target(task, |_| false).unwrap().window, 90);
+    assert_eq!(core.tasks.target(task, |_| false).unwrap().window, 70);
 
-    // Both a menu and a sidebar must reveal the same dialog even though
-    // ordinary task selection would pick the older, larger XID.
+    // Both a menu and a sidebar must reveal the same confirmed dialog.
     close_menu(&mut core, &windows)?;
     core.display(X::Windows(windows.clone()))?;
     finish(&mut core, 70)?;
@@ -452,6 +452,7 @@ fn frame_actor_windows_return_in_map_order_across_tasks_and_overlapping_handoffs
     core.send_close(
         crate::library::CloseRequest::Window {
             task: "steam".into(),
+            life: core.tasks.life(&window(22)),
             window: 22,
             pid: 12,
             start_time: 48,
@@ -469,6 +470,7 @@ fn frame_actor_windows_return_in_map_order_across_tasks_and_overlapping_handoffs
     core.send_close(
         crate::library::CloseRequest::Window {
             task: "steam".into(),
+            life: core.tasks.life(&window(40)),
             window: 40,
             pid: 12,
             start_time: 48,
@@ -540,5 +542,108 @@ fn frame_actor_windows_return_in_map_order_across_tasks_and_overlapping_handoffs
     windows.push(window(92));
     snapshot(&mut core, &windows, &[92], &[])?;
     assert!(core.focus.target.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_picker_and_return_use_only_confirmed_live_visits() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"));
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+    pages::present_actor(&mut core, Role::Home)?;
+    core.managed = true;
+    core.theme.reduced = true;
+    let task = "app:fixture";
+    let first = window(90);
+    core.tasks.groups.insert(
+        task.into(),
+        vec![wdeck_launcher::ProcessIdentity {
+            pid: first.pid,
+            start_ticks: first.start_time.unwrap(),
+        }],
+    );
+    core.tasks.windows = vec![first.clone(), window(70), window(30)];
+    core.tasks.prune_windows();
+    let enter = |core: &mut Core, xid| -> Result<()> {
+        let base = core.tasks.mapped_target(&window(xid), |_| false).unwrap();
+        core.pin_switcher_origin(&base);
+        let s = Scene {
+            base,
+            layer: Some(Layer::new(Role::Switcher, 999, false)),
+        };
+        present(core, s.clone());
+        core.activated(s)
+    };
+    core.go(task)?;
+    finish(&mut core, 90)?;
+    core.request_window(Scene {
+        base: core.tasks.mapped_target(&window(70), |_| false).unwrap(),
+        layer: None,
+    })?;
+    let late = core.focus.compositor;
+    assert_eq!(core.tasks.owned_window(task).unwrap().window, 90);
+    finish(&mut core, 70)?;
+    let revision = core.tasks.revision(task).unwrap();
+    let key = core.tasks.life(&first);
+    enter(&mut core, 70)?;
+    assert_eq!(core.tasks.revision(task), Some(revision));
+    assert_eq!(core.window_options(task, revision).len(), 3);
+    core.choose_window(task, revision + 1, key)?;
+    core.choose_window(task, revision, u64::MAX)?;
+    assert!(core.focus.target.is_none());
+    core.tasks.windows.reverse();
+    core.tasks.prune_windows();
+    core.choose_window(task, revision, key)?;
+    assert_eq!(core.tasks.owned_window(task).unwrap().window, 70);
+    let mut changed = core.tasks.windows.clone();
+    changed.push(WindowInfo {
+        modal: true,
+        transient_for: Some(90),
+        ..window(22)
+    });
+    assert!(!core.window_handoff_valid(&changed));
+    core.display(X::FocusVerified {
+        generation: late,
+        windows: changed,
+    })?;
+    assert_eq!(core.tasks.owned_window(task).unwrap().window, 70);
+    finish(&mut core, 90)?;
+    assert_eq!(core.tasks.owned_window(task).unwrap().window, 90);
+    enter(&mut core, 90)?;
+    // A base shown behind a layer is not a confirmed visit.
+    let other = core.tasks.mapped_target(&window(70), |_| false).unwrap();
+    let covered = Scene {
+        base: other,
+        layer: Some(Layer::new(Role::Switcher, 999, false)),
+    };
+    present(&mut core, covered.clone());
+    core.activated(covered)?;
+    assert_eq!(core.tasks.owned_window(task).unwrap().window, 90);
+    core.tasks.select(task, 70);
+    assert_eq!(core.switcher_target(task).unwrap().window, 70);
+    assert_eq!(core.switcher_return().flatten().unwrap().window, 90);
+    core.return_from_layer()?;
+    finish(&mut core, 90)?;
+    enter(&mut core, 90)?;
+    let revision = core.tasks.revision(task).unwrap();
+    let action = core.tasks.window_close(&first).unwrap();
+    core.tasks.retire_windows(&[90]);
+    core.tasks.prune_windows();
+    assert_eq!(core.switcher_return().flatten().unwrap().window, 70);
+    core.choose_window(task, revision, key)?;
+    core.close(task, action)?;
+    assert!(core.focus.target.is_none() && !core.activity.closing(task));
+    let revision = core.tasks.revision(task).unwrap();
+    core.focus.current = core.focus.current.as_ref().unwrap().with_sidebar(true);
+    assert!(core.window_options(task, revision).is_empty());
+    let old = core.tasks.groups[task].clone();
+    core.tasks.remove(task);
+    assert_eq!(core.switcher_return(), Some(None));
+    core.tasks.groups.insert(task.into(), old);
+    core.tasks.prune_windows();
+    assert_eq!(core.switcher_return(), Some(None));
     Ok(())
 }

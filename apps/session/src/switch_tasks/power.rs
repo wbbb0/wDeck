@@ -19,6 +19,7 @@ struct App {
     owner: Owner,
     members: Vec<ProcessIdentity>,
     window: Option<WindowIdentity>,
+    life: u64,
     dialog: bool,
     delete: bool,
     nested: Option<Uuid>,
@@ -56,6 +57,7 @@ impl App {
         }
         let w = self.window.filter(|_| self.delete)?;
         Some(CloseRequest::Window {
+            life: self.life,
             task: task.into(),
             window: w.window,
             pid: w.pid,
@@ -170,8 +172,9 @@ impl Core {
                     title,
                     members,
                     window: window.map(WindowIdentity::from),
+                    life: window.map_or(0, |w| tasks.life(w)),
                     dialog: window.is_some_and(wdeck_platform::WindowInfo::dialog),
-                    delete: window.and_then(crate::tasks::Tasks::window_close).is_some(),
+                    delete: window.and_then(|w| tasks.window_close(w)).is_some(),
                     nested,
                     stop,
                 },
@@ -185,6 +188,7 @@ impl Core {
                     owner: Owner::External,
                     members: vec![],
                     window: Some(WindowIdentity::from(window)),
+                    life: 0,
                     dialog: false,
                     delete: false,
                     nested: None,

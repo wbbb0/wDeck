@@ -1,6 +1,7 @@
 //! Window IDs are presentation handles. A privileged action needs a current,
 //! unambiguous process identity from both XRes and the launch tracker.
 use crate::{db::Record, focus::Target};
+mod windows;
 use std::collections::{HashMap, HashSet};
 use wdeck_browse::DesktopApp;
 use wdeck_launcher::{ProcessIdentity as Process, SteamClientLease};
@@ -52,6 +53,7 @@ fn task_preview(w: &WindowInfo, blurred: bool, local_game: bool) -> Option<Windo
         return None;
     }
     Some(WindowPreview {
+        life: 0,
         builtin: None,
         window: w.window,
         pid: w.pid,
@@ -113,7 +115,8 @@ pub struct Tasks {
     pub(super) steam_lease: Option<SteamClientLease>,
     pub(super) local_runs: HashMap<String, uuid::Uuid>,
     pub(super) desktop_runs: HashMap<String, crate::switch_tasks::DesktopRun>,
-    selected: HashMap<String, WindowIdentity>,
+    selected: HashMap<String, windows::History>,
+    serial_window: u64,
     ephemeral: HashSet<WindowIdentity>,
     ids: HashMap<String, u32>,
     serial: u32,
@@ -266,46 +269,17 @@ impl Tasks {
         }
         self.owner(w)
     }
-    fn rank(&self, task: &str, w: &WindowInfo) -> (bool, bool, bool, bool, u32) {
-        (
-            w.dialog(),
-            self.selected.get(task) == Some(&WindowIdentity::from(w)),
-            !w.title.is_empty(),
-            w.supports_delete,
-            w.window,
-        )
-    }
     pub fn owned_window(&self, task: &str) -> Option<&WindowInfo> {
-        self.ranked_window(task, |_| true)
-    }
-    fn ranked_window(
-        &self,
-        task: &str,
-        accepts: impl Fn(&WindowInfo) -> bool,
-    ) -> Option<&WindowInfo> {
-        self.windows
-            .iter()
-            .filter(|w| accepts(w) && self.candidate(w) == Some(task))
-            .max_by_key(|w| self.rank(task, w))
+        self.ordered(task, &self.windows, None).first().copied()
     }
     pub(super) fn launch_target(&self, task: &str) -> Option<Target> {
-        self.ranked_window(task, application)
-            .map(|w| self.window_target(task, w))
+        self.owned_window(task).map(|w| self.window_target(task, w))
     }
-    // Group live windows, not launch requests or past visits. A modal
-    // replaces its parent's target without changing the card's identity.
     pub(super) fn visible_tasks(&self) -> HashMap<&str, &WindowInfo> {
-        let mut targets: HashMap<&str, &WindowInfo> = HashMap::new();
-        for window in &self.windows {
-            let Some(task) = self.candidate(window) else {
-                continue;
-            };
-            let best = targets.entry(task).or_insert(window);
-            if self.rank(task, window) > self.rank(task, best) {
-                *best = window;
-            }
-        }
-        targets
+        self.grouped()
+            .into_iter()
+            .filter_map(|(id, windows)| Some((id, *windows.first()?)))
+            .collect()
     }
     pub fn steam_prompt(&self, w: &WindowInfo) -> bool {
         self.steam_ready
@@ -328,8 +302,14 @@ impl Tasks {
         // WM_DELETE can map a confirmation without moving X keyboard focus.
         // A different task's dialog, a menu or an unrelated modal must not
         // receive the closing window's input.
-        self.owned_window(task)
-            .filter(|w| w.window != parent && w.dialog() && w.transient_for == Some(parent))
+        self.windows
+            .iter()
+            .find(|w| {
+                self.candidate(w) == Some(task)
+                    && w.window != parent
+                    && w.dialog()
+                    && w.transient_for == Some(parent)
+            })
             .map(|w| w.window)
     }
     // Candidate for foreground handoff only. The update guard must still
@@ -345,22 +325,6 @@ impl Tasks {
     }
     pub fn remember_menu(&mut self, window: &WindowInfo) {
         self.ephemeral.insert(WindowIdentity::from(window));
-    }
-    pub fn prune_windows(&mut self) {
-        let current: HashSet<_> = self.windows.iter().map(WindowIdentity::from).collect();
-        self.ephemeral.retain(|w| current.contains(w));
-        self.selected.retain(|_, w| current.contains(w));
-    }
-    pub(super) fn retire_windows(&mut self, retired: &[u32]) {
-        self.ephemeral.retain(|w| !retired.contains(&w.window));
-        self.selected.retain(|_, w| !retired.contains(&w.window));
-    }
-    pub fn select(&mut self, task: &str, window: u32) {
-        if let Some(w) = self.windows.iter().find(|w| {
-            w.window == window && !w.dialog() && !self.ephemeral(w) && self.owner(w) == Some(task)
-        }) {
-            self.selected.insert(task.into(), WindowIdentity::from(w));
-        }
     }
     pub fn foreign_id(w: &WindowInfo) -> String {
         format!(
@@ -423,8 +387,9 @@ impl Tasks {
             app_id,
         }
     }
-    pub(super) fn window_close(w: &WindowInfo) -> Option<TaskClose> {
+    pub(super) fn window_close(&self, w: &WindowInfo) -> Option<TaskClose> {
         (w.supports_delete && w.pid != 0).then_some(TaskClose::Window {
+            life: self.life(w),
             window: w.window,
             pid: w.pid,
             start_time: w.start_time?,
@@ -447,13 +412,17 @@ impl Tasks {
         ui: impl Fn(&WindowInfo) -> bool,
     ) -> Vec<Card> {
         let mut list = vec![];
-        for (key, w) in self.visible_tasks() {
+        for (key, windows) in self.grouped() {
+            let Some(&w) = windows.first() else { continue };
             let mut card = Card {
                 id: key.into(),
                 subtitle: "运行中".into(),
                 ..Default::default()
             };
-            card.close = Self::window_close(w);
+            card.close = self.window_close(w);
+            if windows.len() > 1 {
+                card.windows = self.revision(key);
+            }
             match Identity::resolve(key, games, apps) {
                 Identity::Steam => {
                     card.title = "Steam".into();
@@ -489,7 +458,16 @@ impl Tasks {
                     card.art = app.icon.clone();
                     card.preview = preview(w, blurred_apps.contains(&app.id));
                 }
-                Identity::Unknown => card.title = w.title.clone(),
+                Identity::Unknown => {
+                    card.title = if w.dialog() {
+                        "应用".into()
+                    } else {
+                        w.title.clone()
+                    }
+                }
+            }
+            if let Some(preview) = &mut card.preview {
+                preview.life = self.life(w);
             }
             list.push(card);
         }
@@ -770,11 +748,13 @@ pub(crate) mod tests {
             let visible = cards(t);
             assert_eq!(visible.len(), 1);
             assert_eq!(visible[0].id, "app");
-            assert_eq!(visible[0].title, w.title);
+            assert_eq!(visible[0].title, if w.dialog() { "应用" } else { &w.title });
             assert_eq!(t.target("app", |_| false).unwrap().window, w.window);
         };
         check(&second, &t);
         t.windows.push(dialog.clone());
+        check(&second, &t);
+        t.select("app", dialog.window);
         check(&dialog, &t);
         t.windows.pop();
         check(&second, &t);
@@ -866,6 +846,7 @@ pub(crate) mod tests {
             .clone()
         };
         let window_close = Some(TaskClose::Window {
+            life: 0,
             window: 501,
             pid: 12,
             start_time: 48,
@@ -1124,6 +1105,7 @@ pub(crate) mod tests {
         menu.override_redirect = true;
         let mut dialog = main.clone();
         dialog.window += 3;
+        dialog.modal = true;
         dialog.kind = wdeck_platform::WindowKind::Dialog;
         dialog.transient_for = Some(main.window);
         t.windows = vec![main.clone(), document, menu.clone()];

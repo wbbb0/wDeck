@@ -315,10 +315,12 @@ pub(super) fn place(area: HudArea) -> HudRect {
     let mut target = solve(&area, tracks, &popups, None);
     if let Some(start) = grid {
         let mut pose = blend(&start, &target, area.sidebar_progress);
-        // Follow the actual lower edge of a top popup even mid-transition.
-        if !area.bottom {
-            pose.y = pose.y.max(target.y);
-        }
+        // The interpolated pose must still clear the popup at its dock.
+        pose.y = if area.bottom {
+            pose.y.min(target.y)
+        } else {
+            pose.y.max(target.y)
+        };
         target = solve(&area, tracks, &popups, Some(&pose));
     }
     if area.remaining <= 0. || area.origin.width <= 0. || target.width <= 0. {
@@ -338,25 +340,45 @@ fn blend(a: &HudRect, b: &HudRect, t: f32) -> HudRect {
     }
 }
 
-// Measure the signed gap from either dock to a moving top surface. Its
-// lower edge is reached before contact and released along the same path.
-fn dock_top(area: &HudArea, width: f32) -> f32 {
+// Approach a popup from either side. Clear its far edge before contact
+// and release along the same path when the sidebar reverses.
+fn approach(rail: f32, clearance: f32, travel: f32) -> f32 {
+    let distance = rail.min(travel).max(1.);
+    travel * (1. - clearance / distance).clamp(0., 1.)
+}
+
+fn dock_y(area: &HudArea, width: f32, height: f32, upper: &HudRect) -> f32 {
     let left = if area.right {
         area.width - area.side - GAP - width
     } else {
         GAP
     };
     let right = left + width;
-    let below = |b: &HudRect| {
+    let offset = |b: &HudRect, travel: f32| {
         if b.width <= 0. || b.height <= 0. {
             return 0.;
         }
         let clearance = (left - b.x - b.width).max(b.x - right) - GAP;
-        let rise = b.y + b.height;
-        let distance = area.rail.min(rise).max(1.);
-        rise * (1. - clearance / distance).clamp(0., 1.)
+        approach(area.rail, clearance, travel)
     };
-    GAP + below(&area.volume).max(below(&area.landing))
+    if area.bottom {
+        let edge = area.height - area.footer;
+        let y = edge - GAP - height;
+        let b = &area.feedback;
+        // A single row can fit between feedback and the screen edge.
+        if y >= b.y + b.height + GAP {
+            return y;
+        }
+        y - offset(b, edge - b.y)
+    } else {
+        let below = |b: &HudRect| offset(b, b.y + b.height);
+        let y = GAP + below(&area.volume).max(below(upper));
+        if area.feedback.height > 0. {
+            y.min((area.feedback.y - GAP - height).max(GAP))
+        } else {
+            y
+        }
+    }
 }
 
 // Prefer full size, then the position nearest the dock or moving pose.
@@ -367,10 +389,24 @@ fn solve(
     popups: &[HudRect],
     pose: Option<&HudRect>,
 ) -> HudRect {
+    // A tall graph can run out of space between a descending notice and
+    // feedback. Start moving beside the notice before the gap closes.
+    let feedback = &area.feedback;
+    let upper = if feedback.height > 0. && area.landing.height <= 0. {
+        &area.notice
+    } else {
+        &area.landing
+    };
+    let inset = if !popups.is_empty() && feedback.height > 0. && upper.height > 0. {
+        let clearance = feedback.y - upper.y - upper.height - area.panel_height - 2. * GAP;
+        approach(area.rail, clearance, area.width - upper.x)
+    } else {
+        0.
+    };
     let screen = HudRect {
         x: GAP,
         y: GAP,
-        width: area.width - 2. * GAP,
+        width: area.width - inset - 2. * GAP,
         height: area.height - 2. * GAP,
     };
     let (pw, ph) = pose.map_or((area.panel_width, area.panel_height), |p| {
@@ -390,11 +426,7 @@ fn solve(
             || {
                 (
                     if area.right { area.width - width } else { 0. },
-                    if area.bottom {
-                        area.height - height
-                    } else {
-                        dock_top(area, width)
-                    },
+                    dock_y(area, width, height, upper),
                 )
             },
             |p| (p.x, p.y),

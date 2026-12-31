@@ -294,6 +294,44 @@ def motion(binary, tmp, role):
             assert all(b[0] < 12*u or abs(b[2] - right) < 3 for b in left), left
 
 
+def feedback_motion(binary, tmp):
+    with client(binary, "shell", tmp) as (link, _):
+        send(link, {"Activation": dict(generation=2, active=False, visible=True, task="home")})
+        time.sleep(.4)
+        blank = ImageGrab.grab().convert("RGB")
+        w, h = blank.size
+        u = min(w / 960, h / 536)
+        panel = hud("vertical", "bottom_right")
+        panel["Hud"]["items"] = ["fps", "frame_time", "gpu", "gpu_frame", "cpu", "battery"]
+        send(link, panel)
+        page = nested["quick_page"](12, 60, 70, 0, "rail.controls", "brightness")["Page"]
+        send(link, {"Activation": dict(generation=3, active=True, visible=True, task="shell")}, page=page)
+        time.sleep(1.)
+        send(link, {"Message": "Saved"})
+        time.sleep(1.)
+        # Feedback stays live while the sidebar retreats and reverses.
+        # Sample the graph to the left of both moving surfaces.
+        closing = dict(generation=3, token=71, destination="home", direction=0)
+        send(link, {"Transition": closing})
+        returning = False
+        gaps = []
+        for frame in frames(1.6):
+            delta = ImageChops.difference(blank, frame)
+            edge = delta.crop((0, 70, w, 71)).getbbox()[0]
+            side = (w - edge) / u
+            if not returning and side < 355:
+                send(link, {"Transition": dict(closing, token=0, destination="")})
+                returning = True
+            if side >= 300:
+                x = round(460 * u)
+                graph = delta.crop((x, 0, x+1, h)).getbbox()
+                assert graph, side
+                gaps.append((h - graph[3]) / u - 119)
+            if returning and side > 398:
+                break
+        assert returning and side > 398 and gaps and all(6 <= gap <= 10 for gap in gaps), (side, gaps)
+        print("Feedback reversal gaps", min(gaps), max(gaps), flush=True)
+
 
 def landing_motion(binary, tmp, left=False):
     with client(binary, "shell", tmp) as (link, _):
@@ -404,6 +442,7 @@ if __name__ == "__main__":
         motion(binaries / "wdeck-switcher", Path(root), "switcher")
         task_motion(binaries / "wdeck-switcher", Path(root))
         os.environ["SLINT_SLOW_ANIMATIONS"] = "4"
+        feedback_motion(binaries / "wdeck-shell", Path(root))
         landing_motion(binaries / "wdeck-shell", Path(root))
         landing_motion(binaries / "wdeck-shell", Path(root), left=True)
     print("HUD updates, layout, avoidance, focus, clear and task selection passed")

@@ -395,6 +395,48 @@ impl Core {
 }
 
 #[cfg(test)]
+impl State {
+    // Attach a real cancellable media stream without relying on LAN discovery.
+    pub(crate) fn test_gallery_transfer(
+        &self,
+        entry: Entry,
+    ) -> Result<(Arc<Server>, wdeck_share::Download)> {
+        let gate = self
+            .current
+            .as_ref()
+            .filter(|s| s.role == pages::GALLERY)
+            .unwrap()
+            .gate
+            .clone();
+        let auth = Arc::new(authority::Authority {
+            gate: gate.clone(),
+            generation: Arc::new(AtomicBool::new(true)),
+        });
+        let media =
+            Arc::new(wdeck_share::media::Media::selection(vec![entry], auth.clone()).unwrap());
+        let list = media
+            .request(wdeck_share::Request::List {
+                id: "root".into(),
+                cursor: None,
+            })
+            .unwrap();
+        let file = media
+            .download(
+                wdeck_share::Resource::File,
+                list["items"][0]["id"].as_str().unwrap(),
+            )
+            .unwrap();
+        let scope = Arc::new(wdeck_share::Scope::selection(media, auth));
+        let server = Arc::new(wdeck_share::serve(
+            std::net::Ipv4Addr::LOCALHOST,
+            scope.clone(),
+        )?);
+        *gate.server.lock().unwrap() = Some((Arc::downgrade(&server), Arc::downgrade(&scope)));
+        Ok((server, file))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

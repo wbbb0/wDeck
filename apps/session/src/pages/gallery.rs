@@ -97,6 +97,7 @@ pub(crate) struct State {
     scan: Option<Cancellation>,
     scan_id: u64,
     work: Option<Cancellation>,
+    registrar: worker::Registrar,
     listener: Option<worker::Watch>,
     listing: Arc<Vec<Entry>>,
     thumbs: VecDeque<(Entry, Thumb)>,
@@ -196,6 +197,7 @@ impl State {
             scan: None,
             scan_id: 0,
             work: None,
+            registrar: worker::Registrar::default(),
             listener: None,
             listing: Arc::default(),
             thumbs: VecDeque::new(),
@@ -238,8 +240,10 @@ impl State {
         self.visible = true;
         self.dirty = true;
         self.watch_id += 1;
-        self.listener =
-            worker::Watch::start(self.library.clone(), self.watch_id, self.send.clone()).ok();
+        self.listener = self
+            .registrar
+            .start(self.library.clone(), self.watch_id, self.send.clone())
+            .ok();
         self.access = if self.listener.is_some() {
             Access::Checking
         } else {
@@ -709,15 +713,16 @@ impl Core {
         } else {
             None
         };
-        let g = &mut self.gallery;
-        if g.visible != visible {
+        if self.gallery.visible != visible {
             if visible {
-                g.activate();
+                self.gallery.activate();
                 refresh = true;
             } else {
-                g.pause();
+                self.gallery.pause();
+                self.check_share();
             }
         }
+        let g = &mut self.gallery;
         if g.progress != progress {
             g.progress = progress;
             refresh = true;
@@ -1114,7 +1119,8 @@ mod tests {
     }
 
     fn revoke_share_and_viewer(c: &mut Core, root: &std::path::Path, e: &Entry) -> Result<()> {
-        let original = root.with_file_name("moved");
+        let pictures = root.parent().unwrap();
+        let original = pictures.with_file_name("moved");
         // Exercise an admitted selection in the private network namespace.
         request(c, GalleryAction::View(e.id.clone()))?;
         drain(c)?;
@@ -1143,7 +1149,8 @@ mod tests {
         grant.duration_ms = 4000;
         let source = grant.source.clone();
         let original_id = (grant.dev, grant.ino);
-        fs::rename(root, &original)?;
+        fs::rename(pictures, &original)?;
+        fs::create_dir_all(root)?;
         let event = c.gallery.reports.recv_timeout(Duration::from_secs(3))?;
         c.gallery_report(event)?;
         assert!(!c.share.sharing_window(GALLERY, epoch));
@@ -1153,8 +1160,45 @@ mod tests {
             fs::metadata(source).ok().map(|m| (m.dev(), m.ino())),
             Some(original_id)
         );
-        fs::rename(&original, root)?;
+        fs::rename(pictures, pictures.with_file_name("other"))?;
+        fs::rename(&original, pictures)?;
         c.gallery_field("retry")?;
+        drain(c)?;
+        Ok(())
+    }
+
+    fn pause_during_transfer(c: &mut Core, e: &Entry) -> Result<()> {
+        use std::io::Read;
+        c.ui.start(&c.paths.bin, GALLERY, &c.theme, &c.status)?;
+        let epoch = c.ui.epoch(GALLERY).unwrap();
+        request(c, GalleryAction::Freeze(true))?;
+        c.share_command(
+            GALLERY,
+            epoch,
+            ShareCommand::Gallery {
+                id: 2,
+                revision: c.pages.permits[&GALLERY].wire.revision,
+                snapshot: c.gallery.snapshot,
+                selection: GallerySelection {
+                    all: true,
+                    exceptions: vec![],
+                },
+            },
+        )?;
+        let (server, mut file) = c.share.test_gallery_transfer(e.clone())?;
+        file.reader.read_exact(&mut [0; 1])?;
+        c.focus.request(focus::Scene {
+            base: focus::Target::ui(Role::Home, Role::Home.app_id(), Role::Home.task().into()),
+            layer: None,
+        });
+        c.check_share();
+        assert!(server.running());
+        c.gallery_tick()?;
+        assert!(!server.running() && !c.share.sharing_window(GALLERY, epoch));
+        assert!(file.reader.read(&mut [0; 1]).is_err());
+        c.focus.target = None;
+        c.focus.phase = focus::Phase::Idle;
+        c.focus.confirmed = true;
         drain(c)?;
         Ok(())
     }
@@ -1233,6 +1277,7 @@ mod tests {
         )?;
         assert!(c.gallery.confirm.as_ref().unwrap().allowed);
         replacement_and_retry(&mut c, &tmp, &root, &e)?;
+        pause_during_transfer(&mut c, &e)?;
         revoke_share_and_viewer(&mut c, &root, &e)?;
         request(&mut c, GalleryAction::Freeze(true))?;
         request(

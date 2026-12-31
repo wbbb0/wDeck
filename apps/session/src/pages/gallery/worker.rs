@@ -4,7 +4,10 @@ use std::{
     ffi::CString,
     io::{self, Read},
     os::unix::{ffi::OsStrExt, io::FromRawFd, net::UnixStream},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
 };
 
 pub(super) fn grant(e: &Entry, token: &Cancellation) -> Result<(File, GalleryViewer)> {
@@ -113,42 +116,81 @@ pub(super) struct Watch {
     pending: Arc<AtomicBool>,
 }
 
-impl Watch {
-    pub(super) fn start(lib: Library, id: u64, tx: Sender<Report>) -> Result<Self> {
+// Only the last activation needs registration if opening a previous root
+// is still blocked. The worker exits as soon as there is no successor.
+#[derive(Default)]
+pub(super) struct Registrar(Arc<Mutex<Slot>>);
+
+#[derive(Default)]
+struct Slot {
+    running: bool,
+    next: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Registrar {
+    pub(super) fn start(&self, lib: Library, id: u64, tx: Sender<Report>) -> Result<Watch> {
         let (stop, receiver) = UnixStream::pair()?;
         let (cancel, cancelled) = bounded(0);
         let pending = Arc::new(AtomicBool::new(false));
         let queued = pending.clone();
-        thread::Builder::new()
-            .name("gallery-watch".into())
-            .spawn(move || {
-                let send = |event| {
-                    crossbeam_channel::select_biased! {
-                        recv(cancelled) -> _ => false,
-                        send(tx, Report::Watch(id, event)) -> result => result.is_ok(),
-                    }
-                };
-                let terminal =
-                    std::panic::catch_unwind(|| match listen(&lib, &receiver, &queued, &send) {
-                        Ok(Some(Signal::Stopped)) | Err(_) => Some(if lib.open_root().is_ok() {
-                            Signal::Stopped
-                        } else {
-                            Signal::Invalid
-                        }),
-                        Ok(event) => event,
-                    })
-                    .unwrap_or(Some(Signal::Stopped));
-                if let Some(event) = terminal {
-                    send(event);
+        self.schedule(Box::new(move || {
+            if cancelled.try_recv() == Err(crossbeam_channel::TryRecvError::Disconnected) {
+                return;
+            }
+            let send = |event| {
+                crossbeam_channel::select_biased! {
+                    recv(cancelled) -> _ => false,
+                    send(tx, Report::Watch(id, event)) -> result => result.is_ok(),
                 }
-            })?;
-        Ok(Self {
+            };
+            let terminal =
+                std::panic::catch_unwind(|| match listen(&lib, &receiver, &queued, &send) {
+                    Ok(Some(Signal::Stopped)) | Err(_) => Some(if lib.open_root().is_ok() {
+                        Signal::Stopped
+                    } else {
+                        Signal::Invalid
+                    }),
+                    Ok(event) => event,
+                })
+                .unwrap_or(Some(Signal::Stopped));
+            if let Some(event) = terminal {
+                send(event);
+            }
+        }))?;
+        Ok(Watch {
             _stop: stop,
             _cancel: cancel,
             pending,
         })
     }
 
+    fn schedule(&self, job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        let mut slot = self.0.lock().unwrap();
+        if slot.running {
+            slot.next = Some(job);
+        } else {
+            let shared = self.0.clone();
+            thread::Builder::new()
+                .name("gallery-watch".into())
+                .spawn(move || {
+                    let mut current = job;
+                    loop {
+                        current();
+                        let mut slot = shared.lock().unwrap();
+                        let Some(next) = slot.next.take() else {
+                            slot.running = false;
+                            return;
+                        };
+                        current = next;
+                    }
+                })?;
+            slot.running = true;
+        }
+        Ok(())
+    }
+}
+
+impl Watch {
     pub(super) fn acknowledge(&self) {
         self.pending.store(false, Ordering::Release);
     }
@@ -168,19 +210,35 @@ fn listen(
         return Err(io::Error::last_os_error());
     }
     let mut file = unsafe { File::from_raw_fd(raw) };
-    // Follow only our own pinned descriptor, never reopen the configured name.
-    let name = CString::new(root.descriptor_location().as_os_str().as_bytes())?;
-    let mask = libc::IN_CLOSE_WRITE
-        | libc::IN_MOVED_TO
-        | libc::IN_MOVED_FROM
-        | libc::IN_DELETE
-        | libc::IN_DELETE_SELF
-        | libc::IN_MOVE_SELF
-        | libc::IN_ONLYDIR;
-    if unsafe { libc::inotify_add_watch(raw, name.as_ptr(), mask) } < 0 {
-        return Err(io::Error::last_os_error());
+    // Moving an ancestor does not generate IN_MOVE_SELF on its children.
+    // Climb from the pinned descriptor and observe only the ancestors
+    // themselves. Sibling activity must not trigger gallery scans.
+    let identity = (root.identity()?, root.mount_id()?);
+    let mut dir = root;
+    let mut mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_MOVED_FROM | libc::IN_DELETE;
+    loop {
+        let descriptor = dir.descriptor_location();
+        let name = CString::new(descriptor.as_os_str().as_bytes())?;
+        let flags =
+            mask | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_ONLYDIR | libc::IN_MASK_ADD;
+        if unsafe { libc::inotify_add_watch(raw, name.as_ptr(), flags) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let parent = wdeck_storage::fs::Dir::from_file(File::open(descriptor.join(".."))?)?;
+        if parent.identity()? == dir.identity()? && parent.mount_id()? == dir.mount_id()? {
+            break;
+        }
+        dir = parent;
+        mask = 0;
     }
-    drop(root);
+    drop(dir);
+    let Ok(verified) = library.open_root() else {
+        return Ok(Some(Signal::Invalid));
+    };
+    if (verified.identity()?, verified.mount_id()?) != identity {
+        return Ok(Some(Signal::Invalid));
+    }
+    drop(verified);
     if !send(Signal::Ready) {
         return Ok(None);
     }
@@ -305,7 +363,8 @@ mod tests {
     fn ready_precedes_scan_and_bursts_coalesce_until_acknowledged() -> Result<()> {
         let (tmp, lib, root) = setup()?;
         let (tx, rx) = bounded(12);
-        let watch = Watch::start(lib.clone(), 1, tx.clone())?;
+        let registrar = Registrar::default();
+        let watch = registrar.start(lib.clone(), 1, tx.clone())?;
         event(&rx, 1, Signal::Ready)?;
         image::RgbImage::new(4, 8).save(root.join("early.png"))?;
         for i in 0..64 {
@@ -321,13 +380,13 @@ mod tests {
         fs::rename(&root, &moved)?;
         event(&rx, 1, Signal::Invalid)?;
         fs::create_dir(&root)?;
-        let _rejected = Watch::start(lib.clone(), 2, tx.clone())?;
+        let _rejected = registrar.start(lib.clone(), 2, tx.clone())?;
         event(&rx, 2, Signal::Invalid)?;
         assert!(lib.open_root().is_err());
         fs::write(moved.join("late.tmp"), [])?;
         fs::rename(&root, tmp.path().join("replacement"))?;
         fs::rename(moved, &root)?;
-        let _restored = Watch::start(lib, 3, tx)?;
+        let _restored = registrar.start(lib, 3, tx)?;
         event(&rx, 3, Signal::Ready)?;
         fs::write(root.join("new.tmp"), [])?;
         event(&rx, 3, Signal::Changed)?;
@@ -335,7 +394,39 @@ mod tests {
     }
 
     #[test]
+    fn moving_an_ancestor_retires_the_bound_watch_even_without_child_writes() -> Result<()> {
+        let (tmp, lib, root) = setup()?;
+        let (tx, rx) = bounded(12);
+        let registrar = Registrar::default();
+        let _watch = registrar.start(lib.clone(), 1, tx.clone())?;
+        event(&rx, 1, Signal::Ready)?;
+        let pictures = root.parent().unwrap();
+        let moved = tmp.path().join("old-pictures");
+        fs::rename(pictures, &moved)?;
+        fs::create_dir_all(&root)?;
+        event(&rx, 1, Signal::Invalid)?;
+        assert!(lib.open_root().is_err());
+        fs::rename(pictures, tmp.path().join("replacement"))?;
+        fs::rename(moved, pictures)?;
+        let _restored = registrar.start(lib, 2, tx)?;
+        event(&rx, 2, Signal::Ready)?;
+        fs::write(pictures.join("unrelated"), [])?;
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        fs::write(root.join("inside"), [])?;
+        event(&rx, 2, Signal::Changed)?;
+        Ok(())
+    }
+
+    #[test]
     fn rapid_retirement_interrupts_poll_and_full_queue() -> Result<()> {
+        // Process-wide counts are meaningful only without sibling tests.
+        if !std::env::args().any(|arg| arg == "--exact") {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+                .status()?;
+            ensure!(status.success());
+            return Ok(());
+        }
         let (_tmp, lib, _root) = setup()?;
         let counts = || -> Result<(usize, usize)> {
             Ok((
@@ -344,12 +435,33 @@ mod tests {
             ))
         };
         let before = counts()?;
+        let registrar = Registrar::default();
+        let (release, blocked) = bounded(0);
+        registrar.schedule(Box::new(move || {
+            let _ = blocked.recv();
+        }))?;
+        let (tx, rx) = bounded(1);
+        for id in 0..64 {
+            let watch = registrar.start(lib.clone(), id, tx.clone())?;
+            let (threads, fds) = counts()?;
+            assert!(threads <= before.0 + 1 && fds <= before.1 + 2);
+            drop(watch);
+        }
+        let last = registrar.start(lib.clone(), 64, tx)?;
+        let blocked_counts = counts()?;
+        release.send(())?;
+        event(&rx, 64, Signal::Ready)?;
+        drop(last);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(3)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
         for id in 0..64 {
             let (tx, rx) = bounded(1);
             if id % 2 == 0 {
                 tx.send(Report::Watch(0, Signal::Stopped))?;
             }
-            let watch = Watch::start(lib.clone(), id, tx)?;
+            let watch = registrar.start(lib.clone(), id, tx)?;
             if id % 2 == 1 {
                 event(&rx, id, Signal::Ready)?;
             }
@@ -363,14 +475,14 @@ mod tests {
             ));
         }
         let deadline = Instant::now() + Duration::from_secs(1);
-        while before.0 == 2 && counts()? != before && Instant::now() < deadline {
+        while counts()? != before && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
         eprintln!(
-            "gallery watch cycles=64 threads/fds {:?} -> {:?}",
-            before,
+            "gallery watch cycles=64 blocked + 64 poll/send, threads/fds {before:?} -> {blocked_counts:?} -> {:?}",
             counts()?
         );
+        assert_eq!(counts()?, before);
         Ok(())
     }
 }

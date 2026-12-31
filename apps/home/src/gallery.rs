@@ -50,6 +50,7 @@ enum Pending {
 pub(super) struct Gallery {
     pub task: String,
     grid: TileGrid,
+    resume: Option<Position>,
     view: Box<GalleryWindow>,
     revision: u64,
     serial: u64,
@@ -61,6 +62,14 @@ pub(super) struct Gallery {
     offered: Option<String>,
     adjacent: Option<usize>,
     share: wdeck_ui::share::Share,
+}
+
+// The session drops the listing during revalidation. Retain only a local
+// position, never an item, selection, thumbnail or viewer grant.
+struct Position {
+    id: String,
+    index: usize,
+    scroll: f32,
 }
 
 fn item(window: &GalleryWindow, index: usize) -> Option<&GalleryItem> {
@@ -130,6 +139,7 @@ impl Gallery {
             self.last = None;
             self.viewer.cancel_gesture();
         }
+        let resuming = self.revision == 0 || c.staging_management();
         self.revision = panel.page.revision;
         let Some(next) = panel.page.gallery.as_ref() else {
             return;
@@ -151,7 +161,24 @@ impl Gallery {
             c.w.set_painted_gallery(Default::default());
             self.press = None;
             self.last = None;
-            let focus = anchor(&self.view, next, self.grid.index);
+            if resuming && next.total == 0 && self.view.total != 0 {
+                self.resume = item(&self.view, self.grid.index).map(|entry| Position {
+                    id: entry.id.clone(),
+                    index: self.grid.index,
+                    scroll: self.grid.scroll,
+                });
+            }
+            let focus = if let Some(position) = self.resume.take_if(|_| next.total > 0) {
+                next.cursor.unwrap_or_else(|| {
+                    self.grid.scroll = position.scroll;
+                    next.items
+                        .iter()
+                        .position(|entry| entry.id == position.id)
+                        .map_or(position.index, |offset| next.start + offset)
+                })
+            } else {
+                anchor(&self.view, next, self.grid.index)
+            };
             self.grid.focus(next.total, focus);
             self.adjacent = None;
         }

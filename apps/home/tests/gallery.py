@@ -205,10 +205,22 @@ def exercise(link, task, art, out):
     send(link, {"Page": page(27, art, serial=serial, snapshot=4, viewer=shown)})
     serial = expect("CloseView", 4)
     refresh(28, serial=serial, snapshot=4)
+    # Resume with an empty, unauthorized projection, then a shifted listing.
+    nav("right", "right")
+    send(link, {"SuspendPage": dict(revision=28)})
+    smoke["activate_client"](link, task, 4, active=False, visible=False)
+    smoke["activate_client"](link, task, 5, page=page(29, art, total=0, items=[], snapshot=5))
+    nav("a", "y")
+    fence()
+    shifted = page(30, art)["gallery"]["items"][1:]
+    refresh(30, serial=serial, items=shifted, snapshot=6)
+    nav("a")
+    serial = expect({"View": "id-3"}, 6)
+    refresh(31, serial=serial, items=shifted, snapshot=6)
     nav("b")
     assert read(link)["command"] == "Back"
-    send(link, {"ManagementBack": dict(revision=28)})
-    assert read(link)["command"] == {"ManagementReturn": dict(revision=28, target=None)}
+    send(link, {"ManagementBack": dict(revision=31)})
+    assert read(link)["command"] == {"ManagementReturn": dict(revision=31, target=None)}
     fence()
 
 

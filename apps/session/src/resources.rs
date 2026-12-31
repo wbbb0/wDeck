@@ -59,9 +59,8 @@ impl Policy {
         Some(group)
     }
     pub fn focus(&mut self, scene: &Scene) {
-        if owner(scene) != Role::Switcher.task() {
-            self.memory = Default::default();
-        }
+        // A nested sidebar reuses the switcher process but changes the page.
+        self.memory = Default::default();
         self.select(owner(scene));
     }
     fn boosted(&self, id: &str) -> bool {

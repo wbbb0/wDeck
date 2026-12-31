@@ -2156,7 +2156,6 @@ impl Core {
                 self.stage_sidebar_banner()?;
                 if s.sidebar_over_switcher() {
                     self.cards();
-                    self.sample_memory(true);
                 }
                 if let Some((_, key)) =
                     self.control.power_confirm.take().filter(|(epoch, _)| {

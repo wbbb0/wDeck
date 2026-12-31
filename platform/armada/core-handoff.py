@@ -15,7 +15,7 @@ import subprocess
 RESIDENT = frozenset("platform/armada/" + f for f in (
     "arm", "entry", "enter", "startup", "supervise", "controller.sh",
     "controller.py", "devices.json", "handheld.py", "buttons.py", "armada-oled",
-    "core-handoff.py", "core-supervisor.py",
+    "core-handoff.py", "core-supervisor.py", "manager-session.py",
 )) | {"bin/wdeck-performance-recover"}
 SUPPORTED = "armada-aarch64"
 CHECK_SECONDS = 16

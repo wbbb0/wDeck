@@ -19,7 +19,7 @@ API = SIGN["api"]
 INSTALL = API["INSTALL"]
 SERIAL_LIMIT = API["MAX_SERIAL"]
 ARM = "armada-aarch64"
-REQUIRED = (INSTALL["required_files"](ARM) | INSTALL["ARM_HANDOFF"]) - {"SHA256SUMS"}
+REQUIRED = (INSTALL["required_files"](ARM) | INSTALL["ARM_HANDOFF"] | INSTALL["ARM_MANAGER"]) - {"SHA256SUMS"}
 
 
 def issuer_path(path):
@@ -110,7 +110,7 @@ def verified_assets(directory, key):
         if hashlib.file_digest(payload, "sha256").hexdigest() != document["sha256"]:
             raise SystemExit("Package does not match the signed release")
     release, files = SIGN["inspect_package"](package)
-    if any(document[k] != value for k, value in release.items()) or files.keys() != REQUIRED:
+    if any(document[k] != value for k, value in release.items()) or files.keys() not in (REQUIRED, REQUIRED - INSTALL["ARM_MANAGER"]):
         raise SystemExit("Package does not match the signed release")
     return document, files
 

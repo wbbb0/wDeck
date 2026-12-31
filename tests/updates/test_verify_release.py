@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools/verify-release"
@@ -128,6 +129,51 @@ class IssueRelease(unittest.TestCase):
         x86 = api["required_files"]("gamescope-x86_64")
         with self.assertRaises(SystemExit):
             api["compatible"](x86 | handoff, b"gamescope-x86_64\n", "x86_64")
+
+    def test_prepare_issues_only_new_complete_manager_layout(self):
+        api = runpy.run_path(str(SCRIPT.with_name("issue-release.py")))
+        globals_ = api["prepare"].__globals__
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = root / "key"
+            key.touch()
+            publish = Mock()
+            def build(args, **_kwargs):
+                if args[0] == "bash":
+                    directory = Path(args[4])
+                    directory.mkdir()
+                    (directory / "wd-104-aaaaaaaaaaaa.tar.xz").write_bytes(b"fixture")
+            for members, accepted in ((api["REQUIRED"] - api["INSTALL"]["ARM_MANAGER"], False),
+                                      (api["REQUIRED"], True)):
+                issuer = root / ("new" if accepted else "old")
+                issuer.mkdir()
+                signer = {"inspect_package": Mock(return_value=({"target": api["ARM"]}, dict.fromkeys(members)))}
+                process = Mock(run=Mock(side_effect=build), check_output=Mock(return_value="a" * 40))
+                delivery = Mock(run_path=Mock(return_value={"publish": publish}))
+                with patch.dict(globals_, {"SIGN": signer, "subprocess": process, "runpy": delivery,
+                                           "reserve": lambda _: 104}):
+                    if accepted:
+                        api["prepare"](issuer, "HEAD", key, 90)
+                        self.assertEqual(process.run.call_count, 2)
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "complete Armada"):
+                            api["prepare"](issuer, "HEAD", key, 90)
+                        self.assertEqual(process.run.call_count, 1)
+            publish.assert_called_once()
+
+    def test_armada_manager_is_optional_for_rollback_and_requires_handoff(self):
+        api = runpy.run_path(str(SCRIPT.with_name("install-armada.py")))
+        required = api["required_files"]("armada-aarch64")
+        handoff, manager = api["ARM_HANDOFF"], api["ARM_MANAGER"]
+        for installed in (required, required | handoff, required | handoff | manager):
+            api["compatible"](installed, b"armada-aarch64\n", "aarch64")
+        for installed, marker, machine in (
+                (required | manager, b"armada-aarch64\n", "aarch64"),
+                (api["required_files"]("gamescope-x86_64") | manager, b"gamescope-x86_64\n", "x86_64")):
+            with self.assertRaises(SystemExit):
+                api["compatible"](installed, marker, machine)
+        issue = runpy.run_path(str(SCRIPT.with_name("issue-release.py")))
+        self.assertEqual(issue["REQUIRED"], (required | handoff | manager) - {"SHA256SUMS"})
 
 
 if __name__ == "__main__":

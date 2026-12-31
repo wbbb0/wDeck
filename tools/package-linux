@@ -82,7 +82,7 @@ install -m 755 platform/armada/supervise "$stage/platform/armada/"
 if [[ "$arch" == arm64 ]]; then
     install -m 755 platform/armada/{arm,entry,enter,startup} "$stage/platform/armada/"
     install -m 755 tools/armada-oled "$stage/platform/armada/"
-    install -m 644 platform/armada/{buttons.py,core-handoff.py,core-supervisor.py} "$stage/platform/armada/"
+    install -m 644 platform/armada/{buttons.py,core-handoff.py,core-supervisor.py,manager-session.py} "$stage/platform/armada/"
 else
     install -m 755 platform/armada/wdeck-login "$stage/platform/armada/"
     install -m 644 platform/armada/{ally.py,ally.json,compositor.py,linux-entry.py,wdeck.desktop} "$stage/platform/armada/"
@@ -98,7 +98,7 @@ stage = Path(sys.argv[1])
 installer = runpy.run_path("tools/install-armada.py")
 expected = installer["required_files"](sys.argv[2])
 if sys.argv[2] == "armada-aarch64":
-    expected |= installer["ARM_HANDOFF"]
+    expected |= installer["ARM_HANDOFF"] | installer["ARM_MANAGER"]
 actual = {str(p.relative_to(stage)) for p in stage.rglob("*") if p.is_file()} | {"SHA256SUMS"}
 if actual != expected:
     raise SystemExit(f"Package layout differs from installer: {sorted(actual ^ expected)}")

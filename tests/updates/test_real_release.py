@@ -170,8 +170,12 @@ class RealRelease(unittest.TestCase):
         self.assertEqual(offer["candidate"], NEXT)
         # The first ARM build with handoff needs the independent new tools
         # when the starting release has a narrower package whitelist.
-        bootstrap = (self.target == "armada-aarch64" and self.old_tools is not None
-                     and "ARM_HANDOFF" not in (self.old_tools / "install-armada.py").read_text())
+        old_installer = (self.old_tools / "install-armada.py").read_text() if self.old_tools else ""
+        with tarfile.open(self.next_input, "r:xz") as package:
+            new_members = {item.name for item in package.getmembers()}
+        bootstrap = (self.target == "armada-aarch64" and self.old_tools is not None and
+                     ("ARM_HANDOFF" not in old_installer or
+                      "platform/armada/manager-session.py" in new_members and "ARM_MANAGER" not in old_installer))
         if bootstrap:
             self.call("install", offer["install"], error="invalid")
             self.install_next(bootstrap)

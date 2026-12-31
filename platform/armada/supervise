@@ -167,6 +167,32 @@ issue_system_action() {
     esac
 }
 
+prepare_user_manager() {
+    if linux_entry || [[ -z ${WDECK_RUN_DIR:-} || ${WDECK_TRIAL:-0} == 1 ||
+         ! -r "$resolved_release/platform/armada/manager-session.py" ]]; then
+        return 0
+    fi
+    # Recover the previous incarnation before any pause or new CPU lease. This
+    # must not fill restore_performance's per-generation result cache.
+    if [[ -e "$WDECK_PERF_JOURNAL" || -L "$WDECK_PERF_JOURNAL" ]]; then
+        timeout -k 2s 20s "$perf_recover" "$WDECK_PERF_JOURNAL" --exclusive-fps || return 1
+        [[ ! -e "$WDECK_PERF_JOURNAL" && ! -L "$WDECK_PERF_JOURNAL" ]] || return 1
+    fi
+    /usr/bin/python3 -I -B "$resolved_release/platform/armada/manager-session.py" acquire \
+        "$$" "$(process_start "$$")" || say 'user manager pause unavailable; retaining Armada service'
+}
+
+restore_user_manager() {
+    if linux_entry || [[ -z ${WDECK_RUN_DIR:-} || ${WDECK_TRIAL:-0} == 1 ||
+         ! -r "$resolved_release/platform/armada/manager-session.py" ]]; then
+        return 0
+    fi
+    # The independent worker survives this shell and every core incarnation.
+    # A desktop request requires confirmation; failed exits retain recovery evidence.
+    /usr/bin/python3 -I -B "$resolved_release/platform/armada/manager-session.py" release \
+        "$$" "$(process_start "$$")"
+}
+
 restore_performance() {
     # The broker release and EXIT cleanup share the generation's result.
     if [[ -z ${performance_recovery_result:-} ]]; then
@@ -248,7 +274,7 @@ supervise_generations() {
 }
 
 cleanup_supervisor() {
-    local exit_code=$1 clean=1 oled_recovered=1
+    local exit_code=$1 clean=1 oled_recovered=1 manager_recovered=1
     local request token
     trap - EXIT
     trap 'transition=0' INT TERM HUP
@@ -290,6 +316,10 @@ cleanup_supervisor() {
     if [[ -f "$WDECK_HEARTBEAT" && -O "$WDECK_HEARTBEAT" && ! -L "$WDECK_HEARTBEAT" ]]; then
         rm -- "$WDECK_HEARTBEAT" || true
     fi
+    restore_user_manager || {
+        clean=0; manager_recovered=0
+        say 'user manager recovery remains with its independent service; desktop request cancelled'
+    }
     if (( exit_code == 0 && transition != 0 )); then
         if (( ! clean )) || ! owns_current_seat; then
             say 'system request discarded because recovery or seat verification failed'
@@ -302,6 +332,7 @@ cleanup_supervisor() {
         fi
     fi
     say "core result $exit_code; returning to the original session entry"
+    (( manager_recovered )) || exit 1
 }
 
 recover_stock_power() {
@@ -391,6 +422,7 @@ supervise_main() {
             controller_start=$(process_start "$controller_pid" 2>/dev/null || true)
         fi
     fi
+    prepare_user_manager || say 'previous performance recovery is pending; user manager pause skipped'
     # Only the formal Armada entry participates. Keep the shell's session
     # lock, controller, OLED owner and recovery tools across generations.
     unset WDECK_HANDOFF_SOCKET WDECK_HANDOFF_INCOMING

@@ -38,7 +38,7 @@ class Delivery(unittest.TestCase):
 
             members = INSTALL["required_files"](target) - {"SHA256SUMS"}
             if handoff:
-                members |= INSTALL["ARM_HANDOFF"]
+                members |= INSTALL["ARM_HANDOFF"] | INSTALL["ARM_MANAGER"]
             for name in sorted(members):
                 base = Path(name).name
                 if base == missing:

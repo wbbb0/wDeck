@@ -428,7 +428,7 @@ def evidence(directory):
     # Reuse the exact file set the installer verified. Check every file again
     # on the far side of the authorization barrier without launching tools.
     snapshot = {}
-    handoff = {name for name in INSTALL["ARM_HANDOFF"] if os.path.lexists(directory / name)}
+    handoff = {name for name in INSTALL["ARM_HANDOFF"] | INSTALL["ARM_MANAGER"] if os.path.lexists(directory / name)}
     for name in NEEDED | handoff | INSTALL["DIRS"] | {""}:
         meta = (directory / name).lstat()
         snapshot[name] = (meta.st_dev, meta.st_ino, meta.st_ctime_ns, meta.st_mtime_ns,

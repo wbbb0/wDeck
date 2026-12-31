@@ -1,5 +1,5 @@
-//! A visit is a live window, not the task's highest-ranked current window.
-//! Only actual root-child map edges can add a new foreground candidate.
+//! Map order ranks foreground candidates across tasks, including independent
+//! foreign windows. Only Tasks knows the confirmed order within one task.
 use super::*;
 use platform::WindowChanges;
 use std::collections::VecDeque;
@@ -86,6 +86,44 @@ impl Core {
                 .windows
                 .iter()
                 .any(|w| w.window == base.window && !self.ui.owns(w))
+    }
+
+    // A map or X focus edge supplies an explicit preference, not permission
+    // to bypass a blocking modal. Closing parents admit only direct prompts.
+    pub(super) fn blocking_window(
+        &self,
+        scene: &Scene,
+        inventory: &[WindowInfo],
+    ) -> Option<Target> {
+        let base = &scene.base;
+        if base.role.is_some()
+            || scene.layer.is_some()
+            || base.task.starts_with("window:")
+            || !inventory.iter().any(|w| w.modal)
+            || self
+                .focus
+                .current
+                .as_ref()
+                .and_then(Scene::switcher)
+                .is_some()
+            || self.closing_parent().is_some_and(|p| p.task == base.task)
+        {
+            return None;
+        }
+        let requested = inventory.iter().find(|w| {
+            w.window == base.window
+                && application(w)
+                && !self.tasks.ephemeral(w)
+                && self.tasks.owner(w) == Some(&base.task)
+        })?;
+        self.tasks
+            .restored(base, inventory, Some(requested.into()))
+            .filter(|t| {
+                t.window != base.window
+                    && inventory
+                        .iter()
+                        .any(|w| w.window == t.window && !self.ui.owns(w))
+            })
     }
 
     pub(super) fn guard_window_handoff(&mut self, epoch: u64) {
@@ -311,7 +349,15 @@ impl Core {
             .recent
             .iter()
             .filter(|(_, old)| old.window != scene.base.window)
-            .find_map(|(id, old)| self.live_visit(*id, old))?;
+            .find_map(|(id, old)| {
+                let candidate = self.live_visit(*id, old)?;
+                if candidate.role.is_some() || candidate.task.starts_with("window:") {
+                    return Some(candidate);
+                }
+                self.tasks
+                    .restored(&candidate, &self.tasks.windows, None)
+                    .filter(|base| self.can_switch_window(base))
+            })?;
         // The palette remains the owner when only its background disappeared.
         let layer = scene.layer.clone().filter(|l| !l.passive());
         Some(Scene { base, layer })

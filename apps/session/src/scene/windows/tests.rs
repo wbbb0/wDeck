@@ -288,11 +288,15 @@ fn frame_actor_windows_confirmations_and_layer_returns_keep_the_last_real_dialog
         request: None,
     })?;
     finish(&mut core, 50)?;
-    for (removed, next) in [(50, 70), (70, 90), (90, 40)] {
+    for (removed, next) in [(50, 70), (70, 40)] {
         windows.retain(|w| w.window != removed);
         snapshot(&mut core, &windows, &[], &[removed])?;
         finish(&mut core, next)?;
     }
+
+    windows.retain(|w| w.window != 90);
+    snapshot(&mut core, &windows, &[], &[90])?;
+    assert!(core.focus.target.is_none());
 
     // A scan without map order may identify one direct prompt, never pick
     // between two candidates by window number.
@@ -761,4 +765,120 @@ fn frame_actor_windows_picker_and_return_use_only_confirmed_live_visits() -> Res
     core.tasks.prune_windows();
     assert_eq!(core.switcher_return(), Some(None));
     Ok(())
+}
+
+fn with_parent(test: impl FnOnce(&mut Core) -> Result<()>) -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"));
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+    pages::present_actor(&mut core, Role::Home)?;
+    core.managed = true;
+    core.theme.reduced = true;
+    let parent = window(40);
+    core.tasks.groups.insert(
+        "app:fixture".into(),
+        vec![wdeck_launcher::ProcessIdentity {
+            pid: parent.pid,
+            start_ticks: parent.start_time.unwrap(),
+        }],
+    );
+    core.tasks.windows = vec![parent];
+    core.tasks.prune_windows();
+    core.go("app:fixture")?;
+    finish(&mut core, 40)?;
+    test(&mut core)
+}
+
+fn blocking(window_id: u32, parent: u32) -> WindowInfo {
+    WindowInfo {
+        modal: true,
+        transient_for: Some(parent),
+        ..window(window_id)
+    }
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_return_skips_unconfirmed_siblings() -> Result<()> {
+    with_parent(|core| {
+        let windows = [window(40), window(90), window(70)];
+        snapshot(core, &windows, &[90, 70], &[])?;
+        finish(core, 70)?;
+        snapshot(core, &windows[..2], &[], &[70])?;
+        finish(core, 40)?;
+
+        // The other application still owns its place in the map order.
+        let other = WindowInfo {
+            pid: 13,
+            start_time: Some(72),
+            ..window(50)
+        };
+        core.tasks.groups.insert(
+            "app:other".into(),
+            vec![wdeck_launcher::ProcessIdentity {
+                pid: other.pid,
+                start_ticks: other.start_time.unwrap(),
+            }],
+        );
+        let windows = [window(40), window(90), other, window(70)];
+        snapshot(core, &windows, &[90, 50, 70], &[])?;
+        finish(core, 70)?;
+        snapshot(core, &windows[..3], &[], &[70])?;
+        finish(core, 50)?;
+        snapshot(core, &windows[..2], &[], &[50])?;
+        finish(core, 40)
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_external_focus_respects_only_the_requested_modal_chain() -> Result<()> {
+    with_parent(|core| {
+        let mut windows = vec![window(40), blocking(70, 40), window(90)];
+        core.display(X::Windows(windows.clone()))?;
+        core.display(X::ExternalFocus { window: Some(40) })?;
+        finish(core, 70)?;
+        core.display(X::ExternalFocus { window: Some(90) })?;
+        finish(core, 90)?;
+        windows.push(blocking(80, 70));
+        core.display(X::Windows(windows))?;
+        core.display(X::ExternalFocus { window: Some(40) })?;
+        finish(core, 80)
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_last_map_cannot_bypass_a_blocking_child() -> Result<()> {
+    with_parent(|core| {
+        let mut windows = [window(40), blocking(70, 40), window(90)];
+        snapshot(core, &windows, &[70, 40], &[])?;
+        finish(core, 70)?;
+        snapshot(core, &windows, &[90], &[])?;
+        finish(core, 90)?;
+        windows[1].modal = false;
+        snapshot(core, &windows, &[70, 40], &[])?;
+        finish(core, 40)
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_new_blocker_at_verification_revokes_parent_focus() -> Result<()> {
+    with_parent(|core| {
+        let windows = vec![window(40), blocking(70, 40)];
+        core.display(X::ExternalFocus { window: Some(40) })?;
+        core.focus.commands();
+        core.focus.phase = Phase::Verify;
+        let generation = core.focus.compositor;
+        core.display(X::FocusVerified {
+            generation,
+            windows: windows.clone(),
+        })?;
+        assert!(!core.focus.confirmed);
+        core.display(X::Windows(windows))?;
+        finish(core, 70)
+    })
 }

@@ -112,10 +112,13 @@ export component Deck inherits Window {
         easing:Curves.surface;
     }
     private property <bool> resume-from-home:role=="switcher" && motion-mode==MotionPhase.expand-from-home;
-    out property <bool> returning-task:(motion-mode==MotionPhase.shrink-home || resume-from-home) && motion-reversing && closing;
-    out property <float> slide-progress: !launch-handoff && motion-mode!=MotionPhase.idle
+    private property <bool> sliding:motion-mode==MotionPhase.slide;
+    out property <bool> returning-task:(sliding || motion-mode==MotionPhase.shrink-home || resume-from-home) && motion-reversing && closing;
+    in property <float> return-scale:1;
+    out property <float> slide-progress:travel*(returning-task ? return-scale : 1);
+    private property <float> travel: !launch-handoff && motion-mode!=MotionPhase.idle
         && motion-mode!=MotionPhase.hold-task && closing && !returning-task ? 1 : 0;
-    animate slide-progress {
+    animate travel {
         duration:Palette.reduced || root.motion-mode==MotionPhase.idle || root.motion-mode==MotionPhase.hold-task
             || (!root.closing && !root.motion-reversing) ? 0ms
             : root.motion-reversing ? 150ms
@@ -522,10 +525,22 @@ export component Deck inherits Window {
         grid-hero:root.grid-hero;grid-previous:root.grid-previous;grid-blend:root.grid-blend;
         displacement:root.displacement;dragging:root.dragging;
     }
-    private property <bool> task-grid: switcher-visible && !resume-from-home && motion-mode!=MotionPhase.hold-task;
+    private property <bool> task-grid: switcher-visible && !sliding && !resume-from-home && motion-mode!=MotionPhase.hold-task;
+    if switcher-visible && sliding : Rectangle {
+        width:root.width;height:root.height;clip:true;background:Palette.bg;
+        property <length> stride:root.direction*(root.width + 12*Palette.u);
+        TaskArt {
+            x:-root.slide-progress*parent.stride;
+            width:parent.width;height:parent.height;item:root.origin-card;decoration:0;
+        }
+        TaskArt {
+            x:(1-root.slide-progress)*parent.stride;
+            width:parent.width;height:parent.height;item:root.anchor-card;decoration:0;
+        }
+    }
     if task-grid : Switcher {
         y:0px;width:root.width;height:root.height;data:root.switcher-data;
-        closing:root.motion-busy && !root.nested-sidebar;direction:root.direction;footer-height:root.switcher-footer;
+        closing:root.motion-busy && !root.nested-sidebar;footer-height:root.switcher-footer;
         motion-mode:root.motion-mode;entry:root.enter-progress;travel:root.slide-progress;
         origin-card:root.origin-card;anchor-card:root.anchor-card;
         home-origin:root.task-origin;
@@ -993,7 +1008,7 @@ export component Deck inherits Window {
         x:0px;y:0px;width:parent.width;height:parent.height - root.foot;data:root.transfer;
     }
     if (!gallery || !viewer.hidden || modal) && (!picker || modal || dropdown) && !editing && show-focus && (!closing || role=="switcher" || role=="home")
-        && (role!="switcher" || (switcher-visible && !resume-from-home && motion-mode!=MotionPhase.shrink-home && motion-mode!=MotionPhase.hold-task))
+        && (role!="switcher" || (task-grid && motion-mode!=MotionPhase.shrink-home))
         && (dropdown || !modal || !dialog-buttons || editing) && (foot>0px || (sidebar-view && modal)) : Footer {
         visible:root.home-chrome>0;
         y:parent.height - self.height;height:max(root.foot,53*Palette.u);actions:root.hints;
@@ -1012,6 +1027,7 @@ export component Deck inherits Window {
         && ((root.motion-mode==MotionPhase.expand-from-home && root.motion-busy) || root.motion-mode==MotionPhase.launch-waiting) : HomeTaskArt {
         screen-width:root.width;screen-height:root.height;origin:root.task-origin;
         shape:1-root.slide-progress;item:root.anchor-card;
+        waiting:root.motion-mode==MotionPhase.launch-waiting;
         if root.motion-mode==MotionPhase.launch-waiting : Label {
             x:0px;y:parent.height - self.height;width:parent.width;height:min(32*Palette.u,parent.height);
             horizontal-alignment:center;color:#fff;text:"正在启动…";

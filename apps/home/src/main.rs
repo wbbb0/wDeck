@@ -568,6 +568,17 @@ impl Home {
         true
     }
 
+    fn reversing_library(&self, c: &Context) -> bool {
+        if self.tab != 1 || !self.lib.top {
+            return false;
+        }
+        let view = c.w.get_painted_library();
+        view.valid
+            && !view.favorites
+            && view.progress > 0.
+            && view.input_context == c.w.get_dialog_context()
+    }
+
     fn nav(&mut self, c: &mut Context, n: Nav) {
         match n {
             Nav::Lb => self.go(self.tab.saturating_sub(1)),
@@ -604,14 +615,7 @@ impl Home {
             Nav::Y => self.options(c),
             Nav::Search => self.search(c),
             Nav::Down | Nav::Rt if self.tab == 1 && self.lib.top => {
-                let view = c.w.get_painted_library();
-                self.lib.navigate(
-                    n,
-                    view.valid
-                        && !view.favorites
-                        && view.progress > 0.
-                        && view.input_context == c.w.get_dialog_context(),
-                );
+                self.lib.navigate(n, self.reversing_library(c));
             }
             _ => self.current().nav(n),
         }
@@ -939,7 +943,8 @@ impl wdeck_ui::Application for Home {
             }
             Action::Wheel(x, y) => {
                 if matches!(self.tab, 1 | 2) {
-                    self.current().wheel(x, y);
+                    let reversing = self.reversing_library(c);
+                    self.current().wheel(x, y, reversing);
                 } else if self.tab == 0 {
                     self.app_grid.scroll_by(-y);
                 } else if y != 0. {

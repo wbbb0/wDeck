@@ -136,7 +136,9 @@ enum TaskDialog {
         revision: u64,
         request: u64,
     },
-    Stale,
+    Stale {
+        painted: i32,
+    },
 }
 
 fn pause_hint(card: &Card) -> Option<&'static str> {
@@ -484,15 +486,12 @@ impl wdeck_ui::Application for Switcher {
             self.sidebar.handle(c, event);
             return;
         }
-        if matches!(self.dialog, TaskDialog::Stale)
-            && matches!(
-                event,
-                Action::Nav(_) | Action::Click(_) | Action::Context(_) | Action::Wheel(..)
-            )
-        {
-            self.dialog = TaskDialog::None;
-            // A queued confirmation must not become a pause after the target changes.
-            if matches!(event, Action::Nav(Nav::Y)) {
+        if let TaskDialog::Stale { painted } = self.dialog {
+            // A queued confirm must not switch to or pause the replacement.
+            // End this guard when the uncovered grid has actually been drawn.
+            if c.w.get_painted_dialog_context() != painted {
+                self.dialog = TaskDialog::None;
+            } else if matches!(event, Action::Nav(Nav::A | Nav::Y)) {
                 return;
             }
         }
@@ -564,10 +563,15 @@ impl wdeck_ui::Application for Switcher {
                 self.cards = list;
                 if matches!(&self.dialog, TaskDialog::Confirm(dialog)
                     if !self.cards.iter().any(|card| dialog.matches(card)))
-                    || matches!(&self.dialog, TaskDialog::Windows {id, revision, ..}
+                {
+                    self.dialog = TaskDialog::Stale {
+                        painted: c.w.get_painted_dialog_context(),
+                    };
+                    c.clear();
+                } else if matches!(&self.dialog, TaskDialog::Windows {id, revision, ..}
                         if !self.cards.get(self.index).is_some_and(|c| c.id == *id && c.windows == Some(*revision)))
                 {
-                    self.dialog = TaskDialog::Stale;
+                    self.dialog = TaskDialog::None;
                     c.clear();
                 }
             }

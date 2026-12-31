@@ -181,6 +181,7 @@ export component Deck inherits Window {
     in property <bool> dialog-footer;
     in property <string> dialog-id;
     in property <int> dialog-context;
+    in property <int> painted-dialog-context;
     in property <bool> restart-dialog;
     out property <float> dialog-progress: modal ? 1 : 0;
     animate dialog-progress {

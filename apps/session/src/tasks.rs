@@ -317,6 +317,7 @@ impl Tasks {
     pub(super) fn direct_confirmation(&self, task: &str, parent: u32, w: &WindowInfo) -> bool {
         w.window != parent
             && w.transient_for == Some(parent)
+            && (w.modal || w.kind == WindowKind::Dialog)
             && application(w)
             && self.candidate(w) == Some(task)
     }

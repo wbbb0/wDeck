@@ -232,6 +232,9 @@ impl Actor {
                         .close_checked(window, pid, start_time, || request.check())
                         .is_ok();
                 request.complete(sent);
+                if !sent {
+                    self.report(Event::CloseRejected(request));
+                }
                 return;
             }
             Command::FollowMenus { generation }

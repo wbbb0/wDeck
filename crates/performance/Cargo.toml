@@ -11,8 +11,11 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+async-io = "2.7"
+futures-lite = "2.7"
 libc.workspace = true
 x11rb.workspace = true
+zbus = "5.19"
 
 [dev-dependencies]
 tempfile.workspace = true

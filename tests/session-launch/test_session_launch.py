@@ -888,7 +888,7 @@ wdeck_restore() { printf 'restore\n' >>"$WDECK_FIXTURE_LOG"; }
 ''')
         self.make_executable(self.release / "bin/wdeck-session", '''#!/usr/bin/bash
 set -euo pipefail
-[[ $# == 0 && "$WDECK_MANAGED:$WDECK_SESSION_ID:$WDECK_FPS_EXCLUSIVE:$WAYLAND_DISPLAY" == 1:c7:1:fixture-wayland ]]
+[[ $# == 0 && "$WDECK_PLATFORM:$WDECK_MANAGED:$WDECK_SESSION_ID:$WDECK_FPS_EXCLUSIVE:$WAYLAND_DISPLAY" == armada-aarch64:1:c7:1:fixture-wayland ]]
 for fd in /proc/$$/fd/*; do
     [[ $(readlink -- "$fd" 2>/dev/null || true) != "$XDG_RUNTIME_DIR/wdeck/session.lock" ]]
 done

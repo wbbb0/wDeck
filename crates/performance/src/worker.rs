@@ -1,5 +1,5 @@
 use crate::{
-    linux::{cpu, Backend, FrameAuthority, PowerAuthority, System},
+    linux::{cpu, Backend, FrameAuthority, System},
     *,
 };
 use serde::{Deserialize, Serialize};
@@ -16,18 +16,15 @@ use std::{
         mpsc, Arc,
     },
     thread,
+    time::Instant,
 };
 
-const SCHEMA: u32 = 1;
-static SERIAL: AtomicU64 = AtomicU64::new(0);
+mod profile;
+use profile::ProfileLease;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct ProfileLease {
-    authority: PowerAuthority,
-    original: Profile,
-    value: Profile,
-    prior: Option<Profile>,
-}
+const LEGACY_SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
+static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct FpsLease {
@@ -45,7 +42,7 @@ struct Journal {
 impl Default for Journal {
     fn default() -> Self {
         Self {
-            schema: SCHEMA,
+            schema: LEGACY_SCHEMA,
             power: None,
             frames: None,
         }
@@ -124,10 +121,32 @@ impl Store {
         if data.len() > 16 * 1024 {
             return Err("performance recovery record is too large".into());
         }
-        let journal: Journal = serde_json::from_slice(&data)
-            .map_err(|error| format!("invalid performance recovery record: {error}"))?;
-        if journal.schema != SCHEMA {
-            return Err("unsupported performance recovery record version".into());
+        let invalid = |error| format!("invalid performance recovery record: {error}");
+        let document: serde_json::Value = serde_json::from_slice(&data).map_err(invalid)?;
+        match document.get("schema").and_then(serde_json::Value::as_u64) {
+            Some(schema) if schema == u64::from(LEGACY_SCHEMA) => {}
+            Some(schema) if schema == u64::from(SCHEMA) => {
+                if document.get("power").is_some_and(|power| !power.is_null())
+                    && (document.pointer("/power/authority/endpoint").is_none()
+                        || document.pointer("/power/pending").is_none()
+                        || document.pointer("/power/restoring").is_none())
+                {
+                    return Err(
+                        "performance recovery record is missing profile authority or write status"
+                            .into(),
+                    );
+                }
+            }
+            _ => return Err("unsupported performance recovery record version".into()),
+        }
+        let journal: Journal = serde_json::from_value(document).map_err(invalid)?;
+        if journal.schema == LEGACY_SCHEMA
+            && journal
+                .power
+                .as_ref()
+                .is_some_and(|lease| !lease.is_legacy())
+        {
+            return Err("legacy performance recovery record has a newer profile authority".into());
         }
         Ok(journal)
     }
@@ -171,7 +190,8 @@ struct Controller<B> {
     backend: B,
     store: Store,
     journal: Journal,
-    clean_start: bool,
+    frames_clean_start: bool,
+    profiles: profile::Control,
     capabilities: Option<Capabilities>,
 }
 
@@ -181,13 +201,14 @@ impl<B: Backend> Controller<B> {
         Ok(Self {
             backend,
             store,
+            profiles: profile::Control::new(journal.power.is_some()),
             journal,
-            clean_start: false,
+            frames_clean_start: false,
             capabilities: None,
         })
     }
 
-    fn probe(&mut self) -> Capabilities {
+    fn probe_frames(&mut self) -> Capabilities {
         let mut capabilities = self.backend.capabilities();
         if self.journal.frames.is_none() && !self.backend.frames().is_ok_and(|(_, active)| !active)
         {
@@ -197,33 +218,36 @@ impl<B: Backend> Controller<B> {
         capabilities
     }
 
-    fn apply(&mut self, target: Option<GameTarget>, settings: Settings) -> Result<State, String> {
-        if !self.clean_start {
-            self.restore()?;
-            self.clean_start = true;
+    fn apply(
+        &mut self,
+        profile_generation: Option<u64>,
+        target: Option<GameTarget>,
+        settings: Settings,
+    ) -> Result<State, String> {
+        if !self.frames_clean_start {
+            self.restore_fps()?;
+            self.frames_clean_start = true;
         }
         if target.is_none() && settings.frame_limit.is_some() {
             return Err("frame limits require a verified foreground game".into());
         }
-        let capabilities = self.capabilities.clone().unwrap_or_else(|| self.probe());
-        if settings
-            .frame_limit
-            .is_some_and(|fps| !capabilities.frame_limits.contains(&fps))
-        {
-            return Err("requested frame limit is unsupported in this session".into());
+        if let Some(fps) = settings.frame_limit {
+            if !self
+                .capabilities
+                .clone()
+                .unwrap_or_else(|| self.probe_frames())
+                .frame_limits
+                .contains(&fps)
+            {
+                return Err("requested frame limit is unsupported in this session".into());
+            }
         }
         if let Some(target) = target.filter(|_| settings.frame_limit.is_some()) {
             self.backend.focus(target)?;
         }
-        let profile = if settings
-            .profile
-            .is_some_and(|profile| !capabilities.profiles.contains(&profile))
-        {
-            Err("requested performance profile is unavailable".into())
-        } else {
-            self.apply_profile(settings.profile)
-                .map_err(|message| recovery_error(message, self.restore_profile()))
-        };
+        let profile = profile_generation.map_or(Ok(()), |generation| {
+            self.apply_profile(generation, settings.profile)
+        });
         let frames = self
             .apply_fps(target, settings.frame_limit)
             .map_err(|message| recovery_error(message, self.restore_fps()));
@@ -231,44 +255,8 @@ impl<B: Backend> Controller<B> {
         Ok(State {
             requested_fps: self.journal.frames.as_ref().map(|lease| lease.value),
             limiter_active: self.backend.frames().ok().map(|(_, active)| active),
-            profile: self.backend.power().ok().map(|(_, profile)| profile),
+            profile: self.profiles.current(),
         })
-    }
-
-    fn apply_profile(&mut self, profile: Option<Profile>) -> Result<(), String> {
-        if let Some(value) = profile {
-            let (authority, current) = self.backend.power()?;
-            if let Some(prior) = &self.journal.power {
-                if prior.authority != authority || prior.value != current {
-                    return Err("profile was changed outside wDeck".into());
-                }
-            }
-            if current != value {
-                let original = self
-                    .journal
-                    .power
-                    .as_ref()
-                    .map_or(current, |lease| lease.original);
-                let prior = self.journal.power.as_ref().map(|lease| lease.value);
-                self.journal.power = Some(ProfileLease {
-                    authority: authority.clone(),
-                    original,
-                    value,
-                    prior,
-                });
-                self.store.save(&self.journal)?;
-                self.backend.set_profile(&authority, value)?;
-                self.journal
-                    .power
-                    .as_mut()
-                    .expect("saved profile lease")
-                    .prior = None;
-                self.store.save(&self.journal)?;
-            }
-        } else {
-            self.restore_profile()?;
-        }
-        Ok(())
     }
 
     fn apply_fps(&mut self, target: Option<GameTarget>, fps: Option<u32>) -> Result<(), String> {
@@ -294,21 +282,6 @@ impl<B: Backend> Controller<B> {
             self.restore_fps()?;
         }
         Ok(())
-    }
-
-    fn restore_profile(&mut self) -> Result<(), String> {
-        let Some(lease) = &self.journal.power else {
-            return Ok(());
-        };
-        let (authority, actual) = self.backend.power()?;
-        if authority != lease.authority {
-            return Err("recorded power service owner no longer matches".into());
-        }
-        if actual != lease.original && (actual == lease.value || lease.prior == Some(actual)) {
-            self.backend.set_profile(&authority, lease.original)?;
-        }
-        self.journal.power = None;
-        self.store.save(&self.journal)
     }
 
     fn restore_fps(&mut self) -> Result<(), String> {
@@ -365,7 +338,32 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
             let sampling = Arc::new(AtomicBool::new(false));
             let mut cpu = None;
             let mut fan = None;
-            for command in command_rx {
+            loop {
+                if let Some(controller) = controller.as_mut() {
+                    if controller
+                        .profiles
+                        .due()
+                        .is_some_and(|due| due <= Instant::now())
+                    {
+                        controller.poll_profiles(&event_tx);
+                    }
+                }
+                let command = match controller
+                    .as_ref()
+                    .and_then(|controller| controller.profiles.due())
+                {
+                    Some(due) => match command_rx
+                        .recv_timeout(due.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(command) => command,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    },
+                    None => match command_rx.recv() {
+                        Ok(command) => command,
+                        Err(_) => break,
+                    },
+                };
                 let event = match command {
                     Command::Fan(request) => Event::Fan(fan::handle(
                         &mut fan,
@@ -376,7 +374,10 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
                     Command::Probe => {
                         let mut capabilities = controller
                             .as_mut()
-                            .map(Controller::probe)
+                            .map(|controller| {
+                                controller.profiles.start();
+                                controller.probe_frames()
+                            })
                             .unwrap_or_default();
                         if controller.is_some() && cpu.is_none() {
                             cpu = cpu::Lease::connect().ok();
@@ -394,6 +395,7 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
                     }
                     Command::Apply {
                         generation,
+                        profile_generation,
                         target,
                         settings,
                     } => {
@@ -406,7 +408,9 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
                         let result = controller
                             .as_mut()
                             .ok_or_else(|| UNSUPPORTED_CONTROLS.to_owned())
-                            .and_then(|controller| controller.apply(target, settings));
+                            .and_then(|controller| {
+                                controller.apply(profile_generation, target, settings)
+                            });
                         match result {
                             Ok(state) => Event::Applied { generation, state },
                             Err(message) => Event::Error {
@@ -464,7 +468,8 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
                     Command::Restore => {
                         let result = controller.as_mut().map_or(Ok(()), |controller| {
                             controller.restore()?;
-                            controller.clean_start = true;
+                            controller.frames_clean_start = true;
+                            controller.profiles.refresh();
                             Ok(())
                         });
                         match result {
@@ -478,6 +483,9 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
                     Command::Shutdown => break,
                 };
                 let _ = event_tx.send(event);
+                if let Some(controller) = controller.as_mut() {
+                    controller.profiles.send(&event_tx);
+                }
             }
             if let Some(controller) = controller.as_mut() {
                 if let Err(message) = controller.restore() {
@@ -503,6 +511,7 @@ pub(crate) fn recover(options: Options) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux::profile::{Endpoint, PowerAuthority, ReadError, Snapshot, WriteError};
 
     struct Fake {
         power: Profile,
@@ -510,6 +519,7 @@ mod tests {
         focus: u32,
         active_owner: String,
         fail_profile: Option<Profile>,
+        absent: bool,
         fail_fps: bool,
         writes: Vec<String>,
     }
@@ -522,6 +532,7 @@ mod tests {
                 focus: 123,
                 active_owner: ":1.30".into(),
                 fail_profile: None,
+                absent: false,
                 fail_fps: false,
                 writes: Vec::new(),
             }
@@ -532,29 +543,45 @@ mod tests {
         fn capabilities(&mut self) -> Capabilities {
             Capabilities {
                 frame_limits: vec![30, 40, 60],
-                profiles: Profile::ALL.to_vec(),
                 ..Default::default()
             }
         }
-        fn power(&mut self) -> Result<(PowerAuthority, Profile), String> {
-            Ok((
-                PowerAuthority {
+        fn profile_endpoint(&self) -> Endpoint {
+            Endpoint::SteamOs
+        }
+
+        fn power(&mut self, endpoint: Endpoint) -> Result<Snapshot, ReadError> {
+            if self.absent {
+                return Err(ReadError::Unavailable("fixture disconnects".into()));
+            }
+            Ok(Snapshot {
+                authority: PowerAuthority {
+                    endpoint,
                     bus: "fake-bus".into(),
                     owner: self.active_owner.clone(),
                 },
-                self.power,
-            ))
+                profiles: Profile::ALL.to_vec(),
+                current: self.power,
+            })
         }
+
         fn set_profile(
             &mut self,
             authority: &PowerAuthority,
+            expected: Profile,
             profile: Profile,
-        ) -> Result<(), String> {
+        ) -> Result<(), WriteError> {
             assert_eq!(authority.owner, self.active_owner);
+            assert_eq!(expected, self.power);
             self.power = profile;
             self.writes.push(profile.service_name().into());
             if self.fail_profile == Some(profile) {
-                Err("fixture loses profile confirmation after write".into())
+                Err(WriteError {
+                    message: "fixture loses profile confirmation after write".into(),
+                    sent: true,
+                    pending: false,
+                    external: false,
+                })
             } else {
                 Ok(())
             }
@@ -594,7 +621,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         backend.writes.clear();
         let store = Store::open(directory.path().join("journal.json")).unwrap();
-        let controller = Controller::new(backend, store).unwrap();
+        let mut controller = Controller::new(backend, store).unwrap();
+        controller.poll_profiles(&mpsc::channel().0);
         (directory, controller)
     }
 
@@ -609,7 +637,7 @@ mod tests {
     #[test]
     fn independent_recovery_after_process_owned_settings_and_concurrent_lock() {
         let (directory, mut controller) = setup(Fake::default());
-        let state = controller.apply(GAME, settings()).unwrap();
+        let state = controller.apply(Some(1), GAME, settings()).unwrap();
         assert_eq!(
             state,
             State {
@@ -635,12 +663,13 @@ mod tests {
     #[test]
     fn frame_restore_holds_the_profile_lease_across_base_changes() {
         let (_directory, mut controller) = setup(Fake::default());
-        controller.apply(GAME, settings()).unwrap();
+        controller.apply(Some(1), GAME, settings()).unwrap();
         controller.restore_fps().unwrap();
         assert!(controller.store.path.exists());
         assert_eq!(controller.backend.writes, ["Balanced", "40", "0"]);
         controller
             .apply(
+                Some(1),
                 None,
                 Settings {
                     profile: Some(Profile::Eco),
@@ -662,7 +691,7 @@ mod tests {
             fail_fps: true,
             ..Fake::default()
         });
-        assert!(controller.apply(GAME, settings()).is_err());
+        assert!(controller.apply(Some(1), GAME, settings()).is_err());
         assert_eq!(controller.backend.writes, ["Balanced", "40", "0"]);
         assert!(controller.store.path.exists());
         controller.restore().unwrap();
@@ -676,9 +705,10 @@ mod tests {
     #[test]
     fn profile_failure_preserves_an_existing_frame_limiter() {
         let (_directory, mut controller) = setup(Fake::default());
-        controller.apply(GAME, settings()).unwrap();
+        controller.apply(Some(1), GAME, settings()).unwrap();
         controller.backend.fail_profile = Some(Profile::Eco);
         let result = controller.apply(
+            Some(1),
             GAME,
             Settings {
                 profile: Some(Profile::Eco),
@@ -686,6 +716,7 @@ mod tests {
             },
         );
         assert!(result.unwrap_err().contains("profile confirmation"));
+        controller.restore_profile().unwrap();
         assert_eq!(
             controller.backend.writes,
             ["Balanced", "40", "Eco", "Performance"]
@@ -704,9 +735,10 @@ mod tests {
             fail_profile: Some(Profile::Balanced),
             ..Fake::default()
         });
-        let result = controller.apply(GAME, settings());
+        let result = controller.apply(Some(1), GAME, settings());
         assert!(result.unwrap_err().contains("profile confirmation"));
-        assert_eq!(controller.backend.writes, ["Balanced", "Performance", "40"]);
+        controller.restore_profile().unwrap();
+        assert_eq!(controller.backend.writes, ["Balanced", "40", "Performance"]);
         assert_eq!(controller.backend.power, Profile::Performance);
         assert_eq!(controller.backend.frames, 40);
     }
@@ -718,12 +750,13 @@ mod tests {
             fail_fps: true,
             ..Fake::default()
         });
-        let error = controller.apply(GAME, settings()).unwrap_err();
+        let error = controller.apply(Some(1), GAME, settings()).unwrap_err();
         assert!(error.contains("profile confirmation"));
         assert!(error.contains("fixture loses confirmation after write"));
+        controller.restore_profile().unwrap();
         assert_eq!(
             controller.backend.writes,
-            ["Balanced", "Performance", "40", "0"]
+            ["Balanced", "40", "0", "Performance"]
         );
         assert!(!controller.store.path.exists());
     }
@@ -731,7 +764,7 @@ mod tests {
     #[test]
     fn external_profile_change_is_preserved_and_service_replacement_is_fenced() {
         let (_directory, mut controller) = setup(Fake::default());
-        controller.apply(GAME, settings()).unwrap();
+        controller.apply(Some(1), GAME, settings()).unwrap();
         controller.backend.power = Profile::Eco;
         controller.backend.active_owner = ":1.99".into();
         assert!(controller.restore().is_err());
@@ -749,14 +782,148 @@ mod tests {
             focus: 999,
             ..Fake::default()
         });
-        assert!(controller.apply(GAME, settings()).is_err());
+        assert!(controller.apply(Some(1), GAME, settings()).is_err());
         assert!(controller.backend.writes.is_empty());
         let (_other, mut controller) = setup(Fake {
             frames: 60,
             ..Fake::default()
         });
-        assert!(controller.apply(GAME, settings()).is_err());
+        assert!(controller.apply(Some(1), GAME, settings()).is_err());
         assert!(controller.backend.writes.is_empty());
         assert_eq!(controller.backend.frames, 60);
+    }
+
+    #[test]
+    fn external_profile_change_invalidates_old_writes_and_disarms_reapply_even_across_an_outage() {
+        let (_directory, mut controller) = setup(Fake::default());
+        let (events, rx) = mpsc::channel();
+        controller
+            .apply(
+                Some(1),
+                None,
+                Settings {
+                    profile: Some(Profile::Performance),
+                    frame_limit: None,
+                },
+            )
+            .unwrap();
+        assert!(!controller.store.path.exists());
+        controller.backend.absent = true;
+        controller.poll_profiles(&events);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Event::Profiles {
+                generation: 2,
+                status: ProfileStatus::Unavailable,
+                ..
+            }
+        ));
+        controller.backend.power = Profile::Eco;
+        controller.backend.absent = false;
+        controller.poll_profiles(&events);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Event::Profiles {
+                generation: 3,
+                status: ProfileStatus::Ready {
+                    current: Profile::Eco,
+                    ..
+                },
+                reapply: false,
+            }
+        ));
+        assert!(controller.apply(Some(1), GAME, settings()).is_err());
+        assert_eq!(controller.backend.writes, ["40"]);
+
+        controller.apply(Some(3), GAME, settings()).unwrap();
+        assert_eq!(controller.backend.writes, ["40", "Balanced"]);
+        controller.restore().unwrap();
+        assert_eq!(controller.backend.power, Profile::Eco);
+    }
+
+    #[test]
+    fn stale_owner_cannot_apply_or_restore_and_frames_continue() {
+        let (_directory, mut controller) = setup(Fake::default());
+        let (events, rx) = mpsc::channel();
+        controller.apply(Some(1), GAME, settings()).unwrap();
+        controller.backend.active_owner = ":1.99".into();
+        controller.poll_profiles(&events);
+        let _ = rx.recv().unwrap();
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Event::Profiles {
+                generation: 2,
+                status: ProfileStatus::Unavailable,
+                reapply: false,
+            }
+        ));
+        assert!(controller.apply(Some(1), GAME, settings()).is_err());
+        assert!(controller.apply(None, None, Settings::default()).is_ok());
+        assert!(controller.restore().is_err());
+        assert_eq!(controller.backend.writes, ["Balanced", "40", "0"]);
+        assert!(controller.store.path.exists());
+    }
+
+    #[test]
+    fn replacing_the_owner_disarms_policy_even_without_an_old_write() {
+        let (_directory, mut controller) = setup(Fake::default());
+        assert!(!controller.store.path.exists());
+        let (tx, rx) = mpsc::channel();
+        controller.backend.active_owner = ":1.99".into();
+        controller.poll_profiles(&tx);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Event::Profiles {
+                generation: 2,
+                status: ProfileStatus::Ready {
+                    current: Profile::Performance,
+                    ..
+                },
+                reapply: false,
+            }
+        ));
+        assert!(controller
+            .apply(
+                Some(1),
+                None,
+                Settings {
+                    profile: Some(Profile::Balanced),
+                    frame_limit: None
+                }
+            )
+            .is_err());
+        assert!(controller.backend.writes.is_empty());
+        controller
+            .apply(
+                Some(2),
+                None,
+                Settings {
+                    profile: Some(Profile::Balanced),
+                    frame_limit: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(controller.backend.writes, ["Balanced"]);
+    }
+
+    #[test]
+    fn unresolved_profile_at_start_does_not_block_frame_policy() {
+        let (_directory, mut controller) = setup(Fake::default());
+        controller.apply(Some(1), GAME, settings()).unwrap();
+        let Controller {
+            mut backend, store, ..
+        } = controller;
+        backend.absent = true;
+        let mut replacement = Controller::new(backend, store).unwrap();
+        replacement.poll_profiles(&mpsc::channel().0);
+        let state = replacement.apply(None, GAME, settings()).unwrap();
+        assert_eq!(state.requested_fps, Some(40));
+        assert_eq!(state.profile, None);
+        assert!(replacement.restore().is_err());
+        assert_eq!(
+            replacement.backend.writes,
+            ["Balanced", "40", "0", "40", "0"]
+        );
+        assert!(replacement.store.path.exists());
     }
 }

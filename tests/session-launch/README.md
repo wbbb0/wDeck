@@ -8,7 +8,7 @@
 
 随机票据凭据只在用户私有运行目录和启动脚本自身的未导出变量中流转。一次性 unit override 使用凭据摘要，启动的客户端和游戏环境中不传递凭据或摘要。
 
-`supervise` 从同一发布执行核心并传入 `WDECK_MANAGED=1`、`WDECK_SESSION_ID`、`WDECK_FPS_EXCLUSIVE=1`、`WDECK_PERF_JOURNAL` 和 `WDECK_HEARTBEAT`。有 `platform/armada/controller.sh` 时调用其 `wdeck_prepare` 和 `wdeck_restore`，包括部分准备失败后的清理。独立 `flock` 父进程持有监督锁，子进程继承不到该文件描述符。
+`supervise` 从同一发布执行核心并传入 `WDECK_MANAGED=1`、`WDECK_SESSION_ID`、`WDECK_PLATFORM=armada-aarch64`、`WDECK_FPS_EXCLUSIVE=1`、`WDECK_PERF_JOURNAL` 和 `WDECK_HEARTBEAT`。有 `platform/armada/controller.sh` 时调用其 `wdeck_prepare` 和 `wdeck_restore`，包括部分准备失败后的清理。独立 `flock` 父进程持有监督锁，子进程继承不到该文件描述符。
 
 核心将 `PID COUNTER` 以一行文字原子写进 `$XDG_RUNTIME_DIR/wdeck/heartbeat`。第一次有效记录表示 READY，随后约每六秒增加计数。只接受本次核心的 PID，重复或倒退计数不延长租约。45 秒未收到首次有效记录或运行中 60 秒无新记录时，监督方结束自己创建的核心并执行清理。正常运行无总时限。核心结束后优先尝试同一合成器环境下的性能恢复，再释放本次设备保护。单次启动票据已经消耗，下一次正常登录使用原厂入口。
 

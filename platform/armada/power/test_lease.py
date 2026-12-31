@@ -357,7 +357,11 @@ core=/usr/bin/true perf_recover=/usr/bin/true transition=90
 finish_controller_watch() { :; }
 finish_child() { :; }
 recover_stock_power() { :; }
-timeout() { printf 'game recovery\n'; }
+timeout() {
+    [[ $# == 6 && "$1:$2:$3:$4:$5:$6" == "-k:2s:20s:$perf_recover:$WDECK_PERF_JOURNAL:--exclusive-fps" ]] || return 64
+    printf 'game recovery\n'
+    [[ $release_result != timeout ]] || /usr/bin/timeout 0.05s /usr/bin/sleep 5
+}
 owns_current_seat() {
     if [[ $release_result == signal ]]; then kill -TERM "$$"; fi
     return 0
@@ -371,11 +375,14 @@ release_power_profiles() {
 }
 cleanup_supervisor 0
 '''
-        for code, last in (("0", ["desktop"]), ("1", []), ("signal", [])):
+        for code, last in (("0", ["desktop"]), ("1", []), ("signal", []), ("timeout", [])):
             result = subprocess.run(["/usr/bin/bash", "-c", fixture, "test", str(script),
                                      str(self.root), code], check=True, capture_output=True,
                                     text=True, timeout=5)
             self.assertEqual(result.stdout.splitlines(), ["game recovery", "power restore"] + last)
+            if code == "timeout":
+                self.assertIn("performance recovery left a pending journal", result.stderr)
+                self.assertTrue(journal.is_file())
 
     def test_supervisor_distinguishes_sudo_denial_from_uncertain_start(self):
         sudo = self.root / "sudo"

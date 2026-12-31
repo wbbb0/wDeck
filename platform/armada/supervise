@@ -351,7 +351,7 @@ supervise_main() {
         /usr/bin/timeout -k 1 10 "$core" --check-login || { say 'Steam is busy'; return 1; }
     else
         [[ ! -e "$resolved_release/platform/armada/linux-entry.py" ]] || return 1
-        export WDECK_FPS_EXCLUSIVE=1 WDECK_PERF_JOURNAL="$run_state/performance.json"
+        export WDECK_PLATFORM=armada-aarch64 WDECK_FPS_EXCLUSIVE=1 WDECK_PERF_JOURNAL="$run_state/performance.json"
     fi
     export XDG_CURRENT_DESKTOP=wDeck XDG_SESSION_DESKTOP=wdeck DESKTOP_SESSION=wdeck
     unset WDECK_DEBUG_DARK_OWNER

@@ -833,7 +833,7 @@ impl Library {
         }
         self.remember_featured();
     }
-    pub fn wheel(&mut self, dx: f32, dy: f32) {
+    pub fn wheel(&mut self, dx: f32, dy: f32, reversing: bool) {
         self.cancel();
         self.hero = None;
         if self.top && dy > 0. && dy.abs() >= dx.abs() {
@@ -843,7 +843,7 @@ impl Library {
             self.nav(if dx > 0. { Nav::Left } else { Nav::Right });
         } else if dy.abs() > 0. {
             if self.top || (self.view.scroll == 0. && dy > 0.) {
-                self.nav(if dy < 0. { Nav::Down } else { Nav::Up });
+                self.navigate(if dy < 0. { Nav::Down } else { Nav::Up }, reversing);
             } else {
                 self.view.wheel(self.grid.len(), dy);
             }
@@ -1196,7 +1196,19 @@ mod tests {
         l.nav(Nav::Rt);
         assert_eq!(l.view.index, 17);
         l.nav(Nav::Lt);
-        l.wheel(0., -100.);
+        l.wheel(0., -100., false);
+        assert_eq!((l.view.index, l.view.scroll), (3, 0.));
+    }
+
+    #[test]
+    fn wheel_reverses_the_visible_return_without_replacing_the_grid() {
+        let mut l = back_from_depth();
+        let visible = (l.view.index, l.view.scroll, l.window());
+        l.wheel(0., -100., true);
+        assert!(!l.top);
+        assert_eq!((l.view.index, l.view.scroll, l.window()), visible);
+        l.nav(Nav::Lt);
+        l.wheel(0., -100., false);
         assert_eq!((l.view.index, l.view.scroll), (3, 0.));
     }
 
@@ -1610,7 +1622,7 @@ mod tests {
         l.games[0].hidden = true;
         l.reconcile(None);
         assert_eq!(l.hero_action(), None);
-        l.wheel(0., 1.);
+        l.wheel(0., 1., false);
         assert_eq!(l.hero_action(), None);
     }
 

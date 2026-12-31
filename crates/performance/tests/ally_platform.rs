@@ -61,6 +61,7 @@ fn verify_worker(journal: &Path) {
     assert_eq!(receive(), Event::CpuAcceleration(None));
     send(perf::Command::Apply {
         generation: 4,
+        profile_generation: None,
         target: Some(GameTarget { app_id: 12 }),
         settings: Settings {
             frame_limit: Some(40),

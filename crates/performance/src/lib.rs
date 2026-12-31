@@ -154,6 +154,17 @@ pub struct FrameSample {
     pub median_micros: u64,
 }
 
+/// Availability of the fixed system profile endpoint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProfileStatus {
+    Unsupported,
+    Unavailable,
+    Ready {
+        profiles: Vec<Profile>,
+        current: Profile,
+    },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
     #[cfg(target_os = "linux")]
@@ -162,6 +173,8 @@ pub enum Command {
     CpuAcceleration(CpuAcceleration),
     Apply {
         generation: u64,
+        /// A current profile capability generation. None leaves profiles untouched.
+        profile_generation: Option<u64>,
         target: Option<GameTarget>,
         settings: Settings,
     },
@@ -182,6 +195,12 @@ pub enum Event {
     #[cfg(target_os = "linux")]
     FanClosed(u64),
     Capabilities(Capabilities),
+    Profiles {
+        generation: u64,
+        status: ProfileStatus,
+        /// Whether Session should reapply its effective policy for this generation.
+        reapply: bool,
+    },
     CpuAcceleration(Option<CpuAcceleration>),
     Applied {
         generation: u64,

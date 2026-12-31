@@ -1,11 +1,12 @@
 pub(super) mod counters;
 pub(super) mod cpu;
 pub(super) mod observe;
+pub(crate) mod profile;
 mod wayland;
 
 use crate::{Capabilities, FrameSample, GameTarget, Options, Profile};
+use profile::{Client, Endpoint, PowerAuthority, ReadError, Snapshot, WriteError};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     fs,
     os::{
@@ -15,7 +16,6 @@ use std::{
             net::UnixStream,
         },
     },
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -24,17 +24,7 @@ use x11rb::{
     protocol::xproto::{AtomEnum, ConnectionExt as _},
 };
 
-const DBUS: &str = "org.freedesktop.DBus";
-const MANAGER: &str = "com.steampowered.SteamOSManager1";
-const MANAGER_PATH: &str = "/com/steampowered/SteamOSManager1";
-const PROFILE_INTERFACE: &str = "com.steampowered.SteamOSManager1.PerformanceProfile1";
 const LIMITS: &[u32] = &[30, 40, 60];
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct PowerAuthority {
-    pub bus: String,
-    pub owner: String,
-}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct FrameAuthority {
@@ -48,8 +38,14 @@ pub(crate) struct FrameAuthority {
 
 pub(crate) trait Backend {
     fn capabilities(&mut self) -> Capabilities;
-    fn power(&mut self) -> Result<(PowerAuthority, Profile), String>;
-    fn set_profile(&mut self, authority: &PowerAuthority, profile: Profile) -> Result<(), String>;
+    fn profile_endpoint(&self) -> Endpoint;
+    fn power(&mut self, endpoint: Endpoint) -> Result<Snapshot, ReadError>;
+    fn set_profile(
+        &mut self,
+        authority: &PowerAuthority,
+        expected: Profile,
+        profile: Profile,
+    ) -> Result<(), WriteError>;
     fn frames(&mut self) -> Result<(FrameAuthority, bool), String>;
     fn focus(&mut self, target: GameTarget) -> Result<(), String>;
     fn set_fps(&mut self, authority: &FrameAuthority, value: u32) -> Result<(), String>;
@@ -60,11 +56,17 @@ pub(crate) trait Backend {
 
 pub(crate) struct System {
     options: Options,
+    profile_endpoint: Endpoint,
+    profiles: Client,
 }
 
 impl System {
     pub fn new(options: Options) -> Self {
-        Self { options }
+        Self {
+            options,
+            profile_endpoint: Endpoint::selected(),
+            profiles: Client::default(),
+        }
     }
 
     fn authority(&self) -> Result<FrameAuthority, String> {
@@ -92,30 +94,6 @@ impl System {
             pid,
             start_time,
         })
-    }
-
-    fn profiles(&self) -> Result<Vec<Profile>, String> {
-        let reply = bus(&[
-            "get-property",
-            MANAGER,
-            MANAGER_PATH,
-            PROFILE_INTERFACE,
-            "AvailablePerformanceProfiles",
-        ])?;
-        let mut data = reply
-            .as_array()
-            .ok_or("unexpected AvailablePerformanceProfiles D-Bus signature")?;
-        if data.len() == 1 && data[0].is_array() {
-            data = data[0].as_array().expect("array shape was checked");
-        }
-        Ok(Profile::ALL
-            .iter()
-            .copied()
-            .filter(|profile| {
-                data.iter()
-                    .any(|value| value.as_str() == Some(profile.service_name()))
-            })
-            .collect())
     }
 
     fn x_property(&self, name: &[u8]) -> Result<u32, String> {
@@ -155,11 +133,6 @@ impl System {
 
 impl Backend for System {
     fn capabilities(&mut self) -> Capabilities {
-        let profiles = if self.power().is_ok() {
-            self.profiles().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         let frame_limits = if self.frames().is_ok()
             && self
                 .options
@@ -173,58 +146,25 @@ impl Backend for System {
         };
         Capabilities {
             frame_limits,
-            profiles,
             ..Default::default()
         }
     }
 
-    fn power(&mut self) -> Result<(PowerAuthority, Profile), String> {
-        let bus_id = string(bus(&[
-            "call",
-            DBUS,
-            "/org/freedesktop/DBus",
-            DBUS,
-            "GetId",
-        ])?)?;
-        let owner = string(bus(&[
-            "call",
-            DBUS,
-            "/org/freedesktop/DBus",
-            DBUS,
-            "GetNameOwner",
-            "s",
-            MANAGER,
-        ])?)?;
-        let profile = string(bus(&[
-            "get-property",
-            &owner,
-            MANAGER_PATH,
-            PROFILE_INTERFACE,
-            "PerformanceProfile",
-        ])?)?;
-        let profile =
-            Profile::from_service(&profile).ok_or("system performance profile is unknown")?;
-        Ok((PowerAuthority { bus: bus_id, owner }, profile))
+    fn profile_endpoint(&self) -> Endpoint {
+        self.profile_endpoint
     }
 
-    fn set_profile(&mut self, authority: &PowerAuthority, profile: Profile) -> Result<(), String> {
-        if self.power()?.0 != *authority {
-            return Err("performance profile authority changed".into());
-        }
-        run_bus(&[
-            "set-property",
-            &authority.owner,
-            MANAGER_PATH,
-            PROFILE_INTERFACE,
-            "PerformanceProfile",
-            "s",
-            profile.service_name(),
-        ])?;
-        let (current_authority, actual) = self.power()?;
-        if current_authority != *authority || actual != profile {
-            return Err("system performance profile readback differs".into());
-        }
-        Ok(())
+    fn power(&mut self, endpoint: Endpoint) -> Result<Snapshot, ReadError> {
+        self.profiles.snapshot(endpoint)
+    }
+
+    fn set_profile(
+        &mut self,
+        authority: &PowerAuthority,
+        expected: Profile,
+        profile: Profile,
+    ) -> Result<(), WriteError> {
+        self.profiles.set(authority, expected, profile)
     }
 
     fn frames(&mut self) -> Result<(FrameAuthority, bool), String> {
@@ -359,41 +299,4 @@ fn start_ticks(stat: &str) -> Option<u64> {
         .nth(19)?
         .parse()
         .ok()
-}
-
-fn run_bus(args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = Command::new("busctl")
-        .args(["--user", "--timeout=2s", "--json=short"])
-        .args(args)
-        .output()
-        .map_err(|error| format!("run SteamOS session power service client: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "SteamOS session power service: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(output.stdout)
-}
-
-fn bus(args: &[&str]) -> Result<Value, String> {
-    let output = run_bus(args)?;
-    let value: Value = serde_json::from_slice(&output)
-        .map_err(|error| format!("parse session D-Bus reply: {error}"))?;
-    value
-        .get("data")
-        .cloned()
-        .ok_or("session D-Bus reply has no data".into())
-}
-
-fn string(mut value: Value) -> Result<String, String> {
-    if let Some(array) = value.as_array_mut() {
-        if array.len() == 1 {
-            value = array.pop().expect("array length was checked");
-        }
-    }
-    value
-        .as_str()
-        .map(str::to_owned)
-        .ok_or("session D-Bus reply is not a string".into())
 }

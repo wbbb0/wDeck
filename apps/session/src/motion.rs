@@ -33,6 +33,7 @@ struct Exit {
 enum ExitStep {
     Depart,
     ReturnWindow,
+    RetractSlide,
     Prepared(Move),
     ReplaceBase { source: String },
 }
@@ -147,6 +148,7 @@ impl Motion {
                         .as_ref()
                         .is_some_and(|v| v.kind == MotionKind::ExpandFromHome),
                     ExitStep::ReplaceBase { source } => source == "home",
+                    ExitStep::RetractSlide => false,
                 }
         })
     }
@@ -430,9 +432,28 @@ impl Core {
 
     pub(super) fn reverse_exit(&mut self, role: Role) -> Result<bool> {
         let generation = self.focus.epoch;
+        // The second Back belongs to the same return. Do not consume its
+        // paint token or restart the deadline while the images are moving.
+        if self.monitor.motion.exit.as_ref().is_some_and(|e| {
+            e.generation == generation && e.role == role && matches!(e.step, ExitStep::RetractSlide)
+        }) {
+            return Ok(true);
+        }
         let Some(exit) = self.monitor.motion.finish(generation, Some(role)) else {
             return Ok(false);
         };
+        if let Some(slide) = exit.visual.as_ref().filter(|v| v.kind == MotionKind::Slide) {
+            self.start_motion(Exit {
+                generation,
+                role,
+                destination: slide.source.clone(),
+                direction: exit.direction,
+                visual: Some(visual(MotionKind::HoldTask, &slide.source, None)),
+                launch_target: None,
+                step: ExitStep::RetractSlide,
+            });
+            return Ok(true);
+        }
         // The grid is never shown during a direct resume. Retract the
         // pinned frame to Home and wait for that paint before removing the layer.
         if role == Role::Switcher
@@ -447,12 +468,10 @@ impl Core {
         let source = match &exit.step {
             ExitStep::Prepared(motion) => Some(motion.visual.source.as_str()),
             ExitStep::ReplaceBase { source } => Some(source.as_str()),
+            ExitStep::RetractSlide => None,
             ExitStep::Depart | ExitStep::ReturnWindow => exit.visual.as_ref().and_then(|v| {
                 (v.source != "home"
-                    && matches!(
-                        v.kind,
-                        MotionKind::ShrinkHome | MotionKind::RevealHome | MotionKind::Slide
-                    ))
+                    && matches!(v.kind, MotionKind::ShrinkHome | MotionKind::RevealHome))
                 .then_some(v.source.as_str())
             }),
         };
@@ -726,6 +745,20 @@ impl Core {
                     return self.change_switcher_base(&exit.destination, AfterBase::Depart);
                 }
                 ExitStep::ReturnWindow => return self.finish_window_return(),
+                ExitStep::RetractSlide => {
+                    if let Some(target) = self.switcher_return() {
+                        return match target {
+                            Some(base) if base.task == exit.destination => self.reveal_window(base),
+                            _ => self.go("home"),
+                        };
+                    }
+                    if self.owner_task().as_deref() != Some(&exit.destination)
+                        || !self.switchable_task(&exit.destination)
+                    {
+                        return self.go("home");
+                    }
+                    return self.complete_departure(&exit.destination);
+                }
                 ExitStep::Depart => {}
             }
             if let Some(target) = &exit.launch_target {
@@ -1202,6 +1235,45 @@ mod tests {
         assert!(motion.timer.is_none());
         assert!(!motion.accepts(3, Role::Home, token));
         assert!(motion.finish(3, Some(Role::Home)).is_none());
+    }
+
+    #[test]
+    #[ignore = "needs isolated X11"]
+    fn frame_actor_slide_waits_for_the_return_paint_and_consumes_back_once() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+        pages::present_actor(&mut core, Role::Home)?;
+        core.focus.request(switcher_scene("source", 20, 60));
+        core.focus.commands();
+        core.focus.phase = focus::Phase::Verify;
+        core.focus.commit(core.focus.compositor).unwrap();
+        let generation = core.focus.epoch;
+        let host = Role::Switcher;
+        for direction in [-1, 1] {
+            let token = core.monitor.motion.start(Exit {
+                generation,
+                role: host,
+                destination: "destination".into(),
+                direction,
+                visual: Some(visual(MotionKind::Slide, "source", Some("destination"))),
+                launch_target: None,
+                step: ExitStep::Depart,
+            });
+            assert!(core.reverse_exit(host)?);
+            let returning = core.monitor.motion.serial;
+            assert_ne!(token, returning);
+            assert!(!core.monitor.motion.accepts(generation, host, token));
+            assert!(core.reverse_exit(host)?);
+            assert!(core.monitor.motion.accepts(generation, host, returning));
+            let exit = core.monitor.motion.finish(generation, Some(host)).unwrap();
+            assert_eq!(exit.destination, "source");
+            assert!(matches!(exit.visual.unwrap().kind, MotionKind::HoldTask));
+            assert!(core.monitor.motion.finish(generation, Some(host)).is_none());
+        }
+        Ok(())
     }
 
     #[test]

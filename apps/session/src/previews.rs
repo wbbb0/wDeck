@@ -618,6 +618,7 @@ mod tests {
         let mut card = Card {
             id: base.task.clone(),
             preview: Some(WindowPreview {
+                life: 0,
                 builtin: Some(PublicFrame {
                     client: 1,
                     generation: 2,

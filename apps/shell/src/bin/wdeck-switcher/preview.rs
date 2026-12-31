@@ -56,6 +56,7 @@ impl Source {
             return false;
         };
         card.id == self.id
+            && current.life == self.window.life
             && current.window == self.window.window
             && current.pid == self.window.pid
             && current.start_time == self.window.start_time
@@ -373,6 +374,7 @@ mod tests {
         Card {
             id: id.into(),
             preview: Some(WindowPreview {
+                life: 0,
                 builtin: (id == "files").then_some(wdeck_protocol::PublicFrame {
                     client: 4,
                     generation: 5,
@@ -562,7 +564,8 @@ mod tests {
 
     #[test]
     fn policy_window_and_process_changes_revoke_frames_and_pending_jobs() {
-        let alter: [fn(&mut WindowPreview); 4] = [
+        let alter: [fn(&mut WindowPreview); 5] = [
+            |source| source.life += 1,
             |source| source.blurred = true,
             |source| source.window += 1,
             |source| source.pid += 1,

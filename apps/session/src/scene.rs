@@ -920,6 +920,9 @@ impl Core {
         let Some(base) = self.focus.base().cloned() else {
             return Ok(());
         };
+        if role == Role::Switcher && self.focus.confirmed {
+            self.pin_switcher_origin(&base);
+        }
         if let Some(window) = self.window_for(role) {
             self.request_focus(Scene {
                 base,
@@ -976,6 +979,7 @@ impl Core {
             return self.go("home");
         };
         let role = Role::Switcher;
+        self.focus_guard.windows.clear_switcher();
         if let Some(window) = self.window_for(role) {
             self.request_focus(Scene {
                 base,
@@ -1062,6 +1066,7 @@ impl Core {
         self.waiting = None;
         self.ui.resources.focus(&scene);
         let generation = self.focus.request(scene);
+        self.guard_window_handoff(generation);
         self.suspend_fan();
         self.patch_focus_changed()?;
         self.pause_target();
@@ -1204,6 +1209,9 @@ impl Core {
         self.map()
     }
     pub(super) fn map(&mut self) -> Result<()> {
+        if !self.window_handoff_valid(&self.tasks.windows) {
+            return self.home_under_switcher();
+        }
         if self.wait_for_thaw()? {
             return Ok(());
         }
@@ -1285,7 +1293,11 @@ impl Core {
                 }
                 self.run.observe_windows(procs);
                 self.ready_window()?;
-                self.route_windows(changes, activation, lost)?;
+                if self.window_handoff_valid(&self.tasks.windows) {
+                    self.route_windows(changes, activation, lost)?;
+                } else {
+                    self.home_under_switcher()?;
+                }
                 self.find_launch()?;
                 if self
                     .focus_guard
@@ -1396,6 +1408,9 @@ impl Core {
                 let Some(scene) = self.focus.target.as_ref() else {
                     return Ok(());
                 };
+                if !self.window_handoff_valid(&windows) {
+                    return self.home_under_switcher();
+                }
                 if self.monitor.route.epoch() == Some(self.focus.epoch)
                     && !same_output_owner(&self.tasks, scene.base.window, &windows)
                 {
@@ -1941,8 +1956,26 @@ impl Core {
             self.notice_shelf_closed();
         }
         let generation = self.focus.epoch;
-        if s.base.role.is_none() {
+        if s.switcher().is_none() {
+            self.focus_guard.windows.clear_switcher();
+        }
+        if s.layer.is_none() && owner.role.is_none() {
+            // A newly confirmed dialog can replace a previewable document
+            // without another window event. Retire that image even in standby.
+            let changed = self.ui.alive(Role::Switcher)
+                && self
+                    .tasks
+                    .owned_window(&s.base.task)
+                    .is_some_and(|w| w.window != s.base.window);
             self.tasks.select(&s.base.task, s.base.window);
+            if changed {
+                self.ui.emit(
+                    Role::Switcher,
+                    Event::ForgetPreview {
+                        id: s.base.task.clone(),
+                    },
+                );
+            }
         }
         self.schedule_preview(&s);
         if self.launch_focused(&s.base.task) {

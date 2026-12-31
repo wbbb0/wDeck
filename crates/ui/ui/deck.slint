@@ -483,6 +483,10 @@ export component Deck inherits Window {
                     return accept;
                 }
             }
+            if root.task-grid && !root.nested-sidebar && !root.modal && e.text==Key.Tab {
+                if !e.repeat {root.action("Select");}
+                return accept;
+            }
             if e.text==Key.Return {root.action("A");return accept;}
             if e.text==" " {root.action("X");return accept;}
             if e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10) {root.menu-key();return accept;}

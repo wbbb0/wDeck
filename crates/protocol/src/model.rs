@@ -499,6 +499,9 @@ pub struct PublicFrame {
 
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WindowPreview {
+    /// A remap by the same X11 client still retires the old pixels.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub life: u64,
     #[serde(default, alias = "files", skip_serializing_if = "Option::is_none")]
     pub builtin: Option<PublicFrame>,
     #[serde(default)]
@@ -526,6 +529,8 @@ pub enum TaskClose {
         run: String,
     },
     Window {
+        #[serde(default, skip_serializing_if = "is_zero")]
+        life: u64,
         window: u32,
         pid: u32,
         start_time: u64,
@@ -579,8 +584,13 @@ impl TaskClose {
             ])
     }
 }
+pub const TASK_WINDOW_PAGE: usize = 64;
+
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Card {
+    /// Only a task with multiple selectable windows offers a revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

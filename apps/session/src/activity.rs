@@ -107,6 +107,7 @@ impl History {
                 .into();
                 card.close = None;
                 card.pause_run = None;
+                card.windows = None;
             }
         }
     }

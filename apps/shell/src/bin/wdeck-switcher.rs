@@ -130,6 +130,12 @@ enum TaskDialog {
     #[default]
     None,
     Confirm(TaskConfirmation),
+    Windows {
+        offset: usize,
+        id: String,
+        revision: u64,
+        request: u64,
+    },
     Stale,
 }
 
@@ -169,10 +175,18 @@ fn task_line(card: &Card) -> Line {
     }
 }
 impl Switcher {
-    fn footer_hints(&self) -> [(Nav, &str); 5] {
+    fn footer_hints(&self) -> [(Nav, &str); 6] {
         let selected = self.cards.get(self.index);
         [
             (Nav::Lt, "主页"),
+            (
+                Nav::Select,
+                if selected.is_some_and(|card| card.windows.is_some()) {
+                    "选择窗口"
+                } else {
+                    ""
+                },
+            ),
             (
                 Nav::X,
                 selected
@@ -288,6 +302,39 @@ impl Switcher {
             });
         }
     }
+    fn request_windows(&mut self, c: &mut Context, offset: usize) {
+        if self.presented != Presentation::Tasks
+            || !matches!(self.dialog, TaskDialog::None)
+            || c.w.get_closing()
+            || self.transition.is_some()
+        {
+            return;
+        }
+        let Some(card) = self.cards.get(self.index) else {
+            return;
+        };
+        let Some(revision) = card.windows else { return };
+        let id = card.id.clone();
+        let request = c.next_surface_token();
+        self.dialog = TaskDialog::Windows {
+            id: id.clone(),
+            offset,
+            revision,
+            request,
+        };
+        c.show(
+            Page::new("task-windows", "选择窗口")
+                .style(Style::Dialog)
+                .fields([Field::new("loading", "正在读取…").off(true)]),
+        );
+        c.send(Command::TaskWindows {
+            id,
+            offset,
+            revision,
+            request,
+        });
+    }
+
     fn confirm_close(&mut self, c: &mut Context) {
         if matches!(self.dialog, TaskDialog::Confirm(_)) {
             return;
@@ -323,8 +370,10 @@ impl Switcher {
         !self
             .cards
             .iter()
-            .map(|card| (&card.id, &card.close))
-            .eq(cards.iter().map(|card| (&card.id, &card.close)))
+            .map(|card| (&card.id, &card.close, card.windows))
+            .eq(cards
+                .iter()
+                .map(|card| (&card.id, &card.close, card.windows)))
     }
 }
 impl wdeck_ui::Application for Switcher {
@@ -413,7 +462,10 @@ impl wdeck_ui::Application for Switcher {
                 if previous == Presentation::Hidden {
                     self.dragging = true;
                 }
-                if matches!(std::mem::take(&mut self.dialog), TaskDialog::Confirm(_)) {
+                if matches!(
+                    std::mem::take(&mut self.dialog),
+                    TaskDialog::Confirm(_) | TaskDialog::Windows { .. }
+                ) {
                     c.clear();
                 }
                 self.transition = None;
@@ -446,11 +498,53 @@ impl wdeck_ui::Application for Switcher {
         }
         match event {
             Action::Receive(Event::Transition { visual, .. }) => {
+                if matches!(self.dialog, TaskDialog::Windows { .. }) {
+                    self.dialog = TaskDialog::None;
+                    c.clear();
+                }
                 self.set_transition(visual);
             }
             Action::Receive(Event::TaskMemory(entries)) => {
                 self.sidebar_synced = false;
                 c.w.set_memory(self.memory.update(entries));
+            }
+            Action::Receive(Event::TaskWindows {
+                request,
+                revision,
+                more,
+                choices,
+            }) => {
+                let TaskDialog::Windows {
+                    request: token,
+                    revision: rev,
+                    offset,
+                    ..
+                } = self.dialog
+                else {
+                    return;
+                };
+                if token != request || rev != revision {
+                    return;
+                }
+                if choices.is_empty() {
+                    self.dialog = TaskDialog::None;
+                    c.clear();
+                } else {
+                    let mut page = Page::new("task-windows", "选择窗口")
+                        .style(Style::Dialog)
+                        .fields(
+                            choices
+                                .into_iter()
+                                .map(|(key, label)| Field::new(key.to_string(), label).action()),
+                        );
+                    if offset > 0 {
+                        page.push(Field::new("previous", "上一页").action());
+                    }
+                    if more {
+                        page.push(Field::new("next", "下一页").action());
+                    }
+                    c.show(page);
+                }
             }
             Action::Receive(Event::Tasks(list)) => {
                 self.sidebar_synced = false;
@@ -470,13 +564,18 @@ impl wdeck_ui::Application for Switcher {
                 self.cards = list;
                 if matches!(&self.dialog, TaskDialog::Confirm(dialog)
                     if !self.cards.iter().any(|card| dialog.matches(card)))
+                    || matches!(&self.dialog, TaskDialog::Windows {id, revision, ..}
+                        if !self.cards.get(self.index).is_some_and(|c| c.id == *id && c.windows == Some(*revision)))
                 {
                     self.dialog = TaskDialog::Stale;
                     c.clear();
                 }
             }
             Action::Receive(Event::Activation { active: false, .. }) => {
-                if matches!(std::mem::take(&mut self.dialog), TaskDialog::Confirm(_)) {
+                if matches!(
+                    std::mem::take(&mut self.dialog),
+                    TaskDialog::Confirm(_) | TaskDialog::Windows { .. }
+                ) {
                     c.clear();
                 }
                 self.memory = Default::default();
@@ -492,6 +591,7 @@ impl wdeck_ui::Application for Switcher {
                 c.clear();
             }
             Action::Nav(Nav::A) => self.choose(c),
+            Action::Nav(Nav::Select) => self.request_windows(c, 0),
             Action::Nav(Nav::B | Nav::Home) => c.send(Command::Back),
             Action::Nav(Nav::X) => self.confirm_close(c),
             Action::Nav(Nav::Y) => self.toggle_pause(c),
@@ -522,13 +622,28 @@ impl wdeck_ui::Application for Switcher {
                 }
             }
             Action::Dismiss => self.dialog = TaskDialog::None,
-            Action::Change(key, _) => {
-                if let TaskDialog::Confirm(dialog) = std::mem::take(&mut self.dialog) {
+            Action::Change(key, _) => match std::mem::take(&mut self.dialog) {
+                TaskDialog::Confirm(dialog) => {
                     if let Some(command) = dialog.submit(&self.cards, &key) {
                         c.send(command);
                     }
                 }
-            }
+                TaskDialog::Windows {
+                    id,
+                    offset,
+                    revision,
+                    ..
+                } => match key.as_str() {
+                    "previous" => self.request_windows(c, offset.saturating_sub(TASK_WINDOW_PAGE)),
+                    "next" => self.request_windows(c, offset.saturating_add(TASK_WINDOW_PAGE)),
+                    _ => {
+                        if let Ok(key) = key.parse() {
+                            c.send(Command::ChooseWindow { id, revision, key });
+                        }
+                    }
+                },
+                _ => {}
+            },
             Action::Custom(id) if id == "Exit" => c.send(Command::Back),
             _ => {}
         }

@@ -36,6 +36,7 @@ pub(super) fn pin_for_launch(
 
 pub(super) enum CloseRequest {
     Window {
+        life: u64,
         task: String,
         window: u32,
         pid: u32,
@@ -574,6 +575,7 @@ impl Core {
         let mut delivery = None;
         match request {
             CloseRequest::Window {
+                life,
                 task,
                 window,
                 pid,
@@ -581,6 +583,7 @@ impl Core {
             } => {
                 if !self.tasks.owned_window(&task).is_some_and(|w| {
                     w.window == window
+                        && self.tasks.life(w) == life
                         && w.pid == pid
                         && w.start_time == Some(start_time)
                         && w.supports_delete
@@ -723,6 +726,7 @@ impl Core {
             TaskClose::Import { action, .. } => return self.close_import(task, action),
             TaskClose::Internal { .. } => return self.close_internal(task),
             TaskClose::Window {
+                life,
                 window,
                 pid,
                 start_time,
@@ -734,6 +738,7 @@ impl Core {
                     }
                 } else {
                     CloseRequest::Window {
+                        life,
                         task: task.into(),
                         window,
                         pid,
@@ -1778,6 +1783,7 @@ impl Core {
                     self.tasks.local_runs.insert(task.clone(), run);
                 }
                 self.tasks.groups.insert(task.clone(), members);
+                self.tasks.prune_windows();
                 self.pause.members_changed(&task, &self.tasks);
                 self.find_launch()?;
                 self.cards();
@@ -1806,6 +1812,7 @@ impl Core {
                         group.clear();
                     }
                 }
+                self.tasks.prune_windows();
                 self.find_launch()?;
                 self.cards();
             }
@@ -1817,6 +1824,7 @@ impl Core {
                 if started {
                     self.emit_applications();
                 }
+                self.tasks.prune_windows();
                 self.mark_switch_desktops_restored()?;
                 self.cards();
             }
@@ -1847,6 +1855,7 @@ impl Core {
                     self.workers.queue(Work::Scan);
                     if self.pending_launch.contains_key(&id) && !self.dispatched.contains(&id) {
                         self.tasks.groups.entry(id).or_default().clear();
+                        self.tasks.prune_windows();
                         self.cards();
                         return Ok(());
                     }
@@ -1900,6 +1909,7 @@ impl Core {
                     self.forget_run(&key)?;
                 }
                 self.tasks.steam_games = fresh;
+                self.tasks.prune_windows();
                 self.steam_bindings(isolated);
                 self.pause.verify_windows(&self.tasks);
                 self.find_launch()?;
@@ -2323,10 +2333,10 @@ mod launch_tests {
         };
         tasks.windows.push(prompt.clone());
         assert_eq!(launch.pending_dialog(&tasks, true, true), None);
-        // The task action still ranks this old override-redirect modal first.
+        // Override-redirect dialogs are not selectable task windows.
         tasks.windows[1].override_redirect = true;
-        assert_eq!(tasks.target("steam", |_| false).unwrap().window, 20);
-        assert_eq!(launch.pending_dialog(&tasks, false, true), None);
+        assert_eq!(tasks.target("steam", |_| false).unwrap().window, 11);
+        assert_eq!(launch.pending_dialog(&tasks, false, true), Some(11));
         assert!(!launch.prompt_seen);
         assert_eq!(
             launch.pending_dialog(&tasks, true, true),

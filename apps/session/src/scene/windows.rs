@@ -10,6 +10,8 @@ mod tests;
 
 #[derive(Default)]
 pub(super) struct Visits {
+    origin: Option<WindowPin>,
+    handoff: Option<(u64, WindowPin)>,
     recent: VecDeque<(WindowIdentity, Target)>,
     // Another map can supersede an automatic handoff before its compositor
     // acknowledgement. Any explicit navigation advances the epoch.
@@ -19,7 +21,191 @@ pub(super) struct Visits {
     unresolved: Option<(u64, Instant, WindowIdentity)>,
 }
 
+impl Visits {
+    pub(super) fn clear_switcher(&mut self) {
+        self.origin = None;
+        self.handoff = None;
+    }
+}
+
+struct WindowPin {
+    target: Target,
+    identity: WindowIdentity,
+    life: u64,
+    incarnation: u64,
+}
+
 impl Core {
+    fn pin_window(&self, target: &Target) -> Option<WindowPin> {
+        let w = self
+            .tasks
+            .windows
+            .iter()
+            .find(|w| w.window == target.window && w.mapped)?;
+        Some(WindowPin {
+            target: target.clone(),
+            identity: w.into(),
+            life: self.tasks.life(w),
+            incarnation: self.tasks.incarnation(&target.task)?,
+        })
+    }
+
+    pub(super) fn pin_switcher_origin(&mut self, base: &Target) {
+        self.focus_guard.windows.origin =
+            if base.role.is_none() && !base.task.starts_with("window:") {
+                self.pin_window(base)
+            } else {
+                None
+            };
+    }
+
+    // Never follow a candidate in the global visit list into another task.
+    pub(crate) fn switcher_return(&self) -> Option<Option<Target>> {
+        let pin = self.focus_guard.windows.origin.as_ref()?;
+        if self.tasks.incarnation(&pin.target.task) != Some(pin.incarnation) {
+            return Some(None);
+        }
+        let preferred = self
+            .live_visit(pin.identity, &pin.target)
+            .filter(|t| {
+                t.task == pin.target.task && self.pin_window(t).is_some_and(|p| p.life == pin.life)
+            })
+            .map(|_| pin.identity);
+        let base = self
+            .tasks
+            .restored(&pin.target, &self.tasks.windows, preferred)
+            .filter(|t| self.can_switch_window(t));
+        Some(base)
+    }
+
+    fn can_switch_window(&self, base: &Target) -> bool {
+        !self.ending_task(&base.task)
+            && !self.activity.closing(&base.task)
+            && self.focus.closing != Some(base.window)
+            && self
+                .tasks
+                .windows
+                .iter()
+                .any(|w| w.window == base.window && !self.ui.owns(w))
+    }
+
+    pub(super) fn guard_window_handoff(&mut self, epoch: u64) {
+        let next = self
+            .focus
+            .target
+            .as_ref()
+            .filter(|s| s.owner().role.is_none() && !s.base.task.starts_with("window:"));
+        self.focus_guard.windows.handoff = next
+            .filter(|_| {
+                self.focus
+                    .current
+                    .as_ref()
+                    .and_then(Scene::switcher)
+                    .is_some()
+            })
+            .and_then(|s| self.pin_window(&s.base))
+            .map(|pin| (epoch, pin));
+    }
+
+    pub(super) fn window_handoff_valid(&self, inventory: &[WindowInfo]) -> bool {
+        let Some((_, pin)) = self
+            .focus_guard
+            .windows
+            .handoff
+            .as_ref()
+            .filter(|(epoch, _)| *epoch == self.focus.epoch)
+        else {
+            return true;
+        };
+        self.can_switch_window(&pin.target)
+            && inventory
+                .iter()
+                .any(|w| WindowIdentity::from(w) == pin.identity && self.tasks.life(w) == pin.life)
+            && self
+                .tasks
+                .restored(&pin.target, inventory, Some(pin.identity))
+                .as_ref()
+                == Some(&pin.target)
+    }
+
+    fn window_options(&self, id: &str, revision: u64) -> Vec<&WindowInfo> {
+        if self.tasks.revision(id) != Some(revision)
+            || self.ending_task(id)
+            || self.activity.closing(id)
+            || self.monitor.motion.closing(self.focus.epoch)
+            || !self.focus.valid(self.focus.epoch, Role::Switcher)
+        {
+            return vec![];
+        }
+        let windows = self.tasks.ordered(id, &self.tasks.windows, None);
+        if windows.len() < 2
+            || windows
+                .iter()
+                .any(|w| self.ui.owns(w) || self.focus.closing == Some(w.window))
+        {
+            return vec![];
+        }
+        windows
+    }
+
+    pub(crate) fn offer_windows(&self, id: &str, offset: usize, revision: u64, request: u64) {
+        let windows = self.window_options(id, revision);
+        // Public labels must not leak document titles or prompt contents.
+        let mut keys: Vec<_> = windows.iter().map(|w| self.tasks.life(w)).collect();
+        keys.sort_unstable();
+        let more = windows.len().saturating_sub(offset) > TASK_WINDOW_PAGE;
+        let choices = windows
+            .into_iter()
+            .skip(offset)
+            .take(TASK_WINDOW_PAGE)
+            .map(|w| {
+                let key = self.tasks.life(w);
+                let number = keys.partition_point(|k| *k < key) + 1;
+                let kind = if w.modal {
+                    "模态对话框"
+                } else if w.dialog() {
+                    "对话框"
+                } else {
+                    "窗口"
+                };
+                (key, format!("{kind} {number}"))
+            })
+            .collect();
+        self.ui.emit(
+            Role::Switcher,
+            Event::TaskWindows {
+                request,
+                revision,
+                more,
+                choices,
+            },
+        );
+    }
+
+    pub(crate) fn choose_window(&mut self, id: &str, revision: u64, key: u64) -> Result<()> {
+        let base = self
+            .window_options(id, revision)
+            .into_iter()
+            .find(|w| key != 0 && self.tasks.life(w) == key)
+            .and_then(|w| self.tasks.mapped_target(w, |w| self.ui.owns(w)))
+            .filter(|base| base.task == id);
+        let Some(base) = base else {
+            self.cards();
+            return Ok(());
+        };
+        // The task card may depict a different window. Do not expand its
+        // pixels or rewrite selection until the new input owner is verified.
+        self.reveal_window(base)
+    }
+
+    pub(crate) fn reveal_window(&mut self, base: Target) -> Result<()> {
+        let scene = self
+            .keyboard_return_scene(&base.task)
+            .filter(|s| s.base == base)
+            .unwrap_or(Scene { base, layer: None });
+        self.request_focus(scene)
+    }
+
     pub(super) fn remember_window(&mut self, target: &Target) {
         let Some(w) = self
             .tasks

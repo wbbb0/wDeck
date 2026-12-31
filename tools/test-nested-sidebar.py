@@ -247,6 +247,67 @@ def exercise(link, window, output):
     expect(link, {"Switch": {"id": cards[7]["id"]}}, 6)
 
 
+def exercise_windows(link, output):
+    def nav(*buttons):
+        for button in buttons:
+            send(link, {"Navigate": button})
+
+    def fence(token):
+        send(link, {"Ping": token})
+        expect(link, {"Pong": token})
+
+    def reply(request, revision):
+        choices = [[20, "窗口 2"], [10, "窗口 1"], [30, "对话框 3"]]
+        send(link, {"TaskWindows": dict(request=request, revision=revision,
+                                        more=False, choices=choices)})
+
+    def request():
+        message = read(link)["command"]["TaskWindows"]
+        assert message["id"] == multi["id"] and message["revision"] == 12, message
+        return message["request"]
+
+    multi, single = dict(card(0), windows=12), card(1)
+    send(link, {"Tasks": [multi, single]})
+    time.sleep(.4)
+    frame = ImageGrab.grab()
+    if output is not None:
+        frame.save(output / "window-hint.png")
+    unit = min(frame.width / 960, frame.height / 540)
+    xd("mousemove", round(158 * unit), frame.height - round(27 * unit), "click", 1)
+    reply(request(), 12)
+    time.sleep(.28)
+    xd("mousemove", frame.width // 2, frame.height // 2 + round(46 * unit), "click", 1)
+    expect(link, {"ChooseWindow": dict(id=multi["id"], revision=12, key=30)})
+    nav("right", "select")
+    fence(201)
+    nav("left", "select")
+    first = request()
+    nav("b")
+    reply(first, 12)
+    nav("a")
+    expect(link, {"Switch": dict(id=multi["id"])})
+    xd("key", "Tab")
+    second = request()
+    assert first != second
+    reply(second, 12)
+    send(link, {"Tasks": [single, multi]})
+    time.sleep(.26)
+    if output is not None:
+        ImageGrab.grab().save(output / "task-windows.png")
+    xd("key", "Down", "Return")
+    expect(link, {"ChooseWindow": dict(id=multi["id"], revision=12, key=10)})
+    nav("select")
+    reply(request(), 12)
+    nav("b", "a")
+    expect(link, {"Switch": dict(id=multi["id"])})
+    nav("select")
+    reply(request(), 12)
+    send(link, {"Tasks": [single, dict(multi, windows=13)]})
+    fence(202)
+    nav("a")
+    expect(link, {"Switch": dict(id=multi["id"])})
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("switcher", type=Path)
@@ -257,8 +318,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="wdeck-nested-sidebar-") as work:
         with client(options.switcher.resolve(), "switcher", Path(work)) as (link, window):
             link.settimeout(4)
+            exercise_windows(link, options.screenshots)
+        with client(options.switcher.resolve(), "switcher", Path(work)) as (link, window):
+            link.settimeout(4)
             exercise(link, window, options.screenshots)
-    print("Task close and pause, nested sidebar input, card selection, old text rejection, and same-window transitions passed")
+    print("Window selection, task close and pause, nested sidebar input, card selection, old text rejection, and same-window transitions passed")
 
 
 if __name__ == "__main__":

@@ -200,7 +200,9 @@ impl Core {
         }
         let nav = match action {
             Navigation::Select if role == Role::Files => Nav::Close,
-            Navigation::Select if matches!(role, Role::Import | Role::Home) => Nav::Select,
+            Navigation::Select if matches!(role, Role::Import | Role::Home | Role::Switcher) => {
+                Nav::Select
+            }
             Navigation::Select | Navigation::RightTrigger => return Ok(()),
             _ => navigation(action),
         };

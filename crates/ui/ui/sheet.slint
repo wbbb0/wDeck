@@ -10,6 +10,10 @@ import {CurveEditor,CurveBounds,CurveLayout} from "curve.slint";
 import {CapacitySummary, CapacityMap} from "capacity.slint";
 import {NoticeContent, NoticeBody} from "notice.slint";
 
+export component SheetNote inherits Label {
+    color:Palette.subtle;wrap:word-wrap;font-size:13*Palette.u;
+}
+
 // A document is measured and painted using the same wrapping rules. It is
 // outside the focus chain, so only genuine actions can be pressed.
 export component Document inherits Rectangle {
@@ -590,11 +594,11 @@ export component Sheet inherits Rectangle {
                         width:parent.width;height:(root.compact ? 43 : root.modal ? 59 : 48)*Palette.u;
                         font-size:(root.compact ? 18 : root.modal ? 19 : 22)*Palette.u;font-weight:750;text:root.data.title;
                     }
-                    if !root.reader && !root.data.capacity.visible && root.data.note!="" : Label {
+                    if !root.reader && !root.data.capacity.visible && root.data.note!="" : SheetNote {
                         x:root.data.preview.visible ? root.data.inset*Palette.u : 0px;
-                        width:parent.width - self.x;height:(root.modal ? 44 : 26)*Palette.u;
+                        width:parent.width - self.x;height:root.data.note-height*Palette.u;
                         y:root.data.head*Palette.u - self.height - 5*Palette.u;
-                        text:root.data.note; color:Palette.subtle; wrap:word-wrap; font-size:13*Palette.u;
+                        text:root.data.note;
                     }
                     if root.has-art : Rectangle {
                         x:0px;y:max(root.data.head*Palette.u,scroll.offset-y + 8*Palette.u);width:canvas.width*0.31;

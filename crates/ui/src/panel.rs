@@ -600,8 +600,10 @@ impl Panel {
         let before = self.flow.scroll;
         if !self.page.fields.is_empty() || self.page.style == Style::Reader {
             self.button = None;
-            self.index = self.flow.pan(self.index, dy, dragging);
+        } else if !self.flow.reading() {
+            return false;
         }
+        self.index = self.flow.pan(self.index, dy, dragging);
         self.flow.scroll != before
     }
     pub fn step(&mut self, nav: Nav) -> bool {
@@ -720,7 +722,13 @@ impl Panel {
         } else {
             Default::default()
         };
-        if p.style == Style::Reader || expanded {
+        if p.style == Style::Confirm && p.fields.is_empty() && !p.note.is_empty() {
+            w.set_note_padding(metrics.pad);
+            if w.get_measure_note().as_str() != p.note {
+                w.set_measure_note(p.note.as_str().into());
+            }
+            metrics.measure_confirmation(w.get_note_height().ceil());
+        } else if p.style == Style::Reader || expanded {
             w.set_measure_width(width - 2. * metrics.pad);
             if w.get_measure_body().as_str() != p.body {
                 w.set_measure_body(p.body.as_str().into());
@@ -971,6 +979,7 @@ impl Panel {
             gap: metrics.gap,
             pad: metrics.pad,
             head: metrics.head,
+            note_height: metrics.note_height,
             hide_title,
             binding: binding::is_picker(&p.id),
             mouse_left: self.flow.mouse.left,
@@ -1453,6 +1462,29 @@ mod tests {
         assert_eq!(panel.field().unwrap().key, "root-0");
         panel.replace(page);
         assert_eq!(panel.focused_button(), None);
+    }
+
+    #[test]
+    fn long_confirmation_scrolls_without_moving_the_cancel_button() {
+        let page = Page::new("confirm", "关闭？")
+            .note("游戏管理 · 星海")
+            .style(Style::Confirm)
+            .fields([Field::new("close", "关闭").confirm(Emphasis::Warning)]);
+        let mut panel = Panel::new(page);
+        let mut metrics = Metrics::new(&panel.page, 466., false, false);
+        let head = metrics.head;
+        metrics.measure_confirmation(22.);
+        assert_eq!(metrics.head, head);
+        metrics.measure_confirmation(820.);
+        panel.flow.build(&panel.page, metrics);
+        panel.flow.reveal(0, &mut panel.offset, 420.);
+        assert!(panel.step(Nav::Down));
+        assert!(panel.pan(100., true));
+        assert_eq!(panel.focused_button(), Some(Nav::B));
+        panel.flow.reveal(0, &mut panel.offset, 420.);
+        assert!(panel.flow.scroll > 100.);
+        assert!(panel.step(Nav::Lt));
+        assert_eq!(panel.flow.scroll, 0.);
     }
 
     #[test]

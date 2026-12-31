@@ -50,6 +50,25 @@ pub(super) struct Instances {
 }
 
 impl Instances {
+    fn cards<'a>(&'a self, games: &'a [db::Record]) -> impl Iterator<Item = Card> + 'a {
+        self.live.iter().map(move |(task, item)| {
+            let role = item.role.caption();
+            let name = item
+                .install
+                .and_then(|id| games.iter().find(|g| g.install.id == id))
+                .map(|game| game.install.name.trim())
+                .filter(|name| !name.is_empty());
+            Card {
+                id: task.clone(),
+                title: name.map_or_else(|| role.into(), |name| format!("{role} · {name}")),
+                close: Some(TaskClose::Internal {
+                    label: "关闭".into(),
+                }),
+                ..Default::default()
+            }
+        })
+    }
+
     fn existing(&self, role: Role, install: Option<Uuid>) -> Option<&str> {
         self.live.iter().find_map(|(task, item)| {
             (item.role == role && item.install == install).then_some(task.as_str())
@@ -477,22 +496,7 @@ impl Core {
     }
 
     pub(super) fn management_cards(&self) -> impl Iterator<Item = Card> + '_ {
-        self.management.live.iter().map(|(task, item)| {
-            let subtitle = item
-                .install
-                .and_then(|id| self.games.iter().find(|g| g.install.id == id))
-                .map(|g| g.install.name.clone())
-                .unwrap_or_default();
-            Card {
-                id: task.clone(),
-                title: item.role.caption().into(),
-                subtitle,
-                close: Some(TaskClose::Internal {
-                    label: "关闭".into(),
-                }),
-                ..Default::default()
-            }
-        })
+        self.management.cards(&self.games)
     }
 
     fn retire_management_task(&mut self, task: &str) -> Option<Role> {
@@ -555,6 +559,40 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn management_cards_use_the_current_public_name_without_changing_the_target() -> Result<()> {
+        let mut live = Instances::default();
+        let mut games = [tasks::tests::steam_record(), tasks::tests::steam_record()];
+        games[0].install.name = "星海 Chronicles · 第一章".into();
+        games[1].install.name = "星海 Chronicles · 第二章".into();
+        let mut keys = Vec::new();
+        for kind in [ManagementKind::Game, ManagementKind::Saves] {
+            for game in &games {
+                let task = live.resolve(kind, Some(game.install.id))?;
+                let card = live.cards(&games).find(|c| c.id == task).unwrap();
+                let role = Role::App(kind).caption();
+                assert_eq!(card.title, format!("{role} · {}", game.install.name));
+                assert!(card.subtitle.is_empty());
+                let close = card.close.as_ref().unwrap();
+                assert_eq!(close.confirmation(&card.title, true).note, card.title);
+                keys.push((task, role, card.close));
+            }
+        }
+        games[0].install.name = games[1].install.name.clone();
+        games.swap(0, 1);
+        for (task, role, close) in keys {
+            let card = live.cards(&games).find(|c| c.id == task).unwrap();
+            assert_eq!(card.title, format!("{role} · 星海 Chronicles · 第二章"));
+            assert_eq!(card.close, close);
+        }
+        games[0].install.name = "  ".into();
+        for card in live.cards(&games[..1]) {
+            assert_eq!(card.title, live.role(&card.id).unwrap().caption());
+            assert!(card.subtitle.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn task_ids_are_scoped_to_live_instances_and_cannot_be_reused() -> Result<()> {

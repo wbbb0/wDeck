@@ -13,7 +13,7 @@ export {GridViewport}
 import {AppGrid} from "appgrid.slint";
 import {OrderedList} from "ordered-list.slint";
 import {EditorTabs} from "editor-tabs.slint";
-import {Sheet,Document} from "sheet.slint";
+import {Sheet,Document,SheetNote} from "sheet.slint";
 import {ShareSurface} from "share.slint";
 import {SettingsFocus} from "settings-focus.slint";
 import {Curves, Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
@@ -224,6 +224,14 @@ export component Deck inherits Window {
     in property <string> measure-title;
     in property <string> measure-body;
     in property <float> measure-width;
+    in property <string> measure-note;
+    in property <float> note-padding;
+    out property <float> note-height:note-ruler.preferred-height/Palette.u;
+    // Explicit positioning keeps this hidden ruler out of the window's minimum size.
+    note-ruler:=SheetNote {
+        x:0px;y:0px;visible:false;width:max(1px,root.dialog-width - 2*root.note-padding*Palette.u);
+        text:root.measure-note;accessible-role:none;accessible-label:"";
+    }
     out property <float> document-height:ruler.height/Palette.u;
     out property <float> notice-body-height:notice-ruler.height/Palette.u;
     in property <bool> measure-picture;

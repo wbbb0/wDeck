@@ -142,10 +142,24 @@ fn pause_hint(card: &Card) -> Option<&'static str> {
     })
 }
 
+// Preserve the end of the installation name when a shared prefix fills
+// the card. The renderer decides whether the unabridged title already fits.
+fn task_title_tail(card: &Card) -> &str {
+    if !matches!(card.close, Some(TaskClose::Internal { .. })) {
+        return "";
+    }
+    let Some((_, name)) = card.title.split_once(" · ") else {
+        return "";
+    };
+    let start = name.char_indices().rev().nth(2).map_or(0, |(i, _)| i);
+    &name[start..]
+}
+
 fn task_line(card: &Card) -> Line {
     Line {
         id: card.id.as_str().into(),
         title: card.title.as_str().into(),
+        title_tail: task_title_tail(card).into(),
         note: card.subtitle.as_str().into(),
         details: card.close.is_some(),
         kind: if card.ending {
@@ -467,13 +481,19 @@ impl wdeck_ui::Application for Switcher {
                 if let Some(motion) = &mut self.transition {
                     motion.reconcile(&list);
                 }
-                self.cards = list;
-                if matches!(&self.dialog, TaskDialog::Confirm(dialog)
-                    if !self.cards.iter().any(|card| dialog.matches(card)))
-                {
-                    self.dialog = TaskDialog::Stale;
-                    c.clear();
+                if let TaskDialog::Confirm(dialog) = &self.dialog {
+                    if let Some(card) = list.iter().find(|card| dialog.matches(card)) {
+                        if matches!(dialog.action, TaskClose::Internal { .. })
+                            && c.panel().is_some_and(|panel| panel.page.note != card.title)
+                        {
+                            c.show(dialog.page(card));
+                        }
+                    } else {
+                        self.dialog = TaskDialog::Stale;
+                        c.clear();
+                    }
                 }
+                self.cards = list;
             }
             Action::Receive(Event::Activation { active: false, .. }) => {
                 if matches!(std::mem::take(&mut self.dialog), TaskDialog::Confirm(_)) {
@@ -659,6 +679,30 @@ mod tests {
         assert_eq!(pause_hint(&card), Some("恢复后台运行"));
         card.pause_run = None;
         assert_eq!(pause_hint(&card), None);
+    }
+
+    #[test]
+    fn task_title_keeps_the_public_name_and_never_promotes_a_draft_path() {
+        let mut card = Card {
+            id: "app:one".into(),
+            title: "存档管理 · 星海 Chronicle · 第二章".into(),
+            close: Some(TaskClose::Internal {
+                label: "关闭".into(),
+            }),
+            ..Default::default()
+        };
+        let line = task_line(&card);
+        assert_eq!(line.title.as_str(), card.title);
+        assert_eq!(line.title_tail.as_str(), "第二章");
+        card.title = "游戏管理 · 海".into();
+        assert_eq!(task_title_tail(&card), "海");
+        card.id = "import:draft".into();
+        card.close = None;
+        card.title = "导入 · 草稿".into();
+        card.subtitle = "/private/draft".into();
+        let line = task_line(&card);
+        assert_eq!(line.title.as_str(), card.title);
+        assert!(line.title_tail.is_empty());
     }
 
     #[test]

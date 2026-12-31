@@ -1,8 +1,6 @@
 //! Scope policy is separate from task registration, focus and input routing.
 //! Never infer ownership from a Steam app id, a window or a shared launcher.
-mod memory;
 use crate::focus::Scene;
-pub(super) use memory::{Reading, Sample};
 use std::{collections::HashMap, process::Command};
 use wdeck_launcher::{ResourceGroup, SessionGroups};
 use wdeck_protocol::Role;
@@ -14,7 +12,6 @@ pub struct Policy {
     serial: u64,
     selected: String,
     keyboard: Option<Role>,
-    memory: memory::Monitor,
 }
 
 fn owner(scene: &Scene) -> &str {
@@ -51,6 +48,11 @@ impl Policy {
         self.serial += 1;
         self.bindings.insert(id.to_owned(), (self.serial, group));
     }
+    pub(super) fn binding(&self, id: &str) -> Option<(u64, &ResourceGroup)> {
+        self.bindings
+            .get(id)
+            .map(|(serial, group)| (*serial, group))
+    }
     pub fn forget(&mut self, id: &str) -> Option<ResourceGroup> {
         let (_, group) = self.bindings.remove(id)?;
         if self.boosted(id) {
@@ -59,8 +61,6 @@ impl Policy {
         Some(group)
     }
     pub fn focus(&mut self, scene: &Scene) {
-        // A nested sidebar reuses the switcher process but changes the page.
-        self.memory = Default::default();
         self.select(owner(scene));
     }
     fn boosted(&self, id: &str) -> bool {

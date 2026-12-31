@@ -156,6 +156,11 @@ def exercise(link, window, output):
     send(link, {"Page": page})
     ping(3)
     covered = shot("nested-controls")
+    # A matching generation alone cannot refresh the covered grid.
+    send(link, {"TaskMemory": dict(generation=2, system=None, entries=[])})
+    ping(310)
+    left = (0, 0, 610, 670)
+    assert shot("covered-memory").crop(left).tobytes() == covered.crop(left).tobytes()
     xd("mouseup", 1)
     ping(31)
     xd("mousemove", 985, 24, "click", 1)
@@ -169,7 +174,6 @@ def exercise(link, window, output):
     navigate("right", "left", "down", "right")
     expect(link, {"Shelf": {"tab": "controls"}}, 2)
     ping(32)
-    left = (0, 0, 610, 670)
     assert covered.crop(left).tobytes() == original.crop(left).tobytes()
     assert covered.crop((800, 0, 1280, 670)).tobytes() != original.crop((800, 0, 1280, 670)).tobytes()
 
@@ -236,6 +240,21 @@ def exercise(link, window, output):
     assert xd("getwindowfocus").strip() == str(window)
     navigate("a")
     expect(link, {"Switch": {"id": cards[7]["id"]}}, 4)
+
+    # A new tasks generation on the same host must discard both values
+    # immediately, before a fresh sample or even a new list arrives.
+    send(link, {"TaskMemory": dict(generation=4, entries=[
+        dict(task=task["id"], anonymous=4194304, swapped=0, estimated=False)
+        for task in reordered], system=dict(anonymous=1<<30, other=1<<30,
+                                            compressed=None, available=3<<30))})
+    ping(92)
+    shown = shot("same-host-memory")
+    activation(5, False)
+    ping(93)
+    cleared = shot("same-host-cleared")
+    for box in (left, (750, 660, 1280, 720)):
+        assert shown.crop(box).tobytes() != returned.crop(box).tobytes()
+        assert cleared.crop(box).tobytes() == returned.crop(box).tobytes()
 
     # The reduced-motion sidebar still completes the handoff in the same window.
     send(link, {"Theme": {"light": True, "reduced": True, "accent": 4}})

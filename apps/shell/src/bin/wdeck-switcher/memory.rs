@@ -1,7 +1,7 @@
 //! Whole-machine pressure, separate from per-scope accounting. Only sampled
 //! while the switcher is active. The UI never enumerates processes or reads smaps.
 use std::collections::HashMap;
-use wdeck_protocol::{SystemMemory, TaskMemory};
+use wdeck_protocol::{Card, SystemMemory, TaskMemory};
 use wdeck_ui::MemoryBar;
 
 const MIB: u64 = 1 << 20;
@@ -9,11 +9,30 @@ const GIB: u64 = 1 << 30;
 
 #[derive(Default)]
 pub(super) struct Memory {
+    generation: Option<u64>,
     cards: HashMap<String, TaskMemory>,
 }
 
 impl Memory {
-    pub fn update(&mut self, entries: Vec<TaskMemory>, system: Option<SystemMemory>) -> MemoryBar {
+    pub fn stale(&self, generation: u64) -> bool {
+        self.generation.is_some_and(|old| old != generation)
+    }
+
+    pub fn reconcile(&mut self, previous: &[Card], current: &[Card]) {
+        self.cards.retain(|id, _| {
+            let old = previous.iter().find(|card| card.id == *id);
+            let new = current.iter().find(|card| card.id == *id);
+            matches!((old, new), (Some(a), Some(b)) if super::run_id(a) == super::run_id(b))
+        });
+    }
+
+    pub fn update(
+        &mut self,
+        generation: u64,
+        entries: Vec<TaskMemory>,
+        system: Option<SystemMemory>,
+    ) -> MemoryBar {
+        self.generation = Some(generation);
         self.cards = entries
             .into_iter()
             .map(|item| (item.task.clone(), item))
@@ -79,6 +98,38 @@ fn bar(data: SystemMemory) -> Option<MemoryBar> {
 mod tests {
     use super::*;
     #[test]
+    fn readings_follow_ids_across_reorders_but_never_a_new_run_or_resurrected_card() {
+        let mut m = Memory::default();
+        let card = |id: &str, run: &str| Card {
+            id: id.into(),
+            pause_run: Some(run.into()),
+            ..Default::default()
+        };
+        let tasks = [card("a", "old"), card("b", "unchanged")];
+        let entries = tasks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| TaskMemory {
+                task: c.id.clone(),
+                anonymous: (i as u64 + 1) * MIB,
+                swapped: None,
+                estimated: false,
+            })
+            .collect();
+        let bar = m.update(5, entries, None);
+        assert!(bar.available.is_empty() && !m.stale(5) && m.stale(6));
+        let reordered = [tasks[1].clone(), tasks[0].clone()];
+        m.reconcile(&tasks, &reordered);
+        assert_eq!(m.label("a").0, "1 MiB");
+        assert_eq!(m.label("b").0, "2 MiB");
+        let replacement = [card("a", "new")];
+        m.reconcile(&reordered, &replacement);
+        m.reconcile(&replacement, &tasks);
+        assert_eq!(m.label("a"), Default::default());
+        assert_eq!(m.label("b"), Default::default());
+    }
+
+    #[test]
     fn shares_use_the_same_machine_snapshot() {
         let value = bar(SystemMemory {
             anonymous: 2 * GIB,
@@ -114,7 +165,7 @@ mod tests {
         );
         m.cards.get_mut("files").unwrap().swapped = Some(0);
         assert_eq!(m.label("files"), ("约 210 MiB".into(), String::new()));
-        m.update(vec![], None);
+        m.update(1, vec![], None);
         assert_eq!(m.label("files"), Default::default());
     }
 }

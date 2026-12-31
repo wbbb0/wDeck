@@ -88,12 +88,13 @@ pub struct Scene {
     pub layer: Option<Layer>,
 }
 impl Scene {
+    fn interactive_layer(&self) -> Option<&Layer> {
+        self.layer.as_ref().filter(|l| !l.passive())
+    }
     pub fn owner(&self) -> Target {
-        match &self.layer {
-            Some(l) if !l.passive() => {
-                Target::ui(l.receiver(), l.window, l.receiver().task().into())
-            }
-            _ => self.base.clone(),
+        match self.interactive_layer() {
+            Some(l) => Target::ui(l.receiver(), l.window, l.receiver().task().into()),
+            None => self.base.clone(),
         }
     }
     pub fn sidebar_over_switcher(&self) -> bool {
@@ -143,11 +144,7 @@ impl Scene {
         })
     }
     pub fn active_host(&self) -> Option<Role> {
-        self.layer
-            .as_ref()
-            .filter(|l| !l.passive())
-            .map(Layer::host)
-            .or(self.base.role)
+        self.interactive_layer().map(Layer::host).or(self.base.role)
     }
     pub fn command(&self, generation: u64) -> Command {
         if let Some(layer) = &self.layer {
@@ -245,7 +242,11 @@ impl Focus {
         if scene.active_host() != Some(client) {
             return None;
         }
-        scene.owner().role
+        // This also runs after each event. A receiver needs no owned task id.
+        scene
+            .interactive_layer()
+            .map(Layer::receiver)
+            .or(scene.base.role)
     }
     // Page updates follow the candidate after its Activation, including while
     // the compositor rechecks the output. They never grant action authority.

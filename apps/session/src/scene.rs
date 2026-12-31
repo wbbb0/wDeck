@@ -2182,7 +2182,6 @@ impl Core {
             }
             Some(Role::Switcher) => {
                 self.cards();
-                self.sample_memory(true);
                 self.animate_switcher(s, retained)?;
             }
             _ => {}

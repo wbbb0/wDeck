@@ -280,10 +280,13 @@ impl Clients {
         self.active.get(&role).map(|c| c.epoch)
     }
     pub fn window(&self, role: Role) -> Option<u32> {
+        self.bound(role).map(|(window, _)| window)
+    }
+    pub(super) fn bound(&self, role: Role) -> Option<(u32, ProcessIdentity)> {
         self.active
             .get(&role)
             .filter(|c| c.bound && !c.failed.load(Ordering::Acquire))
-            .map(|c| c.window)
+            .map(|c| (c.window, c.process))
     }
     pub fn owns(&self, w: &WindowInfo) -> bool {
         self.active

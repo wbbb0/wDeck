@@ -26,6 +26,7 @@ def read_exact(link, size):
     return data
 
 PROTOCOL = 2
+snapshot_serials = weakref.WeakKeyDictionary()
 windows = weakref.WeakKeyDictionary()
 pending = weakref.WeakKeyDictionary()
 # Some actor fixtures drive PrepareFrame/Activation via write() themselves.
@@ -77,6 +78,17 @@ def write(link, obj):
             # explicit plan (even null or a stale task) intact for negative tests.
             obj = {"Page": management_page(page, management_tasks[link])}
     data = json.dumps(obj).encode()
+    block = 256 * 1024 - 17
+    if isinstance(obj, dict) and ("Library" in obj or "Applications" in obj) and len(data) > block:
+        serial = snapshot_serials.get(link, 0)
+        snapshot_serials[link] = serial + 1
+        assert len(data) <= 192 * block
+        for part, offset in enumerate(range(0, len(data), block)):
+            body = data[offset:offset + block]
+            header = struct.pack("<HIQBBB", PROTOCOL | 0x8000, len(body), serial,
+                                 "Library" in obj, part, offset + block >= len(data))
+            link.sendall(header + body)
+        return
     link.sendall(struct.pack("<HI", PROTOCOL, len(data)) + data)
 
 
@@ -256,7 +268,8 @@ def exercise_frame_gate(app, tmp):
             write(link, {"Activation": dict(generation=generation, active=True,
                                              visible=True, task="home")})
             write(link, {"HomeTab": "system"})
-            write(link, {"Applications": dict(apps=[], blurred_apps=[])})
+            # Physical fragments must not advance the content counter.
+            write(link, {"Applications": dict(apps=[], blurred_apps=["a" * 300000])})
             blocked(generation)
             frame = dict(target=target, content=2)
             write(link, {"PresentFrame": frame})
@@ -270,6 +283,27 @@ def exercise_frame_gate(app, tmp):
             write(link, {"CommitFrame": frame})
             write(link, {"Navigate": "x"})
             assert read(link)["command"] == {"Open": "Power"}
+
+
+def exercise_catalog_recovery(app, tmp):
+    with client(app, "home", tmp) as (link, _):
+        games = [dict(id=str(i), name=f"Game {i:05}", developer="x" * 720,
+                      available=True, favorite=True) for i in range(23000)]
+        for serial in (1, 2):
+            write(link, {"Library": dict(games=games, apps=[])})
+            write(link, {"GameVisited": dict(id="22999", at=123)})
+            write(link, {"GameState": dict(id="22999", state=dict(running=True))})
+            write(link, {"Navigate": "rb"})
+            write(link, {"Navigate": "lb"})
+            write(link, {"Ping": serial})
+            assert read(link)["command"] == {"Pong": serial}
+        write(link, {"SnapshotFailed": dict(library=True)})
+        write(link, {"GameVisited": dict(id="0", at=999)})
+        write(link, {"Navigate": "a"})
+        assert read(link)["command"] == {"ReloadCatalog": dict(library=True)}
+        write(link, {"Library": dict(games=[dict(id="fresh", name="New", available=True)], apps=[])})
+        write(link, {"Navigate": "a"})
+        assert read(link)["command"] == {"Game": dict(id="fresh", action="Play")}
 
 
 def exercise_home_composition(app, tmp):
@@ -5689,6 +5723,7 @@ if __name__=="__main__":
             raise SystemExit(0)
         if not (args.settings_only or args.shell_only):
             exercise_frame_gate(home, Path(path))
+            exercise_catalog_recovery(home, Path(path))
         if args.motion_only:
             exercise_home_motion(home, Path(path))
             exercise_game_launch(home, args.out, Path(path))

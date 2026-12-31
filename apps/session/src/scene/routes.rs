@@ -201,7 +201,8 @@ impl Core {
         let nav = match action {
             Navigation::Select if role == Role::Files => Nav::Close,
             Navigation::Select if matches!(role, Role::Import | Role::Home) => Nav::Select,
-            Navigation::Select | Navigation::RightTrigger => return Ok(()),
+            Navigation::RightTrigger if role != Role::Home => return Ok(()),
+            Navigation::Select => return Ok(()),
             _ => navigation(action),
         };
         self.trace("nav");
@@ -273,7 +274,7 @@ impl Core {
                     self.field(Role::Shell, revision, "notices.dismiss", key)?;
                 }
             }
-        } else if pressed {
+        } else if pressed && (action != Navigation::RightTrigger || phase == InputPhase::Press) {
             self.navigate_current(generation, action)?;
         }
         Ok(())
@@ -393,6 +394,127 @@ mod tests {
             panic!("missing routes")
         };
         routes
+    }
+
+    #[test]
+    #[ignore = "requires isolated 1280x720 X11 and built Home"]
+    fn frame_actor_trigger_reaches_home_once_per_press_and_skips_favorites() -> Result<()> {
+        use wdeck_input::{spawn_simulated, Button, DeviceInfo, PhysicalEvent};
+        ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+        let temp = tempfile::tempdir()?;
+        let (tx, signals) = crossbeam_channel::unbounded();
+        let (updates, requests) = crossbeam_channel::unbounded();
+        let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+        core.theme.reduced = true;
+        crate::frame::frame_pump(signals, requests.clone())(&mut core, false)?;
+        let generation = core.focus.epoch;
+        let (worker, device, _output) = spawn_simulated()?;
+        let read = || worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        worker
+            .send(Input::BeginFocus {
+                generation,
+                seat_sequence: None,
+            })
+            .unwrap();
+        assert_eq!(read(), InputEvent::Stopped { generation });
+        worker
+            .send(
+                core.monitor
+                    .pad_routes
+                    .publish(generation, Some(Role::Home), None),
+            )
+            .unwrap();
+        worker
+            .send(Input::ConfirmFocus {
+                generation,
+                seat_sequence: None,
+                target: ReceiverTarget::Ui {
+                    window: core.window_for(Role::Home).unwrap(),
+                },
+                preset: Preset::desktop(),
+                keyboard_capture: None,
+            })
+            .unwrap();
+        core.input(read())?;
+        assert_eq!(read(), InputEvent::FocusReady { generation });
+        device
+            .send(PhysicalEvent::Connect {
+                info: DeviceInfo {
+                    id: 1,
+                    name: "pad".into(),
+                    path: "test".into(),
+                    buttons: vec![Button::RightTrigger],
+                    axes: vec![],
+                },
+                held: vec![],
+                axes: [0.; 6],
+            })
+            .unwrap();
+        assert!(matches!(read(), InputEvent::DeviceAdded(_)));
+        core.emit_page(Role::Home, Event::HomeTab(HomeTab::Library));
+        core.emit_page(
+            Role::Home,
+            Event::Library {
+                games: (0..200)
+                    .map(|i| Game {
+                        id: i.to_string(),
+                        name: format!("game {i:03}"),
+                        favorite: true,
+                        available: true,
+                        last_played: 200 - i,
+                        ..Default::default()
+                    })
+                    .collect(),
+                icons: Default::default(),
+                apps: vec![],
+                blurred_apps: vec![],
+            },
+        );
+        for _ in 0..6 {
+            core.emit_page(Role::Home, Event::Navigate(Nav::Right));
+        }
+        for expected in ["3", "17", "0"] {
+            if expected == "0" {
+                core.emit_page(Role::Home, Event::HomeTab(HomeTab::Favorites));
+            }
+            for pressed in [true, false] {
+                device
+                    .send(PhysicalEvent::Button {
+                        device: 1,
+                        button: Button::RightTrigger,
+                        pressed,
+                    })
+                    .unwrap();
+                let event = read();
+                let InputEvent::Routed { owner, action, .. } = event else {
+                    panic!("{event:?}")
+                };
+                core.input(event)?;
+                if pressed {
+                    core.input(InputEvent::Routed {
+                        generation,
+                        owner,
+                        action,
+                        phase: InputPhase::Repeat,
+                        pressed_at: None,
+                    })?;
+                }
+            }
+            // Intercept Home's selected ID without starting a game.
+            core.emit_page(Role::Home, Event::Navigate(Nav::A));
+            loop {
+                let update = requests.recv_timeout(Duration::from_secs(3))?;
+                if let clients::Update::Request(Role::Home, _, request) = update {
+                    if let Command::Game { id, .. } = request.command {
+                        assert_eq!(id, expected);
+                        break;
+                    }
+                }
+            }
+        }
+        worker.send(Input::Shutdown).unwrap();
+        worker.thread.join().unwrap();
+        Ok(())
     }
 
     #[test]

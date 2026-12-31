@@ -109,7 +109,7 @@ export component FeaturedHero inherits Rectangle {
 // screen together, independently of which one owns keyboard focus.
 export struct LibraryView {
     valid: bool, favorites: bool, input-context: int,
-    grid: GridViewport,
+    grid: GridViewport, progress:float, shift:float,
     featured-x: float, featured-y: float, featured-first: int, featured-count: int,
 }
 
@@ -123,6 +123,7 @@ export component Library inherits Rectangle {
     in property <int> current;
     in property <int> featured-index;
     in property <int> grid-first;
+    in property <GridViewport> painted;
     in property <bool> top;
     in property <bool> favorites;
     in property <bool> focus-active;
@@ -184,6 +185,8 @@ export component Library inherits Rectangle {
         return {
             valid:true, favorites:self.favorites, input-context:self.input-context,
             grid:all.viewport(),
+            progress:self.have-featured ? self.y-offset/max(1px,self.travel) : 1,
+            shift:featured-view.offset-x/max(1px,self.pitch),
             featured-x:strip.x/Palette.u, featured-y:strip.y/Palette.u,
             featured-first:self.featured.length>0 ? self.featured[0].index : 0,
             featured-count:self.have-featured ? self.featured.length : 0,
@@ -225,7 +228,7 @@ export component Library inherits Rectangle {
         x:0px;y:0px;width:root.width;height:root.height;
         pane-y:root.have-featured ? root.travel - root.y-offset : 0px;
         settled-y:root.have-featured ? root.travel - root.travel*root.displacement : 0px;
-        shown:root.visible;items:root.grid;count:root.count;first:root.grid-first;
+        shown:root.visible;items:root.grid;count:root.count;first:root.grid-first;painted:root.painted;
         columns:root.columns;current:root.current;scroll:root.scroll;dragging:root.dragging;
         interactive:root.interactive;input-context:root.input-context;launch-source:root.grid-launch-source;
         gesture(op,px,py)=>{root.gesture(op,px,py);}

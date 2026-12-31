@@ -603,6 +603,16 @@ impl Home {
             Nav::X => self.library_menu(c),
             Nav::Y => self.options(c),
             Nav::Search => self.search(c),
+            Nav::Down | Nav::Rt if self.tab == 1 && self.lib.top => {
+                let view = c.w.get_painted_library();
+                self.lib.navigate(
+                    n,
+                    view.valid
+                        && !view.favorites
+                        && view.progress > 0.
+                        && view.input_context == c.w.get_dialog_context(),
+                );
+            }
             _ => self.current().nav(n),
         }
     }

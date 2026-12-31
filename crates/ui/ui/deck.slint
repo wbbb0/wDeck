@@ -158,7 +158,8 @@ export component Deck inherits Window {
     out property <float> picker-width:picker-frame.width / Palette.u;
     out property <float> picker-height:(picker-frame.height - picker-foot.height - (picker-games ? 38 : 68)*Palette.u) / Palette.u;
     public pure function picker-view() -> GridViewport { return picker-grid.viewport(); }
-    out property <bool> game-grid-active: (library.visible && library.interactive) || (favorites.visible && favorites.interactive);
+    out property <bool> library-active:library.visible && library.interactive;
+    out property <bool> game-grid-active: library-active || (favorites.visible && favorites.interactive);
     public pure function library-view() -> LibraryView {
         if favorites.visible && favorites.interactive {return favorites.viewport();}
         return library.viewport();
@@ -625,6 +626,7 @@ export component Deck inherits Window {
         select(index)=>{root.select(index);}
     }
     media-grid:=GameGrid {
+        painted:root.painted-gallery;
         visible:root.gallery && !root.viewer.open;
         interactive:self.visible && root.active && !root.modal && !root.motion-busy;
         x:0px;y:root.head;width:root.width;height:root.content;
@@ -647,6 +649,7 @@ export component Deck inherits Window {
         gesture(op,x,y)=>{root.gesture(op,x,y);}
     }
     library:=Library {
+        painted:root.painted-library.valid && !root.painted-library.favorites ? root.painted-library.grid : {count:0};
         opacity:root.home-chrome;
         visible:root.role=="home" && !root.page && root.tab==1 && root.home-chrome>0;
         x:0px;width:parent.width;y:root.head;height:root.content;
@@ -668,6 +671,7 @@ export component Deck inherits Window {
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
     favorites:=Library {
+        painted:root.painted-library.valid && root.painted-library.favorites ? root.painted-library.grid : {count:0};
         opacity:root.home-chrome;
         visible:root.role=="home" && !root.page && root.tab==2 && root.home-chrome>0;
         x:0px;width:parent.width;y:root.head;height:root.content;favorites:true;
@@ -851,6 +855,7 @@ export component Deck inherits Window {
         border-radius:18*Palette.u;clip:true;background:Palette.bg;
         TouchArea { scroll-event(event)=>{ return accept; } }
         picker-grid:=GameGrid {
+            painted:root.painted-picker;
             visible:root.picker && root.picker-games;
             x:0px;y:0px;width:parent.width;height:root.picker-height*Palette.u;
             items:root.picker-games ? root.grid : [];count:root.picker-games ? root.count : 0;first:root.library-grid-first;columns:root.columns;

@@ -157,10 +157,16 @@ fn manifest_rejects_alias_prefix_escape_and_private_names() {
     ] {
         let group = begin(&inbox, "game", 2, 0, true);
         let value = json!({"op":"manifest","group":group,"offset":0,"files":[{"path":"a","size":0},{"path":bad,"size":0}]});
-        assert!(api(&inbox, value).is_err(), "{bad}");
+        let error = api(&inbox, value).expect_err(bad);
+        let status = api(&inbox, json!({"op":"status","group":group})).unwrap();
+        assert_eq!(status["state"], "failed");
+        assert!(status["message"].is_string());
+        if let Failure::Conflict(reason) = error {
+            assert_eq!(status["message"], reason);
+        }
         assert_eq!(
-            api(&inbox, json!({"op":"status","group":group})).unwrap()["state"],
-            "failed"
+            api(&inbox, json!({"op":"cancel","group":group})).unwrap(),
+            status
         );
     }
     assert_eq!(fs::read_dir(inbox.path()).unwrap().count(), 0);

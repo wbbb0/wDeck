@@ -20,9 +20,9 @@ class Element {
 }
 const source = readFileSync(new URL("./app.js", import.meta.url), "utf8");
 function harness(handler, put = async () => ({ state: "ready", received: 1, completed: 1 }), media = async () => ({ ok: true, status: 200, blob: async () => ({}) })) {
-  const nodes = new Map(), calls = [], revoked = []; let active = 0, peak = 0, sends = 0, urlSerial = 0;
+  const nodes = new Map(), calls = [], revoked = [], lifecycle = new Map(), xhrs = []; let active = 0, peak = 0, sends = 0, urlSerial = 0;
   class Xhr extends Element {
-    constructor() { super(); this.upload = new Element(); }
+    constructor() { super(); this.upload = new Element(); xhrs.push(this); }
     open(method, url) { this.url = url; }
     setRequestHeader() {}
     async send(file) {
@@ -39,6 +39,7 @@ function harness(handler, put = async () => ({ state: "ready", received: 1, comp
   const context = vm.createContext({
     document: { getElementById(id) { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); },
       createElement: tag => new Element(tag), body: new Element(), addEventListener() {} },
+    addEventListener: (event, callback) => lifecycle.set(event, callback),
     crypto: webcrypto, AbortController, DOMException, XMLHttpRequest: Xhr,
     URL: { createObjectURL: () => `blob:${++urlSerial}`, revokeObjectURL: url => revoked.push(url) },
     setTimeout: (callback, ms) => ms >= 30000 ? null : setTimeout(callback, 0), clearTimeout,
@@ -51,13 +52,13 @@ function harness(handler, put = async () => ({ state: "ready", received: 1, comp
     },
   });
   vm.runInContext(source.replace('  renderQueue(); load("root");',
-    '  globalThis.web = {state,api,uuid,endpoint,stripOuter,processJob,cancelJob,render,renderItems,renderSelection,load,dropped,thumbnail,thumbnailScope,thumbnails,chooseReplacement,replacementEntries};'), context);
-  return { ...context.web, nodes, calls, revoked, stats: () => ({ active, peak, sends }) };
+    '  globalThis.web = {state,api,uuid,endpoint,stripOuter,processJob,cancelJob,runQueue,renderQueue,enqueue,render,renderItems,renderSelection,load,dropped,thumbnail,thumbnailScope,thumbnails,chooseReplacement,replacementEntries};'), context);
+  return { ...context.web, nodes, calls, revoked, lifecycle, xhrs, stats: () => ({ active, peak, sends }) };
 }
 function job(files) {
   return { name: "Folder", directory: true, files, bytes: files.reduce((n, f) => n + f.size, 0),
     parent: "inbox1", parentName: "导入区", request: "request1", group: null, manifestOffset: 0,
-    state: "queued", received: 0, completed: 0, sent: new Map(), controller: null, cancelling: false };
+    state: "queued", received: 0, completed: 0, sent: new Map(), controller: null, cancelRequested: false };
 }
 const file = (index, size = 10) => ({ path: `file${index}`, size, file: { name: `file${index}`, size } });
 
@@ -204,4 +205,199 @@ test("save replacement validates 64 existing targets before opening picker or su
   assert.throws(() => h.replacementEntries([files[0]], [{...items[0],actions:["download"]}]), /已有文件/);
   assert.throws(() => h.replacementEntries([files[0]], [{...items[0],kind:"dir"}]), /已有文件/);
   assert.equal(h.calls.length,0);
+});
+
+const cards = h => h.nodes.get("queue-list").children.filter(row => row.tagName === "article");
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const command = (row, name) => row.children.at(-1).children.find(control => control.textContent === name);
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
+const record = (i, state) => ({ ...job([file(i)]), request: "req" + i, name: "job" + i, state });
+
+test("cancel and finish preserve authoritative failure, even when publication is uncertain", async () => {
+  for (const message of ["发布结果待核对，请刷新目录", "目标已变化"]) {
+    const h = harness(async () => ({ state: "failed", message }));
+    const current = record(1, "interrupted"); current.group = "g"; h.state.jobs = [current];
+    await h.cancelJob(current);
+    assert.equal(current.state, "failed"); assert.equal(current.note, message);
+    assert.equal(current.files.length, 0);
+    await h.cancelJob(current);
+    assert.equal(h.calls.length, 1);
+    h.nodes.get("clear-complete").click();
+    assert.equal(h.state.jobs[0], current);
+    const another = record(2, "queued"); another.group = "g2";
+    h.state.jobs.push(another); await h.runQueue();
+    assert.equal(another.state, "failed"); assert.equal(another.note, message);
+    assert.equal(another.files.length, 0);
+  }
+});
+
+test("the active upload stays operable beyond 24 interrupted groups, without changing FIFO", () => {
+  const h = harness(() => { throw Error("unexpected request"); });
+  for (const count of [0, 1, 24, 25, 2048]) {
+    const jobs = Array.from({length: count}, (_, i) => record(i + 1, i === count - 1 ? "uploading" : "interrupted"));
+    const order = jobs.slice();
+    h.state.jobs = jobs; h.renderQueue();
+    assert.equal(h.nodes.get("queue-count").textContent, String(count));
+    assert.equal(cards(h).length, Math.min(count, 24));
+    if (!count) continue;
+    assert.equal(cards(h)[0].children[0].textContent, "job" + count);
+    const seen = new Set();
+    for (let page = 0; page < 90; page++) {
+      assert.ok(cards(h).length <= 24);
+      assert.equal(cards(h)[0].children[0].textContent, "job" + count);
+      for (const row of cards(h)) seen.add(row.children[0].textContent);
+      if (h.nodes.get("queue-next").disabled) break;
+      h.nodes.get("queue-next").click();
+      assert.ok(seen.size <= count);
+    }
+    assert.equal(seen.size, count);
+    assert.deepEqual(h.state.jobs, order);
+    h.state.jobs = [jobs[0]]; h.renderQueue();
+    assert.equal(h.nodes.get("queue-previous").disabled, true);
+  }
+});
+
+test("a lost cancel can only query its original group, even across a publishing response", async () => {
+  let queries = 0;
+  const h = harness(async r => {
+    assert.equal(r.group, "original");
+    if (r.op === "cancel" || ++queries === 1) throw Error("connection lost");
+    assert.equal(r.op, "status");
+    return { state: queries === 2 ? "publishing" : "done" };
+  });
+  const task = record(1, "interrupted"); task.group = "original"; task.restore = true;
+  h.state.jobs = [task];
+  await Promise.all([h.cancelJob(task), h.cancelJob(task)]);
+  assert.equal(task.state, "interrupted");
+  assert.equal(task.files.length, 0);
+  assert.equal(command(cards(h)[0], "取消"), undefined);
+  command(cards(h)[0], "查询结果").click();
+  for (let i = 0; i < 20 && task.state !== "done"; i++) await tick();
+  assert.equal(task.state, "done");
+  assert.match(task.note, /待恢复.*掌机确认/);
+  assert.deepEqual(h.calls.map(r => r.op), ["cancel", "status", "status", "status"]);
+  assert.equal(h.stats().sends, 0);
+});
+
+test("finish retry with an uncertain reply skips all slots and bodies", async () => {
+  let finishes = 0;
+  const h = harness(async r => {
+    if (r.op === "status") return { state: "ready" };
+    if (r.op === "slot") return { ticket: "t" };
+    if (r.op === "finish") {
+      if (!finishes++) throw Error("lost finish");
+      return { state: "done" };
+    }
+    throw Error(r.op);
+  });
+  const task = record(1, "queued"); task.group = "g"; h.state.jobs = [task];
+  await h.runQueue();
+  assert.equal(task.state, "interrupted"); assert.equal(task.files.length, 0);
+  command(cards(h)[0], "查询结果").click();
+  for (let i = 0; i < 20 && task.state !== "done"; i++) await tick();
+  assert.equal(task.state, "done"); assert.equal(h.stats().sends, 1);
+  assert.deepEqual(h.calls.map(r => r.op), ["status", "slot", "finish", "status", "status", "finish"]);
+});
+
+test("late begin and finally cannot overwrite the current cancel attempt or its request", async () => {
+  const lost = deferred(), cancel = deferred();
+  let begins = 0;
+  const h = harness(async r => {
+    if (r.op === "begin") return ++begins === 1 ? lost.promise : { group: "existing" };
+    if (r.op === "cancel") return cancel.promise;
+    throw Error(r.op);
+  });
+  const task = record(1, "queued"); h.state.jobs = [task];
+  const running = h.runQueue(); await tick();
+  const stopping = h.cancelJob(task); await tick();
+  assert.deepEqual(h.calls[0], h.calls[1]); assert.equal(h.calls[2].group, "existing");
+  const current = task.controller;
+  lost.resolve({ group: "late" }); await running;
+  assert.ok(current && task.controller === current); assert.equal(task.group, "existing");
+  cancel.resolve({ state: "failed", message: "请核对目录" }); await stopping;
+  assert.equal(task.state, "failed"); assert.equal(task.note, "请核对目录");
+  assert.equal(task.controller, null); assert.equal(task.files.length, 0);
+});
+
+test("pagehide stops the queue; a stale PUT cannot corrupt a retry or its progress", async () => {
+  const old = deferred(), next = deferred();
+  let puts = 0;
+  const h = harness(async r => {
+    if (r.op === "status") return { state: "ready" };
+    if (r.op === "slot") return { ticket: "t" };
+    if (r.op === "finish") return { state: "done" };
+    throw Error(r.op);
+  }, async () => ++puts === 1 ? old.promise : next.promise);
+  const task = record(1, "queued"); task.group = "original"; h.state.jobs = [task];
+  const running = h.runQueue(); await tick();
+  const lateProgress = h.xhrs[0].upload.listeners.get("progress");
+  h.lifecycle.get("pagehide")(); await running;
+  assert.equal(h.xhrs[0].upload.listeners.has("progress"), false);
+  assert.equal(task.state, "interrupted"); assert.equal(task.sent.size, 0);
+  h.lifecycle.get("pageshow")({ persisted: true });
+  assert.equal(puts, 1);
+  command(cards(h)[0], "重试 / 查询").click(); await tick();
+  assert.equal(puts, 2);
+  const controller = task.controller;
+  lateProgress({ loaded: 1 });
+  old.resolve({ state: "failed" }); await tick();
+  assert.ok(controller && task.controller === controller);
+  assert.equal(task.state, "uploading"); assert.equal(task.sent.get(0), 10);
+  next.resolve({ state: "ready", received: 10, completed: 1 }); await tick();
+  assert.equal(task.state, "done"); assert.equal(task.sent.size, 0);
+  assert.equal(task.files.length, 0);
+});
+
+test("failure records survive history trimming, remain reachable, and never send a cancellation on removal", async () => {
+  const h = harness(async r => r.op === "begin" ? { group: "g" } : { state: "done" });
+  h.state.jobs = Array.from({length: 25}, (_, i) => record(i, "failed"));
+  const failed = h.state.jobs[24];
+  h.state.jobs.push(...Array.from({length: 10}, (_, i) => record(i + 25, "queued")));
+  await h.runQueue();
+  assert.equal(h.state.jobs.filter(j => j.state === "done").length, 8);
+  h.nodes.get("clear-complete").click();
+  assert.equal(h.state.jobs.length, 25);
+  h.nodes.get("queue-next").click();
+  assert.equal(cards(h)[0].children[0].textContent, failed.name);
+  command(cards(h)[0], "移除记录").click(); await tick();
+  assert.equal(h.state.jobs.length, 24); assert.equal(h.state.queuePage, 0);
+  assert.equal(h.calls.some(r => r.op === "cancel"), false);
+  h.state.jobs = Array.from({length: 2048}, (_, i) => record(i, "failed"));
+  assert.throws(() => h.enqueue([record(2049, "queued")], {id:"inbox"}), /移除/);
+  assert.equal(h.state.jobs.length, 2048); assert.equal(h.nodes.get("transfers").hidden, false);
+});
+
+test("losing a PUT and its slot query retries discovery, never the accepted file", async () => {
+  let slots = 0;
+  const h = harness(async r => {
+    if (r.op === "status") return { state: "ready" };
+    if (r.op === "slot") {
+      if (++slots === 2) throw Error("query lost");
+      return slots === 1 ? { ticket: "t" } : { done: true };
+    }
+    if (r.op === "finish") return { state: "failed", message: "publication error" };
+    throw Error(r.op);
+  }, async () => "lost");
+  const task = record(1, "queued"); task.group = "group"; h.state.jobs = [task];
+  await h.runQueue();
+  assert.equal(task.state, "interrupted"); assert.equal(task.files.length, 1);
+  command(cards(h)[0], "重试 / 查询").click(); await tick();
+  assert.equal(task.state, "failed"); assert.equal(task.note, "publication error");
+  assert.equal(task.files.length, 0); assert.equal(h.stats().sends, 1);
+  assert.equal(command(cards(h)[0], "取消"), undefined);
+  assert.equal(command(cards(h)[0], "重试 / 查询"), undefined);
+});
+
+test("removing an interrupted record releases the file budget without a request", async () => {
+  const h = harness(async () => { throw Error("unexpected request"); });
+  const task = record(1, "interrupted"); task.group = "g"; task.files.length = 150000;
+  h.state.jobs = [task]; h.renderQueue();
+  assert.throws(() => h.enqueue([record(2, "queued")], {id:"inbox"}), /队列已满/);
+  command(cards(h)[0], "移除记录").click(); await tick();
+  assert.equal(h.state.jobs.length, 0); assert.equal(task.files.length, 0);
+  assert.equal(h.calls.length, 0);
 });

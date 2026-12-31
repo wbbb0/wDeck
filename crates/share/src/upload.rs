@@ -546,6 +546,8 @@ impl Uploads {
                 }
                 let stage = g.stage.clone().ok_or(Failure::Expired)?;
                 if let Err(error) = g.manifest.append(&e.begin, &stage, offset, files) {
+                    // A lost manifest response must not lose its failure reason.
+                    g.message = Some(error.message());
                     g.end(State::Failed);
                     drop(g);
                     return Err(error);

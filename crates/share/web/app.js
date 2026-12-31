@@ -1,14 +1,24 @@
 "use strict";
 (() => {
   const $ = id => document.getElementById(id);
-  const MAX_FILES = 150000, MAX_GROUPS = 2048, MAX_SELECTION = 256, MAX_REPLACEMENTS = 64, PAGE_ROWS = 120;
+  const MAX_FILES = 150000, MAX_GROUPS = 2048, QUEUE_ROWS = 24, MAX_SELECTION = 256, MAX_REPLACEMENTS = 64, PAGE_ROWS = 120;
   const state = { listing: null, trail: [], cursors: [undefined], page: 0, localPage: 0,
-    selected: new Map(), jobs: [], running: false, loading: 0, listAbort: null, replacement: null };
+    selected: new Map(), jobs: [], queuePage: 0, running: false, closed: false, loading: 0, listAbort: null, replacement: null };
   const labels = { root: "文件空间", inbox: "导入区", media: "媒体", games: "游戏", saves: "存档", selection: "选中的媒体" };
   const icons = { dir: "▰", file: "↧", image: "▧", video: "▷" };
-  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  function pause(ms, signal) {
+    return new Promise(resolve => {
+      const timer = setTimeout(done, ms);
+      function done() {
+        clearTimeout(timer); signal?.removeEventListener("abort", done); resolve();
+      }
+      if (signal?.aborted) done(); else signal?.addEventListener("abort", done, { once: true });
+    });
+  }
   const allowed = (object, action) => object?.actions?.includes(action) === true;
-  const terminal = job => ["done", "cancelled"].includes(job.state);
+  const archived = job => job.state === "done" || job.state === "cancelled";
+  const terminal = job => archived(job) || job.state === "failed";
+  const uncertain = job => job.state === "interrupted" && (job.finishSent || job.cancelRequested);
   function endpoint(kind, id) {
     if (typeof id !== "string" || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("文件标识已失效，请刷新目录。");
     return `${kind}/${id}`;
@@ -43,7 +53,10 @@
         if (response.status === 429 && wait && attempts++ < 12) await response.body?.cancel();
         else {
           const data = await response.json().catch(() => ({}));
-          if (!response.ok) throw new Error(data.error || (response.status === 429 ? "设备正忙，请稍后重试。" : "服务已停止或文件发生变化，请在掌机重新打开。"));
+          if (!response.ok) {
+            const error = new Error(data.error || (response.status === 429 ? "设备正忙，请稍后重试。" : "服务已停止或文件发生变化，请在掌机重新打开。"));
+            error.http = response.status; throw error;
+          }
           return data;
         }
       } catch (error) {
@@ -51,7 +64,7 @@
         if (error.name === "AbortError" || error instanceof TypeError) throw new Error("连接中断或响应超时。请确认掌机页面仍然打开，再重试。");
         throw error;
       } finally { clearTimeout(timeout); signal?.removeEventListener("abort", abort); }
-      await pause(backoff + Math.random() * 250); backoff = Math.min(backoff * 1.5, 8000);
+      await pause(backoff + Math.random() * 250, signal); backoff = Math.min(backoff * 1.5, 8000);
     }
   }
   function el(tag, className, text) {
@@ -71,7 +84,11 @@
     if (items.length === 1 && items[0].kind !== "dir") download("file", items[0].id);
     else download("zip", (await api({ op: "zip", ids: items.map(item => item.id) })).ticket);
   }
-  function showQueue(open) { $("transfers").hidden = !open; $("queue-toggle").setAttribute("aria-expanded", String(open)); }
+  function showQueue(open) {
+    $("transfers").hidden = !open;
+    $("queue-toggle").setAttribute("aria-expanded", String(open));
+    if (open) renderQueue();
+  }
   function resetSelection() { state.selected.clear(); renderSelection(); }
   async function load(id = state.listing?.id || "root", options = {}) {
     const generation = ++state.loading; state.listAbort?.abort(); state.listAbort = new AbortController();
@@ -323,20 +340,28 @@
     else groups = entries.map(entry => ({ name: entry.path, directory: false, files: [entry] }));
     enqueue(groups, listing);
   }
+  function trimQueue() {
+    const retained = state.jobs.filter(job => !archived(job));
+    state.jobs = [...retained, ...state.jobs.filter(archived).slice(0, Math.min(8, MAX_GROUPS - retained.length))];
+  }
   function enqueue(groups, listing) {
-    const retained = state.jobs.filter(job => !terminal(job));
-    if (retained.length + groups.length > MAX_GROUPS || retained.reduce((n, job) => n + job.files.length, 0) + groups.reduce((n, group) => n + group.files.length, 0) > MAX_FILES)
-      throw new Error("等待中的文件过多，请等待当前队列完成或分批选择。");
+    const retained = state.jobs.filter(job => !archived(job));
+    const files = list => list.reduce((n, group) => n + group.files.length, 0);
+    if (retained.length + groups.length > MAX_GROUPS || files(retained) + files(groups) > MAX_FILES) {
+      showQueue(true);
+      throw new Error("队列已满，请移除不再需要的记录、等待上传完成或分批选择。");
+    }
+    const trail = state.trail.at(-1)?.id === listing.id ? state.trail.slice() : [{ id: listing.id, name: listing.name }];
     const prepared = groups.map(group => {
       const size = group.files.reduce((n, entry) => n + entry.size, 0);
       if (!Number.isSafeInteger(size)) throw new Error("这组文件过大，请拆分后上传。");
       if (group.files.length >= 16384) message("此目录超过普通移动或回收的条目上限。导入时请选择复制，或先分目录处理。", true);
-      return { ...group, bytes: size, parent: listing.id, parentName: listing.name, request: uuid(), group: null,
+      return { ...group, trail, bytes: size, parent: listing.id, parentName: listing.name, request: uuid(), group: null,
         manifestOffset: 0, state: "queued", received: 0, completed: 0, sent: new Map(), controller: null,
-        note: "等待上传", cancelling: false, cancelRequested: false };
+        note: "等待上传", cancelRequested: false };
     });
-    state.jobs = [...retained, ...state.jobs.filter(terminal).slice(-8), ...prepared];
-    showQueue(true); renderQueue(); runQueue();
+    state.jobs.push(...prepared); trimQueue();
+    showQueue(true); runQueue();
   }
   async function dropped(transfer, listing) {
     if (!allowed(listing, "upload")) throw new Error("此目录不允许上传。");
@@ -366,141 +391,300 @@
   }
   function beginPayload(job) {
     return { op: "begin", request: job.request, parent: job.parent, name: job.name,
-      directory: job.directory, count: job.files.length, bytes: job.bytes };
+      directory: job.directory, count: job.count, bytes: job.bytes };
   }
-  function sendFile(ticket, entry, job, index) {
+  const current = (job, controller) => job.controller === controller && !controller.signal.aborted && !terminal(job);
+  function releaseFiles(job) {
+    job.files = []; job.sent.clear();
+  }
+  function sendFile(ticket, entry, job, index, controller) {
     return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest(); let stall;
-      const abort = () => xhr.abort(), touch = () => { clearTimeout(stall); stall = setTimeout(() => xhr.abort(), 90000); };
-      const signal = job.controller.signal;
-      const clean = () => { clearTimeout(stall); signal.removeEventListener("abort", abort); job.sent.delete(index); };
+      const xhr = new XMLHttpRequest(), signal = controller.signal;
+      let stall, settled = false;
+      const abort = () => xhr.abort(), touch = () => { clearTimeout(stall); stall = setTimeout(abort, 90000); };
+      const progress = event => {
+        if (settled || !current(job, controller)) return;
+        job.sent.set(index, event.loaded); touch(); scheduleQueue();
+      };
+      const clean = () => {
+        settled = true; clearTimeout(stall); signal.removeEventListener("abort", abort);
+        xhr.upload.removeEventListener("progress", progress);
+        if (job.controller === controller) job.sent.delete(index);
+      };
       xhr.open("PUT", endpoint("put", ticket)); xhr.setRequestHeader("Content-Type", "application/octet-stream");
-      xhr.upload.addEventListener("progress", event => { job.sent.set(index, event.loaded); touch(); scheduleQueue(); });
+      xhr.upload.addEventListener("progress", progress);
       xhr.addEventListener("load", () => {
         clean(); let result; try { result = JSON.parse(xhr.responseText); } catch { result = {}; }
         if (xhr.status >= 200 && xhr.status < 300) resolve(result); else reject(new Error(result.error || "文件上传未确认。"));
       });
       xhr.addEventListener("error", () => { clean(); reject(new Error("传输中断。")); });
-      xhr.addEventListener("abort", () => { clean(); reject(new Error(job.cancelling ? "已请求取消" : "传输停滞，请重试。")); });
+      xhr.addEventListener("abort", () => { clean(); reject(new Error("传输停滞，请重试。")); });
       signal.addEventListener("abort", abort, { once: true });
-      if (signal.aborted) { clean(); reject(new Error("已取消")); return; }
-      touch(); xhr.send(entry.file);
+      if (signal.aborted) { clean(); reject(new DOMException("已中止", "AbortError")); return; }
+      touch();
+      try { xhr.send(entry.file); } catch (error) { clean(); reject(error); }
     });
   }
-  function updateJob(job, status) {
-    if (!status || typeof status.state !== "string") throw new Error("传输状态不完整，请重试查询。");
+  // Only the current attempt can settle a group. Cancellation is an intent,
+  // not evidence that the device rolled back publication.
+  function updateJob(job, status, controller, reason) {
+    if (!current(job, controller)) return;
+    if (!["listing", "ready", "publishing", "done", "cancelled", "failed"].includes(status?.state))
+      throw new Error("传输状态不完整，请重试查询。");
     job.received = Math.max(job.received, Number(status.received) || 0);
     job.completed = Math.max(job.completed, Number(status.completed) || 0);
-    if (status.message) job.note = status.message;
-    if (["done", "cancelled", "failed"].includes(status.state)) job.state = status.state;
-    if (status.state === "publishing") { job.state = "publishing"; job.note = status.message || "正在发布，等待设备确认"; }
-    scheduleQueue(); return status;
-  }
-  async function processJob(job) {
-    job.controller = new AbortController(); const signal = job.controller.signal;
-    job.state = "listing"; job.note = "登记文件清单"; renderQueue();
-    if (!job.group) { job.beginSent = true; job.group = (await api(beginPayload(job), signal, true)).group; }
-    const previous = updateJob(job, await api({ op: "status", group: job.group }, signal, true));
-    if (previous.state === "done" || previous.state === "cancelled") return;
-    if (previous.state === "failed") throw new Error(previous.message || "这组文件已失败，请取消后重新上传。");
-    if (previous.state === "listing") {
-      for (let offset = job.manifestOffset; offset < job.files.length; offset += 64) {
-        const files = job.files.slice(offset, offset + 64).map(({ path, size, directory, target }) =>
-          ({ path, size, ...(directory ? { directory: true } : {}), ...(target ? { target } : {}) }));
-        await api({ op: "manifest", group: job.group, offset, files }, signal, true);
-        job.manifestOffset = offset + files.length; await pause(0);
-      }
-      updateJob(job, await api({ op: "seal", group: job.group }, signal, true));
+    if (terminal(status)) {
+      job.state = status.state;
+      if (job.state === "failed") job.note = status.message || reason || "上传失败，请查看目标。";
+      else if (job.state === "cancelled") job.note = "已取消";
+      else job.note = job.restore ? "待恢复 · 请在掌机确认" : job.cancelRequested ? "已发布，保留完成结果" : "已完成 · 设备已确认";
+      releaseFiles(job);
+      controller.abort();
+    } else if (status.state === "publishing") {
+      job.finishSent = true; releaseFiles(job);
+      job.state = "publishing"; job.note = status.message || "正在发布，等待设备确认";
     }
-    if (job.state !== "publishing") {
-      if (terminal(job)) return;
-      if (job.state === "failed") throw new Error(job.note || "清单未通过核对");
-      job.state = "uploading"; job.note = "正在传输"; let next = 0, failure;
+    scheduleQueue();
+    return status.state;
+  }
+  async function processJob(job, controller = new AbortController(), cancelNow = false) {
+    if (terminal(job)) return;
+    job.controller = controller;
+    const live = () => current(job, controller);
+    const merge = (status, reason) => updateJob(job, status, controller, reason);
+    const request = async (op, fields = {}) => {
+      const data = await api({ op, group: job.group, ...fields }, controller.signal, true);
+      if (!live()) throw new DOMException("已中止", "AbortError");
+      return data;
+    };
+    job.count ??= job.files.length;
+    if (job.cancelRequested) {
+      releaseFiles(job);
+      if (!job.group && !job.beginSent) { merge({ state: "cancelled" }); return; }
+    }
+    job.state = job.cancelRequested ? "cancelling" : job.finishSent ? "publishing" : "listing";
+    job.note = job.cancelRequested ? "正在核对取消结果" : job.finishSent ? "正在核对发布结果" : "登记文件清单";
+    renderQueue();
+    if (!job.group) {
+      job.beginSent = true;
+      const started = await api(beginPayload(job), controller.signal, true);
+      if (!live()) return;
+      if (!started?.group) throw new Error("设备未返回上传组，请重试查询。");
+      job.group = started.group;
+    }
+    const poll = async () => {
+      for (let i = 0; live() && i < 120; i++) {
+        await pause(Math.min(1200 + i * 200, 5000), controller.signal);
+        if (!live()) return;
+        if (merge(await request("status")) !== "publishing") break;
+      }
+      if (live()) throw new Error("设备尚未确认结果，请稍后查询。");
+    };
+    async function upload() {
+      job.state = "uploading"; job.note = "正在传输"; renderQueue();
+      let next = 0, failure;
       const worker = async () => {
-        while (next < job.files.length && !failure && !signal.aborted) {
+        while (live() && next < job.files.length && !failure) {
           const index = next++, entry = job.files[index]; if (entry.directory) continue;
           try {
-            const slot = await api({ op: "slot", group: job.group, index }, signal, true); if (slot.done) continue;
-            try { updateJob(job, await sendFile(slot.ticket, entry, job, index)); }
+            const slot = await request("slot", { index });
+            if (slot.done || !live() || job.finishSent) continue;
+            try { merge(await sendFile(slot.ticket, entry, job, index, controller)); }
             catch (error) {
-              if (signal.aborted) throw error;
-              // Reconcile an uncertain PUT before another attempt can send its body.
-              const receipt = await api({ op: "slot", group: job.group, index }, signal, true);
+              if (!live()) return;
+              // Only the original slot can prove that an uncertain PUT landed.
+              const receipt = await request("slot", { index });
               if (!receipt.done) throw error;
             }
-            if (job.state === "failed" || job.state === "cancelled") throw new Error(job.note || "上传已结束");
           } catch (error) { failure = error; }
         }
       };
       await Promise.all([worker(), worker()]);
       if (failure) throw failure;
-      if (signal.aborted) throw new DOMException("已取消", "AbortError");
-      updateJob(job, await api({ op: "finish", group: job.group }, signal, true));
     }
-    let polls = 0;
-    while (!["done", "cancelled", "failed"].includes(job.state)) {
-      job.note = "等待设备确认发布"; scheduleQueue(); await pause(Math.min(1200 + polls++ * 200, 5000));
-      updateJob(job, await api({ op: "status", group: job.group }, signal, true));
-      if (polls >= 120) throw new Error("发布仍未确认。可以稍后重试查询，不会再次传送已收妥文件。");
-    }
-    if (job.state === "failed") throw new Error(job.note || "发布失败");
-  }
-  async function runQueue() {
-    if (state.running) return; state.running = true;
+    let phase = cancelNow ? null : merge(await request("status"));
+    if (!live()) return;
+    if (phase === "publishing") return poll();
     try {
-      for (;;) {
-        const job = state.jobs.find(candidate => candidate.state === "queued"); if (!job) break;
-        try {
-          if (job.cancelRequested) await cancelJob(job); else await processJob(job);
-          if (job.state === "done") { job.note = job.restore ? "待恢复 · 请在掌机确认" : "已完成 · 设备已确认"; job.files = []; if (state.listing?.id === job.parent) await load(job.parent); }
-          if (job.state === "cancelled") job.files = [];
-        } catch (error) { if (!job.cancelling && !terminal(job)) { job.state = "interrupted"; job.note = error.message; } }
-        finally {
-          job.controller = null; job.sent.clear();
-          state.jobs = [...state.jobs.filter(candidate => !terminal(candidate)), ...state.jobs.filter(terminal).slice(-8)];
-          renderQueue();
+      if (job.cancelRequested) {
+        phase = merge(await request("cancel"));
+      } else {
+        if (phase === "listing") {
+          if (job.finishSent) throw new Error("清单状态已变化，请核对目标。");
+          for (let offset = job.manifestOffset; offset < job.files.length && live(); offset += 64) {
+            const files = job.files.slice(offset, offset + 64).map(({ path, size, directory, target }) =>
+              ({ path, size, ...(directory ? { directory: true } : {}), ...(target ? { target } : {}) }));
+            const receipt = await request("manifest", { offset, files });
+            if (receipt?.state) phase = merge(receipt);
+            if (phase !== "listing") break;
+            job.manifestOffset = offset + files.length; await pause(0);
+          }
+          if (!live()) return;
+          if (phase === "listing") phase = merge(await request("seal"));
+        }
+        if (live() && phase === "ready") {
+          if (!job.finishSent) {
+            await upload();
+            if (!live()) return;
+            if (job.finishSent) return poll();
+          }
+          // Every slot has been acknowledged. A retry can only query or finish.
+          job.finishSent = true; releaseFiles(job);
+          job.state = "publishing"; job.note = "等待设备确认发布"; renderQueue();
+          phase = merge(await request("finish"));
         }
       }
-    } finally { state.running = false; renderQueue(); }
+    } catch (error) {
+      if (!live()) return;
+      // A dropped finish/cancel reply or a rejected manifest can mask a
+      // committed result. Never infer the device state from a transport error.
+      phase = merge(await request("status"), error.message);
+      if (live() && phase !== "publishing") throw error;
+    }
+    if (live()) return poll();
+  }
+  async function attempt(job, cancelNow = false) {
+    const controller = new AbortController();
+    try {
+      await processJob(job, controller, cancelNow);
+    } catch (error) {
+      if (!current(job, controller)) return;
+      if (!job.group && !job.cancelRequested && [400, 409, 507].includes(error.http)) {
+        updateJob(job, { state: "failed", message: error.message }, controller);
+      } else {
+        job.state = "interrupted";
+        job.note = (job.cancelRequested ? "取消结果待核对：" : job.finishSent ? "发布结果待核对：" : "传输中断：") + error.message;
+      }
+    } finally {
+      if (job.controller === controller) {
+        job.controller = null; job.sent.clear(); trimQueue(); renderQueue();
+        if (job.state === "done" && state.listing?.id === job.parent && !state.closed) await load(job.parent);
+      }
+    }
+  }
+  async function runQueue() {
+    if (state.running || state.closed) return; state.running = true;
+    try {
+      while (!state.closed) {
+        const job = state.jobs.find(candidate => candidate.state === "queued"); if (!job) break;
+        await attempt(job);
+      }
+    } finally { state.running = false; }
   }
   async function cancelJob(job) {
-    if (job.cancelling || terminal(job)) return;
-    job.cancelRequested = true; job.cancelling = true; job.controller?.abort(); job.note = "正在取消并核对结果"; renderQueue();
-    try {
-      // Reuse the begin request identity if its response was lost; never leave an unknown group behind.
-      if (!job.group && job.beginSent) job.group = (await api(beginPayload(job))).group;
-      if (job.group) {
-        const status = updateJob(job, await api({ op: "cancel", group: job.group }));
-        if (!["done", "cancelled", "failed"].includes(status.state)) { job.state = "interrupted"; job.note = "取消尚未确认，请重试查询。"; }
-        else { job.state = status.state === "done" ? "done" : "cancelled"; job.note = status.state === "done" ? "已发布，保留完成结果" : "已取消"; job.files = []; }
-      } else { job.state = "cancelled"; job.note = "已取消"; job.files = []; }
-    } catch (error) { job.state = "interrupted"; job.note = `取消结果待核对：${error.message}`; }
-    finally { job.cancelling = false; renderQueue(); }
+    if (job.cancelRequested || terminal(job) || state.closed) return;
+    job.cancelRequested = true; job.controller?.abort();
+    await attempt(job, true);
   }
+  const cards = new Map();
   let queueFrame = false;
   function scheduleQueue() {
-    if (queueFrame) return; queueFrame = true; setTimeout(() => { queueFrame = false; renderQueue(); }, 150);
+    if (queueFrame || $("transfers").hidden) return;
+    queueFrame = true;
+    setTimeout(() => {
+      queueFrame = false;
+      for (const [job, card] of cards) updateCard(job, card);
+    }, 150);
+  }
+  function retry(job) {
+    if (job.state !== "interrupted" || job.controller || !state.jobs.includes(job)) return;
+    job.state = "queued"; job.note = "等待核对"; renderQueue(); runQueue();
+  }
+  function removeRecord(job) {
+    if (job.controller || !(job.state === "failed" || job.state === "interrupted")) return;
+    releaseFiles(job);
+    state.jobs = state.jobs.filter(other => other !== job); renderQueue();
+  }
+  function createCard(job) {
+    const row = el("article", "transfer"), progress = el("progress"), note = el("p"), actions = el("div");
+    progress.max = Math.max(job.bytes, 1); progress.setAttribute("aria-label", `${job.name} 上传进度`);
+    row.append(el("strong", "", job.name), el("p", "", `到 ${job.parentName} · ${bytes(job.bytes)}`), progress, note, actions);
+    return { row, progress, note, actions };
+  }
+  function updateCard(job, card) {
+    const { progress, note, actions } = card;
+    progress.value = job.state === "done" ? progress.max : Math.min(job.bytes, job.received + [...job.sent.values()].reduce((a, b) => a + b, 0));
+    const text = job.state === "failed" ? `失败 · ${job.note}` : job.note;
+    if (note.textContent !== text) note.textContent = text;
+    // Keep the same cancel control (including keyboard focus) across phases.
+    const mode = job.state === "interrupted" || terminal(job) ? job.state : job.cancelRequested ? "stopping" : "active";
+    if (card.mode === mode) return;
+    card.mode = mode;
+    const controls = [];
+    if (job.state === "interrupted")
+      controls.push(button(uncertain(job) ? "查询结果" : "重试 / 查询", () => retry(job)));
+    if (!terminal(job) && !job.cancelRequested) controls.push(button("取消", () => cancelJob(job)));
+    if (job.state === "failed" || uncertain(job)) {
+      controls.push(button("查看目标", () => {
+        if (globalThis.getComputedStyle?.($("transfers")).position === "fixed") showQueue(false);
+        return load(job.parent, { trail: job.trail?.slice() });
+      }));
+    }
+    if (job.state === "failed" || job.state === "interrupted")
+      controls.push(button("移除记录", () => removeRecord(job)));
+    actions.replaceChildren(...controls);
   }
   function renderQueue() {
-    const active = state.jobs.filter(job => !terminal(job)); $("queue-count").textContent = String(active.length);
-    const list = $("queue-list"); list.replaceChildren();
-    const shown = [...active, ...state.jobs.filter(terminal).slice(-8).reverse()].slice(0, 24);
-    if (!shown.length) list.append(el("p", "muted", "还没有传输任务。"));
-    for (const job of shown) {
-      const row = el("article", "transfer"); row.append(el("strong", "", job.name), el("p", "", `到 ${job.parentName} · ${bytes(job.bytes)}`));
-      const progress = document.createElement("progress"); progress.max = Math.max(job.bytes, 1);
-      progress.value = job.state === "done" ? progress.max : Math.min(job.bytes, job.received + [...job.sent.values()].reduce((a, b) => a + b, 0));
-      progress.setAttribute("aria-label", `${job.name} 上传进度`); row.append(progress, el("p", "", job.note));
-      if (job.state === "interrupted") row.append(button("重试 / 查询", () => { if (job.controller || job.cancelling) return; job.state = "queued"; job.note = "等待核对"; renderQueue(); runQueue(); }));
-      if (!terminal(job)) { const cancel = button("取消", () => cancelJob(job)); cancel.disabled = job.cancelling; row.append(cancel); }
-      list.append(row);
+    const list = $("queue-list"), scroll = list.scrollTop, focus = document.activeElement;
+    const counts = { running: 0, queued: 0, interrupted: 0, uncertain: 0, failed: 0, done: 0, cancelled: 0 };
+    const active = [], others = [];
+    for (const job of state.jobs) {
+      const category = uncertain(job) ? "uncertain" : Object.hasOwn(counts, job.state) ? job.state : "running";
+      counts[category]++;
+      if (category !== "running") others.push(job);
+      else if (job.cancelRequested) active.push(job);
+      else active.unshift(job); // The single FIFO sender precedes cancellation checks.
     }
-    if (active.length > 24) list.append(el("p", "muted", `另有 ${active.length - 24} 组等待；按加入顺序处理。`));
+    $("queue-count").textContent = String(state.jobs.length - counts.done - counts.cancelled);
+    const labels = { running: "进行中", queued: "等待", interrupted: "中断", uncertain: "待核对", failed: "失败", done: "完成", cancelled: "已取消" };
+    $("queue-summary").textContent = Object.entries(counts).filter(([, count]) => count)
+      .map(([key, count]) => `${labels[key]} ${count}`).join(" · ");
+    // Leave at least one paged row even during a burst of cancel requests.
+    others.unshift(...active.splice(QUEUE_ROWS - 1));
+    const size = QUEUE_ROWS - active.length, pages = Math.max(1, Math.ceil(others.length / size));
+    state.queuePage = Math.max(0, Math.min(state.queuePage, pages - 1));
+    const first = state.queuePage * size;
+    const shown = [...active, ...others.slice(first, first + size)];
+    $("queue-pages").hidden = pages === 1;
+    $("queue-previous").disabled = state.queuePage === 0;
+    $("queue-next").disabled = state.queuePage + 1 === pages;
+    $("queue-page").textContent = `${state.queuePage + 1} / ${pages}`;
+    $("clear-complete").hidden = !counts.done && !counts.cancelled;
+    for (const job of cards.keys()) if (!shown.includes(job)) cards.delete(job);
+    const rows = shown.map(job => {
+      if (!cards.has(job)) cards.set(job, createCard(job));
+      const card = cards.get(job); updateCard(job, card);
+      card.row.className = job === active[0] ? "transfer current" : "transfer";
+      return card.row;
+    });
+    if (!rows.length) rows.push(el("p", "muted", "还没有传输任务。"));
+    if (rows.length !== list.children.length || rows.some((row, i) => row !== list.children[i])) {
+      list.replaceChildren(...rows);
+      if (focus?.isConnected && document.activeElement !== focus) focus.focus({ preventScroll: true });
+      list.scrollTop = scroll;
+    }
   }
+  for (const [id, delta] of [["queue-previous", -1], ["queue-next", 1]]) {
+    $(id).addEventListener("click", () => {
+      state.queuePage += delta; renderQueue(); $("queue-list").scrollTop = 0;
+      if ($(id).disabled) $(delta > 0 ? "queue-previous" : "queue-next").focus();
+    });
+  }
+  globalThis.addEventListener?.("pagehide", () => {
+    state.closed = true; state.listAbort?.abort();
+    for (const job of state.jobs) {
+      if (terminal(job) || !job.controller) continue;
+      job.controller.abort(); job.controller = null; job.sent.clear();
+      job.state = "interrupted"; job.note = "连接已关闭，请重新核对结果。";
+    }
+  });
+  globalThis.addEventListener?.("pageshow", event => {
+    if (event.persisted) { state.closed = false; renderQueue(); runQueue(); }
+  });
   $("refresh").addEventListener("click", () => load());
   $("queue-toggle").addEventListener("click", () => showQueue($("transfers").hidden));
   $("queue-close").addEventListener("click", () => showQueue(false));
-  $("clear-complete").addEventListener("click", () => { state.jobs = state.jobs.filter(job => !terminal(job)); renderQueue(); });
+  $("clear-complete").addEventListener("click", () => { state.jobs = state.jobs.filter(job => !archived(job)); renderQueue(); });
   $("deselect").addEventListener("click", () => { resetSelection(); renderItems(); });
   $("edit-cancel").addEventListener("click", () => $("editor").close());
   $("viewer-close").addEventListener("click", () => $("viewer").close());

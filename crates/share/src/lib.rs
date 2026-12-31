@@ -123,6 +123,18 @@ pub enum Failure {
     Storage,
 }
 
+impl Failure {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Invalid => "请求无效",
+            Self::Expired => "链接或文件已失效",
+            Self::Busy => "传输繁忙，请稍后重试",
+            Self::Conflict(message) => message,
+            Self::Storage => "请检查存储位置和可用空间",
+        }
+    }
+}
+
 impl From<std::io::Error> for Failure {
     fn from(_: std::io::Error) -> Self {
         Self::Storage

@@ -1,4 +1,4 @@
-//! Run alone with --ignored --nocapture --test-threads=1. Metrics include both
+//! Run the load test alone with --ignored --nocapture --test-threads=1. Metrics include both
 //! ends of the loopback connections and the sampler in the same Linux process.
 use super::*;
 use crate::{serve, Admission, Scope, Server, Zone};
@@ -313,4 +313,125 @@ fn loopback_transfers() {
         pss(),
         fds()
     );
+}
+
+// Pause the destination on either side of its real publication permit. No
+// wall-clock race is needed to compare the HTTP and handheld receipts.
+struct Paused {
+    room: Dir,
+    before: bool,
+    fail: bool,
+    entered: Arc<AtomicBool>,
+    resume: Arc<AtomicBool>,
+}
+
+impl Destination for Paused {
+    fn room(&self) -> &Dir {
+        &self.room
+    }
+    fn validate(&self, _: &Member) -> Result<()> {
+        Ok(())
+    }
+    fn publish(&self, _: &[Member], permit: &dyn Fn() -> Result<()>) -> Result<()> {
+        if !self.before {
+            permit()?;
+        }
+        self.entered.store(true, Ordering::Release);
+        wait_for(|| self.resume.load(Ordering::Acquire));
+        if self.before {
+            permit()?;
+        }
+        if self.fail {
+            return Err(Failure::Storage);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn http_cancel_on_both_sides_of_publication_preserves_the_final_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let inbox = Arc::new(setup(tmp.path(), Arc::default()));
+    let server = serve(Ipv4Addr::LOCALHOST, inbox.clone()).unwrap();
+    for (before, fail, expected) in [
+        (true, false, "cancelled"),
+        (false, false, "done"),
+        (false, true, "failed"),
+    ] {
+        let entered = Arc::new(AtomicBool::new(false));
+        let resume = Arc::new(AtomicBool::new(false));
+        let room = tempfile::tempdir().unwrap();
+        let start = Begin {
+            request: Uuid::new_v4(),
+            parent: ROOT.into(),
+            name: expected.into(),
+            directory: true,
+            count: 0,
+            bytes: 0,
+        };
+        let result = inbox
+            .uploads
+            .begin(start, || {
+                Ok(Box::new(Paused {
+                    room: Dir::open(room.path())?,
+                    before,
+                    fail,
+                    entered: entered.clone(),
+                    resume: resume.clone(),
+                }))
+            })
+            .unwrap();
+        let group = result["group"].as_str().unwrap();
+        let send = |op: &str| post(&server, json!({"op":op,"group":group}));
+        assert_eq!(send("seal")["state"], "ready");
+        let final_status = thread::scope(|s| {
+            let finish = s.spawn(|| send("finish"));
+            wait_for(|| entered.load(Ordering::Acquire));
+            assert_eq!(send("status")["state"], "publishing");
+            assert_eq!(inbox.transfers()[0].cancellable, before);
+            let cancelled = send("cancel");
+            resume.store(true, Ordering::Release);
+            assert_eq!(
+                cancelled["state"],
+                if before { "cancelled" } else { "publishing" }
+            );
+            finish.join().unwrap()
+        });
+        assert_eq!(final_status["state"], expected);
+        assert_eq!(inbox.transfers()[0].status, expected);
+        if fail {
+            assert_eq!(final_status["message"], "发布结果待核对，请刷新目录");
+        }
+        for op in ["cancel", "cancel", "finish", "status"] {
+            assert_eq!(send(op), final_status);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Node, Playwright and a Chromium browser"]
+fn browser_uploads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy = Arc::new(Policy::default());
+    let inbox = Arc::new(setup(tmp.path(), policy.clone()));
+    let scope = Arc::new(Scope::management(
+        vec![(Zone::Inbox, inbox.clone())],
+        policy.clone(),
+    ));
+    let server = serve(Ipv4Addr::LOCALHOST, scope.clone()).unwrap();
+    let run = std::process::Command::new("node")
+        .arg("web/browser.mjs")
+        .env("WDECK_TEST_URL", server.url())
+        .status()
+        .unwrap();
+    server.close();
+    wait_for(|| server.clients() == 0 && !scope.active());
+    inbox.sweep();
+    wait_for(|| policy.active.load(Ordering::SeqCst) == 0);
+    assert!(run.success());
+    assert_eq!(
+        fs::read(inbox.path().join("receipt.bin")).unwrap(),
+        b"upload"
+    );
+    assert_eq!(fs::read_dir(inbox.path()).unwrap().count(), 1);
 }

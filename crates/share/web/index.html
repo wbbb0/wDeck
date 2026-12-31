@@ -20,7 +20,14 @@
       <div id="drop-zone"><div id="items" class="items" aria-live="polite" aria-busy="true"></div><div id="empty" class="empty" hidden><span>◇</span><h2>这里还没有文件</h2><p>可以从电脑或手机传入，也可以稍后刷新。</p></div></div>
       <div class="pagination"><button id="previous" class="quiet" disabled>上一页</button><span id="page-label"></span><button id="next" class="quiet" disabled>下一页</button></div>
     </section>
-    <aside id="transfers" aria-label="传输队列" hidden><div class="queue-heading"><h2>传输</h2><button id="queue-close" class="quiet" aria-label="关闭传输列表">收起</button></div><p class="muted">队列保留上传时的目录。服务确认发布后才算完成。</p><div id="queue-list"></div><button id="clear-complete" class="quiet">清除已结束记录</button></aside>
+    <aside id="transfers" aria-label="传输队列" hidden>
+      <div class="queue-heading"><h2>传输</h2><button id="queue-close" class="quiet" aria-label="关闭传输列表">收起</button></div>
+      <p id="queue-summary" class="muted" role="status"></p>
+      <div id="queue-list"></div>
+      <nav id="queue-pages" class="pagination" aria-label="传输分页" hidden><button id="queue-previous" class="quiet">上一页</button><span id="queue-page"></span><button id="queue-next" class="quiet">下一页</button></nav>
+      <p class="muted">设备确认发布后才算完成。移除记录不会撤销上传。</p>
+      <button id="clear-complete" class="quiet">清除已完成和已取消记录</button>
+    </aside>
   </main>
   <footer id="selection" hidden><span id="selected-count"></span><div id="selection-actions"></div><button id="deselect" class="quiet">取消选择</button></footer>
   <div id="message" role="status" hidden></div>

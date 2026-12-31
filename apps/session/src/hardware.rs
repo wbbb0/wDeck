@@ -16,6 +16,8 @@ pub enum Button {
     PowerUp,
     PowerMenu,
     PowerCancel,
+    PowerReady,
+    PowerLost,
     Lid,
     StockPower,
     Disconnected,
@@ -30,6 +32,7 @@ impl Button {
             "power-up" => Self::PowerUp,
             "power-menu" => Self::PowerMenu,
             "power-cancel" => Self::PowerCancel,
+            "power-ready" => Self::PowerReady,
             "lid-close" => Self::Lid,
             "stock-power" => Self::StockPower,
             _ => {
@@ -84,8 +87,8 @@ fn monitor(script: &Path, stop: &crossbeam_channel::Receiver<()>, tx: &Sender<Si
     for attempt in 0..2 {
         let stopping = run_bridge(script, stop, tx);
         if !stopping {
-            // Retire a half gesture before recovery or a replacement bridge.
-            let _ = tx.send(Signal::Chassis(Button::PowerCancel));
+            // Retire both the wake source and a half gesture before recovery.
+            let _ = tx.send(Signal::Chassis(Button::PowerLost));
         }
         let restored = recover(script) || recover(script);
         if stopping {
@@ -168,6 +171,11 @@ fn run_bridge(script: &Path, stop: &crossbeam_channel::Receiver<()>, tx: &Sender
         }
         match child.try_wait() {
             Ok(Some(_)) => break false,
+            Ok(None) if reader.is_finished() => {
+                // A live child with a closed request pipe is not a wake path.
+                finish(&mut child);
+                break false;
+            }
             Ok(None) => {}
             Err(_) => {
                 finish(&mut child);
@@ -195,15 +203,38 @@ fn finish(child: &mut Child) {
 impl Core {
     pub(super) fn chassis(&mut self, button: Button) -> Result<()> {
         use crate::idle::PowerPress;
-        if self.control.leaving.is_some() {
-            self.control.idle.finish_power_press();
-            return Ok(());
-        }
         match button {
+            Button::PowerReady => self.control.idle.power_key = true,
+            Button::PowerLost
+            | Button::StockPower
+            | Button::Disconnected
+            | Button::RecoveryFailed => {
+                self.control.idle.power_key = false;
+                self.control.idle.finish_power_press();
+                self.control.idle.reset();
+                if self.control.leaving.is_some() {
+                    return Ok(());
+                }
+                match button {
+                    Button::Disconnected => {
+                        eprintln!("wDeck: chassis input bridge stopped");
+                        self.inform("机身按键接管已停止，已恢复系统电源控制");
+                    }
+                    Button::StockPower => self.inform("电源控制由原厂服务处理"),
+                    Button::RecoveryFailed => {
+                        eprintln!("wDeck: stock power handler recovery pending");
+                        self.inform("机身按键接管已停止，原厂电源服务恢复待确认");
+                    }
+                    _ => (),
+                }
+            }
+            _ if self.control.leaving.is_some() => {
+                self.control.idle.finish_power_press();
+            }
             Button::PowerDown(pressed_at) => {
                 // Classify before activity can wake the panel or cancel blanking.
                 self.control.idle.power_down(Instant::now(), pressed_at);
-                self.idle_activity()?;
+                self.idle_activity();
             }
             Button::PowerUp => match self.control.idle.finish_power_press() {
                 Some(PowerPress::Lit) => {
@@ -212,29 +243,15 @@ impl Core {
                 }
                 Some(PowerPress::WakeOnly) => {
                     eprintln!("wDeck chassis power short=wake-only");
-                    self.idle_activity()?;
+                    self.idle_activity();
                 }
                 Some(PowerPress::SleepInProgress) | None => (),
             },
             Button::PowerCancel => {
                 self.control.idle.finish_power_press();
             }
-            Button::Disconnected => {
-                self.control.idle.finish_power_press();
-                eprintln!("wDeck: chassis input bridge stopped");
-                self.inform("机身按键接管已停止，已恢复系统电源控制");
-            }
-            Button::StockPower => {
-                self.control.idle.finish_power_press();
-                self.inform("电源控制由原厂服务处理");
-            }
-            Button::RecoveryFailed => {
-                self.control.idle.finish_power_press();
-                eprintln!("wDeck: stock power handler recovery pending");
-                self.inform("机身按键接管已停止，原厂电源服务恢复待确认");
-            }
             Button::Up | Button::Down => {
-                self.idle_activity()?;
+                self.idle_activity();
                 let target = self
                     .control
                     .snapshot
@@ -263,7 +280,7 @@ impl Core {
                 {
                     return Ok(());
                 }
-                self.idle_activity()?;
+                self.idle_activity();
                 if self
                     .focus
                     .active()
@@ -314,7 +331,7 @@ impl Core {
             }
             return Ok(());
         }
-        self.idle_activity()?;
+        self.control.idle.reset();
         self.stop_layout_observation()?;
         self.control.idle.begin_explicit_sleep();
         if self.workers.queue(Work::Sleep { lid, menu, seat }) {
@@ -342,6 +359,7 @@ mod tests {
         );
         assert_eq!(Button::parse("power-up"), Some(Button::PowerUp));
         assert_eq!(Button::parse("power-cancel"), Some(Button::PowerCancel));
+        assert_eq!(Button::parse("power-ready"), Some(Button::PowerReady));
         for raw in [
             "KEY_A",
             "shutdown",
@@ -376,6 +394,7 @@ import sys
 with pathlib.Path(__file__).with_name("log").open("a") as output:
     output.write("recover\n" if "--recover-lease" in sys.argv else "start\n")
 if "--lease" in sys.argv:
+    print("power-ready", flush=True)
     os.kill(os.getpid(), signal.SIGKILL)
 "#,
         )
@@ -386,7 +405,11 @@ if "--lease" in sys.argv:
         for _ in 0..2 {
             assert!(matches!(
                 events.try_recv().unwrap(),
-                Signal::Chassis(Button::PowerCancel)
+                Signal::Chassis(Button::PowerReady)
+            ));
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                Signal::Chassis(Button::PowerLost)
             ));
         }
         assert!(matches!(

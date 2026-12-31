@@ -245,7 +245,11 @@ struct Monitoring {
 impl Monitoring {
     fn entered_low_battery(&mut self, power: &wdeck_device::PowerState) -> bool {
         let was_low = self.low;
-        self.low = power.plugged == Some(false) && power.battery_percent.is_some_and(|v| v <= 12);
+        self.low = match (power.plugged, power.battery_percent) {
+            (Some(true), _) => false,
+            (Some(false), Some(percent)) => percent <= 12,
+            _ => return false,
+        };
         self.low && !was_low
     }
 
@@ -258,10 +262,13 @@ impl Monitoring {
     }
 
     fn controls_ready(&self) -> bool {
-        !self.power_failed
-            && ["inputplumber:xb360", "inputplumber:keyboard"]
-                .iter()
-                .all(|key| self.controller_nodes.contains_key(*key))
+        !self.power_failed && self.controllers_grabbed()
+    }
+
+    fn controllers_grabbed(&self) -> bool {
+        ["inputplumber:xb360", "inputplumber:keyboard"]
+            .iter()
+            .all(|key| self.controller_nodes.contains_key(*key))
     }
 
     fn clear_control_loss(&mut self) {
@@ -309,6 +316,19 @@ impl Monitoring {
 #[cfg(test)]
 mod monitoring_tests {
     use super::*;
+    #[test]
+    fn missing_power_does_not_rearm_the_low_battery_notice() {
+        let mut monitor = Monitoring::default();
+        let low = wdeck_device::PowerState {
+            plugged: Some(false),
+            battery_percent: Some(10),
+            ..Default::default()
+        };
+        assert!(monitor.entered_low_battery(&low));
+        assert!(!monitor.entered_low_battery(&Default::default()));
+        assert!(!monitor.entered_low_battery(&low));
+    }
+
     #[test]
     fn low_battery_warns_once_until_charging_or_recovery() {
         let mut monitor = Monitoring::default();
@@ -898,6 +918,9 @@ impl Core {
                 .control_timeout(self.managed, wdeck_launcher::gamescope_x86(), now);
         if let Some(text) = notice {
             self.inform(text);
+        }
+        if expired {
+            self.restore_main_on_control_loss();
         }
         if expired
             && self.control.leaving.is_none()

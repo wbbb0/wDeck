@@ -130,7 +130,7 @@ impl<P: Panel> Lease<P> {
 impl Lease<MainPanel> {
     pub(super) fn panel_active(&self, plugged: bool) -> bool {
         self.panel.0.active()
-            && !crate::idle::playing()
+            && crate::idle::playing() == Some(false)
             && self.panel.0.local_status().power.plugged == Some(plugged)
     }
 }

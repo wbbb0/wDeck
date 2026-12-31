@@ -357,6 +357,8 @@ class Bridge:
             selector.register(parent_fd, selectors.EVENT_READ, "parent")
             try:
                 self.scan(selector)
+                if self.handoff_sources:
+                    self.buttons.emit(b"power-ready\n")
                 self.loop(selector, input_fd)
             finally:
                 for source in list(self.streams):

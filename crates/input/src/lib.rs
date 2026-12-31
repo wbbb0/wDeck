@@ -435,6 +435,16 @@ impl PartialEq for SeatActivity {
 }
 impl Eq for SeatActivity {}
 
+/// Coverage of physical activity and evidence of possible wake sources are
+/// independent. An empty scan can be complete. The power key has its own bridge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActivityCoverage {
+    pub observed_at: std::time::Instant,
+    pub reliable: bool,
+    pub direct: bool,
+    pub proxy: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
     RoutesReady {
@@ -460,9 +470,7 @@ pub enum InputEvent {
         awake: bool,
     },
     Activity,
-    ActivityCoverage {
-        reliable: bool,
-    },
+    ActivityCoverage(ActivityCoverage),
     Stopped {
         generation: u64,
     },
@@ -620,7 +628,7 @@ pub enum PhysicalEvent {
     /// Physical evdev only; virtual/program-injected nodes excluded.
     LocalActivity {
         active: bool,
-        reliable: bool,
+        coverage: ActivityCoverage,
     },
     Connect {
         info: DeviceInfo,

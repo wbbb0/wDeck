@@ -293,7 +293,7 @@ impl Worker {
             Work::ReadStatus => {
                 self.status_queued.store(false, Ordering::Release);
                 match self.lane {
-                    DeviceLane::Local => Update::Local(self.device.local_status()),
+                    DeviceLane::Local => Update::Local(Instant::now(), self.device.local_status()),
                     DeviceLane::Audio => Update::Audio(self.device.audio_status()),
                     DeviceLane::RadioStatus => Update::Radio(self.device.radio_status()),
                     DeviceLane::Wireless | DeviceLane::Information | DeviceLane::WifiScan => {

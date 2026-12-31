@@ -1045,7 +1045,7 @@ fn safe_after_loss(event: &InputEvent) -> bool {
             | InputEvent::BottomIdle
             | InputEvent::BottomWake { .. }
             | InputEvent::Activity
-            | InputEvent::ActivityCoverage { .. }
+            | InputEvent::ActivityCoverage(_)
             | InputEvent::MainGate { .. }
     )
 }

@@ -8,6 +8,8 @@ use std::sync::{
 
 pub(crate) const TIMES: &[u32] = &[0, 60, 120, 300, 600, 900, 1800, 3600];
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const PROBE_VALID: Duration = Duration::from_secs(12);
+const COVERAGE_VALID: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
@@ -121,12 +123,14 @@ impl MainDisplay {
                 .is_some_and(|(at, lit)| at <= lit)
     }
 
-    fn request_wake(&mut self, now: Instant) {
+    fn request_wake(&mut self, now: Instant) -> bool {
         // While only the gate acknowledgment is pending, activity invalidates
         // the generation and the blank worker will never run.
-        if self.dark || self.blank == Some(Blank::Running) {
-            self.wake.get_or_insert(Wake::RetryAt(now));
+        if self.wake.is_some() || !(self.dark || self.blank == Some(Blank::Running)) {
+            return false;
         }
+        self.wake = Some(Wake::RetryAt(now));
+        true
     }
 
     fn wake_due(&self, now: Instant) -> bool {
@@ -220,10 +224,14 @@ pub(crate) struct State {
     pub settings: Settings,
     pub generation: Arc<AtomicU64>,
     last: Instant,
-    plugged: Option<bool>,
-    reliable: Option<Instant>,
+    blocked: bool,
+    power_at: Option<Instant>,
+    confirmed_power: Option<bool>,
+    coverage: Option<wdeck_input::ActivityCoverage>,
+    pub(super) power_key: bool,
+    no_wake_since: Option<Instant>,
     probe_at: Option<Instant>,
-    probe: Option<(Instant, Probe)>,
+    probe: Option<Probe>,
     display: MainDisplay,
     display_control: bool,
     sleeping: Option<PendingSleep>,
@@ -241,8 +249,12 @@ impl Default for State {
             settings: Settings::default(),
             generation: Arc::new(AtomicU64::new(0)),
             last: Instant::now(),
-            plugged: None,
-            reliable: None,
+            blocked: false,
+            power_at: None,
+            confirmed_power: None,
+            coverage: None,
+            power_key: false,
+            no_wake_since: None,
             probe_at: None,
             probe: None,
             display: MainDisplay::default(),
@@ -281,6 +293,7 @@ const REASONS: &[&str] = &[
     "system-display-policy",
     "startup-write",
     "steam-start-or-update",
+    "wake-source-unavailable",
 ];
 #[derive(Clone, Copy, Default)]
 struct Blockers(u32);
@@ -346,7 +359,7 @@ impl State {
         self.diagnostic = Some(diagnostic);
         true
     }
-    fn diagnose(&mut self, display: Blockers, sleep: Blockers) {
+    fn diagnose(&mut self, plugged: Option<bool>, display: Blockers, sleep: Blockers) {
         let phase = if !self.settings.enabled {
             "disabled"
         } else if self.sleep_in_progress(Instant::now()) {
@@ -363,17 +376,18 @@ impl State {
         let diagnostic = Diagnostic {
             display: display.0,
             sleep: sleep.0,
-            plugged: self.plugged,
+            plugged,
             phase,
-            deadlines: self
-                .settings
-                .deadlines(self.plugged.unwrap_or(false), self.display_control),
+            deadlines: plugged.map_or((0, 0), |ac| {
+                self.settings.deadlines(ac, self.display_control)
+            }),
         };
         // No strings or messages are allocated on an unchanged actor tick.
         if self.diagnostic_changed(diagnostic) {
-            eprintln!("wDeck idle phase={} power={} display_block={} sleep_block={} idle_s={} display_s={} sleep_s={}",
-                phase, self.plugged.map_or("unknown", |ac| if ac { "ac" } else { "battery" }),
-                display, sleep, self.last.elapsed().as_secs(), diagnostic.deadlines.0, diagnostic.deadlines.1);
+            eprintln!("wDeck idle phase={} power={} display_block={} sleep_block={} idle_s={} display_s={} sleep_s={} generation={}",
+                phase, plugged.map_or("unknown", |ac| if ac { "ac" } else { "battery" }),
+                display, sleep, self.last.elapsed().as_secs(), diagnostic.deadlines.0, diagnostic.deadlines.1,
+                self.generation.load(Ordering::Acquire));
         }
     }
     pub fn new(settings: Settings) -> Self {
@@ -437,10 +451,45 @@ impl State {
             self.accepted_sleep_until = Some(now + SLEEP_REQUEST_GRACE);
         }
     }
-    fn reset(&mut self) {
-        self.last = Instant::now();
+    pub(super) fn reset(&mut self) {
+        self.reset_at(Instant::now());
+    }
+    fn reset_at(&mut self, now: Instant) {
+        self.last = self.last.max(now);
         self.sleep_check = None;
         self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn wake_for(&mut self, reason: &'static str) {
+        if self.display.request_wake(Instant::now()) {
+            eprintln!(
+                "wDeck idle wake={} generation={}",
+                reason,
+                self.generation.load(Ordering::Acquire)
+            );
+        }
+    }
+
+    fn coverage_at(&self, now: Instant) -> Option<wdeck_input::ActivityCoverage> {
+        self.coverage
+            .filter(|v| now.duration_since(v.observed_at) < COVERAGE_VALID)
+    }
+
+    fn has_wake_source(&self, now: Instant, controllers: bool) -> bool {
+        self.power_key
+            || self
+                .coverage_at(now)
+                .is_some_and(|c| c.direct || c.proxy && controllers)
+    }
+
+    fn guard_dark(&mut self, now: Instant, can_wake: bool) {
+        // A brief rescan gap can hide every observer. Bound that gap even
+        // when the observer has stopped reporting altogether.
+        if !self.display.dark || can_wake {
+            self.no_wake_since = None;
+        } else if now.duration_since(*self.no_wake_since.get_or_insert(now)) >= COVERAGE_VALID {
+            self.wake_for("wake-source-lost");
+        }
     }
 
     fn settle_sleep_check(&mut self, expected: u64, allowed: bool, current: bool, now: Instant) {
@@ -509,32 +558,45 @@ impl State {
     }
 
     pub(super) fn seat_changed(&mut self, active: bool, observed_at: Instant) {
-        self.last = self.last.max(observed_at);
-        self.sleep_check = None;
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.reset_at(observed_at);
         self.probe = None;
         self.probe_at = (!active).then_some(observed_at);
-        self.reliable = None;
+        self.coverage = None;
+        self.no_wake_since = None;
     }
 
-    fn resumed(&self, offset: Duration) -> bool {
-        offset.saturating_sub(self.suspend_offset) >= RESUME_DELTA
-    }
-    fn observe_power(&mut self, plugged: Option<bool>, offset: Duration, now: Instant) -> bool {
-        let resumed = self.resumed(offset);
-        let changed = self.plugged != plugged || resumed;
+    fn observe_resume(&mut self, offset: Duration, now: Instant) -> bool {
+        let resumed = offset.saturating_sub(self.suspend_offset) >= RESUME_DELTA;
+        self.suspend_offset = self.suspend_offset.max(offset);
         if resumed {
             self.accepted_sleep_until = None;
             self.finish_power_press();
+            self.probe = None;
+            self.reset_at(now);
+            self.wake_for("resume");
         }
-        self.plugged = plugged;
-        self.suspend_offset = self.suspend_offset.max(offset);
-        if changed {
-            self.last = now;
-            self.sleep_check = None;
-            self.generation.fetch_add(1, Ordering::AcqRel);
+        resumed
+    }
+
+    fn observe_power(&mut self, prior: Option<bool>, plugged: Option<bool>, at: Instant) -> bool {
+        if self.power_at.is_some_and(|last| at <= last) {
+            return false;
         }
-        changed
+        self.power_at = Some(at);
+        if prior != plugged {
+            self.probe = None;
+            self.reset();
+        }
+        if let Some(ac) = plugged {
+            if self
+                .confirmed_power
+                .replace(ac)
+                .is_some_and(|was| was != ac)
+            {
+                self.wake_for("power-edge");
+            }
+        }
+        true
     }
 }
 pub(super) fn controls_display() -> bool {
@@ -658,69 +720,108 @@ impl Core {
         db::set(&self.db, "idle_power", &settings)?;
         let enabled = settings.enabled;
         self.control.idle.settings = settings;
-        self.idle_activity()?;
-        self.send_input(Input::SetIdleTracking(enabled))?;
+        self.control.idle.reset();
+        self.control.idle.wake_for("interaction");
+        self.idle_wake();
+        self.send_input(Input::SetIdleTracking(
+            enabled || self.control.idle.input_blocked(),
+        ))?;
         self.render_page(role)
     }
-    pub(super) fn idle_activity(&mut self) -> Result<()> {
+    pub(super) fn idle_activity(&mut self) {
         self.control.idle.reset();
-        self.control.idle.display.request_wake(Instant::now());
+        self.control.idle.wake_for("physical");
         self.idle_wake();
-        Ok(())
+    }
+    pub(super) fn restore_main_on_control_loss(&mut self) {
+        self.control.idle.wake_for("control-timeout");
+        self.idle_wake();
     }
     fn idle_wake(&mut self) {
         let now = Instant::now();
-        if self.control.idle.display.wake_due(now) {
+        if self.control.idle.display.wake_due(now) && self.monitor.seat.accepts_input() {
             let queued = self.workers.queue(Work::WakeMain);
             self.control.idle.display.wake_dispatched(queued, now);
         }
     }
-    pub(super) fn idle_input(&mut self, event: &InputEvent) -> Result<()> {
-        match event {
-            InputEvent::MainGate { awake: false } => {
-                if let Some(Blank::Gate { expected, plugged }) = self.control.idle.display.blank {
-                    let generation = self.control.idle.generation.clone();
-                    if generation.load(Ordering::Acquire) == expected
-                        && self.workers.queue(Work::SleepMain {
-                            generation,
-                            expected,
-                            plugged,
-                        })
-                    {
-                        self.control.idle.display.blank = Some(Blank::Running);
-                    } else {
-                        self.control.idle.display.blank = None;
-                        self.idle_sync_main()?;
-                    }
-                }
-            }
-            InputEvent::Activity => self.idle_activity()?,
-            InputEvent::ActivityCoverage { reliable } => {
-                self.control.idle.reliable = reliable.then(Instant::now);
-                if !reliable {
-                    self.idle_activity()?;
-                }
-            }
-            InputEvent::DeviceAdded(_) | InputEvent::DeviceRemoved { .. } => {
-                self.idle_activity()?;
-            }
-            InputEvent::OutputLost { generation, .. } if *generation == self.focus.epoch => {
-                self.idle_activity()?;
-            }
-            _ => {}
+    pub(super) fn idle_gate(&mut self, awake: bool) -> Result<()> {
+        // Only one close can be outstanding. Even on cancellation it owns
+        // this slot until the ordered input worker drains its acknowledgment.
+        let Some(Blank::Gate { expected, plugged }) = self.control.idle.display.blank else {
+            return Ok(());
+        };
+        if awake {
+            return Ok(());
+        }
+        let generation = self.control.idle.generation.clone();
+        let queued = self.monitor.seat.power_seat().is_some_and(|seat| {
+            generation.load(Ordering::Acquire) == expected
+                && self.control.idle.settings.enabled
+                && !self.control.idle.display.dark
+                && self.control.idle.display.wake.is_none()
+                && !self.idle_display_blockers(Instant::now()).any()
+                && self.workers.queue(Work::SleepMain {
+                    seat,
+                    generation,
+                    expected,
+                    plugged,
+                })
+        });
+        self.control.idle.display.blank = queued.then_some(Blank::Running);
+        if !queued {
+            self.idle_sync_main()?;
         }
         Ok(())
     }
-    pub(super) fn idle_probe(&mut self, probe: Probe) {
-        self.control.snapshot.power = probe.power.clone();
-        self.control.idle.probe = Some((Instant::now(), probe));
+    pub(super) fn idle_input(&mut self, event: &InputEvent) {
+        match event {
+            InputEvent::Activity => self.idle_activity(),
+            InputEvent::ActivityCoverage(coverage) => {
+                let idle = &mut self.control.idle;
+                idle.coverage = Some(*coverage);
+                if !coverage.reliable
+                    || !idle.has_wake_source(Instant::now(), self.monitor.controllers_grabbed())
+                {
+                    idle.reset();
+                }
+            }
+            InputEvent::DeviceAdded(_) | InputEvent::DeviceRemoved { .. } => {
+                self.control.idle.reset();
+            }
+            InputEvent::OutputLost { generation, .. } if *generation == self.focus.epoch => {
+                self.control.idle.reset();
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn idle_power(&mut self, at: Instant, power: wdeck_device::PowerState) -> bool {
+        if !self
+            .control
+            .idle
+            .observe_power(self.control.snapshot.power.plugged, power.plugged, at)
+        {
+            return false;
+        }
+        if self.monitor.entered_low_battery(&power) {
+            self.local_banner("电量较低", "请接入电源或保存游戏");
+        }
+        self.control.snapshot.power = power;
+        true
+    }
+    pub(super) fn idle_probe(&mut self, mut probe: Probe) {
+        if self.idle_power(probe.sampled_at, std::mem::take(&mut probe.power)) {
+            if !probe.active || probe.playing != Some(false) {
+                self.control.idle.reset();
+            }
+            self.control.idle.probe = Some(probe);
+        }
     }
     pub(super) fn idle_sleep_checked(&mut self, expected: u64, allowed: bool, current: bool) {
         self.control
             .idle
             .settle_sleep_check(expected, allowed, current, Instant::now());
     }
-    pub(super) fn idle_sleep_report(&mut self, reply: SleepReply, current: bool) -> Result<()> {
+    pub(super) fn idle_sleep_report(&mut self, reply: SleepReply, current: bool) {
         let requested = self
             .control
             .idle
@@ -733,27 +834,29 @@ impl Core {
                 if current && self.control.idle.generation.load(Ordering::Acquire) == expected {
                     self.control.idle.sleep_check = Some((Instant::now(), false));
                 }
-                return Ok(());
+                return;
             }
             SleepReply::Cancelled => {
                 self.workers.queue(Work::Status);
-                return Ok(());
+                return;
             }
         };
         self.control
             .idle
             .sleep_result(requested, accepted, suspend_offset(), Instant::now());
         if current {
-            self.idle_activity()?;
-        }
-        if current && !accepted {
-            self.inform("系统未接受自动睡眠请求");
+            self.control.idle.reset();
+            if !accepted {
+                self.inform("系统未接受自动睡眠请求");
+            }
         }
         self.workers.queue(Work::Status);
-        Ok(())
     }
     pub(super) fn idle_main(&mut self, reply: MainReply) -> Result<()> {
         self.control.idle.display.reply(reply, Instant::now());
+        if reply == MainReply::Recovery(true) {
+            self.control.idle.wake_for("startup-recovery");
+        }
         self.idle_sync_main()
     }
     fn idle_sync_main(&mut self) -> Result<()> {
@@ -782,39 +885,77 @@ impl Core {
         }
         Ok(())
     }
+    fn idle_display_blockers(&self, now: Instant) -> Blockers {
+        let idle = &self.control.idle;
+        let probe = idle
+            .probe
+            .as_ref()
+            .filter(|p| now.duration_since(p.sampled_at) < PROBE_VALID);
+        let application = self
+            .focus
+            .current
+            .as_ref()
+            .is_none_or(|s| s.base.role.is_none());
+        Blockers::default()
+            .with(0, !idle.coverage_at(now).is_some_and(|c| c.reliable))
+            .with(1, self.control.snapshot.power.plugged.is_none())
+            .with(2, !self.focus.confirmed)
+            .with(3, self.monitor.route.forwarding())
+            .with(4, !self.monitor.controls_ready())
+            .with(5, self.control.leaving.is_some())
+            .with(6, application)
+            .with(7, probe.is_none())
+            .with(8, probe.is_some_and(|p| !p.active))
+            .with(9, probe.is_some_and(|p| p.playing != Some(false)))
+            .with(
+                22,
+                !idle.has_wake_source(now, self.monitor.controllers_grabbed()),
+            )
+    }
     pub(super) fn idle_tick(&mut self) -> Result<()> {
         if !self.managed {
             return Ok(());
         }
+        let now = Instant::now();
         let offset = suspend_offset();
-        if self.control.idle.resumed(offset) {
+        if self.control.idle.observe_resume(offset, now) {
             self.sync.wake();
             self.monitor.hud_sampling.retire();
             self.stop_layout_observation()?;
         }
         let plugged = self.control.snapshot.power.plugged;
-        if self
-            .control
-            .idle
-            .observe_power(plugged, offset, Instant::now())
+        let Some(seat) = self.monitor.seat.power_seat() else {
+            let blocked = Blockers::default().with(8, true);
+            self.control.idle.diagnose(plugged, blocked, blocked);
+            return Ok(());
+        };
+        let idle = &mut self.control.idle;
+        idle.guard_dark(
+            now,
+            idle.has_wake_source(now, self.monitor.controllers_grabbed()),
+        );
+        if self.focus.confirmed
+            && self
+                .focus
+                .current
+                .as_ref()
+                .is_some_and(|s| s.base.role.is_none())
         {
-            self.control.idle.display.request_wake(Instant::now());
-            self.control.idle.probe = None;
+            idle.wake_for("foreground-application");
+        } else if idle.probe.as_ref().is_some_and(|p| {
+            p.active && p.playing == Some(true) && now.duration_since(p.sampled_at) < PROBE_VALID
+        }) {
+            idle.wake_for("playback");
         }
         self.idle_wake();
         if !self.control.idle.settings.enabled {
             self.control.idle.diagnose(
+                plugged,
                 Blockers::default().with(18, true),
                 Blockers::default().with(18, true),
             );
             return Ok(());
         }
-        let Some(seat) = self.monitor.seat.power_seat() else {
-            let blocked = Blockers::default().with(8, true);
-            self.control.idle.diagnose(blocked, blocked);
-            return Ok(());
-        };
-        let now = Instant::now();
         if self
             .control
             .idle
@@ -824,35 +965,7 @@ impl Core {
         {
             self.control.idle.probe_at = Some(now);
         }
-        let reliable = self
-            .control
-            .idle
-            .reliable
-            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(3));
-        let probe = self
-            .control
-            .idle
-            .probe
-            .as_ref()
-            .filter(|(at, _)| now.duration_since(*at) < Duration::from_secs(12));
-        // Conservatively keep applications bright: this also covers players
-        // whose playback interface is unavailable. Never infer activity from UI.
-        let application = self
-            .focus
-            .current
-            .as_ref()
-            .is_none_or(|s| s.base.role.is_none());
-        let display_blocks = Blockers::default()
-            .with(0, !reliable)
-            .with(1, plugged.is_none())
-            .with(2, !self.focus.confirmed)
-            .with(3, self.monitor.route.forwarding())
-            .with(4, !self.monitor.controls_ready())
-            .with(5, self.control.leaving.is_some())
-            .with(6, application)
-            .with(7, probe.is_none())
-            .with(8, probe.is_some_and(|(_, p)| !p.active))
-            .with(9, probe.is_some_and(|(_, p)| p.playing));
+        let display_blocks = self.idle_display_blockers(now);
         let sleep_blocks = Blockers::default()
             .with(10, self.tasks.groups.keys().any(|k| k != "steam"))
             .with(11, !self.pending_player.is_empty())
@@ -882,25 +995,30 @@ impl Core {
                     || self.updater.prevent_sleep(),
             );
         let lit_blocked = display_blocks.any();
-        let sleep_blocked = sleep_blocks.any() || probe.is_none();
+        let sleep_blocked = sleep_blocks.any();
         let display_control = self.control.idle.display_control;
         let developer = display_control && developer_dark(&self.paths.runtime);
         let guarded = self.control.idle.sleep_guard_blocked();
         self.control.idle.diagnose(
+            plugged,
             display_blocks
                 .with(17, developer)
                 .with(19, !display_control),
             Blockers(display_blocks.0 | sleep_blocks.0).with(16, guarded),
         );
-        if sleep_blocked {
+        if sleep_blocked || lit_blocked {
             self.control.idle.interrupt_auto_sleep();
         }
-        if lit_blocked {
-            // Unblocking begins a full new grace interval, including after a
-            // device or seat reconnect. It also cancels queued auto-suspend.
-            return self.idle_activity();
+        if self.control.idle.blocked != lit_blocked {
+            self.control.idle.blocked = lit_blocked;
+            self.control.idle.reset_at(now);
         }
-        let plugged = plugged.unwrap_or(false);
+        if lit_blocked {
+            return Ok(());
+        }
+        let Some(plugged) = plugged else {
+            return Ok(());
+        };
         let due_action = due(
             &self.control.idle.settings,
             plugged,
@@ -965,11 +1083,23 @@ impl Core {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Probe {
+    pub sampled_at: Instant,
     pub active: bool,
-    pub playing: bool,
+    pub playing: Option<bool>,
     pub power: wdeck_device::PowerState,
+}
+#[cfg(test)]
+impl Default for Probe {
+    fn default() -> Self {
+        Self {
+            sampled_at: Instant::now(),
+            active: false,
+            playing: Some(false),
+            power: Default::default(),
+        }
+    }
 }
 fn bus(args: &[&str]) -> Option<serde_json::Value> {
     use std::process::{Command, Stdio};
@@ -1058,51 +1188,50 @@ fn check_sleep_work(
         && eligible()
         && current()
 }
-pub(crate) fn playing() -> bool {
+pub(crate) fn playing() -> Option<bool> {
     let started = Instant::now();
-    (|| {
-        let names = bus(&[
-            "--user",
-            "--json=short",
-            "call",
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-            "ListNames",
-        ])?;
-        let names = names.get("data")?.get(0)?.as_array()?;
-        let names: Vec<_> = names.iter().map(|v| v.as_str()).collect::<Option<_>>()?;
-        let players: Vec<_> = names
-            .into_iter()
-            .filter(|v| v.starts_with("org.mpris.MediaPlayer2."))
-            .collect();
-        if players.len() > 16 {
+    let names = bus(&[
+        "--user",
+        "--json=short",
+        "call",
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ListNames",
+    ])?;
+    let names = names.get("data")?.get(0)?.as_array()?;
+    let names: Vec<_> = names.iter().map(|v| v.as_str()).collect::<Option<_>>()?;
+    let players: Vec<_> = names
+        .into_iter()
+        .filter(|v| v.starts_with("org.mpris.MediaPlayer2."))
+        .collect();
+    if players.len() > 16 {
+        return None;
+    }
+    for name in players {
+        if started.elapsed() > Duration::from_secs(1) {
             return None;
         }
-        for name in players {
-            if started.elapsed() > Duration::from_secs(1) {
-                return None;
-            }
-            let status = bus(&[
-                "--user",
-                "--json=short",
-                "get-property",
-                name,
-                "/org/mpris/MediaPlayer2",
-                "org.mpris.MediaPlayer2.Player",
-                "PlaybackStatus",
-            ])?;
-            if status.get("data")?.get(0)?.as_str()? == "Playing" {
-                return Some(true);
-            }
+        let status = bus(&[
+            "--user",
+            "--json=short",
+            "get-property",
+            name,
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+            "PlaybackStatus",
+        ])?;
+        match status.get("data")?.get(0)?.as_str()? {
+            "Playing" => return Some(true),
+            "Stopped" | "Paused" => (),
+            _ => return None,
         }
-        Some(false)
-    })()
-    .unwrap_or(true)
+    }
+    Some(false)
 }
 impl Probe {
     pub(super) fn allows_sleep(&self, plugged: bool) -> bool {
-        self.active && !self.playing && self.power.plugged == Some(plugged)
+        self.active && self.playing == Some(false) && self.power.plugged == Some(plugged)
     }
 }
 
@@ -1111,9 +1240,13 @@ pub(crate) fn probe(device: &wdeck_device::Device) -> Probe {
     Probe {
         active: device.active(),
         playing,
+        sampled_at: Instant::now(),
         power: wdeck_device::power_state(),
     }
 }
+
+#[cfg(test)]
+mod regression;
 
 #[cfg(test)]
 mod tests {
@@ -1397,9 +1530,11 @@ mod tests {
         probe.power.plugged = Some(false);
         assert!(probe.allows_sleep(false));
         assert!(!probe.allows_sleep(true));
-        probe.playing = true;
+        probe.playing = Some(true);
         assert!(!probe.allows_sleep(false));
-        probe.playing = false;
+        probe.playing = None;
+        assert!(!probe.allows_sleep(false));
+        probe.playing = Some(false);
         probe.active = false;
         assert!(!probe.allows_sleep(false));
     }
@@ -1599,11 +1734,7 @@ mod tests {
         state.sleeping = None;
         state.display.reply(MainReply::Recovery(true), state.last);
         state.power_down(now, None);
-        state.observe_power(
-            Some(false),
-            state.suspend_offset + Duration::from_secs(5),
-            state.last,
-        );
+        state.observe_resume(state.suspend_offset + Duration::from_secs(5), state.last);
         assert_eq!(state.finish_power_press(), None);
         assert!(state.input_blocked());
     }
@@ -1613,16 +1744,21 @@ mod tests {
         let mut state = State::default();
         let before = state.last;
         let edge = before + Duration::from_secs(1);
-        state.reliable = Some(before);
+        state.coverage = Some(wdeck_input::ActivityCoverage {
+            observed_at: before,
+            reliable: true,
+            direct: true,
+            proxy: false,
+        });
         state.probe_at = Some(before);
-        state.probe = Some((before, Probe::default()));
+        state.probe = Some(Probe::default());
         state.sleeping = Some(PendingSleep::new(Duration::ZERO));
         let previous = state.generation.load(Ordering::Acquire);
         state.seat_changed(false, edge);
         assert_eq!(state.generation.load(Ordering::Acquire), previous + 1);
         assert_eq!(state.last, edge);
         assert_eq!(state.probe_at, Some(edge));
-        assert!(state.reliable.is_none() && state.probe.is_none());
+        assert!(state.coverage.is_none() && state.probe.is_none());
         assert_eq!(state.sleeping.as_ref().unwrap().offset, Duration::ZERO);
         state.seat_changed(true, edge + Duration::from_secs(20));
         assert_eq!(state.generation.load(Ordering::Acquire), previous + 2);
@@ -1645,7 +1781,7 @@ mod tests {
         assert!(!state.sleep_in_progress(now + SLEEP_REQUEST_GRACE));
 
         let resumed = offset + Duration::from_millis(100);
-        state.observe_power(Some(false), resumed, now + Duration::from_secs(1));
+        state.observe_resume(resumed, now + Duration::from_secs(1));
         assert!(!state.sleep_in_progress(now + Duration::from_secs(1)));
         // A sleep reply delivered after the actor observed the clock jump
         // cannot re-arm the acceptance deadline for that completed request.
@@ -1683,14 +1819,15 @@ mod tests {
         let offset = state.suspend_offset;
         let now = state.last;
         let epoch = state.generation.load(Ordering::Acquire);
-        assert!(state.observe_power(Some(false), offset, now));
-        assert!(!state.observe_power(Some(false), offset, now + Duration::from_secs(20)));
-        assert_eq!(state.last, now);
+        assert!(state.observe_power(None, Some(false), now));
+        let start = state.last;
+        assert!(state.observe_power(Some(false), Some(false), now + Duration::from_secs(20)));
+        assert_eq!(state.last, start);
         let ac = now + Duration::from_secs(30);
-        assert!(state.observe_power(Some(true), offset, ac));
-        assert_eq!(state.last, ac);
+        assert!(state.observe_power(Some(false), Some(true), ac));
+        assert!(state.last >= start);
         let resumed = ac + Duration::from_secs(1);
-        assert!(state.observe_power(Some(true), offset + Duration::from_secs(40), resumed));
+        assert!(state.observe_resume(offset + Duration::from_secs(40), resumed));
         assert_eq!(state.last, resumed);
         assert!(state.generation.load(Ordering::Acquire) >= epoch + 3);
     }

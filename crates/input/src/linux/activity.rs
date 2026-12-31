@@ -1,6 +1,6 @@
 //! Read-only physical input observation, off the output thread. No key content
 //! crosses this module; uinput and compositor-injected events are excluded.
-use crate::PhysicalEvent;
+use crate::{ActivityCoverage, PhysicalEvent};
 use evdev::{raw_stream::RawDevice, EventSummary, KeyCode};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,7 +42,9 @@ impl Monitor {
             let mut last_coverage = None;
             let mut scanned = Instant::now() - Duration::from_secs(2);
             let mut reliable = false;
+            let mut proxied = false;
             while !stopping.load(Ordering::Acquire) {
+                let was_reliable = reliable;
                 let rescan = scanned.elapsed() >= Duration::from_secs(1);
                 if rescan {
                     scanned = Instant::now();
@@ -60,9 +62,10 @@ impl Monitor {
                             }
                         })
                         .unwrap_or_default();
-                    let uncovered = scan(&mut devices, &proxy);
+                    let (uncovered, matched) = scan(&mut devices, &proxy);
+                    proxied = matched != 0;
                     reliable = uncovered.is_empty();
-                    let coverage = (uncovered, devices.len(), proxy.len());
+                    let coverage = (uncovered, devices.len(), matched);
                     if last_coverage.as_ref() != Some(&coverage) {
                         eprintln!("wDeck idle input coverage={} direct_nodes={} proxy_sources={} uncovered={:?}",
                             if reliable { "ready" } else { "unavailable" }, coverage.1, coverage.2, coverage.0);
@@ -70,6 +73,7 @@ impl Monitor {
                     }
                 }
                 let mut active = false;
+                let mut direct = false;
                 devices.retain(|_, device| {
                     match device.fetch_events() {
                         Ok(events) => {
@@ -99,7 +103,16 @@ impl Monitor {
                     // EVIOCGKEY still observes held state when another process
                     // owns an evdev grab. Holding a control is real activity.
                     match device.get_key_state() {
-                        Ok(keys) => active |= keys.iter().any(activity_key),
+                        Ok(keys) => {
+                            active |= keys.iter().any(activity_key);
+                            direct = direct
+                                || device
+                                    .supported_keys()
+                                    .is_some_and(|keys| keys.iter().any(activity_key))
+                                || device
+                                    .supported_relative_axes()
+                                    .is_some_and(|axes| axes.iter().next().is_some());
+                        }
                         Err(_) => reliable = false,
                     }
                     let controller = device
@@ -118,9 +131,17 @@ impl Monitor {
                     }
                     true
                 });
-                if (active || rescan)
+                if (active || rescan || was_reliable != reliable)
                     && output
-                        .try_send(PhysicalEvent::LocalActivity { active, reliable })
+                        .try_send(PhysicalEvent::LocalActivity {
+                            active,
+                            coverage: ActivityCoverage {
+                                observed_at: scanned,
+                                reliable,
+                                direct,
+                                proxy: proxied,
+                            },
+                        })
                         .is_ok()
                 {
                     if let Some(wake) = &wake {
@@ -154,11 +175,15 @@ fn axis_active(code: u16, value: i32, min: i32, max: i32) -> bool {
         (2 * value - span).abs() * 100 > span * 35
     }
 }
-fn scan(devices: &mut BTreeMap<PathBuf, RawDevice>, proxy: &[ProxySource]) -> BTreeSet<PathBuf> {
+fn scan(
+    devices: &mut BTreeMap<PathBuf, RawDevice>,
+    proxy: &[ProxySource],
+) -> (BTreeSet<PathBuf>, usize) {
     let mut uncovered = BTreeSet::new();
+    let mut matched = 0;
     let Ok(entries) = fs::read_dir("/sys/class/input") else {
         uncovered.insert(PathBuf::from("/sys/class/input"));
-        return uncovered;
+        return (uncovered, matched);
     };
     let mut present = std::collections::BTreeSet::new();
     for entry in entries {
@@ -193,6 +218,7 @@ fn scan(devices: &mut BTreeMap<PathBuf, RawDevice>, proxy: &[ProxySource]) -> BT
         }
         let node = Path::new("/dev/input").join(entry.file_name());
         if proxy.iter().any(|source| source.matches(&node, &sys)) {
+            matched += 1;
             devices.remove(&node);
             continue;
         }
@@ -223,7 +249,7 @@ fn scan(devices: &mut BTreeMap<PathBuf, RawDevice>, proxy: &[ProxySource]) -> BT
         devices.insert(node, raw);
     }
     devices.retain(|node, _| present.contains(node));
-    uncovered
+    (uncovered, matched)
 }
 
 struct ProxySource {

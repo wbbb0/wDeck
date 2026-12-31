@@ -1144,9 +1144,9 @@ impl Engine {
             PhysicalEvent::NativeControl { .. }
             | PhysicalEvent::MappedFrameStart { .. }
             | PhysicalEvent::MappedFrameEnd { .. } => {}
-            PhysicalEvent::LocalActivity { active, reliable } => {
+            PhysicalEvent::LocalActivity { active, coverage } => {
                 if self.idle_tracking {
-                    self.event(InputEvent::ActivityCoverage { reliable });
+                    self.event(InputEvent::ActivityCoverage(coverage));
                     if active {
                         self.activity(now);
                     }

@@ -771,11 +771,10 @@ impl Core {
                 self.cards();
                 self.refresh_activity()?;
             }
-            Update::Local(status) => {
-                if self.monitor.entered_low_battery(&status.power) {
-                    self.local_banner("电量较低", "请接入电源或保存游戏");
-                }
-                self.control.snapshot.merge_local(status);
+            Update::Local(at, status) => {
+                self.idle_power(at, status.power);
+                self.control.snapshot.main_backlight = status.main_backlight;
+                self.control.snapshot.bottom_backlight = status.bottom_backlight;
                 self.status();
                 self.update_device_controls()?;
             }
@@ -803,7 +802,7 @@ impl Core {
             Update::IdleSleepChecked(seat, expected, allowed) => {
                 self.idle_sleep_checked(expected, allowed, seat.current());
             }
-            Update::AutoSleepRequested(seat, ok) => self.idle_sleep_report(ok, seat.current())?,
+            Update::AutoSleepRequested(seat, ok) => self.idle_sleep_report(ok, seat.current()),
             Update::Brightness(reply) => {
                 if self.control.record_brightness(reply.ticket, reply.light) {
                     if let Some(error) = reply.error {
@@ -867,7 +866,7 @@ impl Core {
                 // in-flight request but never navigate a different page/seat.
                 self.control.idle.finish_explicit_sleep(ok);
                 if seat.current() {
-                    self.idle_activity()?;
+                    self.control.idle.reset();
                     if !ok {
                         self.inform("系统未接受休眠请求");
                     } else if let Some(dialog) = menu {

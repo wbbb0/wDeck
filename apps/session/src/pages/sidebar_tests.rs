@@ -141,7 +141,7 @@ fn sidebar_actor_uses_the_verified_application_and_keeps_overrides_separate() ->
     // refresh. Hardware observations must not resolve input layouts.
     core.control.layout_override = Some(Desktop);
     for event in [
-        crate::workers::Update::Local(Default::default()),
+        crate::workers::Update::Local(Instant::now(), Default::default()),
         crate::workers::Update::Radio(Default::default()),
         crate::workers::Update::Main(None),
         crate::workers::Update::Audio(Default::default()),

@@ -11,12 +11,12 @@ fn armada_ready_client_relaunches_without_dropping_the_new_bootstrap() -> anyhow
     fs::copy("/bin/bash", root.join("steam"))?;
     let wrapper = root.join("wrapper");
     fs::write(&wrapper, br#"#!/bin/bash
-if [[ $# != 2 ]]; then exit 0; fi
+[[ $1 == -nojoy && $# == 1 ]] || exit 2
 if [[ ! -e "$STEAM_ROOT/launched" ]]; then
     touch "$STEAM_ROOT/launched"
-    exec "$STEAM_ROOT/steam" -c 'for i in {1..250}; do [[ -e "$STEAM_ROOT/restart" ]] && exit 42; sleep .02; done' fixture -steamdeck -nojoy
+    exec "$STEAM_ROOT/steam" -c 'for i in {1..250}; do [[ -e "$STEAM_ROOT/restart" ]] && exit 42; sleep .02; done' fixture "$@"
 fi
-exec "$STEAM_ROOT/steam" -c 'for i in {1..250}; do [[ -e "$STEAM_ROOT/finish" ]] && exit 0; sleep .02; done' fixture -steamdeck -nojoy
+exec "$STEAM_ROOT/steam" -c 'for i in {1..250}; do [[ -e "$STEAM_ROOT/finish" ]] && exit 0; sleep .02; done' fixture "$@"
 "#)?;
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
     let mut steam = Steam {

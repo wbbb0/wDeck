@@ -55,7 +55,7 @@ mod linux {
         let delegated = match env::args().nth(1).as_deref() {
             Some("--guard-freeze") => exit(if guard_freeze() { 0 } else { 1 }),
             Some("--game-bwrap") => game_bwrap(),
-            Some("-steamdeck") => return client(),
+            Some("-nojoy") => return client(),
             Some("--delegated") => true,
             Some("--no-delegation") => false,
             _ => panic!("pass --delegated or --no-delegation in an isolated test environment"),
@@ -70,9 +70,9 @@ mod linux {
         fs::write(
             &wrapper,
             if delegated {
-                "#!/bin/sh\nexec \"$STEAM_ROOT/steam\" -steamdeck -nojoy --expect-first-terminated\n"
+                "#!/bin/sh\nexec \"$STEAM_ROOT/steam\" \"$@\" --expect-first-terminated\n"
             } else {
-                "#!/bin/sh\nexec \"$STEAM_ROOT/steam\" -steamdeck -nojoy\n"
+                "#!/bin/sh\nexec \"$STEAM_ROOT/steam\" \"$@\"\n"
             },
         )
         .unwrap();

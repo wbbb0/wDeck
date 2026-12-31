@@ -202,12 +202,17 @@ impl Process {
     }
 
     pub(crate) fn has_args(&self, values: &[&str]) -> bool {
+        self.matches_args(values, &[])
+    }
+
+    pub(crate) fn matches_args(&self, required: &[&str], forbidden: &[&str]) -> bool {
         read_bounded(&proc_path(self.identity.pid, "cmdline"), 32 * 1024).is_ok_and(|bytes| {
-            values.iter().all(|value| {
+            let has = |value: &&str| {
                 bytes
                     .split(|byte| *byte == 0)
                     .any(|part| part == value.as_bytes())
-            }) && same_process(self.identity)
+            };
+            required.iter().all(has) && !forbidden.iter().any(has) && same_process(self.identity)
         })
     }
 }

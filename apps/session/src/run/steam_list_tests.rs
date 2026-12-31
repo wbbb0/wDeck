@@ -14,8 +14,10 @@ fn steam_list_library_cold_start_and_already_open_client() -> anyhow::Result<()>
     script.write_all(
         br#"#!/bin/sh
 case "$#" in
-2) exec "$STEAM_ROOT/steam" -c 'sleep 8; :' -fixture -steamdeck -nojoy ;;
-*) printf '%s\n' "$4" >>"$STEAM_ROOT/uris"; sleep .08 ;;
+1) exec "$STEAM_ROOT/steam" -c 'sleep 8; :' -fixture "$@" ;;
+3) [ "$1" = -nojoy ] && [ "$2" = -ifrunning ] || exit 2
+   printf '%s\n' "$3" >>"$STEAM_ROOT/uris"; sleep .08 ;;
+*) exit 2 ;;
 esac
 "#,
     )?;

@@ -522,16 +522,16 @@ fn steam_commands_require_current_ownership_and_idle_evidence() {
         &wrapper,
         &format!(
             "#!/bin/sh
-[ \"$1\" = --desktop ] && [ \"$2\" = -nojoy ] && [ \"$STEAM_ROOT\" = '{}' ] || exit 2
+[ \"$1\" = -nojoy ] && [ -z \"${{GAMESCOPE_WAYLAND_DISPLAY+x}}\" ] && [ \"$STEAM_ROOT\" = '{}' ] || exit 2
 case \"$*\" in
   *-shutdown*) echo shutdown >> '{}'; touch '{}'; exit 0;;
   *steam://*) printf '%s\\n' \"$@\" >> '{}'; SteamAppId=42 SteamGameId=42 /bin/sleep 1.2 &
-    exec '{}' -c 'for i in {{1..80}}; do [ -e \"$1\" ] && exit 0; /bin/sleep .05; done' wdeck '{}' -steamdeck -nojoy -ifrunning \"$@\";;
+    exec '{}' -c 'for i in {{1..80}}; do [ -e \"$1\" ] && exit 0; /bin/sleep .05; done' wdeck '{}' \"$@\";;
 esac
 exec '{}' -c '
-\"$3\" -c \"echo ready > \\\"$4\\\"; for i in {{1..100}}; do [ -f \\\"$5\\\" ] && exit 0; /bin/sleep .05; done\" wdeck -steamdeck -nojoy
+\"$3\" -c \"echo ready > \\\"$4\\\"; for i in {{1..100}}; do [ -f \\\"$5\\\" ] && exit 0; /bin/sleep .05; done\" wdeck -child-update-ui
 \"$1\" -c \"for i in {{1..140}}; do [ -e \\\"$2\\\" ] && exit 0; /bin/sleep .05; done\" &
-for i in {{1..140}}; do [ -e \"$2\" ] && wait && exit 0; /bin/sleep .05; done' wdeck '{}' '{}' '{}' '{}' '{}' -steamdeck -nojoy
+for i in {{1..140}}; do [ -e \"$2\" ] && wait && exit 0; /bin/sleep .05; done' wdeck '{}' '{}' '{}' '{}' '{}' \"$@\"
 ",
             root.display(),
             commands.display(),
@@ -623,16 +623,11 @@ for i in {{1..140}}; do [ -e \"$2\" ] && wait && exit 0; /bin/sleep .05; done' w
         .find_map(|item| item.strip_prefix(b"WDECK_STEAM_CLIENT_ID="))
         .unwrap();
     let mut lookalike = Command::new(&main)
-        .args([
-            "-c",
-            "read -r line",
-            "wdeck",
-            "-steamdeck",
-            "-nojoy",
-            "-ifrunning",
-        ])
+        .args(["-c", "read -r line", "wdeck", "-nojoy", "-ifrunning"])
         .env("WDECK_STEAM_CLIENT_ID", std::str::from_utf8(token).unwrap())
         .env("DISPLAY", ":19")
+        .env("XDG_SESSION_DESKTOP", "wdeck")
+        .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
         .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();

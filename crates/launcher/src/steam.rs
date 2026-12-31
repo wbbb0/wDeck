@@ -980,16 +980,16 @@ impl SteamClient {
             && root.ppid == std::process::id()
             && binary.starts_with(&self.settings.steam_root)
             && (binary.ends_with("steam") || binary.ends_with("steam (deleted)"))
-            && root.has_args(&["-steamdeck", "-nojoy"])
-            && self.session_matches(root)
+            && armada_client_args(root)
+            && armada_session(&self.settings, &self.token, root)
             && processes
                 .values()
                 .filter(|p| main_candidate(p) && p.identity != root.identity)
                 .all(|p| {
                     process::is_descendant(processes, p, root.identity)
-                        && (p.has_args(&["-steamdeck", "-nojoy"])
-                            || p.has_args(&["-child-update-ui"]))
-                        && self.session_matches(p)
+                        && (armada_client_args(p)
+                            || p.matches_args(&["-child-update-ui"], &["-steamdeck", "-ifrunning"]))
+                        && armada_session(&self.settings, &self.token, p)
                         && p.exe().as_ref() == Some(&binary)
                 })
     }
@@ -1018,7 +1018,12 @@ impl SteamClient {
         if let Some(native) = &self.native {
             return native.owns_client(&self.settings, &self.token, client);
         }
-        owns_client(&self.settings, &self.token, client)
+        // Armada execs the client in place. The unreaped Child pins its PID
+        // through startup, the ready state and each exit-42 replacement.
+        self.bootstrap
+            .as_ref()
+            .is_some_and(|child| child.id() == client.identity.pid)
+            && owns_client(&self.settings, &self.token, client)
     }
 
     fn owned_member(
@@ -1035,12 +1040,6 @@ impl SteamClient {
         }
         process::is_descendant(processes, member, owner)
             || environment.is_some_and(|env| env.matches(STEAM_TOKEN, &self.token))
-    }
-
-    fn session_matches(&self, client: &Process) -> bool {
-        process::environment(client).is_some_and(|env| {
-            env.matches(STEAM_TOKEN, &self.token) && env.matches("DISPLAY", &self.settings.display)
-        })
     }
 
     fn has_steam_helpers(&self, processes: &BTreeMap<u32, Process>) -> bool {
@@ -1191,7 +1190,11 @@ impl SteamClient {
                 cmd.arg("-nojoy");
             }
         } else {
-            cmd.args(["--desktop", "-nojoy"])
+            // Armada's --desktop injects -steamdeck. Without either switch
+            // the vendor wrapper still supplies its runtime, but would write
+            // a Gamescope alias if it inherited the compositor socket.
+            cmd.arg("-nojoy")
+                .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
                 .env("STEAM_ROOT", &self.settings.steam_root)
                 .env("XDG_CURRENT_DESKTOP", "wDeck")
                 .env("XDG_SESSION_DESKTOP", "wdeck")
@@ -1282,7 +1285,7 @@ mod tests {
         let armada = client.control_command(&args).unwrap();
         assert_eq!(
             armada.get_args().collect::<Vec<_>>(),
-            ["--desktop", "-nojoy", "-ifrunning", "-shutdown"]
+            ["-nojoy", "-ifrunning", "-shutdown"]
         );
         assert!(armada
             .get_envs()
@@ -1405,11 +1408,12 @@ mod tests {
                 "-c",
                 "printf 'ready\\n'; read -r line; exit 42",
                 "steam",
-                "-steamdeck",
                 "-nojoy",
             ])
             .env(STEAM_TOKEN, &client.token)
             .env("DISPLAY", &client.settings.display)
+            .env("XDG_SESSION_DESKTOP", "wdeck")
+            .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1578,14 +1582,42 @@ pub(crate) fn main_candidate(process: &Process) -> bool {
     !process.dead() && process.comm == "steam"
 }
 
-pub(crate) fn owns_client(settings: &SteamSettings, token: &str, client: &Process) -> bool {
-    client.exe().is_some_and(|binary| {
-        binary.starts_with(&settings.steam_root)
-            && binary.file_name().is_some_and(|name| name == "steam")
-    }) && client.has_args(&["-steamdeck", "-nojoy"])
-        && process::environment(client).is_some_and(|env| {
-            env.matches(STEAM_TOKEN, token) && env.matches("DISPLAY", &settings.display)
+fn armada_session(settings: &SteamSettings, token: &str, client: &Process) -> bool {
+    process::environment(client).is_some_and(|env| {
+        env.matches(STEAM_TOKEN, token)
+            && env.matches("DISPLAY", &settings.display)
+            && env.matches("XDG_SESSION_DESKTOP", "wdeck")
+            && env.get("GAMESCOPE_WAYLAND_DISPLAY").is_none()
+    })
+}
+
+fn armada_client_args(client: &Process) -> bool {
+    client.matches_args(
+        &["-nojoy"],
+        &["-steamdeck", "-ifrunning", "-child-update-ui"],
+    )
+}
+
+fn armada_child(settings: &SteamSettings, token: &str, child: &Process) -> bool {
+    child.ppid == std::process::id()
+        && child.exe().is_some_and(|binary| {
+            binary.starts_with(&settings.steam_root)
+                && binary.file_name().is_some_and(|name| name == "steam")
         })
+        && armada_session(settings, token, child)
+}
+
+pub(crate) fn owns_client(settings: &SteamSettings, token: &str, client: &Process) -> bool {
+    armada_child(settings, token, client) && armada_client_args(client)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn owns_control(settings: &SteamSettings, token: &str, control: &Process) -> bool {
+    armada_child(settings, token, control)
+        && control.matches_args(
+            &["-nojoy", "-ifrunning"],
+            &["-steamdeck", "-child-update-ui"],
+        )
 }
 
 pub(crate) fn steam_helper(process: &Process) -> bool {

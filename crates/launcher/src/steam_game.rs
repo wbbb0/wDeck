@@ -10,7 +10,8 @@ use crate::{
     process::{self, Process, ProcessIdentity, GAME_TOKEN, STEAM_TOKEN},
     read_bounded,
     steam::{
-        game_app_matches, main_candidate, owns_client, NativeSession, SteamProcess, SteamSettings,
+        game_app_matches, main_candidate, owns_client, owns_control, NativeSession, SteamProcess,
+        SteamSettings,
     },
     EndDelivery, LauncherError, Result,
 };
@@ -430,9 +431,7 @@ fn control_process(
     if let Some(native) = native {
         return native.control_process(processes, settings, token, process);
     }
-    process.ppid == std::process::id()
-        && process.has_args(&["-ifrunning"])
-        && owns_client(settings, token, process)
+    owns_control(settings, token, process)
 }
 
 struct BrokerWorker {

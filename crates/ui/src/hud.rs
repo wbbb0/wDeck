@@ -259,21 +259,15 @@ const GAP: f32 = 8.;
 pub(super) fn place(area: HudArea) -> HudRect {
     let mut tracks: [HudRect; 14] = Default::default();
     tracks[0] = HudRect {
-        x: area.width - area.side,
-        y: 0.,
-        width: area.side,
-        height: area.height,
-    };
-    tracks[1] = HudRect {
         x: 0.,
         y: area.height - area.footer,
         width: area.width,
         height: area.footer,
     };
-    tracks[2] = area.keyboard.clone();
-    tracks[3] = area.editor.clone();
-    tracks[4] = area.landing.clone();
-    let mut count = 5;
+    tracks[1] = area.keyboard.clone();
+    tracks[2] = area.editor.clone();
+    let fixed = 3;
+    let mut count = fixed;
     for i in 0..9 {
         if area.close_mask & (1 << i) != 0 {
             tracks[count] = HudRect {
@@ -284,37 +278,75 @@ pub(super) fn place(area: HudArea) -> HudRect {
             count += 1;
         }
     }
-    let tracks = &tracks[..count];
-    let popups = [
+    let mut popups = [
         area.dialog.clone(),
         area.notice.clone(),
         area.feedback.clone(),
         area.volume.clone(),
     ];
-    let target = solve(&area, tracks, &popups, None);
-    let t = area.remaining;
-    if t <= 0. || area.origin.width <= 0. || target.width <= 0. {
+    // A nested sidebar owns input throughout its slide. Release the grid's
+    // reserved space from the closed pose, instead of switching between the
+    // gaps between buttons as the rail moves across the covered grid.
+    let grid = if count > fixed && area.side > 0. && area.sidebar_progress < 1. {
+        let closed = HudArea {
+            side: 0.,
+            landing: HudRect::default(),
+            ..area.clone()
+        };
+        Some(solve(&closed, &tracks[..count], &popups, None))
+    } else {
+        None
+    };
+    if area.side > 0. {
+        count = fixed;
+    }
+    tracks[count] = HudRect {
+        x: area.width - area.side,
+        y: 0.,
+        width: area.side,
+        height: area.height,
+    };
+    tracks[count + 1] = area.landing.clone();
+    if area.landing.height > 0. {
+        // The stationary banner only participates at the closed endpoint.
+        popups[1].height = 0.;
+    }
+    let tracks = &tracks[..count + 2];
+    let mut target = solve(&area, tracks, &popups, None);
+    if let Some(start) = grid {
+        let mut pose = blend(&start, &target, area.sidebar_progress);
+        // Follow the actual lower edge of a top popup even mid-transition.
+        if !area.bottom {
+            pose.y = pose.y.max(target.y);
+        }
+        target = solve(&area, tracks, &popups, Some(&pose));
+    }
+    if area.remaining <= 0. || area.origin.width <= 0. || target.width <= 0. {
         return target;
     }
-    // Popups paint above the panel as it moves away. Reproject every
-    // intermediate pose against live tracks so that a moving sidebar, the
-    // keyboard and the switcher's close controls never have to catch up.
-    let mix = |a: f32, b: f32| a * t + b * (1. - t);
-    let pose = HudRect {
-        x: mix(area.origin.x, target.x),
-        y: mix(area.origin.y, target.y),
-        width: mix(area.origin.width, target.width),
-        height: mix(area.origin.height, target.height),
-    };
+    let pose = blend(&area.origin, &target, 1. - area.remaining);
     solve(&area, tracks, &[], Some(&pose))
 }
 
-// A right dock tracks the sidebar horizontally. Use the available clearance
-// before contact to approach the top obstacle's lower edge, and release it
-// along the same path. The landing card clears at least one rail at rest.
+fn blend(a: &HudRect, b: &HudRect, t: f32) -> HudRect {
+    let mix = |from: f32, to: f32| from + (to - from) * t;
+    HudRect {
+        x: mix(a.x, b.x),
+        y: mix(a.y, b.y),
+        width: mix(a.width, b.width),
+        height: mix(a.height, b.height),
+    }
+}
+
+// Measure the signed gap from either dock to a moving top surface. Its
+// lower edge is reached before contact and released along the same path.
 fn dock_top(area: &HudArea, width: f32) -> f32 {
-    let right = area.width - area.side - GAP;
-    let left = right - width;
+    let left = if area.right {
+        area.width - area.side - GAP - width
+    } else {
+        GAP
+    };
+    let right = left + width;
     let below = |b: &HudRect| {
         if b.width <= 0. || b.height <= 0. {
             return 0.;
@@ -360,10 +392,8 @@ fn solve(
                     if area.right { area.width - width } else { 0. },
                     if area.bottom {
                         area.height - height
-                    } else if area.right {
-                        dock_top(area, width)
                     } else {
-                        GAP
+                        dock_top(area, width)
                     },
                 )
             },

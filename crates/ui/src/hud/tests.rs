@@ -480,3 +480,90 @@ fn entering_and_reversing_notice_use_its_moving_bounds() {
         assert!(!intersects(&travel, &area.landing));
     }
 }
+
+#[test]
+fn sidebar_releases_only_inactive_close_targets_and_clears_both_edges_of_the_notice() {
+    // Include the default six-reading graph, the full graph and the
+    // four-reading horizontal panel that just reaches the moving banner.
+    for (width, height) in [
+        (214., 216.),
+        (214., 304.),
+        (280., 120.),
+        (550., 32.),
+        (415., 32.),
+    ] {
+        for (right, bottom) in [(false, false), (true, false), (false, true), (true, true)] {
+            for mask in [0, 0b010, 0b010_010, 0b001_100, 0b111_111] {
+                for (notice, volume) in [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let mut area = HudArea {
+                        panel_width: width,
+                        panel_height: height,
+                        right,
+                        bottom,
+                        footer: if mask == 0 { 0. } else { 54. },
+                        close_mask: mask,
+                        controls: HudRect {
+                            x: 275.,
+                            y: 13.,
+                            width: 38.,
+                            height: 38.,
+                        },
+                        pitch: 243.,
+                        column_pitch: 304.,
+                        ..upper_right()
+                    };
+                    if volume {
+                        area.volume = HudRect {
+                            x: if mask == 0 { 18. } else { 370. },
+                            y: 18.,
+                            width: 220.,
+                            height: 44.,
+                        };
+                    }
+                    if notice {
+                        area.notice = HudRect {
+                            x: 552.,
+                            y: 0.,
+                            width: 408.,
+                            height: 104.,
+                        };
+                    }
+                    let start = place(area.clone());
+                    let mut last = start.clone();
+                    for step in (0..=402).chain((0..402).rev()) {
+                        let t = step as f32 / 402.;
+                        area.side = step as f32;
+                        area.sidebar_progress = t;
+                        if notice && step > 0 {
+                            area.landing = HudRect {
+                                x: 552. + 83. * t,
+                                y: 18. + 36. * t,
+                                width: 390. - 77. * t,
+                                height: 86.,
+                            };
+                        } else {
+                            area.landing = HudRect::default();
+                        }
+                        let frame = place(area.clone());
+                        assert!(frame.width > 0. && frame.height > 0.);
+                        assert!(frame.x + frame.width + area.side + GAP <= area.width + 0.001);
+                        assert!(frame.y + frame.height + area.footer + GAP <= area.height + 0.001);
+                        assert!(
+                            !intersects(&frame, &area.volume) && !intersects(&frame, &area.landing)
+                        );
+                        assert!(
+                            (frame.x - last.x).abs() < 3.
+                                && (frame.y - last.y).abs() < 3.
+                                && (frame.width - last.width).abs() < 3.
+                                && (frame.height - last.height).abs() < 3.,
+                            "{area:?}: {last:?} -> {frame:?}"
+                        );
+                        last = frame;
+                    }
+                    assert_eq!(last, start);
+                }
+            }
+        }
+    }
+}

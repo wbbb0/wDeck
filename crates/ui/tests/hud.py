@@ -154,6 +154,9 @@ def switcher(binary, tmp):
         assert not difference(overlay, shot(link, 25, 1))
         send(link, hud(fps=123))
         assert difference(overlay, shot(link, 17, 1))
+        send(link, hud(dock="bottom_right"))
+        bottom = difference(original, shot(link, 52, 1))
+        assert bottom and abs(original.height - bottom[3] - 62*unit) < 3, bottom
         send(link, {"Hud": None})
         assert not difference(original, shot(link, 18, 1))
         assert int(xd("getwindowfocus")) == window
@@ -174,7 +177,10 @@ def motion(binary, tmp, role):
     with client(binary, role, tmp) as (link, window):
         grid = role == "switcher"
         if grid:
-            send(link, {"Tasks": [card(0), card(1)]})
+            # The exposed rail moves past two vertically aligned close
+            # buttons. Both belong to the covered, inactive grid.
+            cards = [card(i) if i in (1, 4) else dict(card(i), close=None) for i in range(6)]
+            send(link, {"Tasks": cards})
         else:
             send(link, {"Activation": dict(generation=2, active=False, visible=True, task="home")})
         time.sleep(.95)
@@ -182,7 +188,10 @@ def motion(binary, tmp, role):
         w, h = blank.size
         u = min(w / 960, h / 536)
         right = w - 8 * u
-        send(link, hud(dock="bottom_right"))
+        panel = hud("vertical", "top_right") if grid else hud(dock="bottom_right")
+        if grid:
+            panel["Hud"]["items"] = ["fps", "frame_time", "gpu", "gpu_frame", "cpu", "battery"]
+        send(link, panel)
         first = [b for f in frames(.4) if (b := difference(blank, f))]
         assert first and all(abs(b[2] - right) < 3 for b in first), first
         if grid:
@@ -245,6 +254,8 @@ def motion(binary, tmp, role):
                 edge = center[0] if center else w
                 box = delta.crop((0, 0, edge - 2, h - round(55 * u) if grid else h)).getbbox()
                 assert box and abs(edge - box[2] - 8 * u) < 4, (role, edge, box)
+                if grid:
+                    assert abs(box[1] - 8*u) < 3, (edge, box)
                 points.append(edge)
             return points
 
@@ -261,7 +272,9 @@ def motion(binary, tmp, role):
         print(role, "sidebar edge", min(opened), max(opened), max(retreat), reverse[-1], flush=True)
         assert int(xd("getwindowfocus")) == window
         # Click through the middle of the HUD to the sidebar's outside target.
-        xd("mousemove", opened[-1] - round(215*u), h - round((78 if grid else 24)*u), "click", 1)
+        x = opened[-1] - round((115 if grid else 215)*u)
+        y = round(115*u) if grid else h - round(24*u)
+        xd("mousemove", x, y, "click", 1)
         expect(link, "Quick", 3)
         if not grid:
             # A short floating reader occupies only the top right.
@@ -282,7 +295,7 @@ def motion(binary, tmp, role):
 
 
 
-def landing_motion(binary, tmp):
+def landing_motion(binary, tmp, left=False):
     with client(binary, "shell", tmp) as (link, _):
         send(link, {"Tabs": {"tab": "notices"}})
         send(link, {"Activation": dict(generation=2, active=False, visible=True, task="shell")})
@@ -290,7 +303,10 @@ def landing_motion(binary, tmp):
         blank = ImageGrab.grab().convert("RGB")
         w, h = blank.size
         u = min(w / 960, h / 536)
-        send(link, hud(dock="top_right"))
+        panel = hud(dock="top_left" if left else "top_right")
+        if left:
+            panel["Hud"]["items"].append("cpu")
+        send(link, panel)
         send(link, {"Toast": dict(id="0", generation=7, title="Task", body="OK",
                                   ticket=71, remaining_ms=5000, enter=False)})
         time.sleep(.55)
@@ -317,14 +333,22 @@ def landing_motion(binary, tmp):
             elif phase == 1 and progress < .3:
                 send(link, {"Transition": dict(closing, token=0, destination="")})
                 phase = 2
-            if .25 < progress < .7:
+            if left and .05 < progress < .95:
+                # The wide panel and the landing card clear each other near
+                # 17%. Check the whole approach, including the return trip.
+                x = round(100*u)
+                y = delta.crop((x, 0, x+1, h)).getbbox()[1] / u
+                clearance = 83*progress - 14
+                below = (104 + 36*progress)*max(0, min(1, 1 - clearance / 65))
+                gaps.append(y - below)
+            elif not left and .25 < progress < .7:
                 # One column crosses the HUD only, another crosses both.
                 x = round(edge - 350*u)
                 y = delta.crop((x, 0, x+1, h)).getbbox()[1]
                 x = round(edge - 30*u)
                 header = delta.crop((x, 0, x+1, y)).getbbox()
                 gaps.append((y - header[3]) / u if header else -1)
-            if progress >= .98:
+            if not left and progress >= .98:
                 # Retiring the moving card must not resurrect the old banner.
                 assert abs((edge - delta.getbbox()[0]) / u - 423) < 2
         assert phase == 2 and gaps and all(6 <= gap <= 10 for gap in gaps), (phase, gaps)
@@ -381,4 +405,5 @@ if __name__ == "__main__":
         task_motion(binaries / "wdeck-switcher", Path(root))
         os.environ["SLINT_SLOW_ANIMATIONS"] = "4"
         landing_motion(binaries / "wdeck-shell", Path(root))
+        landing_motion(binaries / "wdeck-shell", Path(root), left=True)
     print("HUD updates, layout, avoidance, focus, clear and task selection passed")

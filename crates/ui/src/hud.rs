@@ -257,36 +257,41 @@ fn intersects(a: &HudRect, b: &HudRect) -> bool {
 const GAP: f32 = 8.;
 
 pub(super) fn place(area: HudArea) -> HudRect {
-    let row = |i: f32| HudRect {
-        y: area.controls.y + i * area.pitch,
-        ..area.controls
+    let mut tracks: [HudRect; 14] = Default::default();
+    tracks[0] = HudRect {
+        x: area.width - area.side,
+        y: 0.,
+        width: area.side,
+        height: area.height,
     };
-    let tracks = [
-        HudRect {
-            x: area.width - area.side,
-            y: 0.,
-            width: area.side,
-            height: area.height,
-        },
-        HudRect {
-            x: 0.,
-            y: area.height - area.footer,
-            width: area.width,
-            height: area.footer,
-        },
-        area.keyboard.clone(),
-        area.editor.clone(),
-        row(0.),
-        row(1.),
-        row(2.),
-    ];
+    tracks[1] = HudRect {
+        x: 0.,
+        y: area.height - area.footer,
+        width: area.width,
+        height: area.footer,
+    };
+    tracks[2] = area.keyboard.clone();
+    tracks[3] = area.editor.clone();
+    tracks[4] = area.landing.clone();
+    let mut count = 5;
+    for i in 0..9 {
+        if area.close_mask & (1 << i) != 0 {
+            tracks[count] = HudRect {
+                x: area.controls.x + (i % 3) as f32 * area.column_pitch,
+                y: area.controls.y + (i / 3) as f32 * area.pitch,
+                ..area.controls
+            };
+            count += 1;
+        }
+    }
+    let tracks = &tracks[..count];
     let popups = [
         area.dialog.clone(),
         area.notice.clone(),
         area.feedback.clone(),
         area.volume.clone(),
     ];
-    let target = solve(&area, &tracks, &popups, None);
+    let target = solve(&area, tracks, &popups, None);
     let t = area.remaining;
     if t <= 0. || area.origin.width <= 0. || target.width <= 0. {
         return target;
@@ -301,7 +306,25 @@ pub(super) fn place(area: HudArea) -> HudRect {
         width: mix(area.origin.width, target.width),
         height: mix(area.origin.height, target.height),
     };
-    solve(&area, &tracks, &[], Some(&pose))
+    solve(&area, tracks, &[], Some(&pose))
+}
+
+// A right dock tracks the sidebar horizontally. Use the available clearance
+// before contact to approach the top obstacle's lower edge, and release it
+// along the same path. The landing card clears at least one rail at rest.
+fn dock_top(area: &HudArea, width: f32) -> f32 {
+    let right = area.width - area.side - GAP;
+    let left = right - width;
+    let below = |b: &HudRect| {
+        if b.width <= 0. || b.height <= 0. {
+            return 0.;
+        }
+        let clearance = (left - b.x - b.width).max(b.x - right) - GAP;
+        let rise = b.y + b.height;
+        let distance = area.rail.min(rise).max(1.);
+        rise * (1. - clearance / distance).clamp(0., 1.)
+    };
+    GAP + below(&area.volume).max(below(&area.landing))
 }
 
 // Prefer full size, then the position nearest the dock or moving pose.
@@ -337,8 +360,10 @@ fn solve(
                     if area.right { area.width - width } else { 0. },
                     if area.bottom {
                         area.height - height
+                    } else if area.right {
+                        dock_top(area, width)
                     } else {
-                        0.
+                        GAP
                     },
                 )
             },

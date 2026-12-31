@@ -1,6 +1,6 @@
 import { KeyboardMotion } from "keyboard.slint";
 import { TaskGrid, TaskLayout } from "task-grid.slint";
-import { Curves, Label, Palette } from "theme.slint";
+import { Curves, EntryBounds, Label, Line, Palette } from "theme.slint";
 
 export struct HudReading { label: string, value: string, available: bool }
 export struct HudData {
@@ -13,7 +13,9 @@ export struct HudArea {
     width: float, height: float, panel-width: float, panel-height: float,
     right: bool, bottom: bool, side: float, footer: float,
     keyboard: HudRect, editor: HudRect, controls: HudRect, pitch: float,
+    column-pitch: float, close-mask: int,
     dialog: HudRect, notice: HudRect, feedback: HudRect, volume: HudRect,
+    landing: HudRect, rail: float,
     origin: HudRect, remaining: float,
 }
 
@@ -99,6 +101,9 @@ export component HudOverlay inherits Rectangle {
     in property <length> footer;
     in property <bool> controls;
     in property <TaskLayout> grid;
+    in property <[Line]> tasks;
+    in property <int> offset;
+    in property <string> moving;
     in property <bool> keyboard-live;
     in property <length> keyboard-y;
     in property <length> keyboard-height;
@@ -107,6 +112,7 @@ export component HudOverlay inherits Rectangle {
     in property <bool> reader;
     in property <length> reader-height;
     in property <bool> notice;
+    in property <EntryBounds> landing;
     in property <bool> feedback;
     in property <bool> volume;
     in property <HudRect> indicator;
@@ -139,6 +145,17 @@ export component HudOverlay inherits Rectangle {
     private property <float> w:self.width/Palette.u;
     private property <float> h:self.height/Palette.u;
     private property <float> notice-width:(Palette.notice-margin + Palette.notice-width)/Palette.u;
+    // Three columns and up to three partially visible rows. Only rendered
+    // close buttons participate, including a short final row.
+    private property <int> first:3*floor(grid.scroll);
+    pure function close-bit(i:int) -> int {
+        let index = first + i - offset;
+        return index>=0 && index<tasks.length && TaskGrid.show-close(tasks[index],moving) ? 1 : 0;
+    }
+    pure function close-row(i:int) -> int {
+        return close-bit(i) + 2*close-bit(i+1) + 4*close-bit(i+2);
+    }
+    private property <int> close-mask:controls ? close-row(0) + 8*close-row(3) + 64*close-row(6) : 0;
     private property <HudRect> bounds:position({
         width:w, height:h, panel-width:data.width, panel-height:data.height,
         right:goal.right, bottom:goal.bottom, origin:origin,
@@ -147,14 +164,17 @@ export component HudOverlay inherits Rectangle {
         keyboard:{x:0, y:keyboard-y/Palette.u, width:w, height:keyboard-live ? keyboard-height/Palette.u : 0},
         editor:{x:0, y:editor-motion.position/Palette.u, width:w,
             height:editor-motion.progress>0 ? keyboard-height/Palette.u : 0},
-        // A fractional scroll can expose a third row of close controls.
-        controls:{x:0, y:(floor(grid.scroll)*grid.line - grid.offset)/Palette.u, width:w,
-            height:controls ? (TaskGrid.card-top + TaskGrid.close-inset + TaskGrid.close-size)/Palette.u : 0},
-        pitch:grid.line/Palette.u,
+        controls:{x:(TaskGrid.x(grid,first) + TaskGrid.close-x(grid))/Palette.u,
+            y:(TaskGrid.y(grid,first) + TaskGrid.close-inset - grid.offset)/Palette.u,
+            width:TaskGrid.close-size/Palette.u, height:TaskGrid.close-size/Palette.u},
+        pitch:grid.line/Palette.u, column-pitch:grid.pitch/Palette.u, close-mask:close-mask,
+        landing:{x:landing.x/Palette.u, y:landing.y/Palette.u, width:landing.width/Palette.u,
+            height:landing.visible ? landing.height/Palette.u : 0},
+        rail:Palette.sidebar-rail/Palette.u,
         dialog:{x:(w - dialog-width/Palette.u)/2, y:0, width:goal.dialog ? dialog-width/Palette.u : 0, height:h},
         notice:{x:w - notice-width, y:0, width:notice-width,
             height:goal.reader ? (Palette.notice-margin + reader-height)/Palette.u
-                : goal.notice ? (Palette.notice-height + Palette.notice-margin)/Palette.u : 0},
+                : goal.notice && !landing.visible ? (Palette.notice-height + Palette.notice-margin)/Palette.u : 0},
         feedback:{x:w - notice-width, y:h - 119, width:notice-width, height:goal.feedback ? 56 : 0},
         volume:goal.volume ? indicator : {x:0,y:0,width:0,height:0},
     });

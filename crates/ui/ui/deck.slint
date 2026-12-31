@@ -16,7 +16,7 @@ import {EditorTabs} from "editor-tabs.slint";
 import {Sheet,Document,SheetNote} from "sheet.slint";
 import {ShareSurface} from "share.slint";
 import {SettingsFocus} from "settings-focus.slint";
-import {Curves, Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
+import {Curves, Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, EntryBounds, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar, KeyboardMotion} from "keyboard.slint";
 export {WordBar}
 import {Sidebar,Switcher,TaskArt,HomeTaskArt,ReaderCard} from "layers.slint";
@@ -600,10 +600,12 @@ export component Deck inherits Window {
         reader:root.reader-shown;
         reader-height:root.reader-height;
         footer:root.switcher-visible ? root.switcher-footer : root.modal ? root.dialog-foot : 0px;
-        grid:root.grid-layout; controls:root.task-grid && root.switcher-data.total>0;
+        grid:root.grid-layout; tasks:root.switcher-data.lines; offset:root.switcher-data.offset;
+        controls:root.task-grid && root.switcher-data.total>0;
+        moving:root.task-view.moving && root.task-view.index>=0 ? root.anchor-card.id : "";
         keyboard-y:root.keyboard-y; keyboard-height:root.keyboard-height; keyboard-live:root.keyboard-progress>0;
         dialog:root.modal || root.dialog-progress>0; dialog-width:root.dialog-width;
-        notice:root.toast-visible || root.joining-notice; feedback:feedback.showing;
+        notice:root.toast-visible; landing:root.landing; feedback:feedback.showing;
         volume:root.volume-visible;
         indicator:{x:root.volume-left/Palette.u, y:root.volume-top/Palette.u,
             width:root.volume-width/Palette.u, height:root.volume-height/Palette.u};
@@ -1050,17 +1052,22 @@ export component Deck inherits Window {
             wave:root.banner-enter && !Palette.reduced ? clamp(1 - abs(root.ripple-target - root.ripple),0,1) : 1;
         }
     }
-    if root.joining-notice && root.notice-progress<1 : NoticeContent {
-        private property <float> t:root.notice-progress;
-        private property <length> pad:root.data.pad*Palette.u;
-        private property <length> target-width:Palette.sidebar-content - 2*pad;
-        private property <length> target-y:Palette.sidebar-status-height + (root.data.lines[0].top - root.data.scroll)*Palette.u;
-        width:Palette.notice-width + (target-width - Palette.notice-width)*t;
-        height:Palette.notice-height + (root.data.lines[0].height*Palette.u - Palette.notice-height)*t;
-        x:root.width - self.width - Palette.notice-margin - (pad - Palette.notice-margin)*t;
-        y:Palette.notice-margin + (target-y - Palette.notice-margin)*t;
+    private property <EntryBounds> landing: landing-bounds();
+    pure function landing-bounds() -> EntryBounds {
+        if !root.joining-notice { return {visible:false,x:0px,y:0px,width:0px,height:0px}; }
+        let t = root.notice-progress;
+        let pad = root.data.pad*Palette.u;
+        let target-y = Palette.sidebar-status-height + (root.data.lines[0].top - root.data.scroll)*Palette.u;
+        let w = Palette.notice-width + (Palette.sidebar-content - 2*pad - Palette.notice-width)*t;
+        return {visible:true,
+            x:root.width - w - Palette.notice-margin - (pad - Palette.notice-margin)*t,
+            y:Palette.notice-margin + (target-y - Palette.notice-margin)*t,
+            width:w, height:Palette.notice-height + (root.data.lines[0].height*Palette.u - Palette.notice-height)*t};
+    }
+    if root.landing.visible && root.notice-progress<1 : NoticeContent {
+        x:root.landing.x; y:root.landing.y; width:root.landing.width; height:root.landing.height;
         picture:root.data.notice-thumbnail;
-        data:root.data.lines[0];prompt:1 - t;expanded:true;selected:root.data.focus==0;
+        data:root.data.lines[0];prompt:1 - root.notice-progress;expanded:true;selected:root.data.focus==0;
     }
     if volume-visible : Rectangle {
         x:root.volume-left; y:root.volume-top;

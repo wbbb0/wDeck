@@ -281,6 +281,93 @@ def motion(binary, tmp, role):
             assert all(b[0] < 12*u or abs(b[2] - right) < 3 for b in left), left
 
 
+
+def landing_motion(binary, tmp):
+    with client(binary, "shell", tmp) as (link, _):
+        send(link, {"Tabs": {"tab": "notices"}})
+        send(link, {"Activation": dict(generation=2, active=False, visible=True, task="shell")})
+        time.sleep(.8)
+        blank = ImageGrab.grab().convert("RGB")
+        w, h = blank.size
+        u = min(w / 960, h / 536)
+        send(link, hud(dock="top_right"))
+        send(link, {"Toast": dict(id="0", generation=7, title="Task", body="OK",
+                                  ticket=71, remaining_ms=5000, enter=False)})
+        time.sleep(.55)
+        key = "notices.open.0"
+        page = nested["quick_page"](32, 40, 40, 0, "rail.notices", key)["Page"]
+        row = dict(page["fields"][2], key=key, icon="", label="Task", value="App",
+                   detail="OK", control="Action")
+        page.update(title="Inbox", style="Feed", notice_banner=7, body="OK",
+                    notice_expanded=key, cursor_request=1, fields=[row, dict(row, key="notices.close")])
+        send(link, {"Toast": None})
+        send(link, {"Page": page})
+        send(link, {"Activation": dict(generation=3, active=True, visible=True, task="shell")})
+        closing = dict(generation=3, destination="home", direction=0, token=91)
+        phase = 0
+        gaps = []
+        for frame in frames(1.8):
+            delta = ImageChops.difference(blank, frame)
+            center = delta.crop((0, h//2, w, h//2 + 1)).getbbox()
+            edge = center[0] if center else w
+            progress = (w - edge) / (402*u)
+            if phase == 0 and .48 < progress < .9:
+                send(link, {"Transition": closing})
+                phase = 1
+            elif phase == 1 and progress < .3:
+                send(link, {"Transition": dict(closing, token=0, destination="")})
+                phase = 2
+            if .25 < progress < .7:
+                # One column crosses the HUD only, another crosses both.
+                x = round(edge - 350*u)
+                y = delta.crop((x, 0, x+1, h)).getbbox()[1]
+                x = round(edge - 30*u)
+                header = delta.crop((x, 0, x+1, y)).getbbox()
+                gaps.append((y - header[3]) / u if header else -1)
+            if progress >= .98:
+                # Retiring the moving card must not resurrect the old banner.
+                assert abs((edge - delta.getbbox()[0]) / u - 423) < 2
+        assert phase == 2 and gaps and all(6 <= gap <= 10 for gap in gaps), (phase, gaps)
+        print("Landing reversal gaps", min(gaps), max(gaps), flush=True)
+
+
+def task_motion(binary, tmp):
+    with client(binary, "switcher", tmp) as (link, _):
+        cards = [card(i) for i in range(7)]
+        send(link, {"Tasks": cards})
+        time.sleep(1.)
+        original = shot(link, 1, 1)
+        u = min(original.width / 960, original.height / 536)
+        panel = hud("vertical")
+        panel["Hud"].update(items=["fps", "frame_time", "gpu", "gpu_frame", "cpu", "battery"],
+                            transparency=0)
+        send(link, panel)
+        frame = shot(link, 2, 1)
+        box = difference(frame, original)
+        assert abs(box[1]/u - 8) < 2 and abs(box[3]/u - 224) < 2, box
+        # The opaque interior stays fixed to the left of all three columns.
+        sub = tuple(round(v*u) for v in (24, 12, 210, 220))
+        strip = frame.crop(sub)
+        xd("mousemove", round(340*u), round(340*u), "mousedown", 1)
+        for n in (25, 51, 52, 80, 115, 160, 210, 243):
+            xd("mousemove", round(340*u), round((340-n)*u))
+            time.sleep(.08)
+            sample = ImageGrab.grab().convert("RGB")
+            assert not difference(sample.crop(sub), strip), n
+        assert difference(frame, sample)
+        xd("mousemove", round(340*u), round(340*u), "sleep", .2, "mouseup", 1)
+        time.sleep(.6)
+        panel["Hud"].update(dock="bottom_left")
+        send(link, panel)
+        for sample in frames(.45):
+            if difference(sample.crop(sub), strip):
+                xd("mousemove", round(104*u), round(170*u), "click", 1)
+                expect(link, {"Switch": dict(id=cards[0]["id"])}, 1)
+                break
+        else:
+            raise AssertionError("missing vertical travel")
+
+
 if __name__ == "__main__":
     if os.environ.get("WD_ISOLATED") != "1":
         raise SystemExit("Use a private Xvfb display.")
@@ -291,4 +378,7 @@ if __name__ == "__main__":
         os.environ["SLINT_SLOW_ANIMATIONS"] = "3"
         motion(binaries / "wdeck-shell", Path(root), "shell")
         motion(binaries / "wdeck-switcher", Path(root), "switcher")
+        task_motion(binaries / "wdeck-switcher", Path(root))
+        os.environ["SLINT_SLOW_ANIMATIONS"] = "4"
+        landing_motion(binaries / "wdeck-shell", Path(root))
     print("HUD updates, layout, avoidance, focus, clear and task selection passed")

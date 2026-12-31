@@ -295,7 +295,7 @@ export component Switcher inherits Rectangle {
     private property <length> art-height:root.frame.grid.art-h;
     private property <length> close-size:TaskGrid.close-size;
     private property <length> close-inset:TaskGrid.close-inset;
-    private property <length> close-x:root.card-width - root.close-size - root.close-inset;
+    private property <length> close-x:TaskGrid.close-x(root.frame.grid);
     private property <bool> home-entry:root.motion-mode==MotionPhase.enter && root.anchor-card.id=="";
     private property <bool> reveal:root.motion-mode==MotionPhase.reveal-home;
     private property <bool> shrink-home:root.motion-mode==MotionPhase.shrink-home;
@@ -333,7 +333,7 @@ export component Switcher inherits Rectangle {
                 if !root.task-move || task.id!=root.anchor-card.id : TaskArt {
                     y:0px;x:0px;width:parent.width;height:root.art-height;item:task;border-radius:14*Palette.u;
                 }
-                if task.details && (!root.task-move || task.id!=root.anchor-card.id) : Rectangle {
+                if TaskGrid.show-close(task,root.task-move ? root.anchor-card.id : "") : Rectangle {
                     x:root.close-x;y:root.close-inset;width:root.close-size;height:self.width;
                     border-radius:9*Palette.u;background:Palette.paper;border-width:1px;border-color:Palette.line;
                     accessible-role:button;accessible-label:"关闭任务 " + task.title;

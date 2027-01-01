@@ -131,6 +131,62 @@ fn curve_keeps_time_order_bounds_and_breaks_after_a_gap() {
 }
 
 #[test]
+fn directions_are_passive_and_use_the_painted_hud_bounds() {
+    let hint = DirectionHint {
+        rows: vec![wdeck_protocol::DirectionRow {
+            title: "主屏键盘".into(),
+            steps: vec![DirectionStep::Up, DirectionStep::Left, DirectionStep::Up],
+        }],
+        entered: 2,
+        mistake: false,
+    };
+    for event in [
+        wdeck_protocol::Event::DirectionHint(Some(hint.clone())),
+        wdeck_protocol::Event::DirectionHint(None),
+    ] {
+        assert_eq!(event.frame_content(42), 42);
+    }
+    let data = direction_data(hint);
+    assert_eq!(data.entered, 2);
+    assert_eq!(data.rows.row_count(), 1);
+    let row = data.rows.row_data(0).unwrap();
+    assert_eq!(row.steps.row_data(1).unwrap(), "←");
+    assert!(direction_data(DirectionHint::default()).shown);
+    assert!(!DirectionData::default().shown);
+
+    let area = HudArea {
+        width: 960.,
+        height: 536.,
+        notice: HudRect {
+            x: 552.,
+            y: 0.,
+            width: 408.,
+            height: 104.,
+        },
+        volume: HudRect {
+            x: 18.,
+            y: 18.,
+            width: 220.,
+            height: 44.,
+        },
+        ..Default::default()
+    };
+    for i in 0..=32 {
+        let hud = HudRect {
+            x: 8. + 22. * i as f32,
+            y: 70.,
+            width: 214.,
+            height: 216.,
+        };
+        let panel = place_directions(area.clone(), hud.clone(), 228., 240.);
+        assert_eq!((panel.width, panel.height), (228., 240.));
+        for obstacle in [&area.notice, &area.volume, &hud] {
+            assert!(!intersects(&panel, obstacle));
+        }
+    }
+}
+
+#[test]
 fn hidden_metrics_do_not_refresh_the_panel() {
     let mut v = view(HudLayout::Horizontal);
     v.items = vec![HudItem::Fps];

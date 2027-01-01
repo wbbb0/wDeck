@@ -11,6 +11,7 @@ export struct MapData {
     picking: bool,
     fn-layer: bool,
     device: string,
+    note: string,
     body: string,
     view: string,
     layer: string,
@@ -217,12 +218,19 @@ export component DeviceMapView inherits Rectangle {
     private property <length> stage: max(0px, (self.width - 2 * inset - gap) * 0.638);
 
     clip: true;
-    MapSwitch {
+    faces := MapSwitch {
         x: root.inset; y: 10 * root.unit; unit: root.unit;
         choices: root.data.faces; current: root.data.view;
         prefix: "map-face:"; shortcut: "LB";
         context: root.data.context; interactive: root.interactive;
         activated(action) => { root.click(action); }
+    }
+    if root.data.note != "" : Label {
+        x: faces.x + faces.width + 10 * root.unit;
+        width: max(0px, parent.width - 2 * self.x);
+        y: faces.y; height: faces.height;
+        text: root.data.note; horizontal-alignment: center;
+        color: Palette.warning; font-size: 14 * root.unit;
     }
     if root.data.can-layer : MapSwitch {
         x: root.width - root.inset - self.width; y: 10 * root.unit; unit: root.unit;

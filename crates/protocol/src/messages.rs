@@ -472,6 +472,7 @@ pub enum Event {
     },
     Preview(crate::PreviewState),
     Hud(Option<Box<crate::HudView>>),
+    DirectionHint(Option<DirectionHint>),
     /// The matching close must be applied on the window event loop before
     /// blanking. This does not transfer focus or suspend frame presentation.
     MainInput {

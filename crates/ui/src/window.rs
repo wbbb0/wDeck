@@ -293,6 +293,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     let app = factory(role)?;
     let w = Deck::new()?;
     w.on_hud_position(hud::place);
+    w.on_direction_position(hud::place_directions);
     if role.is_builtin_app() {
         w.on_capture_cover_changed(|| {
             RT.with(|slot| {

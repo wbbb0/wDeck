@@ -197,6 +197,7 @@ impl Layouts {
         let mut model = Model::page("layout.shortcuts", &draft.title);
         model.page.note = "适用于内置应用和所有布局。各布局的单独设置优先。".into();
         let effective = draft.effective()?;
+        self.note_direction_conflict(&mut model.page, &effective);
         for &button in Button::ALL {
             if !draft.lower.fn_bindings.contains_key(&button)
                 && !draft.patch.fn_bindings.contains_key(&button)

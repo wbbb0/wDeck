@@ -488,6 +488,11 @@ def exercise_home_tab_handoff(app, tmp):
         print("Home focus return keeps its draft and explicit navigation clears old drafts and menus")
 
 
+def steam_application():
+    return dict(id=":steam", title="Steam", icon="", summary="",
+                frequent=True, last_access=0, running=False)
+
+
 def exercise(app,dir,tmp):
     with client(app, "home", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 主页"
@@ -498,8 +503,7 @@ def exercise(app,dir,tmp):
         games = fixtures(tmp)
         apps = [dict(id=f"app-{i}", title=f"应用 {i}", icon=games[i%9]["art"]["cover"],
                      summary="", frequent=True, last_access=0, running=False) for i in range(42)]
-        apps.insert(0, dict(id=":steam", title="Steam", icon="", summary="",
-                            frequent=True, last_access=0, running=False))
+        apps.insert(0, steam_application())
         send(link,{"Library":{"games":games,"apps":apps}})
         time.sleep(.55)
         brand=brand_marks(screenshot(dir,"home"))
@@ -3779,7 +3783,7 @@ def exercise_home_anchors(app, tmp):
 
 def exercise_dialog_handoff(app, tmp):
     with client(app, "home", tmp) as (link, _):
-        send(link, {"Library": {"games": [], "apps": []}})
+        send(link, {"Library": {"games": [], "apps": [steam_application()]}})
         send(link, {"HomeTab": "apps"})
         parent = quick_page(40, 60, 40, 0, "parent-dialog", "")["Page"]
         row = dict(parent["fields"][2], icon="", value="", control="Action")

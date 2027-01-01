@@ -1,4 +1,12 @@
 fn main() {
+    #[cfg(feature = "surface")]
+    {
+        println!("cargo:rerun-if-changed=ui");
+        let config = slint_build::CompilerConfiguration::new()
+            .with_include_paths(vec!["../../crates/ui/ui".into()])
+            .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles);
+        slint_build::compile_with_config("ui/auth.slint", config).unwrap();
+    }
     #[cfg(feature = "native")]
     {
         let polkit = pkg_config::Config::new()

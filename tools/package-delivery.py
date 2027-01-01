@@ -26,7 +26,9 @@ def materials(stage, target, version="2"):
             for name in installer["SYSTEM_COMPONENTS"]["power"]:
                 dest = stage / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(TOOLS.parent / "platform/armada/power" / dest.name, dest)
+                source = (stage / "platform/armada/handheld.py" if dest.name == "handheld.py"
+                          else TOOLS.parent / "platform/armada/power" / dest.name)
+                shutil.copyfile(source, dest)
             helper = runpy.run_path(str(TOOLS / "install-update-helper.py"))
             sources = {"update-helper": (TOOLS.parent / "platform/armada/update-helper").read_bytes(),
                        "service": helper["SERVICE"], "policy.rules": helper["POLICY"]}

@@ -1,4 +1,4 @@
-//! One operation per non-privileged Auth process. No editor, IPC or logging of answers.
+//! One operation per non-privileged Auth process. No IPC or logging of answers.
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
@@ -12,9 +12,14 @@ use zeroize::Zeroizing;
 mod conversation;
 #[cfg(feature = "native")]
 mod native;
+#[cfg(feature = "surface")]
+pub mod surface;
 
 pub const AUTH_LIMIT: Duration = Duration::from_secs(180);
 pub const OPERATION_LIMIT: Duration = Duration::from_secs(600);
+const ANSWER_LIMIT: usize = 1024;
+#[cfg(any(test, feature = "native", feature = "surface"))]
+const EVENT_CAPACITY: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Operation {
@@ -45,7 +50,9 @@ pub enum Unavailable {
 /// Reserved for the in-process display/input barrier. There is deliberately
 /// no constructor until that integration can establish trusted presentation.
 pub struct TrustedDisplay {
-    _private: (),
+    operation: Operation,
+    #[cfg(feature = "surface")]
+    window: surface::ProtectedWindow,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,6 +62,8 @@ pub struct Turn {
 }
 
 pub enum Event {
+    /// The only account, already selected by the agent.
+    Selected(u32),
     Choose {
         turn: Turn,
         uids: Vec<u32>,
@@ -77,7 +86,7 @@ pub struct Answer(Zeroizing<Vec<u8>>);
 
 impl Answer {
     pub fn new(value: &str) -> Option<Self> {
-        if value.len() > 1024 || value.contains(['\0', '\r', '\n']) {
+        if value.len() > ANSWER_LIMIT || value.contains(['\0', '\r', '\n']) {
             return None;
         }
         let mut bytes = Zeroizing::new(Vec::with_capacity(value.len() + 1));
@@ -143,12 +152,13 @@ pub fn start(
     operation: Operation,
     display: Option<TrustedDisplay>,
 ) -> Result<Session, Unavailable> {
-    let _display = display.ok_or(Unavailable::Later)?;
+    let _display = display
+        .filter(|grant| grant.operation == operation)
+        .ok_or(Unavailable::Later)?;
     #[cfg(feature = "native")]
     return conversation::spawn(operation, native::Agent::open);
     #[cfg(not(feature = "native"))]
     {
-        let _ = operation;
         Err(Unavailable::Later)
     }
 }

@@ -47,7 +47,7 @@ MAX_LAYOUT = 64 * 1024
 XZ_MEMORY = 64 * 1024**2
 SYSTEM_COMPONENTS = {
     "power": {"system/power/" + name for name in (
-        "lease", "profiles.py", "cpu.py", "fan-service", "fan_policy.py",
+        "lease", "profiles.py", "cpu.py", "handheld.py", "fan-service", "fan_policy.py",
         "fan_hardware.py", "fan_adapter.py", "50-wdeck-fan.conf")},
     "armada-update": {"system/armada-update/" + name for name in (
         "update-helper", "service", "policy.rules")},

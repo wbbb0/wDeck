@@ -2,7 +2,7 @@ pub(crate) mod compose;
 pub(crate) mod editor;
 mod layout;
 
-pub use layout::Layout;
+pub use layout::{text_key, Layout};
 
 use crate::{model, Deck, Keycap};
 use slint::ModelRc;
@@ -87,7 +87,13 @@ impl TouchKeys {
     }
 
     pub fn up(&mut self, layout: &Layout, x: f32, y: f32) -> Option<Chord> {
-        match layout.action(self.release(layout, x, y)?)? {
+        let index = self.release(layout, x, y)?;
+        self.activate(layout, index)
+    }
+
+    /// Activate the same cap from a local directional selection.
+    pub fn activate(&mut self, layout: &Layout, index: usize) -> Option<Chord> {
+        match layout.action(index)? {
             KeyAction::Key(key) => Some(self.chord(key, false)),
             KeyAction::Modifier(modifier) => {
                 self.modifiers.toggle(modifier);
@@ -129,10 +135,7 @@ pub struct Keyboard {
 impl Default for Keyboard {
     fn default() -> Self {
         let layouts = [Layout::primary(false), Layout::primary(true)];
-        let focus = [
-            layouts[0].find(KeyAction::Key("f")).unwrap(),
-            layouts[1].find(KeyAction::Key("f1")).unwrap(),
-        ];
+        let focus = layouts.each_ref().map(Layout::initial);
         let caps = layouts.each_ref().map(|l| model(l.caps()));
         Self {
             layouts,
@@ -289,7 +292,11 @@ mod tests {
 
     #[test]
     fn keycaps_are_disjoint_and_hit_tests_follow_their_rendered_bounds() {
-        for layout in [Layout::bottom(false), Layout::bottom(true)] {
+        for layout in [
+            Layout::bottom(false),
+            Layout::bottom(true),
+            Layout::single_line(),
+        ] {
             for (i, cap) in layout.caps().into_iter().enumerate() {
                 assert_eq!(
                     layout.hit(cap.left + cap.cap_width / 2., cap.top + cap.cap_height / 2.),
@@ -481,8 +488,12 @@ mod tests {
     }
 
     #[test]
-    fn both_surfaces_show_the_character_the_editor_will_insert() {
-        for layout in [Layout::primary(false), Layout::bottom(false)] {
+    fn all_surfaces_show_the_character_the_editor_will_insert() {
+        for layout in [
+            Layout::primary(false),
+            Layout::bottom(false),
+            Layout::single_line(),
+        ] {
             let keys = layout.caps();
             let pairs = keys
                 .iter()

@@ -266,8 +266,15 @@ impl Core {
             self.inform("当前窗口不支持模拟输入");
             return self.reject_keyboard_request();
         }
-        self.ui
-            .start(&self.paths.bin, Role::Shell, &self.theme, &self.status)?;
+        if let Err(error) = self
+            .ui
+            .start(&self.paths.bin, Role::Shell, &self.theme, &self.status)
+        {
+            // The worker fenced the pad before requesting this surface.
+            // Reaffirm the current route even when no Shell could be spawned.
+            eprintln!("wDeck: keyboard host unavailable: {}", crate::kind(&error));
+            return self.reject_keyboard_request();
+        }
         self.control.keyboard.pending = Some((self.focus.epoch, owner.window));
         self.ready_keyboard()
     }

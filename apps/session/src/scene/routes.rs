@@ -135,7 +135,7 @@ impl Routes {
         }
     }
 
-    fn accepts(&self, generation: u64, owner: InputOwner) -> bool {
+    pub(super) fn accepts(&self, generation: u64, owner: InputOwner) -> bool {
         self.acknowledged && generation == self.generation && self.owner == Some(owner)
     }
 }

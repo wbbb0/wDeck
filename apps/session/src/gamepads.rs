@@ -93,6 +93,10 @@ impl Route {
         }
     }
 
+    pub(super) fn forwarding_request(&self) -> Option<u64> {
+        self.forwarding().then_some(self.request)
+    }
+
     pub(super) fn forwarding(&self) -> bool {
         self.active
     }

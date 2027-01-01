@@ -229,6 +229,7 @@ struct Monitoring {
     // even after its original user intent or automatic deadline has elapsed.
     shortcut_starts: HashSet<String>,
     shortcuts: scene::shortcuts::Targets,
+    directions: scene::directions::Directions,
     launch_timer: Option<Receiver<Instant>>,
     game_launches: HashMap<String, library::GameLaunch>,
     launch_intent: Option<library::intent::LaunchIntent>,
@@ -1117,6 +1118,7 @@ impl Core {
             if self.monitor.route.epoch().is_some() {
                 self.sync_private_gamepad()?;
             }
+            self.sync_directions()?;
             self.revoke_stale_switch()?;
             self.revoke_stale_power()?;
             self.retire_stale_hud();

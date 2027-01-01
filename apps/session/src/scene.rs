@@ -6,6 +6,7 @@ use wdeck_input::{
 };
 use wdeck_layouts::{LayoutSource, RuntimeLayout};
 
+pub(crate) mod directions;
 mod routes;
 pub(crate) mod screenshot;
 pub(crate) mod shortcuts;
@@ -1370,6 +1371,10 @@ impl Core {
                     } else {
                         self.layouts.runtime(&self.db, id, manual)
                     };
+                    let directions = resolved.as_ref().is_ok_and(|layout| {
+                        self.layouts.system_keys().direction_button().is_some()
+                            && !layout.preset.direction_conflict()
+                    });
                     let mut layout = match resolved {
                         Ok(layout) => layout,
                         Err(_) => {
@@ -1415,6 +1420,9 @@ impl Core {
                         self.inform("布局不可用，输入已暂停");
                         return self.send_input(command);
                     }
+                    self.monitor
+                        .directions
+                        .configure(output.input_epoch, directions);
                     let keyboard_capture = self.reserve_keyboard_return();
                     let command = output.confirm(&mut self.monitor, id, layout);
                     let routes = self.monitor.pad_routes.publish(
@@ -1678,6 +1686,25 @@ impl Core {
         if let InputEvent::Screenshot(press) = ev {
             self.receive_screenshot(press, interactive);
             return Ok(());
+        }
+        match ev {
+            InputEvent::DirectionProgress {
+                token,
+                entered,
+                candidates,
+                visible,
+                error,
+            } => {
+                return self.direction_progress(token, entered, candidates, visible, error);
+            }
+            InputEvent::DirectionComplete {
+                token,
+                entry,
+                keyboard,
+            } => {
+                return self.direction_complete(token, entry, keyboard);
+            }
+            _ => {}
         }
         // The worker has already fenced ordinary controls for this shortcut.
         // Resolve a denied request even in the frame/verification gap.

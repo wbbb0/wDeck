@@ -689,6 +689,11 @@ impl Core {
         self.queue_toggle(control.setting, on, scope)
     }
 
+    pub(crate) fn mute_available(&self) -> bool {
+        self.control.snapshot.output_volume.is_some()
+            && !self.pages.quick_toggles.contains_key(&Setting::Mute)
+    }
+
     pub(crate) fn toggle_game_mute(&mut self) -> Result<()> {
         let Some(output) = &self.control.snapshot.output_volume else {
             self.workers

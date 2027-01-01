@@ -14,7 +14,7 @@ cargo test --workspace --locked
 for script in arm enter entry supervise startup controller.sh wdeck-login; do
     /usr/bin/bash -n "platform/armada/$script"
 done
-for suite in tools/test-theme.py tools/test-handoff.py tests/updates/test_guard.py tests/updates/test_helper.py tests/updates/test_frontend.py tests/updates/test_delivery.py tests/updates/test_format.py tests/updates/test_format_frontend.py tests/updates/test_verify_release.py \
+for suite in tools/test-theme.py tools/test-handoff.py tests/updates/test_guard.py tests/updates/test_helper.py tests/updates/test_frontend.py tests/updates/test_delivery.py tests/updates/test_format.py tests/updates/test_format_frontend.py tests/updates/test_migration.py tests/updates/test_verify_release.py \
     tests/session-launch/test_install.py tests/session-launch/test_linux_entry.py \
     tools/test-firefox-extension.py apps/session/src/downloads/firefox/test_host.py \
     tests/session-launch/test_device_status.py tests/session-launch/test_stage_armada.py tests/session-launch/test_manager_session.py \

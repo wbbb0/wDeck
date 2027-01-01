@@ -240,6 +240,68 @@ fn handoff(core: &Core, id: Uuid) -> Result<(String, Option<String>)> {
 }
 
 #[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_exit_invalidates_the_lease_but_keeps_the_intent() -> Result<()> {
+    connection_actor(|core| {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        server.set_nonblocking(true)?;
+        let origin = format!("http://{}", server.local_addr()?);
+        let url = format!("{origin}/{FILE}");
+        setup(
+            core,
+            &json!({"enabled":true, "mode":2, "rules":[
+                {"id":Uuid::new_v4(),"url":url,"origin":origin,"enabled":true}
+            ]}),
+        )?;
+        let (mut browser, mut config) = Browser::connect(core, Uuid::new_v4(), Uuid::new_v4())?;
+        core.poll_firefox()?;
+        if config["ready"] != true {
+            config = browser.receive()?;
+        }
+        let id = Uuid::new_v4();
+        browser.send(
+            core,
+            json!({"type":"reserve","request":id,"url":url,"origin":origin,
+            "lease":config["lease"],"expires":crate::db::now()+3500}),
+        )?;
+        until(|| {
+            core.poll_firefox()?;
+            Ok((core.browser_downloads.intents().len() == 1).then_some(()))
+        })?;
+        assert_eq!(browser.receive()?["ok"], true);
+        let review = core.download_review();
+        let mut page = Page::default();
+        review.append(&mut page, true);
+        assert!(page
+            .field("exit.firefox")
+            .unwrap()
+            .detail
+            .contains("重新连接"));
+        assert!(page.field("exit.pending").is_some());
+        core.freeze_downloads().map_err(anyhow::Error::msg)?;
+        core.pause_for_exit();
+        let withdrawn = browser.receive()?;
+        assert_eq!(withdrawn["ready"], false);
+        assert_ne!(config["lease"], withdrawn["lease"]);
+        browser.send(
+            core,
+            json!({"type":"commit","request":id,"lease":config["lease"],
+            "expires":crate::db::now()+3500}),
+        )?;
+        assert_eq!(browser.receive()?["status"], "pending");
+        assert_eq!(handoff(core, id)?, ("pending".into(), Some(url.clone())));
+        assert!(core.downloads.tasks.is_empty() && core.downloads.drained());
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        core.db.execute(
+            "UPDATE firefox_handoffs SET result='queued' WHERE id=?1",
+            [id.to_string()],
+        )?;
+        assert!(core.check_browser_handoffs().is_err());
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "requires isolated X11 and built Home and the HTTP transfer worker"]
 fn frame_actor_firefox_socket_reserve_commit_and_query_publish_once() -> Result<()> {
     connection_actor(|core| {

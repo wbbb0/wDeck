@@ -122,6 +122,13 @@ impl State {
         s.service.refresh_after_activation = managed && s.service.settings.enabled == Some(true);
         Ok(s)
     }
+    pub(crate) fn exit_busy(&self) -> bool {
+        let service = &self.service;
+        service.registering.is_some()
+            || service.refresh_after_activation
+            || service.selected.is_some()
+            || !service.commands.is_empty()
+    }
     pub(crate) fn overflow(&self) -> bool {
         self.service.list.overflow || self.service.peers.values().any(|c| c.snapshot.overflow)
     }
@@ -207,6 +214,12 @@ fn release() -> Option<url::Url> {
     .then_some(u)
 }
 impl Core {
+    pub(crate) fn firefox_observed(&self) -> bool {
+        let browser = &self.browser_downloads;
+        !browser.service.peers.is_empty()
+            || !browser.tasks().is_empty()
+            || self.tasks.present("app:org.mozilla.firefox.desktop")
+    }
     fn registration_result(&mut self, op: RegistrationAction, result: Outcome) -> Result<()> {
         let s = &mut self.browser_downloads.service;
         s.dirty = true;
@@ -233,7 +246,8 @@ impl Core {
         Ok(())
     }
     pub(crate) fn browser_action(&mut self, role: Role, a: Action) -> Result<()> {
-        if !matches!(role, pages::DOWNLOADS | pages::SETTINGS)
+        if self.ending_session()
+            || !matches!(role, pages::DOWNLOADS | pages::SETTINGS)
             || !self.accepts_page_reply(role, self.focus.epoch)
         {
             return Ok(());
@@ -405,7 +419,7 @@ impl Core {
         self.downloads.accepting()
             && !self.download_leaving()
             && !self.control.idle.sleep_in_progress(Instant::now())
-            && self.control.leaving.is_none()
+            && !self.ending_session()
             && self.pages.management_task(pages::DOWNLOADS).is_some()
     }
 }

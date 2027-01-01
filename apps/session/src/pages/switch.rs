@@ -9,7 +9,7 @@ use crate::workers::SystemAction;
 use std::sync::Arc;
 
 const CHANGED: &str = "应用、会话或版本已变化，请重新核对";
-const CANCELLED: &str = "已中止切换。已发出的停止和存档检查会继续完成";
+const CANCELLED: &str = "已中止切换。已暂停的下载和已关闭的应用不会自动恢复";
 const REFUSED: &str = "未能核实当前安装、游戏库或常驻组件。下次进入 wDeck 生效";
 const LIMIT: &str = "关闭清单过长，请先手动处理部分应用";
 const WAIT: &str = "请等待正在进行的启动、存档检查和后台任务完成";
@@ -100,6 +100,7 @@ enum Phase {
     Inspect,
     Ready,
     Confirmed,
+    Draining(Instant),
     Closing,
     FinalCheck,
     Arming,
@@ -110,7 +111,12 @@ impl Phase {
     fn exclusive(self) -> bool {
         matches!(
             self,
-            Self::Confirmed | Self::Closing | Self::FinalCheck | Self::Arming | Self::Armed(_)
+            Self::Confirmed
+                | Self::Draining(_)
+                | Self::Closing
+                | Self::FinalCheck
+                | Self::Arming
+                | Self::Armed(_)
         )
     }
     fn sealed(self) -> bool {
@@ -123,6 +129,7 @@ struct Review {
     id: u64,
     target: String,
     plan: Plan,
+    downloads: download::ExitReview,
     proof: Option<Proof>,
     phase: Phase,
     status: String,
@@ -139,7 +146,8 @@ enum Outcome {
 fn fits(plan: &Plan) -> bool {
     // Each field has a bounded wire envelope. A serialized byte of plain
     // text expands to at most six bytes, including JSON control escapes.
-    let mut remaining = EVENT_LIMIT.saturating_sub(16 * 1024);
+    // Also reserve space for all 64 unfinished downloads and their labels.
+    let mut remaining = EVENT_LIMIT.saturating_sub(512 * 1024);
     for text in plan.entries.iter().map(|e| &e.title).chain(&plan.blockers) {
         let Some(room) = remaining.checked_sub(2048 + text.len().saturating_mul(6)) else {
             return false;
@@ -190,6 +198,9 @@ fn review_page(review: &Review) -> Page {
         }
     }
     if complete {
+        if !review.phase.exclusive() && review.phase != Phase::Failed {
+            review.downloads.append(&mut page, true);
+        }
         for (index, blocker) in review.plan.blockers.iter().enumerate() {
             page.push(Field::new(format!("switch.blocked.{index}"), blocker).readonly());
         }
@@ -204,6 +215,8 @@ fn review_page(review: &Review) -> Page {
     );
     let accept = if danger {
         "停止游戏并切换"
+    } else if entries.is_empty() && review.downloads.affected() {
+        "确认并切换"
     } else if entries.is_empty() {
         "立即切换"
     } else {
@@ -290,6 +303,10 @@ impl Core {
         self.switching.install_page = Origin::current(self).zip(self.pages.view(UPDATES));
     }
 
+    fn can_switch_in_place(&self) -> bool {
+        self.switching.supported() && !self.frontend_relogin_required()
+    }
+
     pub(crate) fn offer_installed_switch(&mut self) -> Result<bool> {
         if self
             .switching
@@ -298,7 +315,7 @@ impl Core {
             .is_some_and(|(origin, view)| {
                 origin.live(self) && self.pages.view_ref(UPDATES) == Some(&view)
             })
-            && self.switching.supported()
+            && self.can_switch_in_place()
         {
             self.open_core_switch()?;
             return Ok(self.switching.review.is_some());
@@ -307,7 +324,7 @@ impl Core {
     }
 
     pub(super) fn schedule_switch_link(&mut self) {
-        if self.switching.supported() {
+        if self.can_switch_in_place() {
             self.switching.link = self
                 .pages
                 .management_task(UPDATES)
@@ -331,7 +348,7 @@ impl Core {
             || self.monitor.sequence == 0
             || !self.monitor.controls_ready()
             || !self.monitor.seat.accepts_input()
-            || !self.switching.supported()
+            || !self.can_switch_in_place()
         {
             return Some("当前会话不支持立即切换，下次进入 wDeck 生效");
         }
@@ -348,6 +365,9 @@ impl Core {
                 && (!self.pending_player.is_empty() || self.control.close_after_focus.is_some()))
         {
             return Some(WAIT);
+        }
+        if let Some(reason) = self.download_exit_blocker() {
+            return Some(reason);
         }
         if !self.workflow.can_release_ui() || self.imports.any_open() {
             return Some("请先完成导入向导或处理导入草稿");
@@ -384,6 +404,11 @@ impl Core {
     }
 
     pub(super) fn open_core_switch(&mut self) -> Result<()> {
+        if self.frontend_relogin_required() {
+            self.switching.link = None;
+            self.inform("下次进入 wDeck 生效");
+            return Ok(());
+        }
         let (Some(origin), Some(target)) = (
             Origin::current(self),
             self.frontend_pending().map(str::to_owned),
@@ -431,6 +456,7 @@ impl Core {
             target,
             id: self.pages.next(),
             plan,
+            downloads: self.download_review(),
             proof: None,
             phase: Phase::Inspect,
             completed: Vec::new(),
@@ -535,8 +561,13 @@ impl Core {
         {
             return Ok(());
         }
-        if self.switch_blocker(false).is_some() || self.switch_plan() != review.plan {
+        if self.switch_blocker(false).is_some()
+            || self.switch_plan() != review.plan
+            || self.download_review() != review.downloads
+        {
             self.new_review(review.origin.clone(), review.target.clone());
+        } else if let Err(reason) = self.freeze_downloads() {
+            self.fail_switch(reason);
         } else {
             let review = self.switching.review.as_mut().unwrap();
             review.phase = Phase::Confirmed;
@@ -578,6 +609,12 @@ impl Core {
         let Some(review) = self.switching.review.as_ref() else {
             return Ok(());
         };
+        if matches!(review.phase, Phase::Draining(_) | Phase::Closing)
+            && self.frontend_pending() != Some(&review.target)
+        {
+            self.fail_switch(CHANGED);
+            return self.render_page(UPDATES);
+        }
         if review.phase == Phase::Closing {
             if let Some(reason) = self.switch_blocker(true) {
                 self.fail_switch(reason);
@@ -621,7 +658,7 @@ impl Core {
         }
         let live = self.switch_plan();
         if closing {
-            if live != Plan::default() {
+            if live != Plan::default() || !self.downloads.drained() {
                 return self.fail_switch(CHANGED);
             }
             let id = review.id;
@@ -652,7 +689,7 @@ impl Core {
                     Outcome::Failed(REFUSED)
                 }
             });
-        } else if live != review.plan {
+        } else if live != review.plan || self.download_review() != review.downloads {
             self.new_review(review.origin.clone(), review.target.clone());
         } else if review.phase == Phase::Inspect {
             let review = self.switching.review.as_mut().unwrap();
@@ -660,12 +697,10 @@ impl Core {
             review.proof = Some(proof);
             review.status.clear();
         } else if review.phase == Phase::Confirmed {
-            if self.start_switch_close(live).is_err() {
-                return self.fail_switch(CHANGED);
-            }
+            self.pause_for_exit();
             let review = self.switching.review.as_mut().unwrap();
-            review.phase = Phase::Closing;
-            review.status = "正在核对应用".into();
+            review.phase = Phase::Draining(Instant::now() + Duration::from_secs(20));
+            review.status = "正在暂停下载并保存进度".into();
         }
     }
 
@@ -683,7 +718,8 @@ impl Core {
                 && self.pages.view_ref(UPDATES) == Some(&View::Updates(Screen::SwitchCore))
                 && self.frontend_pending() == Some(&review.target)
                 && review.proof.is_some()
-        }) && self.switch_blocker(false).is_none()
+        }) && self.downloads.drained()
+            && self.switch_blocker(false).is_none()
             && self.switch_plan() == Plan::default()
     }
 
@@ -804,9 +840,28 @@ impl Core {
         };
         match review.phase {
             Phase::Armed(deadline) if Instant::now() >= deadline => self.reject_core_exit(),
+            Phase::Draining(deadline) => {
+                if self.switch_blocker(false).is_some() || self.switch_plan() != review.plan {
+                    self.fail_switch(CHANGED);
+                } else if !self.downloads.drained() {
+                    if Instant::now() < deadline {
+                        return Ok(());
+                    }
+                    self.fail_switch("下载进度尚未保存，请检查下载管理");
+                } else if self.start_switch_close(review.plan.clone()).is_err() {
+                    self.fail_switch(CHANGED);
+                } else {
+                    let review = self.switching.review.as_mut().unwrap();
+                    review.phase = Phase::Closing;
+                    review.status = "正在核对应用".into();
+                }
+                self.render_page(UPDATES)
+            }
             Phase::Closing => self.advance_closing(),
             Phase::Ready | Phase::Inspect
-                if self.switching.job.is_none() && self.current_review_plan() != review.plan =>
+                if self.switching.job.is_none()
+                    && (self.current_review_plan() != review.plan
+                        || self.download_review() != review.downloads) =>
             {
                 self.new_review(review.origin.clone(), review.target.clone());
                 self.render_page(UPDATES)
@@ -835,6 +890,7 @@ mod tests {
             id: 91,
             target: "B".into(),
             plan,
+            downloads: Default::default(),
             proof: None,
             phase: Phase::Ready,
             status: String::new(),
@@ -974,6 +1030,29 @@ mod tests {
         );
         assert!(core.frontend_available() && core.busy());
         assert_eq!(core.frontend_pending(), Some("B"));
+        // A new status can invalidate a pending link after installation.
+        core.remember_install_page();
+        core.schedule_switch_link();
+        assert!(core.switching.link.is_some());
+        core.updater
+            .frontend
+            .status
+            .as_mut()
+            .unwrap()
+            .relogin_required = Some(true);
+        assert!(!core.offer_installed_switch()?);
+        core.open_core_switch()?;
+        assert!(core.switching.link.is_none());
+        assert!(core.switching.review.is_none() && requests.is_empty());
+        core.schedule_switch_link();
+        assert!(core.switching.link.is_none());
+        core.updater
+            .frontend
+            .status
+            .as_mut()
+            .unwrap()
+            .relogin_required = None;
+        assert!(!core.offer_installed_switch()?);
         core.remember_install_page();
         core.monitor.install_pending = true;
         assert!(core.offer_installed_switch()?);
@@ -1053,6 +1132,36 @@ mod tests {
         answer(&mut core, &requests, &mut peer, "four")?;
         assert_eq!(core.pages.permits[&UPDATES].wire.cursor, "cancel");
         assert!(!core.switching.exclusive() && requests.is_empty());
+        core.download_tick()?;
+        assert!(!core.downloads.closing);
+        // The same app list does not grant an attempt added behind the page.
+        let old = core.pages.permits[&UPDATES].wire.revision;
+        core.downloads.live = true;
+        let task = core.downloads.add(
+            &core.db,
+            "https://example.invalid/game.zip?key=transient",
+            "",
+            wdeck_storage::downloads::Destination::select(&core.paths.home)?,
+            false,
+        )?;
+        core.field(UPDATES, old, "yes", String::new())?;
+        assert!(!core.switching.exclusive() && core.downloads.get(task).unwrap().live());
+        answer(&mut core, &requests, &mut peer, "five")?;
+        let current = &core.pages.permits[&UPDATES].wire;
+        assert!(current
+            .field("exit.download.0")
+            .unwrap()
+            .detail
+            .contains("临时链接"));
+        assert!(!serde_json::to_string(current)?.contains("transient"));
+        let grant = current.revision;
+        core.field(UPDATES, grant, "yes", String::new())?;
+        answer(&mut core, &requests, &mut peer, "five")?;
+        assert!(matches!(
+            core.switching.review.as_ref().unwrap().phase,
+            Phase::Draining(_)
+        ));
+        assert!(core.downloads.drained() && !core.admit_task() && requests.is_empty());
         core.focus.retire_input();
         core.revoke_stale_switch()?;
         assert!(core.switching.review.is_none() && requests.is_empty());

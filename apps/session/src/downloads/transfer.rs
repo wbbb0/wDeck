@@ -73,6 +73,7 @@ struct Queue {
     limits: Limits,
     changed: bool,
     closed: bool,
+    running: bool,
 }
 
 impl Queue {
@@ -145,6 +146,11 @@ impl Pool {
             return false;
         }
         true
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        let queue = self.queue.lock().unwrap();
+        !queue.running && queue.slots.is_empty()
     }
 
     pub(crate) fn cancel(&self, token: u64) {

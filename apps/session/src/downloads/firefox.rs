@@ -115,7 +115,8 @@ impl Core {
     }
     pub(crate) fn receive_browser_link(&mut self, id: Uuid, created: u64, url: &str) -> bool {
         let now = now_ns();
-        if self.browser_downloads.service.settings.enabled == Some(false)
+        if self.ending_session()
+            || self.browser_downloads.service.settings.enabled == Some(false)
             || now == u64::MAX
             || created <= self.browser_downloads.closed_at
             || created > now
@@ -197,9 +198,24 @@ impl Core {
         }
         Ok(())
     }
+    pub(crate) fn check_browser_handoffs(&self) -> Result<()> {
+        // Reservation and queue insertion are synchronous transactions on
+        // this actor. A lost browser reply must remain queryable on reconnect.
+        let saved = capture::Capture::load(&self.db)?;
+        anyhow::ensure!(saved.intents.iter().map(|i| i.id).eq(self
+            .browser_downloads
+            .intents()
+            .iter()
+            .map(|i| i.id)));
+        Ok(())
+    }
     pub(crate) fn close_browser_offers(&mut self) {
         self.browser_downloads.closed_at = now_ns();
-        self.browser_downloads.service.capture.invalidate();
+        let service = &mut self.browser_downloads.service;
+        service.capture.invalidate();
+        service.ready = false;
+        service.lease = Uuid::new_v4();
+        service.broadcast();
         if let Some(c) = self.browser_downloads.candidate.take() {
             self.notices.retire_browser(c.id);
         }

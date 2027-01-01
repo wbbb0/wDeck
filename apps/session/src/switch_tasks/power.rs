@@ -67,12 +67,31 @@ impl App {
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
-struct Snapshot {
+pub(crate) struct Snapshot {
     apps: BTreeMap<String, App>,
     steam: Option<SteamClientLease>,
 }
 
 impl Snapshot {
+    pub(crate) fn empty(&self) -> bool {
+        self.apps.is_empty() && self.steam.is_none()
+    }
+
+    pub(crate) fn affected(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        self.apps.iter().map(|(id, app)| {
+            let action = if app.owner == Owner::Steam {
+                "请求退出客户端"
+            } else if app.dialog {
+                SAVE_PROMPT
+            } else if app.graceful(id).is_some() {
+                "请求正常退出，请先保存进度"
+            } else {
+                "需要手动退出或另行确认"
+            };
+            (app.title.as_str(), action)
+        })
+    }
+
     fn probe(&self) -> Probe {
         let mut probe = Probe {
             system_exit: true,
@@ -102,7 +121,7 @@ impl Snapshot {
 }
 
 impl Core {
-    fn power_apps(&self) -> Result<Snapshot, &'static str> {
+    pub(crate) fn power_apps(&self) -> Result<Snapshot, &'static str> {
         let tasks = &self.tasks;
         if tasks.local_census_lost
             || !tasks.unassigned_steam.is_empty()
@@ -180,6 +199,10 @@ impl Core {
                 },
             );
         }
+        if !self.managed {
+            // Leaving the preview cannot close unrelated desktop windows.
+            return Ok(live);
+        }
         for window in tasks.external(|w| self.ui.owns(w)) {
             live.apps.insert(
                 crate::tasks::Tasks::foreign_id(window),
@@ -239,8 +262,19 @@ impl Drop for Batch {
 }
 
 impl Batch {
-    pub(crate) fn begin(core: &Core, seat: PowerSeat, drafts: bool) -> Result<Self, &'static str> {
-        let plan = core.power_apps()?;
+    pub(crate) fn begin(
+        core: &Core,
+        seat: PowerSeat,
+        plan: Snapshot,
+        drafts: bool,
+        action: crate::workers::SystemAction,
+    ) -> Result<Self, &'static str> {
+        use crate::workers::SystemAction;
+        if !matches!(action, SystemAction::Restart | SystemAction::Shutdown)
+            && (drafts || !plan.empty())
+        {
+            return Err(CHANGED);
+        }
         let permit = Permit {
             allowed: Arc::new(AtomicBool::new(true)),
             seat,
@@ -259,12 +293,16 @@ impl Batch {
             forced: false,
             steam_attempted: false,
         };
-        let intent = if !drafts && batch.plan.apps.is_empty() && batch.plan.steam.is_none() {
+        let intent = if !drafts && batch.plan.empty() {
             Intent::Final
         } else {
             Intent::Normal
         };
-        batch.check(core, intent)?;
+        // Like the system worker, allow an empty logout on hosts where
+        // /proc is restricted. It cannot request a close or OS transition.
+        if action != SystemAction::Logout {
+            batch.check(core, intent)?;
+        }
         Ok(batch)
     }
 

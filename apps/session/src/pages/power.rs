@@ -1,10 +1,20 @@
 //! The initial power confirmation grants cooperative close only. A later
 //! dangerous action is issued on a new page revision for the precise survivors.
 use super::*;
-use crate::{scene::PowerSeat, switch_tasks::power::Batch, workers::SystemAction};
+use crate::{
+    scene::PowerSeat,
+    switch_tasks::power::{Batch, Snapshot},
+    workers::SystemAction,
+};
 
 const CHANGED: &str = "应用、会话或更新状态已变化，请重新确认";
 const WAIT: &str = "请等待启动、存档、更新或其他后台任务完成";
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Review {
+    apps: Snapshot,
+    downloads: download::ExitReview,
+}
 
 #[derive(PartialEq, Eq)]
 enum Draft {
@@ -46,14 +56,15 @@ pub(crate) struct Exit {
     action: SystemAction,
     batch: Batch,
     drafts: Vec<Draft>,
+    draining: Option<Instant>,
 }
 
 impl Exit {
     fn live(&self, core: &Core) -> bool {
         self.seat.current()
             && core.monitor.seat.accepts_input()
-            && core.managed
-            && core.monitor.sequence > 0
+            && (core.managed && core.monitor.sequence > 0
+                || !core.managed && matches!(&self.view, View::Confirm(key) if key == "exit"))
             && core.focus.confirmed
             && core.focus.page_receiver(self.epoch, self.host) == Some(self.role)
             && !core.monitor.motion.closing(self.epoch)
@@ -73,22 +84,36 @@ impl Exit {
                                 && core.management.role(&base.task) == Some(UPDATES)
                         })
                 }
-                View::Confirm(key) => SystemAction::parse(key, false) == Some(self.action),
+                View::Confirm(key) if key == "exit" => {
+                    !core.managed && self.action == SystemAction::Logout
+                }
+                View::Confirm(key) => {
+                    SystemAction::parse(key, !wdeck_launcher::gamescope_x86()) == Some(self.action)
+                }
                 _ => false,
             }
     }
 
     fn page(&self) -> Page {
-        let label = if self.action == SystemAction::Shutdown {
-            "关机"
-        } else {
-            "重启"
+        let label = match self.action {
+            SystemAction::Shutdown => "关机",
+            SystemAction::Restart => "重启",
+            SystemAction::Desktop => "进入桌面",
+            _ => "退出",
         };
         if !self.batch.reviewing() {
             let mut page = Page::new("power.wait", format!("准备{label}"))
                 .style(Style::Confirm)
-                .fields([Field::new("power.status", self.batch.status()).readonly()]);
-            if !self.batch.ready() {
+                .fields([Field::new(
+                    "power.status",
+                    if self.draining.is_some() {
+                        "正在暂停下载并保存进度…"
+                    } else {
+                        self.batch.status()
+                    },
+                )
+                .readonly()]);
+            if self.draining.is_some() || !self.batch.ready() {
                 page.push(Field::new("cancel", "取消").cancel());
             }
             return page;
@@ -139,9 +164,74 @@ impl Exit {
 }
 
 impl Core {
+    pub(crate) fn can_leave_unattended(&self) -> bool {
+        self.power_blocker().is_none()
+            && self.downloads.drained()
+            && self
+                .exit_review(false)
+                .is_ok_and(|review| !review.downloads.affected())
+    }
+
+    fn exit_review(&self, close: bool) -> Result<Review, &'static str> {
+        let apps = self.power_apps()?;
+        if !close
+            && (!apps.empty() || !self.power_drafts().is_empty() || self.network.blocks_switch())
+        {
+            return Err("请先关闭应用并处理未完成的编辑或选择");
+        }
+        Ok(Review {
+            apps,
+            downloads: self.download_review(),
+        })
+    }
+
+    pub(super) fn power_review(&self, view: &View, page: &mut Page) -> Option<Box<Review>> {
+        let close = match view {
+            View::Confirm(key) if key != "sleep" => matches!(key.as_str(), "off" | "restart"),
+            View::Updates(updater::Screen::Reboot(_)) => true,
+            _ => return None,
+        };
+        if !page.field("yes").is_some_and(|f| !f.disabled) {
+            return None;
+        }
+        let review = self.exit_review(close).and_then(|review| {
+            let mut remaining = EVENT_LIMIT.saturating_sub(512 * 1024);
+            let mut fields = Page::default();
+            for (i, (name, action)) in review.apps.affected().enumerate() {
+                remaining = remaining
+                    .checked_sub(2048 + name.len().saturating_mul(6))
+                    .ok_or("无法完整显示关闭清单，请先退出部分应用")?;
+                fields.push(
+                    Field::new(format!("exit.app.{i}"), name)
+                        .note(action)
+                        .readonly(),
+                );
+            }
+            review.downloads.append(&mut fields, false);
+            page.fields.splice(..0, fields.fields);
+            Ok(review)
+        });
+        match review {
+            Ok(review) => Some(Box::new(review)),
+            Err(reason) => {
+                page.note = reason.into();
+                page.fields
+                    .iter_mut()
+                    .find(|f| f.key == "yes")
+                    .unwrap()
+                    .disabled = true;
+                None
+            }
+        }
+    }
+
     pub(super) fn power_blocker(&self) -> Option<&'static str> {
+        if let Some(reason) = self.download_exit_blocker() {
+            return Some(reason);
+        }
         if self.switching.exclusive()
             || self.updater.frontend.writing()
+            || self.updater.frontend.activating()
             || self.updater.steam_updating()
             || self.update_conflict()
             || self.launching.is_some()
@@ -239,8 +329,22 @@ impl Core {
         let (Some(client), Some(view)) = (self.ui.epoch(host), self.pages.view(role)) else {
             return Ok(());
         };
+        let close = matches!(action, SystemAction::Shutdown | SystemAction::Restart);
+        let Ok(review) = self.exit_review(close) else {
+            return self.render_page(role);
+        };
+        if self
+            .pages
+            .permits
+            .get(&role)
+            .and_then(|p| p.power.as_deref())
+            != Some(&review)
+        {
+            return self.render_page(role);
+        }
         let drafts = self.power_drafts();
-        let batch = match Batch::begin(self, seat.clone(), !drafts.is_empty()) {
+        let batch = match Batch::begin(self, seat.clone(), review.apps, !drafts.is_empty(), action)
+        {
             Ok(batch) => batch,
             Err(error) => {
                 self.inform(error);
@@ -257,10 +361,16 @@ impl Core {
             action,
             batch,
             drafts,
+            draining: (!self.downloads.drained()).then(|| Instant::now() + Duration::from_secs(20)),
         };
         if !exit.live(self) {
             return Ok(());
         }
+        if let Err(reason) = self.freeze_downloads() {
+            self.inform(reason);
+            return Ok(());
+        }
+        self.pause_for_exit();
         self.control.power_exit = Some(exit);
         self.render_page(role)
     }
@@ -282,6 +392,7 @@ impl Core {
                 .is_some_and(|e| e.role == role)
         {
             self.control.power_exit = None;
+            self.inform("已取消。已暂停的下载和已退出的应用不会自动恢复");
             return true;
         }
         false
@@ -339,7 +450,7 @@ impl Core {
             // visible. Refresh just the affected grant when availability flips.
             for role in [Role::Home, Role::Shell, UPDATES] {
                 let key = match self.pages.view_ref(role) {
-                    Some(View::Confirm(key)) if matches!(key.as_str(), "off" | "restart") => key,
+                    Some(View::Confirm(key)) if key != "sleep" => key,
                     Some(View::Updates(updater::Screen::Reboot(_))) => "restart",
                     _ => continue,
                 };
@@ -347,12 +458,15 @@ impl Core {
                     .focus
                     .page_receiver(self.focus.epoch, self.focus.page_host(role))
                     == Some(role)
-                    && self
-                        .pages
-                        .permits
-                        .get(&role)
-                        .and_then(|p| p.wire.field("yes"))
-                        .is_some_and(|yes| yes.disabled != self.power_blocked(key))
+                    && self.pages.permits.get(&role).is_some_and(|p| {
+                        p.wire.field("yes").is_some_and(|yes| {
+                            let current = (!self.power_blocked(key))
+                                .then(|| self.exit_review(matches!(key, "off" | "restart")).ok())
+                                .flatten();
+                            yes.disabled != current.is_none()
+                                || p.power.as_deref() != current.as_ref()
+                        })
+                    })
                 {
                     self.render_page(role)?;
                 }
@@ -364,19 +478,34 @@ impl Core {
             return Ok(());
         };
         let role = exit.role;
+        let drained = exit.draining.is_some();
+        if let Some(deadline) = exit.draining {
+            if !self.downloads.drained() {
+                self.control.power_exit = Some(exit);
+                if Instant::now() >= deadline {
+                    return self.reject_power("下载尚未安全暂停，请检查下载管理");
+                }
+                return Ok(());
+            }
+            exit.draining = None;
+        }
         let status = exit.batch.status();
         let result = if self.power_drafts() != exit.drafts {
             Err(CHANGED)
         } else {
             exit.batch.advance(self, !exit.drafts.is_empty())
         };
-        let changed = status != exit.batch.status();
+        let changed = drained || status != exit.batch.status();
         let ready = exit.batch.ready();
         let action = exit.action;
         let seat = exit.seat.clone();
         self.control.power_exit = Some(exit);
         if let Err(reason) = result {
             return self.reject_power(reason);
+        }
+        if ready && !self.managed {
+            self.done = true;
+            return Ok(());
         }
         if ready
             && !self
@@ -396,6 +525,7 @@ impl Core {
             exit.role == role
                 && exit.action == action
                 && exit.batch.ready()
+                && self.downloads.drained()
                 && exit.live(self)
                 && self.power_blocker().is_none()
                 && self.pending_player.is_empty()

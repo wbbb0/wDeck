@@ -302,6 +302,7 @@ impl View {
 }
 #[derive(Clone)]
 struct Permit {
+    power: Option<Box<power::Review>>,
     view: View,
     wire: Page,
     original: u64,
@@ -566,14 +567,6 @@ impl Pages {
         })
     }
 
-    pub(super) fn waiting_for_exit(&self, role: Role) -> bool {
-        self.permits.get(&role).is_some_and(|p| {
-            p.wire.id == "leaving"
-                && matches!(p.view, View::Confirm(_))
-                && self.view(role).as_ref() == Some(&p.view)
-        })
-    }
-
     pub(super) fn showing_game_input(&self) -> bool {
         matches!(
             self.stacks.get(&Role::Shell).and_then(|s| s.last()),
@@ -720,6 +713,7 @@ impl Pages {
         self.permits.insert(
             r,
             Permit {
+                power: None,
                 view,
                 original,
                 wire: p.clone(),
@@ -918,12 +912,14 @@ impl Core {
         if view == View::Shelf(ShelfTab::Controls) {
             self.pages.audio.insert(r, self.audio_snapshot());
         }
+        let power = self.power_review(&view, &mut page);
         self.pages.scan_status(r, &mut page);
         self.pages.range_generations(r, &view, &mut page);
         if let Some(old) = self.pages.permits.get(&r) {
             let original = page.revision;
             page.revision = old.wire.revision;
             let same = old.view == view
+                && old.power == power
                 && old.original == original
                 && old.wire == page
                 && old.scope.as_ref() == self.pages.scope(r)
@@ -944,6 +940,9 @@ impl Core {
         }
         let feed = view == View::Shelf(ShelfTab::Notices);
         let mut p = self.pages.grant(r, view, page);
+        if let Some(power) = power {
+            self.pages.permits.get_mut(&r).unwrap().power = Some(power);
+        }
         if r == Role::Shell {
             if feed {
                 self.notices.issued(self.focus.epoch, p.revision);
@@ -2527,17 +2526,14 @@ mod tests {
             assert!(pages.sleep_dialog(role).is_none());
             show(&mut pages, role, confirm, "confirm.sleep");
             assert_ne!(pages.sleep_dialog(role).unwrap(), initial);
-            assert!(!pages.waiting_for_exit(role));
-            show(&mut pages, role, View::Confirm("restart".into()), "leaving");
-            assert!(pages.waiting_for_exit(role));
-            assert!(pages.sleep_dialog(role).is_none());
+            assert!(pages.sleep_dialog(role).is_some());
             show(
                 &mut pages,
                 role,
                 View::Confirm("restart".into()),
                 "confirm.restart",
             );
-            assert!(!pages.waiting_for_exit(role));
+            assert!(pages.sleep_dialog(role).is_none());
         }
     }
 

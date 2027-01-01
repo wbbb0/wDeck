@@ -49,6 +49,90 @@ pub(crate) mod x11 {
 }
 
 #[test]
+fn xbox_identity_uses_effective_base_controls_and_raw_sticks() {
+    let mut preset = Preset::mapped_xbox();
+    assert!(preset.xbox_identity());
+    preset.bindings.insert(
+        Button::East,
+        Binding::GamepadButton {
+            button: Button::East,
+        },
+    );
+    assert!(preset.xbox_identity());
+    preset.fn_button = Some(Button::East);
+    assert!(!preset.xbox_identity());
+    preset.fn_button = Some(Button::BackLeft);
+    preset.xbox_sticks[0] = Some(XboxStick {
+        target: StickSide::Left,
+        adjusted: true,
+    });
+    assert!(!preset.xbox_identity());
+    preset.xbox_sticks[0] = None;
+    preset.bindings.insert(Button::East, Binding::Disabled);
+    assert!(!preset.xbox_identity());
+    assert!(!Preset::gamepad().xbox_identity());
+}
+
+#[test]
+fn same_report_digital_fn_tap_owns_the_chord_until_release() {
+    let mut engine = Engine::default();
+    let now = Instant::now();
+    let mut preset = Preset::mapped_xbox();
+    preset.fn_button = Some(Button::West);
+    preset.fn_bindings.insert(
+        Button::South,
+        Binding::GamepadButton {
+            button: Button::LeftTrigger,
+        },
+    );
+    attach_at(&mut engine, 1, "inputplumber:xb360", vec![], [0.; 6], now);
+    focus(&mut engine, GAME, preset);
+    engine.set_mapped_sources(Some([1, 2]));
+    engine.set_mapped_active(true);
+    take(&mut engine);
+    let key = |button, pressed| PhysicalEvent::Button {
+        device: 1,
+        button,
+        pressed,
+    };
+    let output = |button, down| OutputEvent::Button(OutputButton::Gamepad(button), down);
+    engine.mapped_frame(
+        1,
+        &mut vec![
+            key(Button::West, true),
+            key(Button::South, true),
+            key(Button::West, false),
+        ],
+        now,
+    );
+    assert_eq!(
+        take(&mut engine),
+        (vec![], vec![output(Button::LeftTrigger, true)])
+    );
+    assert!(!engine.private_fn_held());
+    engine.mapped_frame(
+        1,
+        &mut vec![
+            key(Button::South, false),
+            key(Button::South, true),
+            key(Button::South, false),
+        ],
+        now,
+    );
+    assert_eq!(
+        take(&mut engine),
+        (
+            vec![],
+            vec![
+                output(Button::LeftTrigger, false),
+                output(Button::South, true),
+                output(Button::South, false)
+            ]
+        )
+    );
+}
+
+#[test]
 fn mapped_canceled_report_coalesces_keyboard_switch_and_release() {
     let now = Instant::now();
     let mut preset = Preset::mapped_xbox();
@@ -765,14 +849,17 @@ fn digital_direction_and_system_bindings_round_trip_and_validate() {
     unresolved.fn_stick_directions[0].as_mut().unwrap()[0] =
         unresolved.stick_directions[0][0].clone();
     assert!(unresolved.validate().is_ok());
-    for mut gamepad in [Preset::gamepad(), Preset::native()] {
+    for mut gamepad in [Preset::gamepad(), Preset::mapped_xbox()] {
         gamepad.bindings.insert(
             Button::South,
             Binding::System {
                 action: SystemAction::Mute,
             },
         );
-        assert!(gamepad.validate().is_err());
+        assert_eq!(
+            gamepad.validate().is_ok(),
+            gamepad.mode == OutputMode::MappedXbox
+        );
     }
 }
 
@@ -1857,12 +1944,12 @@ fn ui_repeat_follows_direction_and_stops_on_release_disconnect_and_focus() {
 }
 
 #[test]
-fn native_pad_never_translates_to_mouse_or_keys_and_preserves_reserved_buttons() {
+fn default_xbox_does_not_translate_without_a_lease_and_preserves_reserved_buttons() {
     let t = Instant::now();
     let mut e = Engine::default();
     attach(&mut e, 1, vec![], [0.; 6], t);
-    focus(&mut e, GAME, Preset::native());
-    assert!(Preset::native().validate().is_ok());
+    focus(&mut e, GAME, Preset::mapped_xbox());
+    assert!(Preset::mapped_xbox().validate().is_ok());
     take(&mut e);
     for &b in Button::ALL.iter().filter(|b| !b.reserved()) {
         button(&mut e, 1, b, true, t);
@@ -1895,8 +1982,10 @@ fn paired_loss_retires_unsettled_shortcuts_but_keeps_external_edges() {
         now,
     );
     attach(&mut engine, 3, vec![], [0.; 6], now);
-    focus(&mut engine, GAME, Preset::native());
+    focus(&mut engine, GAME, Preset::mapped_xbox());
     engine.set_mapped_sources(Some([1, 2]));
+    engine.private_route.request = Some(1);
+    engine.set_mapped_active(true);
     take(&mut engine);
     button(&mut engine, 2, Button::BackLeft, true, now);
     button(&mut engine, 1, Button::Up, true, now);
@@ -1918,7 +2007,7 @@ fn paired_loss_retires_unsettled_shortcuts_but_keeps_external_edges() {
             pressed: false,
         }),
     ];
-    assert!(engine.recover_managed_pair(2, &mut batch));
+    assert!(engine.recover_managed_pair(2, &mut batch, None));
     for event in batch {
         engine.physical(event.unwrap(), now);
     }
@@ -1927,7 +2016,7 @@ fn paired_loss_retires_unsettled_shortcuts_but_keeps_external_edges() {
         &take(&mut engine).0[..],
         [InputEvent::QuickAccess { .. }]
     ));
-    assert!(!engine.wants_private_gamepad());
+    assert!(!engine.private_gamepad_released());
     button(&mut engine, 2, Button::BackLeft, false, now);
     assert!(engine.wants_private_gamepad());
     assert!(!engine.private_gamepad_released());
@@ -1936,14 +2025,9 @@ fn paired_loss_retires_unsettled_shortcuts_but_keeps_external_edges() {
     assert!(take(&mut engine).0.is_empty());
     button(&mut engine, 3, Button::BackLeft, true, now);
     button(&mut engine, 3, Button::Up, true, now);
-    engine.recover_managed_pair(2, &mut vec![]);
-    assert!(matches!(
-        &take(&mut engine).0[..],
-        [InputEvent::System {
-            action: SystemAction::ToggleKeyboard,
-            ..
-        }]
-    ));
+    engine.recover_managed_pair(2, &mut vec![], None);
+    // An unverified external controller cannot issue a mapped shortcut.
+    assert_eq!(take(&mut engine), (vec![], vec![]));
 }
 
 #[test]
@@ -1968,14 +2052,19 @@ fn private_xbox_gate_closes_before_a_same_batch_fn_shortcut_and_waits_for_releas
         [0.; 6],
         now,
     );
-    focus(&mut engine, GAME, Preset::native());
+    focus(&mut engine, GAME, Preset::mapped_xbox());
+    engine.set_mapped_sources(Some([xbox, keyboard]));
+    engine.private_route.request = Some(1);
+    engine.set_mapped_active(true);
     take(&mut engine);
     assert!(engine.wants_private_gamepad());
     assert!(engine.private_gamepad_released());
     button(&mut engine, keyboard, Button::BackLeft, true, now);
-    assert!(!engine.wants_private_gamepad());
+    assert!(engine.wants_private_gamepad());
     button(&mut engine, xbox, Button::Up, true, now);
-    assert!(take(&mut engine).0.contains(&InputEvent::System {
+    assert!(!engine.wants_private_gamepad());
+    assert!(take(&mut engine).0.contains(&InputEvent::MappedSystem {
+        request: 1,
         generation: 1,
         action: SystemAction::ToggleKeyboard,
     }));
@@ -2039,7 +2128,7 @@ fn default_shortcut_uses_paired_nodes_in_each_mode_and_fixed_ui_navigation() {
     for (target, preset) in [
         (GAME, Preset::desktop()),
         (GAME, Preset::gamepad()),
-        (GAME, Preset::native()),
+        (GAME, Preset::mapped_xbox()),
         (
             UI,
             Preset {
@@ -2061,6 +2150,21 @@ fn default_shortcut_uses_paired_nodes_in_each_mode_and_fixed_ui_navigation() {
         attach(&mut engine, 3, vec![], [0.; 6], now);
         assert!(preset.validate().is_ok());
         focus(&mut engine, target, preset);
+        let shortcut = if engine.mapped_mode() {
+            engine.set_mapped_sources(Some([2, 1]));
+            engine.private_route.request = Some(1);
+            engine.set_mapped_active(true);
+            InputEvent::MappedSystem {
+                request: 1,
+                generation: 1,
+                action: SystemAction::ToggleKeyboard,
+            }
+        } else {
+            InputEvent::System {
+                generation: 1,
+                action: SystemAction::ToggleKeyboard,
+            }
+        };
         take(&mut engine);
 
         // A remains ordinary UI navigation even when it is the game's modifier.
@@ -2075,24 +2179,12 @@ fn default_shortcut_uses_paired_nodes_in_each_mode_and_fixed_ui_navigation() {
         }
         button(&mut engine, 1, Button::BackLeft, true, now);
         button(&mut engine, 3, Button::Up, true, now);
-        assert!(!take(&mut engine)
-            .0
-            .iter()
-            .any(|event| matches!(event, InputEvent::System { .. })));
+        assert!(!take(&mut engine).0.contains(&shortcut));
         button(&mut engine, 3, Button::Up, false, now);
         take(&mut engine);
         button(&mut engine, 2, Button::Up, true, now);
         engine.repeat_navigation(at(now, 800));
-        assert_eq!(
-            take(&mut engine),
-            (
-                vec![InputEvent::System {
-                    generation: 1,
-                    action: SystemAction::ToggleKeyboard,
-                }],
-                vec![]
-            )
-        );
+        assert_eq!(take(&mut engine), (vec![shortcut], vec![]));
     }
 }
 
@@ -2176,7 +2268,9 @@ fn capture_repeats_only_editing_keys_and_routes_globals_shortcut_and_reset() {
     let now = Instant::now();
     let mut engine = Engine::default();
     attach(&mut engine, 1, vec![], [0.; 6], now);
-    focus(&mut engine, GAME, Preset::native());
+    focus(&mut engine, GAME, Preset::mapped_xbox());
+    engine.set_mapped_sources(Some([1, 2]));
+    engine.private_route.request = Some(1);
     assert!(engine.keyboard_capture(1, 54));
     take(&mut engine);
     let nav = |action, pressed| InputEvent::KeyboardPad {
@@ -2215,13 +2309,14 @@ fn capture_repeats_only_editing_keys_and_routes_globals_shortcut_and_reset() {
     assert_eq!(
         take(&mut engine).0,
         [
-            InputEvent::System {
+            InputEvent::MappedSystem {
+                request: 1,
                 generation: 1,
                 action: SystemAction::ToggleKeyboard
             },
             InputEvent::QuickAccess {
                 generation: 1,
-                fn_held: false
+                fn_held: true
             },
         ]
     );
@@ -2297,7 +2392,7 @@ fn bottom_editor_keys_require_a_live_target_and_an_accepted_touch_sequence() {
             vec![]
         )
     );
-    focus(&mut engine, GAME, Preset::native());
+    focus(&mut engine, GAME, Preset::mapped_xbox());
     take(&mut engine);
     engine.configure(contacts(2, 2, 1), now);
     engine.configure(key(1, 1, 15), now);

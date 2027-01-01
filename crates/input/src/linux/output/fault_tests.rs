@@ -224,7 +224,7 @@ fn setup_reconnect_watch_and_successive_batches_use_one_deadline() {
     let (_server, display) = crate::tests::x11::start();
     let (c, window) = focused(&display);
     let mut output = Output::new(Some(display));
-    let prepare = |out: &mut Output| out.prepare(Target::Game { window }, OutputMode::Native);
+    let prepare = |out: &mut Output| out.prepare(Target::Game { window }, OutputMode::MappedXbox);
     c.grab_server().unwrap().check().unwrap();
     let start = Instant::now();
     output.begin_batch();

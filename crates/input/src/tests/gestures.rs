@@ -252,25 +252,24 @@ fn calibration_consumes_long_but_keeps_short_and_dark_or_new_epoch_cancels() {
 #[test]
 fn long_hold_does_not_suspend_private_routes_or_retire_other_buttons() {
     let now = Instant::now();
-    for preset in [Preset::native(), Preset::mapped_xbox()] {
-        let mut engine = handheld(now, GAME, preset);
-        engine.keys = SystemKeys::PocketDs;
-        engine.set_mapped_sources(Some([1, 2]));
-        engine.private_route.request = Some(7);
-        engine.set_mapped_active(true);
-        button(&mut engine, 1, Button::South, true, now);
-        take(&mut engine);
-        quick(&mut engine, true, 0, now, now);
-        assert!(engine.wants_private_gamepad());
-        engine.settle_quick(2, Duration::from_secs(1), at(now, 1000));
-        assert!(engine.wants_private_gamepad());
-        quick(&mut engine, false, 1_000_000, at(now, 1000), at(now, 1000));
-        let (events, out) = take(&mut engine);
-        assert!(matches!(events.as_slice(), [InputEvent::Screenshot(_)]));
-        assert!(out.is_empty());
-        button(&mut engine, 2, Button::Home, true, now);
-        assert!(!engine.wants_private_gamepad());
-    }
+    let preset = Preset::mapped_xbox();
+    let mut engine = handheld(now, GAME, preset);
+    engine.keys = SystemKeys::PocketDs;
+    engine.set_mapped_sources(Some([1, 2]));
+    engine.private_route.request = Some(7);
+    engine.set_mapped_active(true);
+    button(&mut engine, 1, Button::South, true, now);
+    take(&mut engine);
+    quick(&mut engine, true, 0, now, now);
+    assert!(engine.wants_private_gamepad());
+    engine.settle_quick(2, Duration::from_secs(1), at(now, 1000));
+    assert!(engine.wants_private_gamepad());
+    quick(&mut engine, false, 1_000_000, at(now, 1000), at(now, 1000));
+    let (events, out) = take(&mut engine);
+    assert!(matches!(events.as_slice(), [InputEvent::Screenshot(_)]));
+    assert!(out.is_empty());
+    button(&mut engine, 2, Button::Home, true, now);
+    assert!(!engine.wants_private_gamepad());
 }
 
 #[test]
@@ -329,7 +328,7 @@ fn recovery_batch_never_rearms_a_paired_sidebar_edge() {
                 pressed,
             }),
         ];
-        engine.recover_managed_pair(1, &mut batch);
+        engine.recover_managed_pair(1, &mut batch, None);
         for event in batch {
             engine.physical(event.unwrap(), at(now, 1));
         }

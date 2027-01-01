@@ -27,7 +27,32 @@ impl NativeLease {
 impl Backend for NativeLease {
     fn poll(&mut self, _: Instant, _: Option<Button>, batch: &mut Batch) {
         if let Ok(events) = self.physical.try_recv() {
-            batch.extend(events.into_iter().map(Ok));
+            let resync = events
+                .iter()
+                .any(|event| matches!(event, PhysicalEvent::Resynchronized { .. }));
+            for event in events {
+                if let PhysicalEvent::NativeControl {
+                    device,
+                    code: 0,
+                    value,
+                    ..
+                } = event
+                {
+                    if !resync {
+                        batch.push(Ok(PhysicalEvent::MappedFrameStart { device }));
+                        batch.push(Ok(PhysicalEvent::Axis {
+                            device,
+                            axis: Axis::LeftX,
+                            raw: value,
+                            normalized: value as f32 / 32767.,
+                        }));
+                        batch.push(Ok(event));
+                        batch.push(Ok(PhysicalEvent::MappedFrameEnd { device }));
+                        continue;
+                    }
+                }
+                batch.push(Ok(event));
+            }
         }
     }
 
@@ -36,7 +61,17 @@ impl Backend for NativeLease {
     }
 
     fn output(&mut self, event: OutputEvent) -> Result<(), OutputLoss> {
-        panic!("unexpected output {event:?} during test");
+        let (index, code, value) = match event {
+            OutputEvent::RawAxis(Axis::LeftX, value) => (0, 0, value),
+            OutputEvent::Button(OutputButton::Gamepad(Button::Up), down) => {
+                (1, 17, -i32::from(down))
+            }
+            _ => panic!("unexpected output {event:?} during test"),
+        };
+        if self.active && std::mem::replace(&mut self.emitted[index], value) != value {
+            self.reports.send((3, code, value)).unwrap();
+        }
+        Ok(())
     }
 
     fn open_gamepad(&mut self, _: Arc<Gamepad>) -> Result<(), OutputLoss> {
@@ -86,17 +121,13 @@ impl Backend for NativeLease {
     fn native_control(
         &mut self,
         device: u64,
-        kind: u16,
+        _kind: u16,
         code: u16,
         value: i32,
     ) -> Result<(), OutputLoss> {
         assert_eq!(device, 2);
         let index = usize::from(code == 17);
         self.contacts[index] = value;
-        if self.active {
-            self.emitted[index] = value;
-            self.reports.send((kind, code, value)).unwrap();
-        }
         Ok(())
     }
 }
@@ -140,7 +171,9 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
             assert!(
                 !matches!(
                     event,
-                    InputEvent::System { .. } | InputEvent::SidebarGesture { .. }
+                    InputEvent::System { .. }
+                        | InputEvent::MappedSystem { .. }
+                        | InputEvent::SidebarGesture { .. }
                 ),
                 "{event:?}"
             );
@@ -196,7 +229,7 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
         seat_sequence: None,
         generation: 7,
         target: Target::Game { window: 46 },
-        preset: Preset::native(),
+        preset: Preset::mapped_xbox(),
         keyboard_capture: None,
     });
     wait(InputEvent::FocusReady { generation: 7 });
@@ -226,7 +259,8 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
         assert_eq!(reports.recv_timeout(deadline).unwrap(), expected);
     }
     assert!(starts.try_recv().is_err());
-    assert!(worker.events.try_recv().is_err());
+    wait(state(6, PadState::MappedFunctionLayer));
+    wait(state(6, PadState::Forwarding));
     for (fn_held, expected) in [(false, PadState::Neutral), (true, PadState::FunctionLayer)] {
         let mut batch = Vec::new();
         if fn_held {
@@ -267,7 +301,9 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
             fn_held,
         });
         if fn_held {
-            wait(state(6, PadState::FunctionLayer));
+            // With only Fn left down the mapped route wants to resume,
+            // but an inactive pad must wait for the actual release.
+            wait(state(6, PadState::WaitingRelease));
             physical
                 .send(vec![button(1, Button::BackLeft, false)])
                 .unwrap();
@@ -318,6 +354,7 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
             event @ (InputEvent::Error { .. }
             | InputEvent::OutputLost { .. }
             | InputEvent::System { .. }
+            | InputEvent::MappedSystem { .. }
             | InputEvent::Screenshot(_)) => panic!("{event:?}"),
             _ => {}
         }
@@ -420,7 +457,8 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
     // The system shortcut and backend acknowledgement are independent.
     wait_for_all(vec![
         state(6, PadState::FunctionLayer),
-        InputEvent::System {
+        InputEvent::MappedSystem {
+            request: 6,
             generation: 7,
             action: SystemAction::ToggleKeyboard,
         },

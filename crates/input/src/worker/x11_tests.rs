@@ -385,7 +385,7 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
         seat_sequence: None,
         generation,
         target: Target::Game { window: windows[0] },
-        preset: Preset::native(),
+        preset: Preset::mapped_xbox(),
         keyboard_capture: Some(token),
     });
     assert_eq!(

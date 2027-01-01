@@ -170,6 +170,9 @@ pub(crate) trait Backend: Send + 'static {
     ) -> Result<(), OutputLoss> {
         Ok(())
     }
+    fn recovered_axes(&self) -> Option<[i32; 6]> {
+        None
+    }
     fn keyboard_read_before(&self) -> Option<(u64, Duration)> {
         None
     }
@@ -333,7 +336,27 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                     }
                 }
                 if let Some(device) = lost_pair {
-                    if engine.recover_managed_pair(device, &mut batch)
+                    // The backend verified both sources and the window after
+                    // the snapshot. Never carry it across a queued handoff.
+                    let route = &engine.private_route;
+                    let axes = backend.recovered_axes().filter(|_| {
+                        output_fault.is_none()
+                            && backend.seat_active()
+                            && engine.focus_seat_sequence == backend.active_seat_sequence()
+                            && route.generation == engine.generation
+                            && route.request.is_some()
+                            && route.forwarding()
+                            && !stopping.load(Ordering::Acquire)
+                            && match command_rx.try_recv() {
+                                Ok(command) => {
+                                    next_command = Some(command);
+                                    false
+                                }
+                                Err(mpsc::TryRecvError::Empty) => true,
+                                Err(mpsc::TryRecvError::Disconnected) => false,
+                            }
+                    });
+                    if engine.recover_managed_pair(device, &mut batch, axes)
                         && engine.private_route.wanted
                         && output_fault.is_none()
                     {
@@ -357,12 +380,9 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                 let mut frame_device = None;
                 for event in batch.drain(..) {
                     // A large burst can span a login transition. Each mapped
-                    // report is atomic, and native reports can emit directly.
-                    if matches!(
-                        event,
-                        Ok(PhysicalEvent::MappedFrameEnd { .. }
-                            | PhysicalEvent::NativeControl { .. })
-                    ) && refresh_seat(&mut engine, &mut backend, &event_tx, now)
+                    // report is atomic. Raw levels only update the rearm gate.
+                    if matches!(event, Ok(PhysicalEvent::MappedFrameEnd { .. }))
+                        && refresh_seat(&mut engine, &mut backend, &event_tx, now)
                     {
                         mapped_frame.clear();
                         continue 'input;
@@ -467,7 +487,7 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                 if let Err(message) = result {
                     fault(&mut engine, &mut backend, &event_tx, message);
                 }
-                if command_count == 128 {
+                if command_count == 128 || next_command.is_some() {
                     continue;
                 }
                 let interval = backend
@@ -547,7 +567,7 @@ fn sync_gamepad(
             return Ok(());
         }
         let state = if active {
-            if engine.mapped_mode() && engine.private_fn_held() {
+            if engine.private_fn_held() {
                 PadState::MappedFunctionLayer
             } else {
                 PadState::Forwarding
@@ -609,7 +629,7 @@ fn route_gamepad(
     };
     if let Some(pad) = pad {
         backend.open_gamepad(pad)?;
-        if engine.mapped_mode() && backend.managed_sources().is_none() {
+        if backend.managed_sources().is_none() {
             return Err("mapped input requires verified source identities".into());
         }
         engine.set_mapped_sources(backend.managed_sources());
@@ -1125,58 +1145,269 @@ fn retire_output(
 mod fault_tests {
     use super::*;
 
+    fn active_xbox(mut preset: Preset, now: Instant) -> (Engine, FailingOutput) {
+        // The generic handheld fixture advertises every button, including
+        // BackLeft, on the Xbox node. Omit that ambiguous modifier here.
+        if preset.fn_button == Some(Button::BackLeft) {
+            preset.fn_button = None;
+        }
+        let mut engine = crate::tests::gestures::handheld(now, Target::Game { window: 3 }, preset);
+        engine.private_route.generation = engine.generation;
+        engine.private_route.request = Some(1);
+        engine.private_route.wanted = true;
+        engine.set_mapped_sources(Some([1, 2]));
+        let mut backend = FailingOutput {
+            gamepad_open: true,
+            ..Default::default()
+        };
+        sync_gamepad(&mut engine, &mut backend, now, true).unwrap();
+        engine.effects.clear();
+        (engine, backend)
+    }
+
+    #[test]
+    fn same_report_recovery_keeps_the_active_route() {
+        let now = Instant::now();
+        let (mut engine, mut backend) = active_xbox(Preset::mapped_xbox(), now);
+        let (tx, rx) = mpsc::channel();
+        let snapshot = || {
+            vec![Ok(PhysicalEvent::Resynchronized {
+                device: 1,
+                held: vec![Button::South, Button::Left],
+                axes: [0.5, 0., 0., 0., 0., 0.8],
+            })]
+        };
+        for round in 0..2 {
+            let mut batch = snapshot();
+            assert!(!engine.recover_managed_pair(1, &mut batch, Some([16384, 0, 0, 0, 0, 204])));
+            assert!(batch.is_empty());
+            drain(&mut engine, &mut backend, &tx).unwrap();
+            assert!(rx.try_recv().is_err());
+            if round == 0 {
+                assert_eq!(
+                    backend.sent,
+                    [
+                        OutputEvent::Button(OutputButton::Gamepad(Button::South), true),
+                        OutputEvent::Button(OutputButton::Gamepad(Button::Left), true),
+                        OutputEvent::RawAxis(Axis::LeftX, 16384),
+                        OutputEvent::RawAxis(Axis::RightTrigger, 204)
+                    ]
+                );
+                backend.sent.clear();
+            } else {
+                assert!(backend.sent.is_empty());
+            }
+        }
+        let mut frame = vec![
+            PhysicalEvent::Button {
+                device: 1,
+                button: Button::South,
+                pressed: false,
+            },
+            PhysicalEvent::Button {
+                device: 1,
+                button: Button::Left,
+                pressed: false,
+            },
+            PhysicalEvent::Axis {
+                device: 1,
+                axis: Axis::LeftX,
+                raw: 0,
+                normalized: 0.,
+            },
+            PhysicalEvent::Axis {
+                device: 1,
+                axis: Axis::RightTrigger,
+                raw: 0,
+                normalized: 0.,
+            },
+        ];
+        engine.mapped_frame(1, &mut frame, now);
+        drain(&mut engine, &mut backend, &tx).unwrap();
+        assert!(engine.private_gamepad_released());
+        assert_eq!(
+            backend.sent,
+            [
+                OutputEvent::Button(OutputButton::Gamepad(Button::South), false),
+                OutputEvent::Button(OutputButton::Gamepad(Button::Left), false),
+                OutputEvent::RawAxis(Axis::LeftX, 0),
+                OutputEvent::RawAxis(Axis::RightTrigger, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn recovery_needs_fresh_xbox_history_after_a_partial_capture() {
+        let now = Instant::now();
+        for fresh in [false, true] {
+            let (mut engine, _) = active_xbox(Preset::mapped_xbox(), now);
+            let sidebar = InputOwner {
+                layer: InputLayer::Sidebar,
+                instance: 2,
+            };
+            let mut table = InputRoutes::new(1);
+            table
+                .set(
+                    InputOwner {
+                        layer: InputLayer::Foreground,
+                        instance: 1,
+                    },
+                    &[InputRule::receive(InputMask::ALL)],
+                )
+                .unwrap();
+            let mut install = |table: &InputRoutes| {
+                engine.configure(
+                    InputCommand::SetRoutes {
+                        generation: engine.generation,
+                        routes: Box::new(table.clone()),
+                    },
+                    now,
+                )
+            };
+            install(&table);
+            table.revision = 2;
+            table
+                .set(
+                    sidebar,
+                    &[InputRule::receive(InputMask::button(Button::South))],
+                )
+                .unwrap();
+            install(&table);
+            table.revision = 3;
+            table.disable(sidebar).unwrap();
+            install(&table);
+            engine.mapped_frame(
+                1,
+                &mut vec![PhysicalEvent::Timed {
+                    device: 1,
+                    at: if fresh {
+                        now
+                    } else {
+                        now - Duration::from_millis(1)
+                    },
+                    sample: DeviceSample::Button {
+                        button: Button::East,
+                        pressed: false,
+                    },
+                }],
+                now,
+            );
+            let mut batch = vec![Ok(PhysicalEvent::Resynchronized {
+                device: 1,
+                held: vec![Button::South],
+                axes: [0.; 6],
+            })];
+            assert_eq!(
+                engine.recover_managed_pair(1, &mut batch, Some([0; 6])),
+                !fresh
+            );
+        }
+    }
+
+    #[test]
+    fn snapshots_never_arm_output_or_replay_ambiguous_actions() {
+        for case in 0..8 {
+            let now = Instant::now();
+            let mut preset = Preset::mapped_xbox();
+            match case {
+                0 => preset.fn_button = Some(Button::LeftTrigger),
+                1 => preset.fn_button = Some(Button::South),
+                2 => preset.right_stick = StickConfig::for_mode(StickMode::Mouse),
+                3 => {
+                    preset.bindings.insert(
+                        Button::South,
+                        Binding::System {
+                            action: SystemAction::Screenshot,
+                        },
+                    );
+                }
+                4 => {
+                    preset.bindings.insert(
+                        Button::RightTrigger,
+                        Binding::GamepadButton {
+                            button: Button::South,
+                        },
+                    );
+                }
+                5 => {
+                    preset.bindings.insert(
+                        Button::South,
+                        Binding::GamepadButton {
+                            button: Button::East,
+                        },
+                    );
+                }
+                _ => (),
+            }
+            let (mut engine, _) = active_xbox(preset, now);
+            if case == 6 {
+                engine.private_route.output_active = false;
+            }
+            let mut batch = vec![Ok(PhysicalEvent::Resynchronized {
+                device: 1,
+                held: vec![Button::South],
+                axes: [0.; 6],
+            })];
+            assert!(engine.recover_managed_pair(1, &mut batch, (case != 7).then_some([0; 6])));
+            for event in batch {
+                engine.physical(event.unwrap(), now);
+            }
+            assert!(!engine.private_gamepad_released());
+            assert!(engine.effects.is_empty());
+        }
+    }
+
     #[test]
     fn chassis_extra_uses_live_forwarding_not_the_last_ack_during_rumble_stop() {
         use crate::tests::gestures::*;
-        for preset in [Preset::native(), Preset::mapped_xbox()] {
-            let now = Instant::now();
-            let mut engine = handheld(now, Target::Game { window: 2 }, preset);
-            engine.keys = SystemKeys::PocketDs;
-            engine.set_mapped_sources(Some([1, 2]));
-            engine.private_route.generation = engine.generation;
-            engine.private_route.request = Some(5);
-            engine.private_route.wanted = true;
-            let mut backend = FailingOutput {
-                gamepad_open: true,
-                ..Default::default()
-            };
-            let (tx, rx) = mpsc::channel();
-            sync_gamepad(&mut engine, &mut backend, now, true).unwrap();
-            assert_eq!(
-                engine.private_route.acknowledged,
-                Some(PadState::Forwarding)
-            );
-            let tap = |engine: &mut Engine| {
-                timed(engine, 2, Button::Extra, true, now);
-                timed(engine, 2, Button::Extra, false, now);
-            };
-            tap(&mut engine);
-            drain(&mut engine, &mut backend, &tx).unwrap();
-            assert_eq!(
-                rx.try_iter()
-                    .filter(|event| matches!(event, InputEvent::Screenshot(_)))
-                    .count(),
-                1
-            );
-            tap(&mut engine);
-            backend.gamepad_active = false;
-            backend.gamepad_stopping = true;
-            sync_gamepad(&mut engine, &mut backend, now, false).unwrap();
-            tap(&mut engine);
-            drain(&mut engine, &mut backend, &tx).unwrap();
-            assert!(!rx
-                .try_iter()
-                .any(|event| matches!(event, InputEvent::Screenshot(_))));
-            // Restoring output before the next drain cannot bless a key
-            // pressed while the backend was still retiring its old route.
-            tap(&mut engine);
-            backend.gamepad_stopping = false;
-            sync_gamepad(&mut engine, &mut backend, now, true).unwrap();
-            drain(&mut engine, &mut backend, &tx).unwrap();
-            assert!(!rx
-                .try_iter()
-                .any(|event| matches!(event, InputEvent::Screenshot(_))));
-        }
+        let preset = Preset::mapped_xbox();
+        let now = Instant::now();
+        let mut engine = handheld(now, Target::Game { window: 2 }, preset);
+        engine.keys = SystemKeys::PocketDs;
+        engine.set_mapped_sources(Some([1, 2]));
+        engine.private_route.generation = engine.generation;
+        engine.private_route.request = Some(5);
+        engine.private_route.wanted = true;
+        let mut backend = FailingOutput {
+            gamepad_open: true,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        sync_gamepad(&mut engine, &mut backend, now, true).unwrap();
+        assert_eq!(
+            engine.private_route.acknowledged,
+            Some(PadState::Forwarding)
+        );
+        let tap = |engine: &mut Engine| {
+            timed(engine, 2, Button::Extra, true, now);
+            timed(engine, 2, Button::Extra, false, now);
+        };
+        tap(&mut engine);
+        drain(&mut engine, &mut backend, &tx).unwrap();
+        assert_eq!(
+            rx.try_iter()
+                .filter(|event| matches!(event, InputEvent::Screenshot(_)))
+                .count(),
+            1
+        );
+        tap(&mut engine);
+        backend.gamepad_active = false;
+        backend.gamepad_stopping = true;
+        sync_gamepad(&mut engine, &mut backend, now, false).unwrap();
+        tap(&mut engine);
+        drain(&mut engine, &mut backend, &tx).unwrap();
+        assert!(!rx
+            .try_iter()
+            .any(|event| matches!(event, InputEvent::Screenshot(_))));
+        // Restoring output before the next drain cannot bless a key
+        // pressed while the backend was still retiring its old route.
+        tap(&mut engine);
+        backend.gamepad_stopping = false;
+        sync_gamepad(&mut engine, &mut backend, now, true).unwrap();
+        drain(&mut engine, &mut backend, &tx).unwrap();
+        assert!(!rx
+            .try_iter()
+            .any(|event| matches!(event, InputEvent::Screenshot(_))));
     }
 
     #[test]
@@ -1638,7 +1869,7 @@ mod fault_tests {
             generation,
             seat_sequence,
             target: Target::Game { window: 42 },
-            preset: Preset::native(),
+            preset: Preset::mapped_xbox(),
             keyboard_capture: None,
         };
         handle(&mut engine, &mut backend, &send, begin(7, Some(1)), now);
@@ -1739,6 +1970,10 @@ mod fault_tests {
 
         fn gamepad_settled(&self) -> bool {
             !self.gamepad_stopping
+        }
+
+        fn managed_sources(&self) -> Option<[u64; 2]> {
+            self.gamepad_open.then_some([1, 2])
         }
 
         fn open_gamepad(&mut self, _pad: Arc<Gamepad>) -> Result<(), OutputLoss> {
@@ -1907,7 +2142,7 @@ mod fault_tests {
                     seat_sequence: None,
                     generation: 7,
                     target: Target::Game { window: 46 },
-                    preset: Preset::native(),
+                    preset: Preset::mapped_xbox(),
                     keyboard_capture: Some(token),
                 },
                 now,
@@ -1974,8 +2209,8 @@ mod fault_tests {
             action,
             pressed,
         };
-        for preset in [Preset::desktop(), Preset::native()] {
-            let native = preset.mode == OutputMode::Native;
+        for preset in [Preset::desktop(), Preset::mapped_xbox()] {
+            let mapped = preset.mode == OutputMode::MappedXbox;
             let (send, events) = mpsc::channel();
             let mut engine = Engine::default();
             let mut backend = FailingOutput::default();
@@ -2104,8 +2339,8 @@ mod fault_tests {
             assert!(backend.sent.is_empty());
             engine.physical(stick(0.0), now);
             sync_gamepad(&mut engine, &mut backend, now, true).unwrap();
-            assert_eq!(backend.gamepad_active, native);
-            if !native {
+            assert_eq!(backend.gamepad_active, mapped);
+            if !mapped {
                 engine.physical(pad(Button::South, true), now);
                 drain(&mut engine, &mut backend, &send).unwrap();
                 assert_eq!(
@@ -2416,7 +2651,7 @@ mod fault_tests {
     }
 
     #[test]
-    fn native_route_updates_wait_for_neutralization_and_never_reuse_an_old_instance() {
+    fn private_route_updates_wait_for_neutralization_and_never_reuse_an_old_instance() {
         let now = Instant::now();
         let (send, events) = mpsc::channel();
         let mut engine = Engine::default();
@@ -2440,7 +2675,7 @@ mod fault_tests {
         engine.begin_focus(7);
         handle(&mut engine, &mut backend, &send, snapshot(&table), now);
         engine
-            .confirm_focus(7, Target::Game { window: 46 }, Preset::native(), None)
+            .confirm_focus(7, Target::Game { window: 46 }, Preset::mapped_xbox(), None)
             .unwrap();
         handle(
             &mut engine,
@@ -2513,7 +2748,7 @@ mod fault_tests {
         let mut backend = FailingOutput::default();
         assert!(engine.begin_focus(7));
         engine
-            .confirm_focus(7, Target::Game { window: 46 }, Preset::native(), None)
+            .confirm_focus(7, Target::Game { window: 46 }, Preset::mapped_xbox(), None)
             .unwrap();
         handle(
             &mut engine,

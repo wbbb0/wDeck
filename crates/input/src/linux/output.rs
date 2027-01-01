@@ -1119,7 +1119,7 @@ mod tests {
         c.map_window(menu).unwrap().check().unwrap();
         kind(b"_NET_WM_WINDOW_TYPE_POPUP_MENU");
         output
-            .prepare(Target::Game { window: main }, OutputMode::Native)
+            .prepare(Target::Game { window: main }, OutputMode::MappedXbox)
             .unwrap();
         focus(child);
         assert!(output.verify_native_focus().is_err());
@@ -1187,8 +1187,12 @@ mod tests {
             .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
             .unwrap();
         assert!(output.verify_native_focus().is_err());
+        assert!(output
+            .prepare(Target::Game { window }, OutputMode::Gamepad)
+            .is_err());
+        assert!(output.watch_native().is_err());
         output
-            .prepare(Target::Game { window }, OutputMode::Native)
+            .prepare(Target::Game { window }, OutputMode::MappedXbox)
             .unwrap();
         output.verify_native_focus().unwrap();
         output.watch_native().unwrap();

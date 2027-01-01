@@ -61,8 +61,10 @@ impl Rules {
 pub(super) struct Runtime {
     pub sources: Option<[u64; 2]>,
     pub active: bool,
+    // After partial capture, a queued overrun may predate the return of
+    // ownership. A fresh timed Xbox report proves the stream crossed it.
+    pub resume_after: Option<Instant>,
     pub axes: [i32; 6],
-    pub digital_triggers: [bool; 2],
     pub rules: Option<Box<Rules>>,
 }
 
@@ -120,6 +122,7 @@ impl Engine {
         if self.mapped.active && !active {
             self.revoke_mapped(true);
         } else if active && !self.mapped.active {
+            self.mapped.resume_after = None; // backend verified both queues empty
             if let Some(device) = self
                 .mapped
                 .sources
@@ -180,6 +183,15 @@ impl Engine {
         events: &mut Vec<PhysicalEvent>,
         now: Instant,
     ) {
+        if let Some(start) = self.mapped.resume_after {
+            if self.mapped.sources.is_some_and(|pair| device == pair[0])
+                && events
+                    .iter()
+                    .any(|event| matches!(event, PhysicalEvent::Timed { at, .. } if *at >= start))
+            {
+                self.mapped.resume_after = None;
+            }
+        }
         let modifier = self.modifier().filter(|button| {
             self.mapped.includes(device)
                 && !(*button == Button::Extra
@@ -189,8 +201,10 @@ impl Engine {
                             .source_owner(Source::Pad(device, *button))
                             .is_some_and(|owner| owner.layer != InputLayer::Foreground)))
         });
+        let mut release_after = None;
         if let Some(modifier) = modifier {
             let mut edge = None;
+            let mut digital_press = false;
             for event in events.iter() {
                 let Some(sample) = modifier_sample(event, modifier) else {
                     continue;
@@ -199,7 +213,10 @@ impl Engine {
                     continue;
                 }
                 match sample {
-                    DeviceSample::Button { pressed, .. } => edge = Some(pressed),
+                    DeviceSample::Button { pressed, .. } => {
+                        digital_press |= pressed;
+                        edge = Some(pressed);
+                    }
                     DeviceSample::Axis {
                         axis,
                         raw,
@@ -221,13 +238,21 @@ impl Engine {
                 }
             }
             if let Some(pressed) = edge {
-                self.button(device, modifier, pressed, now);
+                // A complete digital tap belongs to this report. Its final
+                // release must not turn a chord into a base-layer press.
+                self.button(device, modifier, pressed || digital_press, now);
+                if !pressed && digital_press {
+                    release_after = Some(modifier);
+                }
             }
         }
         for event in events.drain(..) {
             if !modifier.is_some_and(|modifier| modifier_sample(&event, modifier).is_some()) {
                 self.physical(event, now);
             }
+        }
+        if let Some(modifier) = release_after {
+            self.button(device, modifier, false, now);
         }
         self.mapped_axes();
     }
@@ -270,9 +295,6 @@ impl Engine {
             .into_iter()
             .enumerate()
         {
-            if self.mapped.digital_triggers[index] {
-                next[source.index()] = 255;
-            }
             if !self.game_axis(source)
                 || device.trigger_center[index]
                 || !device.analog_triggers[index]

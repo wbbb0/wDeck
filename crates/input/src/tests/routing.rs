@@ -254,7 +254,7 @@ fn repeated_up_with_the_original_fn_held_does_not_move_the_keyboard() {
     for (target, preset) in [
         (UI, Preset::desktop()),
         (GAME, Preset::desktop()),
-        (GAME, Preset::native()),
+        (GAME, Preset::mapped_xbox()),
     ] {
         let mut engine = Engine::default();
         attach_at(
@@ -269,12 +269,21 @@ fn repeated_up_with_the_original_fn_held_does_not_move_the_keyboard() {
         attach(&mut engine, 3, vec![], [0.; 6], now);
         focus(&mut engine, target, preset);
         install(&mut engine, routes(1), now);
+        if engine.mapped_mode() {
+            engine.set_mapped_sources(Some([2, 1]));
+            engine.private_route.request = Some(1);
+            engine.set_mapped_active(true);
+        }
         take(&mut engine);
         button(&mut engine, 1, Button::BackLeft, true, now);
         button(&mut engine, 2, Button::Up, true, now);
         assert!(matches!(
             take(&mut engine).0.as_slice(),
             [InputEvent::System {
+                action: SystemAction::ToggleKeyboard,
+                ..
+            } | InputEvent::MappedSystem {
+                request: 1,
                 action: SystemAction::ToggleKeyboard,
                 ..
             }]
@@ -651,7 +660,8 @@ fn quick_access_binds_before_release_and_never_substitutes_the_latest_banner() {
         [0.; 6],
         now,
     );
-    focus(&mut engine, GAME, Preset::native());
+    focus(&mut engine, GAME, Preset::mapped_xbox());
+    engine.set_mapped_sources(Some([2, 1]));
     let notice = |generation| {
         std::sync::Arc::new(Notice {
             id: "same-id".into(),

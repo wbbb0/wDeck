@@ -25,7 +25,7 @@ struct PrivateGamepad {
     source: devices::NativeSource,
     physical: gamepad::Controls,
     emitted: gamepad::Controls,
-    mapped: Option<gamepad::MappedReport>,
+    mapped: gamepad::MappedReport,
     active: bool,
     check_at: Instant,
 }
@@ -33,9 +33,7 @@ struct PrivateGamepad {
 impl PrivateGamepad {
     fn suspend(&mut self, wake: Arc<Wake>) -> (Option<gamepad::Retiring>, Result<(), OutputLoss>) {
         self.active = false;
-        if let Some(report) = &mut self.mapped {
-            *report = gamepad::MappedReport::default();
-        }
+        self.mapped = gamepad::MappedReport::default();
         let retiring = self.pad.stop_feedback(wake);
         let result = self
             .emitted
@@ -59,7 +57,6 @@ pub(crate) struct LinuxBackend {
     wake: Option<Arc<Wake>>,
     poll_fds: Vec<libc::pollfd>,
     private: Option<PrivateGamepad>,
-    mapped: bool,
     retiring: Option<gamepad::Retiring>,
 }
 
@@ -88,7 +85,6 @@ impl LinuxBackend {
             wake: None,
             poll_fds: Vec::new(),
             private: None,
-            mapped: false,
             retiring: None,
         })
     }
@@ -180,12 +176,11 @@ impl Backend for LinuxBackend {
             source,
             physical,
             emitted: gamepad::Controls::default(),
-            mapped: self.mapped.then(gamepad::MappedReport::default),
+            mapped: gamepad::MappedReport::default(),
             active: false,
             check_at: Instant::now() + SOURCE_RECHECK,
         });
-        self.devices
-            .capture_private(true, self.mapped.then_some(sources));
+        self.devices.capture_private(Some(sources));
         Ok(())
     }
 
@@ -193,7 +188,7 @@ impl Backend for LinuxBackend {
         let Some(mut route) = self.private.take() else {
             return Ok(());
         };
-        self.devices.capture_private(false, None);
+        self.devices.capture_private(None);
         let (retiring, result) = route.suspend(self.wake.as_ref().expect("input wake").clone());
         if retiring.is_some() {
             self.retiring = retiring;
@@ -290,18 +285,11 @@ impl Backend for LinuxBackend {
             return Ok(());
         };
         route.physical.update(kind, code, value);
-        if route.mapped.is_none() && route.active && route.emitted.update(kind, code, value) {
-            if let Err(error) = route.pad.emit(&[
-                evdev::InputEvent::new(kind, code, value),
-                evdev::InputEvent::new(0, 0, 0),
-            ]) {
-                route.emitted.fence_all();
-                return Err(OutputLoss::Backend(format!(
-                    "write private Xbox report: {error}"
-                )));
-            }
-        }
         Ok(())
+    }
+
+    fn recovered_axes(&self) -> Option<[i32; 6]> {
+        self.devices.recovered_axes()
     }
 
     fn keyboard_read_before(&self) -> Option<(u64, Duration)> {
@@ -323,15 +311,7 @@ impl Backend for LinuxBackend {
             return;
         }
         let preceding_fault = self.output_fault.take();
-        // Fn and other temporary captures suspend forwarding, not ownership.
-        // While suspended, native_control updates only the physical release
-        // barrier. The worker cannot rearm the pad until the batch is complete.
-        let native_xbox = self
-            .private
-            .as_ref()
-            .filter(|route| route.mapped.is_none())
-            .map(|route| route.source.xbox);
-        self.devices.poll(now, native_xbox, modifier, batch);
+        self.devices.poll(now, modifier, batch);
         if let Some(activity) = &self.activity {
             batch.extend(activity.events.try_iter().map(Ok));
         }
@@ -344,9 +324,6 @@ impl Backend for LinuxBackend {
                 .devices
                 .verify_native_source(&route.source, recheck)
                 .and_then(|()| {
-                    if resynced && route.mapped.is_some() {
-                        route.physical = self.devices.native_controls(&route.source)?;
-                    }
                     if recheck {
                         route.check_at = now + SOURCE_RECHECK;
                         if !route.pad.usable() {
@@ -362,7 +339,6 @@ impl Backend for LinuxBackend {
         }
     }
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss> {
-        self.mapped = matches!(target, Target::Game { .. }) && mode == OutputMode::MappedXbox;
         let expected = self.active_seat_sequence();
         self.output.prepare(target, mode)?;
         if expected.is_some() && self.seat.as_mut().is_some_and(|s| !s.can_inject(expected)) {
@@ -378,7 +354,7 @@ impl Backend for LinuxBackend {
                     .private
                     .as_mut()
                     .filter(|route| route.active)
-                    .and_then(|route| route.mapped.as_mut())
+                    .map(|route| &mut route.mapped)
                 {
                     report.accept(event)
                 } else if matches!(
@@ -406,11 +382,10 @@ impl Backend for LinuxBackend {
         // report may cross that edge, including a mixed keyboard/pad frame.
         self.check_output_seat()?;
         if let Some(route) = self.private.as_mut().filter(|route| route.active) {
-            if let Some(report) = &mut route.mapped {
-                report
-                    .flush(&mut route.emitted, &route.pad)
-                    .map_err(|error| OutputLoss::Backend(format!("write mapped Xbox: {error}")))?;
-            }
+            route
+                .mapped
+                .flush(&mut route.emitted, &route.pad)
+                .map_err(|error| OutputLoss::Backend(format!("write mapped Xbox: {error}")))?;
         }
         Ok(())
     }

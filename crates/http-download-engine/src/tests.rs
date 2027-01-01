@@ -617,3 +617,30 @@ fn same_resource_fallback_must_not_publish_a_login_page() {
     assert_eq!(server.reads(), 1);
     assert!(!server.requests.lock().unwrap()[0].contains("Range:"));
 }
+
+#[test]
+fn known_unencoded_length_also_bounds_decoded_fallback() {
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+    gzip.write_all(&[1; 32_768]).unwrap();
+    let bytes = gzip.finish().unwrap();
+    let server = Server::new(move |request, mut tcp| {
+        if request.contains("Range: bytes=") {
+            write!(
+                tcp,
+                "HTTP/1.1 206 Partial\r\nContent-Range: bytes 0-0/3\r\nContent-Length: 1\r\n\r\nx"
+            )
+            .unwrap();
+        } else {
+            write!(
+                tcp,
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                bytes.len()
+            )
+            .unwrap();
+            tcp.write_all(&bytes).unwrap();
+        }
+    });
+    let file = tempfile().unwrap();
+    assert_eq!(run(&server.replay(), &file), Err(Error::Changed));
+    assert!(file.metadata().unwrap().len() <= 3);
+}

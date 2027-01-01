@@ -94,8 +94,15 @@ impl Output<'_> {
                 return Err(Error::Protocol);
             }
             offset += first;
-        } else if next > self.shared.request.max_bytes {
-            return Err(Error::Limit);
+        } else {
+            if next > self.shared.request.max_bytes {
+                return Err(Error::Limit);
+            }
+            if let Mode::Whole(Some(expected)) = &self.job.mode {
+                if expected.total.is_some_and(|n| next > n) {
+                    return Err(Error::Changed);
+                }
+            }
         }
         self.shared.file.write_all_at(data, offset)?;
         self.written = next;
@@ -311,11 +318,6 @@ impl<'a> Response<'a> {
             .ok_or(Error::Limit)?;
         if self.headers.length.is_some_and(|n| len > n) {
             return Err(Error::Protocol);
-        }
-        if let Mode::Whole(Some(expected)) = &self.job.mode {
-            if !self.headers.encoded() && expected.total.is_some_and(|n| len > n) {
-                return Err(Error::Changed);
-            }
         }
         if !matches!(self.body, Some(Body::Probe)) && len > self.shared.request.max_bytes {
             return Err(Error::Limit);

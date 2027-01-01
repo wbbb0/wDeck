@@ -12,6 +12,7 @@ use tempfile::tempfile;
 
 #[test]
 fn shared_rate_dynamic_connection_limits_and_cancellable_waits() {
+    check_single_slot_peak();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let request = Request::new(format!("http://{}/", server.local_addr().unwrap()));
     let (seen, requests) = mpsc::channel();
@@ -75,4 +76,43 @@ fn shared_rate_dynamic_connection_limits_and_cancellable_waits() {
         assert!(cancel_start.elapsed() < Duration::from_secs(1));
         configure(Limits::default()).unwrap();
     });
+}
+
+fn check_single_slot_peak() {
+    configure(Limits {
+        connections: 1,
+        ..Limits::default()
+    })
+    .unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut req = Request::new(format!("http://{}/", server.local_addr().unwrap()));
+    req.replay = Replay::Allowed;
+    let file = tempfile().unwrap();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            for (start, end) in [(0, 0), (0, 8_388_607), (8_388_608, 16_777_215)] {
+                let (mut tcp, _) = server.accept().unwrap();
+                let mut request = String::new();
+                let mut reader = BufReader::new(&tcp);
+                while !request.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut request).unwrap() > 0);
+                }
+                assert!(request.contains(&format!("Range: bytes={start}-{end}")));
+                let len = end - start + 1;
+                write!(tcp, "HTTP/1.1 206 Partial\r\nETag: \"v\"\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{end}/16777216\r\n\r\n").unwrap();
+                tcp.write_all(&vec![0; len]).unwrap();
+            }
+        });
+        let result = download(
+            &req,
+            &file,
+            None,
+            &Cancellation::default(),
+            |p| assert!(p.workers <= 1),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(result.workers, 1);
+    });
+    configure(Limits::default()).unwrap();
 }

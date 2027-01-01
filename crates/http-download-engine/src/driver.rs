@@ -176,6 +176,7 @@ impl Driver<'_> {
                         let Some(slot) = self.ticket.acquire(pending[0].origin())? else {
                             break;
                         };
+                        let concurrent = slot.concurrent;
                         let job = pending.pop_front().unwrap();
                         active.push(
                             thread::Builder::new()
@@ -190,7 +191,7 @@ impl Driver<'_> {
                                 })?,
                         );
                         let mut state = shared.state.lock().unwrap();
-                        state.progress.workers = state.progress.workers.max(active.len());
+                        state.progress.workers = state.progress.workers.max(concurrent);
                     }
                     if !active.is_empty() || !pending.is_empty() {
                         self.report(shared, false);

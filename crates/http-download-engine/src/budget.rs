@@ -128,7 +128,12 @@ impl Ticket {
                 let mut user = pool.users.remove(index).unwrap();
                 pool.active.push((user.id, user.waiting.take().unwrap()));
                 pool.users.push_back(user);
-                return Ok(Some(Slot(self.0, origin)));
+                let concurrent = pool.active.iter().filter(|(id, _)| *id == self.0).count();
+                return Ok(Some(Slot {
+                    id: self.0,
+                    origin,
+                    concurrent,
+                }));
             }
             if waited {
                 pool.users[index].waiting = None;
@@ -147,14 +152,18 @@ impl Drop for Ticket {
     }
 }
 
-pub(super) struct Slot(u64, String);
+pub(super) struct Slot {
+    id: u64,
+    origin: String,
+    pub concurrent: usize,
+}
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut pool = POOL.lock().unwrap();
         let i = pool
             .active
             .iter()
-            .position(|(id, host)| *id == self.0 && *host == self.1)
+            .position(|(id, host)| *id == self.id && *host == self.origin)
             .unwrap();
         pool.active.swap_remove(i);
         wake();

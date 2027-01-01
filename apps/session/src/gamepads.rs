@@ -37,12 +37,17 @@ pub(super) fn proven(members: &[ProcessIdentity], w: &WindowInfo) -> bool {
 
 #[derive(Default)]
 pub(super) struct Route {
-    focus: Option<(u64, LayoutSource)>,
+    focus: Option<Preparation>,
     active: bool,
     request: u64,
     desired: Option<Uuid>,
     warning: Option<(Instant, bool)>,
     last: Option<wdeck_input::PadState>,
+}
+
+enum Preparation {
+    Routed(u64, LayoutSource),
+    LayoutUnavailable(u64),
 }
 
 impl Route {
@@ -66,16 +71,26 @@ impl Route {
             && output.target.role.is_none()
             && installation.is_some()
         {
-            self.focus = Some((output.input_epoch, layout.source));
+            self.focus = Some(Preparation::Routed(output.input_epoch, layout.source));
         }
     }
 
+    pub(super) fn layout_unavailable(&mut self, epoch: u64) {
+        self.focus = Some(Preparation::LayoutUnavailable(epoch));
+    }
+
     pub(super) fn epoch(&self) -> Option<u64> {
-        self.focus.map(|(epoch, _)| epoch)
+        match self.focus {
+            Some(Preparation::Routed(epoch, _)) => Some(epoch),
+            _ => None,
+        }
     }
 
     pub(super) fn source(&self, epoch: u64) -> Option<LayoutSource> {
-        self.focus.filter(|p| p.0 == epoch).map(|p| p.1)
+        match self.focus {
+            Some(Preparation::Routed(current, source)) if current == epoch => Some(source),
+            _ => None,
+        }
     }
 
     pub(super) fn forwarding(&self) -> bool {
@@ -83,7 +98,7 @@ impl Route {
     }
 
     fn temporary_stale(&self, layouts: &Layouts, owner: &str, live: Option<Uuid>) -> bool {
-        matches!(self.focus, Some((_, LayoutSource::XboxRun(run)))
+        matches!(self.focus, Some(Preparation::Routed(_, LayoutSource::XboxRun(run)))
             if live != Some(run) || layouts.xbox_temporary_run(owner) != Some(run))
     }
 

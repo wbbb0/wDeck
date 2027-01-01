@@ -107,6 +107,159 @@ fn sidebar_actor_rejects_a_profile_index_after_rediscovery() -> Result<()> {
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
+fn sidebar_actor_distinguishes_a_suspended_xbox_layout_from_manual_recovery() -> Result<()> {
+    use wdeck_layouts::{BuiltinLayout, LayoutError, LayoutSource, Layouts};
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+    let game = super::disk_tests::publish(&mut core)?.id();
+    core.managed = true;
+    core.layouts = Layouts::new(false).with_native(true);
+    for node in ["inputplumber:keyboard", "inputplumber:xb360"] {
+        core.monitor.controller_nodes.insert(node.into(), 1);
+    }
+    let window = crate::tasks::tests::window();
+    core.tasks.groups.insert(
+        game.clone(),
+        vec![ProcessIdentity {
+            pid: window.pid,
+            start_ticks: window.start_time.unwrap(),
+        }],
+    );
+    core.tasks.windows.push(window.clone());
+    let scene = Scene {
+        base: Target {
+            task: game.clone(),
+            role: None,
+            window: window.window,
+            app_id: window.app_id,
+        },
+        layer: None,
+    };
+    let focus = |core: &mut Core| -> Result<()> {
+        let epoch = core.focus.request(scene.clone());
+        core.focus.commands();
+        let generation = core.focus.compositor;
+        core.display(platform::Event::Focused {
+            generation,
+            window: window.window,
+        })?;
+        assert_eq!(core.focus.output_ready(epoch), Some(generation));
+        let scene = core.focus.commit(generation).unwrap();
+        core.activated(scene)?;
+        core.remember_game_input();
+        Ok(())
+    };
+    let field = |core: &mut Core| core.sidebar_system_page().fields.remove(0);
+    let base = wdeck_layouts::copy(&core.db, "xbox", "Fixture", false)?;
+    let edit = |core: &mut Core, mut page: Page, steps: &[(&str, &str)]| -> Result<()> {
+        for &(key, value) in steps {
+            page = core
+                .layouts
+                .edit(&core.db, page.revision, key, value)?
+                .page
+                .unwrap();
+        }
+        Ok(())
+    };
+    let page = core.layouts.open(&core.db, Some(&game))?.page.unwrap();
+    let Control::Choice { items, .. } = &page.field("layout.assign").unwrap().control else {
+        panic!("expected layout choices");
+    };
+    let index = items
+        .iter()
+        .position(|item| item == "Fixture")
+        .unwrap()
+        .to_string();
+    edit(
+        &mut core,
+        page,
+        &[
+            ("layout.assign", &index),
+            ("layout.owner_edit", ""),
+            ("layout.stick.left", ""),
+            ("layout.stick.xbox-adjusted", "true"),
+            ("layout.back", ""),
+            ("layout.save", ""),
+        ],
+    )?;
+    let swap = |core: &mut Core, target: &str| -> Result<()> {
+        let page = core.layouts.open(&core.db, None)?.page.unwrap();
+        edit(
+            core,
+            page,
+            &[
+                ("layout.library", ""),
+                (&format!("layout.preset.{base}"), ""),
+                ("layout.edit", ""),
+                ("layout.stick.left", ""),
+                ("layout.stick.xbox-target", target),
+                ("layout.back", ""),
+                ("layout.save", ""),
+            ],
+        )
+    };
+    focus(&mut core)?;
+    assert_eq!(
+        core.monitor.route.source(core.focus.epoch),
+        Some(LayoutSource::Installation)
+    );
+    // The game override fixed left -> left. The edited base now maps right -> left too.
+    swap(&mut core, "1")?;
+    assert!(matches!(
+        core.layouts.summary(&core.db, Some(&game)),
+        Err(LayoutError::InvalidBinding)
+    ));
+    assert!(!field(&mut core).detail.contains("输入已暂停"));
+    focus(&mut core)?;
+    assert_eq!(core.monitor.route.epoch(), None);
+    let broken = field(&mut core);
+    assert!(
+        matches!(&broken.control, Control::Choice { items, index: 0 }
+        if items == &["跟随应用设置（布局不可用）", "Xbox 手柄", "键鼠"])
+    );
+    assert_eq!(broken.detail, "Xbox 输入已暂停");
+    core.tasks.windows[0].start_time = Some(49);
+    assert!(!field(&mut core).detail.contains("输入已暂停"));
+    core.tasks.windows[0].start_time = window.start_time;
+    for builtin in [BuiltinLayout::Xbox, BuiltinLayout::Desktop] {
+        core.control.layout_override = Some(builtin);
+        assert!(!field(&mut core).detail.contains("输入已暂停"));
+        focus(&mut core)?;
+        assert_eq!(
+            core.monitor.route.source(core.focus.epoch),
+            (builtin == BuiltinLayout::Xbox).then_some(LayoutSource::Manual(builtin))
+        );
+    }
+    core.control.layout_override = None;
+    focus(&mut core)?;
+    assert!(field(&mut core).detail.contains("输入已暂停"));
+    swap(&mut core, "0")?;
+    focus(&mut core)?;
+    assert_eq!(
+        core.monitor.route.source(core.focus.epoch),
+        Some(LayoutSource::Installation)
+    );
+    let restored = field(&mut core);
+    assert!(!restored.detail.contains("输入已暂停"));
+    assert!(
+        matches!(&restored.control, Control::Choice { items, index: 0 }
+        if items[0] == "跟随应用设置（Fixture）")
+    );
+    core.db.execute(
+        "ALTER TABLE wdeck_layout_choices RENAME TO missing_choices",
+        [],
+    )?;
+    focus(&mut core)?;
+    assert_eq!(core.monitor.route.epoch(), None);
+    assert!(!field(&mut core).detail.contains("输入已暂停"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
 fn sidebar_actor_uses_the_verified_application_and_keeps_overrides_separate() -> Result<()> {
     use perf::Profile::{Balanced, Eco, Performance};
     use wdeck_layouts::BuiltinLayout::{Desktop, Xbox};

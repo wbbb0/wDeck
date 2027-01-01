@@ -1358,27 +1358,29 @@ impl Core {
                     let manual = self.control.manual_layout(w.role, id);
                     let layout = match self.layouts.runtime(&self.db, id, manual) {
                         Ok(layout) => layout,
-                        Err(_)
-                            if w.role.is_none()
-                                && manual.map_or_else(
-                                    || {
-                                        id.is_some_and(|owner| {
-                                            self.layouts
-                                                .selected_xbox(&self.db, owner)
-                                                .unwrap_or(true)
-                                        })
-                                    },
-                                    |builtin| builtin.mode().private_gamepad(),
-                                ) =>
-                        {
-                            let command = output.suspend(&mut self.monitor);
-                            self.inform("Xbox 布局无法读取，请重新选择内置 Xbox 手柄或键鼠布局");
-                            return self.send_input(command);
+                        Err(_) => {
+                            let xbox = match (w.role, manual, id) {
+                                (None, Some(builtin), _) => Some(builtin.mode().private_gamepad()),
+                                (None, None, Some(owner)) => {
+                                    self.layouts.selected_xbox(&self.db, owner).ok()
+                                }
+                                _ => Some(false),
+                            };
+                            // An unknown selection also fails closed, but is not proof of an Xbox layout.
+                            if xbox != Some(false) {
+                                let epoch = output.input_epoch;
+                                let command = output.suspend(&mut self.monitor);
+                                if xbox == Some(true) && manual.is_none() {
+                                    self.monitor.route.layout_unavailable(epoch);
+                                }
+                                self.inform("布局不可用，输入已暂停，请切换到内置 Xbox 手柄或键鼠");
+                                return self.send_input(command);
+                            }
+                            RuntimeLayout {
+                                source: LayoutSource::Fallback,
+                                preset: Preset::desktop(),
+                            }
                         }
-                        Err(_) => RuntimeLayout {
-                            source: LayoutSource::Fallback,
-                            preset: Preset::desktop(),
-                        },
                     };
                     if self.managed
                         && w.role.is_none()

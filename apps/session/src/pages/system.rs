@@ -806,8 +806,8 @@ impl Core {
         let owner = install.map(|(id, _)| id);
         let profile = install.and_then(|(_, game)| game.options.performance.profile);
         let registered = owner.is_some();
-        let summary = self.layouts.summary(&self.db, owner).ok();
-        let name = summary.as_ref().map_or("默认", |s| s.name.as_str());
+        let summary = self.layouts.summary(&self.db, owner);
+        let name = summary.as_ref().map_or("布局不可用", |s| s.name.as_str());
         let mut layout = select(
             "layout-override",
             "输入布局",
@@ -823,7 +823,7 @@ impl Core {
             .control
             .manual_layout(None, owner)
             .map(|builtin| (builtin.mode(), wdeck_layouts::LayoutSource::Manual(builtin)))
-            .or_else(|| summary.map(|s| (s.mode, s.source)));
+            .or_else(|| summary.ok().map(|s| (s.mode, s.source)));
         if let Some(note) = self.game_input_note(effective) {
             layout = layout.note(note);
         } else if !registered

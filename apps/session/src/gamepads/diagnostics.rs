@@ -55,6 +55,7 @@ enum Status {
     Mouse,
     Waiting,
     Paused,
+    LayoutUnavailable,
     Ready,
     Release,
     Pending,
@@ -70,6 +71,7 @@ impl Status {
             Self::Keyboard => "屏幕键盘接管中",
             Self::Waiting => "独立手柄未就绪",
             Self::Paused => "游戏已暂停",
+            Self::LayoutUnavailable => "Xbox 输入已暂停",
             Self::Release => "请松开按键，让摇杆回中",
             Self::FunctionLayer => "Fn 层已按住",
             Self::Mouse | Self::Ready | Self::Pending | Self::Preview => return None,
@@ -79,7 +81,7 @@ impl Status {
 
 #[derive(Default)]
 pub(crate) struct History {
-    snapshot: Option<(Subject, LayoutSource, Status)>,
+    snapshot: Option<(Subject, Option<LayoutSource>, Status)>,
     shown: Option<Status>,
     layout: Option<(OutputMode, LayoutSource)>,
 }
@@ -92,7 +94,7 @@ impl History {
     fn read(&self, subject: Subject) -> Option<Status> {
         self.snapshot
             .filter(|(key, source, _)| {
-                *key == subject && self.layout == Some((OutputMode::MappedXbox, *source))
+                *key == subject && self.layout == source.map(|s| (OutputMode::MappedXbox, s))
             })
             .map(|(_, _, state)| state)
     }
@@ -122,6 +124,9 @@ impl Core {
         };
         self.monitor.input_history.snapshot = self.input_subject(target).and_then(|subject| {
             let route = &self.monitor.route;
+            if matches!(route.focus, Some(Preparation::LayoutUnavailable(epoch)) if epoch == self.focus.epoch) {
+                return Some((subject, None, Status::LayoutUnavailable));
+            }
             let source = route.source(self.focus.epoch)?;
             let status = if subject.run.is_none() || subject.run != route.desired {
                 Status::Pending
@@ -135,7 +140,7 @@ impl Core {
                     Some(PadState::Neutral) | None => Status::Pending,
                 }
             };
-            Some((subject, source, status))
+            Some((subject, Some(source), status))
         });
     }
 
@@ -163,7 +168,7 @@ impl Core {
         } else if mode == Some(OutputMode::KeyboardMouse) {
             Status::Mouse
         } else if !mode.is_some_and(OutputMode::private_gamepad) {
-            Status::Pending
+            history.read(subject).unwrap_or(Status::Pending)
         } else {
             match self.tasks.isolated_pad(target, &self.pause) {
                 Err(Blocked::Missing) => Status::Waiting,
@@ -242,7 +247,7 @@ mod tests {
             run: Some(Uuid::new_v4()),
         };
         let mut history = History {
-            snapshot: Some((subject, LayoutSource::Installation, Status::Ready)),
+            snapshot: Some((subject, Some(LayoutSource::Installation), Status::Ready)),
             layout: Some((OutputMode::MappedXbox, LayoutSource::Installation)),
             ..Default::default()
         };

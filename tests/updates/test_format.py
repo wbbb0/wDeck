@@ -134,9 +134,15 @@ class Format(unittest.TestCase):
         delivery["materials"](self.root, target)
         self.assertEqual((self.root / "system/armada-update/service").read_bytes(), helper["SERVICE"])
         self.assertEqual((self.root / "system/armada-update/policy.rules").read_bytes(), helper["POLICY"])
-        for name in INSTALL["SYSTEM_COMPONENTS"]["power"]:
-            self.assertEqual((self.root / name).read_bytes(),
-                             (ROOT / "platform/armada/power" / Path(name).name).read_bytes())
+        power = INSTALL["SYSTEM_COMPONENTS"]["power"]
+        self.assertIn("system/power/handheld.py", power)
+        for name in power:
+            source = self.root / "platform/armada/handheld.py" if name == "system/power/handheld.py" else (
+                ROOT / "platform/armada/power" / Path(name).name)
+            self.assertEqual((self.root / name).read_bytes(), source.read_bytes())
+        layout = INSTALL["release_layout"](self.root)
+        group = next(item for item in layout["components"] if item["id"] == "power")
+        self.assertIn("system/power/handheld.py", group["files"])
         seal(self.root)
         self.pack()
         self.inspect()

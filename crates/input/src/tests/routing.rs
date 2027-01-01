@@ -249,6 +249,96 @@ fn buffered_keyboard_capture_neither_imports_nor_exports_old_presses() {
 }
 
 #[test]
+fn keyboard_close_needs_both_halves_of_the_chord_on_the_same_lease() {
+    let now = Instant::now();
+    for mask in [
+        InputMask::button(Button::BackLeft),
+        InputMask::button(Button::East),
+        InputMask::button(Button::West),
+        InputMask::button(Button::BackLeft) | InputMask::button(Button::East),
+    ] {
+        let mut engine =
+            gestures::handheld(now, GAME, shortcuts::with_shortcuts(Preset::desktop()));
+        let mut table = routes(1);
+        table
+            .set(owner(InputLayer::Keyboard, 2), &[InputRule::receive(mask)])
+            .unwrap();
+        install(&mut engine, table, now);
+        take(&mut engine);
+        button(&mut engine, 2, Button::BackLeft, true, now);
+        button(&mut engine, 1, Button::East, true, now);
+        let (events, output) = take(&mut engine);
+        assert!(output.is_empty());
+        if mask == InputMask::button(Button::BackLeft) | InputMask::button(Button::East) {
+            assert_eq!(
+                events,
+                [InputEvent::System {
+                    generation: 1,
+                    action: SystemAction::ToggleKeyboard
+                }]
+            );
+        } else {
+            assert!(events.is_empty());
+        }
+    }
+}
+
+#[test]
+fn switch_never_crosses_overlay_ownership_or_the_keyboard_close_path() {
+    let now = Instant::now();
+    for layer in [
+        InputLayer::Keyboard,
+        InputLayer::Sidebar,
+        InputLayer::Multitask,
+    ] {
+        let mut engine = gestures::handheld(now, UI, shortcuts::with_shortcuts(Preset::desktop()));
+        install(&mut engine, routes(1), now);
+        let overlay = owner(layer, 2);
+        let mut table = routes(2);
+        table
+            .set(overlay, &[InputRule::receive(InputMask::GAMEPAD)])
+            .unwrap();
+        button(&mut engine, 2, Button::BackLeft, true, now);
+        install(&mut engine, table.clone(), now);
+        take(&mut engine);
+        let tap = |engine: &mut Engine, key| {
+            button(engine, 1, key, true, now);
+            button(engine, 1, key, false, now);
+            take(engine).0
+        };
+        let before = tap(&mut engine, Button::Down);
+        button(&mut engine, 2, Button::BackLeft, false, now);
+        button(&mut engine, 2, Button::BackLeft, true, now);
+        let after = tap(&mut engine, Button::Down);
+        let close = tap(&mut engine, Button::East);
+        if layer == InputLayer::Keyboard {
+            assert!(before.is_empty() && after.is_empty());
+            assert_eq!(
+                close,
+                [InputEvent::System {
+                    generation: 1,
+                    action: SystemAction::ToggleKeyboard
+                }]
+            );
+        } else {
+            for events in [before, after, close] {
+                assert_eq!(events.len(), 2);
+                assert!(events
+                    .iter()
+                    .all(|e| matches!(e, InputEvent::Routed { owner, .. } if *owner == overlay)));
+            }
+        }
+        table.revision = 3;
+        table.disable(overlay).unwrap();
+        install(&mut engine, table, now);
+        take(&mut engine);
+        assert!(tap(&mut engine, Button::Down)
+            .iter()
+            .all(|e| matches!(e, InputEvent::Routed { .. })));
+    }
+}
+
+#[test]
 fn repeated_up_with_the_original_fn_held_does_not_move_the_keyboard() {
     let now = Instant::now();
     for (target, preset) in [
@@ -267,7 +357,7 @@ fn repeated_up_with_the_original_fn_held_does_not_move_the_keyboard() {
         );
         attach_at(&mut engine, 2, "inputplumber:xb360", vec![], [0.; 6], now);
         attach(&mut engine, 3, vec![], [0.; 6], now);
-        focus(&mut engine, target, preset);
+        focus(&mut engine, target, with_keyboard(preset));
         install(&mut engine, routes(1), now);
         if engine.mapped_mode() {
             engine.set_mapped_sources(Some([2, 1]));
@@ -342,7 +432,7 @@ fn keyboard_request_retires_only_pad_references_to_the_shared_mouse_button() {
     for grant in [true, false] {
         let mut engine = Engine::default();
         attach(&mut engine, 1, vec![], [0.; 6], now);
-        focus(&mut engine, GAME, Preset::desktop());
+        focus(&mut engine, GAME, with_keyboard(Preset::desktop()));
         install(&mut engine, routes(1), now);
         engine.configure(InputCommand::SetBottomState(BottomState::On), now);
         engine.configure(
@@ -392,7 +482,7 @@ fn mapped_pause_still_allows_the_last_bottom_mouse_release() {
     let now = Instant::now();
     let mut engine = Engine::default();
     attach(&mut engine, 1, vec![], [0.; 6], now);
-    focus(&mut engine, GAME, Preset::mapped_xbox());
+    focus(&mut engine, GAME, with_keyboard(Preset::mapped_xbox()));
     install(&mut engine, routes(1), now);
     engine.set_mapped_sources(Some([1, 2]));
     engine.private_route.request = Some(1);
@@ -800,7 +890,7 @@ fn worker_stages_the_table_then_acknowledges_a_no_change_keyboard_revision() {
         generation: 1,
         seat_sequence: None,
         target: GAME,
-        preset: Preset::desktop(),
+        preset: with_keyboard(Preset::desktop()),
         keyboard_capture: None,
     });
     assert_eq!(recv(), ready(1));

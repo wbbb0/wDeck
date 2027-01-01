@@ -157,6 +157,13 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
                 action: SystemAction::Mute,
             },
         );
+        preset.fn_bindings.insert(
+            Button::Down,
+            Binding::SwitchApplication {
+                id: "monitor.desktop".into(),
+            },
+        );
+        preset.compile_applications(11).unwrap();
         preset
     });
     let (events, observed) = mpsc::channel();
@@ -175,7 +182,7 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
         id: 1,
         name: "fixture pad".into(),
         path: "synthetic".into(),
-        buttons: vec![Button::South, Button::North],
+        buttons: vec![Button::South, Button::North, Button::BackLeft, Button::Down],
         axes: Vec::new(),
     };
     route.physical(PhysicalEvent::Connect {
@@ -355,6 +362,21 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
         }
     );
     route.pad_button(Button::North, false);
+    route.pad_button(Button::BackLeft, true);
+    route.pad_button(Button::Down, true);
+    route.pad_button(Button::Down, false);
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::System {
+            generation,
+            action: SystemAction::SwitchApplication {
+                version: 11,
+                index: 0
+            },
+        }
+    );
+    assert!(route.observed.try_recv().is_err());
+    assert!(keys().is_empty());
     connection
         .change_property32(
             PropMode::REPLACE,
@@ -366,7 +388,7 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
         .unwrap()
         .check()
         .unwrap();
-    route.pad_button(Button::North, true);
+    route.pad_button(Button::Down, true);
     assert_eq!(
         route.observed.try_recv().unwrap(),
         InputEvent::OutputLost {

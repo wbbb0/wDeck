@@ -18,7 +18,6 @@ impl SystemKeys {
     pub(crate) const DOUBLE: Duration = Duration::from_millis(230);
     pub(crate) const HOLD: Duration = Duration::from_millis(400);
     pub(crate) const UI_MODIFIER: Button = Button::BackLeft;
-    pub(crate) const KEYBOARD: Button = Button::Up;
 
     pub const fn quick_hold(self) -> bool {
         matches!(self, Self::Odin3 | Self::PocketDs)

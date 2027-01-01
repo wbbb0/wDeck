@@ -2,10 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap, error::Error, fmt};
 
 macro_rules! choices {
-    ($name:ident { $($variant:ident),+ $(,)? }) => {
+    ($name:ident { $($variant:ident),+ $(,)? } $($runtime:tt)*) => {
         #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
         #[serde(rename_all = "snake_case")]
-        pub enum $name { $($variant),+ }
+        pub enum $name { $($variant,)+ $($runtime)* }
         impl $name { pub const ALL: &'static [Self] = &[$(Self::$variant),+]; }
     };
 }
@@ -37,6 +37,16 @@ choices!(Button {
 });
 
 impl Button {
+    /// Digital second keys shared by UI, desktop and both controller modes.
+    /// The layout also excludes its own modifier and unavailable chassis keys.
+    pub const fn shortcut_key(self) -> bool {
+        !self.reserved()
+            && !matches!(
+                self,
+                Self::BackLeft | Self::LeftTrigger | Self::RightTrigger
+            )
+    }
+
     pub const fn reserved(self) -> bool {
         matches!(self, Self::Home | Self::QuickAccess)
     }
@@ -272,7 +282,11 @@ choices!(SystemAction {
     PowerMenu,
     ToggleKeyboard,
     Screenshot,
-});
+}
+    /// Worker-local reference into the current session's application table.
+    #[serde(skip)]
+    SwitchApplication { version: u64, index: u16 },
+);
 
 impl SystemAction {
     pub(crate) const fn repeats(self) -> bool {
@@ -293,7 +307,26 @@ pub enum Binding {
     Scroll { horizontal: i8, vertical: i8 },
     GamepadButton { button: Button },
     System { action: SystemAction },
+    SwitchApplication { id: String },
     Pointer,
+}
+
+/// Desktop discovery flattens subdirectories with '-' and caps IDs at 240 bytes.
+/// Session checks the catalog and task identity before acting on an ID.
+pub fn valid_application_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 240 && !id.contains('/') && !id.chars().any(char::is_control)
+}
+
+impl Binding {
+    pub(crate) fn shortcut(&self) -> bool {
+        matches!(
+            self,
+            Self::SwitchApplication { .. }
+                | Self::System {
+                    action: SystemAction::ToggleKeyboard | SystemAction::SwitchApplication { .. }
+                }
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -425,12 +458,7 @@ impl Preset {
             right_stick: StickConfig::default(),
             triggers: TriggerConfig::default(),
             fn_button: Some(Button::BackLeft),
-            fn_bindings: BTreeMap::from([(
-                Button::Up,
-                Binding::System {
-                    action: SystemAction::ToggleKeyboard,
-                },
-            )]),
+            fn_bindings: BTreeMap::new(),
             fn_left_stick: None,
             fn_right_stick: None,
             stick_directions: std::array::from_fn(|_| std::array::from_fn(|_| Binding::Disabled)),
@@ -574,6 +602,50 @@ impl Preset {
         &self.stick_directions[index]
     }
 
+    fn binding_slots(&mut self) -> impl Iterator<Item = &mut Binding> {
+        self.bindings
+            .values_mut()
+            .chain(self.fn_bindings.values_mut())
+            .chain(self.stick_directions.iter_mut().flatten())
+            .chain(self.fn_stick_directions.iter_mut().flatten().flatten())
+    }
+
+    /// Compile an effective layout once, before handing it to the worker.
+    /// An index from a previous layout cannot be reinterpreted in this table.
+    pub fn compile_applications(&mut self, version: u64) -> Result<Vec<String>, PresetError> {
+        self.validate()?;
+        if self.binding_slots().any(|binding| {
+            matches!(
+                binding,
+                Binding::System {
+                    action: SystemAction::SwitchApplication { .. }
+                }
+            )
+        }) {
+            return Err(PresetError(
+                "application binding is already compiled".into(),
+            ));
+        }
+        // Two maps keyed by Button, plus two sticks per layer.
+        const _: () = assert!(Button::ALL.len() * 2 + 16 <= u16::MAX as usize);
+        let mut ids = Vec::new();
+        for binding in self.binding_slots() {
+            if let Binding::SwitchApplication { id } = binding {
+                let index = ids.iter().position(|known| known == id).unwrap_or_else(|| {
+                    ids.push(std::mem::take(id));
+                    ids.len() - 1
+                });
+                *binding = Binding::System {
+                    action: SystemAction::SwitchApplication {
+                        version,
+                        index: index as u16,
+                    },
+                };
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn validate(&self) -> Result<(), PresetError> {
         if self.mode == OutputMode::Gamepad
             && (!self.safe_gamepad_fn()
@@ -581,7 +653,7 @@ impl Preset {
                 || self.fn_right_stick.is_some()
                 || !no_fn_stick_directions(&self.fn_stick_directions))
         {
-            return Err(PresetError("Fn requires keyboard and mouse output".into()));
+            return Err(PresetError("unsupported gamepad Fn mapping".into()));
         }
         if self.mode == OutputMode::Gamepad && !disabled_stick_directions(&self.stick_directions) {
             return Err(PresetError(
@@ -674,10 +746,11 @@ impl Preset {
     fn valid_binding(&self, binding: &Binding, dpad: bool) -> bool {
         match (self.mode, binding) {
             (_, Binding::Disabled) => true,
+            (_, Binding::SwitchApplication { id }) => valid_application_id(id),
             (
                 OutputMode::Gamepad,
                 Binding::System {
-                    action: SystemAction::ToggleKeyboard,
+                    action: SystemAction::ToggleKeyboard | SystemAction::SwitchApplication { .. },
                 },
             ) => true,
             (OutputMode::Gamepad, Binding::GamepadButton { button }) => button.virtual_target(),
@@ -714,14 +787,7 @@ impl Preset {
     fn safe_gamepad_fn(&self) -> bool {
         matches!(self.fn_button, None | Some(Button::BackLeft))
             && self.fn_bindings.iter().all(|(button, binding)| {
-                *button == Button::Up
-                    && matches!(
-                        binding,
-                        Binding::Disabled
-                            | Binding::System {
-                                action: SystemAction::ToggleKeyboard
-                            }
-                    )
+                button.shortcut_key() && (*binding == Binding::Disabled || binding.shortcut())
             })
     }
 }

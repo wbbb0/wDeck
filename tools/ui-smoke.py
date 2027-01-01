@@ -2366,6 +2366,45 @@ def exercise_sidebar_status(app, out, tmp):
         low = frame("low", battery="9%")
         assert pixels(low, right) != pixels(light, right)
         print("Sidebar status, wireless levels, inert header and full-height edge passed")
+        check_sidebar_layout(link, win, out, base.width, unit)
+
+
+def check_sidebar_layout(link, win, out, width, unit):
+    send(link, {"Tabs": {"tab": "system"}})
+    page = quick_page(1, 55, 40, 0, "rail.system", "layout-override")["Page"]
+    profile = dict(page["fields"][4], label="性能预设")
+    audio = dict(page["fields"][-1], label="声音设置")
+    # Compare only the warning under the title, excluding the selected value.
+    warning = (width - round(315 * unit), round(82 * unit),
+               width - round(215 * unit), round(102 * unit))
+
+    def show(name, index, label="跟随应用设置（布局不可用）"):
+        choice = dict(items=[label, "Xbox 手柄", "键鼠"], index=index)
+        layout = dict(profile, key="layout-override", label="输入布局",
+                      detail="Xbox 输入已暂停" if index == 0 else "", control={"Choice": choice})
+        page.update(revision=page["revision"] + 1, style="List", title="系统",
+                    fields=[layout, profile, audio])
+        send(link, {"Page": page})
+        browse_applied(link)
+        return screenshot(out, f"sidebar-layout-{theme}-{name}").crop(warning).tobytes()
+
+    for theme in ("dark", "light"):
+        send(link, {"Theme": dict(light=theme == "light", quiet=True, reduced=True)})
+        reference = show("reference", 0, "布局不可用")
+        assert show("paused", 0) == reference, "the selected value clipped the input warning"
+        send(link, {"Navigate": "a"})
+        browse_applied(link)
+        screenshot(out, f"sidebar-layout-{theme}-choices")
+        send(link, {"Navigate": "down"})
+        send(link, {"Navigate": "a"})
+        expect_page_field(link, page["revision"], "layout-override", "1")
+        manual = show("xbox", 1)
+        assert manual != reference, "the input warning did not change"
+        key("Return")
+        xd("mousemove", "--window", win, width - round(135 * unit), round(240 * unit), "click", 1)
+        expect_page_field(link, page["revision"], "layout-override", "2")
+        assert show("desktop", 2) == manual, "the input warning returned for keyboard and mouse"
+    print("Sidebar layout warning and built-in overrides passed")
 
 
 def exercise_shared_status(home, out, tmp):

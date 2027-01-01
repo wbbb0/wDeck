@@ -1,0 +1,78 @@
+#!/usr/bin/python3 -IBS
+"""On-demand system bus service. A checkout or a user installation cannot run it."""
+import os
+from pathlib import Path
+import runpy
+import stat
+import sys
+
+HERE = Path("/var/usrlocal/libexec/wdeck-system")
+STATE = Path("/var/lib/wdeck-system")
+CONFIG = Path("/etc/wdeck-system/trust.json")
+
+
+def trusted(path, directory):
+    info = path.lstat()
+    if not ((stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+             and info.st_nlink == 1) and info.st_uid == 0 and not info.st_mode & 0o022):
+        raise RuntimeError()
+
+
+def main():
+    if (len(sys.argv) != 1 or Path(__file__) != HERE / "system-service"
+            or os.getuid() or os.geteuid() or os.getegid() or not sys.flags.isolated
+            or not sys.flags.no_site or not sys.flags.dont_write_bytecode
+            or os.uname().machine != "aarch64" or os.path.exists("/sys/fs/selinux/enforce")):
+        return 1
+    os.umask(0o077)
+    os.chdir("/")
+    os.environ.clear()
+    os.environ.update(PATH="/usr/sbin:/usr/bin", LC_ALL="C.UTF-8", HOME="/root")
+    for parent in (*reversed(HERE.parents), HERE):
+        trusted(parent, True)
+    files = ["system-service", "components.py", "material.py", "endpoint.py", "armada_adapter.py",
+             "install-armada.py", "wdeck-update.py", "install-update-helper.py", "handheld.py",
+             "update-helper"]
+    power = os.path.lexists(HERE / "power_adapter.py")
+    if power:
+        files.extend(["power_adapter.py", "power-lease"])
+    for name in files:
+        trusted(HERE / name, False)
+    # Import the distribution bindings without processing user or site .pth files.
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    sys.path.insert(0, str(HERE))
+    sys.path.extend(["/usr/lib64/" + version + "/site-packages",
+                     "/usr/lib/" + version + "/site-packages"])
+    from gi.repository import Gio
+    from components import Components, exclusive
+    from endpoint import Authority, Endpoint
+    from material import Material, private_directory, read_file
+    import armada_adapter
+    import handheld
+
+    adapters = {"armada-update": armada_adapter}
+    if power:
+        import power_adapter
+        adapters["power"] = power_adapter
+    private_directory(CONFIG.parent)
+    with exclusive(STATE):
+        api = runpy.run_path(str(HERE / "wdeck-update.py"))
+        trust = api["decode"](read_file(CONFIG, 0o600, 8192))
+        material = Material(api, trust, STATE, adapters)
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        service = Components(material, lambda: handheld.detect().compatible, Authority(bus))
+        try:
+            service.recover()
+        except Exception:
+            # Keep the pending journal; only inspection is allowed until reconciled.
+            pass
+        Endpoint(service).serve(bus)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        result = main()
+    except (Exception, SystemExit):
+        result = 1
+    raise SystemExit(result)

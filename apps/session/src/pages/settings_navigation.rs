@@ -335,6 +335,11 @@ impl Core {
             }
             self.pages.proxy = proxy::State::wired();
         }
+        let download_settings = View::Download(download::Screen::Settings);
+        if old.as_ref() == Some(&download_settings) && view != download_settings {
+            self.withdraw_file_view(SETTINGS, &download_settings);
+            self.pages.settings_download_location = None;
+        }
         let origin = match self.pages.pending_settings.take() {
             Some(previous) => previous.origin,
             None => old,
@@ -392,6 +397,8 @@ impl Core {
         }
         if let Some(permit) = self.pages.permits.get(&SETTINGS) {
             let revision = permit.wire.revision;
+            // A late directory result must not replace this Back revision.
+            self.pages.settings_download_location = None;
             self.pages.settings_back = Some(revision);
             self.emit_page(SETTINGS, Event::SettingsBack { revision });
         }

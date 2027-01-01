@@ -331,6 +331,7 @@ impl Core {
         let Some(scene) = self.focus.commit(generation) else {
             return Ok(());
         };
+        let offer = self.management.browser_offer(&scene.base.task);
         if matches!(scene.active_host(), Some(Role::Home | Role::App(_))) {
             self.management
                 .commit(&scene.base.task, same_task.then_some(&scene.base.task));
@@ -369,6 +370,9 @@ impl Core {
         // and keeps input gated for the rest of this activation.
         if scene.base_exposed() {
             self.finish_app_return(&scene.base.task)?;
+            if let Some(id) = offer {
+                self.commit_browser_offer(id)?;
+            }
         }
         self.activated(scene)
     }

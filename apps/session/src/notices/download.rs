@@ -7,6 +7,7 @@ type Target = (Uuid, u64);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DownloadAction {
     Open,
+    Browser(Uuid, bool),
     Pause(Vec<Target>),
     Completed(Vec<Target>),
     Details(Target),
@@ -17,6 +18,8 @@ impl DownloadAction {
     pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Open => "查看下载",
+            Self::Browser(_, false) => "打开下载管理并添加",
+            Self::Browser(_, true) => "替换当前草稿",
             Self::Pause(_) => "暂停全部",
             Self::Completed(_) => "查看已完成",
             Self::Details(_) => "查看下载",
@@ -26,6 +29,14 @@ impl DownloadAction {
 }
 
 impl Notices {
+    pub(crate) fn retire_browser(&mut self, id: Uuid) -> bool {
+        if let Some(index)=self.history.iter().position(|n|matches!(&n.source,Source::Download(buttons) if matches!(buttons.as_slice(),[DownloadAction::Browser(key,_)] if *key==id))){
+            self.remove(index);
+            self.serial += 1;
+            return true;
+        }
+        false
+    }
     pub(crate) fn download(
         &mut self,
         title: &str,

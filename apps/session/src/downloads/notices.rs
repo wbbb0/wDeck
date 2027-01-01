@@ -272,6 +272,7 @@ impl Core {
         use files::DownloadAction as FileAction;
         let target = match action {
             Action::Open => return self.show_download(None),
+            Action::Browser(id, _) => return self.open_browser_offer(id),
             Action::Completed(batch) => {
                 let Some((id, _)) = batch.into_iter().rev().find(|k| {
                     self.downloads

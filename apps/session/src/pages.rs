@@ -121,9 +121,13 @@ pub(super) fn present_actor(core: &mut Core, role: Role) -> Result<String> {
     core.focus
         .commit(core.focus.compositor)
         .context("application activation failed")?;
+    let offer = core.management.browser_offer(&task);
     core.management.commit(&task, previous.as_deref());
     core.finish_hidden_frame(core.focus.epoch, true);
     core.finish_app_return(&task)?;
+    if let Some(id) = offer {
+        core.commit_browser_offer(id)?;
+    }
     Ok(task)
 }
 
@@ -513,6 +517,7 @@ pub(super) struct Pages {
     pending_settings: Option<settings_navigation::Pending>,
     settings_candidate: Option<settings_navigation::Candidate>,
     settings_back: Option<u64>,
+    settings_download_location: Option<u64>,
     management_editor: Option<management_editor::Grant>,
     // Only the projection currently granted to the shared Saves window.
     // Other instances keep their own draft and generation in Archives.
@@ -654,6 +659,7 @@ impl Pages {
         self.forget_management_editor(role);
         if role == SETTINGS {
             self.settings_back = None;
+            self.settings_download_location = None;
             self.pending_settings = None;
             self.settings_candidate = None;
             self.retained_settings_device = false;

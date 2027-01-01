@@ -206,6 +206,18 @@ impl Instances {
 
     // Only an accepted frame changes the return chain. During presentation
     // Focus::base() refers to the candidate, not the last committed task.
+    pub(super) fn browser_offer(&self, task: &str) -> Option<Uuid> {
+        match self
+            .entry
+            .as_ref()
+            .filter(|e| e.task == task)?
+            .view
+            .as_ref()?
+        {
+            View::Download(pages::download::Screen::Incoming(id)) => Some(*id),
+            _ => None,
+        }
+    }
     pub(super) fn commit(&mut self, task: &str, previous: Option<&str>) {
         if let Some(instance) = self.live.get_mut(task) {
             instance.committed = true;
@@ -254,6 +266,9 @@ impl Core {
 
     fn discard_entry(&mut self, entry: Entry) {
         if let Some(view) = entry.view {
+            if let View::Download(pages::download::Screen::Incoming(id)) = view {
+                self.cancel_browser_offer(id);
+            }
             if let View::Patch(_, request) = view {
                 self.discard_patch_entry(request);
             }
@@ -444,6 +459,14 @@ impl Core {
             }
         }
         let mut view = self.management.destination(task);
+        if self.management.browser_offer(task).is_some() {
+            // Keep the previous form intact until the new frame commits.
+            view = self
+                .pages
+                .view(role)
+                .is_none()
+                .then_some(View::Download(pages::download::Screen::List));
+        }
         if view.is_none() && role == pages::SETTINGS && self.pages.view(role).is_none() {
             view = Some(View::System(SettingsCategory::Network));
         }

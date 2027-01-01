@@ -17,7 +17,14 @@ impl Core {
         let done = matches!(report.result, Finish::Published(_));
         if let Finish::Location(result) = report.result {
             self.downloads.locations = self.downloads.locations.saturating_sub(1);
-            let Some((_, r, s)) = self.download_ui.location.take_if(|(n, _, _)| *n == token) else {
+            let (r, s) = if self.pages.settings_download_location == Some(token) {
+                self.pages.settings_download_location = None;
+                (SETTINGS, Screen::Settings)
+            } else if let Some((_, screen)) =
+                self.download_ui.location.take_if(|(n, _)| *n == token)
+            {
+                (DOWNLOADS, screen)
+            } else {
                 return Ok(());
             };
             if self.pages.view(r) != Some(View::Download(s)) {

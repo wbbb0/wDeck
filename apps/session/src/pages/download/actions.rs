@@ -12,10 +12,7 @@ impl Core {
                 return Ok(());
             };
             self.download_ui.completed = t.done();
-            self.download_ui.draft = Draft::default();
-            self.download_ui
-                .location
-                .take_if(|(_, role, _)| *role == DOWNLOADS);
+            self.reset_download_form();
             self.focus_download(id);
         } else if first {
             self.download_ui.completed =
@@ -29,6 +26,7 @@ impl Core {
         self.open_management(ManagementKind::Downloads, None, view)
     }
     pub(crate) fn download_retired(&mut self) {
+        self.close_browser_offers();
         self.downloads.close();
         self.download_ui = Ui::default();
     }
@@ -36,13 +34,43 @@ impl Core {
         self.download_ui.focus = Some(id);
         self.download_ui.focus_serial = self.download_ui.focus_serial.saturating_add(1);
     }
+    pub(crate) fn browser_form(&mut self, url: String) -> Result<()> {
+        self.show_list()?;
+        self.start_form(url, true)
+    }
+    fn start_form(&mut self, url: String, once: bool) -> Result<()> {
+        let directory = self.downloads.config.directory.clone();
+        if directory.is_none() {
+            match self.downloads.directory(None) {
+                Ok(token) => self.download_ui.location = Some((token, Screen::Add)),
+                Err(_) => self.inform("请选择下载目录"),
+            }
+        }
+        self.download_ui.draft = Draft {
+            url,
+            once,
+            directory,
+            ..Default::default()
+        };
+        self.push(DOWNLOADS, View::Download(Screen::Add))
+    }
+    fn reset_download_form(&mut self) {
+        // A replacement can enter Add again before the file provider's next tick.
+        self.withdraw_file_view(DOWNLOADS, &View::Download(Screen::Add));
+        self.withdraw_file_view(DOWNLOADS, &View::Download(Screen::Settings));
+        self.download_ui.location = None;
+        self.download_ui.draft = Draft::default();
+    }
     fn show_list(&mut self) -> Result<()> {
+        self.reset_download_form();
         self.push(DOWNLOADS, View::Download(Screen::List))
     }
     pub(crate) fn download_back(&mut self, role: Role, s: Screen) -> Result<()> {
-        self.download_ui
-            .location
-            .take_if(|(_, r, source)| *r == role && *source == s);
+        if role == DOWNLOADS {
+            self.download_ui
+                .location
+                .take_if(|(_, source)| *source == s);
+        }
         if s == Screen::List && self.downloads.count() > 0 {
             return self.push(DOWNLOADS, View::Download(Screen::Close));
         }
@@ -90,19 +118,21 @@ impl Core {
         let id = self
             .downloads
             .add(&self.db, &draft.url, &draft.name, dest, !draft.once)?;
-        self.download_ui.location = None;
-        self.download_ui.draft = Draft::default();
         self.download_ui.completed = false;
         self.focus_download(id);
         self.downloads.schedule(&self.db);
         self.show_list()
     }
     pub(crate) fn selected_download_directory(&mut self, role: Role, path: PathBuf) -> Result<()> {
-        let Some(View::Download(s @ (Screen::Settings | Screen::Add))) = self.pages.view(role)
-        else {
+        let Some(screen) = self.download_directory_screen(role) else {
             return Ok(());
         };
-        self.download_ui.location = Some((self.downloads.directory(Some(path))?, role, s));
+        let token = self.downloads.directory(Some(path))?;
+        if role == SETTINGS {
+            self.pages.settings_download_location = Some(token);
+        } else {
+            self.download_ui.location = Some((token, screen));
+        }
         Ok(())
     }
     pub(crate) fn download_file(&mut self, id: Uuid, action: DownloadAction) -> Result<()> {
@@ -129,18 +159,7 @@ impl Core {
             return self.download_back(role, s);
         }
         let next = match (s, key) {
-            (Screen::List, "downloads.add") => {
-                let directory = self.downloads.config.directory.clone();
-                if directory.is_none() && self.download_ui.location.is_none() {
-                    self.download_ui.location =
-                        Some((self.downloads.directory(None)?, DOWNLOADS, Screen::Add));
-                }
-                self.download_ui.draft = Draft {
-                    directory,
-                    ..Default::default()
-                };
-                Screen::Add
-            }
+            (Screen::List, "downloads.add") => return self.start_form(String::new(), false),
             (Screen::List, "downloads.more") => Screen::More,
             (Screen::List, key) => {
                 if let Some(index) =
@@ -202,7 +221,6 @@ impl Core {
             (Screen::Add, "start") => return self.add_download(false),
             (Screen::Duplicate(_), "copy") => return self.add_download(true),
             (Screen::Duplicate(id), "show") => {
-                self.download_ui.draft = Draft::default();
                 self.focus_download(id);
                 self.download_ui.completed = false;
                 return self.show_list();
@@ -246,7 +264,6 @@ impl Core {
                     .is_some_and(|t| t.record.source == link.source && !t.needs_reset())
                 {
                     self.downloads.restart(&self.db, id, Some(&link.url))?;
-                    self.download_ui.draft = Draft::default();
                     return self.show_list();
                 }
                 Screen::Restart(id)
@@ -258,7 +275,6 @@ impl Core {
                     id,
                     (self.download_ui.draft.replacement == Some(id) && !u.is_empty()).then_some(u),
                 )?;
-                self.download_ui.draft = Draft::default();
                 return self.show_list();
             }
             (Screen::Cancel(id), "ok") => {

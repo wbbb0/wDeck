@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wdeck_storage::downloads::{safe_name, Destination, Plan, Published, Recovery, Stage};
 
+pub(crate) mod firefox;
 pub(crate) mod notices;
 #[cfg(test)]
 mod persistence_tests;

@@ -504,6 +504,7 @@ struct Core {
     downloads: downloads::State,
     download_ui: pages::download::Ui,
     download_notices: downloads::notices::State,
+    browser_downloads: downloads::firefox::State,
     disk: disk::State,
     layouts: wdeck_layouts::Layouts,
     notices: notices::Notices,
@@ -683,6 +684,7 @@ impl Core {
             downloads: downloads::State::load(&db)?,
             download_ui: Default::default(),
             download_notices: Default::default(),
+            browser_downloads: downloads::firefox::State::new(managed, &paths.runtime),
             paths,
             managed,
             pause: pause::State::new(db::preference(&db, "game-pause")?.unwrap_or_default()),
@@ -848,6 +850,7 @@ impl Core {
         self.app_preferences.flush(&self.db);
         self.pause_tick()?;
         self.network_tick();
+        self.browser_tick()?;
         self.download_tick()?;
         self.sync_tick()?;
         self.refresh_warnings()?;
@@ -1040,6 +1043,7 @@ impl Core {
             let mut memory_tick = None;
             crossbeam_channel::select! {
                 recv(self.downloads.events)->event=>self.download_event(event?)?,
+                recv(self.browser_downloads.inbox.events)->request=>self.browser_request(request)?,
                 recv(self.downloads.io)->report=>self.download_io(report?)?,
                 recv(self.share.events)->call=>(call?)(self),
                 recv(self.overlays.capture.events)->event=>self.capture_report(event.ok())?,
@@ -1320,6 +1324,11 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     }
     let mut arguments = std::env::args_os().skip(1);
     let first = arguments.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--firefox-download-tools")) {
+        let dest = arguments.next().context("new output directory required")?;
+        ensure!(arguments.next().is_none(), "unexpected export arguments");
+        return downloads::firefox::bridge::export(std::path::Path::new(&dest));
+    }
     ensure!(arguments.next().is_none(), "unexpected session arguments");
     let arg = first
         .as_ref()

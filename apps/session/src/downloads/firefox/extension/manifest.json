@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "用 wDeck 下载",
+  "version": "1.0",
+  "description": "将选中的链接交给本机 wDeck 确认。",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "downloads@wdeck.local",
+      "strict_min_version": "115.0"
+    }
+  },
+  "incognito": "not_allowed",
+  "permissions": ["menus", "nativeMessaging"],
+  "background": { "scripts": ["background.js"] },
+  "action": { "default_title": "用 wDeck 下载" }
+}

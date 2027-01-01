@@ -23,16 +23,18 @@ pub(crate) fn actions(path: &Path) -> (bool, bool) {
 }
 
 impl Core {
+    pub(super) fn download_directory_screen(&self, role: Role) -> Option<Screen> {
+        match (role, self.pages.view_ref(role)?) {
+            (DOWNLOADS, View::Download(Screen::Add)) => Some(Screen::Add),
+            (DOWNLOADS | SETTINGS, View::Download(Screen::Settings)) => Some(Screen::Settings),
+            _ => None,
+        }
+    }
+
     pub(crate) fn choose_download_directory(&mut self, role: Role) -> Result<()> {
-        let Some(View::Download(screen)) = self.pages.view(role) else {
+        let Some(screen) = self.download_directory_screen(role) else {
             return Ok(());
         };
-        if !matches!(
-            (role, screen),
-            (DOWNLOADS, Screen::Add | Screen::Settings) | (SETTINGS, Screen::Settings)
-        ) {
-            return Ok(());
-        }
         self.request_file_pick(role, Step::DownloadFolder(screen), PathBuf::new())
     }
 

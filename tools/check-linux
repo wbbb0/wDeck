@@ -16,6 +16,7 @@ for script in arm enter entry supervise startup controller.sh wdeck-login; do
 done
 for suite in tools/test-theme.py tools/test-handoff.py tests/updates/test_guard.py tests/updates/test_helper.py tests/updates/test_frontend.py tests/updates/test_delivery.py tests/updates/test_verify_release.py \
     tests/session-launch/test_install.py tests/session-launch/test_linux_entry.py \
+    apps/session/src/downloads/firefox/test_host.py \
     tests/session-launch/test_device_status.py tests/session-launch/test_stage_armada.py tests/session-launch/test_manager_session.py \
     tests/buttons/test_buttons.py tests/buttons/test_odin_controller.py tests/buttons/test_ally_controller.py \
     tests/notifications/test_notifications.py tests/session-launch/test_session_launch.py \

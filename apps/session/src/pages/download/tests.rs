@@ -297,3 +297,380 @@ fn frame_actor_downloads_notification_cannot_reuse_a_different_draft() -> Result
     assert_eq!(record.source, Link::parse(other)?.source);
     Ok(())
 }
+
+const BROWSER_URL: &str = "http://127.0.0.1/offer.zip?ticket=browser-private";
+
+fn download_actor(check: impl FnOnce(&mut Core) -> Result<()>) -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    if !crate::test_process::isolated()? {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+    core.theme.reduced = true;
+    present_actor(&mut core, Role::Home)?;
+    core.downloads.config.directory = Some(Destination::select(&core.paths.home)?);
+    check(&mut core)
+}
+
+fn browser_time() -> u64 {
+    crate::downloads::firefox::now_ns()
+}
+
+fn claim(core: &mut Core, id: Uuid, replace: bool) -> Result<()> {
+    let feed = core.notices.page(false);
+    let mut offers = feed
+        .fields
+        .iter()
+        .filter(|f| f.label == "Firefox 发来一个链接");
+    let header = offers.next().context("missing Firefox notice")?;
+    assert!(offers.next().is_none());
+    core.notices.action(feed.revision, &header.key)?;
+    let expanded = core.notices.page(false);
+    assert!(!serde_json::to_string(&expanded)?.contains("browser-private"));
+    let crate::notices::Effect::Download(action) =
+        core.notices.action(expanded.revision, "notices.action.0")?
+    else {
+        anyhow::bail!("missing browser action");
+    };
+    assert_eq!(action, crate::notices::DownloadAction::Browser(id, replace));
+    core.download_notice_action(action)
+}
+
+fn no_browser_task(core: &Core) -> Result<()> {
+    assert!(!core.downloads.busy() && core.downloads.tasks.is_empty());
+    let rows: i64 = core
+        .db
+        .query_row("SELECT count(*) FROM downloads", [], |r| r.get(0))?;
+    assert_eq!(rows, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_claim_needs_a_separate_single_request_start() -> Result<()> {
+    download_actor(|core| {
+        let id = Uuid::new_v4();
+        let now = browser_time();
+        assert!(!core.receive_browser_link(id, now - 11_000_000_000, BROWSER_URL));
+        assert!(!core.receive_browser_link(id, now, "file:///tmp/offer.zip"));
+        assert!(core.receive_browser_link(id, now, BROWSER_URL));
+        assert!(core.receive_browser_link(id, now, BROWSER_URL));
+        assert!(!core.receive_browser_link(id, now - 1, BROWSER_URL));
+        assert!(!core.receive_browser_link(id, now, "http://127.0.0.1/other.zip"));
+        let busy = Uuid::new_v4();
+        assert!(!core.receive_browser_link(busy, now, BROWSER_URL));
+        assert!(core.waiting.is_none() && !core.downloads.live);
+        no_browser_task(core)?;
+
+        claim(core, id, false)?;
+        let task = core.waiting.as_ref().context("missing handoff")?.1.clone();
+        assert_eq!(core.management.browser_offer(&task), Some(id));
+        core.open_browser_offer(id)?;
+        assert!(core.download_ui.draft.url.is_empty());
+        no_browser_task(core)?;
+        assert_eq!(present_actor(core, DOWNLOADS)?, task);
+        let add = shown(core, Screen::Add);
+        assert!(!serde_json::to_string(add)?.contains("browser-private"));
+        assert!(matches!(
+            add.field("once").unwrap().control,
+            Control::Choice { index: 1, .. }
+        ));
+        assert_eq!(core.download_ui.draft.url, BROWSER_URL);
+        assert!(core.download_ui.draft.once);
+        assert!(!core.receive_browser_link(busy, now, BROWSER_URL));
+        assert!(core.receive_browser_link(id, now, BROWSER_URL));
+        core.open_browser_offer(id)?;
+        assert!(core.waiting.is_none());
+        assert!(!core.notices.retire_browser(id));
+        no_browser_task(core)?;
+
+        core.downloads.sleep(true);
+        press(core, Screen::Add, "start", "")?;
+        assert_eq!(core.downloads.tasks.len(), 1);
+        let record = &core.downloads.tasks[0].record;
+        assert_eq!(record.source, Link::parse(BROWSER_URL)?.source);
+        assert!(!record.replay && !record.issued && record.plain.is_none());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_rechecks_the_draft_and_notice_at_commit() -> Result<()> {
+    download_actor(|core| {
+        core.open(Role::Home, Route::Downloads)?;
+        let task = present_actor(core, DOWNLOADS)?;
+        press(core, Screen::List, "downloads.add", "")?;
+        press(core, Screen::Add, "url", "http://127.0.0.1/original.zip")?;
+        let stale = Uuid::new_v4();
+        assert!(core.receive_browser_link(stale, browser_time(), BROWSER_URL));
+        press(core, Screen::Add, "name", "edited.zip")?;
+        let edited = core.download_ui.draft.clone();
+        claim(core, stale, true)?;
+        assert!(core.waiting.is_none());
+        assert!(core.download_ui.draft == edited);
+
+        core.go("home")?;
+        present_actor(core, Role::Home)?;
+        let revoked = Uuid::new_v4();
+        assert!(core.receive_browser_link(revoked, browser_time(), BROWSER_URL));
+        claim(core, revoked, true)?;
+        assert_eq!(core.management.browser_offer(&task), Some(revoked));
+        assert!(core.notices.retire_browser(revoked));
+        assert_eq!(present_actor(core, DOWNLOADS)?, task);
+        shown(core, Screen::Add);
+        assert!(core.download_ui.draft == edited);
+
+        core.go("home")?;
+        present_actor(core, Role::Home)?;
+        let changed = Uuid::new_v4();
+        assert!(core.receive_browser_link(changed, browser_time(), BROWSER_URL));
+        claim(core, changed, true)?;
+        // Model a directory result arriving after approval and before presentation.
+        core.download_ui.draft.directory = None;
+        let latest = core.download_ui.draft.clone();
+        assert_eq!(present_actor(core, DOWNLOADS)?, task);
+        assert!(core.download_ui.draft == latest);
+
+        core.go("home")?;
+        present_actor(core, Role::Home)?;
+        let current = Uuid::new_v4();
+        assert!(core.receive_browser_link(current, browser_time(), BROWSER_URL));
+        core.open_browser_offer(stale)?;
+        assert!(core.waiting.is_none());
+        claim(core, current, true)?;
+        core.commit_browser_offer(revoked)?;
+        assert!(core.download_ui.draft == latest);
+        assert_eq!(present_actor(core, DOWNLOADS)?, task);
+        shown(core, Screen::Add);
+        let draft = &core.download_ui.draft;
+        assert_eq!(draft.url, BROWSER_URL);
+        assert!(draft.name.is_empty() && draft.once && draft.replacement.is_none());
+        no_browser_task(core)
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_abandon_and_close_revoke_pending_handoffs() -> Result<()> {
+    download_actor(|core| {
+        core.open(Role::Home, Route::Downloads)?;
+        let task = present_actor(core, DOWNLOADS)?;
+        core.go("home")?;
+        present_actor(core, Role::Home)?;
+        let aborted = Uuid::new_v4();
+        assert!(core.receive_browser_link(aborted, browser_time(), BROWSER_URL));
+        claim(core, aborted, false)?;
+        core.abandon_management_entry("")?;
+        core.go(&task)?;
+        assert_eq!(present_actor(core, DOWNLOADS)?, task);
+        core.commit_browser_offer(aborted)?;
+        shown(core, Screen::List);
+        assert!(!core.notices.retire_browser(aborted));
+
+        let old = Uuid::new_v4();
+        let sent = browser_time();
+        assert!(core.receive_browser_link(old, sent, BROWSER_URL));
+        core.back(DOWNLOADS)?;
+        assert!(core.download_leaving());
+        core.open_browser_offer(old)?;
+        assert!(!core.receive_browser_link(Uuid::new_v4(), browser_time(), BROWSER_URL));
+        present_actor(core, Role::Home)?;
+        assert!(!core.known_task(&task) && !core.downloads.live);
+        assert!(!core.receive_browser_link(Uuid::new_v4(), sent, BROWSER_URL));
+        core.open_browser_offer(old)?;
+        assert!(core.waiting.is_none());
+        core.open(Role::Home, Route::Downloads)?;
+        assert_ne!(present_actor(core, DOWNLOADS)?, task);
+        core.open_browser_offer(old)?;
+        core.commit_browser_offer(old)?;
+        shown(core, Screen::List);
+        assert!(core.waiting.is_none() && core.download_ui.draft.url.is_empty());
+        no_browser_task(core)
+    })
+}
+
+fn directory_report(core: &mut Core, role: Role, folder: &str) -> Result<downloads::work::Report> {
+    let path = core.paths.home.join(folder);
+    fs::create_dir(&path)?;
+    core.selected_download_directory(role, path)?;
+    Ok(core.downloads.io.recv_timeout(Duration::from_secs(5))?)
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home and Files"]
+fn frame_actor_firefox_replacement_withdraws_the_old_directory_tab() -> Result<()> {
+    download_actor(|core| {
+        core.open(Role::Home, Route::Downloads)?;
+        let task = present_actor(core, DOWNLOADS)?;
+        press(core, Screen::List, "downloads.add", "")?;
+        let late = directory_report(core, DOWNLOADS, "old-location")?;
+        press(core, Screen::Add, "directory", "")?;
+        core.ui
+            .start(&core.paths.bin, Role::Files, &core.theme, &core.status)?;
+        let epoch = core.ui.epoch(Role::Files).context("missing Files")?;
+        core.show_file_requests();
+        let (request, _) = core
+            .file_requests
+            .open_selections()
+            .next()
+            .context("missing picker")?;
+        let path = core.paths.home.join("old-tab");
+        fs::create_dir(&path)?;
+        let browse = BrowseRequest {
+            path: path.clone(),
+            browser: 9,
+            serial: 11,
+            ..Default::default()
+        };
+        core.file_tab_lifecycle(
+            epoch,
+            FileTabCommand::Opened {
+                request,
+                browser: browse.browser,
+            },
+        )?;
+        assert!(core.file_requests.browsing(epoch, &browse));
+        let snapshot = wdeck_browse::scan(&browse, &path, &path, None, || true).unwrap();
+        let listing = snapshot.page(&browse);
+        let proof = crate::file_requests::PickPage::from_snapshot(&listing, &snapshot).unwrap();
+        core.file_requests.listed(epoch, &listing, proof);
+        core.finish_file_request(
+            epoch,
+            core.focus.epoch,
+            request,
+            browse.browser,
+            browse.serial,
+            Some(FileChoice::Current),
+        )?;
+        assert!(core.file_requests.checking_selection());
+        core.go("home")?;
+        present_actor(core, Role::Home)?;
+        let id = Uuid::new_v4();
+        assert!(core.receive_browser_link(id, browser_time(), BROWSER_URL));
+        claim(core, id, true)?;
+        assert!(core.file_requests.pending_for(DOWNLOADS));
+        assert_eq!(present_actor(core, DOWNLOADS)?, task);
+        assert!(!core.file_requests.pending_for(DOWNLOADS));
+        core.verified_file(
+            request,
+            Some(PickedPath {
+                path,
+                directory: true,
+                entry_hint: None,
+            }),
+        )?;
+        core.download_io(late)?;
+        assert_eq!(core.downloads.locations, 0);
+        assert_eq!(core.download_ui.draft.url, BROWSER_URL);
+        assert_eq!(
+            core.download_ui.draft.directory.as_ref().unwrap().path(),
+            core.paths.home
+        );
+        no_browser_task(core)
+    })
+}
+
+fn download_settings_actor(core: &mut Core) -> Result<String> {
+    core.open_management(
+        ManagementKind::Settings,
+        None,
+        Some(View::System(SettingsCategory::Storage)),
+    )?;
+    let task = present_actor(core, SETTINGS)?;
+    let revision = core.pages.permits[&SETTINGS].wire.revision;
+    core.field(SETTINGS, revision, "download-settings", String::new())?;
+    assert_eq!(
+        core.pages.view(SETTINGS),
+        Some(View::Download(Screen::Settings))
+    );
+    Ok(task)
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_downloads_directory_reports_belong_to_their_own_host() -> Result<()> {
+    download_actor(|core| {
+        let settings = download_settings_actor(core)?;
+        let configured = directory_report(core, SETTINGS, "default")?;
+        core.download_notice_action(crate::notices::DownloadAction::Open)?;
+        present_actor(core, DOWNLOADS)?;
+        press(core, Screen::List, "downloads.add", "")?;
+        let chosen = directory_report(core, DOWNLOADS, "only-this-task")?;
+        core.download_io(configured)?;
+        assert_eq!(
+            core.downloads.config.directory.as_ref().unwrap().path(),
+            core.paths.home.join("default")
+        );
+        assert_eq!(
+            core.download_ui.draft.directory.as_ref().unwrap().path(),
+            core.paths.home
+        );
+        core.download_io(chosen)?;
+        assert_eq!(
+            core.download_ui.draft.directory.as_ref().unwrap().path(),
+            core.paths.home.join("only-this-task")
+        );
+        core.go(&settings)?;
+        present_actor(core, SETTINGS)?;
+        let parked = directory_report(core, SETTINGS, "after-close")?;
+        core.download_notice_action(crate::notices::DownloadAction::Open)?;
+        present_actor(core, DOWNLOADS)?;
+        core.downloads.sleep(true);
+        press(core, Screen::Add, "url", BROWSER_URL)?;
+        press(core, Screen::Add, "start", "")?;
+        assert_eq!(
+            core.downloads.tasks[0].record.dest.path(),
+            core.paths.home.join("only-this-task")
+        );
+        core.lost_management(DOWNLOADS)?;
+        core.download_io(parked)?;
+        assert_eq!(
+            core.downloads.config.directory.as_ref().unwrap().path(),
+            core.paths.home.join("after-close")
+        );
+        assert_eq!(core.downloads.locations, 0);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_downloads_directory_cancel_cannot_land_on_a_reopened_page() -> Result<()> {
+    download_actor(|core| {
+        download_settings_actor(core)?;
+        let cancelled = directory_report(core, SETTINGS, "cancelled")?;
+        let revision = core.pages.permits[&SETTINGS].wire.revision;
+        core.back(SETTINGS)?;
+        core.download_io(cancelled)?;
+        core.settings_return(revision, SettingsRoute::Downloads.parent())?;
+        assert_eq!(
+            core.pages.view(SETTINGS),
+            Some(View::System(SettingsCategory::Storage))
+        );
+        let revision = core.pages.permits[&SETTINGS].wire.revision;
+        core.field(SETTINGS, revision, "download-settings", String::new())?;
+        let redirected = directory_report(core, SETTINGS, "redirected")?;
+        core.navigate_settings(View::System(SettingsCategory::Storage), SettingsMove::Open)?;
+        let revision = core.pages.permits[&SETTINGS].wire.revision;
+        core.field(SETTINGS, revision, "download-settings", String::new())?;
+        assert_eq!(
+            core.pages.view(SETTINGS),
+            Some(View::Download(Screen::Settings))
+        );
+        core.download_io(redirected)?;
+        let lost = directory_report(core, SETTINGS, "retired")?;
+        core.lost_management(SETTINGS)?;
+        download_settings_actor(core)?;
+        core.download_io(lost)?;
+        assert_eq!(
+            core.downloads.config.directory.as_ref().unwrap().path(),
+            core.paths.home
+        );
+        assert_eq!(core.downloads.locations, 0);
+        Ok(())
+    })
+}

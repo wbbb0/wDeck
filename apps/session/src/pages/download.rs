@@ -14,6 +14,7 @@ mod tests;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Screen {
     List,
+    Incoming(Uuid),
     More,
     Add,
     Settings,
@@ -27,7 +28,7 @@ pub(crate) enum Screen {
     Link(Uuid),
     Forget(Uuid),
 }
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq)]
 pub(crate) struct Draft {
     pub url: String,
     pub name: String,
@@ -39,7 +40,7 @@ pub(crate) struct Draft {
 pub(crate) struct Ui {
     completed: bool,
     pub draft: Draft,
-    location: Option<(u64, Role, Screen)>,
+    location: Option<(u64, Screen)>,
     action: Option<(u64, Uuid, DownloadAction, u64, Option<View>)>,
     focus: Option<Uuid>,
     focus_serial: u64,
@@ -209,7 +210,7 @@ impl Core {
     pub(super) fn download_page(&mut self, s: Screen) -> Page {
         let d = &self.downloads;
         match s {
-            Screen::List => self.download_list(),
+            Screen::List | Screen::Incoming(_) => self.download_list(),
             Screen::More => {
                 let mut p = Page::new("downloads.more", "更多").style(Style::Menu);
                 if d.count() > 0 {

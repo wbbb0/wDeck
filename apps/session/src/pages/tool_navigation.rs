@@ -206,6 +206,10 @@ impl Pages {
         self.tools.active.get(&role).map(String::as_str)
     }
 
+    pub(crate) fn tool_entry(&self, role: Role) -> Option<u64> {
+        self.tool(role)?.steps.last().map(|step| step.id)
+    }
+
     pub(super) fn tool(&self, role: Role) -> Option<&Binding> {
         self.tools.tasks.get(self.management_task(role)?)
     }

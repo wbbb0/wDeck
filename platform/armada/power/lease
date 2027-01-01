@@ -1,10 +1,13 @@
 #!/usr/bin/python3 -IBS
+# wDeck System1 power lease
 """Administrator-installed lease for wDeck's Armada power profiles."""
 import ast
 from configparser import ConfigParser, Error as ConfigError
 from contextlib import contextmanager
 import ctypes
 import fcntl
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 from pathlib import Path
@@ -24,6 +27,7 @@ STATE = Path("/run/wdeck-armada-power")
 SYSTEMCTL = "/usr/bin/systemctl"
 ARMADA_POWER = "/usr/bin/armada-power"
 DAEMON = "armada-powerd.service"
+FUSE = Path("/run/wdeck-fan-fallback")
 UNIT = "wdeck-armada-power-session.service"
 FACTORY = Path("/usr/share/armada/power-profiles.conf")
 OVERRIDE = Path("/etc/armada/power-profiles.conf")
@@ -96,6 +100,8 @@ def prepare_state():
 def request_lock():
     fd = os.open(STATE / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
+        info = os.fstat(fd)
+        require(trusted(info, stat.S_ISREG) and info.st_nlink == 1, "invalid lease lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     finally:
@@ -137,6 +143,57 @@ def owner_event(owner):
         yield event
     finally:
         os.close(fd)
+
+
+def local_session(uid):
+    login = "/usr/bin/loginctl"
+    session = run(login, "show-seat", "seat0", "-p", "ActiveSession", "--value").strip()
+    require(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session), "no active seat")
+    state = run(login, "show-session", session, "-p", "User", "-p", "Seat",
+                "-p", "Active", "-p", "Remote", "-p", "Desktop", "-p", "LockedHint")
+    require(set(state.splitlines()) == {f"User={uid}", "Seat=seat0", "Active=yes",
+                                       "Remote=no", "Desktop=gamescope", "LockedHint=no"},
+            "local session is no longer active")
+    return session
+
+
+class SeatEvents:
+    """Filter unrelated logind events without polling logind on every CPU sample."""
+    def __init__(self, events, owner, session, lib, monitor):
+        self.events, self.uid, self.session = events, owner[0], session
+        self.register, self.unregister = events.register, events.unregister
+        self.lib, self.monitor = lib, monitor
+        self.fd = lib.sd_login_monitor_get_fd(monitor)
+        require(self.fd >= 0, "session monitor unavailable")
+        events.register(self.fd, select.POLLIN)
+
+    def poll(self, timeout=None):
+        while True:
+            result = self.events.poll(timeout)
+            if not any(fd == self.fd for fd, _ in result):
+                return result
+            require((self.fd, select.POLLIN) in result and
+                    self.lib.sd_login_monitor_flush(self.monitor) >= 0 and
+                    local_session(self.uid) == self.session, "active session changed")
+            ready = [(fd, flags) for fd, flags in result if fd != self.fd]
+            if ready or timeout is not None:
+                return ready
+
+
+@contextmanager
+def watch_events(owner, session):
+    with owner_event(owner) as events:
+        lib = ctypes.CDLL("libsystemd.so.0")
+        monitor = ctypes.c_void_p()
+        require(lib.sd_login_monitor_new(None, ctypes.byref(monitor)) >= 0,
+                "session monitor unavailable")
+        try:
+            watched = SeatEvents(events, owner, session, lib, monitor)
+            require(local_session(owner[0]) == session and not watched.poll(0),
+                    "session changed during startup")
+            yield watched
+        finally:
+            lib.sd_login_monitor_unref(monitor)
 
 
 def require_host_mounts():
@@ -184,17 +241,21 @@ def unmount_overlay():
             "cannot unmount the temporary Armada settings")
 
 
-def settings_for_board():
+def load_data(name):
     data = trusted_directory(DATA)
     require(data == trusted_directory(DATA.parent) / DATA.name, "unexpected settings directory")
-    for name in ("handheld.py", "profiles.py"):
-        regular_file(data / name)
-    sys.path.insert(0, str(data))
-    from handheld import detect
-    from profiles import for_board
+    path = data / (name + ".py")
+    regular_file(path)
+    loader = SourceFileLoader(name, str(path))
+    module = module_from_spec(spec_from_loader(name, loader))
+    exec(loader.source_to_code(path.read_bytes(), str(path)), module.__dict__)
+    sys.modules[name] = module
+    return module
 
-    board = detect().compatible
-    return board, for_board(board)
+
+def settings_for_board():
+    board = load_data("handheld").detect().compatible
+    return board, load_data("profiles").for_board(board)
 
 
 def write_overlay(settings):
@@ -266,30 +327,28 @@ def is_core(client, owner):
 
 @contextmanager
 def fan_grant(owner, board, pid):
-    """Hold a separate, live grant to the original powerd. No polling or CPU dependency."""
-    connection = None
-    if board in ("ayn,odin3", "ayaneo,pocketds"):
-        try:
-            connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-            connection.settimeout(.25)
-            connection.connect(f"\0wdeck-armada-fan-v1-{pid}")
-            peer, uid, _ = struct.unpack("3i", connection.getsockopt(
-                socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-            require(peer == pid and uid == 0, "unexpected fan adapter")
-            saved = record()
-            require(saved["owner"] == owner, "fan owner changed")
-            save_record({**saved, "watch": os.getpid(), "board": board})
-            connection.sendall(b"F1")
-            require(connection.recv(8) == b"F1", "fan adapter unavailable")
-        except (OSError, Refused):
-            if connection is not None:
-                connection.close()
-                connection = None
+    """The managed group must hand back its profiles if its fan adapter trips."""
+    require(board in ("ayn,odin3", "ayaneo,pocketds"), "unsupported fan board")
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     try:
-        yield
+        connection.settimeout(.25)
+        connection.connect(f"\0wdeck-armada-fan-v1-{pid}")
+        peer, uid, _ = struct.unpack("3i", connection.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        require(peer == pid and uid == 0, "unexpected fan adapter")
+        saved = record()
+        require(saved["owner"] == owner, "fan owner changed")
+        save_record({**saved, "watch": os.getpid(), "board": board})
+        connection.sendall(b"F1")
+        require(connection.recv(8) == b"F1", "fan adapter unavailable")
+        yield connection
     finally:
-        if connection is not None:
-            connection.close()
+        connection.close()
+
+
+def active_fan(pid):
+    require(regular_file(FUSE).st_size <= 32 and FUSE.read_bytes() == f"{pid}\n".encode(),
+            "fan fallback latched")
 
 
 def current_profile():
@@ -317,8 +376,7 @@ def cpu_listener(owner, board):
     # The three-file installation and clients without CPU support retain
     # the static lease. No policy changes until a verified core connects.
     try:
-        regular_file(DATA / "cpu.py")
-        from cpu import Cpu
+        Cpu = load_data("cpu").Cpu
         from profiles import cpu_limits
         cpu = Cpu(cpu_limits(board), current_profile)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -393,22 +451,27 @@ def serve_cpu(events, owner, listener, cpu):
 
 
 def watch(owner):
-    require(record() == {"owner": owner}, "lease registration changed")
-    with owner_event(owner) as event:
+    saved = record()
+    require(saved and saved.get("owner") == owner and saved.keys() == {"owner", "session"},
+            "lease registration changed")
+    with watch_events(owner, saved["session"]) as event:
         require(not Path("/sys/fs/selinux/enforce").exists(), "unsupported SELinux policy")
         for path in (FACTORY, OVERRIDE):
             require(trusted_directory(path.parent) == path.parent, "unexpected Armada settings path")
         require(not overlay_mounts(), "a mount already covers the Armada settings")
         require(regular_file(OVERRIDE).st_size <= CONFIG_LIMIT, "Armada settings are too large")
         pid = daemon_pid()
+        active_fan(pid)
         original = original_config()
         before = status()
+        require(before["fan_mode"] == "managed" and before["suspended"].lower() == "false",
+                "automatic fan mode unavailable")
         board, settings = settings_for_board()
         require("profile." + before["profile"].lower() in settings, "unsupported Armada profile")
         write_overlay(settings)
         require(not event.poll(0) and pid == daemon_pid() and not overlay_mounts() and
                 original == original_config(), "Armada power environment changed before reload")
-        save_record({"owner": owner, "original": original, "before": before})
+        save_record({**saved, "original": original, "before": before})
         mount_overlay()
         try:
             require(owned_mount(overlay_mounts()) and pid == daemon_pid(),
@@ -423,7 +486,8 @@ def watch(owner):
         daemon = os.pidfd_open(pid)
         try:
             event.register(daemon, select.POLLIN)
-            with fan_grant(owner, board, pid):
+            with fan_grant(owner, board, pid) as fan:
+                event.register(fan, select.POLLIN)
                 control = cpu_listener(owner, board)
                 if control is None:
                     notify_ready()
@@ -472,14 +536,17 @@ def restore(owner):
 
 
 def service_busy():
-    fields = properties(run(SYSTEMCTL, "show", "-p", "LoadState", "-p", "ActiveState",
-                            "-p", "Transient", "-p", "FragmentPath", UNIT))
-    if fields.get("LoadState") == "not-found":
+    fields = properties(run(SYSTEMCTL, "show", "--all", "-p", "LoadState", "-p", "ActiveState",
+                            "-p", "Transient", "-p", "FragmentPath", "-p", "MainPID",
+                            "-p", "ControlPID", "-p", "Job", UNIT))
+    idle = (fields.get("ActiveState") in {"inactive", "failed"} and fields.get("Job") in {"", "0"}
+            and fields.get("MainPID") == "0" and fields.get("ControlPID") == "0")
+    if fields.get("LoadState") == "not-found" and idle:
         return False
     require(fields.get("Transient") == "yes" and
             fields.get("FragmentPath") == "/run/systemd/transient/" + UNIT,
             "another system service occupies the lease name")
-    return fields.get("ActiveState") not in {"inactive", "failed"}
+    return not idle
 
 
 def acquire(owner):
@@ -489,7 +556,9 @@ def acquire(owner):
         if saved is not None:
             restore(saved["owner"])
         require(not (STATE / "profiles.conf").exists(), "unregistered power overlay")
-        save_record({"owner": owner})
+        require(not os.path.lexists(STATE / "fan-active") and not overlay_mounts(),
+                "previous power recovery unconfirmed")
+        save_record({"owner": owner, "session": local_session(owner[0])})
         arguments = list(map(str, owner))
         run("/usr/bin/systemd-run", "--quiet", "--collect", "--unit=" + UNIT,
             "--property=Type=notify", "--property=NotifyAccess=main",
@@ -503,7 +572,9 @@ def release(owner):
     with request_lock():
         saved = record()
         if saved is None:
-            require(not (STATE / "profiles.conf").exists(), "unregistered power overlay")
+            require(not (STATE / "profiles.conf").exists() and
+                    not os.path.lexists(STATE / "fan-active") and not overlay_mounts() and
+                    not service_busy(), "unregistered power overlay or pending recovery")
             return
         # A failed recovery can leave the previous owner in the record when
         # the new supervisor tries to acquire. Only that owner may stop its unit.
@@ -518,20 +589,13 @@ def release(owner):
 def main(argv):
     require(os.geteuid() == 0, "root is required")
     os.umask(0o077)
-    if len(argv) == 3 and argv[0] in {"acquire", "release"}:
-        operation = acquire if argv[0] == "acquire" else release
-        owner = owner_from_args(os.environ.get("SUDO_UID"), *argv[1:])
-        if operation is acquire:
-            # The supervisor distinguishes denial by sudo from interruption
-            # after the helper has been reached.
-            print("received", flush=True)
-    elif len(argv) == 4 and argv[0] in {"_watch", "_restore"}:
+    if len(argv) == 4 and argv[0] in {"_watch", "_restore"}:
         require("INVOCATION_ID" in os.environ and "SUDO_UID" not in os.environ,
                 "service action requires systemd")
         operation = watch if argv[0] == "_watch" else restore
         owner = owner_from_args(*argv[1:])
     else:
-        raise Refused("expected acquire or release with a supervisor PID and start time")
+        raise Refused("expected an internal systemd action")
     prepare_state()
     operation(owner)
 

@@ -166,17 +166,26 @@ class RealRelease(unittest.TestCase):
         self.assertEqual((manifest["target"], manifest["sha256"], manifest["schema"]),
                          (self.target, next_hash, self.schema))
 
-        offer = self.call("check")
-        self.assertEqual(offer["candidate"], NEXT)
-        # The first ARM build with handoff needs the independent new tools
-        # when the starting release has a narrower package whitelist.
+        # An old updater rejects a newer manifest before it can issue an offer.
+        old_api = runpy.run_path(str(self.old / "platform/armada/install-armada.py"))
+        migration = manifest.get("min_updater", 1) > old_api.get("UPDATER_VERSION", 1)
+        if migration:
+            self.call("check", error="malformed")
+            self.selection(FIRST, FIRST, None, high=11)
+        else:
+            offer = self.call("check")
+            self.assertEqual(offer["candidate"], NEXT)
+        # A compatible manifest can also describe a wider ARM file set.
         old_installer = (self.old_tools / "install-armada.py").read_text() if self.old_tools else ""
         with tarfile.open(self.next_input, "r:xz") as package:
             new_members = {item.name for item in package.getmembers()}
         bootstrap = (self.target == "armada-aarch64" and self.old_tools is not None and
                      ("ARM_HANDOFF" not in old_installer or
                       "platform/armada/manager-session.py" in new_members and "ARM_MANAGER" not in old_installer))
-        if bootstrap:
+        if migration:
+            bootstrap = True
+            self.install_next(bootstrap)
+        elif bootstrap:
             self.call("install", offer["install"], error="invalid")
             self.install_next(bootstrap)
         else:
@@ -219,8 +228,11 @@ class RealRelease(unittest.TestCase):
 
         offline.rename(self.feed)
         self.bundle.unlink()
-        error = "candidate-changed" if "active" in restarted else "changed"
-        self.call("install", offer["install"], error=error)
+        if migration:
+            self.call("check", error="malformed")
+        else:
+            error = "candidate-changed" if "active" in restarted else "changed"
+            self.call("install", offer["install"], error=error)
         self.selection(FIRST, FIRST, NEXT)
         self.install_next(bootstrap)
         self.selection(NEXT, FIRST, NEXT)

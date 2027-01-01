@@ -21,6 +21,12 @@ mkdir -p -- "$cache" "$(dirname "$out")"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 if [[ ${WDECK_PREBUILT:-0} != 1 ]]; then
+    if [[ "$arch" == x86_64 ]]; then
+        # The UI executables contain large relative relocation tables. Use
+        # the loader's packed format without changing code generation.
+        flags=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}
+        export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${flags:+$flags }-C link-arg=-Wl,-z,pack-relative-relocs"
+    fi
     cargo build --locked --workspace --profile device --target "$triple"
 fi
 src="$cache/unrar-7.3.3.tar.gz"

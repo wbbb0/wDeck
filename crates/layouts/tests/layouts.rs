@@ -206,7 +206,7 @@ fn legacy_extra_patches_distinguish_omission_null_disabled_and_fn_ownership() {
 }
 
 #[test]
-fn named_xbox_game_and_temporary_screenshot_bindings_preserve_native_equivalence() {
+fn named_xbox_game_and_temporary_screenshot_bindings_restore_the_builtin_mapping() {
     let db = db();
     let owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default()
@@ -214,7 +214,7 @@ fn named_xbox_game_and_temporary_screenshot_bindings_preserve_native_equivalence
         .with_device(DeviceKind::PocketDs);
     let mut page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
     choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 手柄");
-    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::mapped_xbox());
     ui.set_xbox_run(&owner, Some(Uuid::new_v4()));
     let writes = db.total_changes();
     page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
@@ -235,7 +235,7 @@ fn named_xbox_game_and_temporary_screenshot_bindings_preserve_native_equivalence
     assert_eq!(current.bindings[&Button::Extra], explicit);
     assert_eq!(db.total_changes(), writes);
     edit(&mut ui, &db, &mut page, "layout.temporary_clear", "");
-    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::mapped_xbox());
     page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
     for key in [
         "layout.owner_edit",
@@ -304,7 +304,7 @@ fn named_xbox_game_and_temporary_screenshot_bindings_preserve_native_equivalence
     ] {
         edit(&mut ui, &db, &mut page, key, "");
     }
-    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::mapped_xbox());
     choose(&mut ui, &db, &mut page, "layout.assign", "Named screenshot");
     assert_eq!(
         ui.preset(&db, Some(&owner)).unwrap().fn_bindings[&Button::Extra],
@@ -329,7 +329,7 @@ fn named_xbox_game_and_temporary_screenshot_bindings_preserve_native_equivalence
     ] {
         edit(&mut ui, &db, &mut page, key, "");
     }
-    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::mapped_xbox());
     let remaining: i64 = db
         .query_row(
             "SELECT count(*) FROM (
@@ -2148,7 +2148,7 @@ fn first_launch_is_transactional_and_new_preset_returns_selected() {
 }
 
 #[test]
-fn follow_default_and_native_are_explicit_per_install_choices() {
+fn follow_default_and_xbox_are_explicit_per_install_choices() {
     let db = db();
     let id = Uuid::new_v4().to_string();
     let mut ui = Layouts::default().with_native(true);
@@ -2156,7 +2156,7 @@ fn follow_default_and_native_are_explicit_per_install_choices() {
     edit(&mut ui, &db, &mut p, "layout.pick", "1");
     assert!(ui.needs_choice(&db, &id).unwrap());
     edit(&mut ui, &db, &mut p, "layout.launch", "");
-    assert_eq!(ui.preset(&db, Some(&id)).unwrap(), Preset::native());
+    assert_eq!(ui.preset(&db, Some(&id)).unwrap(), Preset::mapped_xbox());
     assert_eq!(ui.preset(&db, None).unwrap(), Preset::desktop());
     assert_eq!(
         Layouts::default().preset(&db, Some(&id)).unwrap(),
@@ -2299,7 +2299,34 @@ fn choose(ui: &mut Layouts, db: &Connection, page: &mut Page, key: &str, label: 
 }
 
 #[test]
-fn xbox_game_overrides_keep_keyboard_associations_and_can_return_to_raw() {
+fn xbox_builtin_copy_and_manual_selection_share_the_same_compiled_layout() {
+    use wdeck_layouts::BuiltinLayout;
+    let db = db();
+    let owner = Uuid::new_v4().to_string();
+    let mut ui = Layouts::new(false).with_native(true);
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.library", "");
+    edit(&mut ui, &db, &mut page, "layout.new", "");
+    choose(&mut ui, &db, &mut page, "layout.base", "Xbox 手柄");
+    edit(&mut ui, &db, &mut page, "layout.name", "Same controls");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    for name in ["Xbox 手柄", "Same controls"] {
+        choose(&mut ui, &db, &mut page, "layout.assign", name);
+        let writes = db.total_changes();
+        let actual = ui.preset(&db, Some(&owner)).unwrap();
+        assert_eq!(actual.mode, OutputMode::MappedXbox);
+        assert_eq!(actual, Preset::mapped_xbox());
+        assert_eq!(BuiltinLayout::Xbox.preset(&db).unwrap(), actual);
+        let summary = ui.summary(&db, Some(&owner)).unwrap();
+        assert_eq!(summary.name, name);
+        assert!(summary.detail.contains("Xbox 同键输出"));
+        assert_eq!(db.total_changes(), writes);
+    }
+}
+
+#[test]
+fn xbox_game_overrides_keep_keyboard_associations_and_can_return_to_same_keys() {
     let db = db();
     let owner = Uuid::new_v4().to_string();
     let keyboard = copy(&db, DESKTOP_ID, "Keyboard", false).unwrap();
@@ -2309,7 +2336,7 @@ fn xbox_game_overrides_keep_keyboard_associations_and_can_return_to_raw() {
         .with_device(DeviceKind::PocketDs);
     let mut page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
     choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 手柄");
-    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::mapped_xbox());
     let old_assignment: String = db
         .query_row(
             "SELECT preset FROM wdeck_layout_owners WHERE owner=?1",
@@ -2348,7 +2375,7 @@ fn xbox_game_overrides_keep_keyboard_associations_and_can_return_to_raw() {
         }
     );
     choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 手柄");
-    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::mapped_xbox());
     choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 游戏覆盖");
     assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), profile);
 
@@ -2359,7 +2386,7 @@ fn xbox_game_overrides_keep_keyboard_associations_and_can_return_to_raw() {
         [&owner],
     )
     .unwrap();
-    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::mapped_xbox());
     page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
     choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 游戏覆盖");
     assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), profile);
@@ -2412,6 +2439,7 @@ fn named_xbox_retains_a_legacy_placeholder_and_swaps_stick_targets_atomically() 
 
 #[test]
 fn xbox_temporary_draft_cannot_follow_a_different_run() {
+    use wdeck_layouts::{BuiltinLayout, LayoutSource};
     let db = db();
     let owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default()
@@ -2430,7 +2458,7 @@ fn xbox_temporary_draft_cannot_follow_a_different_run() {
         ui.edit(&db, page.revision, "layout.save", "").unwrap_err(),
         LayoutError::Changed
     );
-    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::mapped_xbox());
 
     let run = Uuid::new_v4();
     ui.set_xbox_run(&owner, Some(run));
@@ -2440,6 +2468,19 @@ fn xbox_temporary_draft_cannot_follow_a_different_run() {
     edit(&mut ui, &db, &mut page, "layout.binding.disable", "");
     edit(&mut ui, &db, &mut page, "layout.save", "");
     assert_eq!(ui.xbox_temporary_run(&owner), Some(run));
+    let writes = db.total_changes();
+    for builtin in [BuiltinLayout::Desktop, BuiltinLayout::Xbox] {
+        let manual = ui.runtime(&db, Some(&owner), Some(builtin)).unwrap();
+        assert_eq!(manual.source, LayoutSource::Manual(builtin));
+        assert_eq!(manual.preset, builtin.preset(&db).unwrap());
+        let followed = ui.runtime(&db, Some(&owner), None).unwrap();
+        assert_eq!(followed.source, LayoutSource::XboxRun(run));
+        let summary = ui.summary(&db, Some(&owner)).unwrap();
+        assert_eq!(summary.source, followed.source);
+        assert!(summary.detail.contains("Xbox 自定义映射"));
+        assert_eq!(followed.preset.binding(Button::South), Binding::Disabled);
+    }
+    assert_eq!(db.total_changes(), writes);
     assert_eq!(
         ui.preset(&db, Some(&owner)).unwrap().binding(Button::South),
         Binding::Disabled
@@ -2447,7 +2488,11 @@ fn xbox_temporary_draft_cannot_follow_a_different_run() {
     ui.set_xbox_run(&owner, None);
     ui.set_xbox_run(&owner, Some(run));
     assert_eq!(ui.xbox_temporary_run(&owner), None);
-    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    assert_eq!(
+        ui.runtime(&db, Some(&owner), None).unwrap().source,
+        LayoutSource::Installation
+    );
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::mapped_xbox());
 }
 
 #[test]

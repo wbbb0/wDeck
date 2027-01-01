@@ -1111,7 +1111,7 @@ impl Core {
                 recv(system)->ev=>self.system_notice(ev?)?,
             }
             if self.monitor.route.epoch().is_some() {
-                self.sync_native()?;
+                self.sync_private_gamepad()?;
             }
             self.revoke_stale_switch()?;
             self.revoke_stale_power()?;

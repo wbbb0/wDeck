@@ -1,4 +1,4 @@
-use crate::{store, Direction, LayoutError, LayoutPatch, Result};
+use crate::{store, BuiltinLayout, Direction, LayoutError, LayoutPatch, LayoutSource, Result};
 use rusqlite::Connection;
 use std::{
     collections::BTreeMap,
@@ -39,6 +39,12 @@ pub struct LayoutSummary {
     pub name: String,
     pub detail: String,
     pub mode: OutputMode,
+    pub source: LayoutSource,
+}
+
+pub struct RuntimeLayout {
+    pub preset: Preset,
+    pub source: LayoutSource,
 }
 
 #[derive(Clone, Debug)]
@@ -400,7 +406,26 @@ impl Layouts {
     }
 
     pub fn preset(&self, db: &Connection, owner: Option<&str>) -> Result<Preset> {
-        Ok(self.resolved(db, owner)?.1.preset.value)
+        Ok(self.runtime(db, owner, None)?.preset)
+    }
+
+    pub fn runtime(
+        &self,
+        db: &Connection,
+        owner: Option<&str>,
+        manual: Option<BuiltinLayout>,
+    ) -> Result<RuntimeLayout> {
+        if let Some(builtin) = manual {
+            return Ok(RuntimeLayout {
+                preset: builtin.preset(db)?,
+                source: LayoutSource::Manual(builtin),
+            });
+        }
+        let (source, layout) = self.resolved(db, owner)?;
+        Ok(RuntimeLayout {
+            preset: layout.preset.value,
+            source,
+        })
     }
 
     pub fn summary(&self, db: &Connection, owner: Option<&str>) -> Result<LayoutSummary> {
@@ -412,25 +437,24 @@ impl Layouts {
         &self,
         db: &Connection,
         owner: Option<&str>,
-    ) -> Result<(store::Selection, store::ResolvedLayout)> {
+    ) -> Result<(LayoutSource, store::ResolvedLayout)> {
         let owner = owner.map(store::owner_id).transpose()?;
         if let Some(owner) = owner.as_deref() {
             if self.native && self.selected_xbox(db, owner)? {
                 let mut layout = store::xbox::configured(db, owner)?;
-                if let Some(patch) = self
+                let mut source = LayoutSource::Installation;
+                if let Some((run, patch)) = self
                     .xbox_run(owner)
-                    .and_then(|run| self.xbox_temporary.get(&run))
+                    .and_then(|run| self.xbox_temporary.get_key_value(&run))
                 {
                     layout.temporary_patch = patch.clone();
                     layout.preset = layout.preset.apply(patch)?;
                     if let Some(speed) = layout.speed {
                         speed.apply(&mut layout.preset.value);
                     }
+                    source = LayoutSource::XboxRun(*run);
                 }
-                if layout.preset.value == Preset::mapped_xbox() {
-                    layout.preset.value = Preset::native();
-                }
-                return Ok((store::Selection::Installation, layout));
+                return Ok((source, layout));
             }
         }
         let (selection, mut layout) =

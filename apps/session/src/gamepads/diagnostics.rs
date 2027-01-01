@@ -51,8 +51,6 @@ enum Status {
     Offline,
     Chassis,
     FunctionLayer,
-    MappedFunctionLayer,
-    Mapped,
     Keyboard,
     Mouse,
     Waiting,
@@ -73,19 +71,17 @@ impl Status {
             Self::Waiting => "独立手柄未就绪",
             Self::Paused => "游戏已暂停",
             Self::Release => "请松开按键，让摇杆回中",
-            Self::FunctionLayer | Self::MappedFunctionLayer => "Fn 层已按住",
-            Self::Mapped | Self::Mouse | Self::Ready | Self::Pending | Self::Preview => {
-                return None
-            }
+            Self::FunctionLayer => "Fn 层已按住",
+            Self::Mouse | Self::Ready | Self::Pending | Self::Preview => return None,
         })
     }
 }
 
 #[derive(Default)]
 pub(crate) struct History {
-    snapshot: Option<(Subject, Option<OutputMode>, Status)>,
+    snapshot: Option<(Subject, LayoutSource, Status)>,
     shown: Option<Status>,
-    layout: Option<OutputMode>,
+    layout: Option<(OutputMode, LayoutSource)>,
 }
 
 impl History {
@@ -95,7 +91,9 @@ impl History {
 
     fn read(&self, subject: Subject) -> Option<Status> {
         self.snapshot
-            .filter(|(key, mode, _)| *key == subject && *mode == self.layout)
+            .filter(|(key, source, _)| {
+                *key == subject && self.layout == Some((OutputMode::MappedXbox, *source))
+            })
             .map(|(_, _, state)| state)
     }
 }
@@ -122,26 +120,22 @@ impl Core {
         let Some(target) = self.focus.game_target(self.focus.epoch) else {
             return;
         };
-        self.monitor.input_history.snapshot = self.input_subject(target).map(|subject| {
+        self.monitor.input_history.snapshot = self.input_subject(target).and_then(|subject| {
             let route = &self.monitor.route;
-            let mode = route
-                .mode(self.focus.epoch)
-                .unwrap_or(OutputMode::KeyboardMouse);
-            let status = if mode == OutputMode::KeyboardMouse {
-                Status::Mouse
-            } else if subject.run.is_none() || subject.run != route.desired {
+            let source = route.source(self.focus.epoch)?;
+            let status = if subject.run.is_none() || subject.run != route.desired {
                 Status::Pending
             } else {
                 match route.last {
-                    Some(PadState::Forwarding) if mode == OutputMode::MappedXbox => Status::Mapped,
                     Some(PadState::Forwarding) => Status::Ready,
-                    Some(PadState::MappedFunctionLayer) => Status::MappedFunctionLayer,
                     Some(PadState::WaitingRelease) => Status::Release,
-                    Some(PadState::FunctionLayer) => Status::FunctionLayer,
+                    Some(PadState::FunctionLayer | PadState::MappedFunctionLayer) => {
+                        Status::FunctionLayer
+                    }
                     Some(PadState::Neutral) | None => Status::Pending,
                 }
             };
-            (subject, Some(mode), status)
+            Some((subject, source, status))
         });
     }
 
@@ -160,33 +154,31 @@ impl Core {
         let Some(subject) = self.input_subject(target) else {
             return Some(Status::Unconfirmed);
         };
-        let before = self.monitor.input_history.read(subject);
+        let history = &self.monitor.input_history;
+        let mode = history.layout.map(|(mode, _)| mode);
         Some(if self.pause.paused(&target.task) {
             Status::Paused
         } else if self.control.keyboard.busy() {
             Status::Keyboard
-        } else if self.monitor.input_history.layout == Some(OutputMode::KeyboardMouse) {
+        } else if mode == Some(OutputMode::KeyboardMouse) {
             Status::Mouse
-        } else if !self
-            .monitor
-            .input_history
-            .layout
-            .is_some_and(OutputMode::private_gamepad)
-            || before == Some(Status::Mouse)
-        {
+        } else if !mode.is_some_and(OutputMode::private_gamepad) {
             Status::Pending
         } else {
             match self.tasks.isolated_pad(target, &self.pause) {
                 Err(Blocked::Missing) => Status::Waiting,
                 Err(Blocked::Window) => Status::Unconfirmed,
                 Err(Blocked::Paused) => Status::Paused,
-                Ok(_) => before.unwrap_or(Status::Pending),
+                Ok(_) => history.read(subject).unwrap_or(Status::Pending),
             }
         })
     }
 
-    pub(crate) fn game_input_note(&mut self, mode: Option<OutputMode>) -> Option<&'static str> {
-        self.monitor.input_history.layout = mode;
+    pub(crate) fn game_input_note(
+        &mut self,
+        layout: Option<(OutputMode, LayoutSource)>,
+    ) -> Option<&'static str> {
+        self.monitor.input_history.layout = layout;
         let state = self.game_input_status();
         self.monitor.input_history.shown = state;
         state.and_then(Status::note)
@@ -250,10 +242,17 @@ mod tests {
             run: Some(Uuid::new_v4()),
         };
         let mut history = History {
-            snapshot: Some((subject, None, Status::Ready)),
+            snapshot: Some((subject, LayoutSource::Installation, Status::Ready)),
+            layout: Some((OutputMode::MappedXbox, LayoutSource::Installation)),
             ..Default::default()
         };
         assert_eq!(history.read(subject), Some(Status::Ready));
+        history.layout = Some((
+            OutputMode::MappedXbox,
+            LayoutSource::Manual(wdeck_layouts::BuiltinLayout::Xbox),
+        ));
+        assert_eq!(history.read(subject), None);
+        history.layout = Some((OutputMode::MappedXbox, LayoutSource::Installation));
         assert_eq!(
             history.read(Subject {
                 run: Some(Uuid::new_v4()),

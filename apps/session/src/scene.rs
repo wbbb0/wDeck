@@ -4,6 +4,7 @@ use platform::{Command as Display, Event as X, Shortcut, WindowInfo};
 use wdeck_input::{
     HomeAction, InputErrorKind, Navigation, OutputLoss, Preset, Target as ReceiverTarget,
 };
+use wdeck_layouts::{LayoutSource, RuntimeLayout};
 
 mod routes;
 pub(crate) mod screenshot;
@@ -432,13 +433,10 @@ impl focus::OutputPreparation {
     fn confirm(
         &self,
         monitor: &mut Monitoring,
-        layouts: &wdeck_layouts::Layouts,
         installation: Option<&str>,
-        preset: Preset,
+        layout: RuntimeLayout,
     ) -> Input {
-        monitor
-            .route
-            .prepare(self, preset.mode, installation, layouts);
+        monitor.route.prepare(self, &layout, installation);
         let window = self.target.window;
         Input::ConfirmFocus {
             generation: self.input_epoch,
@@ -449,13 +447,13 @@ impl focus::OutputPreparation {
             } else {
                 ReceiverTarget::Game { window }
             },
-            preset,
+            preset: layout.preset,
         }
     }
 }
 
 impl Controls {
-    /// Native output requires an installation with its own virtual gamepad.
+    /// Xbox output requires an installation with its own virtual gamepad.
     /// The session override never changes the input of a built-in client.
     pub(crate) fn manual_layout(
         &self,
@@ -1358,35 +1356,40 @@ impl Core {
                     }
                     let id = self.tasks.install(&w.task);
                     let manual = self.control.manual_layout(w.role, id);
-                    let resolved = match manual {
-                        Some(layout) => layout.preset(&self.db),
-                        None => self.layouts.preset(&self.db, id),
-                    };
-                    let preset = match resolved {
-                        Ok(preset) => preset,
+                    let layout = match self.layouts.runtime(&self.db, id, manual) {
+                        Ok(layout) => layout,
                         Err(_)
-                            if manual.is_none()
-                                && w.role.is_none()
-                                && id.is_some_and(|owner| {
-                                    self.layouts.selected_xbox(&self.db, owner).unwrap_or(true)
-                                }) =>
+                            if w.role.is_none()
+                                && manual.map_or_else(
+                                    || {
+                                        id.is_some_and(|owner| {
+                                            self.layouts
+                                                .selected_xbox(&self.db, owner)
+                                                .unwrap_or(true)
+                                        })
+                                    },
+                                    |builtin| builtin.mode().private_gamepad(),
+                                ) =>
                         {
                             let command = output.suspend(&mut self.monitor);
-                            self.inform("Xbox 布局无法读取，请重新选择原样或键鼠布局");
+                            self.inform("Xbox 布局无法读取，请重新选择内置 Xbox 手柄或键鼠布局");
                             return self.send_input(command);
                         }
-                        Err(_) => Preset::desktop(),
+                        Err(_) => RuntimeLayout {
+                            source: LayoutSource::Fallback,
+                            preset: Preset::desktop(),
+                        },
                     };
                     if self.managed
                         && w.role.is_none()
-                        && preset.mode == wdeck_input::OutputMode::KeyboardMouse
+                        && layout.preset.mode == wdeck_input::OutputMode::KeyboardMouse
                     {
                         self.send_x(Display::FollowMenus {
                             generation: compositor_generation,
                         })?;
                     }
                     let keyboard_capture = self.reserve_keyboard_return();
-                    let command = output.confirm(&mut self.monitor, &self.layouts, id, preset);
+                    let command = output.confirm(&mut self.monitor, id, layout);
                     let routes = self.monitor.pad_routes.publish(
                         output.input_epoch,
                         output.target.role,
@@ -2415,10 +2418,18 @@ mod tests {
 
     #[test]
     fn output_authority_uses_the_input_epoch_even_after_passive_compositor_work() {
+        use wdeck_layouts::BuiltinLayout;
         let mut focus = Focus::default();
         let mut monitor = Monitoring::default();
         let layouts = wdeck_layouts::Layouts::new(false).with_native(true);
         let task = uuid::Uuid::new_v4().to_string();
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        wdeck_layouts::install_schema(&db).unwrap();
+        db.execute(
+            "INSERT INTO wdeck_layout_choices(owner,native) VALUES(?1,1)",
+            [&task],
+        )
+        .unwrap();
         let scene = Scene {
             base: Target {
                 task: task.clone(),
@@ -2431,11 +2442,19 @@ mod tests {
         // An unreadable preset suspends output. The next request must not
         // be rejected because the input worker advanced to a display sequence.
         let mut previous_dispatch = None;
-        for preset in [
-            Some(Preset::native()),
+        for layout in [
+            Some(layouts.runtime(&db, Some(&task), None).unwrap()),
             None,
-            Some(Preset::mapped_xbox()),
-            Some(Preset::desktop()),
+            Some(
+                layouts
+                    .runtime(&db, Some(&task), Some(BuiltinLayout::Xbox))
+                    .unwrap(),
+            ),
+            Some(
+                layouts
+                    .runtime(&db, Some(&task), Some(BuiltinLayout::Desktop))
+                    .unwrap(),
+            ),
         ] {
             let epoch = focus.request(scene.clone());
             focus.commands();
@@ -2443,17 +2462,18 @@ mod tests {
             assert_ne!(epoch, compositor);
             assert!(focus.ack_window(compositor - 1, 42).is_none());
             let output = focus.ack_window(compositor, 42).unwrap();
-            if let Some(preset) = preset {
-                let mode = preset.mode;
-                let command = output.confirm(&mut monitor, &layouts, Some(&task), preset);
+            if let Some(layout) = layout {
+                let expected = layout
+                    .preset
+                    .mode
+                    .private_gamepad()
+                    .then_some(layout.source);
+                let command = output.confirm(&mut monitor, Some(&task), layout);
                 assert!(matches!(command, Input::ConfirmFocus {
                     generation, target: ReceiverTarget::Game { window: 42 }, ..
                 } if generation == epoch));
-                assert_eq!(
-                    monitor.route.mode(epoch),
-                    mode.private_gamepad().then_some(mode)
-                );
-                assert_eq!(monitor.route.mode(compositor), None);
+                assert_eq!(monitor.route.source(epoch), expected);
+                assert_eq!(monitor.route.source(compositor), None);
             } else {
                 assert!(matches!(
                     output.suspend(&mut monitor),
@@ -2473,7 +2493,7 @@ mod tests {
             assert!(focus.game_target(epoch).is_none());
             focus.commit(compositor).unwrap();
             assert_eq!(focus.game_target(epoch), Some(&scene.base));
-            if monitor.route.mode(epoch).is_some() {
+            if monitor.route.source(epoch).is_some() {
                 let request = monitor.route.change(Some(uuid::Uuid::new_v4())).unwrap();
                 assert!(monitor
                     .route

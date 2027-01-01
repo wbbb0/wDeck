@@ -286,16 +286,12 @@ impl Layouts {
             Action::Association(ids),
         );
         let Some(effective) = effective else {
-            model.page.error = "无法读取 Xbox 布局。可重新选择 Xbox 手柄原样或键鼠布局。".into();
+            model.page.error = "无法读取 Xbox 布局。可重新选择内置 Xbox 手柄或键鼠布局。".into();
             model.button("layout.library", "预设库", Action::Open(View::Library));
             return Ok(model);
         };
-        if xbox {
-            model.page.note = if effective.mode == OutputMode::Native {
-                "原样传递至已核验的独立 Xbox 手柄。可编辑游戏覆盖或选择其他预设。".into()
-            } else {
-                "独立 Xbox 手柄与键鼠映射共用前台许可。切回后请松开按键并让摇杆回中。".into()
-            };
+        if effective.mode.private_gamepad() {
+            model.page.note = "仅向已核验的前台游戏输出。切回后请松开按键并让摇杆回中。".into();
         }
         model.add(
             Field::new(
@@ -441,7 +437,7 @@ impl Layouts {
             } else if let Some(base) = layout.base.as_ref() {
                 format!("继承自 {}", names.get(base).map_or(base, |name| name))
             } else if layout.mode == OutputMode::MappedXbox {
-                "内置 · Xbox 原样模板".into()
+                "内置 · Xbox 同键输出".into()
             } else if layout.mode == OutputMode::Gamepad {
                 "内置 · 手柄输出".into()
             } else {
@@ -502,7 +498,7 @@ impl Layouts {
         }
         model.page.push(
             Field::new("layout.mode", "输出方式")
-                .value(mode_name(preset.mode))
+                .value(mode_name(&preset))
                 .readonly(),
         );
         model.button(
@@ -741,16 +737,14 @@ impl Layouts {
     }
 }
 
-pub(super) fn summary(
-    selection: store::Selection,
-    layout: &store::ResolvedLayout,
-) -> LayoutSummary {
-    let selection = match selection {
-        store::Selection::Installation => "游戏专用布局",
-        store::Selection::Default => "默认布局",
-        store::Selection::Fallback => "所选布局不可用，已回退",
+pub(super) fn summary(source: LayoutSource, layout: &store::ResolvedLayout) -> LayoutSummary {
+    let selection = match source {
+        LayoutSource::Installation | LayoutSource::XboxRun(_) => "游戏专用布局",
+        LayoutSource::Default => "默认布局",
+        LayoutSource::Fallback => "所选布局不可用，已回退",
+        LayoutSource::Manual(_) => "侧栏指定",
     };
-    let mut detail = format!("{selection} · {}", mode_name(layout.preset.mode));
+    let mut detail = format!("{selection} · {}", mode_name(&layout.preset));
     for (scope, patch) in [
         ("游戏覆盖", &layout.owner_patch),
         ("本次覆盖", &layout.temporary_patch),
@@ -761,6 +755,7 @@ pub(super) fn summary(
         }
     }
     LayoutSummary {
+        source,
         name: layout.name.clone(),
         detail,
         mode: layout.preset.mode,
@@ -789,10 +784,10 @@ pub(super) fn difference(patched: bool, inherited: impl FnOnce() -> String) -> S
     }
 }
 
-fn mode_name(mode: OutputMode) -> &'static str {
-    match mode {
-        OutputMode::Native => "Xbox 手柄",
-        OutputMode::MappedXbox => "Xbox 与键鼠映射",
+fn mode_name(preset: &Preset) -> &'static str {
+    match preset.mode {
+        OutputMode::MappedXbox if preset.xbox_identity() => "Xbox 同键输出",
+        OutputMode::MappedXbox => "Xbox 自定义映射",
         OutputMode::Gamepad => "手柄输出",
         OutputMode::KeyboardMouse => "键鼠输出",
     }

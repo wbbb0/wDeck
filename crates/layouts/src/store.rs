@@ -301,7 +301,7 @@ impl ModePatches {
         match mode {
             OutputMode::KeyboardMouse => &self.keyboard,
             OutputMode::Gamepad => &self.gamepad,
-            OutputMode::Native | OutputMode::MappedXbox => {
+            OutputMode::MappedXbox => {
                 unreachable!("private Xbox uses its own patch record")
             }
         }
@@ -311,7 +311,7 @@ impl ModePatches {
         match mode {
             OutputMode::KeyboardMouse => self.keyboard = patch,
             OutputMode::Gamepad => self.gamepad = patch,
-            OutputMode::Native | OutputMode::MappedXbox => {
+            OutputMode::MappedXbox => {
                 unreachable!("private Xbox uses its own patch record")
             }
         }
@@ -435,11 +435,14 @@ pub(crate) fn effective_base(
     effective_named(db, &owner, allow).map(|(_, layout)| layout.preset)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Selection {
+/// Only a compiled run patch ties a layout to a particular private controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutSource {
     Installation,
     Default,
     Fallback,
+    XboxRun(Uuid),
+    Manual(crate::BuiltinLayout),
 }
 
 #[derive(Clone, PartialEq)]
@@ -502,7 +505,7 @@ pub(crate) fn configured(
     db: &Connection,
     owner: Option<&str>,
     allow: bool,
-) -> Result<(Selection, ResolvedLayout)> {
+) -> Result<(LayoutSource, ResolvedLayout)> {
     let owner = load_owner(db, owner)?;
     let (selection, mut layout) = effective_named(db, &owner, allow)?;
     layout.owner_patch = owner.patches.for_mode(layout.preset.mode).clone();
@@ -517,21 +520,21 @@ fn effective_named(
     db: &Connection,
     owner: &OwnerRow,
     allow: bool,
-) -> Result<(Selection, ResolvedLayout)> {
+) -> Result<(LayoutSource, ResolvedLayout)> {
     let default = default_id(db)?;
-    let mut default_selection = Selection::Default;
+    let mut default_selection = LayoutSource::Default;
     if let Some(id) = owner.preset.as_deref() {
         let layout = resolve_layout(db, id)?;
         if allow || layout.preset.mode == OutputMode::KeyboardMouse {
-            return Ok((Selection::Installation, layout));
+            return Ok((LayoutSource::Installation, layout));
         }
-        default_selection = Selection::Fallback;
+        default_selection = LayoutSource::Fallback;
     }
     let layout = resolve_layout(db, &default)?;
     if allow || layout.preset.mode == OutputMode::KeyboardMouse {
         return Ok((default_selection, layout));
     }
-    Ok((Selection::Fallback, resolve_layout(db, DESKTOP_ID)?))
+    Ok((LayoutSource::Fallback, resolve_layout(db, DESKTOP_ID)?))
 }
 
 pub fn list(db: &Connection, allow_virtual_gamepad: bool) -> Result<Vec<LayoutInfo>> {

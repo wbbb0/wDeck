@@ -8,7 +8,15 @@ use wdeck_input::{
     Preset, StickConfig, StickMode, TriggerConfig, XboxStick,
 };
 
+use companion::Scope;
+
+mod companion;
+#[cfg(test)]
+mod shortcut_tests;
+mod shortcuts;
 pub(crate) mod xbox;
+pub use shortcuts::system_shortcuts;
+pub(crate) use shortcuts::{factory, put_shortcuts, shortcut_revision, shortcuts};
 
 pub const DESKTOP_ID: &str = "desktop";
 pub(crate) const XBOX_ID: &str = "xbox";
@@ -378,6 +386,7 @@ pub fn install_schema(db: &Connection) -> Result<()> {
         );",
     )?;
     transaction.execute_batch(xbox::SCHEMA)?;
+    shortcuts::install(&transaction)?;
     // Table creation and migration commit together. Removing a preset's
     // explicit speed later must leave it following the global policy.
     if !had_mouse_policy {
@@ -449,12 +458,23 @@ pub enum LayoutSource {
 pub(crate) struct LayoutPreset {
     pub(crate) value: Preset,
     pub(crate) inherits_builtin_fn_source: bool,
+    pub(crate) shortcut_revision: i64,
+    pub(crate) shortcuts: BTreeMap<Button, Binding>,
+    pub(crate) preset_fn_keys: BTreeSet<Button>,
+    pub(crate) owner_fn_keys: BTreeSet<Button>,
+    // Reapply this binding if a derived layout moves the Fn source away.
+    shadowed_fn: Option<(Button, Binding)>,
 }
 
 impl LayoutPreset {
-    pub(crate) fn builtin(value: Preset) -> Self {
+    fn builtin(value: Preset, shortcut_revision: i64) -> Self {
         Self {
+            shortcut_revision,
+            shortcuts: value.fn_bindings.clone(),
             value,
+            preset_fn_keys: BTreeSet::new(),
+            owner_fn_keys: BTreeSet::new(),
+            shadowed_fn: None,
             inherits_builtin_fn_source: true,
         }
     }
@@ -471,8 +491,23 @@ impl LayoutPreset {
         {
             self.value.fn_button = None;
         }
+        if let Some((key, value)) = self.shadowed_fn.take() {
+            self.value.fn_bindings.insert(key, value);
+        }
         self.value = patch.apply(self.value)?;
+        if let Some(key) = self.value.fn_button {
+            self.shadowed_fn = self
+                .value
+                .fn_bindings
+                .remove(&key)
+                .map(|value| (key, value));
+        }
         Ok(self)
+    }
+
+    fn apply_owner(mut self, patch: &LayoutPatch) -> Result<Self> {
+        self.owner_fn_keys.extend(patch.fn_bindings.keys().copied());
+        self.apply(patch)
     }
 }
 
@@ -509,7 +544,7 @@ pub(crate) fn configured(
     let owner = load_owner(db, owner)?;
     let (selection, mut layout) = effective_named(db, &owner, allow)?;
     layout.owner_patch = owner.patches.for_mode(layout.preset.mode).clone();
-    layout.preset = layout.preset.apply(&layout.owner_patch)?;
+    layout.preset = layout.preset.apply_owner(&layout.owner_patch)?;
     if let Some(speed) = layout.speed {
         speed.apply(&mut layout.preset.value);
     }
@@ -732,8 +767,10 @@ pub(crate) fn create(
     let name = normalize_name(name)?;
     let key = name.to_lowercase();
     let preset_id = Uuid::new_v4().to_string();
-    let edited = edited.unwrap_or(&patch);
+    let mut edited = edited.unwrap_or(&patch).clone();
+    resolve(&tx, source)?.0.apply(&edited)?;
     let placeholder = LayoutPatch::default();
+    let actions = Scope::named(&preset_id, source).project(&tx, &mut edited, mode, &placeholder)?;
     let xbox = mode == OutputMode::MappedXbox;
     let result = db.execute(
         "INSERT INTO wdeck_layout_presets(id,name,name_key,base,patch) VALUES(?1,?2,?3,?4,?5)",
@@ -746,13 +783,14 @@ pub(crate) fn create(
             } else {
                 source
             },
-            encode(if xbox { &placeholder } else { edited })?
+            encode(if xbox { &placeholder } else { &edited })?
         ],
     );
     result.map_err(constraint_error)?;
     if xbox {
-        xbox::save_profile(&tx, &preset_id, edited)?;
+        xbox::save_profile(&tx, &preset_id, &edited)?;
     }
+    actions.save(&tx, 1)?;
     if let Some(speed) = speed {
         speed.save(db, &preset_id)?;
     }
@@ -885,6 +923,15 @@ pub(crate) struct OwnerRow {
 
 pub(crate) fn owner_row(db: &Connection, owner: &str) -> Result<OwnerRow> {
     let owner = owner_id(owner)?;
+    let mut row = raw_owner_row(db, &owner)?;
+    if row.revision > 0 {
+        Scope::owner(&owner, OutputMode::KeyboardMouse).load(db, &mut row.patches.keyboard)?;
+        Scope::owner(&owner, OutputMode::Gamepad).load(db, &mut row.patches.gamepad)?;
+    }
+    Ok(row)
+}
+
+fn raw_owner_row(db: &Connection, owner: &str) -> Result<OwnerRow> {
     let row = db
         .query_row(
             "SELECT preset,patches,revision FROM wdeck_layout_owners WHERE owner=?",
@@ -916,17 +963,22 @@ pub(crate) fn put_owner_patch(
         return Err(LayoutError::Changed);
     }
     base.apply(&patch)?;
-    let row = owner_row(db, owner)?;
+    let owner = owner_id(owner)?;
+    let row = raw_owner_row(db, &owner)?;
     if row.revision != expected {
         return Err(LayoutError::Changed);
     }
     let mut patches = row.patches;
+    let mut patch = patch;
+    let actions =
+        Scope::owner(&owner, mode).project(&tx, &mut patch, mode, patches.for_mode(mode))?;
     patches.set(mode, patch);
     db.execute(
         "INSERT INTO wdeck_layout_owners(owner,preset,patches) VALUES(?1,NULL,?2)
         ON CONFLICT(owner) DO UPDATE SET patches=excluded.patches,revision=revision+1",
-        params![owner_id(owner)?, encode(&patches)?],
+        params![owner, encode(&patches)?],
     )?;
+    actions.save(&tx, expected.checked_add(1).ok_or(LayoutError::Changed)?)?;
     tx.commit()?;
     Ok(())
 }
@@ -939,6 +991,12 @@ pub(crate) struct PresetRow {
 }
 
 pub(crate) fn row(db: &Connection, id: &str) -> Result<PresetRow> {
+    let mut row = raw_row(db, id)?;
+    Scope::named(id, &row.base).load(db, &mut row.patch)?;
+    Ok(row)
+}
+
+fn raw_row(db: &Connection, id: &str) -> Result<PresetRow> {
     if matches!(id, DESKTOP_ID | GAMEPAD_ID | XBOX_ID) {
         return Err(LayoutError::ReadOnly);
     }
@@ -984,9 +1042,11 @@ pub(crate) fn put_preset_patch(
     allow: bool,
 ) -> Result<()> {
     let tx = db.unchecked_transaction()?;
-    let row = row(db, id)?;
+    let row = raw_row(db, id)?;
     resolve(db, &row.base)?.0.apply(&patch)?;
     let mode = validate_mode(db, id, allow)?;
+    let mut patch = patch;
+    let actions = Scope::named(id, &row.base).project(&tx, &mut patch, mode, &row.patch)?;
     let mut candidate = &patch;
     let placeholder = LayoutPatch::default();
     if mode == OutputMode::MappedXbox {
@@ -1000,6 +1060,7 @@ pub(crate) fn put_preset_patch(
     if changed != 1 {
         return Err(LayoutError::Changed);
     }
+    actions.save(&tx, expected.checked_add(1).ok_or(LayoutError::Changed)?)?;
     tx.commit()?;
     Ok(())
 }
@@ -1042,10 +1103,10 @@ fn resolve_layout_unscaled(db: &Connection, id: &str) -> Result<ResolvedLayout> 
     let mut visited = BTreeSet::new();
     let mut layers = Vec::new();
     for _ in 0..=MAX_ANCESTORS {
-        let mut preset = match current.as_str() {
-            DESKTOP_ID => LayoutPreset::builtin(Preset::desktop()),
-            GAMEPAD_ID => LayoutPreset::builtin(Preset::gamepad()),
-            XBOX_ID => LayoutPreset::builtin(Preset::mapped_xbox()),
+        let builtin_preset = match current.as_str() {
+            DESKTOP_ID => Preset::desktop(),
+            GAMEPAD_ID => Preset::gamepad(),
+            XBOX_ID => Preset::mapped_xbox(),
             _ => {
                 if !visited.insert(current.clone()) {
                     return Err(LayoutError::Database);
@@ -1056,7 +1117,11 @@ fn resolve_layout_unscaled(db: &Connection, id: &str) -> Result<ResolvedLayout> 
                 continue;
             }
         };
+        let mut preset = shortcuts::builtin(db, builtin_preset)?;
         for (_, patch) in layers.iter().rev() {
+            preset
+                .preset_fn_keys
+                .extend(patch.fn_bindings.keys().copied());
             preset = preset.apply(patch)?;
         }
         let builtin = builtin_name(&current);

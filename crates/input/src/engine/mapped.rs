@@ -129,14 +129,14 @@ impl Engine {
                 .sources
                 .and_then(|sources| self.devices.get_mut(&sources[0]))
             {
-                // Start with no residuals. Only direct raw sticks share the
-                // backend's verified hardware center. Calibrated controls must
-                // still satisfy their own deadzones.
+                // Start with no residuals. Raw sticks share the backend's
+                // verified hardware center even when swapped. Calibrated
+                // controls must still satisfy their own deadzones.
                 device.raw_axes.fill(0);
                 block_device(device, &self.preset);
                 for &side in StickSide::ALL {
                     let index = side.index();
-                    if foreground[index] && self.preset.xbox_stick_identity(side) {
+                    if foreground[index] && self.preset.raw_xbox_stick_target(side).is_some() {
                         device.stick_center[index] = None;
                     }
                 }

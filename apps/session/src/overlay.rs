@@ -94,6 +94,14 @@ pub(super) enum Pending {
     Sidebar(SidebarPress),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Refresh {
+    Hosts,
+    Banner,
+    Hud,
+    Directions,
+}
+
 pub(super) struct Overlays {
     banner: Option<Banner>,
     history: SidebarTimeline,
@@ -102,6 +110,8 @@ pub(super) struct Overlays {
     banner_ticket: u64,
     hud_host: Option<Host>,
     hud: Option<HudView>,
+    direction_host: Option<Host>,
+    directions: Option<(u64, DirectionHint)>,
     editor: Option<EditorBounds>,
     rejected: Option<u64>,
     last_gesture: [u64; 2],
@@ -123,6 +133,8 @@ impl Overlays {
             banner_ticket: 0,
             hud_host: None,
             hud: None,
+            direction_host: None,
+            directions: None,
             editor: None,
             rejected: None,
             last_gesture: [0; 2],
@@ -138,7 +150,7 @@ impl Overlays {
     }
 
     pub(super) fn needed(&self) -> bool {
-        self.banner.is_some() || self.hud.is_some()
+        self.banner.is_some() || self.hud.is_some() || self.directions.is_some()
     }
 
     pub(super) fn live(&self) -> Option<&Notice> {
@@ -320,14 +332,14 @@ impl Core {
             self.overlays.rejected = None;
             self.overlays.banner = Some(Banner::new(t, Instant::now()));
         }
-        if let Err(error) = self.sync_overlay_content(true, false) {
+        if let Err(error) = self.sync_overlay_content(Refresh::Banner) {
             eprintln!("notification display: {error}");
         }
     }
 
     pub(super) fn hide_toast(&mut self) -> Result<()> {
         self.overlays.banner = None;
-        self.sync_overlay_content(false, false)
+        self.sync_overlays()
     }
 
     pub(super) fn stage_sidebar_banner(&mut self) -> Result<()> {
@@ -424,14 +436,30 @@ impl Core {
         }
         let changed = self.overlays.hud != next;
         self.overlays.hud = next;
-        self.sync_overlay_content(false, changed)
+        self.sync_overlay_content(if changed {
+            Refresh::Hud
+        } else {
+            Refresh::Hosts
+        })
+    }
+
+    pub(super) fn set_direction_hint(&mut self, hint: Option<DirectionHint>) -> Result<()> {
+        if self.overlays.directions.is_none() {
+            if hint.is_none() {
+                return Ok(());
+            }
+            // A new press can try a previously unavailable host once.
+            self.overlays.rejected = None;
+        }
+        self.overlays.directions = hint.map(|hint| (self.focus.epoch, hint));
+        self.sync_overlay_content(Refresh::Directions)
     }
 
     pub(super) fn sync_overlays(&mut self) -> Result<()> {
-        self.sync_overlay_content(false, false)
+        self.sync_overlay_content(Refresh::Hosts)
     }
 
-    fn sync_overlay_content(&mut self, toast_changed: bool, hud_changed: bool) -> Result<()> {
+    fn sync_overlay_content(&mut self, refresh: Refresh) -> Result<()> {
         if self.overlays.live().is_some_and(|n| {
             self.theme.quiet
                 || n.visible_until <= Instant::now()
@@ -443,6 +471,19 @@ impl Core {
         // its surface. Do not route an asynchronous sample to an unbound host.
         let switching = self.holding_overlay_source();
         let host = self.overlay_host();
+        // Unlike a banner or HUD, a gesture never transfers to another
+        // foreground, even if the same Shell window survives the handoff.
+        if self.overlays.directions.as_ref().is_some_and(|(epoch, _)| {
+            *epoch != self.focus.epoch
+                || !self.focus.confirmed
+                || !self
+                    .focus
+                    .current
+                    .as_ref()
+                    .is_some_and(|scene| scene.layer.as_ref().is_none_or(focus::Layer::passthrough))
+        }) {
+            self.overlays.directions = None;
+        }
         let sidebar = self
             .focus
             .displayed_scene()
@@ -474,10 +515,25 @@ impl Core {
         }
         self.overlays.toast_host = next_toast;
         self.overlays.hud_host = next_hud;
-        if let Some(new) = next_hud.filter(|_| hud_changed || prior_hud != next_hud) {
+        if let Some(new) = next_hud.filter(|_| refresh == Refresh::Hud || prior_hud != next_hud) {
             self.emit_host(new, Event::Hud(self.overlays.hud.clone().map(Box::new)));
         }
-        if let Some(new) = next_toast.filter(|_| toast_changed || prior_toast != next_toast) {
+        let next = host.filter(|_| self.overlays.directions.is_some());
+        let prior = std::mem::replace(&mut self.overlays.direction_host, next);
+        if let Some(old) = prior.filter(|old| Some(*old) != next) {
+            self.emit_host(old, Event::DirectionHint(None));
+        }
+        if let Some(new) = next.filter(|_| refresh == Refresh::Directions || prior != next) {
+            let hint = self
+                .overlays
+                .directions
+                .as_ref()
+                .map(|(_, hint)| hint.clone());
+            self.emit_host(new, Event::DirectionHint(hint));
+        }
+        if let Some(new) =
+            next_toast.filter(|_| refresh == Refresh::Banner || prior_toast != next_toast)
+        {
             let ticket = self.overlays.banner_ticket.wrapping_add(1).max(1);
             self.overlays.banner_ticket = ticket;
             let banner = self
@@ -521,6 +577,9 @@ impl Core {
         if let Some(host) = self.overlays.hud_host.take() {
             self.emit_host(host, Event::Hud(None));
         }
+        if let Some(host) = self.overlays.direction_host.take() {
+            self.emit_host(host, Event::DirectionHint(None));
+        }
         self.record_banner()
     }
 
@@ -535,6 +594,9 @@ impl Core {
             self.sync_hud_host()?;
         }
         let old = Some(Host { role, epoch });
+        if self.overlays.direction_host == old {
+            self.overlays.direction_host = None;
+        }
         if self.overlays.hud_host == old {
             self.overlays.hud_host = None;
         }
@@ -923,11 +985,47 @@ mod tests {
         };
         wait(&mut core, |c| c.focus.valid(c.focus.epoch, Role::Home))?;
         let home = core.focus.epoch;
+        // A fast sequence may end before the cold host even registers.
+        // Its late Online and map replies must not restore stale progress.
+        core.theme.quiet = true;
+        let hint = DirectionHint {
+            rows: vec![DirectionRow {
+                title: "多任务".into(),
+                steps: vec![DirectionStep::Up, DirectionStep::Right, DirectionStep::Down],
+            }],
+            ..Default::default()
+        };
+        core.set_direction_hint(Some(hint.clone()))?;
+        core.set_direction_hint(None)?;
+        wait(&mut core, |c| {
+            c.window_for(Role::Shell).is_some() && c.focus.unobstructed()
+        })?;
+        assert!(!core.overlays.needed());
+        assert!(core.overlays.direction_host.is_none());
+        core.set_direction_hint(Some(hint.clone()))?;
+        wait(&mut core, |c| c.overlays.direction_host.is_some())?;
+        let host = core.overlays.direction_host;
+        assert!(!core.hud_enabled() && core.overlays.hud.is_none());
+        let compositor = core.focus.compositor;
+        core.set_direction_hint(Some(DirectionHint {
+            entered: 2,
+            ..hint.clone()
+        }))?;
+        assert_eq!(core.overlays.direction_host, host);
+        assert_eq!(core.focus.compositor, compositor);
+        assert!(core.focus.valid(home, Role::Home));
+        core.set_direction_hint(None)?;
+        wait(&mut core, |c| c.focus.unobstructed())?;
+        core.theme.quiet = false;
         core.local_banner("first", "one");
         wait(&mut core, |c| {
             c.focus.passive_shell_visible() && c.overlays.toast_host.is_some()
         })?;
         let shell = core.overlays.toast_host.unwrap();
+        core.set_direction_hint(Some(DirectionHint::default()))?;
+        assert_eq!(core.overlays.direction_host, Some(shell));
+        core.set_direction_hint(None)?;
+        assert_eq!(core.overlays.toast_host, Some(shell));
         assert_eq!(shell.role, Role::Shell);
         assert_eq!(core.focus.epoch, home);
         core.show_volume_indicator(VolumeIndicator {
@@ -993,8 +1091,10 @@ mod tests {
         assert_eq!(core.overlays.live(), Some(&second));
 
         // The F8/Alt+Tab destination stays the switcher, even with a banner.
+        core.set_direction_hint(Some(hint))?;
         core.home_shortcut()?;
         wait(&mut core, |c| c.focus.valid(c.focus.epoch, Role::Switcher))?;
+        assert!(core.overlays.directions.is_none() && core.overlays.direction_host.is_none());
         let switcher = core.overlays.toast_host.unwrap();
         assert_eq!(switcher.role, Role::Switcher);
         core.tap_banner(

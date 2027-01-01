@@ -54,6 +54,25 @@ impl BindingTab {
 }
 
 impl Layouts {
+    pub(super) fn note_direction_conflict(&self, page: &mut Page, preset: &Preset) {
+        let Some(button) = self.system_keys().direction_button() else {
+            return;
+        };
+        if !preset.direction_conflict() {
+            return;
+        }
+        let source = match preset.fn_button {
+            Some(Button::Up | Button::Right | Button::Down | Button::Left) => {
+                "方向键用作 Fn".into()
+            }
+            _ => format!("{} 已占用", self.device_button_name(button)),
+        };
+        if !page.note.is_empty() && !page.note.ends_with('。') {
+            page.note.push_str(" · ");
+        }
+        page.note.push_str(&format!("{source}，方向指令不可用"));
+    }
+
     pub(super) fn editor_page(&self, db: &Connection) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let stale = self.check_draft(db, draft).is_err();
@@ -67,6 +86,7 @@ impl Layouts {
             }
         }
         let mut model = Model::page("layout.editor", draft.title.clone());
+        self.note_direction_conflict(&mut model.page, &preset);
         let review = stale
             && draft.stamp.as_ref().is_some_and(|stamp| {
                 self.draft_stamp(db, &draft.target, draft.lower.mode)
@@ -192,6 +212,7 @@ impl Layouts {
                 );
             }
         }
+        self.note_direction_conflict(&mut model.page, &preset);
         let current_source = preset.fn_button.filter(|&button| {
             !preset.inherits_builtin_fn_source || self.has_editable_button(button)
         });
@@ -380,11 +401,15 @@ impl Layouts {
             return self.shortcut_binding(draft, source.button().ok_or(LayoutError::Changed)?);
         }
         let current = source.binding(self, &preset, draft.fn_layer);
+        let role = source
+            .button()
+            .and_then(|button| views::button_role(self.system_keys(), &preset, button));
+        let selected = role.is_none().then_some(&current);
         let mut model = Model::page("layout.binding", format!("{}的绑定", source.title(self)));
         model.page.note = format!(
             "{} · 当前：{}",
             layer_name(draft.fn_layer),
-            self.describe(&current),
+            role.map_or_else(|| self.describe(&current), str::to_owned),
         );
         let inherited = if let Some(button) = source.button() {
             let part = MapPart::Button(button);
@@ -410,7 +435,7 @@ impl Layouts {
         add_target(
             &mut model,
             source,
-            &current,
+            selected,
             "layout.binding.disable",
             "显式禁用",
             Binding::Disabled,
@@ -457,7 +482,7 @@ impl Layouts {
             }
         }
         if preset.mode == OutputMode::Gamepad && draft.fn_layer {
-            shortcuts::restricted_targets(&mut model, source, Some(&current));
+            shortcuts::restricted_targets(&mut model, source, selected);
             return Ok(model);
         }
         let mapped = draft.lower.mode == OutputMode::MappedXbox;
@@ -519,9 +544,9 @@ impl Layouts {
                 );
             }
         }
-        add_binding_targets(&mut model, source, &current, tab, mapped);
+        add_binding_targets(&mut model, source, selected, tab, mapped);
         if tab == BindingTab::System {
-            shortcuts::application_target(&mut model, source, Some(&current));
+            shortcuts::application_target(&mut model, source, selected);
         }
         Ok(model)
     }
@@ -792,11 +817,12 @@ impl MapPart {
     }
 
     fn map_value(self, layouts: &Layouts, preset: &Preset, fn_layer: bool) -> String {
-        if self.is_fn_source(preset) {
-            "Fn 修饰键".into()
-        } else {
-            self.value(layouts, preset, fn_layer)
+        if let Self::Button(button) = self {
+            if let Some(label) = views::button_role(layouts.system_keys(), preset, button) {
+                return label.into();
+            }
         }
+        self.value(layouts, preset, fn_layer)
     }
 
     fn value(self, layouts: &Layouts, preset: &Preset, fn_layer: bool) -> String {
@@ -819,14 +845,18 @@ impl MapPart {
 fn add_target(
     model: &mut Model,
     source: BindingSource,
-    current: &Binding,
+    current: Option<&Binding>,
     key: impl Into<String>,
     title: impl Into<String>,
     binding: Binding,
     inline: bool,
 ) {
     let mut field = Field::new(key, title)
-        .value(if current == &binding { "selected" } else { "" })
+        .value(if current == Some(&binding) {
+            "selected"
+        } else {
+            ""
+        })
         .action();
     field.inline = inline;
     model.add(field, Action::Binding(source, Some(binding)));
@@ -835,7 +865,7 @@ fn add_target(
 fn add_binding_targets(
     model: &mut Model,
     source: BindingSource,
-    current: &Binding,
+    current: Option<&Binding>,
     tab: BindingTab,
     mapped: bool,
 ) {

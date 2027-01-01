@@ -1353,6 +1353,12 @@ impl Runtime {
             }
             return;
         }
+        if let Action::Receive(Event::DirectionHint(hint)) = event {
+            if self.c.role == Role::Shell && !self.c.active && self.c.w.get_scene_visible() {
+                self.c.hud.directions(&self.c.w, hint);
+            }
+            return;
+        }
         if let Action::Receive(event) = &event {
             if self.c.frame_event(event, self.app.as_mut()) {
                 if matches!(event, Event::CommitFrame(_))
@@ -1883,6 +1889,9 @@ impl Runtime {
                     || active != c.active
                     || switched
                     || sidebar_changed;
+                if c.role == Role::Shell && (changed || !visible) && c.w.get_directions().shown {
+                    c.hud.directions(&c.w, None);
+                }
                 if changed {
                     c.cancel_tune();
                     c.cancel_picker_press();

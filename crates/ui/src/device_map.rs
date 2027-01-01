@@ -213,6 +213,7 @@ impl Context {
             layer: if map.fn_layer { "Fn 层" } else { "基础层" }.into(),
             other_layer: if map.fn_layer { "基础层" } else { "Fn 层" }.into(),
             context: self.w.get_footer_context(),
+            note: page.note.as_str().into(),
             ..Default::default()
         };
         let faces = Face::ALL

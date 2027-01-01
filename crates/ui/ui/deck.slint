@@ -35,8 +35,8 @@ export {MapData, MapKey, MapFace}
 export {LaunchVisual}
 import {TaskGrid,TaskLayout,TaskFrame} from "task-grid.slint";
 export {TaskFrame}
-import {HudPanel, HudOverlay, HudData, HudReading, HudArea, HudRect} from "hud.slint";
-export {HudData, HudReading, HudArea, HudRect}
+import {HudPanel, HudOverlay, HudData, HudReading, HudArea, HudRect, DirectionData, DirectionLine} from "hud.slint";
+export {HudData, HudReading, HudArea, HudRect, DirectionData, DirectionLine}
 export {Palette, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect}
 
 export component Deck inherits Window {
@@ -367,6 +367,9 @@ export component Deck inherits Window {
     in property <HudData> hud;
     in property <HudData> hud-preview;
     pure callback hud-position(HudArea) -> HudRect;
+    in property <DirectionData> directions;
+    in property <bool> direction-mistake;
+    pure callback direction-position(HudArea, HudRect, float, float) -> HudRect;
     private property <bool> toast-visible: root.toast.id!="" && ((root.role=="shell" && !root.active)
         || (root.role=="switcher" && root.active && !root.nested-sidebar));
     in property <bool> volume-visible;
@@ -599,9 +602,12 @@ export component Deck inherits Window {
     private property <bool> reader-shown: sidebar-view && floating-reader && active;
     private property <bool> sidebar-shown: sidebar-view && active && !wide-editor && !floating-reader;
     // Passive, between the task grid and the keyboard on either host.
-    if hud.rows.length > 0 && (role=="shell" || role=="switcher") : HudOverlay {
+    private property <bool> direction-visible: role=="shell" && !active && directions.shown;
+    if direction-visible || (hud.rows.length > 0 && (role=="shell" || role=="switcher")) : HudOverlay {
         width:root.width; height:root.height; data:root.hud;
         position(area)=>{return root.hud-position(area);}
+        directions:root.directions; show-directions:root.direction-visible; mistake:root.direction-mistake;
+        direction-position(area,panel,w,h)=>{return root.direction-position(area,panel,w,h);}
         side:root.sidebar-shown ? root.sidebar-progress : 0;
         reader:root.reader-shown;
         reader-height:root.reader-height;

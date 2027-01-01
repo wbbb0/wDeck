@@ -620,6 +620,28 @@ pub struct Card {
     pub foreground: bool,
     pub attention: bool,
 }
+/// A passive projection of the remaining candidates, with no action identifiers.
+#[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DirectionHint {
+    pub rows: Vec<DirectionRow>,
+    pub entered: u8,
+    pub mistake: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DirectionRow {
+    pub title: String,
+    pub steps: Vec<DirectionStep>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DirectionStep {
+    Up,
+    Right,
+    Down,
+    Left,
+}
+
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Toast {
     #[serde(default, skip_serializing_if = "String::is_empty")]

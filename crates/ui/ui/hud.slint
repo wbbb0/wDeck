@@ -1,6 +1,9 @@
 import { KeyboardMotion } from "keyboard.slint";
 import { TaskGrid, TaskLayout } from "task-grid.slint";
-import { Curves, EntryBounds, Label, Line, Palette } from "theme.slint";
+import { ButtonPrompt, Curves, EntryBounds, Label, Line, Palette } from "theme.slint";
+
+export struct DirectionLine { title: string, steps: [string] }
+export struct DirectionData { shown: bool, rows: [DirectionLine], entered: int, longest: int }
 
 export struct HudReading { label: string, value: string, available: bool }
 export struct HudData {
@@ -89,6 +92,53 @@ export component HudPanel inherits Rectangle {
     }
 }
 
+component DirectionPanel inherits Rectangle {
+    in property <DirectionData> data;
+    in property <bool> mistake;
+    in property <HudRect> bounds;
+    out property <float> panel-width: 138 + 30 * max(3, data.longest);
+    out property <float> panel-height: 42 + 33 * max(1, data.rows.length);
+    private property <length> u: self.width / panel-width;
+    x: bounds.x * Palette.u; y: bounds.y * Palette.u;
+    width: bounds.width * Palette.u; height: bounds.height * Palette.u;
+    background: Palette.paper.with-alpha(0.96);
+    border-radius: 9 * u; border-width: 1px; border-color: Palette.line;
+    Label {
+        x: 14 * root.u; y: 6 * root.u; height: 26 * root.u;
+        width: parent.width - 2 * self.x; text: "方向指令";
+        font-size: 13 * root.u; color: Palette.subtle; font-weight: 650;
+    }
+    if mistake : Label {
+        x: 14 * root.u; y: 6 * root.u; height: 26 * root.u;
+        width: parent.width - 2 * self.x; text: "请重新输入";
+        horizontal-alignment: right; color: Palette.danger; font-size: 13 * root.u;
+    }
+    if data.rows.length == 0 : Label {
+        x: 14 * root.u; y: 33 * root.u; height: 33 * root.u;
+        width: parent.width - 2 * self.x; text: "当前无可用指令";
+        font-size: 15 * root.u;
+    }
+    for row[i] in data.rows : Rectangle {
+        x: 14 * root.u; y: (33 + 33 * i) * root.u;
+        width: parent.width - 2 * self.x; height: 33 * root.u;
+        Label {
+            width: 106 * root.u; x: 0px; height: parent.height;
+            text: row.title; font-size: 15 * root.u; font-weight: 600;
+        }
+        for step[j] in row.steps : Rectangle {
+            x: (112 + 30 * j) * root.u; y: (parent.height - self.height) / 2;
+            width: 28 * root.u; height: self.width; border-radius: self.width / 2;
+            border-color: Palette.accent-edge;
+            border-width: j == root.data.entered ? 1.5 * root.u : 0px;
+            ButtonPrompt {
+                code: step; height: 26 * root.u;
+                ink: j < root.data.entered ? Palette.accent-ink
+                    : j == root.data.entered ? Palette.ink : Palette.low;
+            }
+        }
+    }
+}
+
 // Only edges and discrete surfaces start a new transition. Live geometry
 // (including a reversing sidebar) stays on its owner's clock.
 struct HudIntent {
@@ -97,6 +147,10 @@ struct HudIntent {
 
 export component HudOverlay inherits Rectangle {
     in property <HudData> data;
+    in property <DirectionData> directions;
+    in property <bool> show-directions;
+    in property <bool> mistake;
+    pure callback direction-position(HudArea, HudRect, float, float) -> HudRect;
     in property <float> side;
     in property <length> footer;
     in property <bool> controls;
@@ -156,7 +210,8 @@ export component HudOverlay inherits Rectangle {
         return close-bit(i) + 2*close-bit(i+1) + 4*close-bit(i+2);
     }
     private property <int> close-mask:controls ? close-row(0) + 8*close-row(3) + 64*close-row(6) : 0;
-    private property <HudRect> bounds:position({
+    private property <HudRect> bounds:position(area);
+    private property <HudArea> area:{
         width:w, height:h, panel-width:data.width, panel-height:data.height,
         right:goal.right, bottom:goal.bottom, origin:origin,
         // Landing takes over the retiring banner's motion. A manual dock
@@ -179,10 +234,14 @@ export component HudOverlay inherits Rectangle {
                 : goal.notice || landing.visible ? (Palette.notice-height + Palette.notice-margin)/Palette.u : 0},
         feedback:{x:w - notice-width, y:h - 119, width:notice-width, height:goal.feedback ? 56 : 0},
         volume:goal.volume ? indicator : {x:0,y:0,width:0,height:0},
-    });
-    HudPanel {
+    };
+    if data.rows.length > 0 : HudPanel {
         data:root.data;
         x:root.bounds.x*Palette.u; y:root.bounds.y*Palette.u;
         width:root.bounds.width*Palette.u; height:root.bounds.height*Palette.u;
+    }
+    if show-directions : DirectionPanel {
+        data:root.directions; mistake:root.mistake;
+        bounds:root.direction-position(root.area, root.bounds, self.panel-width, self.panel-height);
     }
 }

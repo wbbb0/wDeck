@@ -43,6 +43,68 @@ def difference(a, b):
     return ImageChops.difference(a, b).getbbox()
 
 
+def directions(link, blank, output=None):
+    rows = [dict(title=title, steps=steps.split()) for title, steps in (
+        ("多任务", "Up Right Down"), ("上一个应用", "Up Right Left"),
+        ("主屏键盘", "Up Left Up"), ("切换静音", "Down Left Down"),
+        ("免打扰", "Down Left Up"), ("返回主页", "Left Up Left"),
+    )]
+    unit = min(blank.width / 960, blank.height / 536)
+
+    def hint(entries=rows, entered=0, mistake=False):
+        send(link, {"DirectionHint": dict(rows=entries, entered=entered, mistake=mistake)})
+
+    def capture(serial, name):
+        image = shot(link, serial)
+        if output:
+            image.save(output / f"{theme}-{name}.png")
+        return image
+
+    for theme in ("dark", "light"):
+        send(link, {"Theme": dict(light=theme == "light", quiet=True, reduced=True)})
+        hint()
+        full = capture(601, "full")
+        panel = difference(blank, full)
+        assert panel and max(panel[:2]) < 12 * unit and panel[3] > 220 * unit, panel
+        xd("mousemove", round(130 * unit), round(60 * unit), "click", 1)
+        hint(rows[:3], 1)
+        subset = capture(602, "prefix")
+        hint(rows[2:3], 2)
+        last = capture(603, "one")
+        assert panel[3] > difference(blank, subset)[3] > difference(blank, last)[3]
+        assert difference(full.crop((0, 0, panel[2], round(72 * unit))),
+                          subset.crop((0, 0, panel[2], round(72 * unit))))
+        hint(mistake=True)
+        warning = capture(604, "mistake")
+        changed = difference(full, warning)
+        assert changed and changed[3] < 40 * unit, changed
+        time.sleep(.9)
+        assert not difference(full, shot(link, 605))
+        hint([])
+        empty = capture(606, "empty")
+        assert difference(empty, last) and difference(empty, blank)
+        send(link, {"DirectionHint": None})
+        assert not difference(blank, shot(link, 607))
+        send(link, {"Theme": dict(light=theme == "light", reduced=True)})
+        send(link, hud("vertical"))
+        send(link, {"Toast": dict(id="0", generation=7, title="下载完成", body="已保存到下载目录",
+                                  ticket=71, remaining_ms=5000, enter=False)})
+        busy = shot(link, 608)
+        hint()
+        combined = capture(609, "hud")
+        shifted = difference(busy, combined)
+        assert shifted and shifted != panel, shifted
+        assert not difference(blank.crop(shifted), busy.crop(shifted)), "overlapping panels"
+        send(link, {"DirectionHint": None})
+        assert not difference(busy, shot(link, 610))
+        send(link, {"Toast": None})
+        send(link, {"Hud": None})
+        hint(mistake=True)
+        send(link, {"DirectionHint": None})
+        assert not difference(blank, shot(link, 611))
+    send(link, {"Theme": {}})
+
+
 def shell(binary, tmp):
     display = runpy.run_path(str(TOOLS / "fixtures/x11_window.py"))["Display"]()
     try:
@@ -51,6 +113,8 @@ def shell(binary, tmp):
             send(link, {"Activation": dict(generation=2, active=False, visible=True, task="home")})
             xd("windowfocus", "--sync", target)
             blank = shot(link, 1)
+            directions(link, blank)
+            assert display.focused(target), "direction hints stole focus"
             unit = min(blank.width / 960, blank.height / 536)
             send(link, hud())
             first = shot(link, 2)

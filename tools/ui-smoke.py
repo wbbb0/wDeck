@@ -5086,7 +5086,7 @@ def exercise_device_map(app, out, tmp, role):
         page = quick_page(40, 60, 40, 0, "layout.editor", "")["Page"]
         row = dict(page["fields"][2], icon="", value="", control="Action")
         page.update(style="List", title="VN 阅读", fields=[
-            dict(row, key="layout.options"), dict(row, key="layout.layer"),
+            dict(row, key="layout.options", label="布局选项"), dict(row, key="layout.layer"),
             dict(row, key="layout.save", label="保存", footer=dict(nav="y", emphasis="Primary")),
         ])
         items = []
@@ -5178,6 +5178,11 @@ def exercise_device_map(app, out, tmp, role):
         expect("button.BackLeft")
         pointer("figure", 589, 433)
         expect("button.BackRight")
+        page["revision"] += 1
+        send(link, {"Page": dict(page, note="RC 已占用，方向指令不可用")})
+        snap("ds-direction-conflict")
+        nav("a")
+        expect("button.BackRight")
         pointer("figure", 84, 296)
         expect("button.LeftTrigger")
         pointer("faces", 68, 106)  # LB cycles back to front, with last selection
@@ -5229,6 +5234,9 @@ def exercise_device_map(app, out, tmp, role):
         nav("lb")
         face = "rear"
         snap("odin-rear")
+        page["revision"] += 1
+        send(link, {"Page": dict(page, note="方向键用作 Fn，方向指令不可用")})
+        snap("odin-direction-conflict")
         pointer("figure", 508, 379)
         expect("button.BackLeft")
         pointer("figure", 154, 379)

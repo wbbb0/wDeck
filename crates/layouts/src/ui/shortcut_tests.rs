@@ -54,6 +54,66 @@ impl Editor {
 }
 
 #[test]
+fn direction_key_follows_the_device_and_preserves_explicit_bindings() {
+    for (device, key) in [(DeviceKind::PocketDs, "RC"), (DeviceKind::Odin3, "右背键")] {
+        let mut e = Editor::new();
+        e.ui.device = device;
+        e.enter(&["layout.effective"]);
+        assert_eq!(
+            e.page.field("layout.effective.BackRight").unwrap().value,
+            "方向指令"
+        );
+        e.enter(&["layout.back", "layout.temporary_edit"]);
+        assert_eq!(
+            e.page.field("layout.button.BackRight").unwrap().value,
+            "方向指令"
+        );
+        e.enter(&["layout.button.BackRight"]);
+        assert!(e.page.note.contains("当前：方向指令"));
+        assert!(e
+            .page
+            .field("layout.binding.disable")
+            .unwrap()
+            .value
+            .is_empty());
+        e.enter(&["layout.binding.disable"]);
+        assert_eq!(
+            e.page.field("layout.button.BackRight").unwrap().value,
+            "禁用"
+        );
+        assert!(e.page.note.contains(key) && e.page.note.contains("方向指令不可用"));
+        e.enter(&["layout.save", "layout.effective"]);
+        assert!(e.page.note.contains("方向指令不可用"));
+        assert_eq!(
+            e.ui.preset(&e.db, None).unwrap().binding(Button::BackRight),
+            Binding::Disabled
+        );
+        e.enter(&[
+            "layout.back",
+            "layout.temporary_clear",
+            "layout.shortcuts",
+            "layout.shortcut.Up",
+            "layout.shortcut.move",
+            "layout.button.BackRight",
+        ]);
+        assert!(e.page.note.contains("方向指令不可用"));
+        e.enter(&["layout.back"]);
+        assert_eq!(e.shortcuts()[&Button::Up], KEYBOARD);
+    }
+    let mut e = Editor::new();
+    let mut preset = Preset::desktop();
+    preset.fn_button = Some(Button::Left);
+    e.ui.note_direction_conflict(&mut e.page, &preset);
+    assert!(e.page.note.contains("方向键用作 Fn"));
+    for device in [DeviceKind::Ally, DeviceKind::Generic] {
+        e.ui.device = device;
+        e.page.note.clear();
+        e.ui.note_direction_conflict(&mut e.page, &preset);
+        assert!(e.page.note.is_empty());
+    }
+}
+
+#[test]
 fn moving_conflicts_and_restore_are_one_cancelable_edit_across_builtins() {
     let mut e = Editor::new();
     let initial = e.shortcuts();

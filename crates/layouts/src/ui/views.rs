@@ -376,6 +376,7 @@ impl Layouts {
         let summary = summary(selection, &layout);
         let mut model = Model::page("layout.effective", summary.name);
         model.page.note = summary.detail;
+        self.note_direction_conflict(&mut model.page, &layout.preset);
         for button in self.editable_buttons() {
             let origin = if layout.preset.fn_button == Some(button) {
                 let origin = source(&layout, |patch| patch.fn_button.is_some());
@@ -544,6 +545,7 @@ impl Layouts {
         if let Some((_, base, patch)) = &comparison {
             model.page.note = format!("继承 {base} · {} 项覆盖", patch.len());
         }
+        self.note_direction_conflict(&mut model.page, &preset);
         model.page.push(
             Field::new("layout.mode", "输出方式")
                 .value(mode_name(&preset))
@@ -590,6 +592,7 @@ impl Layouts {
             .value(button_value(self, self.system_keys(), &preset, button))
             .readonly();
             let show_default = defaults.contains(&button)
+                || self.system_keys().direction_button() == Some(button)
                 || self.system_keys().default_action(button, None).is_some()
                 || matches!(
                     preset.bindings.get(&button),
@@ -865,14 +868,28 @@ fn with_fn(base: impl Into<String>, layer: Option<impl std::fmt::Display>) -> St
     }
 }
 
+pub(super) fn button_role(
+    keys: wdeck_input::SystemKeys,
+    preset: &Preset,
+    button: Button,
+) -> Option<&'static str> {
+    if preset.fn_button == Some(button) {
+        Some("Fn 修饰键")
+    } else if keys.direction_button() == Some(button) && !preset.direction_conflict() {
+        Some("方向指令")
+    } else {
+        None
+    }
+}
+
 fn button_value(
     layouts: &Layouts,
     keys: wdeck_input::SystemKeys,
     preset: &Preset,
     button: Button,
 ) -> String {
-    if preset.fn_button == Some(button) {
-        "Fn 修饰键".into()
+    if let Some(label) = button_role(keys, preset, button) {
+        label.into()
     } else {
         with_fn(
             keys.default_action(button, Some((preset, false)))

@@ -1,9 +1,15 @@
 //! One passive presentation for the editor and the current overlay owner.
 //! Session supplies already validated readings. Nothing here samples a target,
 //! opens a window, injects input, or advances a frame or focus generation.
-use crate::{model, sync_rows, Deck, HudArea, HudData, HudReading, HudRect};
-use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
-use wdeck_protocol::{HudDock, HudEditor, HudItem, HudLayout, HudSample, HudView, KeyboardEdge};
+use crate::{
+    model, sync_rows, Deck, DirectionData, DirectionLine, HudArea, HudData, HudReading, HudRect,
+};
+use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode};
+use std::time::Duration;
+use wdeck_protocol::{
+    DirectionHint, DirectionStep, HudDock, HudEditor, HudItem, HudLayout, HudSample, HudView,
+    KeyboardEdge,
+};
 
 #[cfg(test)]
 mod tests;
@@ -188,9 +194,29 @@ pub(crate) fn preview(editor: &HudEditor) -> HudData {
 pub(super) struct State {
     last: Option<Box<HudView>>,
     editor: Option<Box<HudEditor>>,
+    mistake: Timer,
 }
 
 impl State {
+    pub(super) fn directions(&self, w: &Deck, hint: Option<DirectionHint>) {
+        self.mistake.stop();
+        let mistake = hint.as_ref().is_some_and(|hint| hint.mistake);
+        w.set_direction_mistake(mistake);
+        if mistake {
+            let weak = w.as_weak();
+            self.mistake.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(850),
+                move || {
+                    if let Some(w) = weak.upgrade() {
+                        w.set_direction_mistake(false);
+                    }
+                },
+            );
+        }
+        w.set_directions(hint.map(direction_data).unwrap_or_default());
+    }
+
     pub(super) fn editor(&mut self, w: &Deck, editor: Option<&HudEditor>) {
         if self.editor.as_deref() != editor {
             w.set_hud_preview(editor.map(preview).unwrap_or_default());
@@ -248,6 +274,51 @@ impl State {
         }
         self.last = next;
     }
+}
+
+fn direction_data(hint: DirectionHint) -> DirectionData {
+    let mut longest = 0;
+    let rows = hint
+        .rows
+        .into_iter()
+        .map(|row| {
+            longest = longest.max(row.steps.len());
+            DirectionLine {
+                title: row.title.into(),
+                steps: model(
+                    row.steps
+                        .into_iter()
+                        .map(|step| match step {
+                            DirectionStep::Up => "↑".into(),
+                            DirectionStep::Right => "→".into(),
+                            DirectionStep::Down => "↓".into(),
+                            DirectionStep::Left => "←".into(),
+                        })
+                        .collect(),
+                ),
+            }
+        })
+        .collect();
+    DirectionData {
+        shown: true,
+        rows: model(rows),
+        entered: i32::from(hint.entered),
+        longest: longest as i32,
+    }
+}
+
+// Use the HUD's painted position throughout its motion. Showing or filtering
+// directions never moves the HUD or changes the banner's input rectangle.
+pub(super) fn place_directions(area: HudArea, hud: HudRect, width: f32, height: f32) -> HudRect {
+    let obstacles = [hud, area.notice, area.volume, area.feedback];
+    let panel = HudArea {
+        width: area.width,
+        height: area.height,
+        panel_width: width,
+        panel_height: height,
+        ..Default::default()
+    };
+    solve(&panel, &obstacles, &[], None)
 }
 
 fn intersects(a: &HudRect, b: &HudRect) -> bool {

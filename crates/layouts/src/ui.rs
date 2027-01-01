@@ -15,10 +15,14 @@ use wdeck_protocol::{DeviceKind, Field, Page, Style};
 mod editor;
 mod groups;
 mod sensitivity;
+#[cfg(test)]
+mod shortcut_tests;
+mod shortcuts;
 mod views;
 
 use editor::BindingTab;
 use groups::{BindingSource, ButtonScheme, GroupSource, StickOutput};
+use shortcuts::{Applications, Picker};
 
 #[derive(Clone, Debug, Default)]
 pub struct LayoutEffect {
@@ -30,6 +34,8 @@ pub struct LayoutEffect {
     pub back: bool,
     /// Recompute the effective preset for the caller's confirmed foreground installation.
     pub changed: bool,
+    /// Global Fn bindings also affect the currently active built-in UI.
+    pub shortcuts_changed: bool,
     /// A speed-only edit never changes a game card or association.
     pub speed_changed: bool,
     pub launch: Option<String>,
@@ -63,6 +69,9 @@ enum View {
     Delete(String),
     Editor,
     EditorOptions,
+    ShortcutKey(Option<Button>),
+    Conflict(Button, Button),
+    Applications(Picker),
     Reset(MapPart),
     Binding(BindingSource, BindingTab),
     Group(Button, BindingTab),
@@ -78,6 +87,7 @@ enum View {
 
 #[derive(Clone, Eq, PartialEq)]
 enum EditTarget {
+    Shortcuts,
     New(String),
     Named(String),
     Owner(String),
@@ -90,13 +100,14 @@ struct Draft {
     title: String,
     lower: store::LayoutPreset,
     patch: LayoutPatch,
+    original: LayoutPatch,
     revision: i64,
     fn_layer: bool,
-    xbox_stamp: Option<XboxDraftStamp>,
+    stamp: Option<DraftStamp>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
-struct XboxDraftStamp {
+struct DraftStamp {
     lineage: Vec<(String, i64)>,
     owner_revision: Option<i64>,
     run: Option<Uuid>,
@@ -117,7 +128,15 @@ enum MapPart {
 impl MapPart {
     fn overridden(self, draft: &Draft, effective: &Preset) -> bool {
         match self {
-            Self::Button(button) if draft.fn_layer => effective.fn_bindings.contains_key(&button),
+            Self::Button(button) if draft.fn_layer => {
+                // Existing layout-only Fn overrides can still be reset to the
+                // base layer. An inherited system shortcut is already default.
+                if draft.lower.shortcuts.contains_key(&button) {
+                    draft.patch.overrides_fn(button)
+                } else {
+                    effective.fn_bindings.contains_key(&button)
+                }
+            }
             Self::Button(button) => draft.patch.bindings.contains_key(&button),
             Self::Stick(right) if draft.fn_layer => views::has_fn_stick(effective, right),
             Self::Stick(right) => draft.patch.changes_stick(right, false),
@@ -126,6 +145,9 @@ impl MapPart {
 
     fn reset(self, patch: &mut LayoutPatch, lower: &Preset, fn_layer: bool) {
         match self {
+            Self::Button(button) if fn_layer && patch.overrides_fn(button) => {
+                patch.follow_fn(button);
+            }
             Self::Button(button) => set_binding(patch, lower, fn_layer, button, None),
             Self::Stick(right) if fn_layer => {
                 *fn_stick_patch(patch, right) = fn_stick(lower, right).map(|_| None);
@@ -172,6 +194,13 @@ enum Action {
     Save,
     ClearTemporary,
     ChangeLayer,
+    Follow(Button),
+    SelectKey(Option<Button>, Button),
+    Move(Button, Button, bool),
+    ResetShortcuts,
+    Review,
+    PickApplication(BindingSource),
+    Application(String),
     FnSource(Vec<Option<Option<Button>>>),
     ConfirmReset(MapPart),
     Binding(BindingSource, Option<Binding>),
@@ -293,6 +322,7 @@ struct TextEditor {
 }
 
 pub struct Layouts {
+    applications: std::sync::Arc<Applications>,
     text_editor: Option<TextEditor>,
     suspended: BTreeMap<Option<String>, Suspended>,
     allow_virtual_gamepad: bool,
@@ -325,6 +355,7 @@ impl Default for Layouts {
 impl Layouts {
     pub fn new(allow_virtual_gamepad: bool) -> Self {
         Self {
+            applications: Default::default(),
             text_editor: None,
             suspended: BTreeMap::new(),
             allow_virtual_gamepad,
@@ -475,6 +506,21 @@ impl Layouts {
 
     pub fn clear_temporary(&mut self, owner: Option<&str>) -> Result<bool> {
         let owner = owner.map(store::owner_id).transpose()?;
+        // A desktop run may have no Xbox token. Expire its authorization
+        // even if it exited before any temporary changes had been saved.
+        let target = EditTarget::Temporary(owner.clone());
+        if let Some(draft) = self.draft.as_mut().filter(|d| d.target == target) {
+            draft.stamp = None;
+            self.active = None;
+            self.text_editor = None;
+            self.view = View::Editor;
+        }
+        if let Some(saved) = self.suspended.get_mut(&owner) {
+            if let Some(draft) = saved.draft.as_mut().filter(|d| d.target == target) {
+                draft.stamp = None;
+                saved.view = View::Editor;
+            }
+        }
         Ok(self.temporary.remove(&owner).is_some())
     }
 
@@ -496,6 +542,10 @@ impl Layouts {
             let view = match std::mem::replace(&mut self.view, View::Closed) {
                 View::Test(_) | View::Calibration(..) => View::Devices,
                 View::Delete(id) => View::Preset(id),
+                View::Applications(mut picker) => {
+                    picker.frozen = None;
+                    View::Applications(picker)
+                }
                 view => view,
             };
             self.suspended.insert(
@@ -523,6 +573,14 @@ impl Layouts {
             self.draft = saved.draft;
         } else {
             self.view = View::Main;
+        }
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| self.check_draft(db, draft).is_err())
+        {
+            // Never restore stale action or confirmation permits.
+            self.view = View::Editor;
         }
         effect.page = match self.publish(db, false) {
             Ok(out) => out.page,
@@ -613,6 +671,7 @@ impl Layouts {
 
     pub fn close(&mut self) -> LayoutEffect {
         self.text_editor = None;
+        self.applications = Default::default();
         self.suspended.clear();
         self.end_view()
     }
@@ -692,7 +751,7 @@ impl Layouts {
                 let title = store::normalize_name(value)?;
                 let (lower, patch) = if self.base == store::VN_EXAMPLE_ID {
                     (
-                        store::LayoutPreset::builtin(Preset::desktop()),
+                        store::resolve(db, store::DESKTOP_ID)?.0,
                         store::vn_example(),
                     )
                 } else {
@@ -705,15 +764,16 @@ impl Layouts {
                     return Err(LayoutError::DuplicateName);
                 }
                 let target = EditTarget::New(self.base.clone());
-                let xbox_stamp = self.xbox_draft_stamp(db, &target, lower.mode)?;
+                let stamp = self.draft_stamp(db, &target, lower.mode)?;
                 self.draft = Some(Draft {
                     target,
                     title,
                     lower,
+                    original: patch.clone(),
                     patch,
                     revision: 0,
                     fn_layer: false,
-                    xbox_stamp,
+                    stamp: Some(stamp),
                 });
                 self.view = View::Editor;
             }
@@ -747,6 +807,10 @@ impl Layouts {
             }
             Action::Edit(target) => self.begin_edit(db, target)?,
             Action::Save => {
+                effect.shortcuts_changed = self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.target == EditTarget::Shortcuts);
                 self.save_draft(db)?;
                 effect.changed = true;
             }
@@ -763,6 +827,24 @@ impl Layouts {
                     self.temporary.remove(&self.owner).is_some()
                 };
             }
+            Action::Follow(button) => {
+                self.change_patch(|patch, _, _, _| {
+                    patch.follow_fn(button);
+                })?;
+                self.view = if let View::Binding(source, _) = self.view {
+                    source.back()
+                } else {
+                    View::Editor
+                };
+            }
+            Action::SelectKey(from, to) => self.select_key(from, to)?,
+            Action::Move(from, to, swap) => self.move_shortcut(from, to, swap)?,
+            Action::Review => self.review_draft(db)?,
+            Action::ResetShortcuts => {
+                self.change_patch(|patch, _, _, _| patch.fn_bindings.clear())?
+            }
+            Action::PickApplication(source) => self.pick_application(source)?,
+            Action::Application(id) => self.apply_application(id)?,
             Action::ChangeLayer => {
                 let draft = self.draft.as_mut().ok_or(LayoutError::Changed)?;
                 draft.fn_layer = !draft.fn_layer;
@@ -915,6 +997,12 @@ impl Layouts {
             }),
             View::EditorOptions | View::Reset(_) | View::Stick(_) => View::Editor,
             View::Binding(source, _) => source.back(),
+            View::ShortcutKey(Some(button)) => {
+                View::Binding(BindingSource::Button(*button), BindingTab::System)
+            }
+            View::ShortcutKey(None) => View::Editor,
+            View::Conflict(from, _) => View::ShortcutKey(Some(*from)),
+            View::Applications(picker) => View::Binding(picker.source, BindingTab::System),
             View::Group(button, tab) => View::Binding(BindingSource::Button(*button), *tab),
             View::Custom(group, _) | View::ConfirmCustom(group) => group.back(),
             View::ConfirmXboxArrows(right) => View::Stick(*right),
@@ -938,7 +1026,10 @@ impl Layouts {
         }
         if matches!(self.view, View::Devices)
             || (self.device == DeviceKind::Generic
-                && matches!(self.view, View::Editor | View::EditorOptions))
+                && matches!(
+                    self.view,
+                    View::Editor | View::EditorOptions | View::ShortcutKey(_)
+                ))
         {
             return self.publish(db, false);
         }
@@ -1004,6 +1095,13 @@ impl Layouts {
 
     fn begin_edit(&mut self, db: &Connection, target: EditTarget) -> Result<()> {
         let (title, lower, patch, revision) = match &target {
+            EditTarget::Shortcuts => {
+                if self.owner.is_some() || self.launching {
+                    return Err(LayoutError::Changed);
+                }
+                let (patch, revision) = store::shortcuts(db)?;
+                ("系统快捷键".into(), store::factory(), patch, revision)
+            }
             EditTarget::New(_) => return Err(LayoutError::Changed),
             EditTarget::Named(id) => {
                 let row = store::row(db, id)?;
@@ -1048,60 +1146,59 @@ impl Layouts {
         if lower.mode == OutputMode::Gamepad && !self.allow_virtual_gamepad {
             return Err(LayoutError::GamepadUnavailable);
         }
-        let xbox_stamp = self.xbox_draft_stamp(db, &target, lower.mode)?;
+        let stamp = self.draft_stamp(db, &target, lower.mode)?;
         self.draft = Some(Draft {
+            fn_layer: target == EditTarget::Shortcuts,
             target,
             title,
             lower,
+            original: patch.clone(),
             patch,
             revision,
-            fn_layer: false,
-            xbox_stamp,
+            stamp: Some(stamp),
         });
         self.view = View::Editor;
         Ok(())
     }
 
-    fn xbox_draft_stamp(
+    fn draft_stamp(
         &self,
         db: &Connection,
         edit: &EditTarget,
         mode: OutputMode,
-    ) -> Result<Option<XboxDraftStamp>> {
-        if mode != OutputMode::MappedXbox {
-            return Ok(None);
-        }
-        let (base, owner_revision, run) = match edit {
-            EditTarget::New(base) => (base.clone(), None, None),
-            EditTarget::Named(id) => (id.clone(), None, None),
+    ) -> Result<DraftStamp> {
+        let mut owner_revision = None;
+        let mut run = None;
+        let base = match edit {
+            EditTarget::Shortcuts => store::DESKTOP_ID.into(),
+            EditTarget::New(base) | EditTarget::Named(base) => base.clone(),
             EditTarget::Owner(owner) | EditTarget::Temporary(Some(owner)) => {
-                if !self.selected_xbox(db, owner)? {
+                let xbox = self.selected_xbox(db, owner)?;
+                if xbox != (mode == OutputMode::MappedXbox) {
                     return Err(LayoutError::Changed);
                 }
-                let run = if matches!(edit, EditTarget::Temporary(_)) {
-                    Some(
-                        self.xbox_run(owner)
-                            .ok_or(LayoutError::GamepadUnavailable)?,
-                    )
-                } else {
-                    None
-                };
-                let base = store::xbox::assigned(db, owner)?;
-                let base = if base == store::xbox::GAME_XBOX_ID {
-                    store::XBOX_ID.into()
-                } else {
-                    base
-                };
-                (base, Some(store::owner_row(db, owner)?.revision), run)
+                owner_revision = Some(store::owner_row(db, owner)?.revision);
+                if matches!(edit, EditTarget::Temporary(_)) {
+                    run = self.xbox_run(owner);
+                    if xbox && run.is_none() {
+                        return Err(LayoutError::Changed);
+                    }
+                }
+                match store::assigned_id(db, Some(owner))? {
+                    Some(id) if id == store::xbox::GAME_XBOX_ID => store::XBOX_ID.into(),
+                    Some(id) => id,
+                    None => store::assigned_id(db, None)?.ok_or(LayoutError::Changed)?,
+                }
             }
-            EditTarget::Temporary(None) => return Err(LayoutError::GamepadUnavailable),
+            EditTarget::Temporary(None) => {
+                store::assigned_id(db, None)?.ok_or(LayoutError::Changed)?
+            }
         };
-        let lineage = store::lineage(db, &base)?;
-        Ok(Some(XboxDraftStamp {
-            lineage,
+        Ok(DraftStamp {
+            lineage: store::lineage(db, &base)?,
             owner_revision,
             run,
-        }))
+        })
     }
 
     fn change_patch(
@@ -1109,6 +1206,9 @@ impl Layouts {
         change: impl FnOnce(&mut LayoutPatch, &Preset, &Preset, bool),
     ) -> Result<()> {
         let draft = self.draft.as_mut().ok_or(LayoutError::Changed)?;
+        if draft.stamp.is_none() {
+            return Err(LayoutError::Changed);
+        }
         let mut candidate = draft.patch.clone();
         change(
             &mut candidate,
@@ -1116,6 +1216,12 @@ impl Layouts {
             &draft.lower,
             draft.fn_layer,
         );
+        candidate.normalize_legacy_down();
+        if draft.target == EditTarget::Shortcuts {
+            candidate
+                .fn_bindings
+                .retain(|key, binding| binding.as_ref() != draft.lower.fn_bindings.get(key));
+        }
         draft.lower.clone().apply(&candidate)?;
         draft.patch = candidate;
         Ok(())
@@ -1131,35 +1237,19 @@ impl Layouts {
     }
 
     fn check_draft(&self, db: &Connection, draft: &Draft) -> Result<()> {
-        if draft.xbox_stamp != self.xbox_draft_stamp(db, &draft.target, draft.lower.mode)? {
+        let revision = store::shortcut_revision(db)?;
+        if draft.target == EditTarget::Shortcuts {
+            return (revision == draft.revision)
+                .then_some(())
+                .ok_or(LayoutError::Changed);
+        }
+        if draft.lower.shortcut_revision != revision
+            || draft.stamp.as_ref()
+                != Some(&self.draft_stamp(db, &draft.target, draft.lower.mode)?)
+        {
             return Err(LayoutError::Changed);
         }
-        if draft.xbox_stamp.is_some() {
-            return Ok(());
-        }
-        let (revision, lower) = match &draft.target {
-            EditTarget::New(source) if source == store::VN_EXAMPLE_ID => {
-                (0, store::LayoutPreset::builtin(Preset::desktop()))
-            }
-            EditTarget::New(source) => (0, store::resolve(db, source)?.0),
-            EditTarget::Named(id) => {
-                let row = store::row(db, id)?;
-                (row.revision, store::resolve(db, &row.base)?.0)
-            }
-            EditTarget::Owner(owner) => (
-                store::owner_row(db, owner)?.revision,
-                store::effective_base(db, Some(owner), self.allow_virtual_gamepad)?,
-            ),
-            EditTarget::Temporary(owner) => (
-                0,
-                store::configured(db, owner.as_deref(), self.allow_virtual_gamepad)?
-                    .1
-                    .preset,
-            ),
-        };
-        if revision != draft.revision {
-            return Err(LayoutError::Changed);
-        }
+        let lower = self.reload_lower(db, draft)?;
         if lower != draft.lower {
             // Speed is resolved separately on publication and output. An edit
             // to it in Settings does not invalidate an otherwise intact draft.
@@ -1175,10 +1265,54 @@ impl Layouts {
         Ok(())
     }
 
+    fn reload_lower(&self, db: &Connection, draft: &Draft) -> Result<store::LayoutPreset> {
+        let xbox = draft.lower.mode == OutputMode::MappedXbox;
+        let lower = match &draft.target {
+            EditTarget::Shortcuts => return Err(LayoutError::Changed),
+            EditTarget::New(source) if source == store::VN_EXAMPLE_ID => {
+                store::resolve(db, store::DESKTOP_ID)?.0
+            }
+            EditTarget::New(source) => store::resolve(db, source)?.0,
+            EditTarget::Named(id) => store::resolve(db, &store::row(db, id)?.base)?.0,
+            EditTarget::Owner(owner) if xbox => store::xbox::editor_base(db, owner)?.0,
+            EditTarget::Owner(owner) => {
+                store::effective_base(db, Some(owner), self.allow_virtual_gamepad)?
+            }
+            EditTarget::Temporary(Some(owner)) if xbox => {
+                store::xbox::configured(db, owner)?.preset
+            }
+            EditTarget::Temporary(owner) => {
+                store::configured(db, owner.as_deref(), self.allow_virtual_gamepad)?
+                    .1
+                    .preset
+            }
+        };
+        Ok(lower)
+    }
+
+    // Reload only the inherited mapping. Never replace a changed preset,
+    // owner override or run with edits originating from an older draft.
+    fn review_draft(&mut self, db: &Connection) -> Result<()> {
+        let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
+        if draft.stamp.as_ref() != Some(&self.draft_stamp(db, &draft.target, draft.lower.mode)?) {
+            return Err(LayoutError::Changed);
+        }
+        let lower = self.reload_lower(db, draft)?;
+        lower.clone().apply(&draft.patch)?;
+        self.draft.as_mut().ok_or(LayoutError::Changed)?.lower = lower;
+        self.view = View::Editor;
+        Ok(())
+    }
+
     fn save_draft(&mut self, db: &Connection) -> Result<()> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         self.check_draft(db, draft)?;
+        self.applications.validate_changes(draft)?;
         let target = match &draft.target {
+            EditTarget::Shortcuts => {
+                store::put_shortcuts(db, &draft.patch, draft.revision)?;
+                View::Main
+            }
             EditTarget::New(source) => {
                 let created = store::create(db, source, &draft.title, false, Some(&draft.patch))?;
                 if self.launching {
@@ -1199,7 +1333,7 @@ impl Layouts {
                 )?;
                 View::Preset(id.clone())
             }
-            EditTarget::Owner(owner) if draft.xbox_stamp.is_some() => {
+            EditTarget::Owner(owner) if draft.lower.mode == OutputMode::MappedXbox => {
                 store::xbox::save_game_override(db, owner, draft.patch.clone(), draft.revision)?;
                 View::Main
             }
@@ -1214,9 +1348,9 @@ impl Layouts {
                 )?;
                 View::Main
             }
-            EditTarget::Temporary(_) if draft.xbox_stamp.is_some() => {
+            EditTarget::Temporary(_) if draft.lower.mode == OutputMode::MappedXbox => {
                 let run = draft
-                    .xbox_stamp
+                    .stamp
                     .as_ref()
                     .and_then(|stamp| stamp.run)
                     .ok_or(LayoutError::Changed)?;
@@ -1268,7 +1402,7 @@ fn set_binding(
         if value.is_some() || lower.fn_bindings.contains_key(&button) {
             patch.fn_bindings.insert(button, value);
         } else {
-            patch.fn_bindings.remove(&button);
+            patch.follow_fn(button);
         }
     } else if let Some(value) = value {
         patch.bindings.insert(button, value);

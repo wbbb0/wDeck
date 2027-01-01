@@ -66,6 +66,9 @@ impl Layouts {
                 model
             }
             View::Editor => self.editor_page(db)?,
+            View::ShortcutKey(from) => self.key_page(*from)?,
+            View::Conflict(from, to) => self.conflict_page(*from, *to)?,
+            View::Applications(picker) => self.application_page(picker),
             View::EditorOptions => self.editor_options()?,
             View::Reset(part) => self.reset_page(db, *part)?,
             View::Binding(source, tab) => self.binding_page(*source, *tab)?,
@@ -105,7 +108,17 @@ impl Layouts {
                 | View::ConfirmPointerEdit(..)
         ) {
             model.add(Field::new("layout.back", "取消").cancel(), Action::Back);
-        } else if model.page.style == Style::Menu || matches!(self.view, View::Library) {
+        } else if model.page.style == Style::Menu
+            || matches!(
+                self.view,
+                View::Library | View::Applications(_) | View::ShortcutKey(_)
+            )
+            || (matches!(self.view, View::Editor)
+                && self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.target == EditTarget::Shortcuts))
+        {
             model.add(Field::new("layout.back", "返回").cancel(), Action::Back);
         } else if matches!(self.view, View::Binding(..) | View::Stick(_)) {
             model.add(
@@ -338,6 +351,13 @@ impl Layouts {
             );
         }
         model.button("layout.library", "预设库", Action::Open(View::Library));
+        if !game {
+            model.button(
+                "layout.shortcuts",
+                "系统快捷键",
+                Action::Edit(EditTarget::Shortcuts),
+            );
+        }
         model.button(
             "layout.speed",
             "全局摇杆鼠标灵敏度",
@@ -358,7 +378,13 @@ impl Layouts {
         model.page.note = summary.detail;
         for button in self.editable_buttons() {
             let origin = if layout.preset.fn_button == Some(button) {
-                source(&layout, |patch| patch.fn_button.is_some()).into()
+                let origin = source(&layout, |patch| patch.fn_button.is_some());
+                match layout.preset.shortcuts.get(&button) {
+                    Some(binding) => {
+                        format!("{origin} · 占用系统快捷键「{}」", self.describe(binding))
+                    }
+                    None => origin.into(),
+                }
             } else {
                 let base = if self
                     .system_keys()
@@ -369,19 +395,41 @@ impl Layouts {
                 } else {
                     source(&layout, |patch| patch.bindings.contains_key(&button))
                 };
-                let layer = layout
-                    .preset
-                    .fn_bindings
-                    .contains_key(&button)
-                    .then(|| source(&layout, |patch| patch.fn_bindings.contains_key(&button)));
-                with_fn(base, layer)
+                let layer = if layout.temporary_patch.overrides_fn(button) {
+                    Some("本次覆盖")
+                } else if layout.owner_patch.overrides_fn(button) {
+                    Some("游戏覆盖")
+                } else if layout.preset.preset_fn_keys.contains(&button) {
+                    Some("预设覆盖")
+                } else {
+                    layout
+                        .preset
+                        .shortcuts
+                        .contains_key(&button)
+                        .then_some("系统默认")
+                };
+                let mut origin = with_fn(base, layer);
+                if let Some(inherited) = layout.preset.shortcuts.get(&button) {
+                    if layout.preset.fn_bindings.get(&button) != Some(inherited) {
+                        origin.push_str(&format!(" · 已覆盖「{}」", self.describe(inherited)));
+                    }
+                }
+                if layer.is_some() && layout.preset.fn_button.is_none() {
+                    origin.push_str(" · 未分配 Fn");
+                }
+                origin
             };
             model.page.push(
                 Field::new(
                     format!("layout.effective.{button:?}"),
                     self.device_button_name(button),
                 )
-                .value(button_value(self.system_keys(), &layout.preset, button))
+                .value(button_value(
+                    self,
+                    self.system_keys(),
+                    &layout.preset,
+                    button,
+                ))
                 .note(origin)
                 .readonly(),
             );
@@ -539,7 +587,7 @@ impl Layouts {
                 format!("layout.preview.{button:?}"),
                 self.device_button_name(button),
             )
-            .value(button_value(self.system_keys(), &preset, button))
+            .value(button_value(self, self.system_keys(), &preset, button))
             .readonly();
             let show_default = defaults.contains(&button)
                 || self.system_keys().default_action(button, None).is_some()
@@ -551,7 +599,7 @@ impl Layouts {
                 );
             if let Some((lower, _, patch)) = &comparison {
                 let base_override = patch.bindings.contains_key(&button);
-                let layer_override = patch.fn_bindings.contains_key(&button);
+                let layer_override = patch.overrides_fn(button);
                 let modifier = preset.fn_button == Some(button);
                 if !base_override
                     && !layer_override
@@ -563,7 +611,7 @@ impl Layouts {
                 }
                 field = field.note(difference(
                     base_override || layer_override || (modifier && patch.fn_button.is_some()),
-                    || button_value(self.system_keys(), lower, button),
+                    || button_value(self, self.system_keys(), lower, button),
                 ));
             } else if !show_default
                 && preset.fn_button != Some(button)
@@ -662,7 +710,10 @@ impl Layouts {
             } else if button.reserved() {
                 field = field.note("系统快捷键仍可用");
             } else if let Some(preset) = &self.live.preset {
-                field = field.note(format!("布局输出：{}", button_value(keys, preset, button)));
+                field = field.note(format!(
+                    "布局输出：{}",
+                    button_value(self, keys, preset, button)
+                ));
             }
             model.page.push(field);
         }
@@ -814,17 +865,22 @@ fn with_fn(base: impl Into<String>, layer: Option<impl std::fmt::Display>) -> St
     }
 }
 
-fn button_value(keys: wdeck_input::SystemKeys, preset: &Preset, button: Button) -> String {
+fn button_value(
+    layouts: &Layouts,
+    keys: wdeck_input::SystemKeys,
+    preset: &Preset,
+    button: Button,
+) -> String {
     if preset.fn_button == Some(button) {
         "Fn 修饰键".into()
     } else {
         with_fn(
             keys.default_action(button, Some((preset, false)))
                 .map_or_else(
-                    || binding_name(&preset.binding(button)),
+                    || layouts.describe(&preset.binding(button)),
                     |action| system_name(action).into(),
                 ),
-            preset.fn_bindings.get(&button).map(binding_name),
+            preset.fn_bindings.get(&button).map(|b| layouts.describe(b)),
         )
     }
 }
@@ -945,6 +1001,7 @@ pub(super) fn binding_name(binding: &Binding) -> String {
         Binding::GamepadButton { button } => format!("手柄 {}", button_name(*button)),
         Binding::Pointer => "移动鼠标".into(),
         Binding::System { action } => system_name(*action).into(),
+        Binding::SwitchApplication { .. } => "切换应用".into(),
     }
 }
 
@@ -963,5 +1020,6 @@ pub(super) fn system_name(action: SystemAction) -> &'static str {
         SystemAction::Screenshot => "截图",
         SystemAction::PowerMenu => "电源菜单",
         SystemAction::ToggleKeyboard => "显示或收起主屏键盘",
+        SystemAction::SwitchApplication { .. } => "切换应用",
     }
 }

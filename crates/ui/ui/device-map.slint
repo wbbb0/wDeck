@@ -8,6 +8,7 @@ export struct MapData {
     faces: [MapFace],
     aspect: float,
     can-layer: bool,
+    picking: bool,
     fn-layer: bool,
     device: string,
     body: string,
@@ -118,7 +119,7 @@ component BindingPreview inherits Rectangle {
             font-size: root.u * (root.data.value.character-count > 19 ? 16 : root.data.value.character-count > 13 ? 20 : 27);
             font-weight: 700;
         }
-        HorizontalLayout {
+        if !root.data.picking : HorizontalLayout {
             spacing: 10 * root.u;
             height: 20 * root.u;
             Label { text: root.data.other-layer; font-size: 14 * root.u; color: Palette.subtle; width: self.preferred-width; }
@@ -128,7 +129,7 @@ component BindingPreview inherits Rectangle {
         MapAction {
             unit: root.u;
             height: 41 * root.u;
-            label: "更改布局";
+            label: root.data.picking ? "选用此键" : "更改布局";
             prompt: "A";
             action: "map-edit:" + root.data.current;
             primary: true;
@@ -136,7 +137,7 @@ component BindingPreview inherits Rectangle {
             interactive: root.interactive && root.data.current != "";
             activated(action) => { root.activated(action); }
         }
-        MapAction {
+        if !root.data.picking : MapAction {
             unit: root.u;
             height: 38 * root.u;
             label: root.data.reset ? "恢复默认" : root.data.inherited ? "" : "已是默认值";

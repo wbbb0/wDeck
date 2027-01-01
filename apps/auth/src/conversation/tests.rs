@@ -56,7 +56,7 @@ fn harness() -> (
     mpsc::Receiver<Event>,
     mpsc::SyncSender<Input>,
 ) {
-    let (send, events) = mpsc::sync_channel(8);
+    let (send, events) = mpsc::sync_channel(EVENT_CAPACITY);
     let (input, receive) = mpsc::sync_channel(1);
     let control = Control {
         events: send,
@@ -82,6 +82,7 @@ fn simulate(case: &str) -> Status {
         "challenge" => {
             control.signal(&mut driver, Signal::Identities(vec![42]));
             assert_eq!(driver.chosen, [0]);
+            assert!(matches!(events.try_recv(), Ok(Event::Selected(42))));
             control.signal(&mut driver, Signal::Prompt("Test".into(), false));
             let Event::Prompt {
                 turn,
@@ -203,7 +204,7 @@ fn malformed_and_unread_prompts_stop_the_challenge() {
         assert_eq!(control.signal(&mut driver, signal), Some(Status::Cancelled));
     }
     let (mut control, mut driver, _events, _input) = harness();
-    for _ in 0..8 {
+    for _ in 0..EVENT_CAPACITY {
         assert_eq!(
             control.signal(&mut driver, Signal::Notice("n".into(), false)),
             None

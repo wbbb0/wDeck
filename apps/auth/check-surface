@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# No agent, user account, physical display or live system bus.
+set -euo pipefail
+cd "$(dirname -- "$0")/../.."
+unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS
+export SLINT_BACKEND=winit-software SLINT_SCALE_FACTOR=1 WDECK_AUTH_XVFB=fixture
+exec xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" \
+    cargo test --offline --locked -p wdeck-auth --features surface --lib -- \
+    --ignored --exact surface::tests::isolated </dev/null

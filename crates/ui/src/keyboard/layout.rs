@@ -288,6 +288,22 @@ impl Layout {
         Self::new(true, functions)
     }
 
+    /// Local single-line editor. No application, layer or shortcut keys.
+    pub fn single_line() -> Self {
+        const FOOT: &[Cap] = &[
+            command("←", "left", 2.),
+            command("空格", "space", 11.),
+            command("→", "right", 2.),
+        ];
+        let mut rows = BOTTOM_LETTERS;
+        rows[4] = FOOT;
+        Self::rows(rows, false, false, |cap| match cap.action {
+            KeyAction::Key("tab") => command("收起", "hide", cap.width),
+            KeyAction::Key("up") => command("清空", "clear", cap.width),
+            _ => cap,
+        })
+    }
+
     fn new(primary: bool, functions: bool) -> Self {
         let rows = match (primary, functions) {
             (false, false) => BOTTOM_LETTERS,
@@ -295,13 +311,17 @@ impl Layout {
             (true, false) => PRIMARY_LETTERS,
             (true, true) => PRIMARY_FUNCTIONS,
         };
+        Self::rows(rows, primary, functions, |cap| cap)
+    }
+
+    fn rows(rows: [&[Cap]; 5], primary: bool, functions: bool, map: impl Fn(Cap) -> Cap) -> Self {
         let mut keys = Vec::new();
         for (row, caps) in rows.iter().enumerate() {
             let top = row as f32 / 5.;
             let mut x = 0.;
             for cap in *caps {
                 if !matches!(cap.action, KeyAction::Gap) {
-                    keys.push(Key::new(*cap, x, top, 0.185, primary, functions));
+                    keys.push(Key::new(map(*cap), x, top, 0.185, primary, functions));
                 }
                 x += cap.width;
             }
@@ -311,6 +331,12 @@ impl Layout {
 
     pub fn caps(&self) -> Vec<Keycap> {
         self.0.iter().map(|key| key.view.clone()).collect()
+    }
+
+    pub fn initial(&self) -> usize {
+        self.find(KeyAction::Key("f"))
+            .or_else(|| self.find(KeyAction::Key("f1")))
+            .expect("letter or function layout")
     }
 
     pub(super) fn hit(&self, x: f32, y: f32) -> Option<usize> {
@@ -331,7 +357,7 @@ impl Layout {
         self.0.iter().position(|key| key.action == action)
     }
 
-    pub(super) fn step(&self, index: usize, direction: Nav) -> usize {
+    pub fn step(&self, index: usize, direction: Nav) -> usize {
         let Some(current) = self.0.get(index).map(|key| &key.view) else {
             return index;
         };
@@ -362,7 +388,7 @@ impl Layout {
     }
 }
 
-pub(super) fn text_key(code: &str, shifted: bool) -> Option<char> {
+pub fn text_key(code: &str, shifted: bool) -> Option<char> {
     let cap = BOTTOM_LETTERS
         .iter()
         .flat_map(|row| row.iter())

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Run in a disposable Linux build environment. Never use the host bus or PAM.
+set -euo pipefail
+if (( EUID != 0 || $# != 0 )); then
+    echo "usage (root in a disposable build VM): bash tests/auth/check-private" >&2
+    exit 2
+fi
+cd "$(dirname -- "$0")"
+uid=$(shuf -i 40000-59999 -n 1)
+if getent passwd "$uid" >/dev/null || getent group "$uid" >/dev/null || pgrep -u "$uid" >/dev/null; then
+    echo "Test identity is occupied, retry" >&2
+    exit 2
+fi
+flags=$(pkg-config --cflags --libs polkit-agent-1)
+exec timeout -k 2s 45s unshare --mount --propagation private --net --ipc --pid --fork \
+    --kill-child --mount-proc env -i PATH=/usr/bin:/bin LC_ALL=C.UTF-8 HOME=/tmp \
+    bash -eu -o pipefail -s -- "$uid" "$flags" <<'ISOLATED'
+ulimit -c 0
+umask 022
+mount -t tmpfs -o mode=0755,nosuid,nodev,size=16m tmpfs /run
+mount -t tmpfs -o mode=1777,nosuid,nodev,size=64m tmpfs /tmp
+for dir in /etc/polkit-1 /var/lib/polkit-1 /usr/share/polkit-1 /usr/local/share/polkit-1; do
+    if [[ -d "$dir" ]]; then
+        mount -t tmpfs -o mode=0755,nodev,nosuid,noexec,size=1m tmpfs "$dir"
+    fi
+done
+mkdir /etc/polkit-1/rules.d /usr/share/polkit-1/{rules.d,actions}
+cat >/usr/share/polkit-1/actions/org.wdeck.test.policy <<'POLICY'
+<policyconfig>
+  <action id="org.wdeck.test.challenge">
+    <description>Check isolated listener routing</description>
+    <message>Cancel this test without authenticating</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>no</allow_active>
+    </defaults>
+  </action>
+  <action id="org.wdeck.test.active-only">
+    <description>Require an active login</description>
+    <message>No prompt expected in this test</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
+POLICY
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/auth-test-bus
+export DBUS_SESSION_BUS_ADDRESS="$DBUS_SYSTEM_BUS_ADDRESS"
+cat >/run/bus.conf <<'BUS'
+<busconfig>
+  <type>system</type>
+  <listen>unix:path=/run/auth-test-bus</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow user="*"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+  <policy user="polkitd">
+    <allow own="org.freedesktop.PolicyKit1"/>
+  </policy>
+</busconfig>
+BUS
+# Use only development flags from the build environment's pkg-config.
+read -r -a flags <<< "$2"
+cc -Wall -Wextra -Werror -Wno-unused-parameter -o /run/probe probe.c "${flags[@]}"
+cc -Wall -Wextra -Werror -Wno-unused-parameter -o /run/self self.c "${flags[@]}"
+cd /run
+# libdbus resolves peer UIDs via NSS. Expose a disposable name inside this
+# mount namespace only. No password, login shell, user database edit or PAM.
+{
+    getent passwd root polkitd
+    echo "wdeck-test:x:$1:$1:Test:/tmp:/bin/false"
+} >/run/test-passwd
+mount --bind /run/test-passwd /etc/passwd
+client=(setpriv --reuid="$1" --regid="$1" --clear-groups --no-new-privs)
+"${client[@]}" ./self </dev/null
+dbus-daemon --config-file=/run/bus.conf --fork
+/usr/lib/polkit-1/polkitd --no-debug >/dev/null 2>&1 &
+gdbus wait --system --timeout 5 org.freedesktop.PolicyKit1
+"${client[@]}" ./probe </dev/null
+ISOLATED

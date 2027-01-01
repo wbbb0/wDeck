@@ -83,7 +83,7 @@ pub(crate) fn spawn(display: Option<String>, control: crate::FocusControl) -> io
             };
             actor.register_shortcuts();
             actor.scan(None);
-            actor.observe_focus(false, None, &mut None);
+            actor.observe_focus(false, None, &mut None, None);
             loop {
                 let mut handled = 0;
                 for command in bridge_rx.try_iter().take(COMMAND_BATCH) {
@@ -316,7 +316,7 @@ impl Actor {
                 message,
             }),
         }
-        self.observe_focus(false, None, &mut None);
+        self.observe_focus(false, None, &mut None, None);
     }
 
     fn verify_focus(&mut self, generation: u64) {
@@ -329,7 +329,7 @@ impl Actor {
             return;
         };
         let windows = self.display.focus_windows(expected);
-        self.observe_focus(false, None, &mut None);
+        self.observe_focus(false, None, &mut None, None);
         match windows {
             Ok(windows)
                 if self
@@ -365,13 +365,29 @@ impl Actor {
         let mut shortcuts = Vec::new();
         let mut full_batch = true;
         let mut last_sequence = 0;
+        let mut sampled = None;
+        let mut focus_fenced = false;
         // If an activation straddles the batch boundary, allow at most one
         // more batch to observe a following unmap, destroy or reparent.
         for index in 0..2 * X11_EVENT_BATCH {
             if index == X11_EVENT_BATCH && activation.is_none() {
                 break;
             }
-            let Some((event, sequence)) = self.display.next_event()? else {
+            let mut event = self.display.next_event()?;
+            if event.is_none() && !focus_fenced && (inspect_focus || activation.is_some()) {
+                // The focus reply can read earlier X events off the socket. Include
+                // them in this bounded batch before publishing a fallback or an
+                // activation whose window may already have been retired.
+                focus_fenced = true;
+                let focus = self.observed_focus();
+                event = self.display.next_event()?;
+                // A new focus edge can itself postdate the reply. Reuse the
+                // sample only when the reply left no events to process.
+                if event.is_none() {
+                    sampled = Some(focus);
+                }
+            }
+            let Some((event, sequence)) = event else {
                 full_batch = false;
                 break;
             };
@@ -514,7 +530,7 @@ impl Actor {
             self.display.force_scan();
         }
         if inspect_focus {
-            scan = self.observe_focus(scan, activation, &mut changes);
+            scan = self.observe_focus(scan, activation, &mut changes, sampled);
         }
         for shortcut in shortcuts {
             self.report(shortcut);
@@ -591,8 +607,9 @@ impl Actor {
         mut scan: bool,
         activation: Option<u32>,
         changes: &mut Option<WindowChanges>,
+        sampled: Option<FocusSignature>,
     ) -> bool {
-        let mut actual = self.observed_focus();
+        let mut actual = sampled.unwrap_or_else(|| self.observed_focus());
         if let Some(pending) = &self.pending {
             if self.display.matches_focus(actual, pending.expected) {
                 let pending = self.pending.take().expect("active focus request");

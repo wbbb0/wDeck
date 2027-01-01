@@ -1,0 +1,16 @@
+[package]
+name = "wdeck-auth"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+native = ["dep:cc", "dep:pkg-config"]
+
+[dependencies]
+zeroize = "1"
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }

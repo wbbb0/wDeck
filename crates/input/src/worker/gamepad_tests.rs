@@ -11,6 +11,7 @@ struct NativeLease {
     open: bool,
     active: bool,
     suspending: u8,
+    fail_flush: bool,
 }
 
 impl NativeLease {
@@ -66,10 +67,23 @@ impl Backend for NativeLease {
             OutputEvent::Button(OutputButton::Gamepad(Button::Up), down) => {
                 (1, 17, -i32::from(down))
             }
+            OutputEvent::Button(OutputButton::Gamepad(Button::South), down) => {
+                if self.active {
+                    self.reports.send((1, 304, i32::from(down))).unwrap();
+                }
+                return Ok(());
+            }
             _ => panic!("unexpected output {event:?} during test"),
         };
         if self.active && std::mem::replace(&mut self.emitted[index], value) != value {
             self.reports.send((3, code, value)).unwrap();
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), OutputLoss> {
+        if std::mem::take(&mut self.fail_flush) {
+            return Err(OutputLoss::FocusChanged);
         }
         Ok(())
     }
@@ -132,8 +146,14 @@ impl Backend for NativeLease {
     }
 }
 
-#[test]
-fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
+struct Fixture {
+    worker: InputWorker,
+    physical: Sender<Vec<PhysicalEvent>>,
+    reports: Receiver<NativeReport>,
+    starts: Receiver<()>,
+}
+
+fn fixture(fail_flush: bool) -> Fixture {
     let (physical, physical_rx) = mpsc::channel();
     let (reports_tx, reports) = mpsc::channel();
     let (activated, starts) = mpsc::channel();
@@ -146,8 +166,136 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
         open: false,
         active: false,
         suspending: 0,
+        fail_flush,
     })
     .unwrap();
+    physical
+        .send(
+            [(1, "keyboard"), (2, "xb360")]
+                .into_iter()
+                .map(|(id, kind)| PhysicalEvent::Connect {
+                    info: DeviceInfo {
+                        id,
+                        name: kind.into(),
+                        path: format!("inputplumber:{kind}"),
+                        buttons: vec![],
+                        axes: vec![],
+                    },
+                    held: vec![],
+                    axes: [0.; 6],
+                })
+                .collect(),
+        )
+        .unwrap();
+    Fixture {
+        worker,
+        physical,
+        reports,
+        starts,
+    }
+}
+
+#[test]
+fn failed_report_reconciles_the_rest_of_the_batch_without_replaying_it() {
+    let Fixture {
+        worker,
+        physical,
+        reports,
+        starts,
+    } = fixture(true);
+    let deadline = Duration::from_secs(2);
+    let wait = |expected: InputEvent| loop {
+        let event = worker
+            .events
+            .recv_timeout(deadline)
+            .unwrap_or_else(|_| panic!("waiting for {expected:?}"));
+        if event == expected {
+            return;
+        }
+        assert!(
+            !matches!(
+                event,
+                InputEvent::System { .. }
+                    | InputEvent::MappedSystem { .. }
+                    | InputEvent::QuickAccess { .. }
+                    | InputEvent::SidebarGesture { .. }
+                    | InputEvent::OutputLost { .. }
+                    | InputEvent::Error { .. }
+                    | InputEvent::GamepadState {
+                        state: PadState::WaitingRelease,
+                        ..
+                    }
+            ),
+            "{event:?}"
+        );
+    };
+    let start = |generation| {
+        worker
+            .send(InputCommand::BeginFocus {
+                generation,
+                seat_sequence: None,
+            })
+            .unwrap();
+        wait(InputEvent::Stopped { generation });
+        worker
+            .send(InputCommand::ConfirmFocus {
+                seat_sequence: None,
+                generation,
+                target: Target::Game { window: 46 },
+                preset: Preset::mapped_xbox(),
+                keyboard_capture: None,
+            })
+            .unwrap();
+        wait(InputEvent::FocusReady { generation });
+        worker
+            .send(InputCommand::RouteGamepad {
+                generation,
+                request: generation,
+                pad: Some(Gamepad::test_handle()),
+            })
+            .unwrap();
+        wait(InputEvent::GamepadState {
+            generation,
+            request: generation,
+            state: PadState::Forwarding,
+        });
+        starts.recv_timeout(deadline).unwrap();
+    };
+    start(1);
+    let button = |button, pressed| PhysicalEvent::Button {
+        device: 2,
+        button,
+        pressed,
+    };
+    physical
+        .send(vec![
+            PhysicalEvent::MappedFrameStart { device: 2 },
+            button(Button::South, true),
+            PhysicalEvent::MappedFrameEnd { device: 2 },
+            PhysicalEvent::MappedFrameStart { device: 2 },
+            button(Button::South, false),
+            button(Button::QuickAccess, true),
+            button(Button::QuickAccess, false),
+            PhysicalEvent::MappedFrameEnd { device: 2 },
+        ])
+        .unwrap();
+    wait(InputEvent::OutputLost {
+        generation: 1,
+        reason: OutputLoss::FocusChanged,
+    });
+    start(2);
+    assert_eq!(reports.recv_timeout(deadline).unwrap(), (1, 304, 1));
+    assert!(reports.try_recv().is_err());
+}
+
+#[test]
+fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
+    let Fixture {
+        worker,
+        physical,
+        reports,
+        starts,
+    } = fixture(false);
     let send = |command| worker.send(command).unwrap();
     let deadline = Duration::from_secs(2);
     let wait_for_all = |mut expected: Vec<InputEvent>| loop {
@@ -196,24 +344,6 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
         code,
         value,
     };
-    physical
-        .send(
-            [(1, "keyboard"), (2, "xb360")]
-                .into_iter()
-                .map(|(id, kind)| PhysicalEvent::Connect {
-                    info: DeviceInfo {
-                        id,
-                        name: kind.into(),
-                        path: format!("inputplumber:{kind}"),
-                        buttons: vec![],
-                        axes: vec![],
-                    },
-                    held: vec![],
-                    axes: [0.; 6],
-                })
-                .collect(),
-        )
-        .unwrap();
     send(InputCommand::BeginFocus {
         generation: 7,
         seat_sequence: None,

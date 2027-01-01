@@ -123,16 +123,23 @@ impl Engine {
             self.revoke_mapped(true);
         } else if active && !self.mapped.active {
             self.mapped.resume_after = None; // backend verified both queues empty
+            let foreground = [self.game_axis(Axis::LeftX), self.game_axis(Axis::RightX)];
             if let Some(device) = self
                 .mapped
                 .sources
                 .and_then(|sources| self.devices.get_mut(&sources[0]))
             {
-                // The backend has already confirmed neutral hardware. The
-                // custom deadzones can be narrower than its neutral tolerance.
-                // Require those sticks to center before using their samples.
+                // Start with no residuals. Only direct raw sticks share the
+                // backend's verified hardware center. Calibrated controls must
+                // still satisfy their own deadzones.
                 device.raw_axes.fill(0);
                 block_device(device, &self.preset);
+                for &side in StickSide::ALL {
+                    let index = side.index();
+                    if foreground[index] && self.preset.xbox_stick_identity(side) {
+                        device.stick_center[index] = None;
+                    }
+                }
             }
         }
         self.mapped.active = active;

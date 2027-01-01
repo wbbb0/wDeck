@@ -461,10 +461,14 @@ impl Preset {
                         && *self.resolved_binding(button, false)
                             == Binding::GamepadButton { button }
                 })
-            && StickSide::ALL.iter().all(|&side| {
-                self.stick_for_layer(side.index(), false).mode == StickMode::Gamepad
-                    && self.xbox_stick_for_layer(side, false) == XboxStick::direct(side)
-            })
+            && StickSide::ALL
+                .iter()
+                .all(|&side| self.xbox_stick_identity(side))
+    }
+
+    pub(crate) fn xbox_stick_identity(&self, side: StickSide) -> bool {
+        self.stick_for_layer(side.index(), false).mode == StickMode::Gamepad
+            && self.xbox_stick_for_layer(side, false) == XboxStick::direct(side)
     }
 
     pub fn xbox_stick_for_layer(&self, source: StickSide, fn_layer: bool) -> XboxStick {

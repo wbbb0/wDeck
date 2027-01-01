@@ -364,6 +364,7 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                         // the end of the batch may authorize a fresh start.
                         engine.set_mapped_active(false);
                         if let Err(error) = backend.update_gamepad(false, false, now) {
+                            engine.close_gate();
                             output_fault = Some(error);
                         }
                     }
@@ -378,6 +379,9 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                 }
                 engine.tick_timeouts(now);
                 let mut frame_device = None;
+                // A fault closes the gate immediately, but the backend has
+                // already consumed this batch. Keep reconciling physical levels
+                // so the next route cannot wait for a release we threw away.
                 for event in batch.drain(..) {
                     // A large burst can span a login transition. Each mapped
                     // report is atomic. Raw levels only update the rearm gate.
@@ -408,9 +412,11 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                         }
                         Ok(PhysicalEvent::MappedFrameEnd { device }) => {
                             if frame_device.take() != Some(device) {
-                                output_fault =
-                                    Some(OutputLoss::Device("invalid mapped input frame".into()));
-                                break;
+                                engine.close_gate();
+                                output_fault.get_or_insert_with(|| {
+                                    OutputLoss::Device("invalid mapped input frame".into())
+                                });
+                                continue;
                             }
                             engine.mapped_frame(device, &mut mapped_frame, now);
                             if output_fault.is_none() {
@@ -418,8 +424,8 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                                     sync_gamepad(&mut engine, &mut backend, now, false)
                                         .and_then(|()| drain(&mut engine, &mut backend, &event_tx))
                                 {
+                                    engine.close_gate();
                                     output_fault = Some(error);
-                                    break;
                                 }
                             }
                             continue;
@@ -444,8 +450,8 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                                 if let Err(error) =
                                     backend.native_control(device, kind, code, value)
                                 {
+                                    engine.close_gate();
                                     output_fault = Some(error);
-                                    break;
                                 }
                             }
                             if frame_device.is_some() {
@@ -460,8 +466,8 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                     }
                     if output_fault.is_none() && engine.private_route.wanted {
                         if let Err(error) = sync_gamepad(&mut engine, &mut backend, now, false) {
+                            engine.close_gate();
                             output_fault = Some(error);
-                            break;
                         }
                     }
                 }

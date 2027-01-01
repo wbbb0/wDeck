@@ -192,6 +192,33 @@ startup_main "$1"
         self.assert_command(self.startup("steam", dual=False))
         self.assertFalse(self.policy.exists())
 
+    def test_persistent_policy_survives_release_changes(self):
+        self.prepare_policy()
+        self.assert_command(self.startup("wdeck"))
+        current = self.policy.read_bytes()
+        # Keep new preferences readable by the original fallback entry.
+        self.assertEqual(hashlib.sha256(current).hexdigest(),
+                         "f35cacb09b69ee096de0f08a57caee11b69a7744780280e36d4217b4e75ff0e6")
+        alternate = current.replace(b'(cd -- "$d" && timeout 12 sha256sum --status --check SHA256SUMS)',
+                                    b'timeout 12 /usr/bin/python3 -IB "$d/platform/armada/install-armada.py" --verify-tree "$d"')
+        self.assertEqual(hashlib.sha256(alternate).hexdigest(),
+                         "69a490e6fb8e33662a5c69df2bb73085b427670f59aee146aa2c7adccdd5ee5b")
+        for policy in (current, alternate):
+            self.policy.write_bytes(policy)
+            self.assertEqual(self.startup("status").stdout, "wdeck\n")
+            self.assert_command(self.startup("wdeck"))
+            self.assertEqual(self.policy.read_bytes(), policy)
+            self.new_boot()
+            self.assertIn("launch:c7:", self.entry("default").stdout)
+            self.assertIn("stock:steam", self.entry("default").stdout)
+            self.policy.write_bytes(policy + b"\n")
+            self.assert_command(self.startup("status"), 1)
+            self.assert_command(self.startup("steam"), 1)
+            self.assertEqual(self.policy.read_bytes(), policy + b"\n")
+        self.policy.write_bytes(alternate)
+        self.assert_command(self.startup("steam"))
+        self.assertFalse(self.policy.exists())
+
     def test_default_and_return_to_steam_once_per_boot(self):
         self.prepare_policy()
         self.assertEqual(self.startup("status").stdout, "steam\n")

@@ -12,6 +12,7 @@ startup_paths() {
 }
 
 policy_text() {
+    # Keep this template stable for rollback. The entry itself verifies the full tree.
     # Resolve current once. A separate, later 90-wdeck-once.conf can override
     # this command, including for a diagnostic session or a manual retry.
     cat <<'UNIT'
@@ -21,7 +22,7 @@ ExecStart=
 ExecStart=:/usr/bin/bash -c 'root="$HOME/.local/share/wdeck"; stamp="$root/last-startup-boot"; boot=$(cat /proc/sys/kernel/random/boot_id); \
     if [[ -n "$boot" && -d "$root" && -O "$root" && ! -L "$root" && ! -L "$stamp" && ( ! -e "$stamp" || -f "$stamp" ) ]] && ! grep -qxF "$boot" "$stamp" 2>/dev/null; then \
         d=$(realpath -e -- "$root/current") && [[ -f "$d/platform/armada/startup" && -r "$d/platform/armada/entry" && -r "$d/platform/armada/arm" ]] && \
-        timeout 12 /usr/bin/python3 -IB "$d/platform/armada/install-armada.py" --verify-tree "$d" && exec /usr/bin/bash "$d/platform/armada/entry" default; \
+        (cd -- "$d" && timeout 12 sha256sum --status --check SHA256SUMS) && exec /usr/bin/bash "$d/platform/armada/entry" default; \
         t=$(mktemp "$root/.boot.XXXXXXXX") && echo "$boot" >"$t" && mv -fT -- "$t" "$stamp"; \
     fi; exec /usr/bin/bash /usr/share/gamescope-session-plus/gamescope-session-plus steam'
 UNIT
@@ -37,12 +38,21 @@ safe_policy_dir() {
     done
 }
 
+known_policy() {
+    cmp -s -- "$policy" <(policy_text) && return 0
+    # A previous template called --verify-tree in the unit as well as the
+    # entry. Recognize only its exact bytes and never rewrite it on read.
+    local digest
+    digest=$(sha256sum <"$policy") || return 1
+    [[ ${digest%% *} == 69a490e6fb8e33662a5c69df2bb73085b427670f59aee146aa2c7adccdd5ee5b ]]
+}
+
 policy_status() {
     safe_policy_dir || return 1
     if [[ ! -e "$policy" && ! -L "$policy" ]]; then
         echo steam
     elif [[ -f "$policy" && ! -L "$policy" && -O "$policy" ]] &&
-         cmp -s -- "$policy" <(policy_text); then
+         known_policy; then
         echo wdeck
     else
         log 'unrecognized startup override; leaving it unchanged'

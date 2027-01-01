@@ -29,6 +29,8 @@ pub(crate) enum Action {
     Activate,
     Check,
     Install,
+    Continue,
+    Discard,
     Rollback,
 }
 
@@ -39,6 +41,34 @@ pub(crate) struct Proposal {
     pub target: String,
     pub bytes: Option<u64>,
     pub withdraw: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum SystemState {
+    Verified,
+    Unknown,
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum UpdatePhase {
+    Discarding,
+    Prepared,
+    SystemRequired,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+enum SystemReason {
+    #[serde(rename = "system-required")]
+    Required,
+    #[serde(rename = "system-unavailable")]
+    Unavailable,
+    #[serde(rename = "system-incompatible")]
+    Incompatible,
+    #[serde(rename = "system-recovery")]
+    Recovery,
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -53,6 +83,15 @@ pub(crate) struct Status {
     pub candidate: Option<String>,
     install: Option<String>,
     pub size: Option<u64>,
+    pub prepared: Option<String>,
+    prepared_size: Option<u64>,
+    update_phase: Option<UpdatePhase>,
+    reason: Option<SystemReason>,
+    #[serde(rename = "continue")]
+    resume: Option<String>,
+    discard: Option<String>,
+    discarded: Option<String>,
+    pub system_state: Option<SystemState>,
 }
 
 fn valid_tag(tag: &str) -> bool {
@@ -65,9 +104,96 @@ fn valid_tag(tag: &str) -> bool {
 }
 
 impl Status {
+    pub fn preparation_note(&self) -> Option<&'static str> {
+        if matches!(self.update_phase, Some(UpdatePhase::Discarding)) {
+            return Some("上次清理未完成，请再次确认放弃更新");
+        }
+        if matches!(self.update_phase, Some(UpdatePhase::Prepared)) {
+            return Some("更新已下载，可以继续安装");
+        }
+        Some(match self.reason? {
+            SystemReason::Required => "更新已下载，需要先更新系统组件",
+            SystemReason::Unavailable => "暂时无法核对系统组件，请稍后继续更新",
+            SystemReason::Incompatible => "已安装的系统组件与此版本不兼容",
+            SystemReason::Recovery => "需要先完成系统组件恢复",
+        })
+    }
+
+    fn matches_response(
+        &self,
+        request: &Action,
+        proposal: Option<&Proposal>,
+        committed: bool,
+        running: &str,
+    ) -> bool {
+        let Some(proposal) = proposal else {
+            return self.discarded.is_none()
+                && !matches!(
+                    request,
+                    Action::Install | Action::Continue | Action::Discard | Action::Rollback
+                );
+        };
+        if &proposal.action != request {
+            return false;
+        }
+        if let Some(prepared) = &self.prepared {
+            return matches!(request, Action::Install | Action::Continue)
+                && !committed
+                && self.selected == running
+                && self.active.as_deref() == Some(running)
+                && prepared == &proposal.target
+                && matches!(self.update_phase, Some(UpdatePhase::SystemRequired))
+                && self.prepared_size == proposal.bytes;
+        }
+        if !committed {
+            return false;
+        }
+        match request {
+            Action::Discard => {
+                self.selected == running
+                    && self.active.as_deref() == Some(running)
+                    && self.discarded.as_ref() == Some(&proposal.target)
+            }
+            Action::Install | Action::Continue | Action::Rollback => {
+                self.discarded.is_none() && self.selected == proposal.target
+            }
+            _ => false,
+        }
+    }
+
     fn checked(self) -> Result<Self> {
         let proof = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-        if self.active.as_ref().is_some_and(|s| !valid_tag(s))
+        let waiting = self.prepared.is_some();
+        let valid_phase = match self.update_phase {
+            None | Some(UpdatePhase::Discarding) => self.reason.is_none(),
+            Some(UpdatePhase::Prepared) => {
+                self.reason.is_none() && self.system_state == Some(SystemState::Verified)
+            }
+            Some(UpdatePhase::SystemRequired) => {
+                self.reason.is_some()
+                    && matches!(
+                        self.system_state,
+                        Some(SystemState::Blocked | SystemState::Unknown)
+                    )
+            }
+        };
+        if !valid_phase
+            || waiting != self.update_phase.is_some()
+            || (waiting && !matches!(self.update_phase, Some(UpdatePhase::Discarding)))
+                != self.resume.is_some()
+            || self.resume.is_some() != self.prepared_size.is_some()
+            || self
+                .prepared_size
+                .is_some_and(|n| n == 0 || n > 256 * 1024 * 1024)
+            || waiting != self.discard.is_some()
+            || (waiting
+                && (self.active.as_ref() != Some(&self.selected)
+                    || self.prepared.as_ref() == Some(&self.selected)
+                    || self.prepared == self.previous
+                    || self.candidate.is_some()
+                    || self.discarded.is_some()
+                    || self.resume == self.discard))
+            || self.active.as_ref().is_some_and(|s| !valid_tag(s))
             || self
                 .notes
                 .as_ref()
@@ -78,11 +204,15 @@ impl Status {
                 .previous
                 .iter()
                 .chain(self.candidate.iter())
+                .chain(self.prepared.iter())
+                .chain(self.discarded.iter())
                 .any(|s| !valid_tag(s))
             || self
                 .rollback
                 .iter()
                 .chain(self.install.iter())
+                .chain(self.resume.iter())
+                .chain(self.discard.iter())
                 .any(|s| !proof(s))
             || self.previous.is_some() != self.rollback.is_some()
             || self.candidate.is_some() != self.install.is_some()
@@ -115,7 +245,7 @@ enum Message {
     Ready {
         proof: String,
     },
-    Status(Status),
+    Status(Box<Status>),
     Error {
         code: String,
         retry_after: Option<u64>,
@@ -133,6 +263,11 @@ enum Phase {
 
 fn reason(code: &str) -> &'static str {
     match code {
+        "materials-conflict" => "已有待处理的更新，请先继续或放弃",
+        "system-required" => "请先完成系统组件更新",
+        "system-unavailable" => "暂时无法核对系统组件",
+        "system-incompatible" => "当前系统组件与目标版本不兼容",
+        "system-recovery" => "请先恢复系统组件",
         "unconfigured" => "未配置可信发布源，请先由发行方绑定公钥和频道",
         "unmanaged" => "请从正式安装的 wDeck 中检查更新",
         "state" => "本机更新记录与安装不一致，请重新核对可信版本",
@@ -443,7 +578,7 @@ impl Job {
                     continue;
                 }
                 count += 1;
-                if count > 6000 {
+                if count > 6000 || last.is_some() {
                     return Err(ERROR);
                 }
                 let message: Message = serde_json::from_slice(&line).map_err(|_| ERROR)?;
@@ -462,7 +597,8 @@ impl Job {
                         writeln!(input, "{reply}").map_err(|_| ERROR)?;
                     }
                     Message::Progress { bytes }
-                        if !committed
+                        if self.request == Action::Install
+                            && !committed
                             && self
                                 .proposal
                                 .as_ref()
@@ -498,13 +634,20 @@ impl Job {
                             .map_err(|_| ERROR)?;
                         committed = true;
                     }
-                    Message::Status(status) if self.proposal.is_none() || committed => {
+                    Message::Status(status) => {
                         let status = status.checked()?;
-                        if self
-                            .proposal
-                            .as_ref()
-                            .is_some_and(|(p, _)| p.target != status.selected)
-                        {
+                        let running = self
+                            .install
+                            .root
+                            .file_name()
+                            .and_then(|tag| tag.to_str())
+                            .ok_or(ERROR)?;
+                        if !status.matches_response(
+                            &self.request,
+                            self.proposal.as_ref().map(|(p, _)| p),
+                            committed,
+                            running,
+                        ) {
                             return Err(CHANGED);
                         }
                         last = Some(status)
@@ -599,7 +742,7 @@ impl Frontend {
     pub fn installing(&self) -> bool {
         self.task
             .as_ref()
-            .is_some_and(|t| t.request == Action::Install)
+            .is_some_and(|t| matches!(t.request, Action::Install | Action::Continue))
     }
     pub fn library_identity(&self) -> Option<[u64; 2]> {
         Some(self.installation.as_ref()?.library)
@@ -638,6 +781,26 @@ impl Frontend {
     pub fn offer(&self, rollback: bool) -> Option<Proposal> {
         let status = self.status.as_ref()?;
         let withdraw = Some(status.selected.as_str()) != self.running();
+        if let Some(target) = &status.prepared {
+            if withdraw || status.active.as_deref() != self.running() {
+                return None;
+            }
+            return Some(Proposal {
+                action: if rollback {
+                    Action::Discard
+                } else {
+                    Action::Continue
+                },
+                proof: if rollback {
+                    status.discard.clone()?
+                } else {
+                    status.resume.clone()?
+                },
+                target: target.clone(),
+                bytes: if rollback { None } else { status.prepared_size },
+                withdraw: rollback,
+            });
+        }
         if rollback {
             Some(Proposal {
                 action: Action::Rollback,
@@ -704,6 +867,8 @@ impl Frontend {
             Action::Check => "正在检查更新",
             Action::Install => "核对更新与剩余空间",
             Action::Rollback => "正在核对本机版本",
+            Action::Continue => "正在重新核对更新",
+            Action::Discard => "正在撤销待办更新",
         }
         .into();
         self.message.clear();
@@ -746,7 +911,14 @@ impl Frontend {
         self.begin(action, None, req == Request::Automatic)
     }
     pub fn submit(&mut self, proposal: &Proposal, seat: PowerSeat) {
-        if self.busy() || self.offer(proposal.action == Action::Rollback).as_ref() != Some(proposal)
+        if self.busy()
+            || self
+                .offer(matches!(
+                    proposal.action,
+                    Action::Rollback | Action::Discard
+                ))
+                .as_ref()
+                != Some(proposal)
         {
             self.message = CHANGED.into();
             return;
@@ -855,9 +1027,21 @@ impl Frontend {
                         }
                     }
                     Ok(status) => {
-                        if task.proposal.is_some() {
-                            effect.installed = task.request == Action::Install
-                                && self.running() != Some(&status.selected);
+                        if let Some(note) = status.preparation_note() {
+                            self.message = note.into();
+                            let previous = self.status.as_ref().and_then(|s| s.prepared.as_ref());
+                            if task.proposal.is_some()
+                                || (task.automatic && previous != status.prepared.as_ref())
+                            {
+                                effect.message = Some(self.message.clone());
+                            }
+                        } else if task.request == Action::Discard {
+                            self.message = "已放弃这次更新，继续使用当前版本".into();
+                            effect.message = Some(self.message.clone());
+                        } else if task.proposal.is_some() {
+                            effect.installed =
+                                matches!(task.request, Action::Install | Action::Continue)
+                                    && self.running() != Some(&status.selected);
                             self.message = if self.running() == Some(&status.selected) {
                                 "已撤回，继续使用当前版本".into()
                             } else {
@@ -899,6 +1083,7 @@ mod tests {
             candidate: Some("B".into()),
             install: Some("c".repeat(64)),
             size: Some(16),
+            ..Default::default()
         };
         let mut f = Frontend {
             installation: Some(Installation {
@@ -922,6 +1107,102 @@ mod tests {
         });
         (f, sender)
     }
+    fn waiting() -> Status {
+        serde_json::from_value(serde_json::json!({
+            "selected":"A","active":"A","channel":"stable","prepared":"B","prepared_size":16,
+            "update_phase":"system-required","system_state":"blocked",
+            "reason":"system-recovery","continue":"b".repeat(64),"discard":"d".repeat(64)
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn retained_material_is_not_an_installation() {
+        let (mut f, sender) = fixture();
+        let status = waiting().checked().unwrap();
+        let offer = f.offer(false).unwrap();
+        assert!(status.matches_response(&Action::Install, Some(&offer), false, "A"));
+        assert!(!status.matches_response(&Action::Install, Some(&offer), true, "A"));
+        assert!(!status.matches_response(&Action::Install, Some(&offer), false, "C"));
+        sender.send(Reply::complete(Ok(status), None)).unwrap();
+        let change = f.poll(true).unwrap();
+        assert!(!change.installed);
+        assert_eq!(change.message.as_deref(), Some("需要先完成系统组件恢复"));
+        let resume = f.offer(false).unwrap();
+        let discard = f.offer(true).unwrap();
+        assert_eq!(resume.action, Action::Continue);
+        assert_eq!(discard.action, Action::Discard);
+        assert_ne!(resume.proof, discard.proof);
+        assert_eq!(resume.target, "B");
+        assert_eq!(discard.target, "B");
+        let mut response = waiting();
+        response.prepared = Some("C".into());
+        assert!(!response.matches_response(&Action::Continue, Some(&resume), false, "A"));
+        let mut done = Status {
+            selected: "B".into(),
+            active: Some("A".into()),
+            channel: "stable".into(),
+            ..Default::default()
+        };
+        assert!(!done.matches_response(&Action::Continue, Some(&resume), false, "A"));
+        assert!(done.matches_response(&Action::Continue, Some(&resume), true, "A"));
+        assert!(!done.matches_response(&Action::Discard, Some(&discard), true, "A"));
+        done.selected = "A".into();
+        done.discarded = Some("B".into());
+        assert!(done.matches_response(&Action::Discard, Some(&discard), true, "A"));
+        assert!(!done.matches_response(&Action::Discard, Some(&discard), false, "A"));
+        assert!(!done.matches_response(&Action::Inspect, None, false, "A"));
+    }
+
+    #[test]
+    fn interrupted_discard_never_offers_install_or_rollback() {
+        let (mut f, _) = fixture();
+        let mut status = waiting();
+        status.resume = None;
+        status.reason = None;
+        status.system_state = None;
+        status.prepared_size = None;
+        status.update_phase = Some(UpdatePhase::Discarding);
+        f.status = Some(status.checked().unwrap());
+        assert!(f.offer(false).is_none());
+        assert_eq!(f.offer(true).unwrap().action, Action::Discard);
+    }
+
+    #[test]
+    fn retained_status_requires_a_complete_unambiguous_decision() {
+        let mut ready = waiting();
+        ready.update_phase = Some(UpdatePhase::Prepared);
+        ready.system_state = Some(SystemState::Verified);
+        ready.reason = None;
+        assert_eq!(
+            ready.checked().unwrap().preparation_note(),
+            Some("更新已下载，可以继续安装")
+        );
+        for mutate in [
+            (|s: &mut Status| s.resume = None) as fn(&mut Status),
+            |s| s.prepared_size = None,
+            |s| s.prepared_size = Some(0),
+            |s| s.discard = s.resume.clone(),
+            |s| s.discard = Some("invalid".into()),
+            |s| s.system_state = Some(SystemState::Verified),
+            |s| s.prepared = Some(s.selected.clone()),
+            |s| s.active = Some("other".into()),
+            |s| s.update_phase = None,
+            |s| s.reason = None,
+            |s| s.prepared = None,
+            |s| s.discarded = Some("B".into()),
+            |s| {
+                s.candidate = Some("C".into());
+                s.install = Some("e".repeat(64));
+                s.size = Some(128);
+            },
+        ] {
+            let mut status = waiting();
+            mutate(&mut status);
+            assert!(status.checked().is_err());
+        }
+    }
+
     #[test]
     fn activation_is_independent_of_automatic_checks() {
         let (mut frontend, events) = fixture();

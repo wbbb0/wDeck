@@ -1,6 +1,6 @@
 use super::{
     groups::{stick_layer_value, stick_title, ButtonGroup},
-    views::{binding_name, button_name, difference, system_name},
+    views::{button_name, difference, system_name},
     *,
 };
 use crate::speed::Speed;
@@ -56,18 +56,41 @@ impl BindingTab {
 impl Layouts {
     pub(super) fn editor_page(&self, db: &Connection) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
+        let stale = self.check_draft(db, draft).is_err();
+        if draft.target == EditTarget::Shortcuts {
+            return self.shortcut_page(draft, stale);
+        }
         let mut preset = draft.effective()?.value;
-        if let Some(speed) = self.editor_speed(db, draft)? {
-            speed.apply(&mut preset);
+        if !stale {
+            if let Some(speed) = self.editor_speed(db, draft)? {
+                speed.apply(&mut preset);
+            }
         }
         let mut model = Model::page("layout.editor", draft.title.clone());
-        model.add(
-            Field::new("layout.save", "保存布局").confirm(Emphasis::Primary),
-            Action::Save,
-        );
-        if preset.mode.game_mappings() {
-            model.button("layout.layer", "切换编辑层", Action::ChangeLayer);
+        let review = stale
+            && draft.stamp.as_ref().is_some_and(|stamp| {
+                self.draft_stamp(db, &draft.target, draft.lower.mode)
+                    .as_ref()
+                    == Ok(stamp)
+            });
+        if review {
+            model.page.title = "系统快捷键已变化 · 草稿已保留".into();
+            model.add(
+                Field::new("layout.review", "重新核对").confirm(Emphasis::Primary),
+                Action::Review,
+            );
+        } else {
+            if stale {
+                model.page.title = "布局或运行实例已变化 · 草稿已保留".into();
+            }
+            model.add(
+                Field::new("layout.save", "保存布局")
+                    .confirm(Emphasis::Primary)
+                    .off(stale),
+                Action::Save,
+            );
         }
+        model.button("layout.layer", "切换编辑层", Action::ChangeLayer);
         model.button(
             "layout.options",
             "布局选项",
@@ -87,6 +110,12 @@ impl Layouts {
                 .map(MapPart::Stick),
         );
         for part in parts {
+            if preset.mode == OutputMode::Gamepad
+                && draft.fn_layer
+                && !matches!(part, MapPart::Button(button) if button.shortcut_key())
+            {
+                continue;
+            }
             let modifier = part.is_fn_source(&preset);
             let (key, id, label, view) = match part {
                 MapPart::Button(button) => (
@@ -154,6 +183,15 @@ impl Layouts {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let preset = draft.effective()?;
         let mut model = Model::page("layout.options", "布局选项");
+        if let Some(button) = preset.fn_button {
+            if let Some(binding) = preset.shortcuts.get(&button) {
+                model.page.note = format!(
+                    "{} 用作 Fn，系统快捷键「{}」在此布局中不可用",
+                    self.device_button_name(button),
+                    self.describe(binding)
+                );
+            }
+        }
         let current_source = preset.fn_button.filter(|&button| {
             !preset.inherits_builtin_fn_source || self.has_editable_button(button)
         });
@@ -267,7 +305,11 @@ impl Layouts {
         );
         model.page.style = Style::Confirm;
         model.page.cursor = "layout.back".into();
-        let target = if draft.fn_layer {
+        let target = if draft.fn_layer
+            && matches!(part, MapPart::Button(key) if draft.patch.overrides_fn(key))
+        {
+            "跟随上一级"
+        } else if draft.fn_layer {
             "继承基础层"
         } else {
             "默认"
@@ -334,12 +376,15 @@ impl Layouts {
     pub(super) fn binding_page(&self, source: BindingSource, tab: BindingTab) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let preset = draft.effective()?;
+        if draft.target == EditTarget::Shortcuts {
+            return self.shortcut_binding(draft, source.button().ok_or(LayoutError::Changed)?);
+        }
         let current = source.binding(self, &preset, draft.fn_layer);
         let mut model = Model::page("layout.binding", format!("{}的绑定", source.title(self)));
         model.page.note = format!(
             "{} · 当前：{}",
             layer_name(draft.fn_layer),
-            binding_name(&current),
+            self.describe(&current),
         );
         let inherited = if let Some(button) = source.button() {
             let part = MapPart::Button(button);
@@ -351,11 +396,15 @@ impl Layouts {
             } else {
                 &draft.lower
             };
-            binding_name(&source.binding(self, base, false))
+            self.describe(&source.binding(self, base, false))
         };
         model.button(
             "layout.binding.inherit",
-            format!("继承 {inherited}"),
+            if draft.fn_layer {
+                "沿用基础层".to_owned()
+            } else {
+                format!("继承 {inherited}")
+            },
             Action::Binding(source, None),
         );
         add_target(
@@ -367,6 +416,50 @@ impl Layouts {
             Binding::Disabled,
             true,
         );
+        if let Some(button) = source.button().filter(|_| draft.fn_layer) {
+            let source = if draft.patch.overrides_fn(button) {
+                let mut inherit = Field::new("layout.binding.follow", "跟随上一级").action();
+                inherit.inline = true;
+                model.add(inherit, Action::Follow(button));
+                match draft.target {
+                    EditTarget::Temporary(_) => "本次覆盖",
+                    EditTarget::Owner(_) => "游戏覆盖",
+                    _ => "预设覆盖",
+                }
+            } else if draft.lower.owner_fn_keys.contains(&button) {
+                "游戏覆盖"
+            } else if draft.lower.preset_fn_keys.contains(&button) {
+                "预设覆盖"
+            } else if draft.lower.shortcuts.contains_key(&button) {
+                "系统默认"
+            } else {
+                "沿用基础层"
+            };
+            model.page.note.push_str(&format!(" · {source}"));
+            if matches!(current, Binding::SwitchApplication { .. })
+                && matches!(
+                    draft.target,
+                    EditTarget::Owner(_) | EditTarget::Temporary(Some(_))
+                )
+            {
+                model.page.note.push_str(" · 返回键跟随目标布局");
+            }
+            if let Some(binding) = draft
+                .lower
+                .shortcuts
+                .get(&button)
+                .filter(|b| Some(*b) != preset.fn_bindings.get(&button))
+            {
+                model
+                    .page
+                    .note
+                    .push_str(&format!(" · 已覆盖「{}」", self.describe(binding)));
+            }
+        }
+        if preset.mode == OutputMode::Gamepad && draft.fn_layer {
+            shortcuts::restricted_targets(&mut model, source, Some(&current));
+            return Ok(model);
+        }
         let mapped = draft.lower.mode == OutputMode::MappedXbox;
         if draft.lower.mode.game_mappings() {
             let value = match &current {
@@ -427,6 +520,9 @@ impl Layouts {
             }
         }
         add_binding_targets(&mut model, source, &current, tab, mapped);
+        if tab == BindingTab::System {
+            shortcuts::application_target(&mut model, source, Some(&current));
+        }
         Ok(model)
     }
 
@@ -563,6 +659,7 @@ impl Layouts {
 
     fn editor_speed(&self, db: &Connection, draft: &Draft) -> Result<Option<Speed>> {
         match &draft.target {
+            EditTarget::Shortcuts => Ok(None),
             EditTarget::New(id) if id == store::VN_EXAMPLE_ID => Ok(Some(Speed::READING)),
             EditTarget::New(_) => Speed::global(db).map(Some),
             EditTarget::Named(id) => Speed::resolve(db, id).map(Some),
@@ -704,7 +801,9 @@ impl MapPart {
 
     fn value(self, layouts: &Layouts, preset: &Preset, fn_layer: bool) -> String {
         match self {
-            Self::Button(button) => binding_name(&layouts.button_binding(preset, button, fn_layer)),
+            Self::Button(button) => {
+                layouts.describe(&layouts.button_binding(preset, button, fn_layer))
+            }
             Self::Stick(right) => stick_layer_value(preset, right, fn_layer),
         }
     }

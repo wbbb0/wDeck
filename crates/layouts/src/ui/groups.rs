@@ -239,7 +239,9 @@ impl Layouts {
                 return Err(LayoutError::Changed);
             }
             let mut pointers = Vec::new();
-            if effective.binding_for_layer(button, draft.fn_layer) == Binding::Pointer {
+            if draft.target != EditTarget::Shortcuts
+                && effective.binding_for_layer(button, draft.fn_layer) == Binding::Pointer
+            {
                 let inherited = if draft.fn_layer {
                     &effective
                 } else {
@@ -258,7 +260,13 @@ impl Layouts {
                 for pointer in pointers.into_iter().filter(|&pointer| pointer != button) {
                     set_binding(patch, lower, fn_layer, pointer, Some(Binding::Disabled));
                 }
-                set_binding(patch, lower, fn_layer, button, binding);
+                if fn_layer {
+                    // An explicit base-layer choice must also mask shortcuts
+                    // that may move to this key in a later global edit.
+                    patch.fn_bindings.insert(button, binding);
+                } else {
+                    set_binding(patch, lower, false, button, binding);
+                }
             })?;
         } else if let BindingSource::Direction(GroupSource::Stick(right), direction) = source {
             self.change_patch(|patch, effective, lower, fn_layer| {
@@ -535,11 +543,7 @@ impl Layouts {
             }
             model.add(
                 Field::new(key, source.title(self))
-                    .value(binding_name(&source.binding(
-                        self,
-                        &effective,
-                        draft.fn_layer,
-                    )))
+                    .value(self.describe(&source.binding(self, &effective, draft.fn_layer)))
                     .action(),
                 Action::Open(View::Binding(
                     source,

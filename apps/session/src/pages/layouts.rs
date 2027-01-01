@@ -37,6 +37,42 @@ impl Pages {
 }
 
 impl Core {
+    // Consume the same discovered desktop IDs and Steam availability as Home.
+    // The picker needs neither launch commands nor the full icon catalog.
+    pub(crate) fn refresh_layout_applications(&mut self) -> Result<()> {
+        if self.pages.view_ref(LAYOUTS).is_none() {
+            return Ok(());
+        }
+        let mut rows: Vec<_> = self
+            .apps
+            .iter()
+            .map(|app| (app.id.clone(), app.title.clone()))
+            .collect();
+        if self.steam_icon.is_some() {
+            let index = crate::applications::steam_position(&self.apps);
+            rows.insert(index, (STEAM_APP_ID.into(), "Steam".into()));
+        }
+        match self.layouts.refresh_applications(&self.db, rows) {
+            Ok(effect) => self.layout_result(effect),
+            Err(error) => {
+                self.inform(error.to_string());
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn retire_temporary_layout(&mut self, owner: &str) -> Result<()> {
+        self.layouts.clear_temporary(Some(owner))?;
+        if matches!(self.pages.view_ref(LAYOUTS), Some(View::Layout(Some(id))) if id == owner)
+            && self.layouts.retained_page(Some(owner), false).is_none()
+        {
+            if let Err(error) = self.repaint_layout(View::Layout(Some(owner.into()))) {
+                self.inform(error.to_string());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn open_layout(&mut self, owner: Option<String>) -> Result<()> {
         let view = View::Layout(owner);
         if !self.layout_target_live(&view) {
@@ -114,6 +150,9 @@ impl Core {
         // Revoke the previous permit before switching the service. A failed
         // open must leave no way to send edits to either installation.
         self.pages.replace_tool_root(LAYOUTS, view.clone())?;
+        if !matches!(view, View::Sensitivity) && self.layouts.needs_application_catalog() {
+            self.refresh_layout_applications()?;
+        }
         let effect = match &view {
             View::LaunchLayout { install, .. } => {
                 self.layouts.open_launch(&self.db, &install.to_string())
@@ -265,7 +304,9 @@ impl Core {
         if effect.changed {
             self.library();
         }
-        if effect.changed || effect.speed_changed {
+        if effect.shortcuts_changed {
+            self.refresh_shortcut_route()?;
+        } else if effect.changed || effect.speed_changed {
             // Renew the route and X11 menu policy even for same-mode edits.
             if let Some(scene) = self
                 .focus
@@ -329,6 +370,80 @@ mod tests {
             assert!(!pages.layout_editor_allowed(next.revision, name));
             assert!(!pages.layout_editor_allowed(grant.revision, name));
         }
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn sidebar_actor_shortcut_selection_follows_catalog_and_instance() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+        present_actor(&mut core, Role::Home)?;
+        let desktop = |id: &str| wdeck_browse::DesktopApp {
+            id: id.into(),
+            title: "Demo".into(),
+            comment: String::new(),
+            icon: String::new(),
+            path: "fixture.desktop".into(),
+        };
+        core.apps = vec![desktop("one.desktop")];
+        core.steam_icon = Some(String::new());
+        core.refresh_layout_applications()?;
+        assert!(core.layouts.needs_application_catalog());
+        let press = |core: &mut Core, key: &str| {
+            let revision = core.pages.permits[&LAYOUTS].wire.revision;
+            core.field(LAYOUTS, revision, key, String::new())
+        };
+        let open = |core: &mut Core| -> Result<String> {
+            core.open(Role::Home, Route::Layouts)?;
+            let task = present_actor(core, LAYOUTS)?;
+            for key in [
+                "layout.shortcuts",
+                "layout.shortcut.Down",
+                "layout.binding.system.SwitchApplication",
+            ] {
+                press(core, key)?;
+            }
+            Ok(task)
+        };
+        let task = open(&mut core)?;
+        let first = core.pages.permits[&LAYOUTS].wire.clone();
+        let steam = format!("layout.app.{STEAM_APP_ID}");
+        assert!(first.field(&steam).is_some());
+        assert!(first.field("layout.app.one.desktop").is_some());
+        core.apps = vec![desktop("two.desktop")];
+        core.steam_icon = None;
+        core.refresh_layout_applications()?;
+        let second = core.pages.permits[&LAYOUTS].wire.clone();
+        assert!(second.field(&steam).unwrap().disabled);
+        assert!(second.field("layout.app.one.desktop").unwrap().disabled);
+        assert!(second.field("layout.app.two.desktop").is_none());
+        core.field(
+            LAYOUTS,
+            first.revision,
+            "layout.app.one.desktop",
+            String::new(),
+        )?;
+        assert_eq!(core.pages.permits[&LAYOUTS].wire.id, "layout.applications");
+        core.go("home")?;
+        present_actor(&mut core, Role::Home)?;
+        core.lost_management(LAYOUTS)?;
+        assert!(core.layouts.needs_application_catalog());
+        assert_ne!(task, open(&mut core)?);
+        let key = "layout.app.two.desktop";
+        core.field(LAYOUTS, second.revision, key, String::new())?;
+        assert_eq!(core.pages.permits[&LAYOUTS].wire.id, "layout.applications");
+        press(&mut core, key)?;
+        press(&mut core, "layout.save")?;
+        assert_eq!(
+            core.layouts.preset(&core.db, None)?.fn_bindings[&wdeck_input::Button::Down],
+            wdeck_input::Binding::SwitchApplication {
+                id: "two.desktop".into()
+            }
+        );
+        Ok(())
     }
 
     #[test]

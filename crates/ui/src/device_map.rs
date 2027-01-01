@@ -152,7 +152,17 @@ impl Context {
             return Vec::new();
         };
         let mut rows = Vec::new();
-        rows.push(hint(Nav::Lt, "布局选项", Emphasis::Normal, false));
+        if let Some(field) = panel.page.field("layout.options") {
+            rows.push(hint(
+                Nav::Lt,
+                &field.label,
+                Emphasis::Normal,
+                field.disabled,
+            ));
+        }
+        if let Some((field, tone)) = panel.footer(Nav::B) {
+            rows.push(hint(Nav::B, &field.label, tone, field.disabled));
+        }
         if let Some((f, tone)) = panel.footer(Nav::Y) {
             rows.push(hint(Nav::Y, &f.label, tone, f.disabled));
         }
@@ -197,6 +207,7 @@ impl Context {
             .into(),
             view: face.id().into(),
             aspect: face.aspect(map.device),
+            picking: page.field("layout.options").is_none(),
             can_layer: page.field("layout.layer").is_some_and(|f| f.checked("")),
             fn_layer: map.fn_layer,
             layer: if map.fn_layer { "Fn 层" } else { "基础层" }.into(),

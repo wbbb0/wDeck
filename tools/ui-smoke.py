@@ -5269,6 +5269,23 @@ def exercise_device_map(app, out, tmp, role):
         send(link, {"Theme": dict(light=True, accent=4)})
         nav("lb")
         snap("ally-light")
+        if role == {"app": "layouts"}:
+            # A one-layer key picker uses the same diagram without layout editing actions.
+            allowed = {"layout.button." + name for name in ("South", "North", "Up", "Down", "LeftShoulder")}
+            page.update(id="layout.shortcut.key", title="选择按键", revision=page["revision"] + 1,
+                        fields=[dict(f, value="未分配") for f in page["fields"] if f["key"] in allowed])
+            page["device_map"].update(device="PocketDs", fn_layer=True,
+                                      items=[dict(item, reset="", inherited=False)
+                                             for item in items if item["key"] in allowed])
+            send(link, {"Page": page})
+            device, face = "PocketDs", "front"
+            snap("shortcut-key")
+            pointer("figure", 569, 351)
+            expect("button.South")
+            nav("lt", "rb", "x", "lb", "a")
+            expect("button.LeftShoulder")
+            nav("lb", "a")
+            expect("button.South")
         print(role, "device views, layers, guarded system keys and reset shortcuts passed")
 
 
@@ -5398,10 +5415,14 @@ def exercise_binding_picker(app, out, tmp, role):
         system = (row("system", ["VolumeUp", "VolumeDown", "Mute"], ["音量提高", "音量降低", "静音"])
                   + row("system", ["BrightnessUp", "BrightnessDown", "DoNotDisturb"], ["亮度提高", "亮度降低", "免打扰"])
                   + row("system", ["Home", "Previous", "Switcher", "Sidebar", "PowerMenu"],
-                        ["主页", "上一应用", "后台", "侧栏", "电源菜单"]))
+                        ["主页", "上一应用", "后台", "侧栏", "电源菜单"])
+                  + row("system", ["ToggleKeyboard", "Screenshot", "SwitchApplication"],
+                        ["显示或收起主屏键盘", "截图", "切换应用"]))
         show("system", system)
         nav("right", "right", "down", "a")
         expect("system.DoNotDisturb")
+        nav("down", "down", "right", "a")
+        expect("system.SwitchApplication")
         click(-330, 119)
         expect("inherit")
         click(-110, 119)
@@ -5478,6 +5499,23 @@ def exercise_binding_picker(app, out, tmp, role):
         expect("prev")
         click(-256, 181)
         expect("tab.gamepad")
+        if role == {"app": "layouts"}:
+            # A rescan can insert an application before the visible page. The
+            # service freezes its order while refreshing names and availability.
+            rows = [dict(template, key=f"layout.app.{i}.desktop", label=f"App {i}")
+                    for i in range(48)]
+            picker = dict(base, id="layout.applications", style="List", title="选择应用",
+                          cursor=rows[0]["key"], fields=rows)
+            revision += 1
+            send(link, {"Page": dict(picker, revision=revision)})
+            nav(*(["down"] * 47))
+            fence()
+            revision += 1
+            rows[1].update(disabled=True, detail="暂不可用")
+            rows[47].update(label="App forty-seven")
+            send(link, {"Page": dict(picker, revision=revision)})
+            nav("a")
+            expect_page_field(link, revision, rows[47]["key"])
         print(role, "binding tabs, physical rows, group entry and combo editing passed")
 
 

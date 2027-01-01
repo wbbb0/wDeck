@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """wDeck signed release relay. Run the installed copy with python3 -I -B."""
 import argparse
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -585,6 +586,82 @@ def compatible_record(first, second):
             (first["serial"] != second["serial"] and first["tag"] != second["tag"]))
 
 
+def system_registration_present():
+    # A protected root marker is only evidence of possible management, never
+    # proof of disabled components. Do not inspect its private state contents.
+    for path in (Path("/var/lib/wdeck-system"), Path("/etc/wdeck-system")):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        return True
+    return False
+
+
+def system_inventory():
+    """Read-only root service query. Never Reserve, Apply or request auth."""
+    bus = None
+    try:
+        import dbus
+        bus = dbus.SystemBus(private=True)
+        bus.start_service_by_name("org.wdeck.System1", 0)
+        owner = bus.get_name_owner("org.wdeck.System1")
+        require(bus.get_unix_user(owner) == 0, "system-state")
+        remote = bus.get_object(owner, "/org/wdeck/System1", introspect=False)
+        raw = remote.get_dbus_method("Inventory", "org.wdeck.System1")(timeout=5, byte_arrays=True)
+        require(bus.get_name_owner("org.wdeck.System1") == owner, "system-state")
+        require(len(raw) <= 8192, "system-state")
+        result = decode(bytes(raw))
+        require(set(result) == {"version", "components", "pending"} and type(result["version"]) is int
+                and result["version"] == 1 and type(result["components"]) is dict
+                and result["components"].keys() == INSTALL["SYSTEM_COMPONENTS"].keys(), "system-state")
+        for state in result["components"].values():
+            require(type(state) is dict and set(state) == {"status", "version", "digest", "protocol", "rollback"}
+                    and type(state["rollback"]) is bool, "system-state")
+            if state["status"] == "enabled":
+                require(type(state["digest"]) is str and HEX.fullmatch(state["digest"])
+                        and state["version"] == state["digest"] and valid_number(state["protocol"]), "system-state")
+            else:
+                require(state["status"] in ("absent", "unavailable", "missing", "conflict", "recovering")
+                        and all(state[key] is None for key in ("digest", "version", "protocol")), "system-state")
+        pending = result["pending"]
+        require(pending is None or type(pending) is dict and set(pending) == {"operation", "target", "component"}
+                and type(pending["operation"]) is str and re.fullmatch("[0-9a-f]{32}", pending["operation"])
+                and type(pending["target"]) is str and HEX.fullmatch(pending["target"])
+                and pending["component"] in INSTALL["SYSTEM_COMPONENTS"], "system-state")
+        return result
+    except ImportError:
+        return None
+    except Exception as error:
+        # An invalid reply is unknown as well; never infer disabled components.
+        if isinstance(error, Failure):
+            raise
+        return None
+    finally:
+        if bus is not None:
+            bus.close()
+
+
+def remove_owned_tree(root, names):
+    """Bounded cleanup after a caller has checked ownership and its full shape."""
+    snapshot = {}
+    for path in root.rglob("*"):
+        name = path.relative_to(root).as_posix()
+        info = path.lstat()
+        require(name in names and info.st_uid == os.getuid() and not info.st_mode & 0o077
+                and (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1), "materials")
+        snapshot[path] = info
+        require(len(snapshot) <= INSTALL["MAX_FILES"] + len(INSTALL["TREE_DIRS"]), "materials")
+    for path in sorted(snapshot, key=lambda item: len(item.parts), reverse=True):
+        info = snapshot[path]
+        require(os.path.samestat(info, path.lstat()), "changed")
+        path.rmdir() if stat.S_ISDIR(info.st_mode) else path.unlink()
+    root.rmdir()
+    INSTALL["sync_dir"](root.parent)
+
+
 class Journal:
     def __init__(self, base):
         self.base = base
@@ -593,6 +670,195 @@ class Journal:
         self.running = HERE.parent.parent.name
         self.releases = base / "releases"
         self.library = None
+
+    @property
+    def materials(self):
+        return self.base / "update-materials"
+
+    def material_record(self):
+        if not os.path.lexists(self.materials):
+            return None
+        INSTALL["private"](self.materials)
+        names = set()
+        for path in self.materials.iterdir():
+            require(path.name in {"record.json", "release.json", "release.sig", "bundle"}
+                    and len(names) < 4, "materials")
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_nlink == 1 and not info.st_mode & 0o077, "materials")
+            names.add(path.name)
+        require("record.json" in names, "materials")
+        record = decode(read_regular(self.materials / "record.json", INSTALL["MAX_LAYOUT"], private=True))
+        require(set(record) in ({"version", "trust", "manifest", "release", "size"},
+                               {"version", "trust", "manifest", "release", "size", "cleanup"})
+                and valid_number(record["size"], MAX_BYTES) and type(record["version"]) is int
+                and record["version"] == 1 and record["trust"] == digest(encode(self.trust))
+                and type(record["manifest"]) is str and HEX.fullmatch(record["manifest"]), "materials")
+        validate_release(record["release"])
+        if "cleanup" not in record:
+            require(len(names) == 4, "materials")
+        else:
+            cleanup = record["cleanup"]
+            require(type(cleanup) is dict and "" in cleanup and len(cleanup) <= INSTALL["MAX_FILES"] + len(INSTALL["TREE_DIRS"]) + 1
+                    and cleanup.keys() <= INSTALL["ALLOWED"] | INSTALL["TREE_DIRS"] | {""}
+                    and all(type(meta) is list and len(meta) == 7 and all(type(n) is int for n in meta)
+                            for meta in cleanup.values()), "materials")
+        return record
+
+    def retain(self, doc, scratch, source, github):
+        record = {"version": 1, "size": doc["size"], "trust": digest(encode(self.trust)),
+                  "manifest": digest(read_regular(scratch / "release.json", MAX_MANIFEST)), "release": release(doc)}
+        before = self.material_record()
+        if before is not None:
+            if before == record:
+                return
+            require(before["release"] in (self.data["current"], self.data["active"], self.data["previous"]), "materials-conflict")
+            remove_owned_tree(self.materials, {"record.json", "release.json", "release.sig", "bundle"})
+        if not (scratch / "bundle").exists():
+            if github:
+                github.download(doc["tag"] + ".tar.xz", scratch / "bundle", doc["size"], progress=True)
+            else:
+                fetch(source, doc["tag"] + ".tar.xz", scratch / "bundle", doc["size"], progress=True)
+        with (scratch / "bundle").open("rb") as stream:
+            require(os.fstat(stream.fileno()).st_size == doc["size"]
+                    and hashlib.file_digest(stream, "sha256").hexdigest() == doc["sha256"], "checksum")
+        require(shutil.disk_usage(self.base).free >= doc["size"] + RESERVE, "space")
+        stage = scratch / "retained"
+        stage.mkdir(mode=0o700)
+        for name in ("release.json", "release.sig", "bundle"):
+            with (scratch / name).open("rb") as source, (stage / name).open("xb") as out:
+                shutil.copyfileobj(source, out, 512 * 1024)
+        save(stage / "record.json", record)
+        sync_tree(stage)
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        require(rename(-100, os.fsencode(stage), -100, os.fsencode(self.materials), 1) == 0, "materials-conflict")
+        INSTALL["sync_dir"](self.base)
+
+    def resumed(self, scratch):
+        record = self.material_record()
+        require(record is not None and "cleanup" not in record, "materials")
+        doc, stamp = manifest(self.trust, scratch, str(self.materials))
+        require(stamp == record["manifest"] and release(doc) == record["release"], "materials")
+        self.accept(doc, stamp)
+        require(doc["size"] == record["size"], "materials")
+        emit(event="verifying")
+        with (self.materials / "bundle").open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                    and not info.st_mode & 0o077 and info.st_size == doc["size"], "materials")
+            checksum, count, last = hashlib.sha256(), 0, time.monotonic()
+            while chunk := stream.read(512 * 1024):
+                count += len(chunk)
+                require(count <= doc["size"], "size")
+                checksum.update(chunk)
+                now = time.monotonic()
+                if now - last >= 0.25 or count == doc["size"]:
+                    emit(event="verify_progress", bytes=count, total=doc["size"])
+                    last = now
+            require(count == doc["size"] and checksum.hexdigest() == doc["sha256"], "checksum")
+            stream.seek(0)
+            try:
+                INSTALL["inspect_archive"](stream)
+            except SystemExit:
+                raise Failure("incompatible") from None
+        return doc
+
+    def component_gate(self, target, *, recovery=False, inventory=...):
+        layouts = []
+        for item in (self.data["active"], target, self.fallback()):
+            if item is not None:
+                directory = self.releases / item["tag"]
+                try:
+                    validated(directory, item)
+                except (Failure, OSError):
+                    if recovery and item != target:
+                        continue
+                    raise
+                layouts.append(INSTALL["release_layout"](directory))
+        if inventory is Ellipsis:
+            inventory = system_inventory()
+        remembered = self.base / "update-components.json"
+        managed = set()
+        if os.path.lexists(remembered):
+            data = decode(read_regular(remembered, 512, private=True))
+            require(set(data) == {"version", "managed"} and data["version"] == 1
+                    and type(data["managed"]) is list and all(type(x) is str for x in data["managed"])
+                    and set(data["managed"]) <= INSTALL["SYSTEM_COMPONENTS"].keys(), "system-state")
+            managed = set(data["managed"])
+        if inventory is not None:
+            enabled = {key: {"digest": value["digest"], "protocol": value["protocol"]}
+                       for key, value in inventory["components"].items() if value["status"] == "enabled"}
+            observed = set(enabled) | {key for key, value in inventory["components"].items()
+                                       if value["status"] in ("missing", "conflict", "recovering")}
+            if observed - managed:
+                managed.update(observed)
+                save(remembered, {"version": 1, "managed": sorted(managed)})
+            if inventory["pending"] is not None or any(value["status"] in ("missing", "conflict", "recovering")
+                                                      for value in inventory["components"].values()):
+                return "system-recovery"
+            if not component_compatibility(layouts, enabled)["compatible"]:
+                return "system-incompatible"
+            unknown = {key for key, value in inventory["components"].items() if value["status"] == "unavailable"}
+            if managed & unknown:
+                return "system-unavailable"
+            if not unknown:
+                return None
+        elif managed or system_registration_present():
+            return "system-unavailable"
+        # No managed installation was observed. Preserve legacy protocol 1;
+        # optional new materials do not install or replace any system files.
+        for layout in layouts:
+            if layout is not None and (not layout["protocol"]["min"] <= 1 <= layout["protocol"]["max"]
+                    or any(not component["optional"] for component in layout["components"])):
+                return "system-required"
+        return None
+
+    def discard_materials(self, request, scratch):
+        record = self.material_record()
+        require(record is not None and request.get("proof") == self.token("discard", record), "changed")
+        item = record["release"]
+        require(self.data["current"] == self.data["active"] and self.running == self.data["current"]["tag"]
+                and (item == self.data["prepared"] or "cleanup" in record and self.data["prepared"] is None)
+                and item not in (self.data["current"], self.data["active"], self.data["previous"]), "changed")
+        self.library = request.get("library")
+        link = self.selection_link()
+        final = self.releases / item["tag"]
+        snapshot = None if "cleanup" in record else validated(final, item)
+        self.consistent(None, link)
+        approve(request["proof"])
+        self.consistent(None, link)
+        require(self.material_record() == record, "changed")
+        if snapshot is not None:
+            require(evidence(final) == snapshot, "changed")
+            record = dict(record, cleanup={name: list(meta) for name, meta in snapshot.items()})
+            save(self.materials / "record.json", record)
+        if os.path.lexists(final):
+            cleanup = record["cleanup"]
+            info = final.lstat()
+            require(stat.S_ISDIR(info.st_mode) and [info.st_dev, info.st_ino] == cleanup[""][:2], "changed")
+            paths = []
+            for path in final.rglob("*"):
+                name, info = path.relative_to(final).as_posix(), path.lstat()
+                require(name in cleanup and info.st_uid == os.getuid() and not info.st_mode & 0o077, "materials")
+                expected = cleanup[name]
+                current = [info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns,
+                           info.st_size, info.st_mode, info.st_nlink]
+                require(stat.S_ISDIR(info.st_mode) and current[:2] == expected[:2]
+                        or stat.S_ISREG(info.st_mode) and current == expected, "changed")
+                paths.append((path, info))
+            for path, info in sorted(paths, key=lambda pair: len(pair[0].parts), reverse=True):
+                require(os.path.samestat(info, path.lstat()), "changed")
+                path.rmdir() if stat.S_ISDIR(info.st_mode) else path.unlink()
+            final.rmdir()
+            INSTALL["sync_dir"](final.parent)
+        self.data["prepared"] = None
+        if self.data["pending"] == item:
+            self.data["pending"] = None
+        save(self.file, self.data)
+        self.materials.rename(scratch / "retired")
+        INSTALL["sync_dir"](self.base)
+        self.report(discarded=item["tag"])
 
     def selected(self):
         tag = self.selection_link()[0]
@@ -693,6 +959,7 @@ class Journal:
         self.consistent(None, link)
         require(evidence(directory) == tree, "changed")
         if item != active:
+            require(self.component_gate(item, recovery=item["serial"] < active["serial"]) is None, "system-required")
             state["previous"] = active
             state["active"] = item
             save(self.file, state)
@@ -765,6 +1032,7 @@ class Journal:
         require(expected_library is None or self.library == expected_library, "incompatible")
         final = self.releases / item["tag"]
         tree = validated(final, item)
+        require(self.component_gate(item, recovery=True) is None, "system-required")
 
         def recheck():
             require(self.selection_link() == link and self.state() == self.data
@@ -826,16 +1094,62 @@ class Journal:
     def token(self, operation, target):
         return digest(encode([operation, self.running, self.data, target]))
 
-    def report(self, candidate=None, github=None):
+    def relogin_required(self):
+        try:
+            current = self.data["current"]
+            running = next(item for item in (self.data["active"], self.data["previous"], current)
+                           if item is not None and item["tag"] == self.running)
+            source, target = self.releases / self.running, self.releases / current["tag"]
+            before = validated(source, running)
+            after = validated(target, current)
+            guard = source / "platform/armada/core-handoff.py"
+            if not guard.is_file():
+                return True
+            resident = runpy.run_path(str(guard))["RESIDENT"]
+            hashes = []
+            for root in (source, target):
+                lines = read_regular(root / "SHA256SUMS", 16384).decode("ascii").splitlines()
+                manifest = {name: checksum for checksum, name in (line.split("  ", 1) for line in lines)}
+                require(resident <= manifest.keys(), "incompatible")
+                hashes.append({name: manifest[name] for name in resident})
+            require(evidence(source) == before and evidence(target) == after, "changed")
+            return hashes[0] != hashes[1]
+        except (Exception, SystemExit):
+            return True
+
+    def report(self, candidate=None, github=None, *, reason=None, discarded=None):
         current = self.data["current"]
         previous = self.fallback()
         changing = current["tag"] != self.running
         result = {"event": "status", "selected": current["tag"], "active": self.data["active"]["tag"],
-                  "channel": self.trust["channel"]}
+                  "channel": self.trust["channel"], "selected_serial": current["serial"],
+                  "source_kind": "github" if self.trust["source"] == GITHUB_LATEST else
+                                 "local" if self.trust["source"].startswith("/") else "https"}
+        if changing:
+            result["relogin_required"] = self.relogin_required()
         if previous and previous["tag"] != current["tag"]:
             result.update(previous=previous["tag"], rollback=self.token("rollback", previous))
+        record = self.material_record()
+        if (record is not None and (record["release"] == self.data["prepared"] or "cleanup" in record)
+                and self.data["active"] == current and current["tag"] == self.running
+                and self.selection_link()[0] == current["tag"]
+                and record["release"] not in (current, self.data["active"], self.data["previous"])):
+            result.update(prepared=record["release"]["tag"], discard=self.token("discard", record))
+            if "cleanup" in record:
+                result["update_phase"] = "discarding"
+            else:
+                if reason is None:
+                    reason = self.component_gate(record["release"])
+                result.update(**{"continue": self.token("continue", record)}, prepared_size=record["size"],
+                              update_phase="system-required" if reason else "prepared",
+                              system_state="unknown" if reason == "system-unavailable" else "blocked" if reason else "verified")
+                if reason:
+                    result["reason"] = reason
+            candidate = None
+        if discarded is not None:
+            result["discarded"] = discarded
         if candidate and not changing and candidate["serial"] > current["serial"]:
-            result.update(candidate=candidate["tag"], size=candidate["size"],
+            result.update(candidate=candidate["tag"], size=candidate["size"], candidate_serial=candidate["serial"],
                           install=self.install_token(candidate, github))
             notes = github.notes if github else None
             if notes:
@@ -929,7 +1243,17 @@ class Journal:
         doc = github = None
         source = self.trust["source"] if local is None else request["source"]
         current = self.data["current"]
-        if op == "rollback":
+        if op == "continue":
+            record = self.material_record()
+            require(record is not None and request.get("proof") == self.token("continue", record), "changed")
+            token = request["proof"]
+            doc = self.resumed(scratch)
+            item = release(doc)
+            require("cleanup" not in record and item == self.data["prepared"]
+                    and item not in (current, self.data["active"], self.data["previous"])
+                    and current == self.data["active"]
+                    and current["tag"] == self.running, "changed")
+        elif op == "rollback":
             item = self.fallback()
             require(item and item["tag"] != current["tag"], "changed")
             token = self.token(op, item)
@@ -963,11 +1287,24 @@ class Journal:
         consistent()
         active = self.releases / current["tag"]
         current_tree = validated(active, current)
-        if doc:
+        if doc and op != "continue":
+            existing = self.material_record()
+            require(existing is None or existing["release"] in (
+                item, self.data["current"], self.data["active"], self.data["previous"]), "materials-conflict")
             final, target_tree = self.prepare(doc, scratch, source, github)
         else:
             final = self.releases / item["tag"]
             target_tree = validated(final, item)
+        reason = self.component_gate(item)
+        if reason:
+            if doc and op != "continue":
+                self.retain(doc, scratch, source, github)
+            if self.data["pending"] == item:
+                self.data["pending"] = None
+                save(self.file, self.data)
+            require(op != "rollback", reason)
+            self.report(reason=reason)
+            return
         if self.data["pending"] != item:
             self.intent(item)
 
@@ -978,6 +1315,7 @@ class Journal:
                         and current_tree == evidence(active) and target_tree == evidence(final), "changed")
             except OSError:
                 raise Failure("changed") from None
+            require(self.component_gate(item) is None, "system-required")
 
         before_switch()
         if local is None:
@@ -988,6 +1326,9 @@ class Journal:
         require(self.selection_link()[0] == item["tag"] and self.state() == self.data
                 and decode(read_regular(self.config, 8192, private=True)) == self.trust, "changed")
         self.finish()
+        record = self.material_record()
+        if record is not None and record["release"] == item:
+            remove_owned_tree(self.materials, {"record.json", "release.json", "release.sig", "bundle"})
         self.report()
 
 
@@ -1017,8 +1358,10 @@ def reclaim(base):
                 and (st.st_dev, st.st_ino) == (info["dev"], info["inode"]), "scratch")
         mount = private_mount(releases)
         require(private_mount(root) == mount, "scratch")
-        directories = {"unpacked"} | {"unpacked/" + item for item in INSTALL["TREE_DIRS"]}
+        directories = {"unpacked", "retained", "retired"} | {"unpacked/" + item for item in INSTALL["TREE_DIRS"]}
         regular = {"release.json", "release.sig", "pinned.der", "bundle", "github.json"}
+        regular.update(prefix + "/" + name for prefix in ("retained", "retired")
+                       for name in ("record.json", "release.json", "release.sig", "bundle"))
         regular.update("unpacked/" + item for item in INSTALL["ALLOWED"])
         # Validate the bounded shape before removing anything. Don't follow symlinks.
         todo, checked = [root], []
@@ -1129,10 +1472,14 @@ def run():
             return
         require(len(sys.argv) == 1)
         request = read_command()
-        require(request.get("op") in ("activate", "inspect", "check", "install", "rollback"))
+        require(request.get("op") in ("activate", "inspect", "check", "install", "rollback", "continue", "discard"))
         journal.load()
         if request["op"] == "activate":
             journal.activate(request.get("library"), request.get("require_selected") is True)
+            return
+        if request["op"] == "discard":
+            with workspace(base) as root:
+                journal.discard_materials(request, root)
             return
         if request["op"] == "inspect":
             journal.report()

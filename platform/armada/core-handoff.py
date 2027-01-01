@@ -155,6 +155,16 @@ class Guard:
         api["database_ready"](self.base, identity)
         return identity
 
+    @staticmethod
+    def components(api, journal, target):
+        try:
+            inventory = api["system_inventory"]() if "system_inventory" in api else None
+            if hasattr(journal, "component_gate"):
+                require(journal.component_gate(target, inventory=inventory) is None, "incompatible")
+            return inventory
+        except api["Failure"]:
+            raise Refusal("incompatible") from None
+
     def preflight(self, release, expected=None):
         # The caller owns install.lock. This path deliberately has no
         # Journal.load(), including for an ordinary startup with a pending B.
@@ -182,12 +192,13 @@ class Guard:
                     and list(actual.selection_link()) == link, "changed")
             journal = actual
         tree_b = using["validated"](chosen, target)
+        components = self.components(using, journal, target)
         require(self.resident(self.origin) == self.outer and self.resident(chosen) == self.outer,
                 "incompatible")
         library = self.library(using)
         require(list(journal.selection_link()) == link and journal.state() == journal.data
                 and seat() == login, "changed")
-        generation = [journal.data, journal.trust, login, library, link, tree_a, tree_b, self.outer]
+        generation = [journal.data, journal.trust, login, library, link, tree_a, tree_b, self.outer, components]
         binding = hashlib.sha256(using["encode"](generation)).hexdigest()
         proof = dict(source=source, target=target, binding=binding, library=library)
         require(expected is None or expected == proof, "changed")
@@ -205,6 +216,10 @@ class Guard:
             private_dir(path)
             require(armed.api["evidence"](path) == tree, "changed")
         require(self.resident(self.origin) == self.outer, "incompatible")
+        components = self.components(armed.api, journal, armed.proof["target"])
+        generation = [armed.state, armed.trust, armed.login, armed.proof["library"], armed.link,
+                      armed.source_tree, armed.target_tree, self.outer, components]
+        require(hashlib.sha256(armed.api["encode"](generation)).hexdigest() == armed.proof["binding"], "changed")
 
     def activation(self, armed, *, restoring=False):
         journal = self.journal(armed.api)

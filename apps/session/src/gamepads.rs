@@ -5,6 +5,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 use wdeck_input::Gamepad;
 use wdeck_launcher::ProcessIdentity;
+use wdeck_layouts::{LayoutSource, Layouts, RuntimeLayout};
 use wdeck_platform::WindowInfo;
 mod diagnostics;
 pub(super) use diagnostics::History;
@@ -36,11 +37,10 @@ pub(super) fn proven(members: &[ProcessIdentity], w: &WindowInfo) -> bool {
 
 #[derive(Default)]
 pub(super) struct Route {
-    focus: Option<(u64, wdeck_input::OutputMode)>,
+    focus: Option<(u64, LayoutSource)>,
     active: bool,
     request: u64,
     desired: Option<Uuid>,
-    compiled_temporary: Option<Uuid>,
     warning: Option<(Instant, bool)>,
     last: Option<wdeck_input::PadState>,
 }
@@ -51,7 +51,6 @@ impl Route {
         self.focus = None;
         self.active = false;
         self.desired = None;
-        self.compiled_temporary = None;
         self.warning = None;
         self.last = None;
     }
@@ -59,18 +58,15 @@ impl Route {
     pub(super) fn prepare(
         &mut self,
         output: &focus::OutputPreparation,
-        mode: wdeck_input::OutputMode,
+        layout: &RuntimeLayout,
         installation: Option<&str>,
-        layouts: &wdeck_layouts::Layouts,
     ) {
         self.reset();
-        if mode.private_gamepad() && output.target.role.is_none() {
-            if let Some(id) = installation {
-                self.focus = Some((output.input_epoch, mode));
-                if mode == wdeck_input::OutputMode::MappedXbox {
-                    self.compiled_temporary = layouts.xbox_temporary_run(id);
-                }
-            }
+        if layout.preset.mode.private_gamepad()
+            && output.target.role.is_none()
+            && installation.is_some()
+        {
+            self.focus = Some((output.input_epoch, layout.source));
         }
     }
 
@@ -78,7 +74,7 @@ impl Route {
         self.focus.map(|(epoch, _)| epoch)
     }
 
-    pub(super) fn mode(&self, epoch: u64) -> Option<wdeck_input::OutputMode> {
+    pub(super) fn source(&self, epoch: u64) -> Option<LayoutSource> {
         self.focus.filter(|p| p.0 == epoch).map(|p| p.1)
     }
 
@@ -86,9 +82,9 @@ impl Route {
         self.active
     }
 
-    fn temporary_stale(&self, selected: Option<Uuid>, live: Option<Uuid>) -> bool {
-        self.compiled_temporary
-            .is_some_and(|run| selected != Some(run) || live != Some(run))
+    fn temporary_stale(&self, layouts: &Layouts, owner: &str, live: Option<Uuid>) -> bool {
+        matches!(self.focus, Some((_, LayoutSource::XboxRun(run)))
+            if live != Some(run) || layouts.xbox_temporary_run(owner) != Some(run))
     }
 
     pub(super) fn change(&mut self, next: Option<Uuid>) -> Option<u64> {
@@ -194,7 +190,7 @@ impl Core {
         request: u64,
         action: wdeck_input::SystemAction,
     ) -> bool {
-        if self.monitor.route.mode(generation) != Some(wdeck_input::OutputMode::MappedXbox)
+        if self.monitor.route.epoch() != Some(generation)
             || !self.managed
             || !self.monitor.seat.accepts_input()
             || !self.monitor.controls_ready()
@@ -212,7 +208,8 @@ impl Core {
         let current = self.tasks.isolated_pad(target, &self.pause).ok();
         let same = current.is_some_and(|binding| self.monitor.route.desired == Some(binding.run));
         same && !self.monitor.route.temporary_stale(
-            self.layouts.xbox_temporary_run(&target.task),
+            &self.layouts,
+            &target.task,
             current.map(|binding| binding.run),
         ) && (self.monitor.route.forwarding()
             || action == wdeck_input::SystemAction::ToggleKeyboard
@@ -223,7 +220,7 @@ impl Core {
                     .is_some_and(wdeck_input::PadState::forwarding))
     }
 
-    pub(super) fn sync_native(&mut self) -> Result<()> {
+    pub(super) fn sync_private_gamepad(&mut self) -> Result<()> {
         let Some(generation) = self.monitor.route.epoch() else {
             return Ok(());
         };
@@ -243,7 +240,8 @@ impl Core {
         let blocked = target.is_some() && binding.is_none();
         if target.is_some_and(|target| {
             self.monitor.route.temporary_stale(
-                self.layouts.xbox_temporary_run(&target.task),
+                &self.layouts,
+                &target.task,
                 binding.map(|binding| binding.run),
             )
         }) {
@@ -262,9 +260,7 @@ impl Core {
             }
         }
         if let Some(request) = self.monitor.route.change(binding.map(|b| b.run)) {
-            if self.monitor.route.mode(generation) == Some(wdeck_input::OutputMode::MappedXbox) {
-                self.focus.revoke_mapped_audio();
-            }
+            self.focus.revoke_mapped_audio();
             self.send_input(Input::RouteGamepad {
                 generation,
                 request,
@@ -326,22 +322,62 @@ mod tests {
         assert!(!route.accepts(again, true));
     }
     #[test]
-    fn temporary_compilation_is_invalid_even_if_the_same_run_regains_proof() {
+    fn only_following_the_run_patch_requires_its_continued_proof() -> Result<()> {
+        use wdeck_layouts::BuiltinLayout;
+        let db = rusqlite::Connection::open_in_memory()?;
+        wdeck_layouts::install_schema(&db)?;
+        let owner = Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO wdeck_layout_choices(owner,native) VALUES(?1,1)",
+            [&owner],
+        )?;
+        let mut layouts = Layouts::new(false).with_native(true);
         let id = Uuid::new_v4();
-        let mut route = Route {
-            compiled_temporary: Some(id),
-            ..Route::default()
+        layouts.set_xbox_run(&owner, Some(id));
+        let mut page = layouts.open(&db, Some(&owner))?.page.unwrap();
+        for key in [
+            "layout.temporary_edit",
+            "layout.button.South",
+            "layout.binding.disable",
+            "layout.save",
+        ] {
+            page = layouts.edit(&db, page.revision, key, "")?.page.unwrap();
+        }
+        let output = focus::OutputPreparation {
+            input_epoch: 4,
+            target: focus::Target {
+                window: 10,
+                task: owner.clone(),
+                app_id: 100,
+                role: None,
+            },
         };
+        let mut route = Route::default();
+        let manual = layouts.runtime(&db, Some(&owner), Some(BuiltinLayout::Xbox))?;
+        route.prepare(&output, &manual, None);
+        assert_eq!(route.epoch(), None);
+        route.prepare(&output, &manual, Some(&owner));
+        assert_eq!(
+            route.source(4),
+            Some(LayoutSource::Manual(BuiltinLayout::Xbox))
+        );
+        assert!(!route.temporary_stale(&layouts, &owner, None));
+        let followed = layouts.runtime(&db, Some(&owner), None)?;
+        route.prepare(&output, &followed, Some(&owner));
+        assert_eq!(route.source(4), Some(LayoutSource::XboxRun(id)));
         let first = route.change(Some(id)).unwrap();
-        assert!(!route.temporary_stale(Some(id), Some(id)));
-        assert!(route.temporary_stale(Some(id), None));
+        assert!(!route.temporary_stale(&layouts, &owner, Some(id)));
+        assert!(route.temporary_stale(&layouts, &owner, None));
         let retired = route.change(None).unwrap();
         assert!(!route.accepts(first, true));
         assert!(route.accepts(retired, false));
-        assert!(route.temporary_stale(None, Some(id)));
-        assert!(route.temporary_stale(None, Some(Uuid::new_v4())));
+        layouts.set_xbox_run(&owner, None);
+        layouts.set_xbox_run(&owner, Some(id));
+        assert!(route.temporary_stale(&layouts, &owner, Some(id)));
+        assert!(route.temporary_stale(&layouts, &owner, Some(Uuid::new_v4())));
         route.reset();
-        assert!(!route.temporary_stale(None, Some(id)));
+        assert!(!route.temporary_stale(&layouts, &owner, Some(id)));
+        Ok(())
     }
     #[test]
     fn only_sustained_unverified_routes_notify() {

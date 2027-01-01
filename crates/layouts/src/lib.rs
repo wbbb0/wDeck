@@ -6,9 +6,9 @@ use std::fmt;
 pub use store::{
     apply_saved_calibrations, associate, copy, delete, install_schema, list, name,
     name_with_gamepad, preset, preset_with_gamepad, rename, Direction, LayoutInfo, LayoutPatch,
-    DESKTOP_ID, GAMEPAD_ID,
+    LayoutSource, DESKTOP_ID, GAMEPAD_ID,
 };
-pub use ui::{LayoutEffect, LayoutSummary, Layouts};
+pub use ui::{LayoutEffect, LayoutSummary, Layouts, RuntimeLayout};
 
 /// Shared selection for the editor and input worker. No hardware detection in either.
 pub fn system_keys(device: wdeck_protocol::DeviceKind) -> wdeck_input::SystemKeys {
@@ -31,16 +31,17 @@ pub enum BuiltinLayout {
 impl BuiltinLayout {
     pub fn mode(self) -> wdeck_input::OutputMode {
         match self {
-            Self::Xbox => wdeck_input::OutputMode::Native,
+            Self::Xbox => wdeck_input::OutputMode::MappedXbox,
             Self::Desktop => wdeck_input::OutputMode::KeyboardMouse,
         }
     }
 
     pub fn preset(self, db: &rusqlite::Connection) -> Result<wdeck_input::Preset> {
-        match self {
-            Self::Xbox => Ok(wdeck_input::Preset::native()),
-            Self::Desktop => Ok(store::resolve(db, DESKTOP_ID)?.0.value),
-        }
+        let id = match self {
+            Self::Xbox => store::XBOX_ID,
+            Self::Desktop => DESKTOP_ID,
+        };
+        Ok(store::resolve(db, id)?.0.value)
     }
 }
 

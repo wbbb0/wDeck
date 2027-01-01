@@ -266,8 +266,7 @@ impl Core {
             self.library();
         }
         if effect.changed || effect.speed_changed {
-            // Changing output mode must renew the route and the X11 menu
-            // policy together, including Native -> Native preset edits.
+            // Renew the route and X11 menu policy even for same-mode edits.
             if let Some(scene) = self
                 .focus
                 .current

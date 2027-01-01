@@ -819,12 +819,12 @@ impl Core {
                 BuiltinLayout::Desktop => "键鼠".into(),
             },
         );
-        let mode = self
+        let effective = self
             .control
             .manual_layout(None, owner)
-            .map(BuiltinLayout::mode)
-            .or_else(|| summary.map(|s| s.mode));
-        if let Some(note) = self.game_input_note(mode) {
+            .map(|builtin| (builtin.mode(), wdeck_layouts::LayoutSource::Manual(builtin)))
+            .or_else(|| summary.map(|s| (s.mode, s.source)));
+        if let Some(note) = self.game_input_note(effective) {
             layout = layout.note(note);
         } else if !registered
             && self.control.layout_override == Some(BuiltinLayout::Xbox)

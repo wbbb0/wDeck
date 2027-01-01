@@ -485,11 +485,10 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     assert!(page(&core).field("yes").is_none());
     press(&mut core, "cancel")?;
     press(&mut core, "armada.reboot")?;
-    // Project the already authorized exit without queuing a real power action.
-    core.show_exit_wait(UPDATES, "restart");
-    assert!(core.pages.waiting_for_exit(UPDATES));
-    assert_eq!(page(&core).id, "leaving");
-    core.pop(UPDATES)?;
+    press(&mut core, "yes")?;
+    assert_eq!(page(&core).id, "power.wait");
+    press(&mut core, "cancel")?;
+    assert!(core.control.power_exit.is_none() && system.is_empty());
     assert_eq!(page(&core).id, "updates");
     Ok(())
 }

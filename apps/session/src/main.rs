@@ -943,18 +943,11 @@ impl Core {
             && self.control.leaving.is_none()
             && !self.control.idle.sleep_in_progress(now)
             && !self.busy()
+            && self.can_leave_unattended()
         {
             eprintln!("wDeck control lease unavailable, returning to stock");
             self.done = true;
         }
-    }
-    fn may_finish_exit(&self, seat: &scene::PowerSeat) -> bool {
-        self.managed
-            && self.monitor.sequence > 0
-            && seat.current()
-            && self.monitor.seat.accepts_input()
-            && !self.control.idle.sleep_in_progress(Instant::now())
-            && !self.busy()
     }
 
     /// Validate a normal exit while the queues and current UI are still live.
@@ -981,25 +974,11 @@ impl Core {
                 self.reject_core_exit()?;
                 continue;
             }
-            if matches!(
-                action,
-                workers::SystemAction::Shutdown | workers::SystemAction::Restart
-            ) {
-                if seat.current() && self.may_finish_power(role, action) && seat.still_active() {
-                    return Ok(Some(action));
-                }
-                self.done = false;
-                self.reject_power("会话或任务状态已变化，已取消电源操作")?;
-                continue;
-            }
-            if self.may_finish_exit(&seat) && seat.still_active() {
+            if seat.current() && self.may_finish_power(role, action) && seat.still_active() {
                 return Ok(Some(action));
             }
             self.done = false;
-            if self.pages.waiting_for_exit(role) {
-                self.pop(role)?;
-            }
-            self.inform("会话或任务状态已变化，已取消退出");
+            self.reject_power("会话或任务状态已变化，已取消电源操作")?;
         }
     }
 
@@ -1394,6 +1373,9 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     }
     let result = core.serve_until_exit(rx, clients);
     core.shutdown_capture();
+    // Release the native messaging socket and its lease before a successor
+    // can accept Firefox connections. Firefox owns all native transfers.
+    drop(std::mem::take(&mut core.browser_downloads));
     core.monitor.playtime.finish(&core.db, Instant::now());
     core.app_preferences.finish(&core.db);
     core.notices.shutdown();

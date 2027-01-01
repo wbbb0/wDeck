@@ -7,6 +7,8 @@ use wdeck_storage::downloads::Destination;
 pub(crate) mod files;
 use files::DownloadAction;
 mod actions;
+mod exit;
+pub(super) use exit::ExitReview;
 mod browser;
 pub(super) use browser::rule_editor;
 mod firefox;

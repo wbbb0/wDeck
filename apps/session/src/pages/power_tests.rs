@@ -113,7 +113,11 @@ impl Rig {
     }
 
     fn finish(&mut self, expected: SystemAction) -> Result<()> {
-        self.probe()?;
+        if expected == SystemAction::Logout {
+            self.core.power_tick()?;
+        } else {
+            self.probe()?;
+        }
         let Work::System(action, seat) = self.system.try_recv()? else {
             anyhow::bail!("expected system preflight")
         };
@@ -124,6 +128,119 @@ impl Rig {
             result: Ok(()),
         })
     }
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn stop_actor_exit_checks_download_attempts_and_cannot_replay_a_cancelled_grant() -> Result<()> {
+    use wdeck_storage::downloads::Destination;
+    for (key, expected) in [
+        ("return", SystemAction::Logout),
+        ("desktop", SystemAction::Desktop),
+        ("restart", SystemAction::Restart),
+        ("off", SystemAction::Shutdown),
+    ] {
+        let mut rig = Rig::new()?;
+        rig.click(key)?;
+        let old = rig.page().revision;
+        let d = &mut rig.core.downloads;
+        d.live = true;
+        let id = d.add(
+            &rig.core.db,
+            "https://example.invalid/game.zip?grant=temporary",
+            "",
+            Destination::select(&rig.core.paths.home)?,
+            true,
+        )?;
+        rig.core.field(HOME, old, "yes", String::new())?;
+        assert!(rig.runtime.is_empty() && rig.core.downloads.get(id).unwrap().live());
+        let review = rig.page();
+        assert_eq!(review.cursor, "cancel");
+        assert!(review
+            .field("exit.download.0")
+            .unwrap()
+            .detail
+            .contains("临时链接"));
+        assert!(!serde_json::to_string(review)?.contains("temporary"));
+        let rev = review.revision;
+        rig.click("yes")?;
+        assert!(!rig.core.admit_task() && rig.core.downloads.drained());
+        assert!(!rig.core.receive_browser_link(
+            Uuid::new_v4(),
+            crate::downloads::firefox::now_ns(),
+            "https://example.invalid/late"
+        ));
+        rig.click("cancel")?;
+        if expected != SystemAction::Logout {
+            let Start::SwitchProbe {
+                permit: Some(p), ..
+            } = rig.runtime.try_recv()?
+            else {
+                anyhow::bail!("expected preflight")
+            };
+            assert!(!p.current());
+        }
+        rig.core.field(HOME, rev, "yes", String::new())?;
+        assert!(rig.core.admit_task() && rig.runtime.is_empty() && rig.system.is_empty());
+        rig.core.download_tick()?;
+        assert!(!rig.core.downloads.get(id).unwrap().live());
+        rig.click(key)?;
+        rig.click("yes")?;
+        rig.finish(expected)?;
+        assert!(rig.core.done);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn stop_actor_preview_exit_has_no_system_or_external_window_authority() -> Result<()> {
+    let mut rig = Rig::new()?;
+    rig.core.managed = false;
+    rig.core.tasks.windows.push(tasks::tests::window());
+    rig.core.render_page(HOME)?;
+    rig.click("exit")?;
+    assert!(rig.page().field("exit.app.0").is_none());
+    rig.click("yes")?;
+    rig.core.power_tick()?;
+    assert!(rig.core.done && rig.runtime.is_empty() && rig.system.is_empty());
+    assert!(rig.core.control.transition.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn stop_actor_exit_requires_reconfirmation_after_an_application_restarts() -> Result<()> {
+    let mut rig = Rig::new()?;
+    rig.core.tasks.groups.insert(
+        "app:org.mozilla.firefox.desktop".into(),
+        vec![ProcessIdentity {
+            pid: 12,
+            start_ticks: 48,
+        }],
+    );
+    rig.click("restart")?;
+    let old = rig.page().revision;
+    assert!(rig
+        .page()
+        .field("exit.firefox")
+        .unwrap()
+        .detail
+        .contains("中断"));
+    rig.core
+        .tasks
+        .groups
+        .get_mut("app:org.mozilla.firefox.desktop")
+        .unwrap()[0]
+        .start_ticks += 1;
+    rig.click("yes")?;
+    assert_ne!(old, rig.page().revision);
+    assert!(rig.runtime.is_empty() && rig.system.is_empty());
+    rig.click("cancel")?;
+    rig.click("return")?;
+    assert!(rig.page().field("yes").unwrap().disabled);
+    assert!(rig.runtime.is_empty() && rig.system.is_empty());
+    Ok(())
 }
 
 #[test]

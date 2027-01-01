@@ -96,7 +96,7 @@ impl Core {
         {
             return Ok(());
         }
-        self.downloads.closing = self.download_leaving();
+        self.downloads.closing = self.download_leaving() || self.ending_session();
         self.downloads
             .sleep(self.control.idle.sleep_in_progress(Instant::now()));
         self.downloads.schedule(&self.db);

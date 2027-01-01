@@ -217,7 +217,15 @@ fn pause_sleep_and_close_preserve_eight_independent_prefixes() -> Result<()> {
     assert_eq!(f.state.resume(None), 0);
     let fourth = f.hold_ranges(3)?;
     f.state.pause(None);
-    f.stopped(fourth, 4)
+    assert!(!f.state.drained());
+    f.stopped(fourth, 4)?;
+    let until = Instant::now() + WAIT;
+    while !f.state.drained() {
+        ensure!(Instant::now() < until, "download subprocess did not retire");
+        thread::sleep(Duration::from_millis(5));
+    }
+    f.task().record.stage.as_ref().unwrap().open()?;
+    Ok(())
 }
 
 #[test]

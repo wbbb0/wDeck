@@ -277,7 +277,7 @@ fn batch(state: &Shared, events: &Sender<Event>, ready: &Receiver<()>) -> Result
 pub(super) fn run(state: Shared, events: Sender<Event>, ready: Receiver<()>) {
     loop {
         {
-            let queue = state.lock().unwrap();
+            let mut queue = state.lock().unwrap();
             if queue.closed {
                 return;
             }
@@ -288,8 +288,12 @@ pub(super) fn run(state: Shared, events: Sender<Event>, ready: Receiver<()>) {
                 }
                 continue;
             }
+            queue.running = true;
         }
-        if batch(&state, &events, &ready).is_err() {
+        let result = batch(&state, &events, &ready);
+        // A final receipt may precede Process::drop and waitpid.
+        state.lock().unwrap().running = false;
+        if result.is_err() {
             // Process has already been reaped. Do not recreate or retry a
             // request whose dispatch or response is uncertain.
             let failed = std::mem::take(&mut state.lock().unwrap().slots);

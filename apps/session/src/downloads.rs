@@ -199,6 +199,47 @@ impl Task {
             || self.record.plan.is_some()
             || self.record.seal.is_some()
     }
+    fn maintenance(&self) -> Option<Op> {
+        if self.record.plan.is_some() && !self.recovered {
+            Some(Op::Recover)
+        } else if self.record.remove
+            && !matches!(
+                self.record.problem,
+                Some(Problem::Changed | Problem::Review)
+            )
+        {
+            Some(Op::Remove)
+        } else {
+            None
+        }
+    }
+
+    pub fn exit_detail(&self) -> Option<&'static str> {
+        if self.done() || self.record.remove || self.finishing() && !self.live() {
+            return None;
+        }
+        let transient = self.record.plain.is_none() && self.has_url();
+        if !self.live() && !transient {
+            return None;
+        }
+        Some(if self.finishing() {
+            "暂停保存，已下载的文件会保留"
+        } else if !self.record.replay && self.record.issued {
+            "单次请求已使用，中断后需要新链接并从头下载"
+        } else if self.needs_reset() && transient {
+            "尚无可用断点，需要重新提供链接并从头下载"
+        } else if self.needs_reset() {
+            "尚无可用断点，中断后需要从头下载"
+        } else if transient && !self.record.replay {
+            "单次请求尚未发出，继续下载时需重新提供临时链接"
+        } else if transient {
+            "临时链接不会保存，继续下载时需重新提供"
+        } else if !self.record.replay {
+            "暂停单次下载，尚未发出请求"
+        } else {
+            "暂停下载，保留已保存的进度"
+        })
+    }
     pub fn speed(&self) -> u64 {
         if self.op == Op::Fetch {
             self.rate.read()
@@ -334,15 +375,23 @@ pub(crate) struct State {
 }
 impl State {
     pub fn resting(&self) -> bool {
-        !self.changed
-            && !self.tasks.iter().any(|t| {
-                t.dirty
-                    || t.live()
-                    || t.active()
-                    || t.record.remove
-                        && !matches!(t.record.problem, Some(Problem::Changed | Problem::Review))
-                    || t.record.plan.is_some() && !t.recovered
-            })
+        !self.changed && self.settled()
+    }
+    pub fn pending_write(&self) -> bool {
+        self.tasks.iter().any(|t| {
+            t.dirty
+                || matches!(t.op, Op::Plan | Op::Publish | Op::Recover | Op::Remove)
+                || t.maintenance().is_some()
+        })
+    }
+    pub fn drained(&self) -> bool {
+        self.settled() && self.pool.as_ref().is_none_or(transfer::Pool::idle)
+    }
+    fn settled(&self) -> bool {
+        !self
+            .tasks
+            .iter()
+            .any(|t| t.dirty || t.live() || t.active() || t.maintenance().is_some())
     }
     pub fn count(&self) -> usize {
         self.tasks.iter().filter(|t| t.live()).count()

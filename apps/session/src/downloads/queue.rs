@@ -209,12 +209,8 @@ impl State {
                     if t.active() || t.dirty || t.done() || t.wait.is_some_and(|at| at > now) {
                         return None;
                     }
-                    let op = if t.record.plan.is_some() && !t.recovered {
-                        Op::Recover
-                    } else if t.record.remove
-                        && !matches!(t.record.problem, Some(Problem::Review | Problem::Changed))
-                    {
-                        Op::Remove
+                    let op = if let Some(op) = t.maintenance() {
+                        op
                     } else if self.accepting() && !self.sleeping && t.live() {
                         if t.record.plan.is_some() {
                             Op::Publish

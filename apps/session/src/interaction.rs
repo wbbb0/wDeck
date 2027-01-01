@@ -928,28 +928,15 @@ impl Core {
                     } else {
                         self.reject_core_exit()?;
                     }
-                } else if matches!(
-                    action,
-                    workers::SystemAction::Shutdown | workers::SystemAction::Restart
-                ) {
-                    if result.is_ok() && seat.current() && self.may_finish_power(role, action) {
-                        self.control.transition = Some((role, action, seat));
-                        self.done = true;
-                    } else {
-                        self.reject_power(
-                            result
-                                .err()
-                                .unwrap_or("会话或任务状态已变化，已取消电源操作"),
-                        )?;
-                    }
-                } else if result.is_ok() && self.may_finish_exit(&seat) {
+                } else if result.is_ok() && seat.current() && self.may_finish_power(role, action) {
                     self.control.transition = Some((role, action, seat));
                     self.done = true;
                 } else {
-                    if self.pages.waiting_for_exit(role) {
-                        self.pop(role)?;
-                    }
-                    self.inform(result.err().unwrap_or("会话或任务状态已变化，已取消退出"));
+                    self.reject_power(
+                        result
+                            .err()
+                            .unwrap_or("会话或任务状态已变化，已取消电源操作"),
+                    )?;
                 }
             }
             Update::Sleeping(slept) => {

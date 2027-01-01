@@ -441,13 +441,17 @@ impl Core {
         }
         p
     }
+    pub(crate) fn ending_session(&self) -> bool {
+        self.control.leaving.is_some()
+            || self.control.power_exit.is_some()
+            || self.switching.exclusive()
+            || self.done
+    }
+
     // Call in the same actor turn as the business service's actual submission.
     // The service itself owns the busy state until its result has been consumed.
     pub(crate) fn admit_task(&mut self) -> bool {
-        self.control.leaving.is_none()
-            && self.control.power_exit.is_none()
-            && !self.switching.exclusive()
-            && !self.done
+        !self.ending_session()
             && self.monitor.seat.accepts_input()
             && !self.updater.frontend.writing()
             && self.control.idle.admit_work()
@@ -520,7 +524,7 @@ impl Core {
         }
         self.switching.exclusive()
             || self.updater.frontend.writing()
-            || (key != "sleep" && self.busy_except_frontend())
+            || (key != "sleep" && (self.busy_except_frontend() || self.power_blocker().is_some()))
     }
     pub(super) fn confirm_page(&self, key: &str) -> Page {
         let blocked = self.power_blocked(key);
@@ -530,6 +534,8 @@ impl Core {
             } else {
                 "将先请求应用正常退出。若有应用无法退出或有未保存的内容，会再次询问。".into()
             }
+        } else if blocked && self.power_blocker().is_some() {
+            self.power_blocker().unwrap_or("请等待后台任务完成").into()
         } else if blocked {
             let items = self
                 .card_list()
@@ -550,18 +556,16 @@ impl Core {
             "将结束当前 wDeck 会话".into()
         };
         Page::new(format!("confirm.{key}"), format!("{}？", power_label(key)))
-            .style(Style::Confirm)
             .note(message)
-            .fields([
-                Field::new("cancel", "取消").cancel(),
-                Field::new("yes", power_label(key))
-                    .off(blocked)
-                    .confirm(if key == "sleep" {
-                        Emphasis::Primary
-                    } else {
-                        Emphasis::Warning
-                    }),
-            ])
+            .confirmation(
+                Field::new("cancel", if key == "sleep" { "取消" } else { "稍后" }),
+                Field::new("yes", power_label(key)).off(blocked),
+                if key == "sleep" {
+                    Emphasis::Primary
+                } else {
+                    Emphasis::Warning
+                },
+            )
     }
     pub(super) fn quick_page(&self) -> Page {
         let mut p = Page::new("controls", "控制中心").style(Style::ControlCenter);
@@ -1154,11 +1158,8 @@ impl Core {
             self.inform("正在休眠，请稍后重试");
             return Ok(());
         }
-        if key == "exit" && !self.managed {
-            self.done = true;
-            return Ok(());
-        }
-        ensure!(self.managed, "no managed seat");
+        let preview = key == "exit" && !self.managed;
+        ensure!(self.managed || preview, "no managed seat");
         if key == "sleep" {
             if let Some(dialog) = self.pages.sleep_dialog(role) {
                 self.sleep_request(false, Some(dialog))?;
@@ -1166,37 +1167,16 @@ impl Core {
             return Ok(());
         }
         let (Some(action), Some(seat)) = (
-            SystemAction::parse(key, desktop),
+            if preview {
+                Some(SystemAction::Logout)
+            } else {
+                SystemAction::parse(key, desktop)
+            },
             self.monitor.seat.power_seat(),
         ) else {
             return Ok(());
         };
-        if matches!(action, SystemAction::Shutdown | SystemAction::Restart) {
-            return self.begin_power_exit(role, action, seat);
-        }
-        if !self
-            .control
-            .request_exit(role, action, seat, |work| self.workers.queue(work))
-        {
-            self.inform("系统正忙，请稍后重试");
-            return Ok(());
-        }
-        self.show_exit_wait(role, key);
-        Ok(())
-    }
-
-    pub(super) fn show_exit_wait(&mut self, role: Role, key: &str) {
-        let view = View::Confirm(key.to_owned());
-        if let Some(current) = self.pages.view_mut(role) {
-            *current = view.clone();
-        }
-        self.present(
-            role,
-            view,
-            Page::new("leaving", power_label(key))
-                .style(Style::Dialog)
-                .fields([Field::new("waiting", "正在等待系统响应…").readonly()]),
-        );
+        self.begin_power_exit(role, action, seat)
     }
 }
 

@@ -203,6 +203,9 @@ impl Core {
         key: &str,
         value: &str,
     ) -> Result<()> {
+        if self.ending_session() {
+            return Ok(());
+        }
         if key == "back" {
             return self.download_back(role, s);
         }

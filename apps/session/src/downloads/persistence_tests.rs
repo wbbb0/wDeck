@@ -6,6 +6,37 @@ pub(super) fn memory() -> Result<Connection> {
     Ok(db)
 }
 #[test]
+fn exit_requires_a_saved_checkpoint_or_an_explicit_restart_warning() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = memory()?;
+    let mut state = State::load(&db)?;
+    state.live = true;
+    let id = state.add(
+        &db,
+        "https://example.invalid/example",
+        "",
+        Destination::select(dir.path())?,
+        false,
+    )?;
+    let t = &mut state.tasks[0];
+    assert!(t.exit_detail().unwrap().contains("尚未发出"));
+    t.record.issued = true;
+    assert!(t.exit_detail().unwrap().contains("单次请求已使用"));
+    t.record.replay = true;
+    t.record.resumable = true;
+    assert!(t.exit_detail().unwrap().contains("从头下载"));
+    db.execute_batch("PRAGMA query_only=ON")?;
+    assert!(!t.save(&db));
+    state.pause(None);
+    assert!(state.pending_write() && !state.drained());
+    db.execute_batch("PRAGMA query_only=OFF")?;
+    state.schedule(&db);
+    assert!(state.drained() && !state.pending_write());
+    assert!(State::load(&db)?.get(id).unwrap().needs_reset());
+    Ok(())
+}
+
+#[test]
 fn only_explicit_grants_survive_as_requests() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let dest = Destination::select(dir.path())?;

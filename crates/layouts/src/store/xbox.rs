@@ -51,17 +51,20 @@ pub(super) fn save_profile(db: &Connection, id: &str, patch: &LayoutPatch) -> Re
 }
 
 fn patch(db: &Connection, owner: &str, base: &str) -> Result<LayoutPatch> {
+    let owner = owner_id(owner)?;
     let saved = db
         .query_row(
             "SELECT patch FROM wdeck_layout_xbox_patches_v1 WHERE owner=?1 AND base=?2",
-            params![owner_id(owner)?, base],
+            params![owner, base],
             |row| row.get::<_, String>(0),
         )
         .optional()?;
-    saved
-        .map(|saved| decode(&saved))
-        .transpose()
-        .map(Option::unwrap_or_default)
+    let Some(saved) = saved else {
+        return Ok(LayoutPatch::default());
+    };
+    let mut patch = decode(&saved)?;
+    Scope::xbox(&owner, base).load(db, &mut patch)?;
+    Ok(patch)
 }
 
 fn save_choice(db: &Connection, owner: &str, revision: i64, selected: Option<&str>) -> Result<()> {
@@ -75,8 +78,19 @@ fn save_choice(db: &Connection, owner: &str, revision: i64, selected: Option<&st
     Ok(())
 }
 
+fn owner_revision(db: &Connection, id: &str) -> Result<i64> {
+    Ok(db
+        .query_row(
+            "SELECT revision FROM wdeck_layout_owners WHERE owner=?1",
+            [owner_id(id)?],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
 pub(crate) fn assigned(db: &Connection, id: &str) -> Result<String> {
-    let revision = super::owner_row(db, id)?.revision;
+    let revision = owner_revision(db, id)?;
     let selected = db
         .query_row(
             "SELECT selected FROM wdeck_layout_xbox_owners_v1 WHERE owner=?1 AND owner_revision=?2",
@@ -124,7 +138,7 @@ pub(crate) fn select(db: &Connection, id: &str, preset: &str) -> Result<()> {
          ON CONFLICT(owner) DO UPDATE SET revision=revision+1",
         [&id],
     )?;
-    let revision = super::owner_row(&tx, &id)?.revision;
+    let revision = owner_revision(&tx, &id)?;
     save_choice(&tx, &id, revision, (preset != XBOX_ID).then_some(preset))?;
     tx.commit()?;
     Ok(())
@@ -138,7 +152,7 @@ pub(crate) fn configured(db: &Connection, id: &str) -> Result<ResolvedLayout> {
     }
     if selected != XBOX_ID {
         layout.owner_patch = patch(db, id, base_id(&selected))?;
-        layout.preset = layout.preset.apply(&layout.owner_patch)?;
+        layout.preset = layout.preset.apply_owner(&layout.owner_patch)?;
         if let Some(speed) = layout.speed {
             speed.apply(&mut layout.preset.value);
         }
@@ -153,7 +167,7 @@ pub(crate) fn editor_base(db: &Connection, id: &str) -> Result<(LayoutPreset, La
     let selected = assigned(db, id)?;
     let base = base_id(&selected);
     let patch = patch(db, id, base)?;
-    let revision = super::owner_row(db, id)?.revision;
+    let revision = owner_revision(db, id)?;
     Ok((resolve(db, base)?.0, patch, revision))
 }
 
@@ -165,13 +179,16 @@ pub(crate) fn save_game_override(
 ) -> Result<()> {
     let id = owner_id(id)?;
     let tx = db.unchecked_transaction()?;
-    if super::choice(&tx, &id)? != Some(true) || super::owner_row(&tx, &id)?.revision != expected {
+    if super::choice(&tx, &id)? != Some(true) || owner_revision(&tx, &id)? != expected {
         return Err(LayoutError::Changed);
     }
     let selected = assigned(&tx, &id)?;
     let base = base_id(&selected);
     resolve(&tx, base)?.0.apply(&patch)?;
     let revision = expected.checked_add(1).ok_or(LayoutError::Changed)?;
+    let mut patch = patch;
+    let actions =
+        Scope::xbox(&id, base).project(&mut patch, OutputMode::MappedXbox, &LayoutPatch::default());
     let empty = patch == LayoutPatch::default();
     if empty {
         tx.execute(
@@ -185,6 +202,7 @@ pub(crate) fn save_game_override(
             params![&id, base, encode(&patch)?],
         )?;
     }
+    actions.save(&tx, revision)?;
     let selected = match (base == XBOX_ID, empty) {
         (true, true) => None,
         (true, false) => Some(GAME_XBOX_ID),

@@ -1011,7 +1011,16 @@ pub(crate) fn sanitize_environment(command: &mut Command) {
             }
         }
     }
+    configure_x11(command);
+}
+
+/// Keep tracked windows on the session's X display. The Gamescope Wayland
+/// socket belongs to the compositor and is not a full desktop endpoint.
+pub fn configure_x11(command: &mut Command) {
     command
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
         .env("SDL_VIDEODRIVER", "x11")
         .env("GDK_BACKEND", "x11")
         .env("QT_QPA_PLATFORM", "xcb")
@@ -1313,6 +1322,48 @@ printf 'host %s' "$?" > orderly
         assert!(!process::same_process(windows.owners[0]));
         assert!(other.try_wait().unwrap().is_none());
         assert!(other.wait().unwrap().success());
+    }
+
+    #[test]
+    fn x11_overrides_explicit_backends_without_game_environment_cleanup() {
+        let mut command = Command::new("/bin/true");
+        let expected = [
+            ("SDL_VIDEODRIVER", "x11"),
+            ("GDK_BACKEND", "x11"),
+            ("QT_QPA_PLATFORM", "xcb"),
+            ("CLUTTER_BACKEND", "x11"),
+            ("MOZ_ENABLE_WAYLAND", "0"),
+            ("ELECTRON_OZONE_PLATFORM_HINT", "x11"),
+            ("XDG_SESSION_TYPE", "x11"),
+        ];
+        let sockets = [
+            "WAYLAND_DISPLAY",
+            "WAYLAND_SOCKET",
+            "GAMESCOPE_WAYLAND_DISPLAY",
+        ];
+        for key in sockets.into_iter().chain(expected.map(|(key, _)| key)) {
+            command.env(key, "conflict");
+        }
+        command
+            .env("GAMESCOPE_TEST", "keep")
+            .env("WAYLAND_DEBUG", "1");
+        configure_x11(&mut command);
+        let vars = command
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for key in sockets {
+            assert_eq!(vars[std::ffi::OsStr::new(key)], None);
+        }
+        for (key, value) in expected
+            .into_iter()
+            .chain([("GAMESCOPE_TEST", "keep"), ("WAYLAND_DEBUG", "1")])
+        {
+            assert_eq!(
+                vars[std::ffi::OsStr::new(key)],
+                Some(value.as_ref()),
+                "{key}"
+            );
+        }
     }
 
     #[test]

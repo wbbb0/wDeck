@@ -1,6 +1,8 @@
 //! Process ownership is resolved off the UI and input paths. A launcher PID
 //! exiting does not imply the end of the application.
 #[cfg(test)]
+mod desktop_tests;
+#[cfg(test)]
 mod steam_list_tests;
 #[cfg(test)]
 mod steam_runtime_tests;
@@ -1443,6 +1445,7 @@ impl Runtime {
                             thread::spawn(move || {
                                 let mut reason = "无法打开该应用";
                                 let launched = app.launch_with(token, deadline, |cmd| {
+                                    launch::configure_x11(cmd);
                                     let route = wdeck_proxy::network::launch_policy(
                                         wdeck_proxy::Scope::System,
                                     )

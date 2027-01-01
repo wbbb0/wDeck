@@ -1413,8 +1413,7 @@ impl SteamClient {
                     || key.starts_with("MANGO")
                     || matches!(
                         key,
-                        "WAYLAND_DISPLAY"
-                            | "ENABLE_GAMESCOPE_WSI"
+                        "ENABLE_GAMESCOPE_WSI"
                             | "CLIENTCMD"
                             | "REBOOT_SENTINEL"
                             | "SHUTDOWN_SENTINEL"
@@ -1434,7 +1433,6 @@ impl SteamClient {
             // the vendor wrapper still supplies its runtime, but would write
             // a Gamescope alias if it inherited the compositor socket.
             cmd.arg("-nojoy")
-                .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
                 .env("STEAM_ROOT", &self.settings.steam_root)
                 .env("XDG_CURRENT_DESKTOP", "wDeck")
                 .env("XDG_SESSION_DESKTOP", "wdeck")
@@ -1558,7 +1556,12 @@ mod tests {
             assert!(args.eq(request.iter().map(std::ffi::OsStr::new)));
             let env = cmd.get_envs().collect::<BTreeMap<_, _>>();
             let value = |key: &str| env[std::ffi::OsStr::new(key)];
+            assert_eq!(value("WAYLAND_DISPLAY"), None);
+            assert_eq!(value("WAYLAND_SOCKET"), None);
             assert_eq!(value("GAMESCOPE_WAYLAND_DISPLAY"), None);
+            assert_eq!(value("MOZ_ENABLE_WAYLAND"), Some("0".as_ref()));
+            assert_eq!(value("GDK_BACKEND"), Some("x11".as_ref()));
+            assert_eq!(value("QT_QPA_PLATFORM"), Some("xcb".as_ref()));
             assert_eq!(value("STEAM_ROOT"), Some(temporary.path().as_os_str()));
             assert_eq!(value("DISPLAY"), Some(":19".as_ref()));
             assert_eq!(value("XDG_SESSION_DESKTOP"), Some("wdeck".as_ref()));

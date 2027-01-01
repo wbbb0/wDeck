@@ -4,7 +4,7 @@ Pocket DS 与 Odin 3 共用一份 Armada ARM64 完整包。正式版本来自 [w
 
 ## 首次安装
 
-适用于已初始化 Steam 的 Armada 掌机。已有签名更新的设备直接看[日常更新](#日常更新)。有旧版数据时先退出 wDeck 并备份游戏库和存档，保留旧包。使用掌机普通登录用户，建议通过 SSH 操作，方便在主页打开时完成登记。
+适用于已初始化 Steam 的 Armada 掌机。已登记并支持当前清单的设备直接看[日常更新](#日常更新)。老版本请先阅读[旧版迁入和首次登记](migration.md)，独立核验迁入工具后再安装。有旧版数据时先退出 wDeck 并备份游戏库和存档，保留旧包。使用掌机普通登录用户，建议通过 SSH 操作，方便在主页打开时完成登记。
 
 1. 通过可信渠道取得本版源码工具和发行公钥，公钥另存为 `~/wdeck-public.pem`。独立核对工具版本、公钥指纹和预期发行标签。从[正式版页面](https://github.com/wbbb0/wDeck/releases/latest)下载该标签的 `release.json`、`release.sig` 和 `wd-….tar.xz`，单独放在 `~/wdeck-assets/`。无需 GitHub 账号。请保留工具用于离线恢复。
 

@@ -59,6 +59,158 @@ fn component_links_do_not_cross_platform_boundaries() {
     );
 }
 
+#[test]
+#[ignore = "requires isolated X11 and the Updates client"]
+fn frontend_actor_bridge_projections() -> Result<()> {
+    use updater::shortcut::State;
+    ensure!(
+        enabled("WD_ISOLATED") && enabled("WD_UPDATE_BRIDGE"),
+        "isolated checks only"
+    );
+    let temp = tempfile::tempdir()?;
+    let mut paths = fixture_paths(temp.path())?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(paths.clone(), false, tx, updates)?;
+    let current = "wd-7-0123456789ab";
+    let target = "wd-8-123456789abc";
+    paths.bin = paths
+        .home
+        .join(".local/share/wdeck/releases")
+        .join(current)
+        .join("bin");
+    core.updater.frontend.attach(&paths, true, 0);
+    let base = serde_json::json!({"selected":current,"active":current,"channel":"stable",
+        "selected_serial":7,"source_kind":"github"});
+    let mut fixture = base.clone();
+    fixture["candidate"] = target.into();
+    fixture["candidate_serial"] = 8.into();
+    fixture["size"] = (33_u64 << 20).into();
+    fixture["install"] = "c".repeat(64).into();
+    fixture["notes"] = "改善离线更新和版本恢复。".into();
+    core.updater.frontend.status = Some(serde_json::from_value(fixture)?);
+    let hub = core.update_page(&Screen::Hub);
+    assert_eq!(hub.fields[0].key, "frontend.install");
+    assert!(!serde_json::to_string(&hub)?.contains(target));
+    let install = core.update_page(&Screen::Frontend);
+    let available = core.update_page(&Screen::FrontendAdvanced);
+    assert_eq!(
+        available.field("frontend.target.serial").unwrap().value,
+        "8"
+    );
+    // Adjacent candidates may have the same download size, note and name.
+    // A new check must still retire the previous offer.
+    core.pages
+        .stacks
+        .insert(UPDATES, vec![View::Updates(Screen::Hub)]);
+    core.render_page(UPDATES)?;
+    let old = page(&core).revision;
+    core.updater.frontend.generation += 1;
+    core.render_page(UPDATES)?;
+    assert_ne!(old, page(&core).revision);
+    assert!(core
+        .pages
+        .authorize(UPDATES, old, "frontend.install", "")
+        .is_none());
+    let mut waiting = base.clone();
+    waiting.as_object_mut().unwrap().extend(
+        serde_json::json!({
+            "prepared":target,"prepared_size":33_u64<<20,"update_phase":"system-required",
+            "system_state":"blocked","reason":"system-required","continue":"a".repeat(64),
+            "discard":"b".repeat(64)
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    core.updater.frontend.status = Some(serde_json::from_value(waiting.clone())?);
+    let resume = core.update_page(&Screen::Frontend);
+    assert_eq!(resume.fields[0].key, "frontend.continue");
+    assert!(resume.field("online").is_none() && resume.field("frontend.install").is_none());
+    let recovery = core.update_page(&Screen::FrontendAdvanced);
+    assert_eq!(recovery.field("frontend.target").unwrap().value, target);
+    assert!(recovery
+        .field("frontend.target")
+        .unwrap()
+        .detail
+        .contains("123456789abc"));
+    assert_eq!(
+        recovery.field("frontend.selected.serial").unwrap().value,
+        "7"
+    );
+    assert!(recovery.field("frontend.target.serial").is_none());
+    assert_eq!(
+        recovery.field("frontend.source").unwrap().value,
+        "GitHub Releases"
+    );
+    assert!(recovery.field("frontend.rollback").is_none());
+    core.pages
+        .stacks
+        .insert(UPDATES, vec![View::Updates(Screen::FrontendAdvanced)]);
+    core.render_page(UPDATES)?;
+    press(&mut core, "frontend.discard")?;
+    let discard = page(&core).clone();
+    assert_eq!(discard.fields[0].key, "cancel");
+    waiting["discard"] = "d".repeat(64).into();
+    core.updater.frontend.status = Some(serde_json::from_value(waiting)?);
+    press(&mut core, "yes")?;
+    assert!(!core.updater.frontend.busy());
+    core.managed = true;
+    core.updater.shortcut = State::Incomplete;
+    core.refresh_shortcut_warning()?;
+    let components = core.update_page(&Screen::Components);
+    assert!(components.note.contains("稍后"));
+    assert_eq!(
+        components.field("component.plasma").unwrap().value,
+        "缺少文件"
+    );
+    assert!(core
+        .monitor
+        .warnings
+        .action("warnings.components")
+        .is_some());
+    let repair = core.update_page(&Screen::Shortcut(State::Incomplete));
+    assert_eq!(repair.fields[0].key, "cancel");
+    for state in [
+        State::Installed,
+        State::Conflict,
+        State::Absent,
+        State::Unavailable,
+    ] {
+        core.updater.shortcut = state;
+        core.refresh_shortcut_warning()?;
+        assert!(core
+            .monitor
+            .warnings
+            .action("warnings.components")
+            .is_none());
+        assert!(core
+            .update_page(&Screen::Shortcut(State::Incomplete))
+            .field("yes")
+            .is_none());
+    }
+    core.managed = false;
+    let mut selected = base;
+    selected["selected"] = target.into();
+    selected["selected_serial"] = 8.into();
+    selected["relogin_required"] = true.into();
+    core.updater.frontend.status = Some(serde_json::from_value(selected)?);
+    for screen in [Screen::Hub, Screen::Frontend] {
+        let p = core.update_page(&screen);
+        assert!(p.field("frontend.switch").is_none());
+        assert_eq!(
+            p.field("frontend.selected").unwrap().label,
+            "下次进入 wDeck 生效"
+        );
+    }
+    let fixtures = serde_json::json!({"hub":hub,"install":install,"resume":resume,
+        "recovery":recovery,"discard":discard,"components":components,"repair":repair});
+    if let Some(path) = std::env::var_os("WD_CENTER_FIXTURE") {
+        fs::write(path, serde_json::to_vec(&fixtures)?)?;
+    }
+    Ok(())
+}
+
 fn page(core: &Core) -> &Page {
     &core.pages.permits[&UPDATES].wire
 }
@@ -552,6 +704,10 @@ fn frontend_actor_bridge() -> Result<()> {
     };
     core.render_page(UPDATES)?;
     assert_eq!(page(&core).revision, cancel);
+    assert_eq!(
+        page(&core).field("frontend.progress").unwrap().detail,
+        "42 B / 100 B"
+    );
     press(&mut core, "frontend.cancel")?;
     finish(&mut core)?;
     assert!(selected.canonicalize()?.ends_with("fixture-a"));
@@ -580,7 +736,7 @@ fn frontend_actor_bridge() -> Result<()> {
     assert!(page(&core).field("frontend.progress").is_none());
     assert_eq!(
         page(&core).field("frontend.selected").unwrap().label,
-        "下次启动 wDeck 生效"
+        "下次进入 wDeck 生效"
     );
     core.updater.writable = true;
     core.updater.system.local = Some(pending_armada());
@@ -588,7 +744,11 @@ fn frontend_actor_bridge() -> Result<()> {
     core.render_page(UPDATES)?;
     assert!(!page(&core).field("armada.reboot").unwrap().disabled);
     assert!(page(&core).field("frontend.reboot").is_none());
-    assert!(page(&core).field("frontend.switch").unwrap().disabled);
+    if core.frontend_relogin_required() {
+        assert!(page(&core).field("frontend.switch").is_none());
+    } else {
+        assert!(page(&core).field("frontend.switch").unwrap().disabled);
+    }
     press(&mut core, "armada.reboot")?;
     let stale_reboot = page(&core).revision;
     core.updater.expected_deployment_fixture(Some("boot-C"));

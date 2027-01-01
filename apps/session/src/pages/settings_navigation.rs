@@ -298,6 +298,10 @@ impl Core {
                 (View::Device(device.section().into()), cursor)
             }
             View::WiredTarget => (View::Proxy, None),
+            View::CategoryTarget(category, key) => (
+                settings_view(SettingsRoute::Category(category)),
+                Some(key.into()),
+            ),
             View::System(category) => (settings_view(SettingsRoute::Category(category)), None),
             view => (view, None),
         };

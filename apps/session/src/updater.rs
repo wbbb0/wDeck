@@ -3,6 +3,7 @@ use super::*;
 pub(super) mod banana;
 pub(super) mod frontend;
 mod jobs;
+pub(super) mod shortcut;
 use pages::{View, UPDATES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,6 +26,7 @@ pub(super) enum Destination {
     Armada,
     Steam,
     Frontend,
+    Components,
     Banana,
     Runner {
         install: uuid::Uuid,
@@ -59,6 +61,8 @@ pub(super) enum Screen {
     BananaPrepare(Box<banana::Prepare>),
     PrepareFrontend(frontend::Proposal),
     FrontendNotes,
+    Components,
+    Shortcut(shortcut::State),
     SwitchCore,
     Advanced,
     ArmadaAdvanced,
@@ -379,6 +383,7 @@ struct Keys {
 }
 
 enum Reply {
+    Shortcut(shortcut::State),
     Keys(Keys),
     System(Box<Report<os::Local, os::Candidate>>),
     Steam(Report<steam::Local, u64>),
@@ -391,6 +396,7 @@ pub(super) struct Center {
     rx: Receiver<Reply>,
     pub system: Source<os::Local>,
     pub frontend: frontend::Frontend,
+    pub shortcut: shortcut::State,
     pub banana: banana::State,
     pub client: Source<steam::Local>,
     prefs: Preferences,
@@ -439,6 +445,7 @@ impl Center {
             prefs,
             system,
             frontend: frontend::Frontend::default(),
+            shortcut: shortcut::State::default(),
             banana: banana::State::default(),
             client,
             writable,
@@ -561,6 +568,7 @@ impl Center {
     }
     pub fn prevent_sleep(&self) -> bool {
         self.active()
+            || self.shortcut.writing()
             || self.frontend.writing()
             || self.banana.writing()
             || self.restart.is_some()
@@ -574,6 +582,7 @@ impl Center {
     }
     pub fn system_busy(&self) -> bool {
         self.frontend.writing()
+            || self.shortcut.writing()
             || self.banana.writing()
             || self.active()
             || (self.armada && self.system.busy())
@@ -1012,7 +1021,13 @@ impl Core {
         let pending = self.frontend_pending().is_some();
         while let Some(change) = self.updater.frontend.poll(allow) {
             *render |= match self.pages.view(UPDATES) {
-                Some(View::Updates(Screen::Frontend | Screen::Hub)) => true,
+                Some(View::Updates(
+                    Screen::Frontend
+                    | Screen::Hub
+                    | Screen::Components
+                    | Screen::FrontendAdvanced
+                    | Screen::FrontendNotes,
+                )) => true,
                 _ => writing != self.updater.frontend.writing(),
             };
             if change.checked {
@@ -1025,16 +1040,32 @@ impl Core {
                 self.finish_core_activation(ok)?;
             }
             if change.installed && self.offer_installed_switch()? {
+                if self.notices.retire_task(FRONTEND) {
+                    self.update_notices()?;
+                }
                 continue;
             }
             if let Some(message) = change.message {
                 if !change.checked || self.updater.notify() {
-                    self.banner(Toast {
+                    let continuing = self
+                        .updater
+                        .frontend
+                        .offer(false)
+                        .is_some_and(|p| p.action == frontend::Action::Continue);
+                    if let Some(toast) = self.notices.push_workflow(Toast {
                         id: FRONTEND.into(),
-                        title: "wDeck 更新".into(),
+                        title: if continuing {
+                            "继续更新 wDeck"
+                        } else {
+                            "wDeck 更新"
+                        }
+                        .into(),
                         body: message,
                         ..Default::default()
-                    });
+                    }) {
+                        self.toast(toast);
+                        self.update_notices()?;
+                    }
                 }
             }
         }
@@ -1059,6 +1090,18 @@ impl Core {
                 continue;
             }
             match reply {
+                Reply::Shortcut(state) => {
+                    let writing = u.shortcut.writing();
+                    u.shortcut = state;
+                    self.refresh_shortcut_warning()?;
+                    if writing {
+                        self.inform(if state == shortcut::State::Installed {
+                            "已核实 Plasma 桌面入口"
+                        } else {
+                            "未能确认桌面入口，请在组件详情中重新检查"
+                        });
+                    }
+                }
                 Reply::Keys(keys) => u.restore_keys(keys),
                 Reply::System(r) => {
                     let old = u.candidate().map(|c| c.digest.clone());
@@ -1200,6 +1243,8 @@ impl Core {
                         | Screen::Steam
                         | Screen::Armada
                         | Screen::Frontend
+                        | Screen::Components
+                        | Screen::FrontendNotes
                         | Screen::Banana(..)
                         | Screen::ArmadaAdvanced
                         | Screen::FrontendAdvanced

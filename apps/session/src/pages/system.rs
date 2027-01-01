@@ -474,6 +474,7 @@ impl Core {
             || self.run.steam_starting
             || self.updater.restart.is_some()
             || self.control.startup.writing()
+            || self.updater.shortcut.writing()
             || self.monitor.install_pending
             || self.steam_list.blocks_power()
             || !self.pending_launch.is_empty()

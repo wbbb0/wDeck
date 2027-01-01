@@ -52,6 +52,14 @@ pub(crate) enum SystemState {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SourceKind {
+    Github,
+    Https,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum UpdatePhase {
     Discarding,
@@ -75,6 +83,10 @@ enum SystemReason {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Status {
     pub selected: String,
+    pub selected_serial: Option<u64>,
+    pub candidate_serial: Option<u64>,
+    pub source_kind: Option<SourceKind>,
+    pub relogin_required: Option<bool>,
     pub active: Option<String>,
     pub notes: Option<String>,
     pub channel: String,
@@ -104,6 +116,10 @@ fn valid_tag(tag: &str) -> bool {
 }
 
 impl Status {
+    pub fn needs_system(&self) -> bool {
+        matches!(self.update_phase, Some(UpdatePhase::SystemRequired))
+    }
+
     pub fn preparation_note(&self) -> Option<&'static str> {
         if matches!(self.update_phase, Some(UpdatePhase::Discarding)) {
             return Some("上次清理未完成，请再次确认放弃更新");
@@ -178,6 +194,11 @@ impl Status {
             }
         };
         if !valid_phase
+            || [self.selected_serial, self.candidate_serial]
+                .into_iter()
+                .flatten()
+                .any(|n| n == 0 || n > i64::MAX as u64)
+            || (self.candidate_serial.is_some() && self.candidate.is_none())
             || waiting != self.update_phase.is_some()
             || (waiting && !matches!(self.update_phase, Some(UpdatePhase::Discarding)))
                 != self.resume.is_some()
@@ -972,7 +993,12 @@ impl Frontend {
                 if permit.try_send(grant).is_ok() && grant {
                     task.committing = true;
                     if task.request != Action::Activate {
-                        self.progress = "正在选择启动版本".into();
+                        self.progress = if task.request == Action::Discard {
+                            "正在清理已下载的更新"
+                        } else {
+                            "正在选择启动版本"
+                        }
+                        .into();
                     }
                 }
             }
@@ -1014,7 +1040,12 @@ impl Frontend {
                         self.message = reason.into();
                         self.status = local;
                         if task.proposal.is_some() && task.committing && reason != SEAT_CHANGED {
-                            self.message = "请核对下次启动版本，切换结果需要确认".into();
+                            self.message = if task.request == Action::Discard {
+                                "未能确认清理结果，请重新核对待办更新"
+                            } else {
+                                "请核对下次启动版本，切换结果需要确认"
+                            }
+                            .into();
                         }
                         if task.proposal.is_some() {
                             effect.message = Some(self.message.clone());
@@ -1045,12 +1076,12 @@ impl Frontend {
                             self.message = if self.running() == Some(&status.selected) {
                                 "已撤回，继续使用当前版本".into()
                             } else {
-                                format!("更新已就绪 · 下次启动将使用 {}", status.selected)
+                                "下次进入 wDeck 生效".into()
                             };
                             effect.message = Some(self.message.clone());
                         } else if let Some(tag) = &status.candidate {
                             if task.automatic && previous.as_ref() != Some(tag) {
-                                effect.message = Some(format!("可更新至 {tag}"));
+                                effect.message = Some("有新版本可供下载".into());
                             }
                         } else if task.request == Action::Check {
                             self.message = "已是最新版本".into();
@@ -1166,6 +1197,24 @@ mod tests {
         f.status = Some(status.checked().unwrap());
         assert!(f.offer(false).is_none());
         assert_eq!(f.offer(true).unwrap().action, Action::Discard);
+    }
+
+    #[test]
+    fn version_details_are_optional_typed_and_do_not_imply_a_target() {
+        let old = serde_json::json!({"selected":"A","channel":"stable"});
+        let parse = |value| serde_json::from_value::<Status>(value).ok()?.checked().ok();
+        assert!(parse(old.clone()).unwrap().selected_serial.is_none());
+        for (key, invalid) in [
+            ("source_kind", serde_json::json!("/example")),
+            ("relogin_required", serde_json::json!("true")),
+            ("selected_serial", serde_json::json!(0)),
+            ("selected_serial", serde_json::json!(u64::MAX)),
+            ("candidate_serial", serde_json::json!(1)),
+        ] {
+            let mut value = old.clone();
+            value[key] = invalid;
+            assert!(parse(value).is_none());
+        }
     }
 
     #[test]

@@ -1,0 +1,21 @@
+[package]
+name = "http-download-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "LicenseRef-Private"
+description = "Bounded HTTP transfers into an open Linux file"
+publish = false
+
+[dependencies]
+curl = { version = "0.4.51", features = ["static-curl", "static-ssl", "poll_7_68_0"] }
+curl-sys = "0.4"
+flate2 = "1"
+httpdate = "1"
+libc = "0.2"
+sha2 = "0.10"
+url = "2.5"
+percent-encoding = "2"
+
+[dev-dependencies]
+tempfile = "3"

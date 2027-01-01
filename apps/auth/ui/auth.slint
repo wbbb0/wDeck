@@ -1,0 +1,139 @@
+import { Palette, Label, Glyph } from "theme.slint";
+import { FocusRing } from "focus.slint";
+import { Pill } from "chrome.slint";
+import { Keycap, PrimaryKeyboard } from "keyboard.slint";
+export { Palette, Keycap }
+
+export enum Control { field, cancel, confirm, previous, next, keyboard }
+
+export component AuthWindow inherits Window {
+    preferred-width:1280px; preferred-height:720px; no-frame:true;
+    default-font-family:"Noto Sans CJK SC";
+    title:root.fixture ? "wDeck · 隔离测试" : "wDeck";
+    background:Palette.bg;
+    in property <bool> fixture;
+    in property <bool> live;
+    in property <bool> waiting;
+    in property <bool> choosing;
+    in property <string> account;
+    in property <string> purpose;
+    in property <string> prompt;
+    in property <string> notice;
+    in property <bool> error;
+    in property <string> display-value;
+    in property <Control> selected;
+    in property <string> revision;
+    in property <[Keycap]> keys;
+    in property <int> key-down:-1;
+    in property <int> focused-key:-1;
+    in property <bool> shift;
+    callback activate(Control);
+    callback touch(string,float,float);
+    callback retire();
+    forward-focus:scope;
+    scope:=FocusScope {
+        focus-lost(_)=>{root.retire();}
+        key-pressed(_)=>{return accept;}
+        key-released(_)=>{return accept;}
+    }
+    private property <length> unit:min(root.width/1280,root.height/720);
+    init=>{Palette.u=root.unit;}
+    changed unit=>{Palette.u=root.unit;}
+    private property <bool> editing:root.selected==Control.keyboard && root.live;
+    if root.live || root.waiting || root.notice!="" : Rectangle {
+        width:720*Palette.u; height:(root.live ? 332 : 222)*Palette.u;
+        x:(root.width - self.width)/2;
+        y:(root.height - self.height - (root.editing ? 332*Palette.u : 0px))/2;
+        background:Palette.paper; border-radius:21*Palette.u;
+        border-color:Palette.line; border-width:1px;
+        Glyph {x:29*Palette.u; y:25*Palette.u; kind:"update";}
+        Label {
+            x:65*Palette.u; y:15*Palette.u; height:43*Palette.u;
+            text:"验证身份"; font-size:25*Palette.u; font-weight:750;
+        }
+        if root.fixture: Label {
+            x:275*Palette.u; y:15*Palette.u; width:414*Palette.u; height:43*Palette.u;
+            horizontal-alignment:right; text:"隔离测试 · 仅使用虚拟数据"; color:Palette.warning;
+            font-size:17*Palette.u; font-weight:650;
+        }
+        Label {
+            x:30*Palette.u; y:60*Palette.u; width:460*Palette.u; height:30*Palette.u;
+            text:root.purpose; font-size:17*Palette.u;
+        }
+        if !root.choosing: Label {
+            x:490*Palette.u; y:60*Palette.u; width:200*Palette.u; height:30*Palette.u;
+            horizontal-alignment:right; text:root.account; color:Palette.subtle;
+        }
+        Label {
+            x:30*Palette.u; y:93*Palette.u; width:660*Palette.u; height:42*Palette.u;
+            text:root.notice!="" ? root.notice : root.waiting ? "等待系统响应…" : "";
+            color:root.notice!="" && root.error ? Palette.danger : Palette.subtle;
+            wrap:char-wrap; font-size:15*Palette.u;
+        }
+        Label {
+            x:30*Palette.u; y:136*Palette.u; width:660*Palette.u; height:45*Palette.u;
+            text:root.prompt; wrap:char-wrap; font-size:17*Palette.u; font-weight:650;
+        }
+        field:=Rectangle {
+            visible:root.live;
+            x:30*Palette.u; y:187*Palette.u; width:660*Palette.u; height:52*Palette.u;
+            border-radius:11*Palette.u; background:Palette.raised;
+            Label {
+                x:root.choosing ? 74*Palette.u : 19*Palette.u;
+                width:parent.width - 2*self.x - (root.choosing ? 0px : 46*Palette.u); height:parent.height;
+                text:root.choosing ? root.account : root.display-value;
+                horizontal-alignment:root.choosing ? center : left;
+                font-size:19*Palette.u; accessible-role:none; accessible-label:"";
+            }
+            if !root.choosing: Glyph {
+                kind:"keyboard"; ink:Palette.subtle;
+                x:parent.width - 42*Palette.u; y:(parent.height - self.height)/2;
+            }
+            if !root.choosing: TouchArea {
+                private property <string> held;
+                pointer-event(e)=>{
+                    if e.kind==PointerEventKind.down {self.held=root.revision;}
+                    if e.kind==PointerEventKind.cancel {self.held="";}
+                }
+                clicked=>{if self.held==root.revision {root.activate(Control.field);}}
+            }
+            if root.choosing: Pill {
+                x:5*Palette.u; y:4*Palette.u; icon:"back"; square:true; press-target:root.revision;
+                hit=>{root.activate(Control.previous);}
+            }
+            if root.choosing: Pill {
+                x:parent.width - self.width - 5*Palette.u; y:4*Palette.u;
+                icon:"forward"; square:true; press-target:root.revision;
+                hit=>{root.activate(Control.next);}
+            }
+        }
+        cancel:=Pill {
+            x:30*Palette.u; y:parent.height - 71*Palette.u; width:142*Palette.u;
+            label:"取消"; prompt:"B"; press-target:root.live ? root.revision : "notice";
+            hit=>{root.activate(Control.cancel);}
+        }
+        verify:=Pill {
+            visible:root.live;
+            x:parent.width - self.width - 30*Palette.u; y:cancel.y; width:142*Palette.u;
+            label:root.choosing ? "继续" : "验证"; primary:true;
+            prompt:root.selected==Control.confirm ? "A" : ""; press-target:root.revision;
+            hit=>{root.activate(Control.confirm);}
+        }
+        FocusRing {
+            visible:root.live;
+            property <bool> entry:root.editing || root.selected==Control.field;
+            property <bool> reject:root.selected==Control.cancel;
+            x:(entry ? field.x : reject ? cancel.x : verify.x) - 4*Palette.u;
+            y:(entry ? field.y : cancel.y) - 4*Palette.u;
+            width:(entry ? field.width : cancel.width) + 8*Palette.u;
+            height:(entry ? field.height : cancel.height) + 8*Palette.u;
+            radius:entry ? 15*Palette.u : self.height/2;
+        }
+    }
+    if root.editing: PrimaryKeyboard {
+        y:root.height - self.height; height:332*Palette.u; width:root.width;
+        keys:root.keys; key-down:root.key-down; focused-key:root.focused-key;
+        shift:root.shift;
+        touch(kind,x,y)=>{root.touch(kind,x,y);}
+    }
+}

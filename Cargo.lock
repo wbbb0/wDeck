@@ -5073,6 +5073,9 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "pkg-config",
+ "slint",
+ "slint-build",
+ "wdeck-ui",
  "zeroize",
 ]
 

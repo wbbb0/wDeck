@@ -7,10 +7,14 @@ license.workspace = true
 
 [features]
 native = ["dep:cc", "dep:pkg-config"]
+surface = ["dep:slint", "dep:slint-build", "dep:wdeck-ui"]
 
 [dependencies]
 zeroize = "1"
+slint = { workspace = true, optional = true }
+wdeck-ui = { workspace = true, optional = true }
 
 [build-dependencies]
 cc = { version = "1", optional = true }
 pkg-config = { version = "0.3", optional = true }
+slint-build = { workspace = true, optional = true }

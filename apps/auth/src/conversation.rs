@@ -40,7 +40,7 @@ pub(super) fn spawn<D: Driver + 'static>(
         }
     }
     let lease = Lease;
-    let (send, events) = mpsc::sync_channel(8);
+    let (send, events) = mpsc::sync_channel(EVENT_CAPACITY);
     let (input, receive) = mpsc::sync_channel(1);
     let stop = Arc::new(AtomicBool::new(false));
     let control = Control {
@@ -97,13 +97,15 @@ impl Control {
                 self.step.step += 1;
                 self.pending = Pending::None;
                 match uids.len() {
-                    1 if driver.choose(0) => return None,
-                    2..=16 => self.pending = Pending::Choice(uids.len()),
+                    1 if driver.choose(0) => Event::Selected(uids[0]),
+                    2..=16 => {
+                        self.pending = Pending::Choice(uids.len());
+                        Event::Choose {
+                            turn: self.step,
+                            uids,
+                        }
+                    }
                     _ => return Some(driver.cancel()),
-                }
-                Event::Choose {
-                    turn: self.step,
-                    uids,
                 }
             }
             Signal::Prompt(label, echo_on) => {

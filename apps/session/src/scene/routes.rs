@@ -145,12 +145,8 @@ impl Core {
         if generation != self.focus.epoch {
             return Ok(());
         }
-        if allowed
-            && self.managed
-            && self.focus.confirmed
-            && !self.control.idle.input_blocked()
-            && !self.monitor.motion.closing(generation)
-        {
+        if allowed && self.shortcut_page(generation, true).is_some() {
+            self.cancel_shortcut_launch();
             return self.toggle_keyboard();
         }
         self.reject_keyboard_request()
@@ -164,6 +160,9 @@ impl Core {
     }
 
     pub(crate) fn refresh_pad_routes(&mut self, keyboard: Option<u64>) -> Result<()> {
+        if keyboard.is_some() {
+            self.cancel_shortcut_launch();
+        }
         if self.focus.epoch == 0 {
             return Ok(());
         }

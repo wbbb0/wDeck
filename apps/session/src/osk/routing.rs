@@ -202,6 +202,9 @@ impl Core {
         // itself. It takes priority over an external X11 keyboard every time.
         let manual =
             target.is_some() && self.control.keyboard.busy() && !self.control.keyboard.automatic;
+        if target.is_some() {
+            self.cancel_shortcut_launch();
+        }
         self.control.keyboard.routing.editor = target;
         self.set_keyboard_capture(
             target
@@ -231,11 +234,21 @@ impl Core {
             .active()
             .is_some_and(|o| o.role.is_some_and(Role::is_layer))
         {
-            // Fn+Up must not reopen the keyboard over a modal, nor leave
+            // A shortcut must not reopen the keyboard over a modal, nor leave
             // the input worker waiting for a capture until its timeout.
             return self.refresh_pad_routes(None);
         }
-        if self.control.keyboard.request_manual() {
+        if self.control.keyboard.visible.is_some() {
+            return self.hide_keyboard();
+        }
+        if let Some(editor) = self.control.keyboard.routing.editor {
+            if self.editor_keyboard_visible() && self.live_editor_target(self.focus.epoch, editor) {
+                // Retire the grant and reset just this keyboard. The editor
+                // keeps its token, selection and draft.
+                return self.set_keyboard_capture(None);
+            }
+        }
+        if self.control.keyboard.retain_opening() {
             let id = self.control.keyboard.routing.capture.map(|g| g.id);
             return self.refresh_pad_routes(id);
         }
@@ -286,6 +299,20 @@ impl Core {
             self.dismiss_keyboard(false)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn owns_overlay_keyboard(&self, generation: u64) -> bool {
+        self.control
+            .keyboard
+            .visible
+            .is_some_and(|id| self.keyboard_pad_target(generation, id) == Some((Role::Shell, id)))
+    }
+
+    pub(crate) fn editor_keyboard_visible(&self) -> bool {
+        let routes = &self.control.keyboard.routing;
+        routes
+            .capture
+            .is_some_and(|g| Some(g.destination) == routes.editor)
     }
 
     pub(crate) fn has_internal_editor(&self) -> bool {
@@ -672,6 +699,51 @@ mod tests {
         assert_eq!(r.controller_target(9).unwrap().token, 13);
         assert!(r.controller_target(13).is_none());
     }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn frame_actor_shortcuts_close_only_after_keyboard_handoff() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (tx, signals) = crossbeam_channel::unbounded();
+        let (updates, clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(
+            crate::pages::fixture_paths(temp.path())?,
+            false,
+            tx,
+            updates,
+        )?;
+        core.theme.reduced = true;
+        let pump = crate::frame::frame_pump(signals, clients);
+        pump(&mut core, false)?;
+        core.managed = true;
+        core.monitor.sequence = 1;
+        let generation = core.focus.epoch;
+        let press = || InputEvent::System {
+            generation,
+            action: wdeck_input::SystemAction::ToggleKeyboard,
+        };
+        core.input(press())?;
+        let id = core.control.keyboard.routing.capture.unwrap().id;
+        core.input(press())?;
+        assert_eq!(core.control.keyboard.routing.capture.unwrap().id, id);
+        core.control.keyboard.pending = None;
+        core.control.keyboard.opening = Some(71);
+        core.control.keyboard.routing.acknowledge(id);
+        core.keyboard_ack(71)?;
+        assert_eq!(core.control.keyboard.visible, Some(id));
+        core.input(press())?;
+        assert!(!core.control.keyboard.holds_surface());
+        assert!(core.control.keyboard.routing.capture.is_none());
+        core.editor_target(Role::Home, 11, true)?;
+        let editor = core.control.keyboard.routing.capture.unwrap().id;
+        core.control.keyboard.routing.acknowledge(editor);
+        core.input(press())?;
+        assert!(core.has_internal_editor());
+        assert!(core.control.keyboard.routing.capture.is_none());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires isolated X11 and built Home"]
     fn dark_screen_revokes_both_live_and_opening_keyboard_grants() -> Result<()> {

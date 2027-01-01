@@ -76,14 +76,7 @@ fn candidate(focus: &Focus, covered: bool) -> Option<&Target> {
         .then_some(&scene.base)
 }
 
-fn application_id(task: &str) -> Option<&str> {
-    if task == "steam" {
-        Some(STEAM_APP_ID)
-    } else {
-        task.strip_prefix("app:")
-            .filter(|id| !id.is_empty() && *id != STEAM_APP_ID)
-    }
-}
+use crate::applications::application_id;
 
 impl Core {
     pub(super) fn track_playtime(&mut self) {

@@ -602,6 +602,27 @@ impl Pages {
             .is_some_and(|stack| stack.contains(view))
     }
 
+    pub(super) fn shortcut_page(&self, role: Role, task: &str) -> Option<u64> {
+        if role.is_layer()
+            || self.pairing.contains_key(&role)
+            || matches!(role, Role::App(_)) && self.management_task(role) != Some(task)
+        {
+            return None;
+        }
+        let Some(view) = self.view_ref(role) else {
+            return (matches!(role, Role::Home | Role::Files) && !self.permits.contains_key(&role))
+                .then_some(0);
+        };
+        let permit = self.permits.get(&role)?;
+        (&permit.view == view
+            && !matches!(
+                view,
+                View::LaunchLayout { .. } | View::LaunchSync(_) | View::Power
+            )
+            && !permit.wire.dialog())
+        .then_some(permit.wire.revision)
+    }
+
     pub(super) fn view(&self, r: Role) -> Option<View> {
         self.view_ref(r).cloned()
     }
@@ -940,6 +961,9 @@ impl Core {
         }
         let feed = view == View::Shelf(ShelfTab::Notices);
         let mut p = self.pages.grant(r, view, page);
+        if p.dialog() && self.focus.valid(self.focus.epoch, r) {
+            self.cancel_shortcut_launch();
+        }
         if let Some(power) = power {
             self.pages.permits.get_mut(&r).unwrap().power = Some(power);
         }

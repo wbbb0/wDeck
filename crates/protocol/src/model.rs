@@ -476,6 +476,7 @@ impl Game {
     }
 }
 pub const STEAM_APP_ID: &str = ":steam";
+pub const SYSTEM_MONITOR_ID: &str = "org.kde.plasma-systemmonitor.desktop";
 
 /// Icon identities change only after a desktop rescan, never on a run or preference update.
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]

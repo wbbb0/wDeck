@@ -70,6 +70,7 @@ pub(super) fn protected_roots(
 /// stays immediate. Wine and Steam often create a throwaway window first.
 #[derive(Default)]
 pub(super) struct LaunchGate {
+    source: Option<scene::shortcuts::Origin>,
     candidate: Option<(focus::Target, Instant)>,
     attempts: u8,
 }
@@ -800,6 +801,16 @@ impl Core {
         Ok(())
     }
     fn launch(&mut self, id: &str, action: Start, app: Option<u32>) -> Result<()> {
+        self.launch_from(id, action, app, None)
+    }
+
+    fn launch_from(
+        &mut self,
+        id: &str,
+        action: Start,
+        app: Option<u32>,
+        source: Option<scene::shortcuts::Origin>,
+    ) -> Result<()> {
         if self.patch_jobs.busy()
             && (matches!(
                 action,
@@ -881,10 +892,10 @@ impl Core {
             self.inform("请等待当前启动任务完成");
             return Ok(());
         }
-        self.run
-            .requests
-            .try_send(action)
-            .map_err(|_| anyhow::anyhow!("launch queue full"))?;
+        if self.run.requests.try_send(action).is_err() {
+            self.inform("启动队列不可用，请稍后重试");
+            return Ok(());
+        }
         self.activity.begin(id);
         // Focusing an existing Steam window may finish the UI launch before
         // the runtime submits the URI. Only its acknowledgement releases this guard.
@@ -893,7 +904,13 @@ impl Core {
         self.tasks.groups.entry(id.into()).or_default();
         if !already_open {
             self.pending_launch.insert(id.into(), Instant::now());
-            self.monitor.launch_gate = Default::default();
+            self.monitor.launch_gate = LaunchGate {
+                source,
+                ..Default::default()
+            };
+            if source.is_some() {
+                self.monitor.shortcut_starts.insert(id.into());
+            }
             if let Some(game) = game_launch {
                 self.monitor.game_launches.insert(id.into(), game);
                 self.launching = None;
@@ -914,7 +931,7 @@ impl Core {
             self.wait_for_game(id)?
         } else {
             self.refresh_non_game_run(id);
-            self.show_launch_card(id, None)
+            source.is_none() && self.show_launch_card(id, None)
         };
         self.cards();
         if !shown {
@@ -962,7 +979,7 @@ impl Core {
         )
     }
     pub(super) fn steam(&mut self) -> Result<()> {
-        self.launch("steam", Start::Client, Some(769))
+        self.start_application(STEAM_APP_ID, None)
     }
 
     pub(super) fn open_full_steam_library(&mut self) -> Result<()> {
@@ -1006,16 +1023,29 @@ impl Core {
         )
     }
     pub(super) fn application(&mut self, id: &str) -> Result<()> {
+        ensure!(id != STEAM_APP_ID, "absent application");
+        self.start_application(id, None)
+    }
+
+    pub(crate) fn start_application(
+        &mut self,
+        id: &str,
+        source: Option<scene::shortcuts::Origin>,
+    ) -> Result<()> {
+        if id == STEAM_APP_ID {
+            return self.launch_from("steam", Start::Client, Some(769), source);
+        }
         let app = self
             .apps
             .iter()
             .find(|x| x.id == id)
             .context("absent application")?
             .clone();
-        self.launch(
-            &format!("app:{id}"),
+        self.launch_from(
+            &applications::task_id(id),
             Start::Desktop(app, Instant::now() + run::LAUNCH_TIMEOUT, None),
             None,
+            source,
         )
     }
     pub(super) fn game_action(&mut self, id: &str, action: GameAction) -> Result<()> {
@@ -1300,7 +1330,29 @@ impl Core {
         }
         Ok(())
     }
+    pub(crate) fn wait_for_shortcut(
+        &mut self,
+        task: String,
+        source: scene::shortcuts::Origin,
+    ) -> Result<()> {
+        self.monitor.shortcut_starts.insert(task.clone());
+        self.launching = Some(task);
+        self.monitor.launch_gate = LaunchGate {
+            source: Some(source),
+            ..Default::default()
+        };
+        self.find_launch()
+    }
+
+    pub(crate) fn cancel_shortcut_launch(&mut self) {
+        if self.monitor.launch_gate.source.is_some() {
+            self.launching = None;
+            self.monitor.launch_gate = Default::default();
+        }
+    }
+
     pub(super) fn launch_focused(&mut self, task: &str) -> bool {
+        self.monitor.shortcut_starts.remove(task);
         self.clear_launch_card(task);
         self.pending_launch.remove(task);
         self.dispatched.remove(task);
@@ -1496,6 +1548,12 @@ impl Core {
         let superseded = self
             .pending_launch
             .keys()
+            .chain(
+                self.monitor
+                    .shortcut_starts
+                    .iter()
+                    .filter(|id| !self.pending_launch.contains_key(*id)),
+            )
             .filter(|k| {
                 self.launching.as_ref() != Some(*k)
                     && !self.monitor.game_launches.contains_key(*k)
@@ -1525,8 +1583,13 @@ impl Core {
         }
         if let Some(target) = target.filter(|_| {
             decision == LaunchDecision::Focus
-                && (self.waiting_launch() == Some(id.as_str())
-                    || (id == "steam" && self.waiting_steam_library()))
+                && match self.monitor.launch_gate.source {
+                    Some(source) => self.shortcut_live(source, &id),
+                    None => {
+                        self.waiting_launch() == Some(id.as_str())
+                            || (id == "steam" && self.waiting_steam_library())
+                    }
+                }
                 && self.application_launch_active(&id)
                 && self.launch_handoff_allowed()
         }) {
@@ -1573,8 +1636,10 @@ impl Core {
             // A slow filesystem operation may still hold the install or its saves.
             // Keep ownership until an error/exit or an acknowledged Steam URI.
             if id == "steam" && self.run.steam_starting && self.dispatched.contains(&id) {
-                // The UI handoff expired, but the updater can still be downloading.
-                self.launch_focused(&id);
+                // The updater can still be downloading. Retire the deadline
+                // without marking its first window as seen.
+                self.pending_launch.remove(&id);
+                self.dispatched.remove(&id);
                 continue;
             }
             if self.dispatched.remove(&id)
@@ -1622,7 +1687,7 @@ impl Core {
         self.activity.clear_exit(id);
         self.refresh_task_notice(id)?;
         if self.tasks.install(id).is_some() {
-            let _ = self.layouts.clear_temporary(Some(id));
+            self.retire_temporary_layout(id)?;
         }
         self.base_closed(id)?;
         if self.tasks.install(id).is_none() {

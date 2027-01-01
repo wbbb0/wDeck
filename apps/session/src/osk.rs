@@ -52,7 +52,8 @@ impl Keyboard {
             || self.visible.is_some()
             || self.backdrop.is_some()
     }
-    fn request_manual(&mut self) -> bool {
+    fn retain_opening(&mut self) -> bool {
+        debug_assert!(self.visible.is_none());
         if self.backdrop.is_none() {
             self.automatic = false;
         }
@@ -439,21 +440,21 @@ impl Core {
 mod tests {
     use super::*;
     #[test]
-    fn repeated_show_preserves_pending_and_visible_keyboard_leases() {
+    fn repeated_shortcut_preserves_opening_keyboard_lease() {
         let mut kb = Keyboard {
             pending: Some((3, 9)),
             automatic: true,
             ..Keyboard::default()
         };
-        assert!(kb.request_manual());
+        assert!(kb.retain_opening());
         assert_eq!(kb.pending, Some((3, 9)));
         assert!(!kb.automatic);
         kb.pending = None;
-        kb.visible = Some(12);
-        assert!(kb.request_manual());
-        assert_eq!(kb.visible, Some(12));
+        kb.opening = Some(12);
+        assert!(kb.retain_opening());
+        assert_eq!(kb.opening, Some(12));
         kb.dismiss(false);
-        assert!(!kb.request_manual());
+        assert!(!kb.retain_opening());
     }
 
     #[test]

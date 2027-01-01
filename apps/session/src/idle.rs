@@ -936,6 +936,7 @@ impl Core {
         }
         if self.control.idle.display.gate_closed != blocked {
             if blocked {
+                self.cancel_shortcut_launch();
                 self.control.audio.retire_steps();
                 self.stop_layout_observation()?;
             }

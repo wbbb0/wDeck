@@ -378,6 +378,18 @@ impl Core {
         });
     }
 
+    // A new window may precede the launcher's first process inventory. Keep
+    // its map unresolved until we can distinguish it from a shortcut target.
+    fn new_map_target(&self, w: &WindowInfo) -> Option<Target> {
+        let base = self.window_target(w)?;
+        if self.monitor.shortcut_starts.contains(&base.task)
+            || base.task.starts_with("window:") && !self.monitor.shortcut_starts.is_empty()
+        {
+            return None;
+        }
+        Some(base)
+    }
+
     fn window_target(&self, w: &WindowInfo) -> Option<Target> {
         let base = self.tasks.mapped_target(w, |w| self.ui.owns(w))?;
         (!self.ending_task(&base.task) && !self.activity.closing_task(&base.task)).then_some(base)
@@ -629,7 +641,7 @@ impl Core {
             else {
                 continue;
             };
-            if let Some(base) = self.window_target(w) {
+            if let Some(base) = self.new_map_target(w) {
                 self.remember_window(&base);
                 next = Some(base);
                 unresolved = None;
@@ -699,13 +711,15 @@ impl Core {
             if let Some(w) = self.tasks.windows.iter().find(|w| {
                 WindowIdentity::from(*w) == map.identity && application(w) && !self.ui.owns(w)
             }) {
-                if let Some(base) = self.window_target(w) {
+                if let Some(base) = self.new_map_target(w) {
                     return self.request_mapped_window(
                         Scene { base, layer: None },
                         map.steam_lifetime == Some(w.lifetime),
                     );
                 }
-                self.focus_guard.windows.unresolved = Some(map);
+                if self.tasks.owner(w).is_none() {
+                    self.focus_guard.windows.unresolved = Some(map);
+                }
                 return Ok(());
             }
         }

@@ -97,6 +97,15 @@ impl Route {
         self.active
     }
 
+    fn permits_action(&self, action: wdeck_input::SystemAction, keyboard_owned: bool) -> bool {
+        // A captured keyboard stops private output. Pressing Fn then reports
+        // FunctionLayer, which authorizes only dismissal of that same keyboard.
+        self.forwarding()
+            || action == wdeck_input::SystemAction::ToggleKeyboard
+                && (self.last.is_some_and(wdeck_input::PadState::forwarding)
+                    || keyboard_owned && self.last == Some(wdeck_input::PadState::FunctionLayer))
+    }
+
     fn temporary_stale(&self, layouts: &Layouts, owner: &str, live: Option<Uuid>) -> bool {
         matches!(self.focus, Some(Preparation::Routed(_, LayoutSource::XboxRun(run)))
             if live != Some(run) || layouts.xbox_temporary_run(owner) != Some(run))
@@ -226,13 +235,10 @@ impl Core {
             &self.layouts,
             &target.task,
             current.map(|binding| binding.run),
-        ) && (self.monitor.route.forwarding()
-            || action == wdeck_input::SystemAction::ToggleKeyboard
-                && self
-                    .monitor
-                    .route
-                    .last
-                    .is_some_and(wdeck_input::PadState::forwarding))
+        ) && self
+            .monitor
+            .route
+            .permits_action(action, self.owns_overlay_keyboard(generation))
     }
 
     pub(super) fn sync_private_gamepad(&mut self) -> Result<()> {
@@ -319,6 +325,29 @@ impl Tasks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn captured_fn_can_only_dismiss_its_current_keyboard() {
+        use wdeck_input::{PadState, SystemAction};
+        let mut route = Route::default();
+        let id = route.change(Some(Uuid::new_v4())).unwrap();
+        assert!(route.receipt(id, PadState::Forwarding));
+        assert!(route.receipt(id, PadState::Neutral));
+        assert!(route.permits_action(SystemAction::ToggleKeyboard, false));
+        assert!(route.receipt(id, PadState::FunctionLayer));
+        assert!(!route.permits_action(SystemAction::ToggleKeyboard, false));
+        assert!(route.permits_action(SystemAction::ToggleKeyboard, true));
+        assert!(!route.permits_action(
+            SystemAction::SwitchApplication {
+                version: 1,
+                index: 0
+            },
+            true
+        ));
+        assert!(!route.permits_action(SystemAction::Home, true));
+        route.reset();
+        assert!(!route.permits_action(SystemAction::ToggleKeyboard, true));
+    }
+
     #[test]
     fn revocation_and_reentry_drop_stale_receipts() {
         let mut route = Route::default();

@@ -8,6 +8,7 @@ use wdeck_layouts::{LayoutSource, RuntimeLayout};
 
 mod routes;
 pub(crate) mod screenshot;
+pub(crate) mod shortcuts;
 mod windows;
 pub(crate) use routes::Routes;
 
@@ -423,6 +424,7 @@ fn same_output_owner(tasks: &Tasks, window: u32, verified: &[WindowInfo]) -> boo
 
 impl focus::OutputPreparation {
     fn suspend(self, monitor: &mut Monitoring) -> Input {
+        monitor.shortcuts = Default::default();
         monitor.route.reset();
         monitor.input_history.invalidate();
         Input::SuspendFocus {
@@ -885,6 +887,8 @@ impl Core {
         }
     }
     fn wait_for(&mut self, role: Role, task: &str, passive: bool) -> Result<()> {
+        self.cancel_shortcut_launch();
+        self.monitor.shortcuts = Default::default();
         self.stop_layout_observation()?;
         self.cancel_frame();
         self.remember_game_input();
@@ -1072,6 +1076,8 @@ impl Core {
         if let Some(old) = self.focus.base().filter(|old| **old != scene.base) {
             self.activity.leave_window(old);
         }
+        self.cancel_shortcut_launch();
+        self.monitor.shortcuts = Default::default();
         let generation = self.focus.request(scene);
         self.guard_window_handoff(generation);
         self.suspend_fan();
@@ -1356,7 +1362,15 @@ impl Core {
                     }
                     let id = self.tasks.install(&w.task);
                     let manual = self.control.manual_layout(w.role, id);
-                    let layout = match self.layouts.runtime(&self.db, id, manual) {
+                    let resolved = if w.role.is_some() {
+                        wdeck_layouts::system_shortcuts(&self.db).map(|preset| RuntimeLayout {
+                            source: LayoutSource::Fallback,
+                            preset,
+                        })
+                    } else {
+                        self.layouts.runtime(&self.db, id, manual)
+                    };
+                    let mut layout = match resolved {
                         Ok(layout) => layout,
                         Err(_) => {
                             let xbox = match (w.role, manual, id) {
@@ -1376,6 +1390,7 @@ impl Core {
                                 self.inform("布局不可用，输入已暂停，请切换到内置 Xbox 手柄或键鼠");
                                 return self.send_input(command);
                             }
+                            self.inform("布局读取失败，已暂停快捷键");
                             RuntimeLayout {
                                 source: LayoutSource::Fallback,
                                 preset: Preset::desktop(),
@@ -1389,6 +1404,16 @@ impl Core {
                         self.send_x(Display::FollowMenus {
                             generation: compositor_generation,
                         })?;
+                    }
+                    if self
+                        .monitor
+                        .shortcuts
+                        .compile(&mut layout.preset, output.input_epoch)
+                        .is_err()
+                    {
+                        let command = output.suspend(&mut self.monitor);
+                        self.inform("布局不可用，输入已暂停");
+                        return self.send_input(command);
                     }
                     let keyboard_capture = self.reserve_keyboard_return();
                     let command = output.confirm(&mut self.monitor, id, layout);
@@ -1572,6 +1597,7 @@ impl Core {
     fn mapped_action(&mut self, action: wdeck_input::SystemAction) -> Result<()> {
         use wdeck_input::SystemAction as Action;
         match action {
+            Action::SwitchApplication { .. } => Ok(()), // Requires the originating route.
             Action::ToggleKeyboard => self.toggle_keyboard(),
             Action::Home => self.show_home(),
             Action::Previous => self.previous(),
@@ -1603,6 +1629,7 @@ impl Core {
         self.control.audio.retire_steps();
         self.control.idle.seat_changed(active, observed_at);
         if !active {
+            self.cancel_shortcut_launch();
             self.cancel_launch_intent();
             self.stop_layout_observation()?;
             if !self.monitor.seat.checks_control_timeout() || self.monitor.sequence == 0 {
@@ -1657,8 +1684,22 @@ impl Core {
         match &ev {
             InputEvent::System {
                 generation,
+                action: wdeck_input::SystemAction::SwitchApplication { version, index },
+            } => return self.switch_application(*generation, None, *version, *index),
+            InputEvent::MappedSystem {
+                generation,
+                request,
+                action: wdeck_input::SystemAction::SwitchApplication { version, index },
+            } => return self.switch_application(*generation, Some(*request), *version, *index),
+            InputEvent::System {
+                generation,
                 action: wdeck_input::SystemAction::ToggleKeyboard,
-            } => return self.keyboard_request(*generation, interactive),
+            } => {
+                return self.keyboard_request(
+                    *generation,
+                    interactive && self.monitor.route.epoch() != Some(*generation),
+                )
+            }
             InputEvent::MappedSystem {
                 generation,
                 request,
@@ -1827,6 +1868,7 @@ impl Core {
                 if let Some(recovery) = self.focus_guard.recovery.as_mut() {
                     recovery.activation = None;
                 }
+                self.cancel_shortcut_launch();
                 self.cancel_launch_intent();
                 self.stop_layout_observation()?;
                 self.monitor.input_history.invalidate();

@@ -792,6 +792,7 @@ impl Core {
             Update::Applications(apps, steam) => {
                 self.apps = apps;
                 self.steam_icon = steam;
+                self.refresh_layout_applications()?;
                 self.icons.revision = self.icons.revision.wrapping_add(1);
                 self.emit_applications();
                 self.cards();

@@ -13,7 +13,7 @@ const FREQUENT: &str = "frequent_apps";
 const DEFAULTS: [&str; 3] = [
     STEAM_APP_ID,
     "org.mozilla.firefox.desktop",
-    "org.kde.plasma-systemmonitor.desktop",
+    wdeck_protocol::SYSTEM_MONITOR_ID,
 ];
 // Cover a full scan (12,000 desktop files), with room for removed apps.
 const HISTORY: usize = 16_384;
@@ -98,21 +98,10 @@ impl Preferences {
         };
         let mut rows: Vec<_> = apps
             .iter()
-            .map(|a| {
-                entry(
-                    &a.id,
-                    &a.title,
-                    &a.icon,
-                    &a.comment,
-                    &format!("app:{}", a.id),
-                )
-            })
+            .map(|a| entry(&a.id, &a.title, &a.icon, &a.comment, &task_id(&a.id)))
             .collect();
         if let Some(icon) = steam_icon {
-            // The scanner already orders by lowercase title, then desktop ID.
-            let pos = rows.partition_point(|app| {
-                (app.title.to_lowercase().as_str(), app.id.as_str()) < ("steam", STEAM_APP_ID)
-            });
+            let pos = steam_position(apps);
             rows.insert(pos, entry(STEAM_APP_ID, "Steam", icon, "", "steam"));
         }
         rows.sort_by_key(|app| !app.frequent);
@@ -178,6 +167,30 @@ impl Preferences {
             self.deferred = true;
             eprintln!("wDeck application visit write deferred");
         }
+    }
+}
+
+/// The scanner already orders by lowercase title, then desktop ID.
+pub(super) fn steam_position(apps: &[DesktopApp]) -> usize {
+    apps.partition_point(|app| {
+        (app.title.to_lowercase().as_str(), app.id.as_str()) < ("steam", STEAM_APP_ID)
+    })
+}
+
+pub(super) fn application_id(task: &str) -> Option<&str> {
+    if task == "steam" {
+        Some(STEAM_APP_ID)
+    } else {
+        task.strip_prefix("app:")
+            .filter(|id| !id.is_empty() && *id != STEAM_APP_ID)
+    }
+}
+
+pub(super) fn task_id(id: &str) -> String {
+    if id == STEAM_APP_ID {
+        "steam".into()
+    } else {
+        format!("app:{id}")
     }
 }
 

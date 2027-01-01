@@ -225,6 +225,10 @@ struct Monitoring {
     input_failures: VecDeque<Instant>,
     home_failures: VecDeque<Instant>,
     launch_gate: library::LaunchGate,
+    // Until the first window or exit, a shortcut startup belongs to LaunchGate,
+    // even after its original user intent or automatic deadline has elapsed.
+    shortcut_starts: HashSet<String>,
+    shortcuts: scene::shortcuts::Targets,
     launch_timer: Option<Receiver<Instant>>,
     game_launches: HashMap<String, library::GameLaunch>,
     launch_intent: Option<library::intent::LaunchIntent>,

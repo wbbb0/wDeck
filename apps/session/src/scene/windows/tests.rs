@@ -978,6 +978,315 @@ fn with_parent(test: impl FnOnce(&mut Core) -> Result<()>) -> Result<()> {
     test(&mut core)
 }
 
+fn app_press(core: &mut Core, id: &str) -> Result<InputEvent> {
+    use wdeck_input::{Binding, Button};
+    let generation = core.focus.epoch;
+    let mut preset = Preset::desktop();
+    preset
+        .fn_bindings
+        .insert(Button::Down, Binding::SwitchApplication { id: id.into() });
+    core.monitor.shortcuts.compile(&mut preset, generation)?;
+    let Binding::System { action } = preset.fn_bindings[&Button::Down] else {
+        panic!()
+    };
+    Ok(InputEvent::System { generation, action })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_shortcuts_home_uses_its_compiled_defaults_and_denies_modals() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"));
+    let temp = tempfile::tempdir()?;
+    let (tx, signals) = crossbeam_channel::unbounded();
+    let (updates, clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+    core.theme.reduced = true;
+    let pump = crate::frame::frame_pump(signals, clients);
+    pump(&mut core, false)?;
+    core.managed = true;
+    core.monitor.sequence = 1;
+    let (tx, rx) = bounded(1);
+    core.run.requests = tx;
+    desktop_fixture(&mut core, SYSTEM_MONITOR_ID);
+    let generation = core.focus.epoch;
+    let event = InputEvent::System {
+        generation,
+        action: wdeck_input::SystemAction::SwitchApplication {
+            version: generation,
+            index: 0,
+        },
+    };
+    core.input(event.clone())?;
+    assert!(
+        matches!(rx.try_recv(),Ok(run::Start::Desktop(app,_,None)) if app.id == SYSTEM_MONITOR_ID)
+    );
+    let task = applications::task_id(SYSTEM_MONITOR_ID);
+    assert_eq!(core.launching.as_deref(), Some(task.as_str()));
+    assert!(core.waiting_launch().is_none());
+    // The selected application may become ready after the user opens a modal.
+    core.push(Role::Home, pages::View::Power)?;
+    core.input(event)?;
+    assert!(rx.is_empty());
+    assert!(core.launching.is_none());
+    core.back(Role::Home)?;
+    let new = register_shortcut_window(&mut core, &task);
+    let mut windows = core.tasks.windows.clone();
+    windows.push(new);
+    snapshot(&mut core, &windows, &[50], &[])?;
+    std::thread::sleep(Duration::from_millis(110));
+    core.find_launch()?;
+    assert!(core.focus.confirmed && core.focus.valid(generation, Role::Home));
+    assert!(!core.pending_launch.contains_key(&task));
+    Ok(())
+}
+
+fn desktop_fixture(core: &mut Core, id: &str) {
+    core.apps.push(wdeck_browse::DesktopApp {
+        id: id.into(),
+        title: id.into(),
+        icon: String::new(),
+        comment: String::new(),
+        path: Default::default(),
+    });
+}
+
+fn register_shortcut_window(core: &mut Core, task: &str) -> WindowInfo {
+    let new = WindowInfo {
+        pid: 13,
+        start_time: Some(72),
+        ..window(50)
+    };
+    core.tasks.groups.insert(
+        task.into(),
+        vec![wdeck_launcher::ProcessIdentity {
+            pid: new.pid,
+            start_ticks: new.start_time.unwrap(),
+        }],
+    );
+    new
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_shortcuts_one_request_one_handoff_and_shared_return() -> Result<()> {
+    with_parent(|core| {
+        core.monitor.sequence = 1;
+        let (tx, rx) = bounded(1);
+        core.run.requests = tx;
+        let task = "app:monitor.desktop";
+        desktop_fixture(core, "monitor.desktop");
+        let press = app_press(core, "monitor.desktop")?;
+        let epoch = core.focus.epoch;
+        for (generation, version, index) in [
+            (epoch - 1, epoch, 0),
+            (epoch, epoch + 1, 0),
+            (epoch, epoch, 1),
+        ] {
+            core.input(InputEvent::System {
+                generation,
+                action: wdeck_input::SystemAction::SwitchApplication { version, index },
+            })?;
+        }
+        core.input(InputEvent::MappedSystem {
+            generation: epoch,
+            request: 1,
+            action: wdeck_input::SystemAction::SwitchApplication {
+                version: epoch,
+                index: 0,
+            },
+        })?;
+        assert!(rx.is_empty());
+        core.input(press.clone())?;
+        assert!(
+            matches!(rx.try_recv(), Ok(run::Start::Desktop(app,_,None)) if app.id=="monitor.desktop")
+        );
+        let start = core.pending_launch[task];
+        core.apps.clear();
+        core.input(press.clone())?;
+        assert_eq!(core.pending_launch[task], start);
+        assert!(rx.is_empty());
+        assert_eq!(core.waiting_launch(), None);
+        let parent = core.tasks.windows[0].clone();
+        let new = register_shortcut_window(core, task);
+        snapshot(core, &[parent, new], &[50], &[])?;
+        assert!(core.focus.confirmed);
+        std::thread::sleep(Duration::from_millis(110));
+        core.find_launch()?;
+        finish(core, 50)?;
+        assert!(!core.pending_launch.contains_key(task));
+        core.input(press)?;
+        assert!(core.focus.confirmed);
+        // Removal from the catalog cannot block return or restoration.
+        let back = app_press(core, "monitor.desktop")?;
+        core.input(back)?;
+        finish(core, 40)?;
+        let restore = app_press(core, "monitor.desktop")?;
+        core.input(restore)?;
+        finish(core, 50)?;
+        assert!(rx.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_shortcuts_retire_late_maps_and_do_not_duplicate_windowless_tasks() -> Result<()> {
+    with_parent(|core| {
+        core.monitor.sequence = 1;
+        let (tx, rx) = bounded(1);
+        core.run.requests = tx;
+        desktop_fixture(core, "busy.desktop");
+        desktop_fixture(core, "audit.desktop");
+        let missing = app_press(core, "absent.desktop")?;
+        core.input(missing)?;
+        assert!(rx.is_empty());
+        core.tasks.groups.insert("app:busy.desktop".into(), vec![]);
+        let busy = app_press(core, "busy.desktop")?;
+        core.input(busy)?;
+        assert!(rx.is_empty());
+        let press = app_press(core, "audit.desktop")?;
+        core.input(press)?;
+        let task = "app:audit.desktop";
+        assert_eq!(core.launching.as_deref(), Some(task));
+        assert_eq!(rx.len(), 1);
+        core.steam_icon = Some("steam".into());
+        // A full queue retires the first intent without killing Session.
+        let replace = app_press(core, STEAM_APP_ID)?;
+        core.input(replace)?;
+        assert!(core.launching.is_none() && !core.tasks.present("steam"));
+        let parent = core.tasks.windows[0].clone();
+        let new = register_shortcut_window(core, task);
+        snapshot(core, &[parent, new], &[50], &[])?;
+        assert!(!core.pending_launch.contains_key(task));
+        assert_eq!(core.focus.base().unwrap().window, 40);
+        assert!(core.focus.confirmed);
+        assert!(matches!(rx.try_recv(), Ok(run::Start::Desktop(..))));
+        let steam = app_press(core, STEAM_APP_ID)?;
+        core.input(steam)?;
+        assert!(matches!(rx.try_recv(), Ok(run::Start::Client)));
+        assert!(core.pending_launch.contains_key("steam"));
+        core.runtime(run::Update::SteamStarting)?;
+        core.runtime(run::Update::Dispatched("steam".into()))?;
+        core.pending_launch
+            .insert("steam".into(), Instant::now() - run::LAUNCH_TIMEOUT);
+        core.expire_launches()?;
+        assert!(!core.pending_launch.contains_key("steam"));
+        assert!(core.monitor.shortcut_starts.contains("steam"));
+        let steam_window = WindowInfo {
+            pid: 16,
+            start_time: Some(71),
+            app_id: 769,
+            ..window(65)
+        };
+        core.tasks.steam_ready = true;
+        core.tasks.groups.insert(
+            "steam".into(),
+            vec![wdeck_launcher::ProcessIdentity {
+                pid: 16,
+                start_ticks: 71,
+            }],
+        );
+        let mut windows = core.tasks.windows.clone();
+        windows.push(steam_window);
+        snapshot(core, &windows, &[65], &[])?;
+        assert!(core.focus.confirmed);
+        assert_eq!(core.focus.base().unwrap().window, 40);
+        assert!(!core.monitor.shortcut_starts.contains("steam"));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_shortcuts_late_identity_after_switch_or_timeout_only_notifies() -> Result<()> {
+    for switch in [true, false] {
+        with_parent(|core| {
+            core.monitor.sequence = 1;
+            let (tx, rx) = bounded(1);
+            core.run.requests = tx;
+            let task = "app:slow.desktop";
+            desktop_fixture(core, "slow.desktop");
+            let press = app_press(core, "slow.desktop")?;
+            core.input(press.clone())?;
+            assert_eq!(rx.len(), 1);
+            let parent = core.tasks.windows[0].clone();
+            let other = WindowInfo {
+                pid: 15,
+                start_time: Some(8),
+                ..window(62)
+            };
+            core.tasks.groups.insert(
+                "app:other.desktop".into(),
+                vec![wdeck_launcher::ProcessIdentity {
+                    pid: 15,
+                    start_ticks: 8,
+                }],
+            );
+            // This map looks foreign until the launcher's process census.
+            let early = WindowInfo {
+                pid: 13,
+                start_time: Some(72),
+                title: "Slow".into(),
+                supports_delete: true,
+                ..window(50)
+            };
+            if switch {
+                core.tasks
+                    .groups
+                    .get_mut(task)
+                    .unwrap()
+                    .push(wdeck_launcher::ProcessIdentity {
+                        pid: 17,
+                        start_ticks: 90,
+                    });
+            }
+            let windows = [parent, other, early];
+            snapshot(core, &windows, &[50], &[])?;
+            assert!(core.focus.confirmed && core.focus.base().unwrap().window == 40);
+            if switch {
+                let chosen = app_press(core, "other.desktop")?;
+                core.input(chosen)?;
+                finish(core, 62)?;
+            } else {
+                let start = Instant::now() - run::LAUNCH_TIMEOUT;
+                core.pending_launch.insert(task.into(), start);
+                core.expire_launches()?;
+                core.input(press)?;
+                assert_eq!(core.pending_launch.get(task), Some(&start));
+                assert_eq!(rx.len(), 1);
+            }
+            assert!(core.launching.is_none());
+            register_shortcut_window(core, task);
+            core.find_launch()?;
+            assert!(!core.monitor.shortcut_starts.contains(task));
+            assert!(core.focus.confirmed);
+            assert_eq!(
+                core.focus.base().unwrap().window,
+                if switch { 62 } else { 40 }
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_shortcuts_block_external_modal_actions() -> Result<()> {
+    with_parent(|core| {
+        core.monitor.sequence = 1;
+        let (tx, rx) = bounded(1);
+        core.run.requests = tx;
+        desktop_fixture(core, "audit.desktop");
+        snapshot(core, &[window(40), blocking(70, 40)], &[70], &[])?;
+        finish(core, 70)?;
+        let press = app_press(core, "audit.desktop")?;
+        core.input(press)?;
+        assert!(rx.is_empty() && core.launching.is_none());
+        Ok(())
+    })
+}
+
 fn blocking(window_id: u32, parent: u32) -> WindowInfo {
     WindowInfo {
         modal: true,

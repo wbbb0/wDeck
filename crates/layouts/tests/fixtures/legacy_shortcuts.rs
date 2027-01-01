@@ -52,6 +52,21 @@ fn seed() {
         Binding::Key { key: Key::Tab }
     );
     assert!(!pad.is_empty());
+    for name in ["Automatic", "Explicit"] {
+        let id = copy(&db, DESKTOP_ID, name, false).unwrap();
+        edit(
+            &db,
+            &owner,
+            &[
+                ("layout.library", ""),
+                (&format!("layout.preset.{id}"), ""),
+                ("layout.edit", ""),
+                ("layout.button.Down", ""),
+                ("layout.binding.keys", "Space"),
+                ("layout.save", ""),
+            ],
+        );
+    }
 }
 
 #[test]
@@ -108,6 +123,21 @@ fn revisit() {
     assert_eq!(layout.fn_bindings[&Button::Up], Binding::Disabled);
     associate(&db, Some(&owner), Some(&parent), false).unwrap();
 
+    for name in ["Automatic", "Explicit"] {
+        let id = named(name);
+        edit(
+            &db,
+            &owner,
+            &[
+                ("layout.library", ""),
+                (&format!("layout.preset.{id}"), ""),
+                ("layout.edit", ""),
+                ("layout.button.Down", ""),
+                ("layout.binding.inherit", ""),
+                ("layout.save", ""),
+            ],
+        );
+    }
     let xbox_owner = std::env::var("WDECK_LAYOUT_TEST_XBOX").unwrap();
     let xbox = Layouts::new(false)
         .with_native(true)

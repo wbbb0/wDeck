@@ -186,14 +186,10 @@ pub(crate) fn save_game_override(
     let base = base_id(&selected);
     resolve(&tx, base)?.0.apply(&patch)?;
     let revision = expected.checked_add(1).ok_or(LayoutError::Changed)?;
-    let empty = patch == LayoutPatch::default();
     let mut patch = patch;
-    let actions = Scope::xbox(&id, base).project(
-        &tx,
-        &mut patch,
-        OutputMode::MappedXbox,
-        &LayoutPatch::default(),
-    )?;
+    let actions =
+        Scope::xbox(&id, base).project(&mut patch, OutputMode::MappedXbox, &LayoutPatch::default());
+    let empty = patch == LayoutPatch::default();
     if empty {
         tx.execute(
             "DELETE FROM wdeck_layout_xbox_patches_v1 WHERE owner=?1 AND base=?2",

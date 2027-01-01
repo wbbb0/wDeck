@@ -77,25 +77,15 @@ impl<'a> Scope<'a> {
 
     pub(super) fn project(
         self,
-        db: &Transaction<'_>,
         patch: &mut LayoutPatch,
         mode: OutputMode,
         prior: &LayoutPatch,
-    ) -> Result<Changes<'a>> {
+    ) -> Changes<'a> {
         let mut entries = Vec::new();
-        // A migration marker behaves like a visible reset. Deleting the old base
-        // binding also clears the marker. Explicit new bindings take precedence.
-        if patch.fn_bindings.get(&Button::Down) == Some(&None)
-            && self
-                .entries(db)?
-                .iter()
-                .any(|entry| matches!(entry, Entry::LegacyDown))
-        {
-            patch.fn_bindings.remove(&Button::Down);
-            if patch.bindings.contains_key(&Button::Down) {
-                entries.push(Entry::LegacyDown);
-            }
+        if patch.inherited_down() {
+            entries.push(Entry::LegacyDown);
         }
+        patch.legacy_down = false;
         if mode == OutputMode::Gamepad {
             // The old Gamepad validator only allowed Fn+Up. Preserve even the
             // difference between an absent field and a pre-existing null.
@@ -117,10 +107,10 @@ impl<'a> Scope<'a> {
                 *binding = Binding::Disabled;
             }
         });
-        Ok(Changes {
+        Changes {
             scope: self,
             entries,
-        })
+        }
     }
 }
 
@@ -183,9 +173,8 @@ impl Entry {
                 }
             }
             Self::LegacyDown => {
-                if patch.bindings.contains_key(&Button::Down) {
-                    patch.fn_bindings.entry(Button::Down).or_insert(None);
-                }
+                patch.legacy_down = true;
+                patch.normalize_legacy_down();
             }
         }
     }

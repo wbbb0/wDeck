@@ -41,6 +41,10 @@ pub struct LayoutPatch {
     pub fn_button: Option<Option<Button>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub fn_bindings: BTreeMap<Button, Option<Binding>>,
+    /// Companion-only migration state. An explicit Fn reset remains in fn_bindings.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub legacy_down: bool,
     #[serde(
         skip_serializing_if = "Option::is_none",
         deserialize_with = "read_override"
@@ -108,6 +112,34 @@ where
 }
 
 impl LayoutPatch {
+    fn inherited_down(&self) -> bool {
+        self.legacy_down
+            && self.bindings.contains_key(&Button::Down)
+            && !self.fn_bindings.contains_key(&Button::Down)
+    }
+
+    pub(crate) fn normalize_legacy_down(&mut self) {
+        self.legacy_down = self.inherited_down();
+    }
+
+    pub(crate) fn overrides_fn(&self, button: Button) -> bool {
+        self.fn_bindings.contains_key(&button) || button == Button::Down && self.inherited_down()
+    }
+
+    pub(crate) fn follow_fn(&mut self, button: Button) {
+        self.fn_bindings.remove(&button);
+        if button == Button::Down {
+            self.legacy_down = false;
+        }
+    }
+
+    fn fn_keys(&self) -> impl Iterator<Item = Button> + '_ {
+        self.fn_bindings
+            .keys()
+            .copied()
+            .chain(self.inherited_down().then_some(Button::Down))
+    }
+
     pub fn apply(&self, base: Preset) -> Result<Preset> {
         let base = self.preview(base)?;
         base.validate().map_err(|_| LayoutError::InvalidBinding)?;
@@ -127,6 +159,9 @@ impl LayoutPatch {
         }
         if let Some(button) = self.fn_button {
             base.fn_button = button;
+        }
+        if self.inherited_down() {
+            base.fn_bindings.remove(&Button::Down);
         }
         for (&button, binding) in &self.fn_bindings {
             if button.reserved() {
@@ -241,6 +276,7 @@ impl LayoutPatch {
             + usize::from(self.triggers.is_some())
             + usize::from(self.fn_button.is_some())
             + self.fn_bindings.len()
+            + usize::from(self.inherited_down())
             + usize::from(self.fn_left_stick.is_some())
             + usize::from(self.fn_right_stick.is_some())
             + self.left_directions.len()
@@ -506,7 +542,7 @@ impl LayoutPreset {
     }
 
     fn apply_owner(mut self, patch: &LayoutPatch) -> Result<Self> {
-        self.owner_fn_keys.extend(patch.fn_bindings.keys().copied());
+        self.owner_fn_keys.extend(patch.fn_keys());
         self.apply(patch)
     }
 }
@@ -770,7 +806,7 @@ pub(crate) fn create(
     let mut edited = edited.unwrap_or(&patch).clone();
     resolve(&tx, source)?.0.apply(&edited)?;
     let placeholder = LayoutPatch::default();
-    let actions = Scope::named(&preset_id, source).project(&tx, &mut edited, mode, &placeholder)?;
+    let actions = Scope::named(&preset_id, source).project(&mut edited, mode, &placeholder);
     let xbox = mode == OutputMode::MappedXbox;
     let result = db.execute(
         "INSERT INTO wdeck_layout_presets(id,name,name_key,base,patch) VALUES(?1,?2,?3,?4,?5)",
@@ -970,8 +1006,7 @@ pub(crate) fn put_owner_patch(
     }
     let mut patches = row.patches;
     let mut patch = patch;
-    let actions =
-        Scope::owner(&owner, mode).project(&tx, &mut patch, mode, patches.for_mode(mode))?;
+    let actions = Scope::owner(&owner, mode).project(&mut patch, mode, patches.for_mode(mode));
     patches.set(mode, patch);
     db.execute(
         "INSERT INTO wdeck_layout_owners(owner,preset,patches) VALUES(?1,NULL,?2)
@@ -1046,7 +1081,7 @@ pub(crate) fn put_preset_patch(
     resolve(db, &row.base)?.0.apply(&patch)?;
     let mode = validate_mode(db, id, allow)?;
     let mut patch = patch;
-    let actions = Scope::named(id, &row.base).project(&tx, &mut patch, mode, &row.patch)?;
+    let actions = Scope::named(id, &row.base).project(&mut patch, mode, &row.patch);
     let mut candidate = &patch;
     let placeholder = LayoutPatch::default();
     if mode == OutputMode::MappedXbox {
@@ -1119,9 +1154,7 @@ fn resolve_layout_unscaled(db: &Connection, id: &str) -> Result<ResolvedLayout> 
         };
         let mut preset = shortcuts::builtin(db, builtin_preset)?;
         for (_, patch) in layers.iter().rev() {
-            preset
-                .preset_fn_keys
-                .extend(patch.fn_bindings.keys().copied());
+            preset.preset_fn_keys.extend(patch.fn_keys());
             preset = preset.apply(patch)?;
         }
         let builtin = builtin_name(&current);

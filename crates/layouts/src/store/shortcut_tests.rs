@@ -298,6 +298,24 @@ fn legacy_editor_round_trip() -> Result<()> {
         preset(&db, Some(&owner))?.binding_for_layer(Button::Down, true),
         old
     );
+    let named = |name: &str| {
+        db.query_row(
+            "SELECT id FROM wdeck_layout_presets WHERE name=?1",
+            [name],
+            |r| r.get::<_, String>(0),
+        )
+    };
+    let automatic = named("Automatic")?;
+    let explicit = named("Explicit")?;
+    for target in [&automatic, &explicit] {
+        let mut migrated = row(&db, target)?;
+        assert!(migrated.patch.overrides_fn(Button::Down));
+        assert!(!migrated.patch.fn_bindings.contains_key(&Button::Down));
+        if target == &explicit {
+            migrated.patch.fn_bindings.insert(Button::Down, None);
+        }
+        put_preset_patch(&db, target, migrated.patch, migrated.revision, false)?;
+    }
     let mut row = row(&db, &id)?;
     row.patch
         .bindings
@@ -342,6 +360,12 @@ fn legacy_editor_round_trip() -> Result<()> {
     legacy("revisit");
     let db = Connection::open(&path)?;
     install_schema(&db)?;
+    let automatic = resolve(&db, &automatic)?.0;
+    let explicit = resolve(&db, &explicit)?.0;
+    assert!(!automatic.bindings.contains_key(&Button::Down));
+    assert!(!explicit.bindings.contains_key(&Button::Down));
+    assert_eq!(automatic.fn_bindings[&Button::Down], app(SYSTEM_MONITOR_ID));
+    assert!(!explicit.fn_bindings.contains_key(&Button::Down));
     let (layout, name) = resolve(&db, &id)?;
     assert_eq!(name, "Renamed");
     assert_eq!(
@@ -471,5 +495,70 @@ fn companion_save_failure_rolls_back_raw_patch_revision_and_previous_actions() -
     let row = row(&db, &id)?;
     assert_eq!(row.revision, 1);
     assert_eq!(row.patch, original);
+    Ok(())
+}
+
+fn migrated_down() -> Result<(Connection, String)> {
+    let db = db();
+    let mut down = LayoutPatch::default();
+    down.bindings.insert(Button::Down, Binding::Disabled);
+    let id = create(&db, DESKTOP_ID, "Old base", false, Some(&down))?;
+    let tx = db.unchecked_transaction()?;
+    companion::migrate(&tx)?;
+    tx.commit()?;
+    Ok((db, id))
+}
+
+#[test]
+fn migrated_down_preview_drops_only_the_automatic_reset_with_its_base() -> Result<()> {
+    let (db, id) = migrated_down()?;
+    let mut edited = row(&db, &id)?.patch;
+    edited.bindings.remove(&Button::Down);
+    let preview = edited.apply(factory().value)?;
+    put_preset_patch(&db, &id, edited, 1, false)?;
+    assert_eq!(
+        preview.fn_bindings.get(&Button::Down),
+        Some(&app(SYSTEM_MONITOR_ID))
+    );
+    assert_eq!(resolve(&db, &id)?.0.value, preview);
+    Ok(())
+}
+
+#[test]
+fn migrated_down_explicit_null_is_retained_even_without_a_base_override() -> Result<()> {
+    let (db, id) = migrated_down()?;
+    let mut edited = row(&db, &id)?.patch;
+    edited.bindings.remove(&Button::Down);
+    edited.fn_bindings.insert(Button::Down, None);
+    let preview = edited.apply(factory().value)?;
+    put_preset_patch(&db, &id, edited, 1, false)?;
+    assert_eq!(
+        raw_row(&db, &id)?.patch.fn_bindings.get(&Button::Down),
+        Some(&None)
+    );
+    assert_eq!(resolve(&db, &id)?.0.value, preview);
+    Ok(())
+}
+
+#[test]
+fn migrated_down_follow_and_base_reentry_cannot_restore_a_stale_marker() -> Result<()> {
+    let (db, id) = migrated_down()?;
+    let original = row(&db, &id)?.patch;
+    assert_eq!(encode(&original)?, encode(&raw_row(&db, &id)?.patch)?);
+    assert!(decode::<LayoutPatch>(r#"{"legacy_down":true}"#).is_err());
+    assert!(resolve(&db, &id)?.0.preset_fn_keys.contains(&Button::Down));
+    let mut reentered = original.clone();
+    reentered.bindings.remove(&Button::Down);
+    reentered.normalize_legacy_down();
+    reentered.bindings.insert(Button::Down, Binding::Disabled);
+    assert!(!reentered.overrides_fn(Button::Down));
+    let mut follow = original;
+    follow.follow_fn(Button::Down);
+    assert_eq!(follow, reentered);
+    put_preset_patch(&db, &id, follow, 1, false)?;
+    install_schema(&db)?;
+    let saved = resolve(&db, &id)?.0;
+    assert!(!saved.preset_fn_keys.contains(&Button::Down));
+    assert_eq!(saved.fn_bindings[&Button::Down], app(SYSTEM_MONITOR_ID));
     Ok(())
 }

@@ -13,7 +13,7 @@ pub(super) enum Action {
 impl From<&Binding> for Action {
     fn from(binding: &Binding) -> Self {
         match binding {
-            Binding::Disabled => Self::Disabled,
+            Binding::Disabled | Binding::SwitchApplication { .. } => Self::Disabled,
             Binding::Key { key } => Self::Hold(OutputButton::Key(*key)),
             Binding::MouseButton { button } => Self::Hold(OutputButton::Mouse(*button)),
             Binding::GamepadButton { button } => Self::Hold(OutputButton::Gamepad(*button)),
@@ -202,11 +202,11 @@ impl Engine {
         let modifier = self.modifier().filter(|button| {
             self.mapped.includes(device)
                 && !(*button == Button::Extra
-                    && self.keys == SystemKeys::PocketDs
-                    && (self.keyboard_captured()
-                        || self
-                            .source_owner(Source::Pad(device, *button))
-                            .is_some_and(|owner| owner.layer != InputLayer::Foreground)))
+                    && self.chassis_owns_extra(
+                        device,
+                        self.source_owner(Source::Pad(device, *button)),
+                        false,
+                    ))
         });
         let mut release_after = None;
         if let Some(modifier) = modifier {

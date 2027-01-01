@@ -9,6 +9,12 @@
 - 副屏控制端发送 `BottomContacts`，其中 `count` 是完整帧的触点数，同一接触组始终发送同一 `sequence`，下一组使用更大的序号。软键盘和触摸板发的 `BottomAction` 使用对应序号及当前焦点代次。亮度协调端收到 `BottomWake` 后只恢复副屏临时亮度，再按请求号回传 `BottomBrightness`。等待期间的整个接触组都被消费。`BottomIdle` 默认在 60 秒无接触后请求熄灯，`SetBottomTimeout` 可改为 5 到 3600 秒，0 表示始终开启。请求发出前封闭新接触，熄灯成功后回写 `SetBottomState(Off)`。恢复时用硬件实际读数核实亮度，未确认时继续阻止触摸输出。锁屏、合盖或副屏断开改用 `Suspended`。
 - 预设编辑用 `Preset::desktop`、`Preset::gamepad`、`Preset::binding`、`Preset::validate`、`StickConfig::for_mode`，并使用各枚举的 `ALL`。缺省按钮继承对应模式的映射，`Disabled` 显式关闭。轴和扳机阈值都在归一化后的范围内。使用 `StartObservation { generation, observation }` 提交焦点代次和 `Observation { device, generation }`。后者的观察代次在输入线程生命周期内单调递增。新观察等待设备和同手柄配对节点释放、回中，之后由 `Observed` 携带原观察身份与样本。结束时发送 `StopObservation(observation)`，仅匹配的观察会停止。失焦、休眠、断线或手柄通道被接管后须重新开始。首次启用带代次的观察后，不再接受旧 `ObserveDevice` 命令。设备校准保存到选择器的 `calibration`，使重连后沿用。
 
+### 系统快捷键
+
+`Preset::desktop()`、`gamepad()` 和 `mapped_xbox()` 提供各模式的基础映射。布局层合成出厂快捷键、系统偏好和用户覆盖，输入线程只读取本次有效预设。内置界面使用自己的 Fn 来源，只读取显式的 Fn 快捷键。键盘接管后沿用当前目标的收起键，侧栏和多任务保持自己的导航。传统手柄允许在 Fn 层的独立数字键上设置主屏键盘、切换应用或禁用，正式 Linux 游戏输出仍拒绝该模式。
+
+应用目标以 `Binding::SwitchApplication { id }` 保存。会话在交付有效预设前调用一次 `Preset::compile_applications(version)`，保留返回的去重 ID 表。按钮和摇杆方向共用该表，未编译的绑定不执行。运行时 `SystemAction::SwitchApplication { version, index }` 不能序列化，按原有 `System` 或 `MappedSystem` 事件回传。会话核对来源、焦点代次、表版本、索引和私有手柄请求后执行切换，布局换代时淘汰旧表。
+
 ### 分层路由
 
 Session 校验实例、窗口和能力后发送完整的 `InputRoutes` 快照。同代次修订从正数递增。更新已有层时保持 `InputOwner`，明确撤销时调用 `disable(原实例)`，后续快照保留停用记录。重新授权的 `instance` 必须更大。临时穿透可用 `set(owner, &[])` 保留实例。新修订即使规则不变也会结束键盘快捷键的临时锁并返回 `RoutesReady`。失效快照不改动旧表，也不发成功回执。

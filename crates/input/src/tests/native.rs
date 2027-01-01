@@ -455,7 +455,7 @@ fn xbox_handoffs(custom: bool, seat: bool) {
             seat_sequence: seat_sequence.get(),
             generation: g,
             target: Target::Game { window },
-            preset,
+            preset: super::mapped_shortcuts(preset, g),
             keyboard_capture: None,
         });
         expect(&w, |e| *e == InputEvent::FocusReady { generation: g });
@@ -618,6 +618,28 @@ fn xbox_handoffs(custom: bool, seat: bool) {
             function(true);
             change(&mut xb, E::new(3, 0, 5300));
             change(&mut xb, E::new(3, 17, 0));
+            // Down requests an application exactly once. Both HAT edges stay
+            // private to the shortcut, even with a continuous stick report.
+            xb.emit(&[E::new(3, 17, 1)]).unwrap();
+            expect(&w, |e| {
+                *e == InputEvent::MappedSystem {
+                    generation: g,
+                    request: g,
+                    action: SystemAction::SwitchApplication {
+                        version: g,
+                        index: 0,
+                    },
+                }
+            });
+            xb.emit(&[E::new(3, 17, 0)]).unwrap();
+            change(&mut xb, E::new(3, 0, 5400));
+            assert!(!w.events.try_iter().any(|event| matches!(
+                event,
+                InputEvent::System { .. }
+                    | InputEvent::MappedSystem { .. }
+                    | InputEvent::OutputLost { .. }
+                    | InputEvent::Error { .. }
+            )));
             xb.emit(&[E::new(3, 17, -1)]).unwrap();
             expect(&w, |e| {
                 matches!(

@@ -359,7 +359,7 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
         seat_sequence: None,
         generation: 7,
         target: Target::Game { window: 46 },
-        preset: Preset::mapped_xbox(),
+        preset: crate::tests::mapped_shortcuts(Preset::mapped_xbox(), 17),
         keyboard_capture: None,
     });
     wait(InputEvent::FocusReady { generation: 7 });
@@ -391,6 +391,32 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
     assert!(starts.try_recv().is_err());
     wait(state(6, PadState::MappedFunctionLayer));
     wait(state(6, PadState::Forwarding));
+    // A switch request stays on the live route until Session grants a
+    // handoff. The game must never see its HAT, including the release.
+    physical
+        .send(vec![
+            button(1, Button::BackLeft, true),
+            button(2, Button::Down, true),
+            raw(17, 1),
+            button(1, Button::BackLeft, false),
+            button(2, Button::Down, false),
+            raw(17, 0),
+        ])
+        .unwrap();
+    wait_for_all(vec![
+        state(6, PadState::MappedFunctionLayer),
+        state(6, PadState::Forwarding),
+        InputEvent::MappedSystem {
+            generation: 7,
+            request: 6,
+            action: SystemAction::SwitchApplication {
+                version: 17,
+                index: 0,
+            },
+        },
+    ]);
+    assert!(reports.try_recv().is_err());
+    assert!(starts.try_recv().is_err());
     for (fn_held, expected) in [(false, PadState::Neutral), (true, PadState::FunctionLayer)] {
         let mut batch = Vec::new();
         if fn_held {

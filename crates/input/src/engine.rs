@@ -373,11 +373,26 @@ impl Engine {
         }
     }
 
-    fn toggle_keyboard(&mut self, device: u64, now: Instant) {
-        if self.mapped_mode() && self.keyboard_pending_until.is_some() {
+    fn toggle_keyboard(&mut self, source: Source, device: u64, now: Instant) {
+        if self.keyboard_pending_until.is_some() || self.observe.is_some() {
             return;
         }
-        if !self.keyboard_intercepting() && self.keyboard_pending_until.is_none() {
+        if self.keyboard_intercepting() {
+            // A partially captured pad cannot combine a foreground modifier
+            // with a keyboard key, or close the keyboard from the background.
+            if !self.keyboard_captured()
+                && !self.source_owner(source).is_some_and(|owner| {
+                    owner.layer == InputLayer::Keyboard
+                        && (!self.devices[&device].fn_active
+                            || self.modifier_held(device, Some(owner)))
+                })
+            {
+                return;
+            }
+        } else {
+            if !self.owns_pad() {
+                return;
+            }
             self.reset_pad_gate();
             self.keyboard_pending_until = Some((
                 now + KEYBOARD_REQUEST_TIMEOUT,
@@ -1161,22 +1176,9 @@ impl Engine {
                 held,
                 mut axes,
             } => {
-                // A paired resync also invalidates the other node's pending
-                // shortcut. Its eventual physical release cannot start a new one.
-                if let Some(controller) = self.devices.get(&id).map(|d| d.controller) {
-                    for peer in self
-                        .devices
-                        .values_mut()
-                        .filter(|d| d.controller == controller)
-                    {
-                        peer.quick_press = None;
-                        peer.lease = std::sync::Arc::new(());
-                        if peer.held.contains(Button::QuickAccess) {
-                            peer.blocked.insert(Button::QuickAccess);
-                        }
-                    }
-                }
-                self.cancel(|source| source.belongs(id));
+                // A snapshot cannot renew either half of a paired chord.
+                // Verified level-only Xbox recovery consumes its snapshot earlier.
+                self.stop_controller(id);
                 self.cancel_contacts(|c, _| c.device == id);
                 if self.observing(id) {
                     let lost = self.observe;
@@ -1184,9 +1186,6 @@ impl Engine {
                     if let Some(observation) = lost.filter(|o| o.generation != 0) {
                         self.event(InputEvent::ObservationLost(observation));
                     }
-                }
-                if self.home.as_ref().is_some_and(|press| press.device == id) {
-                    self.home = None;
                 }
                 if let Some(device) = self.devices.get_mut(&id) {
                     for &axis in Axis::ALL {
@@ -1198,8 +1197,6 @@ impl Engine {
                             device.held.insert(trigger_button(axis));
                         }
                     }
-                    device.blocked = Buttons::default();
-                    device.quick_press = None;
                     device.axes = axes;
                     device.raw_axes.fill(0);
                     block_device(device, &self.preset);
@@ -1469,7 +1466,8 @@ impl Engine {
         let blocked = if pressed {
             let blocked = !self.main_awake
                 || (self.target == Target::Disabled && !(self.suspended && button.reserved()))
-                || (observing || owner.is_none()) && !button.reserved()
+                || (observing || owner.is_none() || self.keyboard_pending_until.is_some())
+                    && !button.reserved()
                 || match button {
                     Button::LeftTrigger => device.trigger_blocked[0] || device.trigger_center[0],
                     Button::RightTrigger => device.trigger_blocked[1] || device.trigger_center[1],
@@ -1512,33 +1510,14 @@ impl Engine {
             self.update_fn(id, button);
         } else if pressed {
             let source = Source::Pad(id, button);
-            let keyboard = owner.is_some_and(|o| o.layer == InputLayer::Keyboard);
-            if owner
-                .is_some_and(|o| matches!(o.layer, InputLayer::Foreground | InputLayer::Keyboard))
-                && self.keyboard_shortcut(button, fn_layer)
-                && (!self.mapped_mode()
-                    || self.mapped_input(id)
-                    || (keyboard || self.keyboard_captured()) && self.mapped.includes(id))
+            let owner = owner.expect("unowned ordinary buttons are blocked");
+            if owner.layer != InputLayer::Foreground
+                || self.keyboard_captured()
+                || matches!(self.target, Target::Ui { .. })
             {
-                self.toggle_keyboard(id, now);
-            } else if owner.is_some_and(|o| o.layer != InputLayer::Foreground) {
-                // A handoff fences the modifier along with the old pad. While
-                // it remains physically down, another shortcut edge must not
-                // become ordinary navigation. Do not re-arm the old Fn layer.
-                if !fn_layer && self.keyboard_shortcut(button, true) && self.modifier_held(id) {
-                    return;
-                }
-                if let Some(action) = navigation(button) {
-                    self.navigate(source, action, now);
-                }
-            } else if self.keyboard_pending_until.is_some() {
-                self.devices
-                    .get_mut(&id)
-                    .expect("existing device")
-                    .blocked
-                    .insert(button);
-            } else if self.keyboard_token.is_some() || matches!(self.target, Target::Ui { .. }) {
-                if let Some(action) = navigation(button) {
+                if let Some(action) = self.ui_shortcut(id, button, fn_layer, owner) {
+                    self.bind_action(source, action, now);
+                } else if let Some(action) = navigation(button) {
                     self.navigate(source, action, now);
                 }
             } else if self.mapped_mode() {
@@ -1555,8 +1534,8 @@ impl Engine {
                 }
             } else {
                 let action = BindingAction::button(&self.preset, button, fn_layer);
-                if !matches!(action, BindingAction::Disabled)
-                    && (self.preset.mode != OutputMode::Gamepad || self.claim_gamepad(id))
+                if !matches!(action, BindingAction::Hold(OutputButton::Gamepad(_)))
+                    || self.claim_gamepad(id)
                 {
                     self.bind_action(source, action, now);
                 }
@@ -1574,30 +1553,70 @@ impl Engine {
         }
     }
 
-    fn modifier_held(&self, id: u64) -> bool {
+    fn modifier_held(&self, id: u64, owner: Option<InputOwner>) -> bool {
         self.modifier().is_some_and(|modifier| {
             self.devices.iter().any(|(&other, device)| {
                 self.shares_controller(id, other)
                     && (!self.mapped_mode() || self.mapped.includes(other))
                     && device.held.contains(modifier)
+                    && owner.is_none_or(|owner| {
+                        !device.blocked.contains(modifier)
+                            && self.source_owner(Source::Pad(other, modifier)) == Some(owner)
+                    })
             })
         })
     }
 
-    fn keyboard_shortcut(&self, button: Button, fn_layer: bool) -> bool {
-        match self.target {
-            Target::Ui { .. } => fn_layer && button == SystemKeys::KEYBOARD,
-            Target::Game { .. } => matches!(
-                fn_layer
-                    .then(|| self.preset.fn_bindings.get(&button))
-                    .flatten()
-                    .or_else(|| self.preset.bindings.get(&button)),
-                Some(Binding::System {
-                    action: SystemAction::ToggleKeyboard
-                })
-            ),
-            Target::Disabled => false,
+    // A UI target owns its own modifier and receives only explicit Fn shortcuts.
+    // The keyboard over a game uses that game's effective close binding.
+    fn ui_shortcut(
+        &self,
+        id: u64,
+        button: Button,
+        fn_layer: bool,
+        owner: InputOwner,
+    ) -> Option<BindingAction> {
+        if !matches!(owner.layer, InputLayer::Foreground | InputLayer::Keyboard) {
+            return None;
         }
+        let keyboard = owner.layer == InputLayer::Keyboard || self.keyboard_captured();
+        let overlay = self.preset.fn_bindings.get(&button);
+        if !fn_layer
+            && keyboard
+            && overlay.is_some_and(Binding::shortcut)
+            && self.modifier_held(id, None)
+        {
+            // The old Fn is fenced. A second edge must not type or navigate.
+            return Some(BindingAction::Disabled);
+        }
+        let binding = fn_layer.then_some(overlay).flatten().or_else(|| {
+            if matches!(self.target, Target::Game { .. }) {
+                self.preset.bindings.get(&button)
+            } else {
+                None
+            }
+        })?;
+        match binding {
+            Binding::System {
+                action: SystemAction::ToggleKeyboard,
+            } if !self.mapped_mode() || self.mapped.includes(id) => Some(binding.into()),
+            Binding::System {
+                action: SystemAction::SwitchApplication { .. },
+            } if !keyboard => Some(binding.into()),
+            Binding::Disabled if !keyboard => Some(BindingAction::Disabled),
+            _ if fn_layer && binding.shortcut() => Some(BindingAction::Disabled),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn can_switch_application(&self) -> bool {
+        self.main_awake
+            && !self.pending
+            && self.target != Target::Disabled
+            && self.owns_pad()
+            && !self.keyboard_captured()
+            && self.keyboard_pending_until.is_none()
+            && self.observe.is_none()
     }
 
     fn bind_action(&mut self, source: Source, action: BindingAction, now: Instant) {
@@ -1619,7 +1638,14 @@ impl Engine {
                     return;
                 };
                 if action == SystemAction::ToggleKeyboard {
-                    self.toggle_keyboard(device, now);
+                    self.toggle_keyboard(source, device, now);
+                } else if matches!(action, SystemAction::SwitchApplication { .. }) {
+                    if let Source::Pad(id, button) = source {
+                        self.devices.get_mut(&id).unwrap().blocked.insert(button);
+                    }
+                    if self.can_switch_application() {
+                        self.emit_system(action);
+                    }
                 } else if matches!(self.target, Target::Game { .. })
                     && self.preset.mode.game_mappings()
                 {
@@ -1965,7 +1991,8 @@ impl Engine {
             if !device.trigger_blocked[index]
                 && !device.trigger_center[index]
                 && self.game_axis(Axis::ALL[axis])
-                && self.preset.binding(button) == (Binding::GamepadButton { button })
+                && *self.preset.resolved_binding(button, false)
+                    == (Binding::GamepadButton { button })
             {
                 axes[axis] = device.axes[axis];
             }

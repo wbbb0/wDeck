@@ -203,23 +203,49 @@ impl Engine {
         })
     }
 
-    // Called only after the gate, observation and source-owner checks. UI
-    // takeover never inherits a game's optional Extra override.
+    // Pocket DS uses Extra for screenshots outside the game. A configured
+    // keyboard-close chord must still work when Extra is either half of it.
+    pub(super) fn chassis_owns_extra(
+        &self,
+        id: u64,
+        owner: Option<InputOwner>,
+        layer: bool,
+    ) -> bool {
+        let game = owner.is_some_and(|owner| self.extra_in_game(owner));
+        if !self.chassis(id)
+            || self
+                .keys
+                .default_action(Button::Extra, game.then_some((&self.preset, layer)))
+                .is_none()
+        {
+            return false;
+        }
+        if game {
+            return true;
+        }
+        if self.modifier() == Some(Button::Extra)
+            && (owner.is_some_and(|o| o.layer == InputLayer::Keyboard) || self.keyboard_captured())
+        {
+            return !self.preset.fn_bindings.values().any(|binding| {
+                matches!(
+                    binding,
+                    Binding::System {
+                        action: SystemAction::ToggleKeyboard
+                    }
+                )
+            });
+        }
+        owner.is_none_or(|owner| self.ui_shortcut(id, Button::Extra, layer, owner).is_none())
+    }
+
+    // Called only after the gate, observation and source-owner checks.
     pub(super) fn chassis_extra(
         &mut self,
         id: u64,
         owner: Option<InputOwner>,
         layer: bool,
     ) -> bool {
-        if !self.chassis(id) {
-            return false;
-        }
-        let game = owner.is_some_and(|owner| self.extra_in_game(owner));
-        if self
-            .keys
-            .default_action(Button::Extra, game.then_some((&self.preset, layer)))
-            .is_none()
-        {
+        if !self.chassis_owns_extra(id, owner, layer) {
             return false;
         }
         if self.keyboard_pending_until.is_none() && self.extra_allowed(id, owner) {

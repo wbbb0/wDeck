@@ -941,6 +941,19 @@ pub(crate) fn drain(
         if let InputEvent::Screenshot(press) = event {
             return engine.screenshot_current(press) && backend.seat_active();
         }
+        // A later edge in the same batch may already have requested the keyboard.
+        if let InputEvent::System {
+            generation,
+            action: SystemAction::SwitchApplication { .. },
+        }
+        | InputEvent::MappedSystem {
+            generation,
+            action: SystemAction::SwitchApplication { .. },
+            ..
+        } = event
+        {
+            return *generation == engine.generation && engine.can_switch_application();
+        }
         let generation = match event {
             InputEvent::Stopped { generation }
             | InputEvent::RoutesReady { generation, .. }
@@ -1508,6 +1521,26 @@ mod fault_tests {
                 assert_eq!(count(), 1);
             }
         }
+    }
+
+    #[test]
+    fn keyboard_request_revokes_a_switch_from_the_same_batch() {
+        use crate::tests::gestures::*;
+        let now = Instant::now();
+        let preset = crate::tests::mapped_shortcuts(Preset::desktop(), 1);
+        let mut engine = handheld(now, Target::Ui { window: 1 }, preset);
+        timed(&mut engine, 2, Button::BackLeft, true, now);
+        timed(&mut engine, 1, Button::Down, true, now);
+        timed(&mut engine, 1, Button::Up, true, now);
+        let (tx, rx) = mpsc::channel();
+        drain(&mut engine, &mut FailingOutput::default(), &tx).unwrap();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [InputEvent::System {
+                generation: 1,
+                action: SystemAction::ToggleKeyboard
+            }]
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::{
 use std::time::{Duration, Instant};
 
 pub(crate) mod gestures;
+mod shortcuts;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod x11 {
@@ -320,6 +321,31 @@ fn retired_mapped_frame_can_reconcile_held_input_without_replaying_it() {
 
 const GAME: Target = Target::Game { window: 11 };
 const UI: Target = Target::Ui { window: 22 };
+
+fn with_keyboard(mut preset: Preset) -> Preset {
+    preset.fn_bindings.insert(
+        Button::Up,
+        Binding::System {
+            action: SystemAction::ToggleKeyboard,
+        },
+    );
+    preset
+}
+
+pub(crate) fn mapped_shortcuts(preset: Preset, version: u64) -> Preset {
+    let mut preset = with_keyboard(preset);
+    preset.fn_bindings.insert(
+        Button::Down,
+        Binding::SwitchApplication {
+            id: "monitor.desktop".into(),
+        },
+    );
+    assert_eq!(
+        preset.compile_applications(version).unwrap(),
+        ["monitor.desktop"]
+    );
+    preset
+}
 
 fn at(start: Instant, millis: u64) -> Instant {
     start + Duration::from_millis(millis)
@@ -2064,7 +2090,7 @@ fn paired_loss_retires_unsettled_shortcuts_but_keeps_external_edges() {
         now,
     );
     attach(&mut engine, 3, vec![], [0.; 6], now);
-    focus(&mut engine, GAME, Preset::mapped_xbox());
+    focus(&mut engine, GAME, with_keyboard(Preset::mapped_xbox()));
     engine.set_mapped_sources(Some([1, 2]));
     engine.private_route.request = Some(1);
     engine.set_mapped_active(true);
@@ -2134,7 +2160,7 @@ fn private_xbox_gate_closes_before_a_same_batch_fn_shortcut_and_waits_for_releas
         [0.; 6],
         now,
     );
-    focus(&mut engine, GAME, Preset::mapped_xbox());
+    focus(&mut engine, GAME, with_keyboard(Preset::mapped_xbox()));
     engine.set_mapped_sources(Some([xbox, keyboard]));
     engine.private_route.request = Some(1);
     engine.set_mapped_active(true);
@@ -2205,7 +2231,7 @@ fn overlay_chords_are_scoped_to_an_awake_confirmed_target() {
 }
 
 #[test]
-fn default_shortcut_uses_paired_nodes_in_each_mode_and_fixed_ui_navigation() {
+fn configured_shortcut_uses_paired_nodes_in_each_mode_and_fixed_ui_navigation() {
     let now = Instant::now();
     for (target, preset) in [
         (GAME, Preset::desktop()),
@@ -2231,7 +2257,7 @@ fn default_shortcut_uses_paired_nodes_in_each_mode_and_fixed_ui_navigation() {
         attach_at(&mut engine, 2, "inputplumber:xb360", vec![], [0.; 6], now);
         attach(&mut engine, 3, vec![], [0.; 6], now);
         assert!(preset.validate().is_ok());
-        focus(&mut engine, target, preset);
+        focus(&mut engine, target, with_keyboard(preset));
         let shortcut = if engine.mapped_mode() {
             engine.set_mapped_sources(Some([2, 1]));
             engine.private_route.request = Some(1);
@@ -2350,7 +2376,7 @@ fn capture_repeats_only_editing_keys_and_routes_globals_shortcut_and_reset() {
     let now = Instant::now();
     let mut engine = Engine::default();
     attach(&mut engine, 1, vec![], [0.; 6], now);
-    focus(&mut engine, GAME, Preset::mapped_xbox());
+    focus(&mut engine, GAME, with_keyboard(Preset::mapped_xbox()));
     engine.set_mapped_sources(Some([1, 2]));
     engine.private_route.request = Some(1);
     assert!(engine.keyboard_capture(1, 54));
@@ -2508,7 +2534,7 @@ fn shortcut_pauses_controller_output_until_capture_or_a_bounded_timeout() {
     let now = Instant::now();
     let mut engine = Engine::default();
     attach(&mut engine, 1, vec![], [0.; 6], now);
-    focus(&mut engine, GAME, Preset::desktop());
+    focus(&mut engine, GAME, with_keyboard(Preset::desktop()));
     take(&mut engine);
     button(&mut engine, 1, Button::BackLeft, true, now);
     button(&mut engine, 1, Button::Up, true, now);

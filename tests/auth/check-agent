@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Each case runs once in its own test process. Never read interactive input.
+set -euo pipefail
+exec </dev/null
+cd "$(dirname -- "$0")/../.."
+if [[ $# == 1 ]]; then
+    case "$1" in
+        status) echo "No persistent test state. Simulation is scoped to one test process."; exit 0 ;;
+        reset) echo "No saved authorization or override to clear."; exit 0 ;;
+    esac
+elif [[ $# == 2 && "$1" == run ]]; then
+    case "$2" in
+        system) exec bash tests/auth/check-private ;;
+        challenge|allowed|denied|cancel|no-agent|timeout|lost)
+            scratch=$(mktemp -d)
+            trap 'rmdir "$scratch"' EXIT
+            TMPDIR="$scratch" WDECK_AUTH_FIXTURE="$2" cargo test --offline --locked \
+                -p wdeck-auth --lib -- --ignored --exact conversation::tests::developer --nocapture
+            exit 0 ;;
+    esac
+fi
+echo 'usage: check-agent status | reset | run system|challenge|allowed|denied|cancel|no-agent|timeout|lost' >&2
+exit 2

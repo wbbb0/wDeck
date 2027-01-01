@@ -5068,6 +5068,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wdeck-auth"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "zeroize",
+]
+
+[[package]]
 name = "wdeck-browse"
 version = "0.1.0"
 dependencies = [

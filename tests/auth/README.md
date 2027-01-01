@@ -41,3 +41,11 @@
 因此可优先验证按自身进程注册 [PolkitAgentListener](https://www.freedesktop.org/software/polkit/docs/latest/PolkitAgentListener.html)，由受信端根据实际请求连接构造授权主体。不能将总线名注册和总线名检查视为同一能力。注册失败时不得抢占已有代理或自动扩大到整场登录。
 
 测试在创建 [PolkitAgentSession](https://www.freedesktop.org/software/polkit/docs/latest/PolkitAgentSession.html) 后停止，不启动 PAM，未验证口令、真实授权成功、缓存、多个候选身份、安装回执或桌面代理。没有登录会话与已登录但非活动的座席需分开验收。同 UID 进程测试也无法证明同座席共存或图形界面可信。
+
+## 开发验证入口
+
+`bash tests/auth/check-agent status` 说明测试的作用范围。`reset` 确认没有持久化的覆盖或凭据。每次 `run` 只运行一个独立测试进程，退出即重置。脚本不读取标准输入。
+
+- `bash tests/auth/check-agent run system` 仅在前述可丢弃的构建环境以已有 root 身份运行。除基础测试外，私有总线上有一个固定应答服务，它用真实 polkitd 检查临时动作，调用者运行 [Auth 库](../../apps/auth/README.md) 的原生适配器。测试核对绑定、真实挑战取消、错操作号、错目标、直接拒绝无额外回调及错误回执。服务没有安装操作。临时策略没有免密放行路径。
+- 普通用户运行 `bash tests/auth/check-agent run challenge`。可将 `challenge` 换成 `allowed`、`denied`、`cancel`、`no-agent`、`timeout`、`lost`，依次模拟已有许可、拒绝、取消、需桌面、超时未核实及提交后丢答再查到已接受。脚本用离线 Cargo 执行 `cfg(test)` 夹具，固定测试数据只在内存中。不会改变用户或系统配置。
+- `cargo test --locked -p wdeck-auth` 检查同进程时序、队列上限、输入和重入。具备开发库的构建环境另加 `--features native` 核实编译链接。以上均不能代表真实免密、已有缓存或本人完成的身份验证。

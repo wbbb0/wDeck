@@ -27,6 +27,15 @@ done
 mkdir /etc/polkit-1/rules.d /usr/share/polkit-1/{rules.d,actions}
 cat >/usr/share/polkit-1/actions/org.wdeck.test.policy <<'POLICY'
 <policyconfig>
+  <action id="org.wdeck.system.apply">
+    <description>Isolated operation fixture</description>
+    <message>Dismiss the private operation [$(wdeck.operation)/$(wdeck.target)]</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>no</allow_active>
+    </defaults>
+  </action>
   <action id="org.wdeck.test.challenge">
     <description>Check isolated listener routing</description>
     <message>Cancel this test without authenticating</message>
@@ -62,12 +71,18 @@ cat >/run/bus.conf <<'BUS'
   <policy user="polkitd">
     <allow own="org.freedesktop.PolicyKit1"/>
   </policy>
+  <policy user="root">
+    <allow own="org.wdeck.System1"/>
+  </policy>
 </busconfig>
 BUS
 # Use only development flags from the build environment's pkg-config.
 read -r -a flags <<< "$2"
 cc -Wall -Wextra -Werror -Wno-unused-parameter -o /run/probe probe.c "${flags[@]}"
 cc -Wall -Wextra -Werror -Wno-unused-parameter -o /run/self self.c "${flags[@]}"
+native=../../apps/auth/native
+cc -Wall -Wextra -Werror -Wno-unused-parameter -I"$native" -o /run/fixture \
+    system-fixture.c "$native/agent.c" "$native/operation.c" "${flags[@]}"
 cd /run
 # libdbus resolves peer UIDs via NSS. Expose a disposable name inside this
 # mount namespace only. No password, login shell, user database edit or PAM.
@@ -82,4 +97,9 @@ dbus-daemon --config-file=/run/bus.conf --fork
 /usr/lib/polkit-1/polkitd --no-debug >/dev/null 2>&1 &
 gdbus wait --system --timeout 5 org.freedesktop.PolicyKit1
 "${client[@]}" ./probe </dev/null
+mkdir /run/dbus
+ln -s /run/auth-test-bus /run/dbus/system_bus_socket
+./fixture </dev/null &
+gdbus wait --system --timeout 5 org.wdeck.System1
+"${client[@]}" ./fixture </dev/null
 ISOLATED

@@ -463,12 +463,13 @@ impl Preset {
                 })
             && StickSide::ALL
                 .iter()
-                .all(|&side| self.xbox_stick_identity(side))
+                .all(|&side| self.raw_xbox_stick_target(side) == Some(side))
     }
 
-    pub(crate) fn xbox_stick_identity(&self, side: StickSide) -> bool {
-        self.stick_for_layer(side.index(), false).mode == StickMode::Gamepad
-            && self.xbox_stick_for_layer(side, false) == XboxStick::direct(side)
+    pub(crate) fn raw_xbox_stick_target(&self, side: StickSide) -> Option<StickSide> {
+        let policy = self.xbox_stick_for_layer(side, false);
+        (self.stick_for_layer(side.index(), false).mode == StickMode::Gamepad && !policy.adjusted)
+            .then_some(policy.target)
     }
 
     pub fn xbox_stick_for_layer(&self, source: StickSide, fn_layer: bool) -> XboxStick {

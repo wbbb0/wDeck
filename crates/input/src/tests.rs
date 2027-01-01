@@ -184,22 +184,30 @@ fn mapped_canceled_report_coalesces_keyboard_switch_and_release() {
 }
 
 #[test]
-fn mapped_rearm_uses_hardware_center_only_for_direct_raw_sticks() {
+fn mapped_rearm_uses_hardware_center_for_raw_sticks_regardless_of_target() {
+    use Axis::{LeftX, LeftY, RightX, RightY};
+    use StickSide::{Left, Right};
     let now = Instant::now();
     let calibration = AxisCalibration {
         center: 3000,
         ..Default::default()
     };
     let mut axes = [0.; 6];
-    axes[0] = calibration.normalize(Axis::LeftX, 0);
-    assert!(axes[0] < -0.06);
-    for adjusted in [false, true] {
+    for axis in [LeftX, RightX] {
+        axes[axis.index()] = calibration.normalize(axis, 0);
+        assert!(axes[axis.index()] < -0.06);
+    }
+    for (swapped, adjusted) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut engine = Engine::default();
         let mut preset = Preset::mapped_xbox();
-        preset.xbox_sticks[0] = Some(XboxStick {
-            target: StickSide::Left,
-            adjusted,
-        });
+        let targets = if swapped {
+            [Right, Left]
+        } else {
+            [Left, Right]
+        };
+        preset.xbox_sticks = targets.map(|target| Some(XboxStick { target, adjusted }));
+        preset.validate().unwrap();
+        assert_eq!(preset.xbox_identity(), !swapped && !adjusted);
         attach(&mut engine, 1, vec![], axes, now);
         focus(&mut engine, GAME, preset);
         engine.set_mapped_sources(Some([1, 2]));
@@ -217,7 +225,7 @@ fn mapped_rearm_uses_hardware_center_only_for_direct_raw_sticks() {
         engine.mapped_frame(1, &mut vec![], now);
         assert!(take(&mut engine).1.is_empty());
         let mut report = |axis, raw| {
-            let normalized = if axis == Axis::LeftX {
+            let normalized = if matches!(axis, LeftX | RightX) {
                 calibration.normalize(axis, raw)
             } else {
                 AxisCalibration::default().normalize(axis, raw)
@@ -234,22 +242,25 @@ fn mapped_rearm_uses_hardware_center_only_for_direct_raw_sticks() {
             );
             take(&mut engine).1
         };
-        for (axis, raw) in [
-            (Axis::LeftY, 1),
-            (Axis::LeftY, 0),
-            (Axis::LeftX, -16000),
-            (Axis::LeftX, 0),
-        ] {
-            let output = report(axis, raw);
-            if adjusted {
-                assert!(output.is_empty());
-            } else {
-                assert_eq!(output, [OutputEvent::RawAxis(axis, raw)]);
+        for ([x, y], target) in [[LeftX, LeftY], [RightX, RightY]].into_iter().zip(targets) {
+            let [tx, ty] = match target {
+                Left => [LeftX, LeftY],
+                Right => [RightX, RightY],
+            };
+            for (axis, output_axis, raw) in [(y, ty, 1), (y, ty, 0), (x, tx, -16000), (x, tx, 0)] {
+                let output = report(axis, raw);
+                if adjusted {
+                    assert!(output.is_empty());
+                } else {
+                    assert_eq!(output, [OutputEvent::RawAxis(output_axis, raw)]);
+                }
             }
-        }
-        if adjusted {
-            assert!(report(Axis::LeftX, 3000).is_empty());
-            assert!(!report(Axis::LeftX, -16000).is_empty());
+            if adjusted {
+                assert!(report(x, 3000).is_empty());
+                assert!(matches!(report(x, -16000).as_slice(),
+                    [OutputEvent::RawAxis(axis, value)] if *axis == tx && *value < 0 && *value != -16000
+                ));
+            }
         }
     }
 }

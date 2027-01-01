@@ -8,7 +8,9 @@
 //! devices. For isolated kernel runs only, set WDECK_TEST_UINPUT=1 and
 //! WDECK_XBOX_MEASURE=1 and run each tests::native::kernel_xbox_handoffs
 //! and tests::native::kernel_xbox_mapped_handoffs with --exact instead.
-//! Require idle, axis, six-axes, 64 verified edges and 500 readbacks per mode.
+//! Require five seconds each of idle, axis and six-axes, 1250 + 7500 checked
+//! axis changes, 64 verified edges and 500 timed readbacks per layout.
+//! Report scheduler wakeups only when enabled. Voluntary switches are separate.
 //! Keep allocator instrumentation separate from CPU and latency measurements.
 use super::*;
 use std::thread;

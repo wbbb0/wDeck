@@ -7,16 +7,36 @@ impl Core {
             return Ok(());
         }
         if let Some(id) = id {
-            let Some(t) = self.downloads.get(id) else {
+            let Some(done) = self
+                .downloads
+                .get(id)
+                .map(Task::done)
+                .or_else(|| {
+                    self.browser_downloads
+                        .tasks()
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(firefox::finished)
+                })
+                .or_else(|| {
+                    self.browser_downloads
+                        .intents()
+                        .iter()
+                        .any(|i| i.id == id)
+                        .then_some(false)
+                })
+            else {
                 self.inform("下载记录已移除");
                 return Ok(());
             };
-            self.download_ui.completed = t.done();
+            self.download_ui.completed = done;
             self.reset_download_form();
             self.focus_download(id);
         } else if first {
-            self.download_ui.completed =
-                !self.downloads.tasks.is_empty() && self.downloads.tasks.iter().all(Task::done);
+            self.download_ui.completed = self.browser_downloads.intents().is_empty()
+                && (!self.downloads.tasks.is_empty() || !self.browser_downloads.tasks().is_empty())
+                && self.downloads.tasks.iter().all(Task::done)
+                && self.browser_downloads.tasks().iter().all(firefox::finished);
         }
         let view = if first || id.is_some() {
             Some(View::Download(Screen::List))
@@ -36,9 +56,13 @@ impl Core {
     }
     pub(crate) fn browser_form(&mut self, url: String) -> Result<()> {
         self.show_list()?;
-        self.start_form(url, true)
+        self.start_form(url, true, None)
     }
-    fn start_form(&mut self, url: String, once: bool) -> Result<()> {
+    pub(crate) fn browser_intent_form(&mut self, id: Uuid, url: String) -> Result<()> {
+        self.show_list()?;
+        self.start_form(url, false, Some(id))
+    }
+    fn start_form(&mut self, url: String, once: bool, handoff: Option<Uuid>) -> Result<()> {
         let directory = self.downloads.config.directory.clone();
         if directory.is_none() {
             match self.downloads.directory(None) {
@@ -50,22 +74,32 @@ impl Core {
             url,
             once,
             directory,
+            handoff,
             ..Default::default()
         };
         self.push(DOWNLOADS, View::Download(Screen::Add))
     }
     fn reset_download_form(&mut self) {
+        self.pages.browser_rule_drafts.remove(&DOWNLOADS);
         // A replacement can enter Add again before the file provider's next tick.
         self.withdraw_file_view(DOWNLOADS, &View::Download(Screen::Add));
         self.withdraw_file_view(DOWNLOADS, &View::Download(Screen::Settings));
         self.download_ui.location = None;
         self.download_ui.draft = Draft::default();
     }
-    fn show_list(&mut self) -> Result<()> {
+    pub(super) fn show_list(&mut self) -> Result<()> {
         self.reset_download_form();
         self.push(DOWNLOADS, View::Download(Screen::List))
     }
     pub(crate) fn download_back(&mut self, role: Role, s: Screen) -> Result<()> {
+        if s == Screen::ReviewRule {
+            self.pages.browser_rule_drafts.remove(&role);
+        }
+        if role == SETTINGS {
+            if let Some((parent, _)) = s.settings_parent() {
+                return self.navigate_settings(View::Download(parent), SettingsMove::Back);
+            }
+        }
         if role == DOWNLOADS {
             self.download_ui
                 .location
@@ -115,9 +149,23 @@ impl Core {
                 return self.push(DOWNLOADS, View::Download(Screen::Duplicate(id)));
             }
         }
-        let id = self
-            .downloads
-            .add(&self.db, &draft.url, &draft.name, dest, !draft.once)?;
+        let id = if let Some(request) = draft.handoff {
+            // Returning to the list, losing the window or a failed write
+            // must leave the original intent available for manual recovery.
+            let id = self.downloads.add_owned(
+                &self.db,
+                &draft.url,
+                &draft.name,
+                dest,
+                !draft.once,
+                Some(request),
+            )?;
+            self.finish_intent(request);
+            id
+        } else {
+            self.downloads
+                .add(&self.db, &draft.url, &draft.name, dest, !draft.once)?
+        };
         self.download_ui.completed = false;
         self.focus_download(id);
         self.downloads.schedule(&self.db);
@@ -159,7 +207,7 @@ impl Core {
             return self.download_back(role, s);
         }
         let next = match (s, key) {
-            (Screen::List, "downloads.add") => return self.start_form(String::new(), false),
+            (Screen::List, "downloads.add") => return self.start_form(String::new(), false, None),
             (Screen::List, "downloads.more") => Screen::More,
             (Screen::List, key) => {
                 if let Some(index) =
@@ -170,9 +218,6 @@ impl Core {
                     self.download_ui.completed_hint = false;
                     return self.render_page(DOWNLOADS);
                 }
-                let Some(id) = key.strip_prefix("file.") else {
-                    return Ok(());
-                };
                 let Some(attempt) = self
                     .pages
                     .permits
@@ -181,6 +226,9 @@ impl Core {
                     .map(|f| f.control_generation)
                 else {
                     return Ok(());
+                };
+                let Some(id) = key.strip_prefix("file.") else {
+                    return self.browser_row_field(key, value, attempt);
                 };
                 let id = Uuid::parse_str(id)?;
                 if !self.downloads.get(id).is_some_and(|t| {
@@ -238,6 +286,21 @@ impl Core {
             }
             (Screen::More, "clear") => Screen::Clear,
             (Screen::More, "settings") => Screen::Settings,
+            (Screen::Settings, "browser") => Screen::Browser,
+            (
+                Screen::Browser
+                | Screen::DisableBrowser
+                | Screen::Rules
+                | Screen::ReviewRule
+                | Screen::Rule(_),
+                _,
+            ) => return self.browser_setting_field(role, s, key, value),
+            (Screen::Firefox(id, generation, revision, page), _) => {
+                return self.firefox_field(id, generation, revision, page, key)
+            }
+            (Screen::Intent(id) | Screen::Discard(id), _) => {
+                return self.browser_intent_field(id, s, key)
+            }
             (Screen::Settings, "count" | "rate") => {
                 let mut config = self.downloads.config.clone();
                 if key == "count" {
@@ -303,6 +366,6 @@ impl Core {
             },
             _ => return Ok(()),
         };
-        self.push(DOWNLOADS, View::Download(next))
+        self.push(role, View::Download(next))
     }
 }

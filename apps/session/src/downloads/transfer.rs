@@ -26,6 +26,7 @@ pub(crate) struct Job {
     pub file: File,
     pub url: String,
     pub replay: Replay,
+    pub direct: bool,
     pub proxy: Option<String>,
     pub no_proxy: String,
     pub max_bytes: u64,

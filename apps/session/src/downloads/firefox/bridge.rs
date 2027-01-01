@@ -1,10 +1,21 @@
-//! Offline export only. Firefox profiles and host discovery are left untouched.
+//! Firefox extension export and user-level native host registration.
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsStr, io::Write, path::Path};
 use wdeck_storage::fs::{remove_child, Dir};
 
+#[path = "registration.rs"]
+mod registration;
+pub(crate) use registration::{disable, install, refresh, registration, Registration};
+
 const MANIFEST: &str = include_str!("extension/manifest.json");
-const SCRIPT: &str = include_str!("extension/background.js");
+const SCRIPTS: [(&str, &str); 6] = [
+    ("background.js", include_str!("extension/background.js")),
+    ("downloads.js", include_str!("extension/downloads.js")),
+    ("capture.js", include_str!("extension/capture.js")),
+    ("panel.html", include_str!("extension/panel.html")),
+    ("panel.css", include_str!("extension/panel.css")),
+    ("panel.js", include_str!("extension/panel.js")),
+];
 const HOST: &str = include_str!("wdeck-download-host.py");
 const HELPER: &str = "wdeck-download-host.py";
 const NATIVE: &str = "wdeck.downloads.json";
@@ -16,6 +27,20 @@ fn write(dir: &Dir, name: &str, data: &str, mode: u32) -> Result<()> {
     Ok(())
 }
 
+fn native_manifest(helper: &Path) -> Result<serde_json::Value> {
+    let manifest: serde_json::Value = serde_json::from_str(MANIFEST)?;
+    let id = manifest["browser_specific_settings"]["gecko"]["id"]
+        .as_str()
+        .context("missing Firefox extension ID")?;
+    Ok(serde_json::json!({
+        "name": "wdeck.downloads",
+        "description": "wDeck 下载管理",
+        "path": helper.to_str().context("expected a UTF-8 Firefox helper path")?,
+        "type": "stdio",
+        "allowed_extensions": [id]
+    }))
+}
+
 pub(crate) fn export(dest: &Path) -> Result<()> {
     let dest = std::path::absolute(dest)?;
     let (parent, leaf) = Dir::follow_parent(&dest)?;
@@ -23,18 +48,7 @@ pub(crate) fn export(dest: &Path) -> Result<()> {
         !parent.has_name(&leaf)?,
         "export destination already exists"
     );
-    let manifest: serde_json::Value = serde_json::from_str(MANIFEST)?;
-    let id = manifest["browser_specific_settings"]["gecko"]["id"]
-        .as_str()
-        .context("missing Firefox extension ID")?;
-    let helper = dest.join(HELPER);
-    let native = serde_json::json!({
-        "name": "wdeck.downloads",
-        "description": "wDeck 下载管理",
-        "path": helper.to_str().context("expected a UTF-8 export path")?,
-        "type": "stdio",
-        "allowed_extensions": [id]
-    });
+    let native = native_manifest(&dest.join(HELPER))?;
 
     let name = format!(".firefox-{}", uuid::Uuid::new_v4());
     let temp = OsStr::new(&name);
@@ -44,7 +58,9 @@ pub(crate) fn export(dest: &Path) -> Result<()> {
         staging.check_private()?;
         let extension = staging.mkdir(OsStr::new("extension"), 0o700)?;
         write(&extension, "manifest.json", MANIFEST, 0o600)?;
-        write(&extension, "background.js", SCRIPT, 0o600)?;
+        for (name, script) in SCRIPTS {
+            write(&extension, name, script, 0o600)?;
+        }
         extension.sync()?;
         write(&staging, HELPER, HOST, 0o700)?;
         write(&staging, NATIVE, &native.to_string(), 0o600)?;
@@ -88,10 +104,12 @@ mod tests {
             fs::read_to_string(dest.join("extension/manifest.json"))?,
             MANIFEST
         );
-        assert_eq!(
-            fs::read_to_string(dest.join("extension/background.js"))?,
-            SCRIPT
-        );
+        for (name, script) in SCRIPTS {
+            assert_eq!(
+                fs::read_to_string(dest.join("extension").join(name))?,
+                script
+            );
+        }
 
         fs::write(&helper, b"existing")?;
         assert!(export(&dest).is_err());

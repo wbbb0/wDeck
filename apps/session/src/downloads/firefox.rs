@@ -1,5 +1,5 @@
-//! A browser may offer one link for review. Only the foreground form can
-//! issue a request, with the same route, storage and replay policy as paste.
+//! Browser tasks stay in Firefox. A menu can offer a draft or commit a
+//! separately authorized, durable handoff through the normal download queue.
 use super::Link;
 use crate::{
     notices::DownloadAction,
@@ -15,9 +15,32 @@ use std::{collections::VecDeque, path::Path};
 use uuid::Uuid;
 
 pub(crate) mod bridge;
+mod capture;
+pub(crate) mod model;
+mod native;
 mod receive;
+mod selection;
+mod session;
+mod transport;
+mod wire;
 use receive::{Inbox, Request};
 use wdeck_protocol::ManagementKind;
+
+struct FileLock(std::fs::File);
+
+impl FileLock {
+    fn acquire(file: std::fs::File) -> Result<Self> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A concurrent fork may hold a duplicate until exec, even after close.
+        let _ = self.0.unlock();
+    }
+}
 
 struct Candidate {
     id: Uuid,
@@ -34,6 +57,7 @@ struct Candidate {
 #[derive(Default)]
 pub(crate) struct State {
     pub inbox: Inbox,
+    service: session::Service,
     candidate: Option<Candidate>,
     seen: VecDeque<Decision>,
     closed_at: u64,
@@ -91,7 +115,11 @@ impl Core {
     }
     pub(crate) fn receive_browser_link(&mut self, id: Uuid, created: u64, url: &str) -> bool {
         let now = now_ns();
-        if now == u64::MAX || created <= self.browser_downloads.closed_at || created > now {
+        if self.browser_downloads.service.settings.enabled == Some(false)
+            || now == u64::MAX
+            || created <= self.browser_downloads.closed_at
+            || created > now
+        {
             return false;
         }
         let Ok(link) = Link::parse(url) else {
@@ -154,6 +182,7 @@ impl Core {
         true
     }
     pub(crate) fn browser_tick(&mut self) -> Result<()> {
+        self.poll_firefox()?;
         if self
             .browser_downloads
             .candidate
@@ -170,6 +199,7 @@ impl Core {
     }
     pub(crate) fn close_browser_offers(&mut self) {
         self.browser_downloads.closed_at = now_ns();
+        self.browser_downloads.service.capture.invalidate();
         if let Some(c) = self.browser_downloads.candidate.take() {
             self.notices.retire_browser(c.id);
         }

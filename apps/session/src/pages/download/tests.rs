@@ -592,6 +592,154 @@ fn download_settings_actor(core: &mut Core) -> Result<String> {
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_settings_return_to_the_correct_owner_and_revoke_old_controls() -> Result<()>
+{
+    download_actor(|core| {
+        download_settings_actor(core)?;
+        let settings = core.pages.permits[&SETTINGS].wire.revision;
+        core.field(SETTINGS, settings, "browser", String::new())?;
+        let browser = core.pages.permits[&SETTINGS].wire.clone();
+        assert_eq!(
+            core.pages.view(SETTINGS),
+            Some(View::Download(Screen::Browser))
+        );
+        assert!(browser.field("enable").is_some() && browser.field("install").is_none());
+        core.back(SETTINGS)?;
+        assert_eq!(
+            core.pages.view(SETTINGS),
+            Some(View::Download(Screen::Settings))
+        );
+        let returned = &core.pages.permits[&SETTINGS].wire;
+        assert_eq!(returned.cursor, "browser");
+        let revision = returned.revision;
+        assert!(core
+            .pages
+            .authorize(SETTINGS, browser.revision, "enable", "")
+            .is_none());
+        core.back(SETTINGS)?;
+        core.refresh_browser_downloads()?;
+        core.settings_return(revision, SettingsRoute::Downloads.parent())?;
+        assert_eq!(
+            core.pages.view(SETTINGS),
+            Some(View::System(SettingsCategory::Storage))
+        );
+
+        core.show_download(None)?;
+        present_actor(core, DOWNLOADS)?;
+        press(core, Screen::List, "downloads.more", "")?;
+        press(core, Screen::More, "settings", "")?;
+        press(core, Screen::Settings, "browser", "")?;
+        let own = shown(core, Screen::Browser);
+        assert_eq!(own.fields, browser.fields);
+        assert!(core
+            .pages
+            .authorize(DOWNLOADS, browser.revision, "enable", "")
+            .is_none());
+        core.back(DOWNLOADS)?;
+        shown(core, Screen::Settings);
+        core.back(DOWNLOADS)?;
+        shown(core, Screen::More);
+        core.back(DOWNLOADS)?;
+        shown(core, Screen::List);
+        assert!(!core.download_leaving());
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_intent_survives_back_and_failed_enqueue_until_commit() -> Result<()> {
+    download_actor(|core| {
+        let id = Uuid::new_v4();
+        let url = "http://127.0.0.1/release.zip";
+        core.db.execute(
+            "INSERT INTO firefox_handoffs(id,profile,url,result) VALUES(?1,?2,?3,'pending')",
+            rusqlite::params![id.to_string(), Uuid::new_v4().to_string(), url],
+        )?;
+        core.browser_downloads = downloads::firefox::State::open(false, &core.paths, &core.db)?;
+        core.show_download(Some(id))?;
+        present_actor(core, DOWNLOADS)?;
+        core.downloads.sleep(true);
+        let key = format!("intent.{id}");
+        assert_eq!(shown(core, Screen::List).cursor, key);
+        let recover = |core: &mut Core| -> Result<()> {
+            press(core, Screen::List, &key, "")?;
+            press(core, Screen::Intent(id), "recover", "")?;
+            let add = shown(core, Screen::Add);
+            assert!(!add.accepts(add.revision, "url", "http://127.0.0.1/other.zip"));
+            assert_eq!(core.download_ui.draft.handoff, Some(id));
+            Ok(())
+        };
+        recover(core)?;
+        let draft = core.download_ui.draft.clone();
+        core.download_notice_action(crate::notices::DownloadAction::Firefox(id))?;
+        present_actor(core, DOWNLOADS)?;
+        shown(core, Screen::Add);
+        assert!(core.download_ui.draft == draft);
+        core.back(DOWNLOADS)?;
+        assert!(shown(core, Screen::List).field(&key).is_some());
+        no_browser_task(core)?;
+        recover(core)?;
+        core.db.execute_batch(
+            "CREATE TEMP TRIGGER failed_insert BEFORE INSERT ON downloads
+             BEGIN SELECT RAISE(ABORT,'simulated write failure'); END;",
+        )?;
+        assert!(press(core, Screen::Add, "start", "").is_err());
+        no_browser_task(core)?;
+        assert_eq!(core.browser_downloads.intents()[0].id, id);
+        core.db.execute_batch("DROP TRIGGER failed_insert")?;
+        let revision = shown(core, Screen::Add).revision;
+        press(core, Screen::Add, "start", "")?;
+        core.field(DOWNLOADS, revision, "start", String::new())?;
+        assert_eq!(core.downloads.tasks.len(), 1);
+        assert!(core.browser_downloads.intents().is_empty());
+        assert!(shown(core, Screen::List).field(&key).is_none());
+        let result: (String, Option<String>) = core.db.query_row(
+            "SELECT result,url FROM firefox_handoffs WHERE id=?1",
+            [id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(result, ("queued".into(), None));
+        Ok(())
+    })
+}
+
+#[test]
+fn settings_cannot_authorize_browser_transfer_controls_or_recovery() {
+    let id = Uuid::new_v4();
+    let mut pages = Pages::default();
+    for screen in [
+        Screen::Firefox(id, 1, 1, TaskPage::Cancel),
+        Screen::Intent(id),
+        Screen::Discard(id),
+    ] {
+        let view = View::Download(screen);
+        pages.stacks.insert(SETTINGS, vec![view.clone()]);
+        let page = pages.grant(SETTINGS, view, confirm("确认", "测试", "确认"));
+        assert!(page.accepts(page.revision, "ok", ""));
+        assert!(pages.authorize(SETTINGS, page.revision, "ok", "").is_none());
+    }
+    let view = View::Download(Screen::Rules);
+    pages.stacks.insert(SETTINGS, vec![view.clone()]);
+    let page = pages.grant(
+        SETTINGS,
+        view.clone(),
+        Page::new("downloads.rules", "直链规则")
+            .fields([Field::new("rule-url", "公开直链").edit(1024)]),
+    );
+    assert!(pages.settings_editor_allowed(page.revision, "rule-url"));
+    let next = pages.grant(
+        SETTINGS,
+        view,
+        Page::new("downloads.rules", "直链规则")
+            .fields([Field::new("rule-url", "公开直链").password()]),
+    );
+    assert!(!pages.settings_editor_allowed(page.revision, "rule-url"));
+    assert!(!pages.settings_editor_allowed(next.revision, "rule-url"));
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
 fn frame_actor_downloads_directory_reports_belong_to_their_own_host() -> Result<()> {
     download_actor(|core| {
         let settings = download_settings_actor(core)?;
@@ -674,3 +822,6 @@ fn frame_actor_downloads_directory_cancel_cannot_land_on_a_reopened_page() -> Re
         Ok(())
     })
 }
+
+#[path = "tests/connection.rs"]
+mod connection;

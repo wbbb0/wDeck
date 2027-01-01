@@ -166,7 +166,7 @@ impl<'a> Response<'a> {
         let url = self.job.url.as_ref();
         let h = &self.headers;
         if matches!(h.status, 301 | 302 | 303 | 307 | 308) {
-            if req.replay == Replay::Once || self.job.hops >= 5 {
+            if req.deny_redirects || req.replay == Replay::Once || self.job.hops >= 5 {
                 return Err(Error::Redirect);
             }
             let next = parse_url(h.location.as_deref().ok_or(Error::Redirect)?, Some(url))

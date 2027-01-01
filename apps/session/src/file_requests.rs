@@ -17,6 +17,7 @@ pub(super) enum Step {
     Steam(Pick),
     Network(u64),
     DownloadFolder(DownloadScreen),
+    BrowserFile { screen: DownloadScreen, patch: bool },
     DownloadFile { screen: DownloadScreen, patch: bool },
 }
 
@@ -29,6 +30,7 @@ impl Step {
             | Self::Steam(purpose) => FilePurpose::Pick(purpose),
             Self::Network(request) => FilePurpose::Network(request),
             Self::DownloadFolder(_) => FilePurpose::Pick(Pick::Directory),
+            Self::BrowserFile { .. } => FilePurpose::Pick(Pick::LocalFile(0)),
             Self::DownloadFile { patch, .. } => FilePurpose::Reveal { patch },
         }
     }
@@ -40,9 +42,9 @@ impl Step {
             Self::Transfer { install, .. } => View::LibraryTransfer(*install),
             Self::Steam(_) => View::SteamList,
             Self::Network(_) => return None,
-            Self::DownloadFolder(screen) | Self::DownloadFile { screen, .. } => {
-                View::Download(*screen)
-            }
+            Self::DownloadFolder(screen)
+            | Self::BrowserFile { screen, .. }
+            | Self::DownloadFile { screen, .. } => View::Download(*screen),
         })
     }
 
@@ -95,6 +97,7 @@ pub(super) struct Requests {
     entries: Vec<Entry>,
     current: Option<(u64, u64)>,
     ordinary: Option<Ordinary>,
+    browser_check: Option<(u64, Check)>,
 }
 
 enum Ordinary {
@@ -521,7 +524,17 @@ impl Core {
                         .pages
                         .tool_top(DOWNLOADS, &owner.task, &View::Download(screen))
             }
-            Step::DownloadFolder(_) => false,
+            Step::BrowserFile {
+                screen: screen @ DownloadScreen::Firefox(id, g, r, _),
+                ..
+            } => {
+                owner.role == DOWNLOADS
+                    && self
+                        .pages
+                        .tool_top(DOWNLOADS, &owner.task, &View::Download(screen))
+                    && self.browser_downloads.completed_file(id, g, r).is_some()
+            }
+            Step::BrowserFile { .. } | Step::DownloadFolder(_) => false,
         }
     }
 
@@ -860,6 +873,9 @@ impl Core {
         };
         let choice = entry.page.as_ref().and_then(|page| page.choice(choice));
         if let Some(check) = choice.filter(|check| entry.step.accepts(check.directory())) {
+            if matches!(entry.step, Step::BrowserFile { .. }) && !check.remote {
+                self.file_requests.browser_check = Some((request, check.clone()));
+            }
             entry.phase = Phase::Checking {
                 generation,
                 until: Instant::now() + CHECK_TIMEOUT,
@@ -900,7 +916,10 @@ impl Core {
             && self.control.leaving.is_none()
             && self.ui.epoch(Role::Files) == entry.provider
             && entry.provider.zip(entry.browser) == self.file_requests.current;
-        let requires_focus = matches!(entry.step, Step::Root | Step::DownloadFolder(_));
+        let requires_focus = matches!(
+            entry.step,
+            Step::Root | Step::DownloadFolder(_) | Step::BrowserFile { .. }
+        );
         let result = selection.filter(|_| (active || !requires_focus) && Instant::now() < until);
         if active && result.is_none() {
             self.inform("目录、挂载或文件已变化，请重新选择");
@@ -929,6 +948,30 @@ impl Core {
         {
             selection = None;
             self.inform("游戏库位置或任务状态已变化，请重新选择");
+        }
+        let id_of_request = id;
+        if let Step::BrowserFile {
+            screen: DownloadScreen::Firefox(id, g, r, _),
+            patch,
+        } = receipt.step
+        {
+            if let Some(item) = selection.as_ref().filter(|v| !v.directory) {
+                let current = self
+                    .browser_downloads
+                    .completed_file(id, g, r)
+                    .filter(|t| item.path.file_name() == Some(t.name.as_ref()));
+                if let Some((_, check)) = self
+                    .file_requests
+                    .browser_check
+                    .take_if(|(n, _)| *n == id_of_request && current.is_some())
+                {
+                    self.resume_management_source(&owner.task)?;
+                    self.browser_downloads
+                        .defer_selection(check, (id, g, r), patch, owner.task);
+                    return Ok(());
+                }
+                self.inform("文件或 Firefox 下载已变化，请重新选择");
+            }
         }
         if self
             .return_selection(owner.role, &receipt.step, selection)
@@ -976,7 +1019,7 @@ impl Core {
                     self.selected_download_directory(role, selected.path)?;
                 }
             }
-            Step::DownloadFile { .. } => {}
+            Step::DownloadFile { .. } | Step::BrowserFile { .. } => {}
         }
         Ok(())
     }

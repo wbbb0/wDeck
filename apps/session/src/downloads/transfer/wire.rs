@@ -91,6 +91,7 @@ pub(super) enum Message {
         token: u64,
         url: String,
         replay: bool,
+        direct: bool,
         proxy: Option<String>,
         no_proxy: String,
         max_bytes: u64,

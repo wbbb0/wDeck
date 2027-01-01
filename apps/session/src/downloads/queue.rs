@@ -319,6 +319,7 @@ impl State {
                     } else {
                         http::Replay::Once
                     },
+                    direct: t.record.direct,
                     proxy: route.endpoint().map(|e| e.url().to_owned()),
                     no_proxy: route.no_proxy().to_string(),
                     max_bytes: MAX_SIZE,

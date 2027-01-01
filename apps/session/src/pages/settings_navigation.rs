@@ -53,7 +53,7 @@ fn settings_route(view: &View) -> Option<SettingsRoute> {
         View::Hud => SettingsRoute::Hud,
         View::HudEditor => SettingsRoute::HudEditor,
         View::Proxy => SettingsRoute::Proxy,
-        View::Download(download::Screen::Settings) => SettingsRoute::Downloads,
+        View::Download(screen) if screen.shared_settings() => SettingsRoute::Downloads,
         View::SaveSync => SettingsRoute::SaveSync,
         View::FanCurve => SettingsRoute::FanCurve,
         _ => return None,
@@ -83,6 +83,15 @@ fn settings_view(route: SettingsRoute) -> View {
 }
 
 impl Pages {
+    pub(super) fn download_return_cursor(&self, view: &View) -> Option<String> {
+        let pending = self.pending_settings.as_ref()?;
+        let View::Download(child) = pending.origin.as_ref()? else {
+            return None;
+        };
+        let (parent, key) = child.settings_parent()?;
+        (pending.movement == SettingsMove::Back && view == &View::Download(parent)).then_some(key)
+    }
+
     /// Only the ordinary category projection is public. Deep links, prompts
     /// and stale device pages must not inherit a previous category's proof.
     pub(crate) fn capture_page(&self, role: Role) -> bool {
@@ -165,7 +174,7 @@ impl Pages {
         // a live device transaction. Other previews never authorize edits.
         matches!(
             self.view(SETTINGS),
-            Some(View::System(_) | View::Theme | View::Download(download::Screen::Settings))
+            Some(View::System(_) | View::Theme | View::Download(_))
         )
     }
 
@@ -234,7 +243,7 @@ impl Pages {
         let Some(field) = p.wire.field(key).filter(|field| !field.disabled) else {
             return false;
         };
-        let Control::Text { secret, .. } = field.control else {
+        let Control::Text { secret, limit } = field.control else {
             return false;
         };
         match &p.view {
@@ -245,6 +254,9 @@ impl Pages {
                     | ("display", "bottom.seconds", false)
             ),
             View::Proxy => !secret && matches!(key, "name" | "host-address" | "port" | "address"),
+            View::Download(download::Screen::Rules) => {
+                !secret && download::rule_editor(&p.wire, key, limit)
+            }
             View::SaveSync => matches!((key, secret), ("device-name", false) | ("password", true)),
             _ => false,
         }
@@ -336,6 +348,9 @@ impl Core {
             self.pages.proxy = proxy::State::wired();
         }
         let download_settings = View::Download(download::Screen::Settings);
+        if old == Some(View::Download(download::Screen::ReviewRule)) {
+            self.pages.browser_rule_drafts.remove(&SETTINGS);
+        }
         if old.as_ref() == Some(&download_settings) && view != download_settings {
             self.withdraw_file_view(SETTINGS, &download_settings);
             self.pages.settings_download_location = None;

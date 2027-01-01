@@ -987,6 +987,24 @@ impl Core {
             Ok(())
         }
     }
+    pub(crate) fn open_firefox_install(&mut self, url: url::Url) -> Result<()> {
+        let id = "org.mozilla.firefox.desktop";
+        if self.tasks.desktop_runs.contains_key(&format!("app:{id}")) {
+            self.inform("请先退出 Firefox，再打开扩展安装页");
+            return Ok(());
+        }
+        let app = self
+            .apps
+            .iter()
+            .find(|a| a.id == id)
+            .context("Firefox unavailable")?
+            .clone();
+        self.launch(
+            &format!("app:{id}"),
+            Start::Desktop(app, Instant::now() + run::LAUNCH_TIMEOUT, Some(url)),
+            None,
+        )
+    }
     pub(super) fn application(&mut self, id: &str) -> Result<()> {
         let app = self
             .apps
@@ -996,7 +1014,7 @@ impl Core {
             .clone();
         self.launch(
             &format!("app:{id}"),
-            Start::Desktop(app, Instant::now() + run::LAUNCH_TIMEOUT),
+            Start::Desktop(app, Instant::now() + run::LAUNCH_TIMEOUT, None),
             None,
         )
     }
@@ -2216,7 +2234,7 @@ mod launch_tests {
         assert_eq!(core.ui.content(Role::Home), Some(start + 3));
 
         core.application("second")?;
-        assert!(matches!(requests.try_recv(), Ok(Start::Desktop(app, _)) if app.id == "second"));
+        assert!(matches!(requests.try_recv(), Ok(Start::Desktop(app, _,_)) if app.id == "second"));
         assert!(core.home_applications().0[0].running);
         let launched = core.ui.content(Role::Home).unwrap();
         assert_eq!(launched, start + 4);

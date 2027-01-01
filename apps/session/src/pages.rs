@@ -281,8 +281,9 @@ impl View {
             View::Saves(_) => role == SAVES,
             View::SaveSync | View::FanCurve => role == SETTINGS,
             View::SteamList => role == STEAM_LIST,
-            View::Download(download::Screen::Settings) => matches!(role, DOWNLOADS | SETTINGS),
-            View::Download(_) => role == DOWNLOADS,
+            View::Download(screen) => {
+                role == DOWNLOADS || role == SETTINGS && screen.shared_settings()
+            }
             View::Gallery => role == GALLERY,
             View::Storage
             | View::Disk(_)
@@ -518,6 +519,7 @@ pub(super) struct Pages {
     settings_candidate: Option<settings_navigation::Candidate>,
     settings_back: Option<u64>,
     settings_download_location: Option<u64>,
+    browser_rule_drafts: HashMap<Role, String>,
     management_editor: Option<management_editor::Grant>,
     // Only the projection currently granted to the shared Saves window.
     // Other instances keep their own draft and generation in Archives.
@@ -653,6 +655,7 @@ impl Pages {
     }
 
     pub(super) fn forget_client(&mut self, role: Role) {
+        self.browser_rule_drafts.remove(&role);
         self.retire_device(role);
         self.permits.remove(&role);
         self.stacks.remove(&role);
@@ -874,6 +877,11 @@ impl Core {
         if r == SETTINGS {
             self.pages.retained_settings_device = false;
             self.project_device_category(&view, &mut page);
+            if let Some(key) = self.pages.download_return_cursor(&view) {
+                if page.field(&key).is_some_and(|f| !f.disabled) {
+                    page.cursor = key;
+                }
+            }
         }
         if r == Role::Shell {
             if matches!(view, View::Shelf(_)) {
@@ -1377,6 +1385,9 @@ impl Core {
         self.push(role, View::Shelf(tab))
     }
     pub(super) fn render_page(&mut self, r: Role) -> Result<()> {
+        if r == DOWNLOADS {
+            self.refresh_firefox_detail();
+        }
         if r == GAME && self.focus.valid(self.focus.epoch, GAME) {
             if let Some(View::Runtime(review)) = self.pages.view_mut(r) {
                 review.retire_stale_check(self.focus.epoch);
@@ -1445,7 +1456,7 @@ impl Core {
             View::Remove(id) => self.remove_page(&self.game(id)?),
             View::SteamInstall { id, .. } => self.steam_install_page(&self.game(id)?),
             View::SteamList => self.steam_list_page(),
-            View::Download(screen) => self.download_page(*screen),
+            View::Download(screen) => self.download_page(r, *screen),
             View::Gallery => self.gallery_page(),
             View::Device(section) => {
                 let ticket = self.pages.next();

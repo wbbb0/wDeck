@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wDeck 下载</title>
+  <link rel="stylesheet" href="panel.css">
+  <script defer src="panel.js"></script>
+</head>
+<body>
+  <main>
+    <section id="settings" hidden>
+      <header>
+        <div>
+          <h1>wDeck 下载</h1>
+          <p id="status" role="status">正在连接…</p>
+        </div>
+        <button id="retry">重新连接</button>
+      </header>
+      <section id="pending" hidden>
+        <h2>上次下载尚未确认</h2>
+        <p>请先检查 wDeck 下载管理，避免重复下载。</p>
+        <div class="actions">
+          <button id="query">查询结果</button>
+          <button id="dismiss">已核实，移除提示</button>
+        </div>
+      </section>
+      <section>
+        <div class="row">
+          <h2>Firefox 下载权限</h2>
+          <button id="downloads" disabled>允许</button>
+        </div>
+        <p id="sharing"></p>
+      </section>
+      <section>
+        <h2>直链规则</h2>
+        <p id="mode"></p>
+        <div id="origins"></div>
+      </section>
+      <footer>右键发送会把链接交给本机 wDeck。显示下载时还会发送文件名、进度和状态。隐私窗口除外。</footer>
+    </section>
+    <section id="choose" hidden>
+      <h1>选择下载方式</h1>
+      <p id="site"></p>
+      <strong id="file" dir="auto"></strong>
+      <div class="actions">
+        <button id="firefox" class="primary">继续使用 Firefox</button>
+        <button id="wdeck">用 wDeck 下载</button>
+      </div>
+      <p id="hint"></p>
+    </section>
+    <p id="result" role="status"></p>
+  </main>
+</body>
+</html>

@@ -684,7 +684,7 @@ impl Core {
             downloads: downloads::State::load(&db)?,
             download_ui: Default::default(),
             download_notices: Default::default(),
-            browser_downloads: downloads::firefox::State::new(managed, &paths.runtime),
+            browser_downloads: downloads::firefox::State::open(managed, &paths, &db)?,
             paths,
             managed,
             pause: pause::State::new(db::preference(&db, "game-pause")?.unwrap_or_default()),
@@ -1043,7 +1043,7 @@ impl Core {
             let mut memory_tick = None;
             crossbeam_channel::select! {
                 recv(self.downloads.events)->event=>self.download_event(event?)?,
-                recv(self.browser_downloads.inbox.events)->request=>self.browser_request(request)?,
+                recv(self.browser_downloads.inbox.connections)->event=>self.firefox_event(event)?,
                 recv(self.downloads.io)->report=>self.download_io(report?)?,
                 recv(self.share.events)->call=>(call?)(self),
                 recv(self.overlays.capture.events)->event=>self.capture_report(event.ok())?,

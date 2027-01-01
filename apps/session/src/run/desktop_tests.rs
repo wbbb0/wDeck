@@ -91,7 +91,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
         )?;
         runtime
             .requests
-            .send(Start::Desktop(app.clone(), Instant::now() + timeout))?;
+            .send(Start::Desktop(app.clone(), Instant::now() + timeout, None))?;
         let mut bytes = [0; 16];
         let n = socket.recv(&mut bytes)?;
         let pid = std::str::from_utf8(&bytes[..n])?.parse()?;

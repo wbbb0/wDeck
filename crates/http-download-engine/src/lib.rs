@@ -36,6 +36,8 @@ pub enum Replay {
 pub struct Request {
     pub url: String,
     pub replay: Replay,
+    /// Keep a public direct-link grant scoped to the exact authorized URL.
+    pub deny_redirects: bool,
     pub workers: usize,
     pub max_bytes: u64,
     /// HTTP proxy endpoint without credentials. None always means direct.
@@ -54,6 +56,7 @@ impl Request {
         Self {
             url: url.into(),
             replay: Replay::Once,
+            deny_redirects: false,
             workers: MAX_WORKERS,
             max_bytes: 1 << 40,
             proxy: None,

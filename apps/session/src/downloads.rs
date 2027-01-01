@@ -102,6 +102,8 @@ pub(crate) struct Record {
     pub source: [u8; 32],
     pub plain: Option<String>,
     pub issued: bool,
+    #[serde(default)]
+    pub direct: bool,
     pub bytes: u64,
     pub total: Option<u64>,
     pub workers: usize,

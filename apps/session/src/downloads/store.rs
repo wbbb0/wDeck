@@ -4,7 +4,10 @@ use url::Url;
 
 pub(crate) fn install(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS downloads(
+        "CREATE TABLE IF NOT EXISTS firefox_handoffs(
+        id TEXT PRIMARY KEY NOT NULL, profile TEXT NOT NULL,
+        url TEXT, result TEXT NOT NULL CHECK(result IN ('pending','queued','rejected'))
+    ); CREATE TABLE IF NOT EXISTS downloads(
         id TEXT PRIMARY KEY NOT NULL,
         detail BLOB NOT NULL CHECK(length(detail)<=131072),
         checkpoint BLOB CHECK(length(checkpoint)<=164228)
@@ -71,6 +74,17 @@ impl State {
         dest: Destination,
         replay: bool,
     ) -> Result<Uuid> {
+        self.add_owned(db, url, manual, dest, replay, None)
+    }
+    pub(crate) fn add_owned(
+        &mut self,
+        db: &Connection,
+        url: &str,
+        manual: &str,
+        dest: Destination,
+        replay: bool,
+        request: Option<Uuid>,
+    ) -> Result<Uuid> {
         ensure!(self.live && !self.closing, "下载管理正在关闭");
         ensure!(
             self.tasks.iter().filter(|t| !t.done()).count() < MAX_OPEN,
@@ -98,6 +112,7 @@ impl State {
             dest,
             replay,
             issued: false,
+            direct: request.is_some(),
             bytes: 0,
             total: None,
             workers: 0,
@@ -111,7 +126,12 @@ impl State {
             remove: false,
             fallback: false,
         };
-        write(db, &r, None)?;
+        let tx = db::try_write(db)?;
+        if let Some(request) = request {
+            ensure!(tx.execute("UPDATE firefox_handoffs SET result='queued',url=NULL WHERE id=?1 AND result='pending' AND url=?2",rusqlite::params![request.to_string(),url])?==1,"下载请求已处理");
+        }
+        write_record(&tx, &r, None)?;
+        tx.commit()?;
         let mut task = Task::from_saved(r, None);
         task.url = Some(l.url);
         task.permit = true;
@@ -197,15 +217,19 @@ impl Link {
     }
 }
 pub(super) fn write(db: &Connection, r: &Record, cp: Option<&[u8]>) -> Result<()> {
+    let tx = db::try_write(db)?;
+    write_record(&tx, r, cp)?;
+    tx.commit()?;
+    Ok(())
+}
+fn write_record(tx: &Connection, r: &Record, cp: Option<&[u8]>) -> Result<()> {
     let detail = serde_json::to_vec(r)?;
     ensure!(detail.len() <= 131072 && cp.is_none_or(|c| c.len() <= MAX_CHECKPOINT));
-    let tx = db::try_write(db)?;
     tx.execute(
         "INSERT INTO downloads(id,detail,checkpoint) VALUES(?1,?2,?3)
         ON CONFLICT(id) DO UPDATE SET detail=excluded.detail,checkpoint=excluded.checkpoint",
         rusqlite::params![r.id.to_string(), detail, cp],
     )?;
-    tx.commit()?;
     Ok(())
 }
 impl Task {

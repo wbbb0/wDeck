@@ -433,7 +433,7 @@ fn launch_checked(
         current.path == app.path,
         "application entry changed; refresh the application list"
     );
-    let mut command = Command::new("/usr/bin/gio");
+    let mut command = desktop_command(&current.path);
     for (name, _) in std::env::vars_os().filter(|(name, _)| is_wdeck_variable(name)) {
         command.env_remove(name);
     }
@@ -443,8 +443,6 @@ fn launch_checked(
         "desktop launch deadline expired"
     );
     let status = command
-        .arg("launch")
-        .arg(&current.path)
         .env("WDECK_APP_RUN_ID", run_id.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -453,6 +451,12 @@ fn launch_checked(
         .map_err(|_| anyhow!("cannot start the desktop application launcher"))?;
     ensure!(status.success(), "desktop application launcher failed");
     Ok(())
+}
+
+fn desktop_command(path: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/gio");
+    command.arg("launch").arg(path);
+    command
 }
 
 fn is_wdeck_variable(name: &OsStr) -> bool {
@@ -583,6 +587,18 @@ mod tests {
         assert_eq!(app.comment, "User description");
         assert_eq!(app.icon, "test");
         assert!(app.path.starts_with(&user));
+    }
+
+    #[test]
+    fn desktop_targets_are_appended_after_the_desktop_file() {
+        let mut cmd = desktop_command(Path::new("/tmp/test.desktop"));
+        assert!(cmd.get_args().eq(["launch", "/tmp/test.desktop"]));
+        cmd.arg("https://example.invalid/addon.xpi");
+        assert!(cmd.get_args().eq([
+            "launch",
+            "/tmp/test.desktop",
+            "https://example.invalid/addon.xpi"
+        ]));
     }
 
     #[test]

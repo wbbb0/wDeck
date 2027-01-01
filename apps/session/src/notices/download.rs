@@ -7,6 +7,7 @@ type Target = (Uuid, u64);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DownloadAction {
     Open,
+    Firefox(Uuid),
     Browser(Uuid, bool),
     Pause(Vec<Target>),
     Completed(Vec<Target>),
@@ -17,10 +18,10 @@ pub enum DownloadAction {
 impl DownloadAction {
     pub(super) fn label(&self) -> &'static str {
         match self {
-            Self::Open => "查看下载",
+            Self::Open | Self::Firefox(_) => "查看下载",
             Self::Browser(_, false) => "打开下载管理并添加",
             Self::Browser(_, true) => "替换当前草稿",
-            Self::Pause(_) => "暂停全部",
+            Self::Pause(_) => "暂停全部 wDeck 下载",
             Self::Completed(_) => "查看已完成",
             Self::Details(_) => "查看下载",
             Self::Locate(_) => "打开所在位置",
@@ -64,7 +65,7 @@ impl Notices {
     fn summary(&self, id: &str) -> Option<usize> {
         self.history.iter().position(|n| {
             n.toast.id == id && matches!(
-                &n.source, Source::Download(buttons) if buttons.first() == Some(&DownloadAction::Open)
+                &n.source, Source::Download(buttons) if matches!(buttons.first(), Some(DownloadAction::Open | DownloadAction::Firefox(_)))
             )
         })
     }

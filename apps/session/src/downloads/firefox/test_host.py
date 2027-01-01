@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import subprocess
@@ -37,12 +38,15 @@ class Host(unittest.TestCase):
         server.listen()
         return server
 
-    def invoke(self, body, extension=ID, server=None, reply=None):
+    def process(self, extension=ID):
         cmd = [sys.executable, "-I", "-B", str(HERE / "wdeck-download-host.py"),
                str(self.runtime / "wdeck.downloads.json"), extension]
         env = {"XDG_RUNTIME_DIR": str(self.runtime)}
-        with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE) as proc:
+        return subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+
+    def invoke(self, body, extension=ID, server=None, reply=None):
+        with self.process(extension) as proc:
             if server is None:
                 result, errors = proc.communicate(body, timeout=6)
             else:
@@ -106,6 +110,77 @@ class Host(unittest.TestCase):
         for reply in [None, b"", b'{"accepted":false}\n', b'{"accepted":true}', b'{"accepted":1}\n',
                       b'{"accepted":true,"extra":true}\n', b' ' * 128 + b'{"accepted":true}\n']:
             self.assertFalse(self.invoke(data, server=server, reply=reply))
+
+
+    def persistent(self, server, first):
+        proc = self.process()
+        self.addCleanup(self.reap, proc)
+        proc.stdin.write(frame({"type": "hello", "version": 2}) + first)
+        proc.stdin.flush()
+        peer, _ = server.accept()
+        self.addCleanup(peer.close)
+        peer.settimeout(5)
+        return proc, peer
+
+    @staticmethod
+    def reap(proc):
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            pipe.close()
+
+    def receive(self, proc):
+        fd = proc.stdout.fileno()
+
+        def read(size):
+            data = bytearray()
+            deadline = time.monotonic() + 5
+            while len(data) < size:
+                self.assertTrue(select.select([fd], [], [], max(0, deadline - time.monotonic()))[0])
+                part = os.read(fd, size - len(data))
+                self.assertTrue(part)
+                data.extend(part)
+            return data
+
+        size, = struct.unpack("=I", read(4))
+        self.assertLessEqual(size, 16384)
+        return json.loads(read(size))
+
+    def test_persistent_duplex_frames_and_disconnect(self):
+        proc, peer = self.persistent(self.listen(), frame({"type": "snapshot", "count": 400}))
+        with peer.makefile("rb") as stream:
+            self.assertEqual(json.loads(stream.readline()), {"type": "hello", "version": 2})
+            self.assertEqual(json.loads(stream.readline()), {"type": "snapshot", "count": 400})
+            peer.sendall(b'{"type":"command"')
+            peer.sendall(b',"id":3}\n{"type":"sample","id":4}\n')
+            self.assertEqual(self.receive(proc), {"type": "command", "id": 3})
+            self.assertEqual(self.receive(proc), {"type": "sample", "id": 4})
+            proc.stdin.write(frame({"type": "result", "id": 3}))
+            proc.stdin.flush()
+            self.assertEqual(json.loads(stream.readline()), {"type": "result", "id": 3})
+        peer.close()
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(proc.stdout.read(), b"")
+        self.assertEqual(proc.stderr.read(), b"")
+
+    def test_persistent_rejects_non_objects_oversized_frames_and_stalls(self):
+        server = self.listen()
+        for first, second in [
+            (frame(["not an object"]), None),
+            (struct.pack("=I", 16385), None),
+            (b"", b'{"type":"never completed"'),
+            (b"", b"false\n"),
+            (b"", b"x" * 16384),
+        ]:
+            proc, peer = self.persistent(server, first)
+            with peer.makefile("rb") as stream:
+                self.assertEqual(json.loads(stream.readline())["type"], "hello")
+            if second is not None:
+                peer.sendall(second)
+            self.assertEqual(proc.wait(timeout=5), 0)
+            self.assertEqual(proc.stdout.read(), b"")
+            self.assertEqual(proc.stderr.read(), b"")
 
 
 if __name__ == "__main__":

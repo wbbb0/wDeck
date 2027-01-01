@@ -229,6 +229,7 @@ fn send_next(state: &Shared, events: &Sender<Event>, link: &mut Link) -> Result<
                 token: slot.token,
                 url: job.url,
                 replay: job.replay == Replay::Allowed,
+                direct: job.direct,
                 proxy: job.proxy,
                 no_proxy: job.no_proxy,
                 max_bytes: job.max_bytes,

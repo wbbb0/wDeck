@@ -41,7 +41,7 @@ pub enum Start {
         permit: Option<Permit>,
     },
     Game(Box<Record>, Instant, Option<Ticket>),
-    Desktop(wdeck_browse::DesktopApp, Instant),
+    Desktop(wdeck_browse::DesktopApp, Instant, Option<url::Url>),
     Client,
     SteamLibrary(Instant),
     SteamListInstall(Box<crate::steam_list::Install>),
@@ -1423,7 +1423,7 @@ impl Runtime {
                                     .send((task, start_game(&paths, &record, deadline, ticket)));
                             });
                         }
-                        Start::Desktop(app, deadline) => {
+                        Start::Desktop(app, deadline, install) => {
                             let token = Uuid::new_v4();
                             let task = format!("app:{}", app.id);
                             let result = desk_tx.clone();
@@ -1445,6 +1445,9 @@ impl Runtime {
                             thread::spawn(move || {
                                 let mut reason = "无法打开该应用";
                                 let launched = app.launch_with(token, deadline, |cmd| {
+                                    if let Some(url) = install {
+                                        cmd.arg(url.as_str());
+                                    }
                                     launch::configure_x11(cmd);
                                     let route = wdeck_proxy::network::launch_policy(
                                         wdeck_proxy::Scope::System,

@@ -1,16 +1,21 @@
 {
   "manifest_version": 3,
   "name": "用 wDeck 下载",
-  "version": "1.0",
-  "description": "将选中的链接交给本机 wDeck 确认。",
+  "version": "2.0",
+  "description": "向本机 wDeck 发送选定的链接，授权后可查看 Firefox 下载进度并使用站点规则。",
   "browser_specific_settings": {
     "gecko": {
       "id": "downloads@wdeck.local",
-      "strict_min_version": "115.0"
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["browsingActivity", "websiteContent", "websiteActivity"]
+      }
     }
   },
   "incognito": "not_allowed",
-  "permissions": ["menus", "nativeMessaging"],
-  "background": { "scripts": ["background.js"] },
-  "action": { "default_title": "用 wDeck 下载" }
+  "permissions": ["menus", "nativeMessaging", "storage"],
+  "optional_permissions": ["downloads"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "scripts": ["downloads.js", "capture.js", "background.js"] },
+  "action": { "default_title": "用 wDeck 下载", "default_popup": "panel.html" }
 }

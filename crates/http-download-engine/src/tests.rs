@@ -118,6 +118,21 @@ fn single_use_no_probe_or_redirect_even_after_silent_drop() {
 }
 
 #[test]
+fn exact_file_grant_never_follows_a_redirect_even_when_replayable() {
+    let destination = Server::fixed("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc");
+    let origin = Server::fixed(format!(
+        "HTTP/1.1 302 Found\r\nLocation: {}\r\n\r\n",
+        destination.url
+    ));
+    let mut request = origin.replay();
+    request.deny_redirects = true;
+    let file = tempfile().unwrap();
+    assert_eq!(run(&request, &file), Err(Error::Redirect));
+    assert_eq!((origin.reads(), destination.reads()), (1, 0));
+    assert_eq!(file.metadata().unwrap().len(), 0);
+}
+
+#[test]
 fn manual_redirect_probe_200_consumes_same_connection() {
     let destination = Server::fixed("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Disposition: attachment; filename=a; filename*=UTF-8''%E6%B8%B8.zip\r\n\r\nabc");
     let server = Server::fixed(format!(

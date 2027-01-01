@@ -1,0 +1,360 @@
+//! Exercise the native socket, page grants, and durable queue against a local origin.
+use super::*;
+use crate::downloads::firefox::{bridge, model::TaskState};
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader, ErrorKind, Write},
+    net::{TcpListener, TcpStream},
+    os::unix::net::UnixStream,
+    process::Command,
+    thread,
+};
+
+const WAIT: Duration = Duration::from_secs(8);
+const FILE: &str = "captured.zip";
+const BODY: &[u8] = b"PK\x03\x04\x00\xffFirefox capture fixture\r\n";
+
+fn connection_actor(check: impl FnOnce(&mut Core) -> Result<()>) -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let home = tempfile::tempdir()?;
+    if !crate::test_process::enter(|program| {
+        let mut command = Command::new(program);
+        command
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path());
+        command
+    })? {
+        return Ok(());
+    }
+    download_actor(check)
+}
+
+fn until<T>(mut ready: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(result) = ready()? {
+            return Ok(result);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "fixture did not reach its expected state"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn setup(core: &mut Core, preferences: &Value) -> Result<()> {
+    bridge::install(&core.paths.home)?;
+    ensure!(crate::db::save_preference(
+        &core.db,
+        "firefox-downloads",
+        preferences
+    )?);
+    core.browser_downloads = downloads::firefox::State::open(true, &core.paths, &core.db)?;
+    core.monitor.sequence = 0;
+    core.poll_firefox()?;
+    assert!(core.browser_downloads.status().busy);
+    core.switching.gate_activation();
+    core.monitor.sequence = 1;
+    core.poll_firefox()?;
+    assert!(core.browser_downloads.status().busy);
+    core.switching = Default::default();
+    until(|| {
+        core.poll_firefox()?;
+        Ok((!core.browser_downloads.status().busy).then_some(()))
+    })?;
+    core.open(Role::Home, Route::Downloads)?;
+    present_actor(core, DOWNLOADS)?;
+    Ok(())
+}
+
+fn forward(core: &mut Core) -> Result<()> {
+    let event = core
+        .browser_downloads
+        .inbox
+        .connections
+        .recv_timeout(WAIT)?;
+    core.firefox_event(Ok(event))
+}
+
+fn send(socket: &mut UnixStream, message: &Value) -> Result<()> {
+    serde_json::to_writer(&mut *socket, message)?;
+    socket.write_all(b"\n")?;
+    Ok(())
+}
+
+fn receive(socket: &mut BufReader<UnixStream>) -> Result<Value> {
+    let mut line = String::new();
+    ensure!(socket.read_line(&mut line)? > 0, "Firefox socket closed");
+    Ok(serde_json::from_str(&line)?)
+}
+
+struct Browser {
+    socket: BufReader<UnixStream>,
+    generation: Value,
+}
+
+impl Browser {
+    fn connect(core: &mut Core, profile: Uuid, epoch: Uuid) -> Result<(Self, Value)> {
+        let mut socket = UnixStream::connect(
+            core.paths
+                .runtime
+                .parent()
+                .unwrap()
+                .join("wdeck-downloads.sock"),
+        )?;
+        socket.set_read_timeout(Some(WAIT))?;
+        socket.set_write_timeout(Some(WAIT))?;
+        send(
+            &mut socket,
+            &json!({
+                "type":"hello", "version":2, "profile":profile, "epoch":epoch,
+                "downloads":true, "capture":true
+            }),
+        )?;
+        forward(core)?;
+        let mut socket = BufReader::new(socket);
+        let welcome = receive(&mut socket)?;
+        assert_eq!(welcome["type"], "welcome");
+        assert_eq!(welcome["version"], 2);
+        let generation = welcome["generation"].clone();
+        let _: Uuid = serde_json::from_value(generation.clone())?;
+        let config = receive(&mut socket)?;
+        assert_eq!(config["type"], "config");
+        assert_eq!(config["generation"], generation);
+        Ok((Self { socket, generation }, config))
+    }
+
+    fn send(&mut self, core: &mut Core, mut message: Value) -> Result<()> {
+        message["generation"] = self.generation.clone();
+        send(self.socket.get_mut(), &message)?;
+        forward(core)
+    }
+
+    fn receive(&mut self) -> Result<Value> {
+        receive(&mut self.socket)
+    }
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_socket_snapshot_rejects_an_old_generation() -> Result<()> {
+    connection_actor(|core| {
+        setup(core, &json!({"enabled":true,"show":true}))?;
+        let profile = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let (mut browser, config) = Browser::connect(core, profile, epoch)?;
+        assert_eq!(config["show"], true);
+        let grant = &config["grant"];
+        let mut item = json!({
+            "type":"item","seq":2,"grant":grant,"id":7,"started":42,
+            "name":"browser-file.zip","received":3,"total":12,"state":"active",
+            "resumable":true,"exists":false,"private":false
+        });
+        browser.send(
+            core,
+            json!({"type":"begin","seq":1,"grant":grant,"overflow":false}),
+        )?;
+        browser.send(core, item.clone())?;
+        browser.send(
+            core,
+            json!({"type":"end","seq":3,"grant":grant,"overflow":false}),
+        )?;
+        let id = core.browser_downloads.tasks()[0].id;
+        let key = format!("firefox.{id}");
+        until(|| {
+            core.poll_firefox()?;
+            Ok(shown(core, Screen::List).field(&key).map(|row| {
+                assert_eq!(row.label, "browser-file.zip");
+                assert!(row.detail.contains("Firefox"));
+            }))
+        })?;
+        no_browser_task(core)?;
+
+        let previous = browser.generation.clone();
+        drop(browser);
+        forward(core)?;
+        let (mut next, config) = Browser::connect(core, profile, epoch)?;
+        assert_ne!(next.generation, previous);
+        assert_eq!(&config["grant"], grant);
+        next.send(
+            core,
+            json!({"type":"begin","seq":1,"grant":grant,"overflow":false}),
+        )?;
+        // Simulate a payload retained by the helper from the previous connection.
+        item["generation"] = previous;
+        item["name"] = json!("old-generation.zip");
+        send(next.socket.get_mut(), &item)?;
+        forward(core)?;
+        assert_eq!(next.socket.read_line(&mut String::new())?, 0);
+        let row = &core.browser_downloads.tasks()[0];
+        assert_eq!(row.id, id);
+        assert_eq!(row.name, "browser-file.zip");
+        assert_eq!(row.state, TaskState::Running);
+        assert!(row.offline);
+        forward(core)?; // The transport reports closure after the rejected frame.
+        let (mut again, _) = Browser::connect(core, profile, epoch)?;
+        again.send(
+            core,
+            json!({"type":"begin","seq":1,"grant":grant,"overflow":true}),
+        )?;
+        again.send(
+            core,
+            json!({"type":"end","seq":2,"grant":grant,"overflow":true,"reconciled":true}),
+        )?;
+        assert!(core.browser_downloads.tasks().is_empty());
+        assert!(core.browser_downloads.overflow());
+        no_browser_task(core)
+    })
+}
+
+fn pump_download(core: &mut Core) -> Result<()> {
+    if let Ok(report) = core.downloads.io.try_recv() {
+        core.download_io(report)?;
+    }
+    if let Ok(event) = core.downloads.events.try_recv() {
+        core.download_event(event)?;
+    }
+    Ok(())
+}
+
+fn accept_get(core: &mut Core, server: &TcpListener) -> Result<TcpStream> {
+    until(|| {
+        pump_download(core)?;
+        let first = &core.downloads.tasks[0];
+        ensure!(first.record.problem.is_none(), "{}", first.status());
+        match server.accept() {
+            Ok((socket, _)) => Ok(Some(socket)),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    })
+}
+
+fn handoff(core: &Core, id: Uuid) -> Result<(String, Option<String>)> {
+    Ok(core.db.query_row(
+        "SELECT result,url FROM firefox_handoffs WHERE id=?1",
+        [id.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home and the HTTP transfer worker"]
+fn frame_actor_firefox_socket_reserve_commit_and_query_publish_once() -> Result<()> {
+    connection_actor(|core| {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        server.set_nonblocking(true)?;
+        let origin = format!("http://{}", server.local_addr()?);
+        let url = format!("{origin}/{FILE}");
+        setup(
+            core,
+            &json!({
+                "enabled":true,"mode":2,
+                "rules":[{"id":Uuid::new_v4(),"url":url,"origin":origin,"enabled":true}]
+            }),
+        )?;
+        let profile = Uuid::new_v4();
+        let epoch = Uuid::new_v4();
+        let (mut browser, mut config) = Browser::connect(core, profile, epoch)?;
+        core.poll_firefox()?;
+        if config["ready"] != true {
+            config = browser.receive()?;
+        }
+        assert_eq!(config["type"], "config");
+        assert_eq!(config["mode"], "auto");
+        assert_eq!(config["ready"], true);
+        assert_eq!(config["rules"], json!([url]));
+        let lease: Uuid = serde_json::from_value(config["lease"].clone())?;
+        assert!(!lease.is_nil());
+        let id = Uuid::new_v4();
+        let reserve = |request: Uuid| {
+            json!({
+                "type":"reserve","request":request,"url":url,"origin":origin,
+                "lease":lease,"expires":crate::db::now()+3500
+            })
+        };
+        browser.send(core, reserve(id))?;
+        until(|| {
+            core.poll_firefox()?;
+            Ok(core
+                .browser_downloads
+                .intents()
+                .iter()
+                .any(|intent| intent.id == id)
+                .then_some(()))
+        })?;
+        assert_eq!(browser.receive()?["ok"], true);
+        let other = Uuid::new_v4();
+        browser.send(core, reserve(other))?;
+        let denied = browser.receive()?;
+        assert_eq!(denied["request"], json!(other));
+        assert_eq!(denied["ok"], false);
+        core.refresh_browser_downloads()?;
+        assert!(shown(core, Screen::List)
+            .field(&format!("intent.{id}"))
+            .is_some());
+        no_browser_task(core)?;
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        let commit = |lease: &Value| {
+            json!({
+                "type":"commit","request":id,"lease":lease,"expires":crate::db::now()+3500
+            })
+        };
+        browser.send(core, commit(&json!(Uuid::new_v4())))?;
+        assert_eq!(browser.receive()?["status"], "pending");
+        assert_eq!(handoff(core, id)?, ("pending".into(), Some(url.clone())));
+        no_browser_task(core)?;
+        browser.send(core, commit(&config["lease"]))?;
+        // Lose the commit reply after Core has handled the request.
+        assert_eq!(core.downloads.tasks.len(), 1);
+        let task = core.downloads.tasks[0].id();
+        drop(browser);
+        forward(core)?;
+        let (mut browser, config) = Browser::connect(core, profile, epoch)?;
+        browser.send(core, json!({"type":"query","request":id}))?;
+        assert_eq!(browser.receive()?["status"], "queued");
+        browser.send(core, commit(&config["lease"]))?;
+        assert_eq!(browser.receive()?["status"], "queued");
+        assert_eq!(core.downloads.tasks.len(), 1);
+        assert!(core.browser_downloads.intents().is_empty());
+
+        let mut socket = accept_get(core, &server)?;
+        socket.set_read_timeout(Some(WAIT))?;
+        socket.set_write_timeout(Some(WAIT))?;
+        let mut headers = String::new();
+        let mut reader = BufReader::new(&mut socket);
+        while !headers.ends_with("\r\n\r\n") {
+            ensure!(
+                reader.read_line(&mut headers)? > 0,
+                "incomplete HTTP request"
+            );
+        }
+        assert!(headers.starts_with(&format!("GET /{FILE} HTTP/1.1\r\n")));
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("range: bytes=0-0\r\n"));
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            BODY.len()
+        )?;
+        socket.write_all(BODY)?;
+        drop(socket);
+        until(|| {
+            pump_download(core)?;
+            let task = core.downloads.get(task).context("download missing")?;
+            ensure!(task.record.problem.is_none(), "{}", task.status());
+            Ok(task.done().then_some(()))
+        })?;
+        assert_eq!(fs::read(core.paths.home.join(FILE))?, BODY);
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        let count: i64 = core
+            .db
+            .query_row("SELECT count(*) FROM downloads", [], |r| r.get(0))?;
+        assert_eq!(count, 1);
+        assert_eq!(handoff(core, id)?, ("queued".into(), None));
+        Ok(())
+    })
+}

@@ -7,6 +7,9 @@ use wdeck_storage::downloads::Destination;
 pub(crate) mod files;
 use files::DownloadAction;
 mod actions;
+mod browser;
+pub(super) use browser::rule_editor;
+mod firefox;
 mod runtime;
 #[cfg(test)]
 mod tests;
@@ -18,6 +21,14 @@ pub(crate) enum Screen {
     More,
     Add,
     Settings,
+    Browser,
+    DisableBrowser,
+    Rules,
+    ReviewRule,
+    Rule(Uuid),
+    Firefox(Uuid, u64, u64, TaskPage),
+    Intent(Uuid),
+    Discard(Uuid),
     Close,
     Clear,
     Duplicate(Uuid),
@@ -28,6 +39,14 @@ pub(crate) enum Screen {
     Link(Uuid),
     Forget(Uuid),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaskPage {
+    Detail,
+    Menu,
+    Pause,
+    Cancel,
+    Forget,
+}
 #[derive(Default, Clone, PartialEq)]
 pub(crate) struct Draft {
     pub url: String,
@@ -35,6 +54,7 @@ pub(crate) struct Draft {
     pub directory: Option<Destination>,
     pub once: bool,
     pub replacement: Option<Uuid>,
+    handoff: Option<Uuid>,
 }
 #[derive(Default)]
 pub(crate) struct Ui {
@@ -119,6 +139,26 @@ fn confirm(name: &str, note: impl Into<String>, label: &str) -> Page {
             Emphasis::Danger,
         )
 }
+fn glyph(name: &str) -> &'static str {
+    if name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ["zip", "7z", "rar"]
+            .iter()
+            .any(|x| ext.eq_ignore_ascii_case(x))
+    }) {
+        "package"
+    } else {
+        "file"
+    }
+}
+impl Ui {
+    fn add_row(&self, page: &mut Page, id: Uuid, field: Field) {
+        if self.focus == Some(id) {
+            page.cursor.clone_from(&field.key);
+            page.cursor_request = self.focus_serial;
+        }
+        page.push(field);
+    }
+}
 pub(super) fn same_list(wire: &Page, next: &Page) -> bool {
     if !next.is_download_list() || wire.fields.len() != next.fields.len() {
         return false;
@@ -146,26 +186,41 @@ impl Core {
     fn download_list(&self) -> Page {
         let d = &self.downloads;
         let u = &self.download_ui;
-        let count = d.tasks.iter().filter(|t| !t.done()).count();
-        let warning = d
-            .tasks
-            .iter()
-            .any(|t| !t.done() && !t.live() && t.record.problem.is_some());
+        let b = &self.browser_downloads;
+        let active = b.tasks().iter().filter(|t| !firefox::finished(t)).count();
+        let count = d.tasks.iter().filter(|t| !t.done()).count() + active + b.intents().len();
+        let completed = d.tasks.len() + b.tasks().len() + b.intents().len() - count;
+        let warning = !b.intents().is_empty()
+            || b.tasks().iter().any(firefox::attention)
+            || d.tasks
+                .iter()
+                .any(|t| !t.done() && !t.live() && t.record.problem.is_some());
         let labels = [
             format!("下载中 ({count}){}", if warning { " · 需处理" } else { "" }),
-            format!("已完成 ({})", d.tasks.len() - count),
+            format!("已完成 ({completed})"),
         ];
+        let total_speed = b
+            .tasks()
+            .iter()
+            .fold(d.speed(), |total, t| total.saturating_add(firefox::rate(t)));
         let mut p = Page::download_list(
-            if d.speed() == 0 {
+            if b.overflow() {
+                "部分任务请在 Firefox 查看".into()
+            } else if total_speed == 0 {
                 String::new()
             } else {
-                speed(d.speed())
+                speed(total_speed)
             },
             [&labels[0], &labels[1]],
             usize::from(u.completed),
         );
         if !u.completed && u.completed_hint {
             p.body = "下载已完成，可在「已完成」中查看".into();
+        }
+        if !u.completed {
+            for intent in b.intents() {
+                u.add_row(&mut p, intent.id, firefox::intent_row(intent));
+            }
         }
         let mut rows: Vec<_> = d.tasks.iter().filter(|t| t.done() == u.completed).collect();
         if u.completed {
@@ -181,61 +236,66 @@ impl Core {
             } else {
                 t.status().to_owned()
             };
-            let glyph = if r.name.rsplit_once('.').is_some_and(|(_, ext)| {
-                ["zip", "7z", "rar"]
-                    .iter()
-                    .any(|x| ext.eq_ignore_ascii_case(x))
-            }) {
-                "package"
-            } else {
-                "file"
-            };
             let mut f = Field::new(&key, &r.name)
                 .note(detail(t))
                 .value(state)
-                .glyph(glyph)
+                .glyph(glyph(&r.name))
                 .download(t.bytes(), r.total.unwrap_or(0), quick(t));
             f.control_generation = r.attempt;
             if r.problem.is_some() && !t.live() {
                 f = f.danger();
             }
-            if u.focus == Some(r.id) {
-                p.cursor = key;
-                p.cursor_request = u.focus_serial;
-            }
-            p.push(f);
+            u.add_row(&mut p, r.id, f);
+        }
+        for t in b
+            .tasks()
+            .iter()
+            .filter(|t| firefox::finished(t) == u.completed)
+        {
+            u.add_row(&mut p, t.id, firefox::row(t));
         }
         p
     }
-    pub(super) fn download_page(&mut self, s: Screen) -> Page {
+    pub(super) fn download_page(&self, role: Role, s: Screen) -> Page {
         let d = &self.downloads;
         match s {
             Screen::List | Screen::Incoming(_) => self.download_list(),
             Screen::More => {
                 let mut p = Page::new("downloads.more", "更多").style(Style::Menu);
                 if d.count() > 0 {
-                    p.push(Field::new("pause", "暂停全部"));
+                    p.push(Field::new("pause", "暂停全部 wDeck 下载"));
                 }
                 if d.tasks
                     .iter()
                     .any(|t| !t.done() && !t.live() && !t.active() && !t.record.remove)
                 {
-                    p.push(Field::new("resume", "继续全部"));
+                    p.push(Field::new("resume", "继续全部 wDeck 下载"));
                 }
                 if self.download_ui.completed && d.tasks.iter().any(Task::done) {
-                    p.push(Field::new("clear", "清除记录").danger());
+                    p.push(Field::new("clear", "清除 wDeck 完成记录").danger());
                 }
                 p.push(Field::new("settings", "下载设置"));
                 p
             }
             Screen::Close => Page::new("downloads.close", "关闭下载管理？")
                 .style(Style::Menu)
-                .note(format!("{} 项下载将暂停", d.count()))
+                .note(
+                    if self
+                        .browser_downloads
+                        .tasks()
+                        .iter()
+                        .any(|t| !firefox::finished(t))
+                    {
+                        format!("{} 项 wDeck 下载将暂停。Firefox 下载不受影响。", d.count())
+                    } else {
+                        format!("{} 项 wDeck 下载将暂停", d.count())
+                    },
+                )
                 .fields([
                     Field::new("keep", "留在后台").primary(),
                     Field::new("close", "暂停并关闭"),
                 ]),
-            Screen::Clear => confirm("清除完成记录？", "已下载的文件会保留。", "清除记录"),
+            Screen::Clear => confirm("清除 wDeck 完成记录？", "已下载的文件会保留。", "清除记录"),
             Screen::Duplicate(_) => Page::new("downloads.duplicate", "相同下载已存在")
                 .style(Style::Menu)
                 .fields([
@@ -245,10 +305,12 @@ impl Core {
             Screen::Settings => {
                 let c = &d.config;
                 Page::new("downloads.settings", "下载设置").fields([
-                    Field::new("directory", "默认目录").value(c.directory.as_ref().map_or_else(
-                        || "下载目录下的 wDeck".to_owned(),
-                        |x| x.path().display().to_string(),
-                    )),
+                    Field::new("directory", "默认目录")
+                        .section("wDeck 下载")
+                        .value(c.directory.as_ref().map_or_else(
+                            || "下载目录下的 wDeck".to_owned(),
+                            |x| x.path().display().to_string(),
+                        )),
                     Field::new("count", "同时下载数")
                         .choice(["1", "2", "3", "4"], c.simultaneous - 1),
                     Field::new("rate", "速度上限")
@@ -258,14 +320,28 @@ impl Core {
                         } else {
                             format!("{} MiB/s", c.limit_mib)
                         }),
+                    self.browser_settings_link().section("浏览器"),
                 ])
             }
+            Screen::Browser
+            | Screen::DisableBrowser
+            | Screen::Rules
+            | Screen::ReviewRule
+            | Screen::Rule(_) => self.browser_settings_page(role, s),
+            Screen::Firefox(id, generation, revision, page) => {
+                self.firefox_page(id, generation, revision, page)
+            }
+            Screen::Intent(id) | Screen::Discard(id) => self.browser_intent_page(id, s),
             Screen::Add => {
                 let a = &self.download_ui.draft;
                 let link = Link::parse(&a.url).ok();
                 let hint = link.as_ref().map_or("自动命名", |l| l.name.as_str());
                 Page::new("downloads.add", "添加下载").fields([
-                    url_field(&a.url),
+                    if a.handoff.is_some() {
+                        url_field(&a.url).readonly()
+                    } else {
+                        url_field(&a.url)
+                    },
                     Field::new("name", "文件名")
                         .value(&a.name)
                         .note(hint)

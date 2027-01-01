@@ -44,6 +44,7 @@ impl Fixture {
                 self.server.local_addr().unwrap()
             ),
             replay,
+            direct: false,
             proxy: Some("http://127.0.0.1:1".into()),
             no_proxy: "127.0.0.1".into(),
             max_bytes: TOTAL,

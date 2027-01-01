@@ -153,7 +153,8 @@ fn redirect_policy_and_request_limits() {
     );
     assert_eq!(server.reads(), 6);
     let mut req = server.replay();
-    req.workers = 5;
+    assert_eq!(req.workers, 8);
+    req.workers = MAX_WORKERS + 1;
     assert_eq!(run(&req, &tempfile().unwrap()), Err(Error::InvalidRequest));
 }
 

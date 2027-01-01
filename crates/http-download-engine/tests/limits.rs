@@ -12,6 +12,20 @@ use tempfile::tempfile;
 
 #[test]
 fn shared_rate_dynamic_connection_limits_and_cancellable_waits() {
+    let limits = Limits::default();
+    assert_eq!((limits.connections, limits.per_origin), (12, 8));
+    for invalid in [
+        Limits {
+            connections: 13,
+            ..limits
+        },
+        Limits {
+            per_origin: 9,
+            ..limits
+        },
+    ] {
+        assert_eq!(configure(invalid), Err(Error::InvalidRequest));
+    }
     check_single_slot_peak();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let request = Request::new(format!("http://{}/", server.local_addr().unwrap()));

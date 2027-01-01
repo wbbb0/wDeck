@@ -20,6 +20,9 @@ use std::{
 };
 use url::Url;
 
+/// Upper bound per file. A non-replayable request always uses one stream.
+pub const MAX_WORKERS: usize = 8;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Replay {
     #[default]
@@ -49,7 +52,7 @@ impl Request {
         Self {
             url: url.into(),
             replay: Replay::Once,
-            workers: 4,
+            workers: MAX_WORKERS,
             max_bytes: 1 << 40,
             proxy: None,
             connect_timeout: Duration::from_secs(15),
@@ -72,7 +75,7 @@ impl Request {
     }
 
     fn validate(&self) -> Result<Url, Error> {
-        if !(1..=4).contains(&self.workers)
+        if !(1..=MAX_WORKERS).contains(&self.workers)
             || self.max_bytes > i64::MAX as u64
             || [self.idle_timeout, self.connect_timeout]
                 .iter()

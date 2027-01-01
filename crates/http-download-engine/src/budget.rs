@@ -17,16 +17,17 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            connections: 6,
-            per_origin: 4,
+            connections: 12,
+            per_origin: crate::MAX_WORKERS,
             bytes_per_second: None,
         }
     }
 }
 
 pub fn configure(limits: Limits) -> Result<(), Error> {
-    if !(1..=6).contains(&limits.connections)
-        || !(1..=4).contains(&limits.per_origin)
+    let maximum = Limits::default();
+    if !(1..=maximum.connections).contains(&limits.connections)
+        || !(1..=maximum.per_origin).contains(&limits.per_origin)
         || limits.bytes_per_second == Some(0)
     {
         return Err(Error::InvalidRequest);

@@ -27,6 +27,8 @@ pub(in crate::tests) fn gamepad(source: &mut VirtualDevice, output: &RawDevice, 
     thread::sleep(Duration::from_millis(250));
     phase("idle", |_| thread::sleep(Duration::from_secs(5)));
     for (label, count) in [("axis", 1), ("six-axes", 6)] {
+        let mut reader = RawDevice::open(node).unwrap();
+        let mut trace = Vec::with_capacity(1250 * count * 2);
         let mut values = [0; 6];
         phase(label, |start| {
             for n in 1..=1250 {
@@ -39,9 +41,12 @@ pub(in crate::tests) fn gamepad(source: &mut VirtualDevice, output: &RawDevice, 
                     (start + Duration::from_millis(n as u64 * 4))
                         .saturating_duration_since(Instant::now()),
                 );
+                drain(&mut reader, &mut trace);
             }
         });
         wait(&values[..count]);
+        drain(&mut reader, &mut trace);
+        verify_axes(label, &trace, count);
     }
     let neutral: [E; 6] = std::array::from_fn(|i| E::new(3, i as u16, 0));
     source.emit(&neutral).unwrap();
@@ -49,6 +54,44 @@ pub(in crate::tests) fn gamepad(source: &mut VirtualDevice, output: &RawDevice, 
     check_edges(source, node);
     wait(&[0; 6]);
     resources("before-source-replacement");
+}
+
+// Read only available reports. A final EVIOCGABS snapshot cannot prove
+// that the game received every sample from the 250 Hz producer.
+fn drain(reader: &mut RawDevice, trace: &mut Vec<E>) {
+    loop {
+        let mut fds = [crate::wake::readable(reader.as_raw_fd())];
+        crate::wake::wait(&mut fds, Some(Duration::ZERO)).unwrap();
+        if fds[0].revents == 0 {
+            return;
+        }
+        trace.extend(reader.fetch_events().unwrap());
+        assert!(trace.len() <= 1250 * 6 * 2, "unexpected Xbox output flood");
+    }
+}
+
+fn verify_axes(label: &str, trace: &[E], count: usize) {
+    let mut axes = 0;
+    let mut reports = 0;
+    for event in trace {
+        match (event.event_type().0, event.code(), event.value()) {
+            (0, 0, 0) => reports += 1,
+            (0, 3, _) => panic!("{label}: evdev reader lost events at sample {axes}"),
+            (3, code, value) => {
+                let n = (axes / count + 1) as i32;
+                let stick = 7000 + n % 300;
+                let trigger = 32 + n % 80;
+                let axis = axes % count;
+                let expected = [stick, -stick, trigger, -stick, stick, trigger][axis];
+                assert_eq!((code, value), (axis as u16, expected), "{label} sample {n}");
+                axes += 1;
+            }
+            _ => panic!("{label}: unexpected output {event:?}"),
+        }
+    }
+    assert_eq!(axes, 1250 * count);
+    assert_eq!(trace.last().unwrap().event_type().0, 0);
+    println!("phase={label} verified_axes={axes} reports={reports} lost_axes=0");
 }
 
 // A fresh evdev cursor excludes earlier high-rate axis reports. Read through

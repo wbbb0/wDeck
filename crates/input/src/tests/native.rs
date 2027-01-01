@@ -94,19 +94,84 @@ fn expect(w: &InputWorker, f: impl Fn(&InputEvent) -> bool) -> InputEvent {
 // Read the event stream, since a momentary release and re-press can be
 // invisible in the final EVIOCGKEY/EVIOCGABS snapshot.
 fn expect_change(monitor: &mut RawDevice, kind: u16, code: u16, value: i32) {
+    expect_reports(monitor, &[&[(kind, code, value)]]);
+}
+
+type Change = (u16, u16, i32);
+
+fn expect_reports(monitor: &mut RawDevice, reports: &[&[Change]]) {
+    use std::os::fd::AsRawFd;
+    let expected: Vec<_> = reports
+        .iter()
+        .flat_map(|r| r.iter().copied().chain([(0, 0, 0)]))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut events = vec![];
+    while events.len() < expected.len() {
+        let mut fds = [crate::wake::readable(monitor.as_raw_fd())];
+        crate::wake::wait(
+            &mut fds,
+            Some(deadline.saturating_duration_since(Instant::now())),
+        )
+        .unwrap();
+        if fds[0].revents == 0 {
+            break;
+        }
+        events.extend(
+            monitor
+                .fetch_events()
+                .unwrap()
+                .map(|event| (event.event_type().0, event.code(), event.value())),
+        );
+        if !expected.starts_with(&events) {
+            break;
+        }
+    }
+    assert_eq!(events, expected);
+}
+
+fn expect_quiet(monitor: &RawDevice) {
     use std::os::fd::AsRawFd;
     let mut fds = [crate::wake::readable(monitor.as_raw_fd())];
-    crate::wake::wait(&mut fds, Some(Duration::from_secs(2))).unwrap();
-    assert_ne!(
-        fds[0].revents, 0,
-        "missing Xbox change {kind}/{code}={value}"
+    crate::wake::wait(&mut fds, Some(Duration::ZERO)).unwrap();
+    assert_eq!(fds[0].revents, 0, "unexpected Xbox report");
+}
+
+fn check_reports(xb: &mut VirtualDevice, monitor: &mut RawDevice) {
+    let key = |value| E::new(1, 304, value);
+    let axis = |code, value| E::new(3, code, value);
+    // A press in one report and a release in the next cannot disappear
+    // even when a third report contains both edges before the next poll.
+    xb.emit(&[key(1)]).unwrap();
+    xb.emit(&[key(0)]).unwrap();
+    xb.emit(&[key(1), key(0)]).unwrap();
+    xb.emit(&[axis(0, 1)]).unwrap();
+    expect_reports(
+        monitor,
+        &[
+            &[(1, 304, 1)],
+            &[(1, 304, 0)],
+            &[(1, 304, 1)],
+            &[(1, 304, 0)],
+            &[(3, 0, 1)],
+        ],
     );
-    let events = monitor
-        .fetch_events()
-        .unwrap()
-        .map(|event| (event.event_type().0, event.code(), event.value()))
-        .collect::<Vec<_>>();
-    assert_eq!(events, [(kind, code, value), (0, 0, 0)]);
+    xb.emit(&[axis(0, -1), axis(0, 2), axis(2, 1), axis(5, 254)])
+        .unwrap();
+    xb.emit(&[axis(16, -1), axis(17, -1)]).unwrap();
+    xb.emit(&[axis(16, 1)]).unwrap();
+    xb.emit(&[axis(16, 0), axis(17, 0)]).unwrap();
+    xb.emit(&[axis(0, 0), axis(2, 0), axis(5, 0)]).unwrap();
+    expect_reports(
+        monitor,
+        &[
+            &[(3, 0, 2), (3, 2, 1), (3, 5, 254)],
+            &[(3, 16, -1), (3, 17, -1)],
+            &[(3, 16, 1)],
+            &[(3, 16, 0), (3, 17, 0)],
+            &[(3, 0, 0), (3, 2, 0), (3, 5, 0)],
+        ],
+    );
 }
 
 #[test]
@@ -127,7 +192,7 @@ fn kernel_xbox_seat_reissue() {
     xbox_handoffs(true, true);
 }
 
-fn xbox_handoffs(mapped: bool, seat: bool) {
+fn xbox_handoffs(custom: bool, seat: bool) {
     if std::env::var("WDECK_TEST_UINPUT").as_deref() != Ok("1") {
         return;
     }
@@ -348,12 +413,14 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             .unwrap()
             .check()
             .unwrap();
-        let mut preset = if mapped {
-            Preset::mapped_xbox()
-        } else {
-            Preset::native()
-        };
-        if mapped {
+        let mut preset = Preset::mapped_xbox();
+        if custom && !seat && g == 11 {
+            for (source, button) in [(Button::East, Button::West), (Button::West, Button::East)] {
+                preset
+                    .bindings
+                    .insert(source, Binding::GamepadButton { button });
+            }
+        } else if custom {
             preset.bindings.insert(
                 Button::West,
                 Binding::Chord {
@@ -400,17 +467,18 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
     };
     // Block the input worker inside its periodic focus check and overflow
     // the real evdev queue without changing the focused game.
-    let overflow = |xb: &mut VirtualDevice, button, stick, hat, during: &mut dyn FnMut()| {
-        x.grab_server().unwrap().check().unwrap();
-        thread::sleep(Duration::from_millis(100));
-        xb.emit(&[key(button), E::new(3, 16, hat)]).unwrap();
-        for n in 0..1024 {
-            xb.emit(&[E::new(3, 0, n + 1)]).unwrap();
-        }
-        xb.emit(&[E::new(3, 0, stick)]).unwrap();
-        during();
-        x.ungrab_server().unwrap().check().unwrap();
-    };
+    let overflow =
+        |xb: &mut VirtualDevice, button, stick, hat, during: &mut dyn FnMut(&mut VirtualDevice)| {
+            x.grab_server().unwrap().check().unwrap();
+            thread::sleep(Duration::from_millis(100));
+            xb.emit(&[key(button), E::new(3, 16, hat)]).unwrap();
+            for n in 0..1024 {
+                xb.emit(&[E::new(3, 0, n + 1)]).unwrap();
+            }
+            xb.emit(&[E::new(3, 0, stick)]).unwrap();
+            during(xb);
+            x.ungrab_server().unwrap().check().unwrap();
+        };
     let mut elapsed = vec![];
     // Resting Xbox axes need not be exactly zero across a focus handoff.
     xb.emit(&[E::new(3, 0, 639), E::new(3, 1, 95)]).unwrap();
@@ -420,7 +488,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         if g > 1 {
             active(false);
             let mut released = vec![key(0)];
-            if mapped {
+            if custom {
                 released.extend([keyboard(0), E::new(3, 2, 0)]);
             }
             xb.emit(&released).unwrap();
@@ -428,37 +496,58 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         active(true);
         // A residual axis must not be replayed into the newly focused game.
         assert_eq!(read[i].get_abs_state().unwrap()[0].value, 0);
-        if !mapped && g == 1 {
-            xb.emit(&[key(1)]).unwrap();
-            let until = Instant::now() + Duration::from_secs(1);
-            while !held(i) {
-                assert!(Instant::now() < until);
-                thread::sleep(Duration::from_millis(1));
-            }
-            for (button, stick, hat) in [(1, 23111, -1), (0, 0, 0)] {
-                overflow(&mut xb, button, stick, hat, &mut || {});
-                let until = Instant::now() + Duration::from_secs(2);
-                loop {
-                    for event in w.events.try_iter() {
-                        assert!(
-                            !matches!(
-                                event,
-                                InputEvent::DeviceRemoved { .. }
-                                    | InputEvent::DeviceAdded(_)
-                                    | InputEvent::OutputLost { .. }
-                                    | InputEvent::GamepadState { .. }
-                            ),
-                            "native Xbox overrun interrupted the route: {event:?}"
-                        );
-                    }
-                    let axes = read[i].get_abs_state().unwrap();
-                    if axes[0].value == stick && axes[16].value == hat && held(i) == (button != 0) {
-                        break;
-                    }
-                    assert!(Instant::now() < until, "Xbox state was not reconciled");
-                    thread::sleep(Duration::from_millis(1));
-                }
-                assert!(!held(1 - i));
+        if g == 1 {
+            check_reports(&mut xb, &mut RawDevice::open(p[i].node()).unwrap());
+        }
+        if !custom && g == 1 {
+            let mut monitor = RawDevice::open(p[i].node()).unwrap();
+            // Center residual Y so an unrelated change cannot mask a pulse.
+            xb.emit(&[E::new(3, 1, 3300)]).unwrap();
+            xb.emit(&[E::new(3, 1, 0)]).unwrap();
+            expect_reports(&mut monitor, &[&[(3, 1, 3300)], &[(3, 1, 0)]]);
+            xb.emit(&[
+                key(1),
+                E::new(3, 0, 23111),
+                E::new(3, 5, 171),
+                E::new(3, 16, -1),
+            ])
+            .unwrap();
+            expect_reports(
+                &mut monitor,
+                &[&[(1, 304, 1), (3, 0, 23111), (3, 5, 171), (3, 16, -1)]],
+            );
+            // Keep acceleration, steering and A held through the overrun.
+            // The new vertical HAT value fences the recovered snapshot.
+            overflow(&mut xb, 1, 23111, -1, &mut |pad| {
+                pad.emit(&[E::new(3, 17, 1)]).unwrap();
+            });
+            expect_change(&mut monitor, 3, 17, 1);
+            assert_eq!(read[i].get_abs_state().unwrap()[5].value, 171);
+            overflow(&mut xb, 1, 23500, 1, &mut |pad| {
+                pad.emit(&[E::new(3, 5, 172)]).unwrap();
+            });
+            expect_reports(&mut monitor, &[&[(3, 0, 23500), (3, 5, 172), (3, 16, 1)]]);
+            overflow(&mut xb, 0, 0, 0, &mut |pad| {
+                pad.emit(&[E::new(3, 5, 0), E::new(3, 17, 0)]).unwrap();
+            });
+            expect_reports(
+                &mut monitor,
+                &[&[(1, 304, 0), (3, 0, 0), (3, 5, 0), (3, 16, 0), (3, 17, 0)]],
+            );
+            assert!(!held(i) && !held(1 - i));
+            for event in w.events.try_iter() {
+                assert!(
+                    !matches!(
+                        event,
+                        InputEvent::DeviceRemoved { .. }
+                            | InputEvent::DeviceAdded(_)
+                            | InputEvent::OutputLost { .. }
+                            | InputEvent::GamepadState { .. }
+                            | InputEvent::MappedSystem { .. }
+                            | InputEvent::System { .. }
+                    ),
+                    "Xbox overrun interrupted the route: {event:?}"
+                );
             }
         }
         if g <= 2 {
@@ -474,17 +563,15 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             };
             let mut function = |down: bool| {
                 kb.emit(&[E::new(1, 185, i32::from(down))]).unwrap();
-                if mapped {
-                    let expected = if down {
-                        PadState::MappedFunctionLayer
-                    } else {
-                        PadState::Forwarding
-                    };
-                    expect(
-                        &w,
-                        |e| matches!(e, InputEvent::GamepadState { state, .. } if *state == expected),
-                    );
-                }
+                let expected = if down {
+                    PadState::MappedFunctionLayer
+                } else {
+                    PadState::Forwarding
+                };
+                expect(
+                    &w,
+                    |e| matches!(e, InputEvent::GamepadState { state, .. } if *state == expected),
+                );
             };
             change(&mut xb, key(1));
             change(&mut xb, E::new(3, 0, 18200));
@@ -504,7 +591,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             change(&mut xb, E::new(3, 0, 0));
             // In this custom layout only new Fn+A presses are disabled.
             function(true);
-            if mapped {
+            if custom {
                 // Keep all 48 presses, but fence each group with a real axis
                 // report. A full 144-event burst can overflow evdev before
                 // the consumer runs, testing SYN_DROPPED instead of Fn+A.
@@ -535,10 +622,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             expect(&w, |e| {
                 matches!(
                     e,
-                    InputEvent::System {
-                        action: SystemAction::ToggleKeyboard,
-                        ..
-                    } | InputEvent::MappedSystem {
+                    InputEvent::MappedSystem {
                         action: SystemAction::ToggleKeyboard,
                         ..
                     }
@@ -560,14 +644,13 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         if g == 1 && !seat {
             // Fn held before loss, a complete tap during loss, and both
             // queues overflowing all require real release without replay.
-            use std::os::fd::AsRawFd;
-            let taps: &[usize] = if mapped { &[1] } else { &[0, 1, 128] };
+            let taps: &[usize] = if custom { &[1] } else { &[0, 1, 128] };
             for &taps in taps {
                 if taps == 0 {
                     kb.emit(&[E::new(1, 185, 1)]).unwrap();
                 }
                 let monitor = RawDevice::open(p[i].node()).unwrap();
-                overflow(&mut xb, 1, 23111, -1, &mut || {
+                overflow(&mut xb, 1, 23111, -1, &mut |_| {
                     for _ in 0..taps {
                         kb.emit(&[E::new(1, 185, 1), E::new(1, 185, 0)]).unwrap();
                     }
@@ -599,12 +682,10 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
                 xb.emit(&[key(0), E::new(3, 0, 0), E::new(3, 16, 0)])
                     .unwrap();
                 active(true);
-                let mut fds = [crate::wake::readable(monitor.as_raw_fd())];
-                crate::wake::wait(&mut fds, Some(Duration::ZERO)).unwrap();
-                assert_eq!(fds[0].revents, 0, "Fn overrun leaked a gamepad report");
+                expect_quiet(&monitor);
             }
         }
-        if mapped && g == 1 {
+        if custom && g == 1 {
             use x11rb::protocol::xproto::KeyButMask;
             x.warp_pointer(0u32, windows[i], 0, 0, 0, 0, 40, 40)
                 .unwrap()
@@ -640,7 +721,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             thread::sleep(Duration::from_millis(4));
         }
         let mut pressed = vec![E::new(3, 0, 639), key(1)];
-        if mapped {
+        if custom {
             pressed.extend([keyboard(1), E::new(3, 2, 193)]);
         }
         xb.emit(&pressed).unwrap();
@@ -650,12 +731,12 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(!held(1 - i));
-        if mapped {
+        if custom {
             assert!(keys_down(), "mapped chord did not arrive");
             assert_eq!(read[i].get_abs_state().unwrap()[2].value, 193);
         }
     }
-    if mapped {
+    if custom {
         send(Cmd::RouteGamepad {
             generation: 10,
             request: 20,
@@ -871,7 +952,16 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(!held(0));
-    if mapped {
+    if custom {
+        let mut monitor = RawDevice::open(p[1].node()).unwrap();
+        // The replacement source now uses a one-to-one East/West swap.
+        // A new held button in the snapshot must release on the same target.
+        overflow(&mut replacement, 1, 21000, 0, &mut |pad| {
+            pad.emit(&[keyboard(1)]).unwrap();
+        });
+        expect_reports(&mut monitor, &[&[(1, 305, 1), (3, 0, 21000)]]);
+        replacement.emit(&[keyboard(0), E::new(3, 0, 0)]).unwrap();
+        expect_reports(&mut monitor, &[&[(1, 305, 0), (3, 0, 0)]]);
         replacement.emit(&[key(0), E::new(3, 2, 200)]).unwrap();
         focus(12, 0);
         active(false);
@@ -889,6 +979,27 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         };
         replacement.emit(&[E::new(3, 2, 0)]).unwrap();
         active(true);
+        // LT is on the overflowing node. Its final low level cannot prove
+        // that the new A press belonged to the base layer.
+        let monitor = RawDevice::open(p[0].node()).unwrap();
+        overflow(&mut replacement, 1, 23111, -1, &mut |pad| {
+            pad.emit(&[E::new(3, 2, 200), E::new(3, 2, 0)]).unwrap();
+        });
+        expect(&w, |event| {
+            matches!(
+                event,
+                InputEvent::GamepadState {
+                    generation: 12,
+                    state: PadState::WaitingRelease,
+                    ..
+                }
+            )
+        });
+        replacement
+            .emit(&[key(0), E::new(3, 0, 0), E::new(3, 16, 0)])
+            .unwrap();
+        active(true);
+        expect_quiet(&monitor);
         // The release eventually re-arms LT independently of how the held
         // sample was ingested, and the report's last LT edge sets the Fn layer.
         replacement.emit(&[key(1), E::new(3, 2, 200)]).unwrap();
@@ -965,7 +1076,18 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         };
         external_control(true);
         assert!(ctrl_down());
-        replacement.emit(&[keyboard(1), key(1), mouse(1)]).unwrap();
+        // The first two edges are a complete Xbox tap. Even its press must
+        // wait until the later system action has been arbitrated.
+        let monitor = RawDevice::open(p[0].node()).unwrap();
+        replacement
+            .emit(&[
+                E::new(1, 308, 1),
+                E::new(1, 308, 0),
+                keyboard(1),
+                key(1),
+                mouse(1),
+            ])
+            .unwrap();
         expect(&w, keyboard_request);
         assert!(
             ctrl_down(),
@@ -983,13 +1105,46 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         }
         external_control(false);
         assert!(!ctrl_down());
+        expect_quiet(&monitor);
+    } else {
+        let mut previous = RawDevice::open(p[1].node()).unwrap();
+        let next = RawDevice::open(p[0].node()).unwrap();
+        // Losing the window during SYN_DROPPED revokes the route. The
+        // snapshot cannot resume the old game or authorize its successor.
+        overflow(&mut replacement, 1, 22000, -1, &mut |_| {
+            x.change_property32(
+                PropMode::REPLACE,
+                root,
+                atom,
+                AtomEnum::CARDINAL,
+                &[windows[0]],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            x.set_input_focus(InputFocus::PARENT, windows[0], CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+        });
+        expect(&w, |event| {
+            matches!(
+                event,
+                InputEvent::OutputLost {
+                    generation: 11,
+                    reason: OutputLoss::FocusChanged,
+                }
+            )
+        });
+        expect_change(&mut previous, 1, 304, 0);
+        expect_quiet(&next);
     }
     send(Cmd::Shutdown);
     w.thread.join().unwrap();
     assert!(!held(1));
     elapsed.sort();
     println!(
-        "10 handoffs, Fn, 500 axis events us mapped={mapped} p50={} p95={} p99={} max={}",
+        "10 handoffs, Fn, 500 axis events us custom={custom} p50={} p95={} p99={} max={}",
         elapsed[249], elapsed[474], elapsed[494], elapsed[499]
     );
 }

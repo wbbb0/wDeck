@@ -50,6 +50,7 @@ pub(super) struct ProxyWarning {
 enum Source {
     Controller,
     Proxy,
+    Components,
     Test,
 }
 
@@ -57,6 +58,7 @@ enum Source {
 pub(super) enum Action {
     Switcher,
     Proxy(u64, ProxyAction),
+    Components,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -401,6 +403,28 @@ impl Core {
 
     pub(super) fn set_proxy_warning(&mut self, warning: Option<ProxyWarning>) -> Result<()> {
         if self.monitor.warnings.set_proxy(warning) {
+            self.warning_changed()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh_shortcut_warning(&mut self) -> Result<()> {
+        use updater::shortcut::State;
+        // A missing optional shortcut or a manually maintained one is not a fault.
+        let missing = self.updater.shortcut == State::Incomplete;
+        let entry = missing.then(|| Entry {
+            generation: 0,
+            title: "桌面入口不完整".into(),
+            summary: "Plasma 桌面入口缺少文件".into(),
+            body: "可在组件详情中补齐缺少的文件，已有快捷方式和开机设置会保留。".into(),
+            operations: vec![Operation {
+                key: "warnings.components".into(),
+                label: "查看组件".into(),
+                action: Action::Components,
+                enabled: true,
+            }],
+        });
+        if self.monitor.warnings.set(Source::Components, entry) {
             self.warning_changed()?;
         }
         Ok(())

@@ -988,10 +988,15 @@ class Frontend(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("WD_UPDATE_BRIDGE"), "offline X11 suite only")
     def test_frontend_actor(self):
+        projections = self.home / "center.json"
         env = dict(os.environ, WD_FRONTEND_HOME=str(self.home), WD_FRONTEND_DATA=str(self.data),
+                   WD_CENTER_FIXTURE=str(projections),
                    XDG_CONFIG_HOME=str(self.home / ".config"))
         sp.run(["cargo", "test", "--locked", "-p", "wdeck-session", "frontend_actor_bridge", "--",
-                "--ignored", "--nocapture"], env=env, check=True, timeout=240)
+                "--ignored", "--nocapture", "--test-threads=1"], env=env, check=True, timeout=240)
+        sp.run(["python3", "-I", "-B", Path(__file__).with_name("test_center_ui.py"),
+                Path(env["WD_STORAGE_BIN"]) / "wdeck-home", projections],
+               env=env, check=True, timeout=90)
         self.assertEqual(self.current.resolve(), self.old)
         self.assertEqual(sha(self.database), self.initial)
 

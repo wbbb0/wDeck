@@ -1,8 +1,10 @@
 //! Update center. Rows carry view-scoped requests, never executable paths.
 use super::*;
+use crate::updater::frontend::{Action as FrontendAction, SourceKind};
 use crate::updater::{Destination, Progress, Proposal, Reboot, Request, Schedule, Screen};
 use wdeck_device::armada::Action;
 use wdeck_launcher::steam_update::Phase;
+mod components;
 
 const UPDATE_BUSY: &str = "请退出游戏和 Steam，并等待其他任务完成";
 const REBOOT_UNVERIFIED: &str = "待重启的系统版本尚未核实";
@@ -21,6 +23,27 @@ fn amount(bytes: u64) -> String {
     } else {
         format!("{} MiB", bytes.div_ceil(1 << 20))
     }
+}
+fn bytes(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1048576 => format!("{:.1} KiB", n as f64 / 1024.),
+        _ => format!("{:.1} MiB", n as f64 / 1048576.),
+    }
+}
+
+fn version(key: &str, label: &str, tag: &str) -> Field {
+    let field = row(key, label, tag);
+    if let Some((serial, commit)) = tag.strip_prefix("wd-").and_then(|s| s.split_once('-')) {
+        if !serial.is_empty()
+            && serial.bytes().all(|c| c.is_ascii_digit())
+            && commit.len() == 12
+            && commit.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return field.note(format!("提交 {commit}"));
+        }
+    }
+    field
 }
 fn progress(key: &str, p: &Progress) -> Field {
     let (done, total) = p.units.unwrap_or_default();
@@ -110,6 +133,9 @@ fn prompt(p: &Proposal) -> Page {
 }
 impl Core {
     pub(super) fn probe_update_screen(&mut self, screen: &Screen) {
+        if *screen == Screen::Components {
+            self.inspect_components();
+        }
         if matches!(screen, Screen::Hub | Screen::Frontend) {
             self.updater.frontend.request(Request::Local);
         }
@@ -156,6 +182,7 @@ impl Core {
                     | Screen::Reboot(_)
                     | Screen::SwitchCore
                     | Screen::PrepareFrontend(_)
+                    | Screen::Shortcut(_)
                     | Screen::BananaInstall(_)
                     | Screen::BananaPrepare(_)
             ))
@@ -168,6 +195,7 @@ impl Core {
             Destination::Armada | Destination::Work(_) => Screen::Armada,
             Destination::Steam => Screen::Steam,
             Destination::Frontend => Screen::Frontend,
+            Destination::Components => Screen::Components,
             Destination::Banana => {
                 if matches!(current, Some(View::Updates(Screen::Banana(..)))) {
                     return self.render_page(UPDATES);
@@ -178,7 +206,10 @@ impl Core {
                 Screen::Banana(Some(install), uuid::Uuid::new_v4())
             }
         };
-        if screen == Screen::Frontend && self.frontend_pending().is_some() {
+        if screen == Screen::Frontend
+            && self.frontend_pending().is_some()
+            && !self.frontend_relogin_required()
+        {
             self.schedule_switch_link();
         }
         if current == Some(View::Updates(screen.clone())) {
@@ -273,19 +304,23 @@ impl Core {
             || u.frontend.checking()
             || u.banana.checking();
         let mut page = Page::new("updates", "更新");
-        page.push(
-            Field::new(
-                "online",
-                if checking {
-                    "正在检查更新…"
-                } else {
-                    "检查更新"
-                },
-            )
-            .action()
-            .primary()
-            .off(checking),
-        );
+        // Initial selection comes from row order. A background check that
+        // inserts the action must not issue a new cursor request.
+        let promote = self.frontend_offer();
+        if promote {
+            self.frontend_actions(&mut page);
+        }
+        let check = Field::new(
+            "online",
+            if checking {
+                "正在检查更新…"
+            } else {
+                "检查更新"
+            },
+        )
+        .action()
+        .off(checking);
+        page.push(if promote { check } else { check.primary() });
         if u.armada_supported() {
             page.push(
                 Field::new("armada", "Armada 系统")
@@ -306,6 +341,8 @@ impl Core {
             "处理中"
         } else if self.frontend_pending().is_some() {
             "待生效"
+        } else if f.status.as_ref().is_some_and(|s| s.prepared.is_some()) {
+            "待处理"
         } else if f.offer(false).is_some() {
             "有更新"
         } else if f.running().is_none() {
@@ -315,12 +352,10 @@ impl Core {
         } else {
             &f.message
         };
-        page.push(
-            Field::new("version.wdeck", "wDeck")
-                .value(frontend_status)
-                .note(f.running().unwrap_or(env!("CARGO_PKG_VERSION"))),
-        );
-        self.frontend_actions(&mut page);
+        page.push(Field::new("version.wdeck", "wDeck").value(frontend_status));
+        if !promote {
+            self.frontend_actions(&mut page);
+        }
         let b = &u.banana;
         let banana_status = if b.busy() {
             "处理中"
@@ -502,50 +537,79 @@ impl Core {
         (running != selected).then_some(selected)
     }
 
+    pub(crate) fn frontend_relogin_required(&self) -> bool {
+        self.updater
+            .frontend
+            .status
+            .as_ref()
+            .is_some_and(|s| s.relogin_required == Some(true))
+    }
+
+    fn frontend_offer(&self) -> bool {
+        let f = &self.updater.frontend;
+        !f.busy() && f.offer(false).is_some()
+    }
+
     fn frontend_actions(&self, page: &mut Page) {
         let f = &self.updater.frontend;
         if f.busy() {
-            page.push(progress("frontend.progress", &f.progress));
-        } else if let Some(version) = self.frontend_pending() {
-            page.push(row("frontend.selected", "下次启动 wDeck 生效", version));
-            page.push(
-                Field::new("frontend.switch", "现在切换")
-                    .action()
-                    .primary()
-                    .unavailable_if(!self.switching.supported(), "下次进入 wDeck 生效"),
-            );
-        } else if let Some(offer) = f.offer(false) {
-            let timing = if self.switching.supported() {
-                "下次启动生效。安装后可立即切换"
-            } else {
-                "下次进入 wDeck 生效"
-            };
-            let note = offer.bytes.map_or_else(
-                || timing.into(),
-                |bytes| format!("下载 {} · {timing}", amount(bytes)),
-            );
-            if let Some(notes) = f.status.as_ref().and_then(|s| s.notes.as_deref()) {
-                page.push(Field::new("frontend.notes", "更新说明").note(notes));
+            let mut field = progress("frontend.progress", &f.progress);
+            if let Some((done, total)) = f.progress.units {
+                field.detail = format!("{} / {}", bytes(done), bytes(total));
             }
-            page.push(
-                Field::new("frontend.install", "更新 wDeck")
-                    .action()
-                    .primary()
-                    .value(&offer.target)
-                    .note(note),
-            );
+            page.push(field);
+        } else if self.frontend_pending().is_some() {
+            page.push(row("frontend.selected", "下次进入 wDeck 生效", ""));
+            if !self.frontend_relogin_required() {
+                page.push(
+                    Field::new("frontend.switch", "现在切换")
+                        .action()
+                        .primary()
+                        .unavailable_if(!self.switching.supported(), "当前会话不支持即时切换"),
+                );
+            }
+        } else if let Some(offer) = f.offer(false) {
+            // A different target can have identical rows on the main page.
+            page.revision = f.generation;
+            let status = f.status.as_ref().unwrap();
+            let action = match offer.action {
+                FrontendAction::Continue => {
+                    let mut field = Field::new("frontend.continue", "继续更新 wDeck")
+                        .note(status.preparation_note().unwrap_or_default());
+                    if let Some(n) = offer.bytes {
+                        field.value = format!("已下载 {}", bytes(n));
+                    }
+                    field
+                }
+                FrontendAction::Install => {
+                    let mut field =
+                        Field::new("frontend.install", "更新 wDeck").note("下次进入 wDeck 生效");
+                    if let Some(n) = offer.bytes {
+                        field.value = format!("下载 {}", bytes(n));
+                    }
+                    field
+                }
+                _ => return,
+            };
+            page.push(action.action().primary());
+            if let Some(notes) = &status.notes {
+                page.push(
+                    Field::new("frontend.notes", "更新说明")
+                        .note(notes.lines().next().unwrap_or_default()),
+                );
+            }
         }
     }
 
     fn frontend_page(&self) -> Page {
         let f = &self.updater.frontend;
         let mut page = Page::new("updates.frontend", "wDeck 更新");
-        page.push(row(
-            "frontend.current",
-            "当前版本",
-            f.running().unwrap_or(env!("CARGO_PKG_VERSION")),
-        ));
         if f.running().is_none() {
+            page.push(row(
+                "frontend.current",
+                "当前版本",
+                env!("CARGO_PKG_VERSION"),
+            ));
             return page.note("开发和诊断会话不切换安装版本");
         }
         self.frontend_actions(&mut page);
@@ -555,10 +619,21 @@ impl Core {
                 page.push(Field::new("frontend.cancel", "取消任务").action());
             }
         } else {
+            let status = f.status.as_ref();
             if self.frontend_pending().is_none() {
-                page.note = f.message.clone();
-                page.push(check_button(false));
+                if !self.frontend_offer()
+                    || status.and_then(|s| s.preparation_note()) != Some(f.message.as_str())
+                {
+                    page.note = f.message.clone();
+                }
+                if page.note.is_empty() && status.is_some_and(|s| s.needs_system()) {
+                    page.note = "当前没有受信安装入口，可稍后继续更新。".into();
+                }
+                if status.is_none_or(|s| s.prepared.is_none()) {
+                    page.push(check_button(false));
+                }
             }
+            page.push(Field::new("frontend.components", "组件详情"));
             page.push(Field::new("frontend.advanced", "版本与恢复"));
         }
         page
@@ -567,21 +642,64 @@ impl Core {
     fn frontend_advanced(&self) -> Page {
         let f = &self.updater.frontend;
         let mut page = Page::new("updates.frontend.advanced", "wDeck 版本与恢复");
+        if let Some(running) = f.running() {
+            page.push(version("frontend.current", "当前版本", running));
+        }
         if let Some(status) = &f.status {
-            page.push(row("frontend.channel", "发布频道", &status.channel));
+            if self.frontend_pending().is_some() {
+                page.push(version("frontend.next", "下次进入", &status.selected));
+            }
+            if let Some(n) = status.selected_serial {
+                page.push(row(
+                    "frontend.selected.serial",
+                    if self.frontend_pending().is_some() {
+                        "下次启动版本序号"
+                    } else {
+                        "当前版本序号"
+                    },
+                    n.to_string(),
+                ));
+            }
+            if let Some(tag) = status.candidate.as_deref().or(status.prepared.as_deref()) {
+                page.push(version(
+                    "frontend.target",
+                    if status.prepared.is_some() {
+                        "已下载版本"
+                    } else {
+                        "新版本"
+                    },
+                    tag,
+                ));
+                if let Some(n) = status
+                    .candidate_serial
+                    .filter(|_| status.candidate.is_some())
+                {
+                    page.push(row("frontend.target.serial", "目标版本序号", n.to_string()));
+                }
+            }
+            if let Some(source) = status.source_kind {
+                page.push(row(
+                    "frontend.source",
+                    "发布来源",
+                    match source {
+                        SourceKind::Github => "GitHub Releases",
+                        SourceKind::Local => "本地发行目录",
+                        SourceKind::Https => "HTTPS 发布源",
+                    },
+                ));
+            }
+            page.push(row(
+                "frontend.channel",
+                "发布频道",
+                channel(&status.channel),
+            ));
             if let Some(offer) = f.offer(true).filter(|_| !f.busy()) {
-                page.push(
-                    Field::new(
-                        "frontend.rollback",
-                        if offer.withdraw {
-                            "撤回切换"
-                        } else {
-                            "回退到上一版"
-                        },
-                    )
-                    .action()
-                    .value(&offer.target),
-                );
+                let (key, label) = match offer.action {
+                    FrontendAction::Discard => ("frontend.discard", "放弃已下载的更新"),
+                    FrontendAction::Rollback if offer.withdraw => ("frontend.rollback", "撤回切换"),
+                    _ => ("frontend.rollback", "回退到上一版"),
+                };
+                page.push(Field::new(key, label).action().value(offer.target));
             }
         }
         page.push(row(
@@ -727,10 +845,11 @@ impl Core {
             Screen::ArmadaAdvanced => self.armada_advanced(),
             Screen::Steam => self.steam_page(),
             Screen::Frontend => self.frontend_page(),
+            Screen::Components => self.component_page(),
+            Screen::Shortcut(state) => self.shortcut_confirm(*state),
             Screen::FrontendNotes => {
                 let mut page = Page::new("updates.frontend.notes", "wDeck 更新说明").style(Style::Reader);
                 let status = u.frontend.status.as_ref();
-                page.note = status.and_then(|s| s.candidate.clone()).unwrap_or_default();
                 page.body = status.and_then(|s| s.notes.clone()).unwrap_or_else(|| "当前版本说明已变化，请返回重新检查".into());
                 page
             }
@@ -755,7 +874,9 @@ impl Core {
             ),
             Screen::PrepareFrontend(proposal) => {
                 let current = u.frontend.running().unwrap_or_default();
-                if proposal.withdraw {
+                if proposal.action == FrontendAction::Discard {
+                    confirm("放弃已下载的更新？", format!("将移除 {} 的暂存材料。下次更新需重新下载，正在使用的版本保持不变。",proposal.target), "放弃更新", true)
+                } else if proposal.withdraw {
                     confirm(
                         "撤回版本切换？",
                         format!("下次仍启动 {current}，两个版本的文件都会保留。"),
@@ -802,16 +923,29 @@ impl Core {
         }
     }
     fn submit_frontend(&mut self, proposal: &crate::updater::frontend::Proposal) -> bool {
+        let recovery = matches!(
+            proposal.action,
+            FrontendAction::Rollback | FrontendAction::Discard
+        );
+        if self.updater.frontend.offer(recovery).as_ref() != Some(proposal) {
+            self.inform("更新内容已变化，请返回后重新确认");
+            return false;
+        }
         let Some(seat) = self.monitor.seat.power_seat().filter(|_| {
             self.frontend_available()
-                && (proposal.action != updater::frontend::Action::Rollback
-                    || self.tasks.groups.is_empty())
+                && (!recovery || self.tasks.groups.is_empty())
+                && !self.updater.frontend.busy()
         }) else {
-            self.inform(if proposal.action == updater::frontend::Action::Install {
-                "请等待启动、存档检查或系统任务完成"
-            } else {
-                UPDATE_BUSY
-            });
+            self.inform(
+                if matches!(
+                    proposal.action,
+                    FrontendAction::Install | FrontendAction::Continue
+                ) {
+                    "请等待启动、存档检查或系统任务完成"
+                } else {
+                    UPDATE_BUSY
+                },
+            );
             return false;
         };
         self.updater.frontend.submit(proposal, seat);
@@ -847,7 +981,11 @@ impl Core {
         match (screen, key) {
             (Screen::SwitchCore, "cancel") => return self.dismiss_core_switch(),
             (Screen::SwitchCore, "yes") => return self.confirm_core_switch(),
-            (Screen::Hub | Screen::Frontend, "frontend.switch") => return self.open_core_switch(),
+            (Screen::Hub | Screen::Frontend, "frontend.switch")
+                if !self.frontend_relogin_required() =>
+            {
+                return self.open_core_switch()
+            }
             (Screen::Hub | Screen::Frontend, "frontend.notes") => {
                 return self.push(r, View::Updates(Screen::FrontendNotes));
             }
@@ -905,19 +1043,33 @@ impl Core {
                 return self.pop(r);
             }
             (Screen::Hub, "version.wdeck") => return self.push(r, View::Updates(Screen::Frontend)),
+            (Screen::Frontend, "frontend.components") => {
+                return self.push(r, View::Updates(Screen::Components))
+            }
+            (Screen::Components, _) => return self.component_field(key),
+            (Screen::Shortcut(expected), "yes") => {
+                self.shortcut_task(Some(*expected));
+                return self.pop(r);
+            }
             (Screen::Frontend, "frontend.cancel") => self.updater.frontend.cancel(),
             (Screen::Frontend, "frontend.advanced") => {
                 return self.push(r, View::Updates(Screen::FrontendAdvanced))
             }
-            (Screen::Hub | Screen::Frontend, "frontend.install") => {
+            (Screen::Hub | Screen::Frontend, "frontend.install" | "frontend.continue") => {
                 if let Some(proposal) = self.updater.frontend.offer(false) {
-                    self.submit_frontend(&proposal);
+                    if (proposal.action == FrontendAction::Continue) == (key == "frontend.continue")
+                    {
+                        self.submit_frontend(&proposal);
+                    }
                 }
             }
-            (Screen::FrontendAdvanced, "frontend.rollback") => {
+            (Screen::FrontendAdvanced, "frontend.rollback" | "frontend.discard") => {
                 let Some(proposal) = self.updater.frontend.offer(true) else {
                     return Ok(());
                 };
+                if (proposal.action == FrontendAction::Discard) != (key == "frontend.discard") {
+                    return Ok(());
+                }
                 return self.push(r, View::Updates(Screen::PrepareFrontend(proposal)));
             }
             (Screen::PrepareFrontend(proposal), "yes") => {

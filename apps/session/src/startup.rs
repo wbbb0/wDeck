@@ -46,6 +46,15 @@ pub(super) fn apply(path: &Path, target: Option<bool>, active: bool) -> Readback
 }
 
 impl Startup {
+    pub(super) fn summary(&self) -> &'static str {
+        match (self.pending, self.enabled) {
+            (Some(Request::Read), _) => "正在读取",
+            (Some(Request::Set(_)), _) => "正在保存",
+            (None, Some(true)) => "进入 wDeck",
+            (None, Some(false)) => "进入 Steam",
+            (None, None) => "未能核实",
+        }
+    }
     pub(super) fn writing(&self) -> bool {
         matches!(self.pending, Some(Request::Set(_)))
     }
@@ -111,6 +120,11 @@ impl Core {
     pub(super) fn refresh_startup_page(&mut self) -> Result<()> {
         if self.pages.view(pages::SETTINGS) == Some(POWER) {
             self.render_page(pages::SETTINGS)?;
+        }
+        if self.pages.view_ref(pages::UPDATES)
+            == Some(&pages::View::Updates(updater::Screen::Components))
+        {
+            self.render_page(pages::UPDATES)?;
         }
         Ok(())
     }

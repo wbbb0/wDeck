@@ -217,6 +217,7 @@ pub(super) enum View {
         menu_cursor: Option<String>,
     },
     WiredTarget,
+    CategoryTarget(SettingsCategory, &'static str),
     Storage,
     PatchReview(uuid::Uuid),
     Disk(disk::Screen),
@@ -877,6 +878,18 @@ impl Core {
         if r == SETTINGS {
             self.pages.retained_settings_device = false;
             self.project_device_category(&view, &mut page);
+            if let View::System(_) = view {
+                if let Some(key) = self
+                    .pages
+                    .pending_settings
+                    .as_ref()
+                    .and_then(|p| p.cursor.clone())
+                    .filter(|key| page.field(key).is_some())
+                {
+                    page.cursor = key;
+                    page.cursor_request = self.pages.next();
+                }
+            }
             if let Some(key) = self.pages.download_return_cursor(&view) {
                 if page.field(&key).is_some_and(|f| !f.disabled) {
                     page.cursor = key;
@@ -1408,7 +1421,7 @@ impl Core {
         }
         let p = match &view {
             View::LaunchSync(id) => self.sync_dialog(*id),
-            View::SettingsTarget { .. } | View::WiredTarget => {
+            View::SettingsTarget { .. } | View::WiredTarget | View::CategoryTarget(..) => {
                 anyhow::bail!("unresolved settings destination")
             }
             View::UpdateTarget(_) => anyhow::bail!("unresolved update destination"),
@@ -2318,6 +2331,9 @@ impl Core {
                 }
                 match self.monitor.warnings.action(key) {
                     Some(warnings::Action::Switcher) => self.toggle(Role::Switcher),
+                    Some(warnings::Action::Components) => {
+                        self.open_updates(updater::Destination::Components)
+                    }
                     Some(warnings::Action::Proxy(generation, action)) => {
                         self.proxy_warning_action(generation, action, revision)
                     }

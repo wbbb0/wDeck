@@ -406,6 +406,27 @@ class Backend(Fixture):
         self.assertEqual(self.service.lease(AUTH, "acquire", 45, 67), 2)
         power.request.assert_not_called()
 
+    def test_power_entry_protects_dependencies_in_both_directions(self):
+        power = Mock()
+        keys = ["system/power/" + name for name in ("fan-service", "cpu.py", "lease", "50-wdeck-fan.conf")]
+        power.targets = {key: (self.system / Path(key).name, 0o644) for key in keys}
+        power.managed.side_effect = lambda files: files.get("system/power/lease") == b"managed"
+        self.material.adapters["power"] = power
+        legacy = dict.fromkeys(keys, b"legacy")
+        managed = dict.fromkeys(keys, b"managed")
+        self.service._publish("power", {}, legacy)
+        published = []
+        replace = Path.replace
+        def record(source, target):
+            published.append(target.name)
+            return replace(source, target)
+        with patch.object(Path, "replace", record):
+            self.service._publish("power", legacy, managed)
+            self.assertEqual(published, [Path(key).name for key in keys])
+            published.clear()
+            self.service._publish("power", managed, legacy)
+            self.assertEqual(published, [Path(key).name for key in reversed(keys)])
+
     def test_armada_unit_drop_in_or_pending_request_blocks_transaction(self):
         ctl = Mock()
         trusted = (dict(systemctl=ctl), {})

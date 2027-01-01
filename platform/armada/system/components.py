@@ -306,7 +306,9 @@ class Components:
         # forward publication and compensating writes under the same guard.
         adapter.before_publish()
         order = list(adapter.targets)
-        if not after:
+        # The new fan launcher verifies every dependency. Install it first
+        # on upgrade and keep it until last when returning to a legacy set.
+        if not after or (name == "power" and not adapter.managed(after)):
             order.reverse()
         for key in order:
             path, mode = adapter.targets[key]

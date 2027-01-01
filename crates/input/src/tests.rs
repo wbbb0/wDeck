@@ -184,6 +184,77 @@ fn mapped_canceled_report_coalesces_keyboard_switch_and_release() {
 }
 
 #[test]
+fn mapped_rearm_uses_hardware_center_only_for_direct_raw_sticks() {
+    let now = Instant::now();
+    let calibration = AxisCalibration {
+        center: 3000,
+        ..Default::default()
+    };
+    let mut axes = [0.; 6];
+    axes[0] = calibration.normalize(Axis::LeftX, 0);
+    assert!(axes[0] < -0.06);
+    for adjusted in [false, true] {
+        let mut engine = Engine::default();
+        let mut preset = Preset::mapped_xbox();
+        preset.xbox_sticks[0] = Some(XboxStick {
+            target: StickSide::Left,
+            adjusted,
+        });
+        attach(&mut engine, 1, vec![], axes, now);
+        focus(&mut engine, GAME, preset);
+        engine.set_mapped_sources(Some([1, 2]));
+        // The first empty report must not replay the small Y residual.
+        engine.physical(
+            PhysicalEvent::Axis {
+                device: 1,
+                axis: Axis::LeftY,
+                raw: 350,
+                normalized: AxisCalibration::default().normalize(Axis::LeftY, 350),
+            },
+            now,
+        );
+        engine.set_mapped_active(true);
+        engine.mapped_frame(1, &mut vec![], now);
+        assert!(take(&mut engine).1.is_empty());
+        let mut report = |axis, raw| {
+            let normalized = if axis == Axis::LeftX {
+                calibration.normalize(axis, raw)
+            } else {
+                AxisCalibration::default().normalize(axis, raw)
+            };
+            engine.mapped_frame(
+                1,
+                &mut vec![PhysicalEvent::Axis {
+                    device: 1,
+                    axis,
+                    raw,
+                    normalized,
+                }],
+                now,
+            );
+            take(&mut engine).1
+        };
+        for (axis, raw) in [
+            (Axis::LeftY, 1),
+            (Axis::LeftY, 0),
+            (Axis::LeftX, -16000),
+            (Axis::LeftX, 0),
+        ] {
+            let output = report(axis, raw);
+            if adjusted {
+                assert!(output.is_empty());
+            } else {
+                assert_eq!(output, [OutputEvent::RawAxis(axis, raw)]);
+            }
+        }
+        if adjusted {
+            assert!(report(Axis::LeftX, 3000).is_empty());
+            assert!(!report(Axis::LeftX, -16000).is_empty());
+        }
+    }
+}
+
+#[test]
 fn mapped_rearm_ignores_old_stick_movement_inside_hardware_tolerance() {
     let now = Instant::now();
     let mut preset = Preset::mapped_xbox();

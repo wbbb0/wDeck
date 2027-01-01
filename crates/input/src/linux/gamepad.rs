@@ -486,7 +486,15 @@ impl MappedReport {
             }
         }
         self.edges.clear();
-        for &axis in Axis::ALL {
+        // Wire order is ABS_X/Y/Z/RX/RY/RZ. The engine groups the two sticks.
+        for axis in [
+            Axis::LeftX,
+            Axis::LeftY,
+            Axis::LeftTrigger,
+            Axis::RightX,
+            Axis::RightY,
+            Axis::RightTrigger,
+        ] {
             self.axis(emitted, axis);
         }
         self.finish_segment(emitted);
@@ -725,6 +733,22 @@ mod tests {
     use super::*;
     use std::sync::mpsc::{self, Receiver};
 
+    const SIX_AXES: [(u16, u16, i32); 7] = [
+        (ABS, 0, -123),
+        (ABS, 1, 456),
+        (ABS, 2, 33),
+        (ABS, 3, -7001),
+        (ABS, 4, 445),
+        (ABS, 5, 214),
+        (0, 0, 0),
+    ];
+
+    fn stage_six_axes(report: &mut MappedReport) {
+        for (&axis, value) in Axis::ALL.iter().zip([-123, 456, -7001, 445, 33, 214]) {
+            report.accept(OutputEvent::RawAxis(axis, value)).unwrap();
+        }
+    }
+
     #[test]
     fn same_report_edges_are_ordered_and_sticks_and_hat_use_the_final_value() {
         use crate::Button::*;
@@ -797,6 +821,9 @@ mod tests {
         }
         report.flush(&mut emitted, &pad).unwrap();
         assert_eq!(read(), [(17, -1), (0, 0), (17, 0), (0, 0)]);
+        stage_six_axes(&mut report);
+        report.flush(&mut emitted, &pad).unwrap();
+        assert_eq!(read(), SIX_AXES.map(|(_, code, value)| (code, value)));
     }
 
     #[test]
@@ -1211,6 +1238,15 @@ mod tests {
             [(KEY, 0x130, 1), (0, 0, 0), (KEY, 0x130, 0), (0, 0, 0)]
         );
         assert!(state.centered());
+
+        stage_six_axes(&mut mapped);
+        mapped.flush(&mut state, &pad).unwrap();
+        assert_eq!(read_report(&mut game), SIX_AXES);
+        state.neutralize(&pad).unwrap();
+        assert_eq!(
+            read_report(&mut game),
+            SIX_AXES.map(|(kind, code, _)| (kind, code, 0))
+        );
 
         let motor = FakeMotor::start();
         let wake = Arc::new(Wake::new().unwrap());

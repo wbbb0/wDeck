@@ -95,6 +95,9 @@ impl Default for Home {
                 Field::new("gallery", Role::App(ManagementKind::Gallery).caption())
                     .note("查看、分享与管理截图和视频")
                     .glyph("gallery"),
+                Field::new("downloads", Role::App(ManagementKind::Downloads).caption())
+                    .note("添加链接与管理下载")
+                    .glyph("download"),
             ]),
         );
         let mut favorites = Library::default();
@@ -609,6 +612,7 @@ impl Home {
                 "files" => Route::Files(None),
                 "disk" => Route::Disk,
                 "gallery" => Route::Gallery,
+                "downloads" => Route::Downloads,
                 _ => return,
             }));
         }
@@ -1125,7 +1129,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_system_lists_files_and_gallery() {
+    fn only_system_lists_files_gallery_and_downloads() {
         let mut home = Home::default();
         for _ in 0..2 {
             home.go(0);
@@ -1135,6 +1139,10 @@ mod tests {
         home.go(3);
         assert!(home.system.locate("files"));
         assert!(home.system.locate("gallery"));
+        assert_eq!(home.system.index, 5);
+        assert!(home.system.locate("downloads"));
+        assert_eq!(home.system.index, 6);
+        assert_eq!(home.system.field().unwrap().detail, "添加链接与管理下载");
     }
 
     #[test]

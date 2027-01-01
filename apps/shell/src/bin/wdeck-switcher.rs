@@ -125,12 +125,39 @@ struct TaskConfirmation {
 }
 
 impl TaskConfirmation {
+    fn note<'a>(&self, card: &'a Card) -> &'a str {
+        if matches!(self.action, TaskClose::Internal { .. }) && !card.close_note.is_empty() {
+            &card.close_note
+        } else {
+            &card.title
+        }
+    }
+
     fn page(&self, card: &Card) -> Page {
-        self.action.confirmation(&card.title, true)
+        self.action.confirmation(self.note(card), true)
     }
 
     fn matches(&self, card: &Card) -> bool {
         self.id == card.id && card.close.as_ref() == Some(&self.action)
+    }
+
+    fn refresh(&self, c: &mut Context, previous: &[Card], card: &Card) {
+        if !matches!(self.action, TaskClose::Internal { .. }) {
+            return;
+        }
+        let note = self.note(card);
+        let Some(panel) = c.local.as_mut().filter(|p| p.page.note != note) else {
+            return;
+        };
+        if previous
+            .iter()
+            .any(|old| old.id == card.id && old.title == card.title)
+        {
+            // Keep focus and the original guard across a count change.
+            note.clone_into(&mut panel.page.note);
+        } else {
+            c.show(self.page(card));
+        }
     }
 
     fn submit(self, cards: &[Card], key: &str) -> Option<Command> {
@@ -622,11 +649,7 @@ impl wdeck_ui::Application for Switcher {
                 }
                 if let TaskDialog::Confirm(dialog) = &self.dialog {
                     if let Some(card) = list.iter().find(|card| dialog.matches(card)) {
-                        if matches!(dialog.action, TaskClose::Internal { .. })
-                            && c.panel().is_some_and(|panel| panel.page.note != card.title)
-                        {
-                            c.show(dialog.page(card));
-                        }
+                        dialog.refresh(c, &self.cards, card);
                     } else {
                         self.invalidate_dialog(c);
                     }
@@ -901,10 +924,44 @@ mod tests {
     }
 
     #[test]
+    fn a_live_close_note_does_not_replace_the_internal_action_or_card_title() {
+        let action = TaskClose::Internal {
+            label: "关闭".into(),
+        };
+        let mut card = Card {
+            id: "app:downloads".into(),
+            title: "下载管理".into(),
+            close: Some(action.clone()),
+            ..Default::default()
+        };
+        let dialog = TaskConfirmation {
+            id: card.id.clone(),
+            action: action.clone(),
+        };
+        assert_eq!(dialog.page(&card).note, card.title);
+        let switcher = Switcher {
+            cards: vec![card.clone()],
+            ..Default::default()
+        };
+        for n in [3, 1, 0] {
+            card.close_note = format!("下载管理 · {n} 项下载将暂停");
+            assert_eq!(task_line(&card).title.as_str(), card.title);
+            assert_eq!(dialog.page(&card).note, card.close_note);
+            assert!(!switcher.targets_changed(std::slice::from_ref(&card)));
+        }
+        assert!(matches!(
+            dialog.submit(&[card], "task.confirm"),
+            Some(Command::Close { action: sent, .. }) if sent == action
+        ));
+    }
+
+    #[test]
     fn close_confirmation_requires_the_same_card_and_action() {
         let run = |run: &str| TaskClose::EndGame { run: run.into() };
         let mut card = Card {
             id: "game".into(),
+            title: "游戏".into(),
+            close_note: "unrelated".into(),
             close: Some(run("run-1")),
             ..Default::default()
         };
@@ -912,10 +969,7 @@ mod tests {
             id: "game".into(),
             action: run("run-1"),
         };
-        assert!(confirmation()
-            .page(&card)
-            .note
-            .contains("未保存的进度将丢失"));
+        assert_eq!(confirmation().page(&card).note, "游戏 · 未保存的进度将丢失");
         let cards = std::slice::from_ref(&card);
         assert!(confirmation().submit(cards, "task.cancel").is_none());
         assert!(matches!(

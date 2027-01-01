@@ -1,5 +1,6 @@
 import {Header, Banner, EdgePopup, Footer, Pill} from "chrome.slint";
 import {ImportSteps, TransferDetails} from "transfer.slint";
+import {DownloadHeader} from "downloads.slint";
 import {TransferView, PreviewView} from "theme.slint";
 export {TransferView, PreviewView}
 import {MemoryBar} from "memory.slint";
@@ -506,6 +507,9 @@ export component Deck inherits Window {
             }
             if e.text==Key.Return {root.action("A");return accept;}
             if e.text==" " {root.action("X");return accept;}
+            if e.text==Key.Menu && root.data.style=="downloads" && !root.modal && !root.dropdown {
+                root.action("New");return accept;
+            }
             if e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10) {root.menu-key();return accept;}
             if e.text==Key.UpArrow {root.action("Up");return accept;}
             if e.text==Key.DownArrow {root.action("Down");return accept;}
@@ -630,9 +634,17 @@ export component Deck inherits Window {
         x:0px;y:0px;width:parent.width;height:root.head;
         show-brand:root.role=="home" && !root.subpage && root.tabs.length>0;
         subpage:root.subpage || root.wide-editor;
-        page-title:root.gallery ? root.gallery-title : root.settings-page && !root.settings-wide && !root.categories-focused
+        back-prompt:root.data.style=="downloads" ? "B" : "";
+        page-title:root.data.style=="downloads" ? "" : root.gallery ? root.gallery-title : root.settings-page && !root.settings-wide && !root.categories-focused
             ? root.setting-category-title : root.data.title;
         back=>{root.action("B");}
+        if root.data.style=="downloads" && root.subpage : DownloadHeader {
+            x:132*Palette.u;width:max(0px,parent.status-start - self.x - 18*Palette.u);height:parent.height;
+            title:root.data.title;speed:root.data.note;
+            interactive:root.active && !root.modal && !root.dropdown && !root.editing && !root.motion-busy;
+            selected:self.interactive && root.show-focus ? root.data.selected-button : "";
+            input-context:root.dialog-context;hit(key)=>{root.action(key);}
+        }
         if root.transfer.visible : ImportSteps {
             width:parent.width;height:parent.height;data:root.transfer;
             status-start:parent.status-start;

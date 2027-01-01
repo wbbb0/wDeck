@@ -1,4 +1,4 @@
-import {Curves, Palette,Glyph,Label,Line,SheetData,Hint,ShelfItem,MotionPhase,LaunchBounds} from "theme.slint";
+import {Curves, Palette,Glyph,Label,Line,SheetData,Hint,ShelfItem,MotionPhase,LaunchBounds,TaskTitle} from "theme.slint";
 import {TaskGrid, TaskFrame, TaskHit} from "task-grid.slint";
 import {FocusRing} from "focus.slint";
 import {Footer} from "chrome.slint";
@@ -183,26 +183,6 @@ export component Sidebar inherits Rectangle {
             open-warnings=>{root.open-warnings();}
         }
         Rectangle {x:0px;y:0px;width:max(1px,Palette.u);height:parent.height;background:Palette.line;}
-    }
-}
-// Keep the suffix only on overflow. The full text remains the card label.
-component TaskTitle inherits Rectangle {
-    in property <Line> item;
-    in property <length> font-size;
-    in property <int> font-weight;
-    in property <bool> centered;
-    main:=Label {
-        accessible-role:none;accessible-label:"";
-        x:0px;width:max(0px,parent.width - tail.width);height:parent.height;
-        text:root.item.title;font-size:root.font-size;font-weight:root.font-weight;
-        horizontal-alignment:root.centered ? center : left;
-        color:root.centered ? Palette.subtle : Palette.ink;
-    }
-    tail:=Label {
-        accessible-role:none;accessible-label:"";
-        width:root.item.title-tail!="" && main.preferred-width>root.width ? min(self.preferred-width,root.width) : 0px;
-        visible:self.width>0px;x:parent.width - self.width;height:parent.height;
-        text:root.item.title-tail;font-size:root.font-size;font-weight:root.font-weight;color:main.color;
     }
 }
 

@@ -43,7 +43,7 @@ def hello(role):
 
 
 def main(app):
-    kinds = ["settings", "game", "saves", "layouts", "storage", "updates", "steam_list", "gallery"]
+    kinds = ["settings", "game", "saves", "layouts", "storage", "updates", "steam_list", "gallery", "downloads"]
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as hosts:
         x = X11(os.environ["DISPLAY"])
         hosts.callback(x.close)

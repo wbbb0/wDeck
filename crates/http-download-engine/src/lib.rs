@@ -40,6 +40,8 @@ pub struct Request {
     pub max_bytes: u64,
     /// HTTP proxy endpoint without credentials. None always means direct.
     pub proxy: Option<String>,
+    /// Explicit libcurl bypass list. Empty never inherits the environment.
+    pub no_proxy: String,
     pub connect_timeout: Duration,
     pub idle_timeout: Duration,
     /// Force one full GET, e.g. after committing a reset to a new empty file.
@@ -55,6 +57,7 @@ impl Request {
             workers: MAX_WORKERS,
             max_bytes: 1 << 40,
             proxy: None,
+            no_proxy: String::new(),
             connect_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(30),
             single_stream: false,
@@ -75,7 +78,9 @@ impl Request {
     }
 
     fn validate(&self) -> Result<Url, Error> {
-        if !(1..=MAX_WORKERS).contains(&self.workers)
+        if self.no_proxy.len() > 32768
+            || self.no_proxy.chars().any(char::is_control)
+            || !(1..=MAX_WORKERS).contains(&self.workers)
             || self.max_bytes > i64::MAX as u64
             || [self.idle_timeout, self.connect_timeout]
                 .iter()

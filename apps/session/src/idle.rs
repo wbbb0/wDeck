@@ -1061,6 +1061,7 @@ impl Core {
                     || self.share.working()
                     || self.patch_jobs.has_work()
                     || self.transfers.busy()
+                    || self.downloads.busy()
                     || self.network.writing()
                     || self.sync.busy(),
             )

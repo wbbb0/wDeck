@@ -367,16 +367,7 @@ impl Core {
             }
             return Ok(());
         };
-        if !self.admit_task() {
-            if active {
-                self.inform("系统正忙，请稍后重新选择");
-            }
-            return Ok(());
-        }
-        if !self.share.allows_source(&path.path) {
-            if active {
-                self.inform("请在导入区内选择已传输完成的项目")
-            }
+        if !self.accept_import_source(&path, active) {
             return Ok(());
         }
         match receipt.apply(&mut self.workflow, &self.db, path) {
@@ -389,6 +380,20 @@ impl Core {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn accept_import_source(&mut self, path: &PickedPath, active: bool) -> bool {
+        let reason = if !self.admit_task() {
+            "系统正忙，请稍后重新选择"
+        } else if !self.share.allows_source(&path.path) {
+            "请在导入区内选择已传输完成的项目"
+        } else {
+            return true;
+        };
+        if active {
+            self.inform(reason);
+        }
+        false
     }
 }
 

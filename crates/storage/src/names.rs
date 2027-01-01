@@ -5,7 +5,7 @@ use unicode_normalization::UnicodeNormalization;
 
 const PATH_LIMIT: usize = 4095;
 
-fn reserved(name: &str) -> bool {
+pub(crate) fn reserved(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let stem = stem.to_ascii_uppercase();
     matches!(
@@ -16,7 +16,7 @@ fn reserved(name: &str) -> bool {
         && "123456789¹²³".contains(&stem[3..])
 }
 
-fn forbidden(character: char) -> bool {
+pub(crate) fn forbidden(character: char) -> bool {
     character.is_control() || "<>:\"/\\|?*".contains(character)
 }
 

@@ -18,7 +18,7 @@ use crate::{
     patch_picker::{Games, Location, Rows},
 };
 use anyhow::Context as _;
-use screens::amount;
+pub(crate) use screens::amount;
 use std::sync::Arc;
 use uuid::Uuid;
 use wdeck_storage::{patch::Preview, Issue, RootIdentity, SessionPassword};

@@ -309,6 +309,13 @@ impl Notices {
                 .strip_prefix("notices.action.")
                 .and_then(|s| s.parse::<usize>().ok())
                 .ok_or_else(|| anyhow!("通知操作不可用"))?;
+            if let Source::Download(buttons) = &self.history[index].source {
+                ensure!(!self.history[index].closed, "下载操作已失效");
+                let button = buttons
+                    .get(action)
+                    .ok_or_else(|| anyhow!("下载操作已失效"))?;
+                return Ok(Effect::Download(button.clone()));
+            }
             self.send_native(index, Some(action))?;
         }
         Ok(Effect::List)
@@ -503,7 +510,15 @@ impl Notice {
                         .off(target.is_none()),
                 );
             }
-            Source::Local | Source::Task(_) => {}
+            Source::Download(buttons) if !self.closed => {
+                for (index, button) in buttons.iter().enumerate() {
+                    let mut field =
+                        Field::new(format!("notices.action.{index}"), button.label()).action();
+                    field.edit_generation = self.arrival;
+                    page.push(field);
+                }
+            }
+            Source::Local | Source::Task(_) | Source::Download(_) => {}
             Source::System(native) => {
                 if let Some(error) = native.error {
                     page.error = error.to_owned();

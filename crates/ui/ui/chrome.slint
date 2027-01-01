@@ -62,6 +62,7 @@ export component Header inherits Rectangle {
     callback open-warnings();
     in property <bool> show-brand;
     in property <bool> subpage;
+    in property <string> back-prompt;
     in property <string> page-title;
     callback select(int);
     callback back();
@@ -77,7 +78,8 @@ export component Header inherits Rectangle {
     if show-brand : Label { x:58*Palette.u; width:90*Palette.u; height:parent.height; font-weight:900; font-size:20*Palette.u; text:"wDeck"; }
     if subpage : Pill {
         x:26*Palette.u; y:(parent.height - self.height)/2;
-        width:82*Palette.u; height:38*Palette.u; square:true; icon:"back";label:"返回";
+        width:82*Palette.u; height:38*Palette.u; square:true;
+        prompt:root.back-prompt;icon:root.back-prompt=="" ? "back" : "";label:"返回";
         interactive:root.interactive;press-target:"back/" + root.input-context;
         hit=>{root.back();}
     }

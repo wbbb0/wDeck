@@ -523,6 +523,23 @@ impl Context {
         let remote = self.local.take().is_none();
         self.submit(revision, key, String::new(), remote)
     }
+    fn download_action(&mut self, target: Option<&str>, value: &str) -> Option<Action> {
+        let panel = self.remote.as_mut()?;
+        if let Some(key) = target {
+            if !panel.locate(key) {
+                return None;
+            }
+        }
+        let field = panel.field()?;
+        let revision = panel.page.revision;
+        if !matches!(field.control, Control::Download { .. })
+            || !panel.page.accepts(revision, &field.key, value)
+        {
+            return None;
+        }
+        let key = field.key.clone();
+        self.submit(revision, key, value.to_owned(), true)
+    }
     fn pointer_field(&mut self, id: &str, amount: Option<f32>, shell: bool) -> Option<Action> {
         self.adjusting = None;
         if !self.panel_mut()?.locate(id) {
@@ -816,6 +833,22 @@ impl Context {
                 }
             }
         }
+        if self.local.is_none() && self.panel()?.page.is_download_list() {
+            if suspended {
+                return None;
+            }
+            match &event {
+                Action::Nav(Nav::X) => return self.download_action(None, "quick"),
+                Action::Nav(Nav::Y) => return self.download_action(None, "menu"),
+                Action::Context(key) => return self.download_action(Some(key), "menu"),
+                Action::Custom(action) => {
+                    if let Some(key) = action.strip_prefix("DownloadQuick:") {
+                        return self.download_action(Some(key), "quick");
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Action::Nav(n @ (Nav::Lb | Nav::Rb)) = event {
             if self.panel()?.footer(n).is_some() {
                 return self.page_shortcut(n, false);
@@ -963,7 +996,7 @@ impl Context {
             event = Action::Nav(Nav::Select);
         }
         match event {
-            Action::Nav(n @ (Nav::B | Nav::X | Nav::Y | Nav::Select))
+            Action::Nav(n @ (Nav::B | Nav::X | Nav::Y | Nav::Select | Nav::New))
                 if self.panel()?.footer(n).is_some() =>
             {
                 if n == Nav::Y && y_press.is_none() && self.panel()?.install_action() {

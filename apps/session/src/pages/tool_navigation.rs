@@ -128,6 +128,15 @@ impl Binding {
                 self.steps.last_mut().unwrap().kind = Kind::Ordinary;
             }
         }
+        // Re-entering a list finishes its transient menus and confirmations.
+        // Preserve the list entry so the client can restore its scroll position.
+        if self.role == DOWNLOADS && matches!(view, View::Download(download::Screen::List)) {
+            if let Some(index) = reuse {
+                self.steps.truncate(index + 1);
+                self.movement = Some(SettingsMove::Back);
+                return Ok(());
+            }
+        }
         let parent = self.steps.iter().rev().nth(1).map(|step| step.id);
         self.steps.truncate(retained);
         let id = reuse.map_or(id, |index| self.steps.remove(index).id);
@@ -551,6 +560,36 @@ mod tests {
             .change_tool(role, Change::Enter(view, movement))
             .unwrap();
         pages.tool(role).unwrap().steps.last().unwrap().id
+    }
+
+    #[test]
+    fn returning_to_download_list_discards_all_intermediate_steps() {
+        use download::Screen;
+        let mut pages = Pages::default();
+        pages.bind_tool(DOWNLOADS, "app:downloads", None);
+        let list = View::Download(Screen::List);
+        let root = push(&mut pages, DOWNLOADS, list.clone(), SettingsMove::Open);
+        for nested in [
+            vec![Screen::More],
+            vec![Screen::Close],
+            vec![Screen::More, Screen::Clear],
+            vec![Screen::Add, Screen::Duplicate(uuid::Uuid::new_v4())],
+        ] {
+            for step in nested {
+                push(
+                    &mut pages,
+                    DOWNLOADS,
+                    View::Download(step),
+                    SettingsMove::Push,
+                );
+            }
+            assert_eq!(
+                root,
+                push(&mut pages, DOWNLOADS, list.clone(), SettingsMove::Push)
+            );
+            assert!(pages.at_tool_root(DOWNLOADS));
+            assert_eq!(pages.take_movement(DOWNLOADS), SettingsMove::Back);
+        }
     }
 
     #[test]

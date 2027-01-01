@@ -1,0 +1,292 @@
+use super::*;
+impl Core {
+    pub(crate) fn show_download(&mut self, id: Option<Uuid>) -> Result<()> {
+        let first = self.pages.view(DOWNLOADS).is_none();
+        if first && self.downloads.busy() && !self.downloads.live {
+            self.inform("正在保存下载进度，请稍后再试");
+            return Ok(());
+        }
+        if let Some(id) = id {
+            let Some(t) = self.downloads.get(id) else {
+                self.inform("下载记录已移除");
+                return Ok(());
+            };
+            self.download_ui.completed = t.done();
+            self.download_ui.draft = Draft::default();
+            self.download_ui
+                .location
+                .take_if(|(_, role, _)| *role == DOWNLOADS);
+            self.focus_download(id);
+        } else if first {
+            self.download_ui.completed =
+                !self.downloads.tasks.is_empty() && self.downloads.tasks.iter().all(Task::done);
+        }
+        let view = if first || id.is_some() {
+            Some(View::Download(Screen::List))
+        } else {
+            None
+        };
+        self.open_management(ManagementKind::Downloads, None, view)
+    }
+    pub(crate) fn download_retired(&mut self) {
+        self.downloads.close();
+        self.download_ui = Ui::default();
+    }
+    fn focus_download(&mut self, id: Uuid) {
+        self.download_ui.focus = Some(id);
+        self.download_ui.focus_serial = self.download_ui.focus_serial.saturating_add(1);
+    }
+    fn show_list(&mut self) -> Result<()> {
+        self.push(DOWNLOADS, View::Download(Screen::List))
+    }
+    pub(crate) fn download_back(&mut self, role: Role, s: Screen) -> Result<()> {
+        self.download_ui
+            .location
+            .take_if(|(_, r, source)| *r == role && *source == s);
+        if s == Screen::List && self.downloads.count() > 0 {
+            return self.push(DOWNLOADS, View::Download(Screen::Close));
+        }
+        if matches!(s, Screen::Add | Screen::Link(_)) {
+            self.download_ui.draft = Draft::default();
+        }
+        self.pop_back(role)
+    }
+    fn choose_link(&mut self, id: Uuid) -> Result<()> {
+        self.download_ui.draft = Draft {
+            replacement: Some(id),
+            ..Default::default()
+        };
+        self.push(DOWNLOADS, View::Download(Screen::Link(id)))
+    }
+    fn quick_download(&mut self, id: Uuid) -> Result<()> {
+        let Some(t) = self.downloads.get(id) else {
+            return self.show_list();
+        };
+        if quick(t).is_empty() {
+            return Ok(());
+        }
+        if t.done() {
+            return self.download_file(id, DownloadAction::Locate);
+        }
+        if t.live() {
+            self.downloads.pause(Some(id));
+        } else if t.needs_link() {
+            return self.choose_link(id);
+        } else if t.needs_reset() {
+            return self.push(DOWNLOADS, View::Download(Screen::Restart(id)));
+        } else {
+            self.downloads.resume(Some(id));
+        }
+        self.refresh_downloads(true)
+    }
+    fn add_download(&mut self, copy: bool) -> Result<()> {
+        let draft = &self.download_ui.draft;
+        let dest = draft.directory.clone().context("请选择保存目录")?;
+        if !copy {
+            if let Some(id) = self.downloads.duplicate(&draft.url, &dest)? {
+                return self.push(DOWNLOADS, View::Download(Screen::Duplicate(id)));
+            }
+        }
+        let id = self
+            .downloads
+            .add(&self.db, &draft.url, &draft.name, dest, !draft.once)?;
+        self.download_ui.location = None;
+        self.download_ui.draft = Draft::default();
+        self.download_ui.completed = false;
+        self.focus_download(id);
+        self.downloads.schedule(&self.db);
+        self.show_list()
+    }
+    pub(crate) fn selected_download_directory(&mut self, role: Role, path: PathBuf) -> Result<()> {
+        let Some(View::Download(s @ (Screen::Settings | Screen::Add))) = self.pages.view(role)
+        else {
+            return Ok(());
+        };
+        self.download_ui.location = Some((self.downloads.directory(Some(path))?, role, s));
+        Ok(())
+    }
+    pub(crate) fn download_file(&mut self, id: Uuid, action: DownloadAction) -> Result<()> {
+        if self.download_ui.action.is_none() {
+            let token = self.downloads.verify(id)?;
+            self.download_ui.action = Some((
+                token,
+                id,
+                action,
+                self.focus.epoch,
+                self.pages.view(DOWNLOADS),
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn download_field(
+        &mut self,
+        role: Role,
+        s: Screen,
+        key: &str,
+        value: &str,
+    ) -> Result<()> {
+        if key == "back" {
+            return self.download_back(role, s);
+        }
+        let next = match (s, key) {
+            (Screen::List, "downloads.add") => {
+                let directory = self.downloads.config.directory.clone();
+                if directory.is_none() && self.download_ui.location.is_none() {
+                    self.download_ui.location =
+                        Some((self.downloads.directory(None)?, DOWNLOADS, Screen::Add));
+                }
+                self.download_ui.draft = Draft {
+                    directory,
+                    ..Default::default()
+                };
+                Screen::Add
+            }
+            (Screen::List, "downloads.more") => Screen::More,
+            (Screen::List, key) => {
+                if let Some(index) =
+                    game::tab_index(usize::from(self.download_ui.completed), 2, key)
+                {
+                    self.download_ui.completed = index == 1;
+                    self.download_ui.focus = None;
+                    self.download_ui.completed_hint = false;
+                    return self.render_page(DOWNLOADS);
+                }
+                let Some(id) = key.strip_prefix("file.") else {
+                    return Ok(());
+                };
+                let Some(attempt) = self
+                    .pages
+                    .permits
+                    .get(&role)
+                    .and_then(|p| p.wire.field(key))
+                    .map(|f| f.control_generation)
+                else {
+                    return Ok(());
+                };
+                let id = Uuid::parse_str(id)?;
+                if !self.downloads.get(id).is_some_and(|t| {
+                    t.record.attempt == attempt && t.done() == self.download_ui.completed
+                }) {
+                    return self.render_page(DOWNLOADS);
+                }
+                match value {
+                    "quick" => return self.quick_download(id),
+                    "menu" => Screen::Menu(id),
+                    "" => Screen::Detail(id),
+                    _ => return Ok(()),
+                }
+            }
+            (Screen::Close, "keep") => {
+                self.show_list()?;
+                return self.go(Role::Home.task());
+            }
+            (Screen::Close, "close") => {
+                self.show_list()?;
+                return self.back_from_app(DOWNLOADS);
+            }
+            (Screen::Add | Screen::Link(_), "url") => {
+                self.download_ui.draft.url = value.trim().into();
+                return self.render_page(role);
+            }
+            (Screen::Add, "name") => {
+                self.download_ui.draft.name = value.into();
+                return self.render_page(role);
+            }
+            (Screen::Add, "once") => {
+                self.download_ui.draft.once = value == "1";
+                return self.render_page(role);
+            }
+            (Screen::Add | Screen::Settings, "directory") => {
+                return self.choose_download_directory(role)
+            }
+            (Screen::Add, "start") => return self.add_download(false),
+            (Screen::Duplicate(_), "copy") => return self.add_download(true),
+            (Screen::Duplicate(id), "show") => {
+                self.download_ui.draft = Draft::default();
+                self.focus_download(id);
+                self.download_ui.completed = false;
+                return self.show_list();
+            }
+            (Screen::More, "pause") => {
+                self.downloads.pause(None);
+                return self.show_list();
+            }
+            (Screen::More, "resume") => {
+                let skipped = self.downloads.resume(None);
+                if skipped > 0 {
+                    self.inform(format!("已跳过 {skipped} 项需单独处理的下载"))
+                }
+                return self.show_list();
+            }
+            (Screen::More, "clear") => Screen::Clear,
+            (Screen::More, "settings") => Screen::Settings,
+            (Screen::Settings, "count" | "rate") => {
+                let mut config = self.downloads.config.clone();
+                if key == "count" {
+                    config.simultaneous = value.parse::<usize>()?.saturating_add(1);
+                } else {
+                    config.limit_mib = value.parse()?;
+                }
+                self.downloads.update_config(&self.db, config)?;
+                return self.render_page(role);
+            }
+            (Screen::Clear, "ok") => {
+                self.downloads.clear_history(&self.db, None)?;
+                return self.show_list();
+            }
+            (Screen::Forget(id), "ok") => {
+                self.downloads.clear_history(&self.db, Some(id))?;
+                return self.show_list();
+            }
+            (Screen::Link(id), "apply") => {
+                let link = Link::parse(&self.download_ui.draft.url)?;
+                if self
+                    .downloads
+                    .get(id)
+                    .is_some_and(|t| t.record.source == link.source && !t.needs_reset())
+                {
+                    self.downloads.restart(&self.db, id, Some(&link.url))?;
+                    self.download_ui.draft = Draft::default();
+                    return self.show_list();
+                }
+                Screen::Restart(id)
+            }
+            (Screen::Restart(id), "ok") => {
+                let u = &self.download_ui.draft.url;
+                self.downloads.restart(
+                    &self.db,
+                    id,
+                    (self.download_ui.draft.replacement == Some(id) && !u.is_empty()).then_some(u),
+                )?;
+                self.download_ui.draft = Draft::default();
+                return self.show_list();
+            }
+            (Screen::Cancel(id), "ok") => {
+                self.downloads.remove(&self.db, id)?;
+                return self.show_list();
+            }
+            (Screen::Detail(id) | Screen::Menu(id), k) => match k {
+                "quick" => return self.quick_download(id),
+                "storage" => {
+                    return self.open_management(ManagementKind::Storage, None, Some(View::Storage))
+                }
+                "proxy" => {
+                    return self.open_management(ManagementKind::Settings, None, Some(View::Proxy))
+                }
+                "first" => {
+                    self.downloads.prioritize(id);
+                    return self.show_list();
+                }
+                "cancel" => Screen::Cancel(id),
+                "forget" => Screen::Forget(id),
+                "link" => return self.choose_link(id),
+                "locate" => return self.download_file(id, DownloadAction::Locate),
+                "import" => return self.download_file(id, DownloadAction::Import),
+                "patch" => return self.download_file(id, DownloadAction::Patch),
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        self.push(DOWNLOADS, View::Download(next))
+    }
+}

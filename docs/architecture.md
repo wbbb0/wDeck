@@ -10,9 +10,9 @@ M0 先验证不依赖 Steam 的一次性会话、双窗口输入隔离、按需�
 
 ## 内置应用
 
-`crates/protocol/src/model.rs` 统一定义角色、程序、窗口标识与实例策略。Session 按角色启动客户端。`bin/wdeck-home` 在一次握手后按 `Role::Home` 或 `Role::App(ManagementKind)` 选择入口。七种管理应用按需各用独立进程和窗口，同类实例共用宿主。管理入口不构造主页。Shell、多任务和副屏属于系统界面，不占应用卡片。
+`crates/protocol/src/model.rs` 统一定义角色、程序、窗口标识与实例策略。Session 按角色启动客户端。`bin/wdeck-home` 在一次握手后按 `Role::Home` 或 `Role::App(ManagementKind)` 选择入口。各管理应用按需各用独立进程和窗口，同类实例共用宿主。管理入口不构造主页。Shell、多任务和副屏属于系统界面，不占应用卡片。
 
-固定主页之外，Files、Import 和七种管理应用按下表划分工作。应用种类、窗口数和任务卡数各有自己的计算规则。
+固定主页之外，Files、Import 和各管理应用按下表划分工作。应用种类、窗口数和任务卡数各有自己的计算规则。
 
 | 入口 | 实例与职责 |
 | --- | --- |
@@ -22,6 +22,7 @@ M0 先验证不依赖 Steam 的一次性会话、双窗口输入隔离、按需�
 | Game、Saves | 各自按安装 ID 复用。Game 在同一个导航条目内切换游戏信息、运行设置和安装管理，另用子步骤承载修复、隐藏确认、补丁向导和单安装运行器复核。非 Steam 游戏从「游戏信息 → 存档管理」进入 Saves，管理本机位置、用量、导入冲突、本地删除和单款游戏的同步。关闭管理卡片不终止游戏进程。 |
 | Layouts | 单实例，分开保留全局和单游戏的布局编辑，负责灵敏度、设备图和按键测试。 |
 | Storage | 单实例，区分游戏库目录、卷容量、旧数据和跨盘迁移。库外游戏移入库仍走原导入工作流。 |
+| Downloads | 单实例。主页只展示固定入口。Session 持有下载许可、队列和断点，管理页与通知共用任务动作。见[下载管理](downloads.md)。 |
 | Updates、SteamList | 各一个实例。更新中心负责组件、诊断和运行器清单。Steam 清单负责导入、筛选和审阅，安装交给 Steam 服务。 |
 
 `apps/session/src/management.rs` 按实例登记任务和返回来源。`Role::task()` 是宿主标识，实际任务以实例 ID 区分。客户端按实例保存导航、选中项、视口和普通草稿。Session 的 `pages/tool_navigation.rs` 把业务步骤 ID 和视图放在同一节点。进入、替换根页和返回都经 `Pages::change_tool` 更新，覆盖旧步骤时一并撤销页面许可。客户端提出的返回目标只能匹配本次询问、当前任务、页面修订和允许的父步骤，不能跳过中间草稿。
@@ -260,7 +261,7 @@ Gamescope 在 Steam 客户端隐藏指针时会把指针移到右下角。仅对
 
 用 `bash tools/check-linux --ui` 运行隔离检查。以下是核对路径，模拟页面和握手检查不能代替 Session 实际切换或实机合成验证。
 
-- 另在独立 Xvfb 中用 [host_smoke.py](../tools/check-focus/host_smoke.py) 检查 Home 与七种管理角色的握手、进程和窗口标识。用 `apps/home/tests/management.py` 检查 Game、Saves 的表单隔离，再核对撤权、关闭单个实例和宿主断线。
+- 另在独立 Xvfb 中用 [host_smoke.py](../tools/check-focus/host_smoke.py) 检查 Home 与各管理角色的握手、进程和窗口标识。用 `apps/home/tests/management.py` 检查 Game、Saves 的表单隔离，再核对撤权、关闭单个实例和宿主断线。
 - 桌面应用回归用临时条目经 GIO 检查子进程环境、代理和运行标识。实机用隔离配置从应用清单冷启 Firefox 空白页，确认 X11 窗口可切换、返回、退出和重开，检查新增崩溃记录，并抽测 GTK、Qt 和已运行的单例。
 - `tools/session-smoke.py` 以预览会话检查真实进程切换。`--preferences-only` 和 `--updates-only` 分别核对设置与更新入口、独立窗口和返回复用。`tools/test-save-picker.py` 和 `tools/test-steam-list.py` 应以 Saves 和 SteamList 接收业务页。通过 `wdeck-home` 启动时也要核对实际角色。
 - 文件委托覆盖同路径普通标签、两笔请求逆序返回、切走保留、明确取消与迟到结果。用 `tools/home-hero-smoke.py` 对照游戏库外观、选中项和点击目标，另核对动画中途命中的游戏 ID。

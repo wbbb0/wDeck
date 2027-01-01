@@ -439,6 +439,9 @@ impl Core {
         if role != pages::SETTINGS {
             let generation = self.monitor.frame.as_ref().map(|_| self.focus.epoch);
             self.pages.bind_tool(role, task, generation);
+            if role == pages::DOWNLOADS {
+                self.downloads.live = true;
+            }
         }
         let mut view = self.management.destination(task);
         if view.is_none() && role == pages::SETTINGS && self.pages.view(role).is_none() {
@@ -459,12 +462,18 @@ impl Core {
         self.leave_app(role, false)
     }
 
-    // A management instance is retired only on root Back to Home.
-    // An importer projection is also detached on a return to its caller.
+    // Most roots retire on Back to Home. Imports and downloads can also
+    // close explicitly when returning to another caller.
     pub(crate) fn back_from_app(&mut self, role: Role) -> Result<()> {
         self.leave_app(role, true)
     }
 
+    pub(crate) fn download_leaving(&self) -> bool {
+        self.management
+            .returning
+            .as_ref()
+            .is_some_and(|r| r.close && self.management.role(&r.from) == Some(pages::DOWNLOADS))
+    }
     fn leave_app(&mut self, role: Role, back: bool) -> Result<()> {
         let Some(active) = self.focus.active().filter(|t| {
             t.role == Some(role)
@@ -489,7 +498,8 @@ impl Core {
         self.management.returning = Some(Return {
             from: active.task,
             target: target.clone(),
-            close: back && (target == Role::Home.task() || role == Role::Import),
+            close: back
+                && (target == Role::Home.task() || matches!(role, Role::Import | pages::DOWNLOADS)),
             file_tab: None,
         });
         self.resume_management_source(&target)
@@ -510,6 +520,9 @@ impl Core {
         }
         self.focus.forget(task);
         let role = item.role;
+        if role == pages::DOWNLOADS {
+            self.download_retired();
+        }
         self.release_tool_task(role, task);
         if !item.committed && role == pages::SAVES {
             if let Some(install) = item.install {

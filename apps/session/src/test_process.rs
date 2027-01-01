@@ -42,7 +42,7 @@ pub(crate) fn with_private_proc(program: impl AsRef<OsStr>) -> Command {
     }
 }
 
-fn enter(command: impl FnOnce(PathBuf) -> Command) -> Result<bool> {
+pub(crate) fn enter(command: impl FnOnce(PathBuf) -> Command) -> Result<bool> {
     const CHILD: &str = "WDECK_SESSION_TEST_CHILD";
     let thread = thread::current();
     let test = thread.name().context("expected a named test thread")?;

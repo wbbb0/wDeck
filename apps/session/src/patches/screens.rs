@@ -1,7 +1,7 @@
 use super::*;
 use members::Back;
 
-pub(super) fn amount(bytes: u64) -> String {
+pub(crate) fn amount(bytes: u64) -> String {
     let (scale, unit) = if bytes >= 1 << 30 {
         (1 << 30, "GiB")
     } else if bytes >= 1 << 20 {

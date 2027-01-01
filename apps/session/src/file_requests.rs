@@ -1,7 +1,7 @@
 //! Session-owned file requests. Replies address a bound browser, never a foreground page.
 
 use super::*;
-use crate::pages::View;
+use crate::pages::{download::Screen as DownloadScreen, View, DOWNLOADS, SETTINGS};
 use std::{os::unix::fs::MetadataExt, path::Path};
 use uuid::Uuid;
 use wdeck_storage::{file_actions::ListedDirectory, fs::Dir};
@@ -16,6 +16,8 @@ pub(super) enum Step {
     Transfer { install: Uuid, purpose: Pick },
     Steam(Pick),
     Network(u64),
+    DownloadFolder(DownloadScreen),
+    DownloadFile { screen: DownloadScreen, patch: bool },
 }
 
 impl Step {
@@ -26,6 +28,8 @@ impl Step {
             | Self::Transfer { purpose, .. }
             | Self::Steam(purpose) => FilePurpose::Pick(purpose),
             Self::Network(request) => FilePurpose::Network(request),
+            Self::DownloadFolder(_) => FilePurpose::Pick(Pick::Directory),
+            Self::DownloadFile { patch, .. } => FilePurpose::Reveal { patch },
         }
     }
 
@@ -36,14 +40,17 @@ impl Step {
             Self::Transfer { install, .. } => View::LibraryTransfer(*install),
             Self::Steam(_) => View::SteamList,
             Self::Network(_) => return None,
+            Self::DownloadFolder(screen) | Self::DownloadFile { screen, .. } => {
+                View::Download(*screen)
+            }
         })
     }
 
     fn accepts(&self, directory: bool) -> bool {
         match self.purpose() {
-            FilePurpose::Pick(Pick::Root | Pick::RepairDirectory(_) | Pick::LocalDirectory(_)) => {
-                directory
-            }
+            FilePurpose::Pick(
+                Pick::Root | Pick::Directory | Pick::RepairDirectory(_) | Pick::LocalDirectory(_),
+            ) => directory,
             FilePurpose::Pick(Pick::LocalFile(_) | Pick::RepairEntry(_)) => !directory,
             _ => false,
         }
@@ -87,7 +94,12 @@ pub(super) struct Requests {
     next: u64,
     entries: Vec<Entry>,
     current: Option<(u64, u64)>,
-    ordinary: Option<Option<PathBuf>>,
+    ordinary: Option<Ordinary>,
+}
+
+enum Ordinary {
+    Open(Option<PathBuf>),
+    Reveal(PathBuf),
 }
 
 struct Receipt {
@@ -306,7 +318,7 @@ impl Requests {
             }
             match entry.step.purpose() {
                 FilePurpose::Pick(pick) => Some(pick),
-                FilePurpose::Network(_) => None,
+                FilePurpose::Network(_) | FilePurpose::Reveal { .. } => None,
             }
         })
     }
@@ -431,7 +443,15 @@ impl Check {
 
 impl Core {
     pub(super) fn open_files(&mut self, path: Option<PathBuf>) -> Result<()> {
-        self.file_requests.ordinary = Some(path);
+        self.open_ordinary_files(Ordinary::Open(path))
+    }
+
+    pub(super) fn locate_download_file(&mut self, path: PathBuf) -> Result<()> {
+        self.open_ordinary_files(Ordinary::Reveal(path))
+    }
+
+    fn open_ordinary_files(&mut self, action: Ordinary) -> Result<()> {
+        self.file_requests.ordinary = Some(action);
         if let Err(error) = self.open_task("files") {
             self.file_requests.ordinary = None;
             return Err(error);
@@ -460,9 +480,13 @@ impl Core {
         }
         if owner.role.is_management()
             && (self.management.role(&owner.task) != Some(owner.role)
-                || step
-                    .view()
-                    .is_none_or(|v| !self.pages.tool_contains(owner.role, &owner.task, &v)))
+                || step.view().is_none_or(|v| {
+                    if owner.role == SETTINGS {
+                        !self.pages.settings_current(SETTINGS, &v)
+                    } else {
+                        !self.pages.tool_contains(owner.role, &owner.task, &v)
+                    }
+                }))
         {
             return false;
         }
@@ -489,6 +513,15 @@ impl Core {
                     && self.steam_list_picker_matches(purpose)
             }
             Step::Network(_) => true,
+            Step::DownloadFolder(DownloadScreen::Settings) if owner.role == SETTINGS => true,
+            Step::DownloadFolder(screen @ (DownloadScreen::Add | DownloadScreen::Settings))
+            | Step::DownloadFile { screen, .. } => {
+                owner.role == DOWNLOADS
+                    && self
+                        .pages
+                        .tool_top(DOWNLOADS, &owner.task, &View::Download(screen))
+            }
+            Step::DownloadFolder(_) => false,
         }
     }
 
@@ -513,7 +546,7 @@ impl Core {
                 self.inform("原选择仍在进行，位置已变化，请先完成原选择");
                 return Ok(());
             }
-            self.return_selection(&step, None)?;
+            self.return_selection(role, &step, None)?;
             self.inform("已有两项文件选择，请先完成其中一项");
             return Ok(());
         };
@@ -584,7 +617,12 @@ impl Core {
         if self.patch_picker_ticket(Role::Files).is_some() {
             // Restoring the suspended tab keeps its picker. A new destination
             // must retire the picker before the client can bind another tab.
-            if offered.is_empty() && !matches!(self.file_requests.ordinary, Some(Some(_))) {
+            if offered.is_empty()
+                && matches!(
+                    self.file_requests.ordinary,
+                    None | Some(Ordinary::Open(None))
+                )
+            {
                 self.file_requests.ordinary = None;
                 return;
             }
@@ -593,9 +631,12 @@ impl Core {
         for event in offered {
             self.ui.emit(Role::Files, event);
         }
-        if let Some(path) = self.file_requests.ordinary.take() {
-            self.ui
-                .emit(Role::Files, path.map_or(Event::OpenFiles, Event::OpenPath));
+        if let Some(action) = self.file_requests.ordinary.take() {
+            let event = match action {
+                Ordinary::Open(path) => path.map_or(Event::OpenFiles, Event::OpenPath),
+                Ordinary::Reveal(path) => Event::RevealFile(path),
+            };
+            self.ui.emit(Role::Files, event);
         } else if self.file_requests.entries.is_empty() {
             self.ui.emit(Role::Files, Event::OpenFiles);
         }
@@ -621,6 +662,7 @@ impl Core {
             .filter(|entry| {
                 entry.owner.role == role
                     && (!role.is_management()
+                        || role == SETTINGS
                         || self.pages.management_task(role) == Some(entry.owner.task.as_str()))
                     && entry.step.view().as_ref() == Some(view)
             })
@@ -664,7 +706,9 @@ impl Core {
         for entry in pending {
             if !matches!(entry.phase, Phase::Retiring)
                 && self.step_live(&entry.owner, &entry.step)
-                && self.return_selection(&entry.step, None).is_err()
+                && self
+                    .return_selection(entry.owner.role, &entry.step, None)
+                    .is_err()
             {
                 self.inform("文件管理已关闭，请重新选择");
             }
@@ -856,8 +900,8 @@ impl Core {
             && self.control.leaving.is_none()
             && self.ui.epoch(Role::Files) == entry.provider
             && entry.provider.zip(entry.browser) == self.file_requests.current;
-        let result =
-            selection.filter(|_| (active || entry.step != Step::Root) && Instant::now() < until);
+        let requires_focus = matches!(entry.step, Step::Root | Step::DownloadFolder(_));
+        let result = selection.filter(|_| (active || !requires_focus) && Instant::now() < until);
         if active && result.is_none() {
             self.inform("目录、挂载或文件已变化，请重新选择");
         }
@@ -886,14 +930,17 @@ impl Core {
             selection = None;
             self.inform("游戏库位置或任务状态已变化，请重新选择");
         }
-        if self.return_selection(&receipt.step, selection).is_err() {
+        if self
+            .return_selection(owner.role, &receipt.step, selection)
+            .is_err()
+        {
             self.inform("文件选择未能应用，请重新核对");
         }
         // A parked owner's task may no longer be the role's displayed task.
         // Never interpret the current projection of another installation as
         // the recipient of this operation.
         let top = target.as_ref().is_some_and(|view| {
-            if owner.role.is_management() {
+            if owner.role.is_management() && owner.role != SETTINGS {
                 self.management.role(&owner.task) == Some(owner.role)
                     && self.pages.tool_top(owner.role, &owner.task, view)
             } else {
@@ -906,7 +953,12 @@ impl Core {
         Ok(())
     }
 
-    fn return_selection(&mut self, step: &Step, selection: Option<PickedPath>) -> Result<()> {
+    fn return_selection(
+        &mut self,
+        role: Role,
+        step: &Step,
+        selection: Option<PickedPath>,
+    ) -> Result<()> {
         match *step {
             Step::Root => {
                 if let Some(selected) = selection.filter(|item| item.directory) {
@@ -919,6 +971,12 @@ impl Core {
             }
             Step::Steam(purpose) => self.steam_list_picked(purpose, selection)?,
             Step::Network(request) => self.network_tab_unavailable(request)?,
+            Step::DownloadFolder(_) => {
+                if let Some(selected) = selection.filter(|item| item.directory) {
+                    self.selected_download_directory(role, selected.path)?;
+                }
+            }
+            Step::DownloadFile { .. } => {}
         }
         Ok(())
     }
@@ -942,6 +1000,56 @@ mod tests {
             PathBuf::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn download_folder_and_file_requests_grant_different_operations() {
+        let directory = Step::DownloadFolder(DownloadScreen::Settings);
+        let file = Step::DownloadFile {
+            screen: DownloadScreen::List,
+            patch: true,
+        };
+        assert!(directory.accepts(true));
+        assert!(!directory.accepts(false));
+        assert!(!file.accepts(false) && !file.accepts(true));
+        let mut book = Requests::default();
+        let owner = |role| Owner {
+            role,
+            epoch: Some(9),
+            task: role.task().to_owned(),
+        };
+        let folder_id = book
+            .reserve(owner(SETTINGS), directory, PathBuf::new())
+            .unwrap();
+        let file_id = book
+            .reserve(owner(DOWNLOADS), file, "/collection/new.7z".into())
+            .unwrap();
+        assert!(matches!(
+            book.offer(3).as_slice(),
+            [
+                Event::FileRequest {
+                    purpose: FilePurpose::Pick(Pick::Directory),
+                    ..
+                },
+                Event::FileRequest {
+                    purpose: FilePurpose::Reveal { patch: true },
+                    ..
+                },
+            ]
+        ));
+        assert!(book.bind(folder_id, 3, 1));
+        assert!(book.bind(file_id, 3, 2));
+        assert!(!book.accepts(folder_id, 3, 1));
+        assert!(!book.browsing(
+            3,
+            &BrowseRequest {
+                browser: 2,
+                serial: 99,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(book.settle(file_id).unwrap().owner.role, DOWNLOADS);
+        assert_eq!(book.settle(folder_id).unwrap().owner.role, SETTINGS);
     }
 
     #[test]

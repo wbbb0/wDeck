@@ -25,6 +25,7 @@ fn navigation(action: Navigation) -> Nav {
         NextTab => Nav::Rb,
         Top => Nav::Lt,
         Select => Nav::Select,
+        Start => Nav::New,
         RightTrigger => Nav::Rt,
     }
 }

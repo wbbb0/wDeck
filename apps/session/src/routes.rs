@@ -61,6 +61,7 @@ impl Core {
     fn invalidate_routes(&mut self, armada: bool, steam: bool, wdeck: bool) {
         self.updater.invalidate(armada, steam);
         if wdeck {
+            self.downloads.invalidate();
             self.updater.network_changed();
             self.workflow.invalidate_metadata_network();
         }

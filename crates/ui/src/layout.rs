@@ -71,7 +71,9 @@ impl Metrics {
     pub fn new(p: &Page, width: f32, compact: bool, hide_title: bool) -> Self {
         let sources = Sources::from_page(p);
         let gallery = p.metadata_tab(2);
+        let downloads = p.is_download_list();
         let (height, gap, pad) = match p.style {
+            _ if downloads => (72., 9., 32.),
             _ if sources.is_some() => (50., 8., 34.),
             _ if p.metadata_tab(1) => (78., 16., 34.),
             _ if gallery => (48., 13., 34.),
@@ -104,6 +106,7 @@ impl Metrics {
                 width * 0.31 + 24.
             };
         let (columns, grid) = match p.style {
+            _ if downloads => (1, false),
             _ if binding::is_picker(&p.id) => (usize::MAX, false),
             _ if p.capacity.is_some() => (1, false),
             _ if gallery => (
@@ -129,7 +132,7 @@ impl Metrics {
         } else {
             48.
         };
-        let note = if p.note.is_empty() {
+        let note = if p.note.is_empty() || downloads {
             0.
         } else if p.dialog() {
             44.

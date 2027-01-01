@@ -442,6 +442,15 @@ impl Core {
             });
         }
         list.extend(self.management_cards());
+        let pausing = self.downloads.count();
+        if pausing > 0 {
+            if let Some(card) = list
+                .iter_mut()
+                .find(|card| self.management.role(&card.id) == Some(pages::DOWNLOADS))
+            {
+                card.close_note = format!("{} · {} 项下载将暂停", card.title, pausing);
+            }
+        }
         if let Some(work) = self.updater.work_card() {
             if let Some(live) = list
                 .iter_mut()

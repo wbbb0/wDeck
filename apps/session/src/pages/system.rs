@@ -303,6 +303,7 @@ impl Core {
                     .note("安装位置、Steam 扫描、存档目录"),
                 Field::new("hidden", "已隐藏的游戏").glyph("hidden"),
                 Field::new("save-sync", "存档同步").glyph("folder"),
+                Field::new("download-settings", "下载设置").glyph("download"),
             ],
             Appearance => vec![
                 Field::new("theme", "主题")
@@ -905,6 +906,9 @@ impl Core {
             (View::System(_), "proxy") => return self.push(r, View::Proxy),
             (View::System(SettingsCategory::Network), "wired") if r == SETTINGS => {
                 return self.navigate_settings(View::WiredTarget, SettingsMove::Push)
+            }
+            (View::System(SettingsCategory::Storage), "download-settings") if r == SETTINGS => {
+                return self.push(r, View::Download(download::Screen::Settings))
             }
             (View::System(SettingsCategory::Storage), "save-sync") if r == SETTINGS => {
                 return self.push(r, View::SaveSync)

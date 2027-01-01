@@ -10,6 +10,7 @@ mod catalog;
 mod clients;
 mod db;
 mod disk;
+mod downloads;
 mod file_requests;
 mod file_tasks;
 mod focus;
@@ -500,6 +501,9 @@ struct Core {
     steam_list: steam_list::State,
     share: share::State,
     gallery: pages::gallery::State,
+    downloads: downloads::State,
+    download_ui: pages::download::Ui,
+    download_notices: downloads::notices::State,
     disk: disk::State,
     layouts: wdeck_layouts::Layouts,
     notices: notices::Notices,
@@ -676,6 +680,9 @@ impl Core {
             steam_list: steam_list::State::new(&paths.data, paths.home.clone()),
             share: share::State::new(&paths),
             gallery: pages::gallery::State::new(&paths, &db)?,
+            downloads: downloads::State::load(&db)?,
+            download_ui: Default::default(),
+            download_notices: Default::default(),
             paths,
             managed,
             pause: pause::State::new(db::preference(&db, "game-pause")?.unwrap_or_default()),
@@ -841,6 +848,7 @@ impl Core {
         self.app_preferences.flush(&self.db);
         self.pause_tick()?;
         self.network_tick();
+        self.download_tick()?;
         self.sync_tick()?;
         self.refresh_warnings()?;
         self.update_tick()?;
@@ -1031,6 +1039,8 @@ impl Core {
             let keyboard_exit = self.control.keyboard.exit.as_ref().unwrap_or(&never);
             let mut memory_tick = None;
             crossbeam_channel::select! {
+                recv(self.downloads.events)->event=>self.download_event(event?)?,
+                recv(self.downloads.io)->report=>self.download_io(report?)?,
                 recv(self.share.events)->call=>(call?)(self),
                 recv(self.overlays.capture.events)->event=>self.capture_report(event.ok())?,
                 recv(self.disk.scan)->report=>self.disk_report(report.ok())?,
@@ -1207,6 +1217,10 @@ fn rollback_verifier_checks_the_real_installation_path() -> Result<()> {
 }
 
 fn main() -> Result<std::process::ExitCode> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--download-worker")) {
+        downloads::transfer::worker()?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--proxy-entry")) {
         wdeck_proxy::integration::proxy_entry(std::env::args_os().skip(2))?;
         return Ok(std::process::ExitCode::SUCCESS);

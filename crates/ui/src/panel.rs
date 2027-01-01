@@ -401,6 +401,14 @@ impl Panel {
             crate::notice::focus_target(&self.page, self.index, &page)
         };
         let retain = same && !locate && !binding_changed && notice_target.is_none();
+        if page.is_download_list() {
+            if !retain || self.page.fields.is_empty() && !page.fields.is_empty() {
+                self.button = None;
+            }
+            if page.fields.is_empty() && self.button.is_none() {
+                self.button = Some(Nav::New);
+            }
+        }
         let key = if let Some(header) = notice_target {
             header
         } else if retain {
@@ -603,6 +611,22 @@ impl Panel {
         self.flow.scroll != before
     }
     pub fn step(&mut self, nav: Nav) -> bool {
+        if self.page.is_download_list() {
+            let old = self.button;
+            if old.is_some() {
+                match nav {
+                    Nav::Down if !self.page.fields.is_empty() => self.button = None,
+                    Nav::Left => self.button = Some(Nav::New),
+                    Nav::Right => self.button = Some(Nav::Select),
+                    _ => {}
+                }
+                return self.button != old;
+            }
+            if nav == Nav::Up && self.index == 0 {
+                self.button = Some(Nav::New);
+                return true;
+            }
+        }
         if nav == Nav::Lt && self.page.style == Style::Reader {
             self.index = 0;
         }
@@ -1031,7 +1055,11 @@ impl Panel {
                 -1
             },
             offset: offset as i32,
-            style: format!("{:?}", p.style).to_lowercase().into(),
+            style: if p.is_download_list() {
+                "downloads".into()
+            } else {
+                format!("{:?}", p.style).to_lowercase().into()
+            },
             footer: message.as_str().into(),
             waiting: !p.progress.is_empty() && p.error.is_empty(),
             steps: if let Some(active) = self.editor.as_ref().and_then(|e| e.state.active) {
@@ -1151,6 +1179,21 @@ fn image_line(f: &Field, cache: &mut Cache, image_size: Size, intent: Option<i32
             out.fraction = sample.fraction;
             out.value = sample.value;
             "range"
+        }
+        Control::Download { done, total, quick } => {
+            out.compact_value = quick.as_ref().into();
+            out.title_tail = f
+                .label
+                .rsplit_once('.')
+                .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.len() <= 16)
+                .map_or("", |(stem, _)| &f.label[stem.len()..])
+                .into();
+            out.fraction = if *total == 0 {
+                -1.
+            } else {
+                (*done as f32 / *total as f32).min(1.)
+            };
+            "download"
         }
         Control::Progress { total: 0, .. } => "indeterminate",
         Control::Progress { done, total } => {
@@ -1354,6 +1397,78 @@ mod tests {
         assert!(panel.step(Nav::Up));
         reveal(&mut panel);
         assert!(panel.flow.scroll < end && panel.flow.scroll > 0.);
+    }
+
+    #[test]
+    fn download_window_is_bounded_and_tracks_the_selection_across_updates() {
+        use slint::Model;
+        let (_, w) = window();
+        let mut cache = Cache::new();
+        let tasks = |done| {
+            let mut page = Page::download_list("8 MB/s", ["下载中", "已完成"], 1);
+            page.fields.extend((0..200).map(|id| {
+                Field::new(id.to_string(), format!("资料包 {id}.zip")).download(done, 100, "定位")
+            }));
+            page
+        };
+        let mut panel = Panel::new(tasks(42));
+        assert!(panel.locate("100"));
+        let first = panel.render(&mut cache, &w, false, true, 1);
+        assert!(first.lines.row_count() < 20);
+        assert_eq!(first.total, 200);
+        let scroll = first.scroll;
+        let offset = first.offset;
+        let row = first.lines.row_data((100 - offset) as usize).unwrap();
+        assert_eq!(row.title_tail.as_str(), ".zip");
+        assert_eq!(row.fraction, 0.42);
+        w.set_data(first.clone());
+        let update = tasks(65);
+        assert!(panel.keeps_scroll_layout(&update));
+        panel.replace(update);
+        let next = panel.render(&mut cache, &w, false, true, 1);
+        assert_eq!(
+            (next.focus, next.offset, next.scroll),
+            (100, offset, scroll)
+        );
+        assert_eq!(first.lines, next.lines);
+        let row = next.lines.row_data((100 - offset) as usize).unwrap();
+        assert_eq!(row.fraction, 0.65);
+        let mut page = tasks(80);
+        page.fields.retain(|f| f.key != "100");
+        panel.replace(page);
+        assert_eq!(panel.field().unwrap().key, "101");
+        panel.locate("199");
+        let mut page = tasks(85);
+        page.fields.retain(|f| f.key != "199");
+        panel.replace(page);
+        assert_eq!(panel.field().unwrap().key, "198");
+    }
+
+    #[test]
+    fn download_header_does_not_steal_a_row_or_follow_stale_shortcuts() {
+        let list = || Page::download_list("", ["下载中", "已完成"], 0);
+        let mut panel = Panel::new(list());
+        assert_eq!(panel.focused_button(), Some(Nav::New));
+        assert!(panel.step(Nav::Right));
+        panel.replace(list());
+        assert_eq!(panel.focused_button(), Some(Nav::Select));
+        let mut page = list();
+        let task = Field::new("task", "实时记录").download(3, 0, "");
+        let item = line(&task, &mut Cache::new());
+        assert!(item.fraction < 0. && item.compact_value.is_empty());
+        page.push(task);
+        panel.replace(page.clone());
+        assert_eq!(panel.field().unwrap().key, "task");
+        assert!(panel.step(Nav::Up));
+        assert!(panel.step(Nav::Right));
+        panel.replace(page.clone());
+        assert_eq!(panel.focused_button(), Some(Nav::Select));
+        page.cursor = "task".into();
+        page.cursor_request = 1;
+        panel.replace(page);
+        assert_eq!(panel.field().unwrap().key, "task");
+        panel.replace(list());
+        assert_eq!(panel.focused_button(), Some(Nav::New));
     }
 
     #[test]

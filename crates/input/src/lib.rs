@@ -169,6 +169,7 @@ pub enum Navigation {
     NextTab,
     Top,
     Select,
+    Start,
     RightTrigger,
 }
 

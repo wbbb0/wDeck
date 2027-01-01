@@ -1,0 +1,103 @@
+import {Palette, Glyph, Label, Line, RangeTrack, TaskTitle} from "theme.slint";
+import {Pill} from "chrome.slint";
+import {FocusRing} from "focus.slint";
+import {ScrollSurface} from "scroll.slint";
+
+export component DownloadHeader inherits Rectangle {
+    in property <string> title;
+    in property <string> speed;
+    in property <string> selected;
+    in property <bool> interactive;
+    in property <int> input-context;
+    callback hit(string);
+    Glyph {x:0px;y:(parent.height - self.height)/2;kind:"download";}
+    name:=Label {
+        x:32*Palette.u;height:parent.height;width:self.preferred-width;
+        text:root.title;font-size:21*Palette.u;font-weight:750;
+    }
+    Label {
+        x:name.x + name.width + 18*Palette.u;height:parent.height;
+        width:max(0px,add.x - self.x - 16*Palette.u);
+        text:root.speed;color:Palette.subtle;font-size:15*Palette.u;
+    }
+    add:=Pill {
+        x:more.x - self.width - 14*Palette.u;y:(parent.height - self.height)/2;
+        height:38*Palette.u;square:true;prompt:"Start";label:"添加链接";primary:true;
+        interactive:root.interactive;press-target:"add/" + root.input-context;
+        hit=>{root.hit("New");}
+    }
+    more:=Pill {
+        x:parent.width - self.width;y:add.y;height:add.height;square:true;prompt:"Select";label:"更多";
+        interactive:root.interactive;press-target:"more/" + root.input-context;
+        hit=>{root.hit("Select");}
+    }
+    if selected!="" : FocusRing {
+        property <bool> more-active:root.selected=="Select";
+        x:(more-active ? more.x : add.x) - 4*Palette.u;y:add.y - 4*Palette.u;
+        width:(more-active ? more.width : add.width) + 8*Palette.u;height:add.height + 8*Palette.u;
+    }
+}
+
+export component DownloadRow inherits Rectangle {
+    in property <Line> data;
+    in property <bool> selected;
+    in property <bool> interactive;
+    in property <int> input-context;
+    callback click(string);
+    callback menu(string);
+    callback quick(string);
+    callback pan(string,float);
+    callback wheel(float);
+    private property <bool> has-button:data.compact-value!="";
+    private property <length> action-width:has-button ? 172*Palette.u : 0px;
+    private property <length> edge:self.width - action-width - 16*Palette.u;
+    private property <length> inset:58*Palette.u;
+    private property <bool> measured:data.fraction>=0;
+    accessible-role:button;
+    accessible-label:data.title + " " + data.note + " " + data.value;
+    background:selected || body.has-hover ? Palette.pick : Palette.paper;
+    border-radius:12*Palette.u;
+    Glyph {
+        x:17*Palette.u;y:(parent.height - self.height)/2;width:26*Palette.u;
+        kind:root.data.icon;ink:root.data.danger ? Palette.warning : Palette.accent-ink;
+    }
+    TaskTitle {
+        x:root.inset;y:(root.measured ? 7 : 11)*Palette.u;
+        width:max(0px,state.x - self.x - 16*Palette.u);height:24*Palette.u;
+        item:root.data;font-size:16*Palette.u;font-weight:700;
+    }
+    state:=Label {
+        x:root.edge - self.width;y:(root.measured ? 7 : 11)*Palette.u;
+        width:min(self.preferred-width,parent.width*0.38);height:24*Palette.u;
+        text:root.data.value;font-size:14*Palette.u;font-weight:600;
+        color:root.data.danger ? Palette.warning : Palette.accent-ink;
+    }
+    Label {
+        x:root.inset;y:(root.measured ? 31 : 37)*Palette.u;
+        width:root.edge - self.x;height:21*Palette.u;
+        text:root.data.note;color:root.data.danger ? Palette.warning : Palette.subtle;font-size:13*Palette.u;
+    }
+    if measured : RangeTrack {
+        x:root.inset;y:parent.height - 13*Palette.u;width:root.edge - self.x;
+        fraction:root.data.fraction;ink:Palette.accent-edge;
+    }
+    body:=ScrollSurface {
+        x:0px;width:parent.width - root.action-width;height:parent.height;
+        surface:"sheet";identity:root.data.id;input-context:root.input-context;enabled:root.interactive;
+        tap=>{root.click(root.data.id);}menu=>{root.menu(root.data.id);}
+        pan(phase,dy)=>{root.pan(phase,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+    }
+    if has-button : Rectangle {
+        x:parent.width - self.width;width:root.action-width;height:parent.height;
+        Pill {
+            x:6*Palette.u;y:(parent.height - self.height)/2;width:parent.width - 22*Palette.u;
+            height:40*Palette.u;square:true;prompt:root.selected ? "X" : "";label:root.data.compact-value;
+            interactive:false;border-color:action.has-hover ? Palette.accent-edge : Palette.line;
+        }
+        action:=ScrollSurface {
+            surface:"sheet";identity:root.data.id;input-context:root.input-context;enabled:root.interactive;
+            tap=>{root.quick(root.data.id);}menu=>{root.menu(root.data.id);}
+            pan(phase,dy)=>{root.pan(phase,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+        }
+    }
+}

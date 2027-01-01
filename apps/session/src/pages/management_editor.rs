@@ -63,6 +63,12 @@ impl Pages {
             return None;
         };
         let allowed = match (grant.role, &p.view) {
+            (DOWNLOADS, View::Download(download::Screen::Add)) => {
+                matches!((grant.key.as_str(), limit), ("url", 8192) | ("name", 255))
+            }
+            (DOWNLOADS, View::Download(download::Screen::Link(_))) => {
+                grant.key == "url" && limit == 8192
+            }
             (Role::App(ManagementKind::SteamList), View::SteamList) => matches!(
                 (p.wire.id.as_str(), grant.key.as_str(), limit),
                 ("steam-list-games", "list-query", 120)
@@ -100,7 +106,7 @@ impl Core {
                         .get(&grant.role)
                         .is_some_and(|p| self.layout_target_live(&p.view))
             }
-            Role::App(ManagementKind::SteamList) => {
+            DOWNLOADS | Role::App(ManagementKind::SteamList) => {
                 self.pages.public_editor_permit(grant).is_some()
             }
             _ => false,

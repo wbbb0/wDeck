@@ -16,6 +16,11 @@ pub const FILE_REQUESTS: usize = 2;
 pub enum FilePurpose {
     Pick(Pick),
     Network(u64),
+    /// Focus a published file in a fresh tab. A patch still requires
+    /// the exact row of an authorized local listing and a game selection.
+    Reveal {
+        patch: bool,
+    },
 }
 
 /// A picker can only identify an object on its last delivered local page.
@@ -373,6 +378,7 @@ pub enum GameAction {
 pub enum Route {
     Add,
     Gallery,
+    Downloads,
     Files(Option<PathBuf>),
     Layouts,
     Updates,
@@ -655,6 +661,8 @@ pub enum Event {
         tab: ShelfTab,
     },
     OpenPath(PathBuf),
+    /// An ordinary Files tab focused on the named file, without a picker.
+    RevealFile(PathBuf),
     OpenFiles,
     /// Prefer this ordinary tab in the same Files client. No listing,
     /// delegated request or file-action grant is restored with it.
@@ -685,6 +693,7 @@ impl Event {
             | Self::HomeTab(_)
             | Self::Pick { .. }
             | Self::OpenPath(_)
+            | Self::RevealFile(_)
             | Self::RestoreFileTab(_)
             | Self::Library { .. }
             | Self::SnapshotFailed { .. }

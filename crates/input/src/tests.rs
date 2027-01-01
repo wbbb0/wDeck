@@ -1590,6 +1590,7 @@ fn ui_receives_fixed_navigational_actions_independent_of_game_preset() {
         (Button::RightShoulder, Navigation::NextTab),
         (Button::LeftTrigger, Navigation::Top),
         (Button::Select, Navigation::Select),
+        (Button::Start, Navigation::Start),
     ];
     for (button_code, action) in controls {
         button(&mut engine, 1, button_code, true, now);
@@ -2191,6 +2192,7 @@ fn capture_repeats_only_editing_keys_and_routes_globals_shortcut_and_reset() {
         (Button::RightTrigger, Navigation::RightTrigger),
         (Button::LeftTrigger, Navigation::Top),
         (Button::Select, Navigation::Select),
+        (Button::Start, Navigation::Start),
     ] {
         button(&mut engine, 1, source, true, now);
         assert_eq!(take(&mut engine).0, [nav(action, true)]);
@@ -2227,6 +2229,7 @@ fn capture_repeats_only_editing_keys_and_routes_globals_shortcut_and_reset() {
     let events = take(&mut engine).0;
     assert!(events.contains(&nav(Navigation::Top, false)));
     assert!(events.contains(&nav(Navigation::Select, false)));
+    assert!(events.contains(&nav(Navigation::Start, false)));
     assert!(events.contains(&InputEvent::KeyboardPadReset {
         generation: 1,
         token: 54

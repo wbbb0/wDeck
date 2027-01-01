@@ -2339,6 +2339,7 @@ fn navigation(button: Button) -> Option<Navigation> {
         Button::RightShoulder => Navigation::NextTab,
         Button::LeftTrigger => Navigation::Top,
         Button::Select => Navigation::Select,
+        Button::Start => Navigation::Start,
         Button::RightTrigger => Navigation::RightTrigger,
         _ => return None,
     })

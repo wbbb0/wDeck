@@ -894,7 +894,9 @@ impl Context {
     fn bookmark_key(&self, page: &Page) -> (String, String, Option<usize>) {
         (
             self.task.clone(),
-            page.id.clone(),
+            page.management_navigation
+                .as_ref()
+                .map_or_else(|| page.id.clone(), |n| format!("{}:{}", page.id, n.entry)),
             page.tabs.then_some(page.step),
         )
     }
@@ -1008,10 +1010,19 @@ impl Context {
                 p.as_ref().and_then(|page| page.hud_editor.as_ref()),
             );
         }
+        let download_tab = !same
+            && p.as_ref()
+                .zip(self.remote.as_ref())
+                .is_some_and(|(next, old)| {
+                    old.page.is_download_list()
+                        && next.is_download_list()
+                        && old.page.step != next.step
+                });
         if let Some(old) = self.remote.as_ref() {
             // Management entries have their own live snapshots. A page-name
-            // bookmark would leak the cursor into a different entry.
-            if !same && old.page.management_navigation.is_none() {
+            // bookmark would leak the cursor into a different entry. A tab
+            // switch stays within one entry and consumes the other tab's bookmark.
+            if !same && (old.page.management_navigation.is_none() || download_tab) {
                 if let Some(bookmark) = Bookmark::capture(old) {
                     if self.memory.len() >= 128 {
                         self.memory.clear();
@@ -1046,7 +1057,7 @@ impl Context {
             }
         }
         if let Some(p) = p {
-            let bookmark = if p.management_navigation.is_none()
+            let bookmark = if (p.management_navigation.is_none() || download_tab)
                 && p.cursor.is_empty()
                 && self
                     .remote
@@ -1058,6 +1069,9 @@ impl Context {
                 None
             };
             let restore = bookmark.and_then(|b| Some((b.restore(&p)?, b.offset, b.columns)));
+            if download_tab {
+                self.memory.remove(&self.bookmark_key(&p));
+            }
             let panel = self.remote.get_or_insert_with(Panel::default);
             panel.replace(p);
             if let Some((key, offset, columns)) = restore {
@@ -1402,6 +1416,7 @@ impl Runtime {
                 Action::Receive(
                     Event::Activation { .. }
                     | Event::OpenPath(_)
+                    | Event::RevealFile(_)
                     | Event::RestoreFileTab(_)
                     | Event::Pick { .. },
                 )
@@ -2375,7 +2390,17 @@ impl Runtime {
                         }
                     }
                 }
-                if p.page.tabs {
+                if p.page.is_download_list() {
+                    if let Some(field) = p.field() {
+                        if matches!(field.control, Control::Download { .. }) {
+                            add(hint(Nav::A, "详情", Emphasis::Normal, field.disabled));
+                            add(hint(Nav::Y, "任务菜单", Emphasis::Normal, field.disabled));
+                        }
+                    } else if let Some((field, tone)) = p.focused_button().and_then(|n| p.footer(n))
+                    {
+                        add(hint(Nav::A, "确认", tone, field.disabled));
+                    }
+                } else if p.page.tabs {
                     if let Some(field) = p.field() {
                         if let (Control::Curve(curve), Some(editor)) = (&field.control, &p.editor) {
                             for (nav, label) in [(Nav::Left, "上一个"), (Nav::Right, "下一个")]

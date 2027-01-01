@@ -4,6 +4,7 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod downloads;
 /// Descriptor-relative Linux filesystem operations shared with the save store.
 pub mod file_actions;
 pub mod fs;

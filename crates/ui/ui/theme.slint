@@ -170,6 +170,28 @@ export component Label inherits Text {
     color: Palette.ink; font-size: 14*Palette.u; font-weight: 500;
     overflow: elide; vertical-alignment: center;
 }
+
+// Keep the suffix only on overflow. The full text remains the card label.
+export component TaskTitle inherits Rectangle {
+    in property <Line> item;
+    in property <length> font-size;
+    in property <int> font-weight;
+    in property <bool> centered;
+    main:=Label {
+        accessible-role:none;accessible-label:"";
+        x:0px;width:max(0px,parent.width - tail.width);height:parent.height;
+        text:root.item.title;font-size:root.font-size;font-weight:root.font-weight;
+        horizontal-alignment:root.centered ? center : left;
+        color:root.centered ? Palette.subtle : Palette.ink;
+    }
+    tail:=Label {
+        accessible-role:none;accessible-label:"";
+        width:root.item.title-tail!="" && main.preferred-width>root.width ? min(self.preferred-width,root.width) : 0px;
+        visible:self.width>0px;x:parent.width - self.width;height:parent.height;
+        text:root.item.title-tail;font-size:root.font-size;font-weight:root.font-weight;color:main.color;
+    }
+}
+
 // Idle covers use static segments. Only a foreground sheet advances a timer.
 export component MeterFill inherits Rectangle {
     in property <bool> moving;
@@ -282,7 +304,7 @@ export component Glyph inherits Rectangle {
         root.kind=="dpad-left" ? @image-url("tabler/circle-arrow-left.svg") :
         root.kind=="dpad-right" ? @image-url("tabler/circle-arrow-right.svg") :
         root.kind=="dpad-up" ? @image-url("tabler/circle-arrow-up.svg") :
-        root.kind=="dpad-down" ? @image-url("tabler/circle-arrow-down.svg") :
+        root.kind=="dpad-down" || root.kind=="download" ? @image-url("tabler/circle-arrow-down.svg") :
         @image-url("tabler/file.svg");
     }
 }

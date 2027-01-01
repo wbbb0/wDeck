@@ -6,6 +6,9 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+http-download-engine = { path = "../../crates/http-download-engine" }
+url = "2.5"
+percent-encoding = "2"
 wdeck-remote.workspace = true
 anyhow.workspace = true
 image.workspace = true

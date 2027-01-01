@@ -36,7 +36,7 @@ def exercise(link, win, out):
         nav(direction, "a")
         opened(route)
 
-    # Returning to the same Home surface must retain the bottom-right focus.
+    # Returning to the same Home surface must retain the gallery focus.
     smoke["activate_client"](link, "home", 2, active=False, visible=False)
     nav("a")
     fence()
@@ -63,6 +63,14 @@ def exercise(link, win, out):
         opened("Gallery")
         xd("click", 4)
         key("Down", "Return")
+        opened("Downloads")
+        smoke["screenshot"](out, "downloads-light" if light else "downloads-dark")
+        x, y = smoke["header_coordinates"](frame, (250, 410))
+        xd("mousemove", x, y, "click", 3)
+        fence()
+        xd("click", 1)
+        opened("Downloads")
+        nav("lt", "right", "down", "down", "a")
         opened("Gallery")
 
     # Neither system shortcut has a context menu. A still opens the same tool.

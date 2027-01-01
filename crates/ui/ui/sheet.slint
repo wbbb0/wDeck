@@ -1,5 +1,6 @@
 import { CandidateText } from "candidate-text.slint";
 import { EditorTabs } from "editor-tabs.slint";
+import { DownloadRow } from "downloads.slint";
 import { SourceRail, SearchHeading, ArtworkCard, PreviewGame, PreviewValue } from "metadata.slint";
 import {Palette,Label,Glyph,Line,SheetData,HintTone,Hint,ButtonPrompt,Toggle,RangeTrack} from "theme.slint";
 import {ThemePreview} from "theme-preview.slint";
@@ -594,7 +595,12 @@ export component Sheet inherits Rectangle {
                         width:parent.width;height:(root.compact ? 43 : root.modal ? 59 : 48)*Palette.u;
                         font-size:(root.compact ? 18 : root.modal ? 19 : 22)*Palette.u;font-weight:750;text:root.data.title;
                     }
-                    if !root.reader && !root.data.capacity.visible && root.data.note!="" : SheetNote {
+                    if root.data.style=="downloads" && root.data.total==0 : Label {
+                        x:0px;y:0px;width:parent.width;height:viewport.height;
+                        horizontal-alignment:center;color:Palette.subtle;font-size:17*Palette.u;
+                        text:root.data.body!="" ? root.data.body : root.data.step==0 ? "暂无下载任务" : "暂无完成记录";
+                    }
+                    if !root.reader && root.data.style!="downloads" && !root.data.capacity.visible && root.data.note!="" : SheetNote {
                         x:root.data.preview.visible ? root.data.inset*Palette.u : 0px;
                         width:parent.width - self.x;height:root.data.note-height*Palette.u;
                         y:root.data.head*Palette.u - self.height - 5*Palette.u;
@@ -651,6 +657,14 @@ export component Sheet inherits Rectangle {
                             // A moving banner owns the first header until it arrives.
                             property <bool> notice:root.feed && entry.kind=="notice";
                             opacity:self.inset>0px ? root.reveal : 1;
+                            if entry.kind=="download" : DownloadRow {
+                                width:parent.width;height:parent.height;data:entry;
+                                selected:root.focus-active && i + root.data.offset==root.data.focus;
+                                interactive:root.interactive;input-context:root.input-context;
+                                click(id)=>{root.click(id);}menu(id)=>{root.menu(id);}
+                                quick(id)=>{root.hit("DownloadQuick:" + id);}
+                                pan(phase,dy)=>{root.pan(phase,dy);}wheel(dy)=>{root.wheel(dy);}
+                            }
                             if notice && (i + root.data.offset!=0 || root.notice-progress>=1) : FeedEntry {
                                 width:parent.width;height:parent.height;
                                 expanded:entry.id==root.data.marked;
@@ -709,7 +723,7 @@ export component Sheet inherits Rectangle {
                                 editing:root.data.editing && i + root.data.offset==root.data.focus;
                                 pan(phase,dy)=>{root.pan(phase,dy);}wheel(dy)=>{root.wheel(dy);}
                             }
-                            if entry.kind!="curve" && !search && !metadata && !picture && !preview && !root.data.binding && !notice && !root.is-control-card(entry.kind) : ItemRow {
+                            if entry.kind!="curve" && entry.kind!="download" && !search && !metadata && !picture && !preview && !root.data.binding && !notice && !root.is-control-card(entry.kind) : ItemRow {
                                 y:0px;width:parent.width;height:parent.row-height;
                                 interactive:root.interactive && root.reveal>=1;input-context:root.input-context;
                                 data:entry; selected:root.focus-active && i + root.data.offset==root.data.focus;

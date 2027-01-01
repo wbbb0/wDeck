@@ -71,6 +71,7 @@ hosts! {
         Updates: 902622, "updates", "更新中心", Singleton;
         SteamList: 902623, "steam_list", "Steam 清单", Singleton;
         Gallery: 902624, "gallery", "截图库", Singleton;
+        Downloads: 902625, "downloads", "下载管理", Singleton;
     }
 }
 
@@ -602,6 +603,10 @@ pub struct Card {
     pub id: String,
     #[serde(default)]
     pub close: Option<TaskClose>,
+    /// Presentation only. Updating the consequences of an internal close
+    /// must not replace the task or its close capability.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub close_note: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_run: Option<String>,
     #[serde(default)]
@@ -688,6 +693,12 @@ pub enum Control {
         done: u64,
         /// Zero means that the work remaining cannot be measured.
         total: u64,
+    },
+    /// A stable task key identifies the row. Empty quick disables its trailing action.
+    Download {
+        done: u64,
+        total: u64,
+        quick: Box<str>,
     },
     Image(String),
     Color(u8),
@@ -914,12 +925,20 @@ impl Field {
         self.control = Control::Action;
         self
     }
+    pub fn download(mut self, done: u64, total: u64, quick: impl Into<String>) -> Self {
+        self.control = Control::Download {
+            done,
+            total,
+            quick: quick.into().into_boxed_str(),
+        };
+        self
+    }
     /// B returns, Select requests cancellation, Y submits. A activates focus.
     /// An explicit shortcut has one presentation: dialog buttons or page footer.
     pub fn footer(mut self, nav: Nav, emphasis: Emphasis) -> Self {
         debug_assert!(matches!(
             nav,
-            Nav::B | Nav::X | Nav::Y | Nav::Lb | Nav::Rb | Nav::Lt | Nav::Select
+            Nav::B | Nav::X | Nav::Y | Nav::Lb | Nav::Rb | Nav::Lt | Nav::Select | Nav::New
         ));
         debug_assert!(matches!(self.control, Control::Action));
         self.footer = Some(FooterAction {
@@ -1077,6 +1096,9 @@ impl Field {
         }
         match &self.control {
             Control::Curve(curve) => curve.edit(value).is_some(),
+            Control::Download { quick, .. } => {
+                matches!(value, "" | "menu") || (value == "quick" && !quick.is_empty())
+            }
             Control::Read | Control::Path | Control::Progress { .. } => false,
             Control::Choice { .. } => self.choice_index(value).is_some(),
             Control::Range { min, max, step, .. } => value.parse::<i32>().is_ok_and(|x| {
@@ -1219,6 +1241,7 @@ pub enum SettingsRoute {
     HudEditor,
     Proxy,
     SaveSync,
+    Downloads,
 }
 
 impl SettingsRoute {
@@ -1232,7 +1255,7 @@ impl SettingsRoute {
             Self::Device(SettingsDevice::Power) | Self::Idle | Self::FanCurve => Power,
             Self::Theme | Self::QuickLayout => Appearance,
             Self::HudEditor => return Some(Self::Hud),
-            Self::SaveSync => Storage,
+            Self::SaveSync | Self::Downloads => Storage,
         }))
     }
 }
@@ -1749,6 +1772,31 @@ impl Page {
             None => false,
         }
     }
+    /// Append task rows with push so the tab and header permits stay on the page.
+    pub fn download_list(speed: impl Into<String>, labels: [&str; 2], index: usize) -> Self {
+        let host = Role::App(ManagementKind::Downloads);
+        let mut page = Self::new(host.task(), host.caption()).note(speed);
+        page.tab_bar(&labels, index);
+        for (key, label, nav) in [
+            ("downloads.add", "添加链接", Nav::New),
+            ("downloads.more", "更多", Nav::Select),
+        ] {
+            page.push(
+                Field::new(key, label)
+                    .action()
+                    .footer(nav, Emphasis::Normal)
+                    .show_hint(false),
+            );
+        }
+        page
+    }
+    pub fn is_download_list(&self) -> bool {
+        self.id == Role::App(ManagementKind::Downloads).task()
+            && self.style == Style::List
+            && self.tabs
+            && self.steps.len() == 2
+            && self.step < 2
+    }
     /// Share the header and its hidden shoulder shortcuts without granting
     /// editor-specific input or choosing a layout for the page content.
     pub fn tab_bar(&mut self, labels: &[&str], index: usize) {
@@ -1809,6 +1857,7 @@ impl Page {
         self.revision == revision
             && (self.field(key).is_some_and(|f| {
                 (!matches!(f.control, Control::Curve(_)) || self.primary_fields.contains(&f.key))
+                    && (!matches!(f.control, Control::Download { .. }) || self.is_download_list())
                     && (f.checked(value) || self.accepts_drop(f, value))
             }) || value.is_empty()
                 && matches!(self.list, Some(EditableList::Catalog { .. }))
@@ -2150,7 +2199,7 @@ mod tests {
             };
             assert_eq!(role.instance_policy(), expected);
         }
-        assert_eq!(ids.len(), 14);
+        assert_eq!(ids.len(), 15);
         assert!(!Role::reserved_app_id(0));
     }
 
@@ -2165,6 +2214,7 @@ mod tests {
             "updates",
             "steam_list",
             "gallery",
+            "downloads",
         ]
         .into_iter()
         .enumerate()
@@ -2178,6 +2228,52 @@ mod tests {
             assert!(!role.is_layer());
         }
         assert!(serde_json::from_value::<Role>(serde_json::json!({"app":"home"})).is_err());
+    }
+
+    #[test]
+    fn download_settings_use_storage_and_keep_their_own_return_route() {
+        assert_eq!(
+            SettingsRoute::Downloads.parent(),
+            Some(SettingsRoute::Category(SettingsCategory::Storage))
+        );
+        assert_eq!(
+            serde_json::to_value(SettingsRoute::Downloads).unwrap(),
+            "downloads"
+        );
+    }
+
+    #[test]
+    fn download_actions_only_apply_to_the_shown_task_and_current_capabilities() {
+        let mut page = Page::download_list("1 MB/s", ["下载中 2", "已完成"], 0);
+        page.revision = 8;
+        page.push(Field::new("task.1", "a").download(4, 10, "暂停"));
+        page.push(Field::new("task.2", "b").download(0, 0, ""));
+        let mut page: Page = serde_json::from_value(serde_json::to_value(page).unwrap()).unwrap();
+        for key in [
+            "tab-prev",
+            "tab-next",
+            "step-1",
+            "downloads.add",
+            "downloads.more",
+        ] {
+            assert!(page.accepts(8, key, ""));
+            assert!(!page.accepts(8, key, "quick"));
+        }
+        for value in ["", "menu", "quick"] {
+            assert!(page.accepts(8, "task.1", value));
+            assert!(!page.accepts(7, "task.1", value));
+            assert!(!page.accepts(8, "task.3", value));
+        }
+        assert!(!page.accepts(8, "task.1", "cancel"));
+        assert!(!page.accepts(8, "task.2", "quick"));
+        assert!(page.accepts(8, "task.2", "menu"));
+        page.push(Field::new("task.1", "duplicate").download(1, 2, "继续"));
+        assert!(!page.accepts(8, "task.1", "quick"));
+        page.fields.last_mut().unwrap().key = "task.3".into();
+        page.fields.last_mut().unwrap().disabled = true;
+        assert!(!page.accepts(8, "task.3", "menu"));
+        page.style = Style::Dialog;
+        assert!(!page.accepts(8, "task.1", "quick"));
     }
 
     #[test]

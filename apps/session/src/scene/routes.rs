@@ -200,6 +200,7 @@ impl Core {
         }
         let nav = match action {
             Navigation::Select if role == Role::Files => Nav::Close,
+            Navigation::Select if role == crate::pages::DOWNLOADS => Nav::Select,
             Navigation::Select if matches!(role, Role::Import | Role::Home | Role::Switcher) => {
                 Nav::Select
             }
@@ -224,6 +225,15 @@ impl Core {
         let RoutedAction::Navigation(action) = action else {
             return Ok(());
         };
+        if action == Navigation::Start
+            && (owner.layer != InputLayer::Foreground
+                || !self
+                    .focus
+                    .active()
+                    .is_some_and(|t| t.role == Some(crate::pages::DOWNLOADS)))
+        {
+            return Ok(());
+        }
         let keyboard = owner.layer == InputLayer::Keyboard;
         let target = if keyboard {
             self.keyboard_pad_target(generation, owner.instance)

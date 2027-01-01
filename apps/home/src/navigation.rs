@@ -154,6 +154,17 @@ impl<S> History<S> {
             return None;
         }
         match movement {
+            Move::Back if matches!(route, Route::Entry(_)) => {
+                // The service can finish a whole subflow at once. Only the
+                // specified entry and its ancestors still have live grants.
+                self.temporary = None;
+                let Some(index) = self.trail.iter().rposition(|(saved, _)| *saved == route) else {
+                    self.trail.clear();
+                    return None;
+                };
+                self.trail.truncate(index + 1);
+                return self.trail.pop().map(|(_, state)| state);
+            }
             Move::Back if previous == Some(route) => {
                 if self.trail.last().is_none_or(|(last, _)| *last != route) {
                     return None;
@@ -212,6 +223,19 @@ mod tests {
     const DISPLAY: Route = Route::Settings(SettingsRoute::Device(Dev::Display));
     const WIFI: Route = Route::Settings(SettingsRoute::Device(Dev::Wifi));
     const NETWORK: Route = Route::Settings(SettingsRoute::Category(Cat::Network));
+
+    #[test]
+    fn returning_directly_to_the_list_restores_the_row_and_retires_children() {
+        let mut stack = History::<&str>::default();
+        stack.apply(Route::Entry(1), Move::Replay, false, || unreachable!());
+        stack.apply(Route::Entry(2), Move::Push, true, || "list");
+        stack.apply(Route::Entry(3), Move::Push, true, || "menu");
+        assert_eq!(
+            stack.apply(Route::Entry(1), Move::Back, false, || unreachable!()),
+            Some("list")
+        );
+        assert_eq!(stack.previous(), None);
+    }
 
     #[test]
     fn distinct_entries_of_the_same_page_keep_their_own_selection() {

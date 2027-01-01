@@ -434,7 +434,7 @@ fn setup(
     let req = shared.request;
     easy.url(job.url.as_str())?;
     easy.proxy(req.proxy.as_deref().unwrap_or(""))?;
-    easy.noproxy("")?;
+    easy.noproxy(&req.no_proxy)?;
     easy.netrc(NetRc::Ignored)?;
     easy.http_version(HttpVersion::V11)?;
     easy.fresh_connect(true)?;

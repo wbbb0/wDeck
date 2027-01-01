@@ -691,7 +691,7 @@ impl Dir {
         Self::descriptor_path(&self.0)
     }
 
-    fn descriptor_path(file: &File) -> PathBuf {
+    pub(crate) fn descriptor_path(file: &File) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
     }
 

@@ -17,8 +17,10 @@ pub(super) fn shared_save_press(core: &mut Core, key: &str) -> Result<()> {
     );
     core.field(SAVES, page.revision, key, String::new())
 }
+pub(crate) mod download;
 pub(crate) mod fan;
 pub(crate) mod gallery;
+pub(crate) const DOWNLOADS: Role = Role::App(ManagementKind::Downloads);
 mod game;
 pub(super) use game::GameTab;
 pub(super) mod hud;
@@ -237,6 +239,7 @@ pub(super) enum View {
     },
     SteamList,
     Gallery,
+    Download(download::Screen),
     Saves(String),
     LaunchSync(uuid::Uuid),
     Layout(Option<String>),
@@ -274,6 +277,8 @@ impl View {
             View::Saves(_) => role == SAVES,
             View::SaveSync | View::FanCurve => role == SETTINGS,
             View::SteamList => role == STEAM_LIST,
+            View::Download(download::Screen::Settings) => matches!(role, DOWNLOADS | SETTINGS),
+            View::Download(_) => role == DOWNLOADS,
             View::Gallery => role == GALLERY,
             View::Storage
             | View::Disk(_)
@@ -282,7 +287,10 @@ impl View {
             | View::PatchReview(_) => role == STORAGE,
             View::UpdateTarget(_) => false,
             view if view.update_view() => role == UPDATES,
-            _ => !matches!(role, SAVES | STEAM_LIST | STORAGE | UPDATES | GALLERY),
+            _ => !matches!(
+                role,
+                SAVES | STEAM_LIST | STORAGE | UPDATES | GALLERY | DOWNLOADS
+            ),
         }
     }
 }
@@ -304,6 +312,9 @@ impl Permit {
         scope: &Option<audio::Scope>,
         audio: &AudioStatus,
     ) -> bool {
+        if self.view == View::Download(download::Screen::List) {
+            return download::same_list(&self.wire, next);
+        }
         let progress = match self.view {
             View::Updates(updater::Screen::Frontend) => Some("frontend.progress"),
             View::Updates(updater::Screen::Banana(..)) => Some("banana.progress"),
@@ -730,7 +741,9 @@ impl Pages {
                     _ => false,
                 };
             let Some(contract) = range_contract(field) else {
-                field.control_generation = 0;
+                if !matches!(field.control, Control::Download { .. }) {
+                    field.control_generation = 0;
+                }
                 continue;
             };
             let retained = prior.and_then(|p| {
@@ -1040,6 +1053,9 @@ impl Core {
         if let View::Saves(id) = &view {
             self.saves_install(role, id)?;
         }
+        if role == DOWNLOADS {
+            ensure!(matches!(view, View::Download(_)));
+        }
         if view == View::SteamList {
             ensure!(role == STEAM_LIST, "wrong Steam list host");
             if self.pages.view(role).is_none() {
@@ -1250,6 +1266,7 @@ impl Core {
                 self.pop_back(role)
             }
             Some(View::SteamList) => self.steam_list_back(),
+            Some(View::Download(screen)) => self.download_back(role, screen),
             Some(View::Gallery) => self.gallery_back(),
             Some(View::Patch(install, request)) => self.patch_back(install, request),
             Some(View::Hidden) if role == Role::Home => self.leave_hidden_games(),
@@ -1311,6 +1328,10 @@ impl Core {
                 self.open_gallery(None)
             }
             Route::Gallery => Ok(()),
+            Route::Downloads if r == Role::Home && self.pages.view(r).is_none() => {
+                self.show_download(None)
+            }
+            Route::Downloads => Ok(()),
             Route::Disk if r == Role::Home && self.pages.view(r).is_none() => self.open_management(
                 ManagementKind::Storage,
                 None,
@@ -1418,6 +1439,7 @@ impl Core {
             View::Remove(id) => self.remove_page(&self.game(id)?),
             View::SteamInstall { id, .. } => self.steam_install_page(&self.game(id)?),
             View::SteamList => self.steam_list_page(),
+            View::Download(screen) => self.download_page(*screen),
             View::Gallery => self.gallery_page(),
             View::Device(section) => {
                 let ticket = self.pages.next();
@@ -2287,6 +2309,7 @@ impl Core {
             }
             View::Shelf(ShelfTab::Notices) => match self.notices.action(inner, key)? {
                 notices::Effect::Task(id) if self.openable_task(&id) => self.visit_task(&id),
+                notices::Effect::Download(action) => self.download_notice_action(action),
                 notices::Effect::Gallery(id) => self.open_gallery(Some(id)),
                 notices::Effect::Task(_) | notices::Effect::List => self.update_notices(),
             },
@@ -2299,6 +2322,7 @@ impl Core {
             View::Patch(install, request) => self.patch_field(*install, *request, key, value),
             View::LibraryTransfer(id) => self.transfer_field(*id, key, value),
             View::SteamList => self.steam_list_field(key, &value),
+            View::Download(screen) => self.download_field(r, *screen, key, &value),
             View::Gallery => self.gallery_field(key),
             _ => self.system_field(r, view, key, value),
         }

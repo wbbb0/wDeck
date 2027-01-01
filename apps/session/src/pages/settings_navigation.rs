@@ -53,6 +53,7 @@ fn settings_route(view: &View) -> Option<SettingsRoute> {
         View::Hud => SettingsRoute::Hud,
         View::HudEditor => SettingsRoute::HudEditor,
         View::Proxy => SettingsRoute::Proxy,
+        View::Download(download::Screen::Settings) => SettingsRoute::Downloads,
         View::SaveSync => SettingsRoute::SaveSync,
         View::FanCurve => SettingsRoute::FanCurve,
         _ => return None,
@@ -75,6 +76,7 @@ fn settings_view(route: SettingsRoute) -> View {
         SettingsRoute::Hud => View::Hud,
         SettingsRoute::HudEditor => View::HudEditor,
         SettingsRoute::Proxy => View::Proxy,
+        SettingsRoute::Downloads => View::Download(download::Screen::Settings),
         SettingsRoute::SaveSync => View::SaveSync,
         SettingsRoute::FanCurve => View::FanCurve,
     }
@@ -161,7 +163,10 @@ impl Pages {
     pub(super) fn projects_shared_settings(&self) -> bool {
         // Only synchronous projections can be rebuilt without invalidating
         // a live device transaction. Other previews never authorize edits.
-        matches!(self.view(SETTINGS), Some(View::System(_) | View::Theme))
+        matches!(
+            self.view(SETTINGS),
+            Some(View::System(_) | View::Theme | View::Download(download::Screen::Settings))
+        )
     }
 
     pub(super) fn can_select_category(&self, category: SettingsCategory) -> bool {

@@ -16,6 +16,7 @@ struct Files {
     index: usize,
     links: Vec<Attached>,
     latest_request: u64,
+    pending_patch: Option<(u64, u64)>,
     source_scope: SourceScope,
     share: wdeck_ui::share::Share,
     organize: Organize,
@@ -105,8 +106,9 @@ impl Files {
         self.links.iter().find(|link| link.browser == browser)
     }
 
-    fn current_is_ordinary(&self) -> bool {
-        self.current().is_some_and(|id| self.link(id).is_none())
+    fn file_actions_allowed(&self, id: u64) -> bool {
+        self.link(id)
+            .is_none_or(|link| matches!(link.purpose, FilePurpose::Reveal { .. }))
     }
 
     fn has_ordinary_slot(&self) -> bool {
@@ -128,10 +130,17 @@ impl Files {
         if self.links.len() >= FILE_REQUESTS {
             return None;
         }
-        let mut tab = Browser::default();
-        if let FilePurpose::Pick(pick) = purpose {
-            tab.picker = Some(pick);
-        }
+        let mut tab = match purpose {
+            FilePurpose::Reveal { .. } => Browser::reveal(&path, true)?,
+            _ => {
+                let mut tab = Browser::default();
+                if let FilePurpose::Pick(pick) = purpose {
+                    tab.picker = Some(pick);
+                }
+                tab.path = path.clone();
+                tab
+            }
+        };
         let browser = tab.ensure_id();
         self.links.push(Attached {
             request,
@@ -140,7 +149,6 @@ impl Files {
             purpose,
             initial: path.clone(),
         });
-        tab.path = path;
         self.index = self.tabs.len();
         self.tabs.push(tab);
         Some((browser, true))
@@ -193,7 +201,9 @@ impl Files {
         }
         self.organize.permit = None;
         self.organize.revision = None;
-        let ordinary = self.current_is_ordinary();
+        let ordinary = self
+            .current()
+            .is_some_and(|id| self.file_actions_allowed(id));
         let tab = self.tabs.get_mut(self.index).filter(|_| ordinary);
         let browser = tab.as_ref().map(|tab| tab.browser_ref().0);
         c.send(Command::FileAction(FileActionCommand::Browser(browser)));
@@ -326,7 +336,12 @@ impl Files {
         preferred
             .into_iter()
             .chain(self.current())
-            .find_map(|id| self.find_tab(id).filter(|_| self.link(id).is_none()))
+            .find_map(|id| {
+                self.find_tab(id).filter(|_| {
+                    self.link(id).is_none()
+                        || (preferred == Some(id) && self.file_actions_allowed(id))
+                })
+            })
             .or_else(|| {
                 self.tabs
                     .iter()
@@ -352,6 +367,7 @@ impl Files {
     }
 
     fn close(&mut self, c: &mut Context, selection: Option<PickedPath>) {
+        self.pending_patch = None;
         let tab = &self.tabs[self.index];
         let (browser, serial) = tab.browser_ref();
         if let Some(link) = self.link(browser) {
@@ -406,7 +422,10 @@ impl wdeck_ui::Application for Files {
             Action::Tab(_)
                 | Action::Nav(Nav::Lb | Nav::Rb | Nav::New | Nav::Close)
                 | Action::Receive(
-                    Event::OpenPath(_) | Event::RestoreFileTab(_) | Event::FileRequest { .. }
+                    Event::OpenPath(_)
+                        | Event::RevealFile(_)
+                        | Event::RestoreFileTab(_)
+                        | Event::FileRequest { .. }
                 )
         ) || matches!(&event, Action::Custom(key) if key == "Exit")
         {
@@ -416,6 +435,7 @@ impl wdeck_ui::Application for Files {
             return;
         }
         let browser = self.current();
+        let mut start_patch = false;
         match event {
             Action::Receive(Event::FileAction(event)) => self.file_event(c, event),
             // A grant renewed while a grid was covering this tab must not
@@ -452,6 +472,18 @@ impl wdeck_ui::Application for Files {
                 }
             }
             Action::Receive(Event::OpenPath(path)) => self.open(c, path, false),
+            Action::Receive(Event::RevealFile(path)) => {
+                if !self.has_ordinary_slot() {
+                    c.message("已有 9 个标签页，请先关闭一个");
+                } else if let Some(mut tab) = Browser::reveal(&path, false) {
+                    if self.source_scope.dismiss() {
+                        c.clear();
+                    }
+                    tab.ensure_id();
+                    self.index = self.tabs.len();
+                    self.tabs.push(tab);
+                }
+            }
             // Focus restoration also sends OpenFiles. Only an actual change
             // of tab below should end an existing share.
             Action::Receive(Event::OpenFiles) => self.open_ordinary(c, None),
@@ -475,10 +507,12 @@ impl wdeck_ui::Application for Files {
                 if fresh && matches!(purpose, FilePurpose::Pick(_)) {
                     self.tabs[self.index].refresh(c);
                 }
+                start_patch = fresh && matches!(purpose, FilePurpose::Reveal { patch: true });
             }
             Action::Receive(Event::RetireFileRequest(request)) => self.retire(c, request),
             Action::Receive(Event::Activation { active, .. }) => {
                 if !active {
+                    self.pending_patch = None;
                     if self.organize.revision.take().is_some() {
                         c.clear();
                     }
@@ -501,6 +535,21 @@ impl wdeck_ui::Application for Files {
                     let visible = index == self.index && c.active;
                     if !tab.receive_inspection(c, &page, visible) {
                         tab.receive(page);
+                        if self.pending_patch == Some(tab.browser_ref()) {
+                            self.pending_patch = None;
+                            if visible && !c.picker_active() {
+                                let command = self
+                                    .links
+                                    .iter()
+                                    .find(|link| link.browser == tab.browser_ref().0)
+                                    .and_then(|link| tab.patch_for_file(&link.initial));
+                                if let Some(command) = command {
+                                    c.send(Command::Patch(command));
+                                } else {
+                                    c.message("文件已变化或无法作为补丁，请重新选择");
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -537,6 +586,7 @@ impl wdeck_ui::Application for Files {
             }
             Action::Custom(id) if id == "Exit" => c.send(Command::Exit),
             ev => {
+                let linked = browser.is_some_and(|id| self.link(id).is_some());
                 let tab = &mut self.tabs[self.index];
                 let action = match ev {
                     Action::Change(ref key, _)
@@ -547,7 +597,7 @@ impl wdeck_ui::Application for Files {
                     _ => tab.handle(c, ev),
                 };
                 match action {
-                    Operation::Back if tab.picker.is_some() => self.close(c, None),
+                    Operation::Back if tab.picker.is_some() || linked => self.close(c, None),
                     Operation::Back => c.show(
                         Page::new("files-home", "返回主页？")
                             .style(Style::Confirm)
@@ -588,6 +638,7 @@ impl wdeck_ui::Application for Files {
                 }));
             }
             self.active_browser(c);
+            self.pending_patch = start_patch.then(|| self.tabs[self.index].browser_ref());
         }
     }
     fn render(&mut self, c: &mut Context) {
@@ -627,6 +678,35 @@ mod tests {
             .attach(id, FilePurpose::Pick(pick), "/same".into())
             .unwrap()
             .0
+    }
+
+    #[test]
+    fn reveal_uses_a_fresh_tab_and_preserves_the_original_and_other_picker() {
+        let mut files = Files::default();
+        let original = ordinary(&mut files);
+        files.tabs[0].path = "/games".into();
+        files.tabs[0].filter = "original".into();
+        let picker = attach(&mut files, 1, Pick::Directory);
+        let (browser, fresh) = files
+            .attach(
+                2,
+                FilePurpose::Reveal { patch: true },
+                "/games/game.zip".into(),
+            )
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(files.tabs[2].path, std::path::Path::new("/games"));
+        assert_ne!(browser, original);
+        assert_ne!(browser, picker);
+        assert!(!files.file_actions_allowed(picker));
+        assert!(files.file_actions_allowed(browser));
+        assert_eq!(files.ordinary_index(Some(browser)), Some(2));
+        assert_eq!(files.ordinary_index(None), Some(0));
+        files.remove_tab(2);
+        assert_eq!(files.current(), Some(picker));
+        files.remove_tab(1);
+        assert_eq!(files.current(), Some(original));
+        assert_eq!(files.tabs[0].filter, "original");
     }
 
     #[test]

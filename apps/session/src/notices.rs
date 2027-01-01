@@ -18,7 +18,9 @@ use std::{
 use uuid::Uuid;
 use wdeck_protocol::{Emphasis, Field, Nav, Page, Style, Toast};
 
+mod download;
 mod feed;
+pub use download::DownloadAction;
 
 const HISTORY_LIMIT: usize = 192;
 const EVENT_LIMIT: usize = 160;
@@ -79,6 +81,7 @@ pub enum Effect {
     List,
     Task(String),
     Gallery(String),
+    Download(DownloadAction),
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +116,7 @@ enum Source {
     Local,
     Media(Option<String>),
     Task(Option<String>),
+    Download(Vec<DownloadAction>),
     System(NativeNotice),
 }
 
@@ -458,7 +462,7 @@ impl Notices {
     pub fn task(&self, id: &str) -> Option<String> {
         self.get(id).and_then(|notice| match &notice.source {
             Source::Task(task) => task.clone(),
-            Source::Local | Source::Media(_) | Source::System(_) => None,
+            Source::Local | Source::Media(_) | Source::System(_) | Source::Download(_) => None,
         })
     }
 
@@ -498,6 +502,7 @@ impl Notices {
                     Source::System(n) if n.pending.is_some() || n.clear_queued => 3,
                     Source::System(_) if !item.live_native(self.owned()) => 0,
                     Source::Task(None) => 0,
+                    Source::Download(_) if item.closed => 0,
                     Source::Local => 1,
                     _ => 2,
                 })
@@ -551,7 +556,7 @@ impl Notice {
     fn active(&self, owned: bool) -> bool {
         !self.closed
             && match &self.source {
-                Source::Local | Source::Task(_) | Source::Media(_) => true,
+                Source::Local | Source::Task(_) | Source::Media(_) | Source::Download(_) => true,
                 Source::System(native) => owned && native.active(),
             }
     }
@@ -565,6 +570,7 @@ impl Notice {
             Source::Local => "wDeck",
             Source::Media(_) => "截图库",
             Source::Task(_) => "任务通知",
+            Source::Download(_) => "下载管理",
             Source::System(native) if !native.app.is_empty() => &native.app,
             Source::System(_) => "系统通知",
         }

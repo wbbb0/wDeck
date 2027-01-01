@@ -39,6 +39,7 @@ impl Target {
 pub struct Browser {
     net: network::Network,
     ordinary: bool,
+    return_at_start: bool,
     layout: u64,
     pub path: PathBuf,
     pub entries: Vec<Item>,
@@ -81,8 +82,36 @@ impl Browser {
         }
     }
 
+    /// A fresh tab locates a file with the same paginated bookmark used
+    /// when navigating back. The listing is still the only row authority.
+    pub fn reveal(path: &Path, return_at_start: bool) -> Option<Self> {
+        let parent = path.parent().filter(|p| p.is_absolute())?;
+        let mut tab = Self::ordinary(parent.to_owned());
+        tab.return_at_start = return_at_start;
+        tab.hidden = path.file_name()?.as_encoded_bytes().starts_with(b".");
+        tab.restoring = Some(Bookmark {
+            focus: BrowseFocus {
+                path: path.to_owned(),
+                index: 0,
+            },
+            offset: 0,
+        });
+        Some(tab)
+    }
+
+    /// A normal bookmark can fall back to a nearby row. A specific patch
+    /// request may never inherit that fallback.
+    pub fn patch_for_file(&self, path: &Path) -> Option<PatchCommand> {
+        let selected = self.selected()?;
+        if selected.directory || selected.path != path {
+            return None;
+        }
+        self.patch_source().map(|(_, command)| command)
+    }
+
     fn share_location(&self) -> bool {
         self.ordinary
+            && !self.return_at_start
             && self.picker.is_none()
             && self.path.as_os_str().is_empty()
             && self.filter.is_empty()
@@ -573,7 +602,7 @@ impl Browser {
         if let Some(p) = self.stack.pop() {
             self.navigate(c, p);
             true
-        } else if !self.path.as_os_str().is_empty() {
+        } else if !self.return_at_start && !self.path.as_os_str().is_empty() {
             self.navigate(c, PathBuf::new());
             true
         } else {
@@ -876,7 +905,9 @@ impl Browser {
             c.render_panel(&mut self.panel, true)
         };
         c.w.set_data(content);
-        let up = if self.path.as_os_str().is_empty() {
+        let up = if self.path.as_os_str().is_empty()
+            || (self.return_at_start && self.stack.is_empty() && self.filter.is_empty())
+        {
             "返回"
         } else {
             "上一级"
@@ -1089,6 +1120,59 @@ mod tests {
         tab.receive(reply);
         tab.invalidate_locations();
         assert_eq!(loaded, tab.target());
+    }
+
+    #[test]
+    fn revealing_a_patch_requires_the_exact_requested_file_on_the_delivered_page() {
+        let path = Path::new("/games/pack.zip");
+        let mut tab = Browser::reveal(path, true).unwrap();
+        let Command::Browse(read) = tab.request(0, 0, tab.restoring.clone()) else {
+            panic!()
+        };
+        assert_eq!(read.path, Path::new("/games"));
+        assert_eq!(read.focus.unwrap().path, path);
+        let mut reply = Listing {
+            browser: read.browser,
+            serial: read.serial,
+            path: read.path,
+            start: 96,
+            total: 98,
+            focus: Some(97),
+            entries: vec![
+                Item::default(),
+                Item {
+                    path: "other.zip".into(),
+                    ..Default::default()
+                },
+            ],
+            patch_rows: vec![1],
+            ..Default::default()
+        };
+        let mut stale = reply.clone();
+        stale.serial -= 1;
+        tab.receive(stale);
+        assert!(tab.patch_for_file(path).is_none());
+        tab.receive(reply.clone());
+        assert!(tab.patch_for_file(path).is_none());
+        let mut tab = Browser::reveal(path, true).unwrap();
+        let Command::Browse(read) = tab.request(0, 0, tab.restoring.clone()) else {
+            panic!()
+        };
+        reply.browser = read.browser;
+        reply.serial = read.serial;
+        reply.entries[1].path = "pack.zip".into();
+        tab.receive(reply);
+        assert_eq!(tab.selected().unwrap().path, path);
+        assert_eq!(
+            tab.patch_for_file(path),
+            Some(PatchCommand::FromFiles {
+                browser: read.browser,
+                serial: read.serial,
+                row: 1,
+            })
+        );
+        tab.entries[1].directory = true;
+        assert!(tab.patch_for_file(path).is_none());
     }
 
     #[test]

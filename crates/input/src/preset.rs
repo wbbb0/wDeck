@@ -205,14 +205,13 @@ choices!(MouseButton {
 });
 choices!(OutputMode {
     KeyboardMouse,
-    Native,
     Gamepad,
     MappedXbox,
 });
 
 impl OutputMode {
     pub const fn private_gamepad(self) -> bool {
-        matches!(self, Self::Native | Self::MappedXbox)
+        matches!(self, Self::MappedXbox)
     }
 
     pub const fn game_mappings(self) -> bool {
@@ -442,18 +441,30 @@ impl Preset {
         }
     }
 
-    pub fn native() -> Self {
+    pub fn mapped_xbox() -> Self {
         Self {
-            mode: OutputMode::Native,
+            mode: OutputMode::MappedXbox,
             ..Self::gamepad()
         }
     }
 
-    pub fn mapped_xbox() -> Self {
-        Self {
-            mode: OutputMode::MappedXbox,
-            ..Self::native()
-        }
+    /// The base Xbox controls retain their original positions and axis values.
+    /// Extra chassis buttons and shortcuts do not change this description.
+    pub fn xbox_identity(&self) -> bool {
+        self.mode == OutputMode::MappedXbox
+            && Button::ALL
+                .iter()
+                .copied()
+                .filter(|b| b.xbox_target().is_some())
+                .all(|button| {
+                    self.fn_button != Some(button)
+                        && *self.resolved_binding(button, false)
+                            == Binding::GamepadButton { button }
+                })
+            && StickSide::ALL.iter().all(|&side| {
+                self.stick_for_layer(side.index(), false).mode == StickMode::Gamepad
+                    && self.xbox_stick_for_layer(side, false) == XboxStick::direct(side)
+            })
     }
 
     pub fn xbox_stick_for_layer(&self, source: StickSide, fn_layer: bool) -> XboxStick {
@@ -559,16 +570,6 @@ impl Preset {
     }
 
     pub fn validate(&self) -> Result<(), PresetError> {
-        if self.mode == OutputMode::Native {
-            let mut fixed = Self::native();
-            fixed.fn_button = self.fn_button;
-            fixed.fn_bindings.clone_from(&self.fn_bindings);
-            return if self.safe_gamepad_fn() && *self == fixed {
-                Ok(())
-            } else {
-                Err(PresetError("native controller mappings are fixed".into()))
-            };
-        }
         if self.mode == OutputMode::Gamepad
             && (!self.safe_gamepad_fn()
                 || self.fn_left_stick.is_some()

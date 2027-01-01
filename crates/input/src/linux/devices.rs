@@ -378,7 +378,7 @@ impl Device {
     }
 
     fn snapshot(&mut self) -> io::Result<PhysicalEvent> {
-        let (held, axes) = self.read_state(None)?;
+        let (held, axes, _) = self.read_state(None)?;
         Ok(PhysicalEvent::Connect {
             info: self.info.clone(),
             held,
@@ -386,22 +386,28 @@ impl Device {
         })
     }
 
-    fn recover(&mut self, native: Option<&mut Vec<PhysicalEvent>>) -> io::Result<PhysicalEvent> {
-        let (held, axes) = self.read_state(native)?;
+    fn recover(
+        &mut self,
+        native: Option<&mut Vec<PhysicalEvent>>,
+    ) -> io::Result<(PhysicalEvent, [i32; 6])> {
+        let (held, axes, raw) = self.read_state(native)?;
         self.frame.clear();
         self.frame_retired = false;
         self.partial_since = None;
-        Ok(PhysicalEvent::Resynchronized {
-            device: self.info.id,
-            held,
-            axes,
-        })
+        Ok((
+            PhysicalEvent::Resynchronized {
+                device: self.info.id,
+                held,
+                axes,
+            },
+            raw,
+        ))
     }
 
     fn read_state(
         &mut self,
         native: Option<&mut Vec<PhysicalEvent>>,
-    ) -> io::Result<(Vec<Button>, [f32; 6])> {
+    ) -> io::Result<(Vec<Button>, [f32; 6], [i32; 6])> {
         let keys = self.raw.get_key_state()?;
         let mut held = Vec::new();
         for (&code, &button) in &self.keys {
@@ -410,6 +416,7 @@ impl Device {
             }
         }
         let mut axes = [0.0; 6];
+        let mut raw = [0; 6];
         // Key-only InputPlumber targets, including the reserved-key keyboard,
         // have no absolute state to query or resynchronize.
         if native.is_some() || !self.axes.is_empty() || self.has_hat.iter().any(|present| *present)
@@ -422,7 +429,8 @@ impl Device {
                 held.extend(self.hat[index]);
             }
             for (&code, &(axis, calibration)) in &self.axes {
-                axes[axis.index()] = calibration.normalize(axis, abs[usize::from(code)].value);
+                raw[axis.index()] = abs[usize::from(code)].value;
+                axes[axis.index()] = calibration.normalize(axis, raw[axis.index()]);
             }
             if let Some(report) = native {
                 // The engine and the native pad must see the same raw snapshot.
@@ -434,7 +442,7 @@ impl Device {
                 );
             }
         }
-        Ok((held, axes))
+        Ok((held, axes, raw))
     }
 
     fn decode(&mut self, event: EventSummary, mut output: impl FnMut(PhysicalEvent)) {
@@ -507,7 +515,17 @@ fn drain_reports(raw: &mut RawDevice, batch: &[InputEvent]) -> Option<bool> {
     for _ in 0..32 {
         match raw.fetch_events() {
             Ok(events) => {
-                last = events.last();
+                last = None;
+                for event in events {
+                    if matches!(
+                        event.destructure(),
+                        EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _)
+                    ) {
+                        // A second overrun invalidates the recovery boundary.
+                        return None;
+                    }
+                    last = Some(event);
+                }
                 if last.is_none() {
                     break;
                 }
@@ -643,30 +661,12 @@ fn resynchronize(
 fn unordered_conflict(
     pending: &[(SystemTime, bool, PhysicalEvent)],
     modifier: Option<Button>,
-    native: bool,
     peer_idle: impl Fn(bool) -> bool,
 ) -> bool {
     let Some(modifier) = modifier else {
         return false;
     };
-    // Only native passthrough guarantees that the modifier cannot change
-    // analog output. Custom layouts can bind even a stick or trigger to Fn.
-    let layer_input = |event: &PhysicalEvent| {
-        if native {
-            matches!(
-                event.sample(),
-                Some((
-                    _,
-                    DeviceSample::Button {
-                        button: SystemKeys::KEYBOARD,
-                        ..
-                    }
-                ))
-            )
-        } else {
-            event.sample().is_some()
-        }
-    };
+    let layer_input = |event: &PhysicalEvent| event.sample().is_some();
     if let Some((_, xbox, _)) = pending
         .iter()
         .find(|(_, _, event)| engine::modifier_sample(event, modifier).is_some())
@@ -701,7 +701,7 @@ pub(super) struct Devices {
     next_scan: Option<Instant>,
     failed: BTreeSet<PathBuf>,
     generation: u64,
-    capture_private: bool,
+    recovered_axes: Option<[i32; 6]>,
     mapped_sources: Option<[u64; 2]>,
     order: ReportOrder,
     raw_events: Vec<InputEvent>,
@@ -716,7 +716,7 @@ impl Devices {
             next_scan: None,
             failed: BTreeSet::new(),
             generation: 0,
-            capture_private: false,
+            recovered_axes: None,
             mapped_sources: None,
             order: ReportOrder::default(),
             raw_events: Vec::new(),
@@ -757,9 +757,9 @@ impl Devices {
         self.opened.values().map(|device| device.raw.as_raw_fd())
     }
 
-    pub fn capture_private(&mut self, enabled: bool, mapped: Option<[u64; 2]>) {
+    pub fn capture_private(&mut self, mapped: Option<[u64; 2]>) {
         self.retire_reports();
-        self.capture_private = enabled;
+        self.recovered_axes = None;
         self.mapped_sources = mapped;
     }
 
@@ -874,15 +874,10 @@ impl Devices {
         Ok(())
     }
 
-    pub fn native_controls(&self, source: &NativeSource) -> Result<gamepad::Controls, OutputLoss> {
-        let device = self
-            .opened
-            .get(&source.target.node)
-            .filter(|device| device.info.id == source.xbox)
-            .ok_or_else(|| OutputLoss::Device("verified Xbox source is unavailable".into()))?;
-        gamepad::Controls::read(&device.raw).map_err(|error| {
-            OutputLoss::Device(format!("resynchronize native Xbox state: {error}"))
-        })
+    /// Present for one poll only, after a real Xbox overrun and a complete
+    /// keyboard read extending through the Xbox snapshot.
+    pub fn recovered_axes(&self) -> Option<[i32; 6]> {
+        self.recovered_axes
     }
 
     pub fn native_queue_drained(&self, source: &NativeSource) -> Result<bool, OutputLoss> {
@@ -953,11 +948,11 @@ impl Devices {
     // order. Only the worker may decide if these levels can still be forwarded.
     fn recover_pair(
         &mut self,
-        native_xbox: Option<u64>,
-        preserve_keyboard: bool,
+        mut preserve_keyboard: bool,
         out: &mut Vec<Result<PhysicalEvent, String>>,
     ) -> bool {
         let mut raw = Vec::new();
+        let mut axes = None;
         for kind in ["xb360", "keyboard"] {
             let Some(device) = self
                 .opened
@@ -970,7 +965,6 @@ impl Devices {
                 return false;
             };
             if kind == "keyboard"
-                && native_xbox.is_some()
                 && preserve_keyboard
                 && !discarded
                 && device.frame.is_empty()
@@ -979,17 +973,32 @@ impl Devices {
                 // Preserve complete modifier transitions, including a tap whose
                 // final level is up. recover_managed_pair consumes these without
                 // launching shortcuts. Never replay superseded Xbox reports.
+                self.recovered_axes = axes;
                 for (_, xbox, event) in self.order.pending.drain(..) {
-                    if !xbox {
+                    if !xbox
+                        && !matches!(
+                            event,
+                            PhysicalEvent::MappedFrameStart { .. }
+                                | PhysicalEvent::MappedFrameEnd { .. }
+                        )
+                    {
                         out.push(Ok(event));
                     }
                 }
                 continue;
             }
-            let native = native_xbox == Some(device.info.id);
-            let Ok(snapshot) = device.recover(native.then_some(&mut raw)) else {
+            let xbox = self
+                .mapped_sources
+                .is_some_and(|ids| ids[0] == device.info.id);
+            let Ok((snapshot, values)) = device.recover(xbox.then_some(&mut raw)) else {
                 return false;
             };
+            if kind == "xb360" {
+                // KEY and ABS use separate ioctls. New input during either
+                // read may leave us with levels that never coexisted.
+                preserve_keyboard &= xbox && queue_empty(device.raw.as_fd());
+                axes = Some(values);
+            }
             out.push(Ok(snapshot));
         }
         self.order.clear();
@@ -997,14 +1006,9 @@ impl Devices {
         true
     }
 
-    pub fn poll(
-        &mut self,
-        now: Instant,
-        native_xbox: Option<u64>,
-        modifier: Option<Button>,
-        out: &mut worker::Batch,
-    ) {
+    pub fn poll(&mut self, now: Instant, modifier: Option<Button>, out: &mut worker::Batch) {
         debug_assert!(out.is_empty());
+        self.recovered_axes = None;
         let mut recovered = Vec::new();
         if self.next_scan.is_none_or(|next| now >= next) {
             self.next_scan = Some(now + SCAN_INTERVAL);
@@ -1055,7 +1059,6 @@ impl Devices {
             } else {
                 None
             };
-            let native = native_xbox == Some(device.info.id);
             if self.raw_events.iter().any(|event| {
                 matches!(
                     event.destructure(),
@@ -1092,8 +1095,8 @@ impl Devices {
                         lost = true;
                         return true;
                     }
-                    return match device.recover(native.then_some(&mut recovered)) {
-                        Ok(snapshot) => {
+                    return match device.recover((mapped && xbox).then_some(&mut recovered)) {
+                        Ok((snapshot, _)) => {
                             out.push(Ok(snapshot));
                             true
                         }
@@ -1149,7 +1152,7 @@ impl Devices {
                             at,
                             clock,
                             xbox,
-                            self.capture_private,
+                            mapped,
                             &mut self.order.pending,
                         );
                     }
@@ -1161,17 +1164,6 @@ impl Devices {
                             xbox,
                             PhysicalEvent::MappedFrameEnd { device: id },
                         ));
-                    } else if native {
-                        // The raw SYN_REPORT completes the same native report.
-                        decode_managed(
-                            device,
-                            event,
-                            at,
-                            clock,
-                            xbox,
-                            self.capture_private,
-                            &mut self.order.pending,
-                        );
                     }
                 }
                 if paired_clock {
@@ -1225,25 +1217,19 @@ impl Devices {
             return;
         }
         if !paired_clock && !lost && !overrun {
-            overrun = unordered_conflict(
-                &self.order.pending,
-                modifier,
-                native_xbox.is_some(),
-                |xbox| {
-                    let kind = if xbox { "xb360" } else { "keyboard" };
-                    self.opened.values().any(|device| {
-                        managed_kind(&self.selectors[device.selector]) == Some(kind)
-                            && device.frame.is_empty()
-                            && !device.frame_retired
-                            && queue_empty(device.raw.as_fd())
-                    })
-                },
-            );
+            overrun = unordered_conflict(&self.order.pending, modifier, |xbox| {
+                let kind = if xbox { "xb360" } else { "keyboard" };
+                self.opened.values().any(|device| {
+                    managed_kind(&self.selectors[device.selector]) == Some(kind)
+                        && device.frame.is_empty()
+                        && !device.frame_retired
+                        && queue_empty(device.raw.as_fd())
+                })
+            });
         }
         if overrun && !lost {
-            // An ambiguous pair needs both snapshots. Even an all-up keyboard
-            // must stop native forwarding before a recovered HAT reaches it.
-            if self.recover_pair(native_xbox, paired_clock, out) {
+            // Preserve keyboard history only with a verified read boundary.
+            if self.recover_pair(paired_clock && self.mapped_sources.is_some(), out) {
                 return;
             }
             lost = true;
@@ -1264,8 +1250,7 @@ impl Devices {
             self.next_scan = None;
             return;
         }
-        // A simultaneous shortcut on the paired keyboard must suspend the pad
-        // before any level is forwarded. NativeControl still checks the route.
+        // Physical release barrier only. Retired reports never authorize output.
         out.extend(recovered.into_iter().map(Ok));
     }
 
@@ -1529,16 +1514,16 @@ mod filter_tests {
                     },
                 )];
                 assert!(
-                    !unordered_conflict(&events, MODIFIER, true, |peer| peer != xbox),
+                    !unordered_conflict(&events, MODIFIER, |peer| peer != xbox),
                     "{button:?} {pressed}"
                 );
-                assert!(unordered_conflict(&events, MODIFIER, true, |_| false));
+                assert!(unordered_conflict(&events, MODIFIER, |_| false));
             }
         }
     }
 
     #[test]
-    fn only_native_can_keep_fn_across_an_unclocked_stick_report() {
+    fn an_unclocked_stick_report_cannot_prove_its_fn_layer() {
         let mut reports = [
             (
                 SystemTime::UNIX_EPOCH,
@@ -1561,10 +1546,9 @@ mod filter_tests {
             ),
         ];
         for _ in 0..2 {
-            assert!(unordered_conflict(&reports, MODIFIER, false, |xbox| xbox));
-            assert!(!unordered_conflict(&reports, MODIFIER, true, |xbox| xbox));
-            assert!(unordered_conflict(&reports, MODIFIER, true, |_| false));
-            assert!(!unordered_conflict(&reports, None, false, |_| false));
+            assert!(unordered_conflict(&reports, MODIFIER, |xbox| xbox));
+            assert!(unordered_conflict(&reports, MODIFIER, |_| false));
+            assert!(!unordered_conflict(&reports, None, |_| false));
             reports.reverse();
         }
     }
@@ -1593,11 +1577,9 @@ mod filter_tests {
             ),
         ];
         for modifier in [Button::Extra, Button::RightTrigger] {
-            assert!(unordered_conflict(&reports, Some(modifier), false, |_| {
-                true
-            }));
+            assert!(unordered_conflict(&reports, Some(modifier), |_| { true }));
         }
-        assert!(!unordered_conflict(&reports, MODIFIER, false, |_| true));
+        assert!(!unordered_conflict(&reports, MODIFIER, |_| true));
     }
 
     #[test]
@@ -1618,17 +1600,16 @@ mod filter_tests {
         };
         let mut reports = [key(true, Button::Up), key(false, Button::BackLeft)];
         for _ in 0..2 {
-            assert!(unordered_conflict(&reports, MODIFIER, true, idle));
-            assert!(!unordered_conflict(&reports[..1], MODIFIER, true, idle));
+            assert!(unordered_conflict(&reports, MODIFIER, idle));
+            assert!(!unordered_conflict(&reports[..1], MODIFIER, idle));
             reports.reverse();
         }
         writer.write_all(&[1]).unwrap();
-        assert!(unordered_conflict(&reports[..1], MODIFIER, true, idle));
-        assert!(unordered_conflict(&reports[1..], MODIFIER, true, idle));
-        assert!(!unordered_conflict(
+        assert!(unordered_conflict(&reports[..1], MODIFIER, idle));
+        assert!(unordered_conflict(&reports[1..], MODIFIER, idle));
+        assert!(unordered_conflict(
             &[key(true, Button::South)],
             MODIFIER,
-            true,
             idle
         ));
         drop(writer);
@@ -1652,7 +1633,7 @@ mod filter_tests {
                     normalized: raw as f32 / 32767.,
                 },
             ));
-            devices.poll(now, None, None, &mut out);
+            devices.poll(now, None, &mut out);
             assert!(
                 matches!(out.as_slice(),[Ok(PhysicalEvent::Axis {raw:value,..})] if *value == raw)
             );

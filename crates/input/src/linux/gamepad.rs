@@ -1,7 +1,7 @@
 use super::devices::VIRTUAL_NAME;
 use crate::wake::{readable, wait, Wake};
 use crate::{
-    Axis, AxisCalibration, OutputButton, OutputEvent, OutputLoss, StickConfig, StickMode,
+    Axis, AxisCalibration, Button, OutputButton, OutputEvent, OutputLoss, StickConfig, StickMode,
     XboxTarget, XBOX_KEYS,
 };
 use evdev::{
@@ -393,73 +393,110 @@ impl Controls {
 
 #[derive(Default)]
 pub(super) struct MappedReport {
-    desired: Controls,
+    axes: [i32; 6],
     hat: [bool; 4],
-    dirty: bool,
+    digital_triggers: [bool; 2],
+    edges: Vec<(Button, XboxTarget, bool)>,
+    staged: Vec<InputEvent>,
 }
 
 impl MappedReport {
     pub fn accept(&mut self, event: OutputEvent) -> Result<(), OutputLoss> {
         match event {
             OutputEvent::RawAxis(axis, raw) => {
-                let raw = raw.clamp(
+                self.axes[axis.index()] = raw.clamp(
                     if axis.trigger() { 0 } else { -32768 },
                     if axis.trigger() { 255 } else { 32767 },
                 );
-                self.dirty |= self
-                    .desired
-                    .update(ABS, super::devices::default_axis(axis), raw);
             }
-            OutputEvent::Button(OutputButton::Gamepad(button), pressed) => {
-                match button.xbox_target() {
-                    Some(XboxTarget::Key(code)) => {
-                        self.dirty |= self.desired.update(KEY, code, i32::from(pressed))
-                    }
-                    Some(XboxTarget::Hat(direction)) => {
-                        self.hat[direction] = pressed;
-                        let [up, right, down, left] = self.hat;
-                        self.dirty |=
-                            self.desired
-                                .update(ABS, 16, i32::from(right) - i32::from(left));
-                        self.dirty |= self
-                            .desired
-                            .update(ABS, 17, i32::from(down) - i32::from(up));
-                    }
-                    _ => return Err("invalid digital Xbox target".into()),
+            OutputEvent::Button(OutputButton::Gamepad(button), down) => {
+                let Some(target) = button.xbox_target() else {
+                    return Err("invalid digital Xbox target".into());
+                };
+                // Bound a faulty producer too. A hardware report has at most
+                // 64 samples, each changing up to four stick directions.
+                if self.edges.len() >= 512 {
+                    return Err("private Xbox report too large".into());
                 }
+                self.edges.push((button, target, down));
             }
             _ => return Err("invalid private Xbox event".into()),
         }
         Ok(())
     }
 
+    fn axis(&mut self, emitted: &mut Controls, axis: Axis) {
+        let code = super::devices::default_axis(axis);
+        let value =
+            if axis.trigger() && self.digital_triggers[usize::from(axis == Axis::RightTrigger)] {
+                255
+            } else {
+                self.axes[axis.index()]
+            };
+        if emitted.update(ABS, code, value) {
+            self.staged.push(InputEvent::new(ABS, code, value));
+        }
+    }
+
+    fn finish_segment(&mut self, emitted: &mut Controls) {
+        // A HAT reversal decodes to two different buttons. Resolve them
+        // together so direct left-to-right never injects a neutral sample.
+        let [up, right, down, left] = self.hat;
+        for (code, value) in [
+            (16, i32::from(right) - i32::from(left)),
+            (17, i32::from(down) - i32::from(up)),
+        ] {
+            if emitted.update(ABS, code, value) {
+                self.staged.push(InputEvent::new(ABS, code, value));
+            }
+        }
+        if self
+            .staged
+            .last()
+            .is_some_and(|event| event.event_type().0 != 0)
+        {
+            self.staged.push(InputEvent::new(0, 0, 0));
+        }
+    }
+
     pub fn flush(&mut self, emitted: &mut Controls, pad: &Gamepad) -> io::Result<()> {
-        if !std::mem::take(&mut self.dirty) {
-            return Ok(());
-        }
-        let mut report = [InputEvent::new(0, 0, 0); XBOX_KEYS.len() + XBOX_AXES.len() + 1];
-        let mut count = 0;
-        for (index, (_, code)) in XBOX_KEYS.into_iter().enumerate() {
-            let value = self.desired.keys[index];
-            if emitted.keys[index] != value {
-                report[count] = InputEvent::new(KEY, code, i32::from(value));
-                count += 1;
+        // Only after arbitration and authorization. Stage each digital
+        // reversal in a new segment, with a single write for the whole report.
+        let mut seen = 0u32;
+        for i in 0..self.edges.len() {
+            let (button, target, down) = self.edges[i];
+            let bit = 1u32 << button as u8;
+            if seen & bit != 0 {
+                self.finish_segment(emitted);
+                seen = 0;
+            }
+            seen |= bit;
+            match target {
+                XboxTarget::Key(code) => {
+                    if emitted.update(KEY, code, i32::from(down)) {
+                        self.staged
+                            .push(InputEvent::new(KEY, code, i32::from(down)));
+                    }
+                }
+                XboxTarget::Hat(direction) => self.hat[direction] = down,
+                XboxTarget::Trigger(axis) => {
+                    self.digital_triggers[usize::from(axis == Axis::RightTrigger)] = down;
+                    self.axis(emitted, axis);
+                }
             }
         }
-        for (index, code) in XBOX_AXES.into_iter().enumerate() {
-            let value = self.desired.axes[index];
-            if emitted.axes[index] != value {
-                report[count] = InputEvent::new(ABS, code, value);
-                count += 1;
-            }
+        self.edges.clear();
+        for &axis in Axis::ALL {
+            self.axis(emitted, axis);
         }
-        if count != 0 {
-            if let Err(error) = pad.emit(&report[..=count]) {
+        self.finish_segment(emitted);
+        if !self.staged.is_empty() {
+            let result = pad.emit(&self.staged);
+            self.staged.clear();
+            if let Err(error) = result {
                 emitted.fence_all();
                 return Err(error);
             }
-            emitted.keys = self.desired.keys;
-            emitted.axes = self.desired.axes;
         }
         Ok(())
     }
@@ -687,6 +724,95 @@ fn rumble(data: FFEffectData) -> Option<FFEffectData> {
 mod tests {
     use super::*;
     use std::sync::mpsc::{self, Receiver};
+
+    #[test]
+    fn same_report_edges_are_ordered_and_sticks_and_hat_use_the_final_value() {
+        use crate::Button::*;
+        use std::os::unix::net::UnixDatagram;
+        let (tx, rx) = UnixDatagram::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let mut pad = Gamepad::test_handle();
+        Arc::get_mut(&mut pad).unwrap().writer = tx.into();
+        let mut emitted = Controls::default();
+        let mut report = MappedReport::default();
+        let key = |button, down| OutputEvent::Button(OutputButton::Gamepad(button), down);
+        report.accept(key(Left, true)).unwrap();
+        report.flush(&mut emitted, &pad).unwrap();
+        let read = || {
+            let mut raw = [0; 8192];
+            let mut events = Vec::new();
+            while let Ok(n) = rx.recv(&mut raw) {
+                for event in raw[..n]
+                    .as_chunks::<{ std::mem::size_of::<InputEvent>() }>()
+                    .0
+                {
+                    let (code, value) = event.split_at(event.len() - 4);
+                    events.push((
+                        u16::from_ne_bytes(code[code.len() - 2..].try_into().unwrap()),
+                        i32::from_ne_bytes(value.try_into().unwrap()),
+                    ));
+                }
+            }
+            events
+        };
+        assert_eq!(read(), [(16, -1), (0, 0)]);
+        for event in [
+            key(East, true),
+            key(South, true),
+            key(East, false),
+            key(Left, false),
+            key(Right, true),
+            key(South, false),
+            OutputEvent::RawAxis(Axis::RightX, 7),
+            OutputEvent::RawAxis(Axis::RightX, -9),
+        ] {
+            report.accept(event).unwrap();
+        }
+        assert!(read().is_empty());
+        report.flush(&mut emitted, &pad).unwrap();
+        assert_eq!(
+            read(),
+            [
+                (305, 1),
+                (304, 1),
+                (0, 0),
+                (305, 0),
+                (304, 0),
+                (3, -9),
+                (16, 1),
+                (0, 0)
+            ]
+        );
+        for event in [
+            key(LeftTrigger, true),
+            key(LeftTrigger, false),
+            OutputEvent::RawAxis(Axis::LeftTrigger, 81),
+        ] {
+            report.accept(event).unwrap();
+        }
+        report.flush(&mut emitted, &pad).unwrap();
+        assert_eq!(read(), [(2, 255), (0, 0), (2, 81), (0, 0)]);
+        for down in [true, false] {
+            report.accept(key(Up, down)).unwrap();
+        }
+        report.flush(&mut emitted, &pad).unwrap();
+        assert_eq!(read(), [(17, -1), (0, 0), (17, 0), (0, 0)]);
+    }
+
+    #[test]
+    fn uncertain_xbox_write_fences_every_output() {
+        // test_handle has a read-only fd, so the real write must fail.
+        let pad = Gamepad::test_handle();
+        let mut emitted = Controls::default();
+        let mut report = MappedReport::default();
+        report
+            .accept(OutputEvent::RawAxis(Axis::RightTrigger, 113))
+            .unwrap();
+        assert!(report.flush(&mut emitted, &pad).is_err());
+        assert!(emitted.keys.iter().all(|pressed| *pressed));
+        assert!(emitted.axes.iter().all(|value| *value != 0));
+        assert!(emitted.neutralize(&pad).is_err());
+    }
 
     #[test]
     fn native_gate_uses_raw_center_and_excludes_guide() {
@@ -1067,6 +1193,22 @@ mod tests {
                 (ABS, 16, 0),
                 (0, 0, 0)
             ]
+        );
+        assert!(state.centered());
+
+        let mut mapped = MappedReport::default();
+        for down in [true, false] {
+            mapped
+                .accept(OutputEvent::Button(
+                    OutputButton::Gamepad(crate::Button::South),
+                    down,
+                ))
+                .unwrap();
+        }
+        mapped.flush(&mut state, &pad).unwrap();
+        assert_eq!(
+            read_report(&mut game),
+            [(KEY, 0x130, 1), (0, 0, 0), (KEY, 0x130, 0), (0, 0, 0)]
         );
         assert!(state.centered());
 

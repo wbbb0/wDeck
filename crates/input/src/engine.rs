@@ -1,5 +1,6 @@
 mod gestures;
 mod mapped;
+mod recovery;
 mod routing;
 use self::routing::Routing;
 
@@ -159,6 +160,7 @@ struct Device {
     keyboard: bool,
     lease: std::sync::Arc<()>,
     quick_press: Option<gestures::QuickPress>,
+    available: Buttons,
     held: Buttons,
     blocked: Buttons,
     axes: [f32; 6],
@@ -341,12 +343,6 @@ impl Engine {
             Destination::Output(OutputButton::Key(key)) if exact_focus => {
                 self.effects.push(Effect::KeyboardOutput { key, pressed });
             }
-            Destination::Output(OutputButton::Gamepad(button))
-                if self.mapped_mode()
-                    && matches!(button, Button::LeftTrigger | Button::RightTrigger) =>
-            {
-                self.mapped.digital_triggers[usize::from(button == Button::RightTrigger)] = pressed;
-            }
             Destination::Output(button) => self.out(OutputEvent::Button(button, pressed)),
             Destination::Navigation(_) | Destination::Keyboard(..) | Destination::Routed(..) => {
                 let pressed_at = if pressed { self.source_time } else { None };
@@ -486,10 +482,6 @@ impl Engine {
         }
     }
 
-    pub fn native(&self) -> bool {
-        self.preset.mode == OutputMode::Native
-    }
-
     pub(crate) fn can_route_gamepad(&self) -> bool {
         !self.pending
             && self.preset.mode.private_gamepad()
@@ -498,11 +490,8 @@ impl Engine {
 
     pub(crate) fn private_fn_held(&self) -> bool {
         self.devices.iter().any(|(&id, device)| {
-            (if self.mapped_mode() {
-                self.mapped.includes(id)
-            } else {
-                device.controller == Controller::InputPlumber
-            }) && (device.fn_active || self.modifier().is_some_and(|b| device.held.contains(b)))
+            self.mapped.includes(id)
+                && (device.fn_active || self.modifier().is_some_and(|b| device.held.contains(b)))
         })
     }
 
@@ -513,56 +502,18 @@ impl Engine {
             && self.keyboard_token.is_none()
             && self.keyboard_pending_until.is_none()
             && !self.devices.iter().any(|(&id, device)| {
-                if self.mapped_mode() {
-                    self.mapped.includes(id)
-                        && (self.observing(id)
-                            || device
-                                .held
-                                .takes_over(device.keyboard && self.keys.quick_hold()))
-                } else {
-                    device.controller == Controller::InputPlumber
-                        && (self.observing(id)
-                            || device
-                                .held
-                                .takes_over(device.keyboard && self.keys.quick_hold())
-                            || (device.fn_active
-                                || self.modifier().is_some_and(|b| device.held.contains(b)))
-                                && !self.native_fn_continues(id))
-                }
-            })
-    }
-
-    // The verified keyboard is not an Xbox control. Its live modifier can
-    // preserve an existing lease, never authorize or resume one.
-    fn native_fn_continues(&self, id: u64) -> bool {
-        let Some([xbox, keyboard]) = self.mapped.sources else {
-            return false;
-        };
-        self.private_route.forwarding()
-            && (id == xbox || id == keyboard)
-            && self.modifier() == Some(Button::BackLeft)
-            && self.devices.get(&keyboard).is_some_and(|d| {
-                d.controller == Controller::InputPlumber
-                    && d.fn_active
-                    && d.held.contains(Button::BackLeft)
-                    && !d.blocked.contains(Button::BackLeft)
-            })
-            && self.devices.get(&xbox).is_some_and(|d| {
-                d.controller == Controller::InputPlumber
-                    && d.fn_active
-                    && !d.held.contains(Button::BackLeft)
+                self.mapped.includes(id)
+                    && (self.observing(id)
+                        || device
+                            .held
+                            .takes_over(device.keyboard && self.keys.quick_hold()))
             })
     }
 
     pub(crate) fn private_gamepad_released(&self) -> bool {
-        self.devices.iter().all(|(&id, device)| {
-            device.held.is_empty()
-                || if self.mapped_mode() {
-                    !self.mapped.includes(id)
-                } else {
-                    device.controller != Controller::InputPlumber
-                }
-        })
+        self.devices
+            .iter()
+            .all(|(&id, device)| device.held.is_empty() || !self.mapped.includes(id))
     }
 
     pub fn keyboard_captured(&self) -> bool {
@@ -641,7 +592,6 @@ impl Engine {
         self.neutralize_gamepad();
         self.gamepad = None;
         self.mapped.axes = [0; 6];
-        self.mapped.digital_triggers = [false; 2];
         self.motion = RelativeMotion::default();
         self.scroll = RelativeMotion::default();
         self.last_tick = None;
@@ -1181,6 +1131,7 @@ impl Engine {
                     keyboard: info.path == "inputplumber:keyboard",
                     lease: std::sync::Arc::new(()),
                     quick_press: None,
+                    available: info.buttons.iter().copied().collect(),
                     held: held.into_iter().collect(),
                     blocked: Buttons::default(),
                     axes,
@@ -1314,26 +1265,14 @@ impl Engine {
     pub(crate) fn recover_managed_pair(
         &mut self,
         id: u64,
-        batch: &mut Vec<Result<PhysicalEvent, String>>,
+        batch: &mut crate::worker::Batch,
+        recovered_axes: Option<[i32; 6]>,
     ) -> bool {
-        let modifier = self.modifier();
-        let mut suspend = !self.native() || !self.mapped.includes(id) || self.private_fn_held();
+        if recovered_axes.is_some_and(|raw| self.restore_xbox(id, batch, raw)) {
+            return false;
+        }
         batch.retain(|event| {
             let (device, button, pressed) = match event {
-                Ok(PhysicalEvent::Disconnect { device }) if self.shares_controller(id, *device) => {
-                    suspend = true;
-                    return true;
-                }
-                Ok(PhysicalEvent::Resynchronized { device, held, .. })
-                    if self.shares_controller(id, *device) =>
-                {
-                    // A keyboard snapshot cannot rule out a complete Fn tap.
-                    // Only a verified Xbox snapshot with intact keyboard edges
-                    // can preserve an already active native route.
-                    suspend |= self.mapped.sources.is_none_or(|[xbox, _]| xbox != *device)
-                        || modifier.is_some_and(|button| held.contains(&button));
-                    return true;
-                }
                 Ok(PhysicalEvent::QuickEdge {
                     device, pressed, ..
                 }) => (*device, Button::QuickAccess, *pressed),
@@ -1348,7 +1287,6 @@ impl Engine {
             if !self.shares_controller(id, device) {
                 return true;
             }
-            suspend |= Some(button) == modifier;
             let peer = self.devices.get_mut(&device).expect("connected pair");
             if pressed {
                 peer.held.insert(button);
@@ -1379,7 +1317,7 @@ impl Engine {
                 )
             });
         }
-        suspend
+        true
     }
 
     fn stop_controller(&mut self, id: u64) {
@@ -1580,7 +1518,7 @@ impl Engine {
                 && self.keyboard_shortcut(button, fn_layer)
                 && (!self.mapped_mode()
                     || self.mapped_input(id)
-                    || keyboard && self.mapped.includes(id))
+                    || (keyboard || self.keyboard_captured()) && self.mapped.includes(id))
             {
                 self.toggle_keyboard(id, now);
             } else if owner.is_some_and(|o| o.layer != InputLayer::Foreground) {
@@ -1615,7 +1553,7 @@ impl Engine {
                         self.bind_action(source, action, now);
                     }
                 }
-            } else if !self.native() {
+            } else {
                 let action = BindingAction::button(&self.preset, button, fn_layer);
                 if !matches!(action, BindingAction::Disabled)
                     && (self.preset.mode != OutputMode::Gamepad || self.claim_gamepad(id))
@@ -1631,8 +1569,6 @@ impl Engine {
     pub(crate) fn modifier(&self) -> Option<Button> {
         if matches!(self.target, Target::Ui { .. }) {
             Some(SystemKeys::UI_MODIFIER)
-        } else if self.native() && !self.keyboard_shortcut(Button::Up, true) {
-            None
         } else {
             self.preset.fn_button
         }

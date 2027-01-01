@@ -226,11 +226,7 @@ impl Engine {
     }
 
     pub(super) fn private_pad_allowed(&self) -> bool {
-        if self.native() {
-            self.owns_pad()
-        } else {
-            self.routing.pad.any_foreground
-        }
+        self.routing.pad.any_foreground
     }
 
     pub(super) fn bottom_owner(&self) -> Option<InputOwner> {
@@ -263,6 +259,9 @@ impl Engine {
         let next = Pad::compile(Some(&routes));
         self.routing.changed(&next, now);
         let old = self.routing.pad;
+        if self.mapped.active && !old.full_foreground && next.full_foreground {
+            self.mapped.resume_after = Some(now);
+        }
         let changed =
             |device: &Device, source| old.owner(device, source) != next.owner(device, source);
         // Disarm only the sources that lost their lease, before exposing the new table.

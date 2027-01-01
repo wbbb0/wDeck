@@ -17,32 +17,25 @@ ARCH = {"arm64": "aarch64", "x86_64": "x86_64"}
 def materials(stage, target, version="2"):
     """Build-time sources only. Installed tools never install these materials."""
     installer = SIGN["api"]["INSTALL"]
-    if version not in ("1", "2"):
-        raise SystemExit("Unsupported release format")
-    expected = installer["required_files"](target)
-    if target == "armada-aarch64":
-        expected |= installer["ARM_HANDOFF"] | installer["ARM_MANAGER"]
-        if version == "2":
-            for name in installer["ARM_DESKTOP"]:
-                shutil.copyfile(TOOLS / Path(name).name, stage / name)
-            expected |= installer["ARM_DESKTOP"]
-            for name in installer["SYSTEM_COMPONENTS"]["power"]:
-                dest = stage / name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                source = (stage / "platform/armada/handheld.py" if dest.name == "handheld.py"
-                          else TOOLS.parent / "platform/armada/power" / dest.name)
-                shutil.copyfile(source, dest)
-            helper = runpy.run_path(str(TOOLS / "install-update-helper.py"))
-            sources = {"update-helper": (TOOLS.parent / "platform/armada/update-helper").read_bytes(),
-                       "service": helper["SERVICE"], "policy.rules": helper["POLICY"]}
-            for name, data in sources.items():
-                dest = stage / "system/armada-update" / name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(data)
-            expected |= installer["SYSTEM_FILES"]
+    expected = SIGN["delivery_files"](target, version)
+    if target == "armada-aarch64" and version == "2":
+        for name in installer["ARM_DESKTOP"]:
+            shutil.copyfile(TOOLS / Path(name).name, stage / name)
+        for name in installer["SYSTEM_COMPONENTS"]["power"]:
+            dest = stage / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            source = (stage / "platform/armada/handheld.py" if dest.name == "handheld.py"
+                      else TOOLS.parent / "platform/armada/power" / dest.name)
+            shutil.copyfile(source, dest)
+        helper = runpy.run_path(str(TOOLS / "install-update-helper.py"))
+        sources = {"update-helper": (TOOLS.parent / "platform/armada/update-helper").read_bytes(),
+                   "service": helper["SERVICE"], "policy.rules": helper["POLICY"]}
+        for name, data in sources.items():
+            dest = stage / "system/armada-update" / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
     if version == "2":
         installer["write_layout"](stage, target)
-        expected |= {installer["LAYOUT"]}
     actual = {p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file()} | {"SHA256SUMS"}
     if actual != expected:
         raise SystemExit(f"Package layout differs from installer: {sorted(actual ^ expected)}")

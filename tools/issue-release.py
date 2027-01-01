@@ -19,12 +19,13 @@ API = SIGN["api"]
 INSTALL = API["INSTALL"]
 SERIAL_LIMIT = API["MAX_SERIAL"]
 ARM = "armada-aarch64"
-REQUIRED = (INSTALL["required_files"](ARM) | INSTALL["ARM_HANDOFF"] | INSTALL["ARM_MANAGER"]) - {"SHA256SUMS"}
+REQUIRED = SIGN["delivery_files"](ARM, "1") - {"SHA256SUMS"}
+REQUIRED_V2 = SIGN["delivery_files"](ARM, "2") - {"SHA256SUMS"}
 
 def complete_arm(files):
     names = set(files)
     if INSTALL["LAYOUT"] in names:
-        return names == REQUIRED | INSTALL["SYSTEM_FILES"] | {INSTALL["LAYOUT"]}
+        return names == REQUIRED_V2
     return names in (REQUIRED, REQUIRED - INSTALL["ARM_MANAGER"])
 
 

@@ -84,6 +84,7 @@ class Migration(unittest.TestCase):
         (root / "licenses/UnRAR.txt").write_text("fixture " + tag)
         (root / "SHA256SUMS").unlink()
         if version == 2:
+            shutil.copyfile(TOOLS / "desktop-shortcut.py", root / "platform/armada/desktop-shortcut.py")
             API["INSTALL"]["write_layout"](root, "armada-aarch64")
             (root / API["INSTALL"]["LAYOUT"]).chmod(0o600)
         BUILD["seal"](root)

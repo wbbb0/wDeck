@@ -15,6 +15,21 @@ import time
 api = runpy.run_path(str(Path(__file__).resolve().with_name("wdeck-update.py")))
 
 
+def delivery_files(target, version):
+    """Exact publisher output. Recovery accepts additional historical layouts."""
+    install = api["INSTALL"]
+    if version not in ("1", "2"):
+        raise SystemExit("Unsupported release format")
+    files = install["required_files"](target)
+    if target == install["TARGETS"]["aarch64"]:
+        files |= install["ARM_HANDOFF"] | install["ARM_MANAGER"]
+        if version == "2":
+            files |= install["ARM_DESKTOP"] | install["SYSTEM_FILES"]
+    if version == "2":
+        files.add(install["LAYOUT"])
+    return files
+
+
 def inspect_package(archive):
     size = archive.stat().st_size
     tag = archive.name.removesuffix(".tar.xz")

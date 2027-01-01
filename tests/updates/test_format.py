@@ -147,7 +147,11 @@ class Format(unittest.TestCase):
         self.assertIn("system/power/handheld.py", group["files"])
         seal(self.root)
         self.pack()
-        self.inspect()
+        _, hashes = self.inspect()
+        complete = runpy.run_path(str(TOOLS / "issue-release.py"))["complete_arm"]
+        self.assertTrue(complete(hashes))
+        self.assertFalse(complete(hashes.keys() - INSTALL["ARM_DESKTOP"]))
+        self.assertFalse(complete(hashes.keys() | {"extra"}))
         INSTALL["verify_scripts"](self.root, INSTALL["SYSTEM_FILES"])
 
     def test_missing_or_mixed_component_and_undeclared_material_are_rejected(self):

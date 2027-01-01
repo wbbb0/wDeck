@@ -134,6 +134,8 @@ class Format(unittest.TestCase):
         delivery["materials"](self.root, target)
         self.assertEqual((self.root / "system/armada-update/service").read_bytes(), helper["SERVICE"])
         self.assertEqual((self.root / "system/armada-update/policy.rules").read_bytes(), helper["POLICY"])
+        self.assertEqual((self.root / "platform/armada/desktop-shortcut.py").read_bytes(),
+                         (TOOLS / "desktop-shortcut.py").read_bytes())
         power = INSTALL["SYSTEM_COMPONENTS"]["power"]
         self.assertIn("system/power/handheld.py", power)
         for name in power:

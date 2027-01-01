@@ -172,7 +172,14 @@ class Installer(unittest.TestCase):
                 SHORTCUT["apply"](self.home,remove)
             finally:
                 os.umask(before)
+        inspect = SHORTCUT["status"]
+        self.assertEqual(inspect(self.home), "absent")
+        self.assertFalse(app.parent.exists())
         run()
+        self.assertEqual(inspect(self.home), "installed")
+        item.unlink()
+        self.assertEqual(inspect(self.home), "incomplete")
+        self.assertFalse(item.exists())
         run()
         self.assertTrue(os.access(item,os.X_OK))
         self.assertIn("/wdeck/start-desktop", item.read_text())
@@ -180,6 +187,7 @@ class Installer(unittest.TestCase):
         self.assertEqual(launcher.read_bytes(), SHORTCUT["LAUNCHER"])
         self.assertEqual(item.read_bytes(),app.read_bytes())
         item.write_text("unrelated")
+        self.assertEqual(inspect(self.home), "conflict")
         with self.assertRaises(SystemExit):
             run(True)
         self.assertTrue(app.exists())

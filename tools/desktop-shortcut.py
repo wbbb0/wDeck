@@ -82,8 +82,7 @@ X-wDeck-Shortcut=1
     return data.encode()
 
 
-def apply(home, remove):
-    os.umask(0o077)
+def plan(home, remove=False, *, inspect=False):
     home = home.resolve(strict=True)
     root = home / ".local/share/wdeck"
     if not remove:
@@ -102,6 +101,9 @@ def apply(home, remove):
         if not directory.exists():
             if remove:
                 continue
+            if inspect:
+                targets.append((path, data))
+                continue
             directory.mkdir(parents=True, mode=0o700)
         st = directory.lstat()
         check(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022,
@@ -109,7 +111,7 @@ def apply(home, remove):
         if path.is_symlink() or path.exists():
             st = path.lstat()
             check(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid() and
-                  st.st_size == len(data) and path.read_bytes() == data,
+                  not st.st_mode & 0o022 and st.st_size == len(data) and path.read_bytes() == data,
                   "an unrelated file already uses the wDeck shortcut name")
             if remove:
                 targets.append((path, data))
@@ -117,6 +119,22 @@ def apply(home, remove):
                 check(st.st_mode & 0o100, "existing shortcut is not executable")
         elif not remove:
             targets.append((path, data))
+    return targets, len(items)
+
+
+def status(home):
+    try:
+        missing, total = plan(home, inspect=True)
+    except (OSError, ValueError, SystemExit):
+        return "conflict"
+    if not missing:
+        return "installed"
+    return "absent" if len(missing) == total else "incomplete"
+
+
+def apply(home, remove):
+    os.umask(0o077)
+    targets, _ = plan(home, remove)
     for path, data in (reversed(targets) if remove else targets):
         if remove:
             path.unlink()
@@ -133,5 +151,11 @@ def apply(home, remove):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--remove", action="store_true")
-    apply(Path.home(), cli.parse_args().remove)
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--remove", action="store_true")
+    mode.add_argument("--status", action="store_true")
+    options = cli.parse_args()
+    if options.status:
+        print(status(Path.home()))
+    else:
+        apply(Path.home(), options.remove)

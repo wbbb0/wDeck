@@ -53,7 +53,8 @@ SYSTEM_COMPONENTS = {
         "update-helper", "service", "policy.rules")},
 }
 SYSTEM_FILES = set().union(*SYSTEM_COMPONENTS.values())
-ALLOWED = LEGACY_ALLOWED | SYSTEM_FILES | {LAYOUT}
+ARM_DESKTOP = {"platform/armada/desktop-shortcut.py"}
+ALLOWED = LEGACY_ALLOWED | SYSTEM_FILES | ARM_DESKTOP | {LAYOUT}
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
 TREE_DIRS = DIRS | {"system", "system/power", "system/armada-update"}
 SHELL_COMMANDS = {"arm", "entry", "enter", "supervise", "startup", "wdeck-login"}
@@ -78,7 +79,8 @@ def compatible(installed, marker, machine):
         for files in SYSTEM_COMPONENTS.values():
             check(not system & files or files <= system, "incomplete system component")
         check(not system or machine == "aarch64", "incompatible system materials")
-        installed = installed - SYSTEM_FILES - {LAYOUT}
+        check(not installed & ARM_DESKTOP or machine == "aarch64", "incompatible desktop entry")
+        installed = installed - SYSTEM_FILES - ARM_DESKTOP - {LAYOUT}
     if marker is None:
         check(machine == "aarch64" and FILES <= installed <= FILES | OPTIONAL,
               "missing platform marker or incompatible legacy release")
@@ -399,7 +401,7 @@ def verify_scripts(root, installed):
     for name in SHELL_COMMANDS | {"controller.sh"}:
         if "platform/armada/" + name in installed:
             subprocess.run(["/usr/bin/bash", "-n", root/"platform/armada"/name], check=True, timeout=8)
-    for name in (ARM_OLED | ARM_HANDOFF | ARM_MANAGER) & installed:
+    for name in (ARM_OLED | ARM_HANDOFF | ARM_MANAGER | ARM_DESKTOP) & installed:
         compile((root / name).read_bytes(), name, "exec", dont_inherit=True)
     for name in SYSTEM_FILES & installed:
         if name.endswith(".py") or Path(name).name in ("lease", "fan-service", "update-helper"):

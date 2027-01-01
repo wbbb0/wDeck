@@ -23,6 +23,9 @@ def materials(stage, target, version="2"):
     if target == "armada-aarch64":
         expected |= installer["ARM_HANDOFF"] | installer["ARM_MANAGER"]
         if version == "2":
+            for name in installer["ARM_DESKTOP"]:
+                shutil.copyfile(TOOLS / Path(name).name, stage / name)
+            expected |= installer["ARM_DESKTOP"]
             for name in installer["SYSTEM_COMPONENTS"]["power"]:
                 dest = stage / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -65,8 +68,9 @@ def assemble(archive, arch):
         dest.chmod(0o755 if dest.name == "wdeck-login" else 0o644)
         with dest.open("rb") as file:
             checksum = hashlib.file_digest(file, "sha256").hexdigest()
-        # The optional ARM desktop shortcut is the only tool outside the tar.
-        if source.name != "desktop-shortcut.py" and hashes["platform/armada/" + dest.name] != checksum:
+        # Legacy ARM packages shipped the desktop shortcut separately.
+        embedded = hashes.get("platform/armada/" + dest.name)
+        if (embedded is not None or source.name != "desktop-shortcut.py") and embedded != checksum:
             raise SystemExit(f"Different inside and outside the release: {dest.name}")
         checksums[dest.name] = checksum
     manifest = archive.parent / "SHA256SUMS"

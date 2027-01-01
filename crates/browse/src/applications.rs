@@ -248,6 +248,7 @@ fn is_desktop_app(id: &str, values: &BTreeMap<String, String>) -> bool {
                 leaf,
                 "steam"
                     | "steam.sh"
+                    | "launch-steam"
                     | "-applaunch"
                     | "com.valvesoftware.steam"
                     | "steamos-session-select"
@@ -509,6 +510,11 @@ mod tests {
             &system,
             "game.desktop",
             "Type=Application\nName=Steam game\nExec=steam steam://rungameid/12345",
+        );
+        write(
+            &system,
+            "armada-steam-alias.desktop",
+            "Type=Application\nName=Steam wrapper\nExec=/usr/libexec/armada/launch-steam --desktop",
         );
         write(
             &system,

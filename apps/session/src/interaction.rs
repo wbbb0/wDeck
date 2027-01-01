@@ -474,8 +474,15 @@ impl Core {
             {
                 self.set_preview_blur(&id, blurred)?
             }
-            Command::Application { id, pin } if r == Role::Home && self.pages.view(r).is_none() => {
-                self.application(&id, pin)?
+            Command::LaunchApplication { id }
+                if r == Role::Home && self.pages.view(r).is_none() =>
+            {
+                self.application(&id)?
+            }
+            Command::ShowInFrequent { id, show }
+                if r == Role::Home && self.pages.view(r).is_none() =>
+            {
+                self.show_in_frequent(&id, show)?
             }
             Command::Gallery(request) if r == pages::GALLERY => self.gallery_request(request)?,
             Command::Open(route)
@@ -784,7 +791,7 @@ impl Core {
             }
             Update::Applications(apps, steam) => {
                 self.apps = apps;
-                self.icons.steam = steam;
+                self.steam_icon = steam;
                 self.icons.revision = self.icons.revision.wrapping_add(1);
                 self.emit_applications();
                 self.cards();

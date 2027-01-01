@@ -311,6 +311,7 @@ fn core_lock(runtime: &Path) -> Result<std::fs::File> {
 pub(super) fn configure(db: &Connection) -> Result<()> {
     migration::configure(db)?;
     crate::playtime::install_schema(db)?;
+    crate::applications::install_schema(db)?;
     Ok(())
 }
 pub fn now() -> i64 {

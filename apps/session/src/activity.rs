@@ -299,7 +299,7 @@ impl Core {
     pub(super) fn task_identity(&self, id: &str) -> (String, String) {
         use tasks::Identity;
         match Identity::resolve(id, &self.games, &self.apps) {
-            Identity::Steam => ("Steam".into(), self.icons.steam.clone()),
+            Identity::Steam => ("Steam".into(), self.steam_icon.clone().unwrap_or_default()),
             Identity::Desktop(app) => (app.title.clone(), app.icon.clone()),
             Identity::Game(game) => (game.install.name.clone(), game.install.art.cover.clone()),
             Identity::Unknown => ("应用".into(), String::new()),
@@ -496,7 +496,7 @@ impl Core {
                 if id == "steam" {
                     self.steam()
                 } else if let Some(app) = id.strip_prefix("app:") {
-                    self.application(app, false)
+                    self.application(app)
                 } else {
                     self.game_action(id, GameAction::Play)
                 }

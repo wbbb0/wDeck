@@ -39,9 +39,11 @@ def exercise(bin_dir, tmp, out):
     (icons / "sample.svg").write_text(
         '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">'
         '<rect width="40" height="20" fill="#07dd47"/></svg>')
-    apps = [dict(id=f"fixture-{i}", title=f"App {i}", icon=icon, running=False, pinned=i < 2,
-                 summary="") for i, icon in enumerate(["sample", "missing"] + ["sample"] * 120)]
-    model = dict(apps=apps, icons=dict(steam="alias", revision=1), blurred_apps=[])
+    steam = dict(id=":steam", title="Steam", icon="alias", running=False, frequent=True,
+                 last_access=10, summary="")
+    apps = [dict(id=f"fixture-{i}", title=f"Test {i}", icon=icon, running=False, frequent=i < 2,
+                 last_access=0, summary="") for i, icon in enumerate(["sample", "missing"] + ["sample"] * 120)]
+    model = dict(apps=[steam, *apps], icons=dict(revision=1), blurred_apps=[])
 
     with smoke["client"](bin_dir / "wdeck-home", "home", tmp) as (link, _):
         def nav(*buttons):
@@ -50,7 +52,7 @@ def exercise(bin_dir, tmp, out):
 
         send(link, {"Library": dict(games=[], **model)})
         send(link, {"HomeTab": "apps"})
-        rendered(out, "pinned", PINK, GREEN, absent=[BLUE])
+        rendered(out, "frequent", PINK, GREEN, absent=[BLUE])
         nav("a")
         assert read(link)["command"] == {"Open": "Steam"}
         nav("right", "x")
@@ -62,7 +64,7 @@ def exercise(bin_dir, tmp, out):
         send(link, {"Theme": dict(light=True, reduced=True)})
         rendered(out, "refreshed", BLUE, GREEN, absent=[PINK])
         nav("a")
-        assert read(link)["command"] == {"Application": dict(id="fixture-0", pin=False)}
+        assert read(link)["command"] == {"LaunchApplication": dict(id="fixture-0")}
         nav(*(["down"] * 7))
         rendered(out, "scrolled", GREEN, absent=[BLUE, PINK])
         nav(*(["up"] * 7))
@@ -74,7 +76,8 @@ def exercise(bin_dir, tmp, out):
         send(link, {"Transition": dict(generation=1, token=0, destination="", direction=0,
                                        visual=visual)})
         rendered(out, "launch", BLUE, absent=[GREEN])
-        model["icons"] = dict(steam="sample", revision=3)
+        steam["icon"] = "sample"
+        model["icons"]["revision"] = 3
         send(link, {"Applications": model})
         rendered(out, "launch-refresh", GREEN, absent=[BLUE])
 

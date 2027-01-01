@@ -3,6 +3,7 @@
 #![recursion_limit = "256"]
 mod absolute;
 mod activity;
+mod applications;
 mod audio;
 mod brightness;
 mod catalog;
@@ -515,7 +516,8 @@ struct Core {
     maker_aliases: HashMap<String, Vec<String>>,
     apps: Vec<wdeck_browse::DesktopApp>,
     icons: DesktopIcons,
-    pins: HashSet<String>,
+    steam_icon: Option<String>,
+    app_preferences: applications::Preferences,
     blurred_apps: HashSet<String>,
     launching: Option<String>,
     pending_launch: HashMap<String, Instant>,
@@ -613,7 +615,7 @@ impl Core {
             db::preference(&db, "blurred_apps")?.unwrap_or_default();
         blurred_apps.remove(":files");
         blurred_apps.remove(":gallery");
-        let pins = db::preference(&db, "pins")?.unwrap_or_default();
+        let app_preferences = applications::Preferences::load(&db)?;
         let stored_steam_roots: Vec<PathBuf> =
             db::preference(&db, "steam_roots")?.unwrap_or_default();
         let steam = wdeck_launcher::gamescope_x86().then(wdeck_launcher::steam_root_discovery);
@@ -729,7 +731,8 @@ impl Core {
             maker_aliases,
             apps: vec![],
             icons: Default::default(),
-            pins,
+            steam_icon: None,
+            app_preferences,
             blurred_apps,
             launching: None,
             pending_launch: HashMap::new(),
@@ -835,6 +838,7 @@ impl Core {
         self.fan_tick();
         self.monitor.playtime.checkpoint(&self.db, Instant::now());
         self.write_game_visits();
+        self.app_preferences.flush(&self.db);
         self.pause_tick()?;
         self.network_tick();
         self.sync_tick()?;
@@ -1368,6 +1372,7 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     let result = core.serve_until_exit(rx, clients);
     core.shutdown_capture();
     core.monitor.playtime.finish(&core.db, Instant::now());
+    core.app_preferences.finish(&core.db);
     core.notices.shutdown();
     *action = result?;
     if matches!(*action, Some(workers::SystemAction::SwitchCore(_))) {

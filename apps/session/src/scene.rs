@@ -1960,7 +1960,7 @@ impl Core {
     }
     pub(super) fn activated(&mut self, s: Scene) -> Result<()> {
         self.patch_focus_changed()?;
-        self.focus_guard.windows.automatic = None;
+        self.focus_guard.windows.committed(&s.base);
         self.remember_window(&s.base);
         if s.active_host().is_none() || s.base.role.is_some() {
             self.monitor.input_history.invalidate();

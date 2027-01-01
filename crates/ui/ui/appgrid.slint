@@ -82,6 +82,11 @@ export component AppGrid inherits Rectangle {
     }
     Rectangle {
         x:0px;y:root.heading-height;width:parent.width;height:max(0px,parent.height - self.y);
+        if root.items.length==0 : Label {
+            width:parent.width;height:parent.height;
+            text:"暂无应用";horizontal-alignment:center;vertical-alignment:center;
+            color:Palette.subtle;font-size:19*Palette.u;
+        }
         viewport:=ScrollViewport {
             width:parent.width;height:parent.height;
             top:root.scroll*root.row-height;direct:surface.dragged || !root.ease;duration:Palette.fast;

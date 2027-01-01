@@ -4,12 +4,10 @@ use std::time::Instant;
 
 fn applications(n: usize) -> Event {
     Event::Applications {
-        icons: DesktopIcons {
-            revision: 7,
-            steam: "图标".repeat(n / 16),
-        },
+        icons: DesktopIcons { revision: 7 },
         apps: vec![Application {
             id: "a".into(),
+            icon: "图标".repeat(n / 16),
             summary: "\"\n".repeat(n / 4),
             ..Default::default()
         }],

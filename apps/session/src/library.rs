@@ -168,12 +168,23 @@ impl SteamLaunch {
 }
 
 impl GameLaunch {
+    pub(super) fn for_steam(tasks: &Tasks) -> Self {
+        Self {
+            steam: Some(SteamLaunch::new(tasks)),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_steam(&self) -> bool {
+        self.steam.is_some()
+    }
+
     fn status(&self, steam_ready: bool) -> &'static str {
         if self.gate.candidate.is_some() {
             "正在确认游戏窗口"
         } else if self.started {
             "正在等待游戏窗口"
-        } else if self.steam.is_some() {
+        } else if self.is_steam() {
             if steam_ready {
                 "正在等待 Steam 启动游戏"
             } else {
@@ -255,19 +266,9 @@ impl Core {
     }
 
     fn home_applications(&self) -> (Vec<Application>, Vec<String>) {
-        let mut apps: Vec<_> = self
-            .apps
-            .iter()
-            .map(|a| Application {
-                id: a.id.clone(),
-                title: a.title.clone(),
-                icon: a.icon.clone(),
-                summary: a.comment.clone(),
-                pinned: self.pins.contains(&a.id),
-                running: self.tasks.present(&format!("app:{}", a.id)),
-            })
-            .collect();
-        apps.sort_by_key(|a| !a.pinned);
+        let apps =
+            self.app_preferences
+                .project(&self.apps, self.steam_icon.as_deref(), &self.tasks);
         let mut blurred_apps: Vec<_> = self.blurred_apps.iter().cloned().collect();
         blurred_apps.sort_unstable();
         (apps, blurred_apps)
@@ -349,10 +350,7 @@ impl Core {
     }
 
     pub(super) fn set_preview_blur(&mut self, id: &str, blurred: bool) -> Result<()> {
-        anyhow::ensure!(
-            id == ":steam" || self.apps.iter().any(|a| a.id == id),
-            "找不到应用"
-        );
+        anyhow::ensure!(self.has_application(id), "找不到应用");
         let mut next = self.blurred_apps.clone();
         if blurred {
             next.insert(id.to_owned());
@@ -475,7 +473,7 @@ impl Core {
         ));
         for c in &mut list[native..] {
             if c.id == "steam" {
-                c.art.clone_from(&self.icons.steam);
+                c.art = self.steam_icon.clone().unwrap_or_default();
             }
             if (c.id == "steam" || c.id.starts_with("app:")) && !c.art.is_empty() {
                 c.icon_revision = Some(self.icons.revision);
@@ -830,10 +828,7 @@ impl Core {
             Start::Game(..) => Some(GameLaunch::default()),
             Start::Steam {
                 installed: true, ..
-            } => Some(GameLaunch {
-                steam: Some(SteamLaunch::new(&self.tasks)),
-                ..Default::default()
-            }),
+            } => Some(GameLaunch::for_steam(&self.tasks)),
             _ => None,
         };
         let already_open = self.known_task(id);
@@ -983,27 +978,18 @@ impl Core {
             Ok(())
         }
     }
-    pub(super) fn application(&mut self, id: &str, pin: bool) -> Result<()> {
+    pub(super) fn application(&mut self, id: &str) -> Result<()> {
         let app = self
             .apps
             .iter()
             .find(|x| x.id == id)
             .context("absent application")?
             .clone();
-        if pin {
-            if !self.pins.remove(id) {
-                self.pins.insert(id.into());
-            }
-            db::set(&self.db, "pins", &self.pins)?;
-            self.emit_applications();
-            Ok(())
-        } else {
-            self.launch(
-                &format!("app:{id}"),
-                Start::Desktop(app, Instant::now() + run::LAUNCH_TIMEOUT),
-                None,
-            )
-        }
+        self.launch(
+            &format!("app:{id}"),
+            Start::Desktop(app, Instant::now() + run::LAUNCH_TIMEOUT),
+            None,
+        )
     }
     pub(super) fn game_action(&mut self, id: &str, action: GameAction) -> Result<()> {
         self.game_action_inner(id, action, None)
@@ -1371,6 +1357,7 @@ impl Core {
             return None;
         }
         steam.prompt_seen = true;
+        self.monitor.playtime.steam_launch_prompt();
         Some(focus::Target {
             task: "steam".into(),
             role: None,
@@ -2208,21 +2195,18 @@ mod launch_tests {
             comment: String::new(),
             path: Default::default(),
         });
-        core.work(workers::Update::Applications(
-            entries.into(),
-            "steam".into(),
-        ))?;
-        core.application("second", true)?;
+        core.work(workers::Update::Applications(entries.into(), None))?;
+        core.show_in_frequent("second", true)?;
         assert!(core.set_preview_blur(":files", true).is_err());
         assert!(core.set_preview_blur(":gallery", true).is_err());
         core.set_preview_blur("second", true)?;
         let (apps, blurred) = core.home_applications();
         assert_eq!(apps[0].id, "second");
-        assert!(apps[0].pinned && !apps[0].running && !apps[1].pinned);
+        assert!(apps[0].frequent && !apps[0].running && !apps[1].frequent);
         assert_eq!(blurred, ["second"]);
         assert_eq!(core.ui.content(Role::Home), Some(start + 3));
 
-        core.application("second", false)?;
+        core.application("second")?;
         assert!(matches!(requests.try_recv(), Ok(Start::Desktop(app, _)) if app.id == "second"));
         assert!(core.home_applications().0[0].running);
         let launched = core.ui.content(Role::Home).unwrap();
@@ -2248,6 +2232,23 @@ mod launch_tests {
         core.library();
         assert!(!core.monitor.home_imports.contains_key("pending"));
         assert_eq!(core.ui.content(Role::Home), Some(launched + 3));
+
+        // No stale menu can re-create a missing item or route Steam through GIO.
+        assert!(core.show_in_frequent(STEAM_APP_ID, false).is_err());
+        core.work(workers::Update::Applications(vec![], Some("icon".into())))?;
+        assert!(core.show_in_frequent("second", false).is_err());
+        assert!(core.application(STEAM_APP_ID).is_err());
+        assert!(requests.is_empty());
+        let (apps, _) = core.home_applications();
+        assert_eq!(apps.len(), 1);
+        assert!(apps[0].frequent && apps[0].id == STEAM_APP_ID);
+        core.show_in_frequent(STEAM_APP_ID, false)?;
+        core.work(workers::Update::Applications(vec![], None))?;
+        assert!(core.home_applications().0.is_empty());
+        core.work(workers::Update::Applications(vec![], Some("new".into())))?;
+        let (apps, _) = core.home_applications();
+        assert!(!apps[0].frequent);
+        assert_eq!(apps[0].icon, "new");
         Ok(())
     }
 
@@ -2416,13 +2417,9 @@ mod launch_tests {
         let id = game.id();
         core.games.push(game);
         core.pending_launch.insert(id.clone(), Instant::now());
-        core.monitor.game_launches.insert(
-            id.clone(),
-            GameLaunch {
-                steam: Some(SteamLaunch::new(&core.tasks)),
-                ..Default::default()
-            },
-        );
+        core.monitor
+            .game_launches
+            .insert(id.clone(), GameLaunch::for_steam(&core.tasks));
         assert!(core.show_launch_card(&id, Some("等待")));
         // The dialog pre-dates the launch. Inventory alone must not activate it.
         core.managed = true;

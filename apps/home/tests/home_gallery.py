@@ -9,7 +9,7 @@ smoke = runpy.run_path(str(Path(__file__).resolve().parents[3] / "tools/ui-smoke
 send, read, key, xd = (smoke[k] for k in ("send", "read", "key", "xd"))
 
 
-def exercise(link, out):
+def exercise(link, win, out):
     def nav(*buttons):
         for button in buttons:
             send(link, {"Navigate": button})
@@ -23,7 +23,9 @@ def exercise(link, out):
         actual = read(link)["command"]
         assert actual == {"Pong": 17}, actual
 
-    send(link, {"Library": dict(games=[], apps=[])})
+    steam = dict(id=":steam", title="Steam", icon="", summary="", running=False,
+                 frequent=True, last_access=0)
+    send(link, {"Library": dict(games=[], apps=[steam])})
     send(link, {"Theme": dict(light=False, reduced=True)})
     nav("rb", "rb", "a")
     opened("Layouts")
@@ -81,11 +83,54 @@ def exercise(link, out):
             assert read(link)["command"] == "Refresh"
         nav("right", "right")
         fence()
-        smoke["screenshot"](out, "all-apps" if all_apps else "pinned-apps")
+        smoke["screenshot"](out, "all-apps" if all_apps else "frequent-apps")
         nav("a")
         assert read(link)["command"] == {"Open": "Steam"}
-    nav("y", "a")
+    nav("y", "down", "a")
     assert read(link)["command"] == {"PreviewBlur": dict(id=":steam", blurred=True)}
+    nav("y", "a")
+    assert read(link)["command"] == {"ShowInFrequent": dict(id=":steam", show=False)}
+    steam["frequent"] = False
+    send(link, {"Applications": dict(apps=[steam], blurred_apps=[":steam"])})
+    nav("x", "down", "rt", "y", "a")
+    fence()
+    frame = smoke["screenshot"](out, "empty-frequent")
+    x, y = smoke["header_coordinates"](frame, (80, 145))
+    xd("mousemove", x, y, "click", 1, "click", 3, "click", 5)
+    fence()
+    nav("x")
+    assert read(link)["command"] == "Refresh"
+    fence()
+    xd("click", 3)
+    key("Return")
+    assert read(link)["command"] == {"ShowInFrequent": dict(id=":steam", show=True)}
+    steam["frequent"] = True
+    send(link, {"Applications": dict(apps=[steam], blurred_apps=[":steam"])})
+    nav("x", "a")
+    assert read(link)["command"] == {"Open": "Steam"}
+
+    # A visit can move a tile away and back during a single pointer press.
+    other = dict(steam, id="other.desktop", title="Other", last_access=1)
+    send(link, {"Applications": dict(apps=[other, steam], blurred_apps=[])})
+    fence()
+    with smoke["browser_press"](link, win, x, y):
+        for i, app in enumerate((steam, other), 2):
+            send(link, {"ApplicationVisited": dict(id=app["id"], at=i)})
+    fence()
+    nav("a")
+    assert read(link)["command"] == {"Open": "Steam"}
+    xd("click", 1)
+    assert read(link)["command"] == {"LaunchApplication": dict(id="other.desktop")}
+    send(link, {"ApplicationVisited": dict(id=":steam", at=4)})
+    nav("y")
+    fence()
+    smoke["screenshot"](out, "app-menu")
+    nav("a")
+    assert read(link)["command"] == {"ShowInFrequent": dict(id="other.desktop", show=False)}
+    other["frequent"] = False
+    send(link, {"Applications": dict(apps=[steam, other], blurred_apps=[])})
+    nav("a")
+    assert read(link)["command"] == {"Open": "Steam"}
     nav("rb", "rb", "rb")
     fence()
     nav("a")
@@ -102,5 +147,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         out = Path(sys.argv[2]).resolve()
         out.mkdir(parents=True, exist_ok=True)
-        with smoke["client"](Path(sys.argv[1]).resolve(), "home", Path(directory)) as (sock, _):
-            exercise(sock, out)
+        with smoke["client"](Path(sys.argv[1]).resolve(), "home", Path(directory)) as (sock, win):
+            exercise(sock, win, out)

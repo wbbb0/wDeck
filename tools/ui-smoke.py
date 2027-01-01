@@ -497,7 +497,9 @@ def exercise(app,dir,tmp):
         check_volume_indicator(link, "home")
         games = fixtures(tmp)
         apps = [dict(id=f"app-{i}", title=f"应用 {i}", icon=games[i%9]["art"]["cover"],
-                     summary="", pinned=True, running=False) for i in range(42)]
+                     summary="", frequent=True, last_access=0, running=False) for i in range(42)]
+        apps.insert(0, dict(id=":steam", title="Steam", icon="", summary="",
+                            frequent=True, last_access=0, running=False))
         send(link,{"Library":{"games":games,"apps":apps}})
         time.sleep(.55)
         brand=brand_marks(screenshot(dir,"home"))
@@ -3640,9 +3642,10 @@ def exercise_home_anchors(app, tmp):
         Image.new("RGB", (96, 96), "#ea219a").save(icon)
 
         def application(id, art=""):
-            return dict(id=id, title=id, icon=art, summary="", pinned=True, running=True)
+            return dict(id=id, title=id, icon=art, summary="", frequent=True, last_access=0, running=True)
 
-        apps = [application("alpha", str(icon)), application("beta")]
+        steam = application(":steam")
+        apps = [steam, application("alpha", str(icon)), application("beta")]
         send(link, {"Library": dict(games=[], apps=apps)})
         send(link, {"HomeTab": "apps"})
         send(link, {"Navigate": "right"})
@@ -3650,7 +3653,7 @@ def exercise_home_anchors(app, tmp):
         def launched(id):
             anchor = read(link, anchors=True)["command"]["LaunchAnchor"]
             assert anchor["task"] == f"app:{id}" and anchor["rect"], anchor
-            assert read(link, anchors=True)["command"] == {"Application": {"id": id, "pin": False}}
+            assert read(link, anchors=True)["command"] == {"LaunchApplication": {"id": id}}
             return anchor["rect"]
 
         def launch(id):
@@ -3673,7 +3676,7 @@ def exercise_home_anchors(app, tmp):
             assert launched("alpha") == alpha
 
         with browser_press(link, win, x, y):
-            for items in (apps[::-1], apps):
+            for items in ([steam, apps[2], apps[1]], apps):
                 send(link, {"Applications": dict(apps=items, blurred_apps=[])})
             assert read(link, anchors=True)["command"] == revoked_alpha
         check_release()
@@ -3682,7 +3685,7 @@ def exercise_home_anchors(app, tmp):
         # before any reply to Refresh. It must also retire the original press.
         send(link, {"Navigate": "x"})
         assert read(link)["command"] == "Refresh"
-        unpinned = [dict(item, pinned=False) for item in apps]
+        unpinned = [dict(item, frequent=False) for item in apps]
         send(link, {"Applications": dict(apps=unpinned, blurred_apps=[])})
         browse_applied(link)
         with browser_press(link, win, x, y):
@@ -3758,11 +3761,11 @@ def exercise_home_anchors(app, tmp):
         send(link, {"Navigate": "right"})
         launch("beta")
         send(link, {"Activation": dict(generation=2, active=False, visible=False, task="home")})
-        send(link, {"Applications": dict(apps=[application("gamma"), apps[1]], blurred_apps=[])})
+        send(link, {"Applications": dict(apps=[steam, application("gamma"), apps[2]], blurred_apps=[])})
         anchor = read(link, anchors=True)
         assert anchor["generation"] == 2
         assert anchor["command"] == {"LaunchAnchor": {"task": "app:alpha", "rect": None}}, anchor
-        send(link, {"Library": dict(games=[], apps=[application("gamma"), apps[1]])})
+        send(link, {"Library": dict(games=[], apps=[steam, application("gamma"), apps[2]])})
         send(link, {"Ping": 73})
         assert read(link, anchors=True)["command"] == {"Pong": 73}, "unchanged Beta entry was revoked"
         send(link, {"Activation": dict(generation=3, active=True, visible=True, task="home")})

@@ -62,12 +62,10 @@ struct Home {
     library_failed: bool,
     apps_failed: bool,
     favorites: Library,
-    apps: Vec<Application>,
     blurred_apps: Vec<String>,
     tab: usize,
     system: Panel,
     app_grid: AppGrid,
-    all: bool,
     pending: String,
     layout: String,
     maker_choices: Vec<(String, String)>,
@@ -108,12 +106,10 @@ impl Default for Home {
             library_failed: false,
             apps_failed: false,
             favorites,
-            apps: vec![],
             blurred_apps: vec![],
             tab: 1,
             system,
             app_grid: AppGrid::default(),
-            all: false,
             pending: String::new(),
             layout: String::new(),
             maker_choices: Vec::new(),
@@ -277,12 +273,6 @@ impl Home {
         self.tab = tab.min(3);
         self.layout.clear();
         self.maker_choices.clear();
-        if self.tab == 0 {
-            self.applications();
-        }
-    }
-    fn applications(&mut self) -> bool {
-        self.app_grid.replace(&self.apps, self.all)
     }
     fn update_applications(
         &mut self,
@@ -290,12 +280,12 @@ impl Home {
         apps: Vec<Application>,
         blurred_apps: Vec<String>,
     ) {
-        self.apps = apps;
         self.blurred_apps = blurred_apps;
-        self.sync_application_tiles(c);
+        let changed = self.app_grid.replace(apps);
+        self.sync_application_tiles(c, changed);
     }
-    fn sync_application_tiles(&mut self, c: &mut Context) {
-        if self.applications() && self.tab == 0 {
+    fn sync_application_tiles(&self, c: &mut Context, changed: bool) {
+        if changed && self.tab == 0 {
             c.cancel_scroll(Surface::Applications);
             // A tile can move away and back between press and release.
             // Leave any foreground settings sheet or dialog alone.
@@ -519,18 +509,23 @@ impl Home {
                 "steam-list" => c.send(Command::Open(Route::SteamList)),
                 _ => {}
             },
-            "app" if key == "blur" => {
-                if let Ok(blurred) = value.parse() {
-                    c.send(Command::PreviewBlur {
-                        id: self.pending.clone(),
-                        blurred,
-                    });
+            "app" => {
+                let Some(app) = self.app_grid.tile().filter(|app| app.id == self.pending) else {
+                    return;
+                };
+                let Ok(enabled) = value.parse::<bool>() else {
+                    return;
+                };
+                let id = app.id.clone();
+                match key {
+                    "frequent" => c.send(Command::ShowInFrequent { id, show: enabled }),
+                    "blur" => c.send(Command::PreviewBlur {
+                        id,
+                        blurred: enabled,
+                    }),
+                    _ => {}
                 }
             }
-            "app" if key == "pin" => c.send(Command::Application {
-                id: self.pending.clone(),
-                pin: true,
-            }),
             _ => {}
         }
     }
@@ -584,32 +579,18 @@ impl Home {
             if context {
                 self.layout = "app".into();
                 self.pending = key.into();
-                let mut page = Page::new("app", &tile.title).style(Style::Dialog);
-                if let Some(app) = self.apps.iter().find(|a| a.id == key) {
-                    page.push(
-                        Field::new(
-                            "pin",
-                            if app.pinned {
-                                "取消固定"
-                            } else {
-                                "固定到常用应用"
-                            },
-                        )
-                        .action(),
-                    );
-                }
-                page.push(
-                    Field::new("blur", "模糊后台预览")
-                        .toggle(self.blurred_apps.iter().any(|id| id == key)),
+                c.show(
+                    Page::new("app", &tile.title).style(Style::Dialog).fields([
+                        Field::new("frequent", "显示在常用").toggle(tile.frequent),
+                        Field::new("blur", "模糊后台预览")
+                            .toggle(self.blurred_apps.iter().any(|id| id == key)),
+                    ]),
                 );
-                c.show(page);
-            } else if key == ":steam" {
-                self.draw_apps(c);
-                c.send(Command::Open(Route::Steam));
             } else {
-                let command = Command::Application {
-                    id: key.into(),
-                    pin: false,
+                let command = if key == STEAM_APP_ID {
+                    Command::Open(Route::Steam)
+                } else {
+                    Command::LaunchApplication { id: key.into() }
                 };
                 self.draw_apps(c);
                 c.send(command);
@@ -671,11 +652,11 @@ impl Home {
                 Nav::A => self.tile(c, None, false),
                 Nav::Y if self.tab == 0 => self.tile(c, None, true),
                 Nav::X if self.tab == 0 => {
-                    self.all = !self.all;
-                    if self.all {
+                    let changed = self.app_grid.toggle();
+                    if self.app_grid.all {
                         c.send(Command::Refresh);
                     }
-                    self.sync_application_tiles(c);
+                    self.sync_application_tiles(c, changed);
                 }
                 Nav::X if self.tab == 3 => c.send(Command::Open(Route::Power)),
                 _ => {
@@ -885,7 +866,7 @@ impl Home {
                 && (w.get_application_scroll() - self.app_grid.scroll).abs() <= 2.,
         );
         w.set_application_title(
-            if self.all {
+            if self.app_grid.all {
                 "所有应用"
             } else {
                 "常用应用"
@@ -904,8 +885,12 @@ impl Home {
             w.get_application_items(),
             window,
             |i, old| {
-                let tile = &self.app_grid.tiles[i];
-                tile.line(old, c.desktop_icon(&tile.icon, tile.id == ":steam"))
+                let tile = self.app_grid.at(i);
+                applications::line(
+                    tile,
+                    old,
+                    c.desktop_icon(&tile.icon, tile.id == STEAM_APP_ID),
+                )
             },
             |rows| w.set_application_items(rows),
         );
@@ -955,11 +940,10 @@ impl wdeck_ui::Application for Home {
         match ev {
             Action::Receive(Event::Library {
                 games,
-                icons,
                 apps,
                 blurred_apps,
+                ..
             }) => {
-                self.app_grid.steam_icon = icons.steam;
                 c.sync_logo_assets(&games);
                 let (library_interrupted, favorites_interrupted) = self.install_games(games);
                 self.update_applications(c, apps, blurred_apps);
@@ -981,13 +965,14 @@ impl wdeck_ui::Application for Home {
                 }
             }
             Action::Receive(Event::Applications {
-                icons,
-                apps,
-                blurred_apps,
+                apps, blurred_apps, ..
             }) => {
                 self.apps_failed = false;
-                self.app_grid.steam_icon = icons.steam;
                 self.update_applications(c, apps, blurred_apps);
+            }
+            Action::Receive(Event::ApplicationVisited { id, at }) if !self.apps_failed => {
+                let changed = self.app_grid.visit(&id, at);
+                self.sync_application_tiles(c, changed);
             }
             Action::Receive(Event::GameTask { id, task }) => self.update_task(id, task),
             Action::Receive(Event::GameState { id, state }) => {
@@ -1100,18 +1085,18 @@ impl wdeck_ui::Application for Home {
         match self.tab {
             0 => {
                 self.draw_apps(c);
-                hints(
+                operation_hints(
                     &w,
-                    &[
-                        (
+                    [
+                        OperationHint::new(
                             Nav::X,
-                            if self.all {
+                            if self.app_grid.all {
                                 "常用应用"
                             } else {
                                 "所有应用"
                             },
                         ),
-                        (Nav::Y, "管理"),
+                        OperationHint::new(Nav::Y, "管理").visible(self.app_grid.tile().is_some()),
                     ],
                 );
             }
@@ -1142,11 +1127,10 @@ mod tests {
     #[test]
     fn only_system_lists_files_and_gallery() {
         let mut home = Home::default();
-        for all in [false, true] {
-            home.all = all;
+        for _ in 0..2 {
             home.go(0);
-            assert_eq!(home.app_grid.tiles.len(), 1);
-            assert_eq!(home.app_grid.tiles[0].id, ":steam");
+            assert!(home.app_grid.tile().is_none());
+            home.app_grid.toggle();
         }
         home.go(3);
         assert!(home.system.locate("files"));

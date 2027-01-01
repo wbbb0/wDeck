@@ -29,14 +29,11 @@ impl Context {
         else {
             return;
         };
-        launch.art.icon = if key == ":steam" {
-            icons.steam.clone()
-        } else {
-            apps.iter()
-                .find(|app| app.id == key)
-                .map(|app| app.icon.clone())
-                .unwrap_or_default()
-        };
+        launch.art.icon = apps
+            .iter()
+            .find(|app| app.id == key)
+            .map(|app| app.icon.clone())
+            .unwrap_or_default();
     }
 
     pub(super) fn game_transition(

@@ -386,6 +386,197 @@ fn confirmed_handoffs_update_recency_and_closing_ends_a_run() {
     assert_eq!(db::access_time(100, 2000), 2001);
 }
 
+fn confirm(focus: &mut Focus, base: Target, layer: Option<Layer>) {
+    focus.request(Scene { base, layer });
+    commit(focus);
+}
+
+fn commit(focus: &mut Focus) {
+    focus.commands();
+    let window = focus.target.as_ref().unwrap().owner().window;
+    focus.ack_window(focus.compositor, window).unwrap();
+    let generation = focus.output_ready(focus.epoch).unwrap();
+    focus.commit(generation).unwrap();
+}
+
+fn applications() -> (Tasks, Clients) {
+    let mut tasks = Tasks::default();
+    for (index, task) in ["app:viewer.desktop", "app:editor.desktop", "steam"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut w = crate::tasks::tests::window();
+        w.window += index as u32;
+        w.pid += index as u32;
+        if task == "steam" {
+            w.app_id = 769;
+            tasks.steam_ready = true;
+        }
+        tasks.bind(task, (w.app_id != 0).then_some(w.app_id));
+        tasks.groups.insert(
+            task.into(),
+            vec![wdeck_launcher::ProcessIdentity {
+                pid: w.pid,
+                start_ticks: w.start_time.unwrap(),
+            }],
+        );
+        tasks.windows.push(w);
+    }
+    (tasks, Clients::new(crossbeam_channel::bounded(1).0))
+}
+
+#[track_caller]
+fn expect_visit(
+    clock: &mut Clock,
+    focus: &Focus,
+    ui: &Clients,
+    tasks: &Tasks,
+    expected: Option<&str>,
+) {
+    let owner = candidate(focus, false);
+    let verified = owner.and_then(|t| clock.verify(ui, tasks, &[], focus.epoch, t));
+    assert_eq!(
+        clock.entered_application(focus, owner, verified).as_deref(),
+        expected
+    );
+}
+
+#[test]
+fn desktop_visits_require_a_verified_main_window_and_a_real_handoff() {
+    let (mut tasks, ui) = applications();
+    let viewer = tasks.target("app:viewer.desktop", |_| false).unwrap();
+    let editor = tasks.target("app:editor.desktop", |_| false).unwrap();
+    let mut clock = Clock::default();
+    let mut focus = Focus::default();
+    focus.request(Scene {
+        base: viewer.clone(),
+        layer: None,
+    });
+    expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    commit(&mut focus);
+    for kind in [
+        WindowKind::Menu,
+        WindowKind::Dialog,
+        WindowKind::Tooltip,
+        WindowKind::ImplicitNormal,
+    ] {
+        tasks.windows[0].kind = kind;
+        clock.recheck();
+        expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    }
+    tasks.windows[0].kind = WindowKind::Normal;
+    tasks.windows[0].start_time = Some(49);
+    clock.recheck();
+    expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    tasks.windows[0].start_time = Some(48);
+    clock.recheck();
+    expect_visit(&mut clock, &focus, &ui, &tasks, Some("viewer.desktop"));
+    for _ in 0..1024 {
+        expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    }
+    focus.suspend_for_menu();
+    expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    for (role, passive) in [
+        (Role::Shell, false),
+        (Role::Shell, true),
+        (Role::Switcher, false),
+    ] {
+        confirm(
+            &mut focus,
+            viewer.clone(),
+            Some(Layer::new(role, 705, passive)),
+        );
+        clock.recheck();
+        expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    }
+    // Crossing a different preview under the switcher does not visit it.
+    confirm(
+        &mut focus,
+        editor.clone(),
+        Some(Layer::new(Role::Switcher, 705, false)),
+    );
+    expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    confirm(&mut focus, viewer.clone(), None);
+    expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    confirm(&mut focus, editor.clone(), None);
+    expect_visit(&mut clock, &focus, &ui, &tasks, Some("editor.desktop"));
+    confirm(&mut focus, viewer.clone(), None);
+    expect_visit(&mut clock, &focus, &ui, &tasks, Some("viewer.desktop"));
+    // Management instances also have app: keys, but never appear as desktop IDs.
+    let settings = Role::App(wdeck_protocol::ManagementKind::Settings);
+    confirm(
+        &mut focus,
+        Target::ui(settings, 800, format!("app:{}", Uuid::new_v4())),
+        None,
+    );
+    expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    confirm(&mut focus, viewer.clone(), None);
+    expect_visit(&mut clock, &focus, &ui, &tasks, Some("viewer.desktop"));
+    let db = memory();
+    clock.closed(&db, &editor.task, Instant::now());
+    expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    clock.closed(&db, &viewer.task, Instant::now());
+    confirm(&mut focus, viewer, None);
+    expect_visit(&mut clock, &focus, &ui, &tasks, Some("viewer.desktop"));
+}
+
+#[test]
+fn game_prompt_never_visits_steam_or_consumes_a_later_client_switch() {
+    let (mut tasks, ui) = applications();
+    let steam = tasks.target("steam", |_| false).unwrap();
+    let home = Target::ui(Role::Home, 800, "home".into());
+    let mut clock = Clock::default();
+    let mut focus = Focus::default();
+    for kind in [WindowKind::Normal, WindowKind::Dialog] {
+        confirm(&mut focus, home.clone(), None);
+        expect_visit(&mut clock, &focus, &ui, &tasks, None);
+        tasks.windows[2].kind = kind;
+        clock.steam_launch_prompt();
+        focus.request(Scene {
+            base: steam.clone(),
+            layer: None,
+        });
+        // The last committed scene remains Home until the handoff succeeds.
+        expect_visit(&mut clock, &focus, &ui, &tasks, None);
+        commit(&mut focus);
+        expect_visit(&mut clock, &focus, &ui, &tasks, None);
+        // The game request can end while the client remains on screen.
+        clock.closed(&memory(), &Uuid::new_v4().to_string(), Instant::now());
+        tasks.windows[2].kind = WindowKind::Normal;
+        clock.recheck();
+        expect_visit(&mut clock, &focus, &ui, &tasks, None);
+        confirm(
+            &mut focus,
+            steam.clone(),
+            Some(Layer::new(Role::Shell, 701, false)),
+        );
+        expect_visit(&mut clock, &focus, &ui, &tasks, None);
+        confirm(&mut focus, steam.clone(), None);
+        expect_visit(&mut clock, &focus, &ui, &tasks, None);
+        confirm(&mut focus, home.clone(), None);
+        expect_visit(&mut clock, &focus, &ui, &tasks, None);
+        confirm(&mut focus, steam.clone(), None);
+        expect_visit(&mut clock, &focus, &ui, &tasks, Some(STEAM_APP_ID));
+        expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    }
+    confirm(&mut focus, home.clone(), None);
+    expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    clock.steam_launch_prompt();
+    focus.request(Scene {
+        base: steam.clone(),
+        layer: None,
+    });
+    expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    confirm(
+        &mut focus,
+        home,
+        Some(Layer::new(Role::Switcher, 701, false)),
+    );
+    expect_visit(&mut clock, &focus, &ui, &tasks, None);
+    confirm(&mut focus, steam, None);
+    expect_visit(&mut clock, &focus, &ui, &tasks, Some(STEAM_APP_ID));
+}
+
 #[test]
 fn game_visit_retries_without_losing_newer_record_fields() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;

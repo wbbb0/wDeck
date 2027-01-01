@@ -18,10 +18,29 @@ pub(super) struct Visits {
     pub(super) automatic: Option<(u64, u64)>,
     // XRes can precede the launcher's process census. Retain only the latest
     // unresolved map, never a launch request or a right to focus a later XID.
-    unresolved: Option<(u64, Instant, WindowIdentity)>,
+    unresolved: Option<PendingMap>,
+    // Only for visit attribution after the same foreign window gains an owner.
+    steam_foreign: Option<(WindowIdentity, u64)>,
+}
+
+struct PendingMap {
+    epoch: u64,
+    start: Instant,
+    identity: WindowIdentity,
+    steam_lifetime: Option<u64>,
 }
 
 impl Visits {
+    pub(super) fn committed(&mut self, base: &Target) {
+        self.automatic = None;
+        if self
+            .steam_foreign
+            .is_some_and(|(id, _)| id.window != base.window || !base.task.starts_with("window:"))
+        {
+            self.steam_foreign = None;
+        }
+    }
+
     pub(super) fn clear_switcher(&mut self) {
         self.origin = None;
         self.handoff = None;
@@ -308,16 +327,30 @@ impl Core {
         changes: Option<&WindowChanges>,
     ) -> Option<Target> {
         let retired = changes.map_or(&[][..], |c| c.retired.as_slice());
-        let live = |id: WindowIdentity| {
-            !retired.contains(&id.window)
-                && windows
-                    .iter()
-                    .any(|w| w.mapped && WindowIdentity::from(w) == id)
+        let lifetime = |id: WindowIdentity| {
+            if retired.contains(&id.window) {
+                return None;
+            }
+            windows
+                .iter()
+                .find(|w| w.mapped && WindowIdentity::from(*w) == id)
+                .map(|w| w.lifetime)
         };
+        let live = |id| lifetime(id).is_some();
         let visits = &mut self.focus_guard.windows;
         visits.recent.retain(|(id, _)| live(*id));
-        if visits.unresolved.is_some_and(|(_, _, id)| !live(id)) {
+        if visits
+            .unresolved
+            .as_ref()
+            .is_some_and(|m| !live(m.identity))
+        {
             visits.unresolved = None;
+        }
+        if visits
+            .steam_foreign
+            .is_some_and(|(id, life)| lifetime(id) != Some(life))
+        {
+            visits.steam_foreign = None;
         }
         if !retired.is_empty() {
             self.tasks.retire_windows(retired);
@@ -510,11 +543,38 @@ impl Core {
             .filter(|_| self.focus.confirmed)
     }
 
+    fn steam_game_starting(&self) -> bool {
+        self.monitor
+            .game_launches
+            .values()
+            .any(library::GameLaunch::is_steam)
+    }
+
     pub(crate) fn request_window(&mut self, scene: Scene) -> Result<()> {
+        self.request_mapped_window(scene, self.steam_game_starting())
+    }
+
+    fn request_mapped_window(&mut self, scene: Scene, steam_game: bool) -> Result<()> {
         let generation = self
             .map_generations()
             .map_or(self.focus.compositor, |generations| *generations.start());
+        // A map or a late owner promotion can expose Steam before its game
+        // prompt is recognized. The Home waiting card may already be gone.
+        let steam_prompt = steam_game && scene.base.task == "steam" && scene.base_exposed();
+        let foreign = if steam_game && scene.base.task.starts_with("window:") {
+            self.tasks
+                .windows
+                .iter()
+                .find(|w| w.mapped && w.window == scene.base.window)
+                .map(|w| (WindowIdentity::from(w), w.lifetime))
+        } else {
+            None
+        };
         self.request_focus(scene)?;
+        if steam_prompt {
+            self.monitor.playtime.steam_launch_prompt();
+        }
+        self.focus_guard.windows.steam_foreign = foreign;
         self.focus_guard.windows.automatic = Some((self.focus.epoch, generation));
         Ok(())
     }
@@ -574,7 +634,7 @@ impl Core {
                 next = Some(base);
                 unresolved = None;
             } else if self.tasks.owner(w).is_none() {
-                unresolved = Some(WindowIdentity::from(w));
+                unresolved = Some((WindowIdentity::from(w), w.lifetime));
             }
         }
         // A pre-existing confirmation may have no map edge. With no order
@@ -609,8 +669,13 @@ impl Core {
                 self.request_window(previous)?;
             }
         }
-        if let Some(id) = unresolved {
-            self.focus_guard.windows.unresolved = Some((self.focus.epoch, Instant::now(), id));
+        if let Some((identity, lifetime)) = unresolved {
+            self.focus_guard.windows.unresolved = Some(PendingMap {
+                epoch: self.focus.epoch,
+                start: Instant::now(),
+                identity,
+                steam_lifetime: self.steam_game_starting().then_some(lifetime),
+            });
         }
         Ok(())
     }
@@ -628,25 +693,25 @@ impl Core {
         {
             return Ok(());
         }
-        if let Some((epoch, start, id)) = pending.filter(|(epoch, start, _)| {
-            *epoch == self.focus.epoch && start.elapsed() < Duration::from_secs(2)
+        if let Some(map) = pending.filter(|map| {
+            map.epoch == self.focus.epoch && map.start.elapsed() < Duration::from_secs(2)
         }) {
-            if let Some(w) = self
-                .tasks
-                .windows
-                .iter()
-                .find(|w| WindowIdentity::from(*w) == id && application(w) && !self.ui.owns(w))
-            {
+            if let Some(w) = self.tasks.windows.iter().find(|w| {
+                WindowIdentity::from(*w) == map.identity && application(w) && !self.ui.owns(w)
+            }) {
                 if let Some(base) = self.window_target(w) {
-                    return self.request_window(Scene { base, layer: None });
+                    return self.request_mapped_window(
+                        Scene { base, layer: None },
+                        map.steam_lifetime == Some(w.lifetime),
+                    );
                 }
-                self.focus_guard.windows.unresolved = Some((epoch, start, id));
+                self.focus_guard.windows.unresolved = Some(map);
                 return Ok(());
             }
         }
         // A foreign window has no input lease. Promote only that same live
         // identity through the normal release/verify/commit sequence.
-        if let Some(base) = current
+        if let Some((base, steam_game)) = current
             .and_then(|current| {
                 self.tasks.windows.iter().find(|w| {
                     w.window == current.window
@@ -656,9 +721,13 @@ impl Core {
                         && self.tasks.owner(w).is_some()
                 })
             })
-            .and_then(|w| self.window_target(w))
+            .and_then(|w| {
+                let from_game =
+                    self.focus_guard.windows.steam_foreign == Some((w.into(), w.lifetime));
+                Some((self.window_target(w)?, from_game))
+            })
         {
-            return self.request_window(Scene { base, layer: None });
+            return self.request_mapped_window(Scene { base, layer: None }, steam_game);
         }
         Ok(())
     }

@@ -79,6 +79,7 @@ fn present(core: &mut Core, scene: Scene) {
     core.focus.commands();
     core.focus.phase = Phase::Verify;
     let scene = core.focus.commit(core.focus.compositor).unwrap();
+    core.focus_guard.windows.committed(&scene.base);
     core.remember_window(&scene.base);
 }
 
@@ -464,6 +465,192 @@ fn frame_actor_windows_merge_explicit_activations_with_maps_before_revoking_focu
         assert_eq!(core.focus.target.as_ref().unwrap().base.window, expected);
         assert_eq!(core.focus_guard.windows.recent[1].1.window, previous);
         assert!(core.focus_guard.windows.unresolved.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_game_bootstrap_maps_do_not_visit_the_steam_client() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"));
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+    pages::present_actor(&mut core, Role::Home)?;
+    let home = core.focus.current.clone().unwrap();
+    let identity = core.ui.fixture_window(Role::Home, home.base.window);
+    let home_window = WindowInfo {
+        app_id: home.base.app_id,
+        pid: identity.pid,
+        start_time: Some(identity.start_ticks),
+        ..window(home.base.window)
+    };
+    let game = tasks::tests::steam_record();
+    let id = game.id();
+    core.games.push(game);
+    core.managed = true;
+    core.theme.reduced = true;
+    core.steam_icon = Some("steam".into());
+    core.tasks.bind("steam", Some(769));
+    core.tasks.steam_ready = true;
+    let access = |core: &mut Core| {
+        core.track_playtime();
+        core.db.query_row(
+            "SELECT coalesce(max(at), 0) FROM application_visits WHERE id=?1",
+            [STEAM_APP_ID],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    let mut previous = 0;
+    // Known at map time, promoted from a foreign window, and unresolved
+    // until the launcher reports the owner of a window without WM_DELETE.
+    for (xid, known, closeable, failed) in [
+        (41, true, true, false),
+        (42, false, true, false),
+        (43, false, false, false),
+        (44, false, true, true),
+        (45, false, false, true),
+    ] {
+        present(&mut core, home.clone());
+        core.tasks.groups.remove("steam");
+        core.display(X::Windows(vec![home_window.clone()]))?;
+        assert_eq!(access(&mut core)?, previous);
+        let steam = WindowInfo {
+            app_id: 769,
+            supports_delete: closeable,
+            ..window(xid)
+        };
+        let register = |tasks: &mut Tasks| {
+            tasks.groups.insert(
+                "steam".into(),
+                vec![wdeck_launcher::ProcessIdentity {
+                    pid: steam.pid,
+                    start_ticks: steam.start_time.unwrap(),
+                }],
+            );
+        };
+        if known {
+            register(&mut core.tasks);
+        }
+        core.pending_launch.insert(id.clone(), Instant::now());
+        core.monitor
+            .game_launches
+            .insert(id.clone(), library::GameLaunch::for_steam(&core.tasks));
+        assert!(core.show_launch_card(&id, Some("等待")));
+        if !known {
+            assert!(core.dismiss_launch_card());
+        }
+        snapshot(
+            &mut core,
+            &[home_window.clone(), steam.clone()],
+            &[xid],
+            &[],
+        )?;
+        if !known {
+            if closeable {
+                finish(&mut core, xid)?;
+                assert!(core.focus.base().unwrap().task.starts_with("window:"));
+            } else {
+                assert!(core.focus.target.is_none());
+            }
+            assert_eq!(access(&mut core)?, previous);
+            if failed {
+                if closeable {
+                    // A sidebar changes the input epoch, not the base window.
+                    let mut sidebar = core.focus.current.clone().unwrap();
+                    sidebar.layer = Some(Layer::new(Role::Shell, 711, false));
+                    present(&mut core, sidebar.clone());
+                    assert_eq!(access(&mut core)?, previous);
+                    sidebar.layer = None;
+                    present(&mut core, sidebar);
+                }
+                core.runtime(run::Update::Error(id.clone(), "启动失败"))?;
+                assert!(!core.monitor.game_launches.contains_key(&id));
+            }
+            register(&mut core.tasks);
+            core.find_launch()?;
+        }
+        assert_eq!(access(&mut core)?, previous);
+        finish(&mut core, xid)?;
+        assert_eq!(core.focus.base().unwrap().task, "steam");
+        assert_eq!(access(&mut core)?, previous);
+        if known {
+            assert!(core.launch_focused(&id));
+            assert_eq!(access(&mut core)?, previous);
+        }
+        present(&mut core, home.clone());
+        assert_eq!(access(&mut core)?, previous);
+        core.go("steam")?;
+        finish(&mut core, xid)?;
+        let now = access(&mut core)?;
+        assert!(now > previous, "explicit client switch must count");
+        previous = now;
+        core.launch_focused(&id);
+        assert_eq!(access(&mut core)?, previous);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_windows_steam_origin_never_excludes_another_app_or_reused_xid() -> Result<()> {
+    for replace in [None, Some(false), Some(true)] {
+        with_parent(|core| {
+            let id = tasks::tests::steam_record().id();
+            core.monitor
+                .game_launches
+                .insert(id.clone(), library::GameLaunch::for_steam(&core.tasks));
+            let mut w = WindowInfo {
+                pid: 31,
+                ..window(51)
+            };
+            let parent = core.tasks.windows[0].clone();
+            snapshot(core, &[parent.clone(), w.clone()], &[w.window], &[])?;
+            finish(core, w.window)?;
+            assert!(core.focus.base().unwrap().task.starts_with("window:"));
+            core.track_playtime();
+            assert!(core.launch_focused(&id));
+            let (task, app) = if let Some(retired) = replace {
+                if retired {
+                    w.pid += 1;
+                    snapshot(core, &[parent, w.clone()], &[w.window], &[w.window])?;
+                    finish(core, w.window)?;
+                } else {
+                    w.lifetime += 1;
+                    core.display(X::Windows(vec![parent, w.clone()]))?;
+                }
+                core.steam_icon = Some("steam".into());
+                core.tasks.steam_ready = true;
+                ("steam", STEAM_APP_ID)
+            } else {
+                core.apps.push(wdeck_browse::DesktopApp {
+                    id: "editor.desktop".into(),
+                    title: "Editor".into(),
+                    icon: String::new(),
+                    comment: String::new(),
+                    path: Default::default(),
+                });
+                ("app:editor.desktop", "editor.desktop")
+            };
+            core.tasks.bind(task, None);
+            core.tasks.groups.insert(
+                task.into(),
+                vec![wdeck_launcher::ProcessIdentity {
+                    pid: w.pid,
+                    start_ticks: w.start_time.unwrap(),
+                }],
+            );
+            core.find_launch()?;
+            finish(core, w.window)?;
+            assert_eq!(core.focus.base().unwrap().task, task);
+            core.track_playtime();
+            let actual: String =
+                core.db
+                    .query_row("SELECT id FROM application_visits", [], |r| r.get(0))?;
+            assert_eq!(actual, app);
+            Ok(())
+        })?;
     }
     Ok(())
 }

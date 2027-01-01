@@ -235,6 +235,7 @@ impl Action {
                     | Event::SnapshotFailed { .. }
                     | Event::Applications { .. }
                     | Event::GameState { .. }
+                    | Event::ApplicationVisited { .. }
                     | Event::GameVisited { .. }
                     | Event::Tasks(_)
             ),
@@ -521,7 +522,7 @@ impl Context {
                     id,
                     action: GameAction::Play,
                 } => Some(id.clone()),
-                Command::Application { id, pin: false } => Some(format!("app:{id}")),
+                Command::LaunchApplication { id } => Some(format!("app:{id}")),
                 Command::Open(Route::Steam) => Some("steam".into()),
                 _ => None,
             };
@@ -593,7 +594,7 @@ impl Context {
 
     fn application_entry_id(task: &str) -> Option<&str> {
         match task {
-            "steam" => Some(":steam"),
+            "steam" => Some(wdeck_protocol::STEAM_APP_ID),
             _ => task.strip_prefix("app:"),
         }
     }
@@ -1563,6 +1564,7 @@ impl Runtime {
                         | Event::SnapshotFailed { .. }
                         | Event::Applications { .. }
                         | Event::GameState { .. }
+                        | Event::ApplicationVisited { .. }
                         | Event::GameVisited { .. }
                         | Event::HomeTab(_)
                         | Event::Page(_)

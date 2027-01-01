@@ -474,11 +474,12 @@ impl Game {
         }
     }
 }
-/// Icon identities change only after a desktop rescan, never on a run or pin update.
+pub const STEAM_APP_ID: &str = ":steam";
+
+/// Icon identities change only after a desktop rescan, never on a run or preference update.
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DesktopIcons {
     pub revision: u64,
-    pub steam: String,
 }
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Application {
@@ -486,7 +487,8 @@ pub struct Application {
     pub title: String,
     pub icon: String,
     pub summary: String,
-    pub pinned: bool,
+    pub frequent: bool,
+    pub last_access: i64,
     pub running: bool,
 }
 /// The card id names the instance. Its physical drawable and process live

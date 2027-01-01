@@ -111,7 +111,8 @@ fn serve(channel: &UnixStream) -> Result<()> {
             }
             Command::Open(_)
             | Command::Game { .. }
-            | Command::Application { .. }
+            | Command::LaunchApplication { .. }
+            | Command::ShowInFrequent { .. }
             | Command::Refresh
             | Command::PreviewBlur { .. } => {
                 reply(Event::Message(

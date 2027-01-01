@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-use wdeck_protocol::{Field, Role};
+use wdeck_protocol::{Field, Role, STEAM_APP_ID};
 
 const INTERVAL: Duration = Duration::from_secs(60);
 // Only reachable after sustained storage failures. Never evict an older interval.
@@ -56,6 +56,8 @@ pub(super) struct Clock {
     // Loss of confirmation and overlays suspend accounting. Only a confirmed
     // handoff or the end of a run changes the last visited foreground game.
     last_visit: Option<Uuid>,
+    last_application: Option<String>,
+    steam_prompt_pending: bool,
     visits: HashMap<Uuid, i64>,
     visit_write_failed: bool,
 }
@@ -72,6 +74,15 @@ fn candidate(focus: &Focus, covered: bool) -> Option<&Target> {
     let scene = focus.current.as_ref()?;
     (!covered && focus.confirmed && scene.layer.as_ref().is_none_or(|layer| layer.passive()))
         .then_some(&scene.base)
+}
+
+fn application_id(task: &str) -> Option<&str> {
+    if task == "steam" {
+        Some(STEAM_APP_ID)
+    } else {
+        task.strip_prefix("app:")
+            .filter(|id| !id.is_empty() && *id != STEAM_APP_ID)
+    }
 }
 
 impl Core {
@@ -98,6 +109,7 @@ impl Core {
             };
             clock.observe(&self.db, id, now);
         }
+        let application = clock.entered_application(&self.focus, owner, foreground);
         if let Some(id) = clock.entered(foreground) {
             let newest = self
                 .games
@@ -108,6 +120,8 @@ impl Core {
                 .unwrap_or_default();
             clock.queue_visit(id, db::access_time(db::now(), newest));
             self.write_game_visits();
+        } else if let Some(id) = application {
+            self.visit_application(&id);
         }
     }
 
@@ -177,6 +191,49 @@ impl Clock {
         }
         self.last_visit = game;
         game
+    }
+
+    pub(super) fn steam_launch_prompt(&mut self) {
+        self.steam_prompt_pending = true;
+    }
+
+    fn entered_application(
+        &mut self,
+        focus: &Focus,
+        owner: Option<&Target>,
+        foreground: Option<Foreground>,
+    ) -> Option<String> {
+        // A game may hand off to a normal Steam window as well as a dialog.
+        // Only a committed handoff consumes that visit. A cancelled request
+        // must leave the next intentional switch to Steam eligible.
+        if self.steam_prompt_pending {
+            if focus
+                .current
+                .as_ref()
+                .is_some_and(|s| s.base.task == "steam")
+            {
+                self.last_application = Some(STEAM_APP_ID.into());
+                self.steam_prompt_pending = false;
+            } else if focus.target.as_ref().is_none_or(|s| s.base.task != "steam") {
+                self.steam_prompt_pending = false;
+            }
+        }
+        let target = owner?;
+        // Management instances also use app: keys. A confirmed builtin ends
+        // an app visit but can never supply a desktop ID.
+        let id = match target.role {
+            Some(role) if role.is_builtin_app() => None,
+            Some(_) => return None,
+            None => {
+                foreground?;
+                application_id(&target.task)
+            }
+        };
+        if self.last_application.as_deref() == id {
+            return None;
+        }
+        self.last_application = id.map(str::to_owned);
+        self.last_application.clone()
     }
 
     fn queue_visit(&mut self, id: Uuid, at: i64) {
@@ -257,6 +314,16 @@ impl Clock {
     }
 
     pub(super) fn closed(&mut self, db: &Connection, task: &str, now: Instant) {
+        if let Some(id) = application_id(task) {
+            if id == STEAM_APP_ID {
+                self.steam_prompt_pending = false;
+            }
+            if self.last_application.as_deref() == Some(id) {
+                self.last_application = None;
+            }
+            self.recheck();
+            return;
+        }
         let Ok(id) = Uuid::try_parse(task) else {
             return;
         };

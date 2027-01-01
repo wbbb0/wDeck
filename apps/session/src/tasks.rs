@@ -427,7 +427,7 @@ impl Tasks {
             match Identity::resolve(key, games, apps) {
                 Identity::Steam => {
                     card.title = "Steam".into();
-                    card.preview = preview(w, blurred_apps.contains(":steam"));
+                    card.preview = preview(w, blurred_apps.contains(wdeck_protocol::STEAM_APP_ID));
                     let busy = self.steam_busy(games, pending);
                     if self.steam_ready && !busy {
                         card.close = Some(TaskClose::Steam)

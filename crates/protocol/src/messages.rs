@@ -216,9 +216,12 @@ pub enum Command {
         id: String,
         action: GameAction,
     },
-    Application {
+    LaunchApplication {
         id: String,
-        pin: bool,
+    },
+    ShowInFrequent {
+        id: String,
+        show: bool,
     },
     PreviewBlur {
         id: String,
@@ -565,6 +568,10 @@ pub enum Event {
         apps: Vec<Application>,
         #[serde(deserialize_with = "crate::snapshot::rows")]
         blurred_apps: Vec<String>,
+    },
+    ApplicationVisited {
+        id: String,
+        at: i64,
     },
     /// Replaces exactly one undeliverable snapshot, including its content step.
     SnapshotFailed {

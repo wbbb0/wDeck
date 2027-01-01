@@ -21,6 +21,12 @@ SERIAL_LIMIT = API["MAX_SERIAL"]
 ARM = "armada-aarch64"
 REQUIRED = (INSTALL["required_files"](ARM) | INSTALL["ARM_HANDOFF"] | INSTALL["ARM_MANAGER"]) - {"SHA256SUMS"}
 
+def complete_arm(files):
+    names = set(files)
+    if INSTALL["LAYOUT"] in names:
+        return names == REQUIRED | INSTALL["SYSTEM_FILES"] | {INSTALL["LAYOUT"]}
+    return names in (REQUIRED, REQUIRED - INSTALL["ARM_MANAGER"])
+
 
 def issuer_path(path):
     path = path.resolve()
@@ -85,7 +91,7 @@ def prepare(issuer, revision, signing_key, days):
         archive = assets / name
         shutil.copyfile(bundle / name, archive)
         package, files = SIGN["inspect_package"](archive)
-        if package["target"] != ARM or files.keys() != REQUIRED:
+        if package["target"] != ARM or not complete_arm(files) or not INSTALL["ARM_MANAGER"] <= files.keys():
             raise SystemExit("Expected a complete Armada handoff-capable release")
         subprocess.run(["/usr/bin/python3", "-IB", TOOLS / "sign-update.py", archive, "--signing-key", key,
                         "--channel", "stable", "--serial", str(serial), "--days", str(days)], check=True)
@@ -110,7 +116,8 @@ def verified_assets(directory, key):
         if hashlib.file_digest(payload, "sha256").hexdigest() != document["sha256"]:
             raise SystemExit("Package does not match the signed release")
     release, files = SIGN["inspect_package"](package)
-    if any(document[k] != value for k, value in release.items()) or files.keys() not in (REQUIRED, REQUIRED - INSTALL["ARM_MANAGER"]):
+    if (any(document[k] != value for k, value in release.items()) or not complete_arm(files)
+            or (INSTALL["LAYOUT"] in files) != (document["kind"] == "wdeck-release-2")):
         raise SystemExit("Package does not match the signed release")
     return document, files
 

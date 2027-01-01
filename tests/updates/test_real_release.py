@@ -331,8 +331,14 @@ def inspect_pair(base, upgrade, old_tools, target):
     check = unittest.TestCase()
     trees = []
     for archive, tools in ((base, old_tools), (upgrade, TOOLS)):
-        old, new = [inspector["inspect_package"](archive) for inspector in inspectors]
-        check.assertEqual(old, new)
+        new = inspectors[1]["inspect_package"](archive)
+        v2 = "release-layout.json" in new[1]
+        old_supports_v2 = inspectors[0]["api"]["INSTALL"].get("UPDATER_VERSION", 1) >= 2
+        if v2 and not old_supports_v2:
+            with check.assertRaises(SystemExit):
+                inspectors[0]["inspect_package"](archive)
+        else:
+            check.assertEqual(inspectors[0]["inspect_package"](archive), new)
         release, hashes = new
         check.assertEqual(release["target"], target)
         for name in ("install-armada.py", "wdeck-update.py"):
@@ -343,7 +349,7 @@ def inspect_pair(base, upgrade, old_tools, target):
             for member in bundle:
                 if not member.isreg():
                     continue
-                for inspector in inspectors:
+                for inspector in (inspectors[1:] if v2 else inspectors):
                     executables = inspector["api"]["INSTALL"]["EXECUTABLES"]
                     check.assertEqual(bool(member.mode & 0o100), member.name in executables, member.name)
                 check.assertFalse(member.mode & 0o022, member.name)
@@ -351,6 +357,7 @@ def inspect_pair(base, upgrade, old_tools, target):
                 largest = max(largest, member.size)
         reserved = max(i["api"]["MAX_BYTES"] + i["api"]["RESERVE"] for i in inspectors)
         print(json.dumps({**release, "files": len(hashes) + 1, "largest": largest,
+                          "old_format_rejected": v2 and not old_supports_v2,
                           "unpacked": total, "minimum_free": release["size"] + reserved}))
     check.assertNotEqual(*trees, "the two release trees are identical")
 

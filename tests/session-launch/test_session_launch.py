@@ -70,6 +70,13 @@ exit 1
         (self.release / "SHA256SUMS").write_text(
             f"{hashlib.sha256(source.read_bytes()).hexdigest()}  platform/armada/controller.py\n"
         )
+        # Launcher tests intentionally use shell stand-ins rather than a full
+        # ELF release. The real verifier is covered by test_install/test_format.
+        (self.scripts / "install-armada.py").write_text('''import subprocess, sys
+assert sys.argv[1] == "--verify-tree" and len(sys.argv) == 3
+raise SystemExit(subprocess.run(["/usr/bin/sha256sum", "--status", "--check", "SHA256SUMS"],
+                                cwd=sys.argv[2]).returncode)
+''')
         self.drop_in = self.runtime / "systemd/user/gamescope-session-plus@steam.service.d/90-wdeck-once.conf"
         self.ticket = self.runtime / "wdeck/once"
         self.results = self.runtime / "wdeck/once-results"
@@ -233,6 +240,10 @@ startup_main "$1"
         self.new_boot()
         (self.scripts / "controller.py").write_text(
             "import pathlib,os\n(pathlib.Path(os.environ['XDG_RUNTIME_DIR']) / 'updating').touch()\n"
+        )
+        source = self.scripts / "controller.py"
+        (self.release / "SHA256SUMS").write_text(
+            f"{hashlib.sha256(source.read_bytes()).hexdigest()}  platform/armada/controller.py\n"
         )
         self.assertIn("stock:steam", self.entry("default").stdout)
         self.assertTrue(self.updating.exists())

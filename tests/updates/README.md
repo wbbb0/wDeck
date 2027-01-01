@@ -11,7 +11,9 @@ python3 -I -B tests/updates/test_real_release.py "$OLD_ARM" "$NEW_ARM" \
     --old-tools "$OLD_TOOLS" --inspect-only armada-aarch64
 ```
 
-两份同库版本归档分别经过新旧发布检查器、更新器和安装器的清单、ELF、大小和哈希校验。另查归档权限以及包内安装器、更新器是否与对应源码一致。输出的 `minimum_free` 是两套更新器中较大的空间需求，单位为字节。这里不解包、不执行包内程序。实际可用空间、动态依赖与进程行为需在原生环境检查。
+两份同库版本归档由新版检查器核对清单、ELF、大小和哈希。同格式还要求旧检查器给出相同结果；从 v1 迁入 v2 时，另要求旧检查器真实拒绝新包，输出 `old_format_rejected`，不能记为旧版在线升级通过。另查归档权限以及包内安装器、更新器是否与对应源码一致。输出的 `minimum_free` 是两套更新器中较大的空间需求，单位为字节。这里不解包、不执行包内程序。实际可用空间、动态依赖与进程行为需在原生环境检查。
+
+`python3 -IB tests/updates/test_format.py` 使用临时树和密钥覆盖新旧清单、组件材料、权限、异常归档和额外 GitHub 资产。`python3 -IB tests/updates/test_format_frontend.py` 复用现有事务用例，以已登记 v1 树和 v2 候选验证准备、撤回、重试、重放保护、签名直装、生效及离线恢复；它使用可信新版工具，不能代替旧工具迁入和实机验证。
 
 ## 原生升级及跨库回退
 

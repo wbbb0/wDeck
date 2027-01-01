@@ -250,7 +250,7 @@ main() {
     setup_paths
     check_seat && verify_vendor || { log '需要已验证版本的 Armada 本地会话'; return 1; }
     cd -- "$release"
-    sha256sum --status --check SHA256SUMS || { log '版本文件校验失败'; return 1; }
+    /usr/bin/python3 -IB "$armada_dir/install-armada.py" --verify-tree "$release" || { log '版本文件校验失败'; return 1; }
     case "$mode" in
         shortcut) desktop_shortcut; return ;;
         plasma-check) desktop_request "$active_seat" check; return ;;

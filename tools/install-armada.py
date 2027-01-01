@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -15,6 +16,7 @@ import tempfile
 import uuid
 import sqlite3
 import json
+import lzma
 from contextlib import closing, contextmanager, nullcontext
 
 FILES = {
@@ -35,10 +37,28 @@ TARGETS = {"aarch64": "armada-aarch64", "x86_64": "gamescope-x86_64"}
 ELF_MACHINES = {"aarch64": 183, "x86_64": 62}
 ARM_ONLY = ARM_OLED | {"platform/armada/" + name for name in ("arm", "entry", "enter", "startup", "buttons.py")}
 X86_ONLY = {"platform/armada/" + name for name in ("ally.py", "ally.json", "compositor.py", "linux-entry.py", "wdeck-login", "wdeck.desktop")}
-ALLOWED = FILES | OPTIONAL | X86_ONLY | ARM_OLED | ARM_HANDOFF | ARM_MANAGER
+LEGACY_ALLOWED = FILES | OPTIONAL | X86_ONLY | ARM_OLED | ARM_HANDOFF | ARM_MANAGER
+LAYOUT = "release-layout.json"
+UPDATER_VERSION = 2
+MAX_FILES = 128
+MAX_FILE = 64 * 1024**2
+MAX_TOTAL = 256 * 1024**2
+MAX_LAYOUT = 64 * 1024
+XZ_MEMORY = 64 * 1024**2
+SYSTEM_COMPONENTS = {
+    "power": {"system/power/" + name for name in (
+        "lease", "profiles.py", "cpu.py", "fan-service", "fan_policy.py",
+        "fan_hardware.py", "fan_adapter.py", "50-wdeck-fan.conf")},
+    "armada-update": {"system/armada-update/" + name for name in (
+        "update-helper", "service", "policy.rules")},
+}
+SYSTEM_FILES = set().union(*SYSTEM_COMPONENTS.values())
+ALLOWED = LEGACY_ALLOWED | SYSTEM_FILES | {LAYOUT}
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
+TREE_DIRS = DIRS | {"system", "system/power", "system/armada-update"}
 SHELL_COMMANDS = {"arm", "entry", "enter", "supervise", "startup", "wdeck-login"}
 EXECUTABLES = ARM_OLED | {name for name in ALLOWED if name.startswith("bin/") or Path(name).name in SHELL_COMMANDS}
+EXECUTABLES |= {"system/power/lease", "system/power/fan-service", "system/armada-update/update-helper"}
 LIBRARY_VERSION = 8
 RECOVERY_API = 1  # core.lock identity checks and the final before_switch guard
 
@@ -48,10 +68,17 @@ def check(condition, reason):
 
 def required_files(target):
     check(target in TARGETS.values(), "unsupported build target")
-    return (FILES | OPTIONAL | ARM_OLED) if target == TARGETS["aarch64"] else ALLOWED - ARM_ONLY - ARM_HANDOFF - ARM_MANAGER
+    return (FILES | OPTIONAL | ARM_OLED) if target == TARGETS["aarch64"] else LEGACY_ALLOWED - ARM_ONLY - ARM_HANDOFF - ARM_MANAGER
 
 def compatible(installed, marker, machine):
     check(machine in TARGETS, "unsupported machine")
+    if LAYOUT in installed:
+        check(marker is not None, "missing platform marker")
+        system = installed & SYSTEM_FILES
+        for files in SYSTEM_COMPONENTS.values():
+            check(not system & files or files <= system, "incomplete system component")
+        check(not system or machine == "aarch64", "incompatible system materials")
+        installed = installed - SYSTEM_FILES - {LAYOUT}
     if marker is None:
         check(machine == "aarch64" and FILES <= installed <= FILES | OPTIONAL,
               "missing platform marker or incompatible legacy release")
@@ -77,42 +104,250 @@ def private(path):
     check(stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid() and s.st_mode & 0o077 == 0,
           "invalid or non-private wDeck directory")
 
-def extract(stream, root):
-    names = set()
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+def unique_json(raw):
+    def pairs(items):
+        result = dict(items)
+        check(len(result) == len(items), "duplicate release metadata key")
+        return result
+    try:
+        value = json.loads(raw.decode("ascii"), object_pairs_hook=pairs)
+        check(canonical(value) == raw, "noncanonical release metadata")
+        return value
+    except (ValueError, UnicodeError, RecursionError):
+        raise SystemExit("invalid release metadata") from None
+
+def file_mode(name):
+    return 0o755 if name in EXECUTABLES else 0o644
+
+def component_digest(records):
+    return hashlib.sha256(canonical(records)).hexdigest()
+
+def parent_directories(names):
+    return {parent.as_posix() for name in names for parent in Path(name).parents if parent != Path(".")}
+
+def validate_layout(raw, records, target, schema):
+    """Validate signed data only; no install paths, commands or activation here."""
+    check(0 < len(raw) <= MAX_LAYOUT, "invalid release metadata size")
+    doc = unique_json(raw)
+    check(type(doc) is dict and set(doc) == {
+        "kind", "target", "schema", "min_updater", "protocol", "directories", "files", "components"},
+        "invalid release metadata fields")
+    check(doc["kind"] == "wdeck-tree-2" and doc["target"] == target
+          and type(doc["schema"]) is int and doc["schema"] == schema
+          and type(doc["min_updater"]) is int and doc["min_updater"] == UPDATER_VERSION
+          and doc["protocol"] == {"min": 1, "max": 1}
+          and all(type(v) is int for v in doc["protocol"].values()), "incompatible release metadata")
+    expected = [records[name] for name in sorted(records) if name not in (LAYOUT, "SHA256SUMS")]
+    check(type(doc["files"]) is list and all(
+        type(item) is dict and set(item) == {"path", "size", "mode", "sha256"}
+        and type(item["size"]) is int and type(item["mode"]) is int for item in doc["files"]),
+        "invalid release file records")
+    check(doc["files"] == expected, "release metadata does not match tree")
+    check(doc["directories"] == sorted(parent_directories(records)), "release directory metadata mismatch")
+    components = doc["components"]
+    check(type(components) is list and len(components) <= len(SYSTEM_COMPONENTS), "invalid components")
+    seen = set()
+    for component in components:
+        check(type(component) is dict and set(component) == {
+            "id", "version", "digest", "protocol", "min_updater", "activation", "optional", "files"},
+            "invalid component fields")
+        identity = component["id"]
+        check(type(identity) is str and identity in SYSTEM_COMPONENTS and identity not in seen,
+              "unknown or duplicate component")
+        seen.add(identity)
+        files = sorted(SYSTEM_COMPONENTS[identity])
+        check(component["files"] == files and all(name in records for name in files), "incomplete component")
+        digest = component_digest([records[name] for name in files])
+        check(component["digest"] == digest and component["version"] == digest
+              and component["protocol"] == {"min": 1, "max": 1}
+              and all(type(v) is int for v in component["protocol"].values())
+              and type(component["min_updater"]) is int and component["min_updater"] == UPDATER_VERSION
+              and component["activation"] == "relogin" and component["optional"] is True,
+              "incompatible component metadata")
+    check(seen == {identity for identity, files in SYSTEM_COMPONENTS.items() if files & records.keys()},
+          "missing component metadata")
+    check(not components or target == TARGETS["aarch64"], "incompatible components")
+    return doc
+
+def release_layout(root):
+    """Read metadata from a tree already accepted by verify(); None means v1."""
+    path = root / LAYOUT
+    if not os.path.lexists(path):
+        return None
+    check(path.is_file() and not path.is_symlink() and path.stat().st_size <= MAX_LAYOUT,
+          "invalid release metadata")
+    return unique_json(path.read_bytes())
+
+def write_layout(root, target):
+    """Build-time fixed metadata. The SHA256SUMS tree signs this file too."""
+    records = {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        name = path.relative_to(root).as_posix()
+        check(name in ALLOWED and name not in (LAYOUT, "SHA256SUMS"), "unexpected build file")
+        records[name] = {"path": name, "size": path.stat().st_size, "mode": file_mode(name),
+                         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    components = []
+    for identity, files in sorted(SYSTEM_COMPONENTS.items()):
+        if files & records.keys():
+            check(files <= records.keys(), "incomplete build component")
+            checksum = component_digest([records[name] for name in sorted(files)])
+            components.append({"id": identity, "version": checksum, "digest": checksum,
+                               "protocol": {"min": 1, "max": 1}, "min_updater": UPDATER_VERSION,
+                               "activation": "relogin", "optional": True, "files": sorted(files)})
+    doc = {"kind": "wdeck-tree-2", "target": target, "schema": LIBRARY_VERSION,
+           "min_updater": UPDATER_VERSION, "protocol": {"min": 1, "max": 1},
+           "directories": sorted(parent_directories(records)),
+           "files": [records[name] for name in sorted(records)], "components": components}
+    raw = canonical(doc)
+    validate_layout(raw, records, target, LIBRARY_VERSION)
+    (root / LAYOUT).write_bytes(raw)
+    (root / LAYOUT).chmod(0o644)
+
+def inspect_archive(stream, root=None):
+    """One bounded pass shared by publisher and installer; never follows links."""
+    records, values, headers, directories = {}, {}, {}, set()
     total = 0
-    with tarfile.open(fileobj=stream, mode="r:xz") as bundle:
-        for m in bundle:
-            if m.isdir() and m.name in DIRS:
+    markers = {"SHA256SUMS", LAYOUT, "platform/armada/build-target", "platform/armada/library-version"}
+    class Reader:
+        def __init__(self):
+            self.decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_MEMORY)
+            self.total = 0
+            self.packed = 0
+
+        def read(self, size):
+            check(0 < size <= 1024**2, "unbounded archive read")
+            output = bytearray()
+            try:
+                while len(output) < size and not self.decoder.eof:
+                    data = stream.read(64 * 1024) if self.decoder.needs_input else b""
+                    self.packed += len(data)
+                    check(self.packed <= MAX_TOTAL, "compressed archive exceeds limit")
+                    check(data or not self.decoder.needs_input, "truncated compressed archive")
+                    chunk = self.decoder.decompress(data, max_length=size - len(output))
+                    self.total += len(chunk)
+                    check(self.total <= MAX_TOTAL + 2 * 1024**2, "archive exceeds decompression limit")
+                    output.extend(chunk)
+            except lzma.LZMAError:
+                raise SystemExit("invalid compressed archive or decoder memory limit") from None
+            return bytes(output)
+
+    class Member(tarfile.TarInfo):
+        def _proc_member(self, archive):
+            # Bound extension headers before tarfile reads their payloads.
+            # Retained Python-built v1 fixtures use local PAX timestamps.
+            count = getattr(archive, "release_headers", 0) + 1
+            archive.release_headers = count
+            check(count <= 4 * MAX_FILES, "too many archive headers")
+            check(self.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE, tarfile.XHDTYPE),
+                  "unsupported archive member type")
+            if self.type == tarfile.XHDTYPE:
+                check(0 < self.size <= 4096, "oversized archive extension")
+            return super()._proc_member(archive)
+
+    reader = Reader()
+    with tarfile.open(fileobj=reader, mode="r|", tarinfo=Member) as bundle:
+        for entry in bundle:
+            name = entry.name
+            check(len(records) + len(directories) < MAX_FILES + len(TREE_DIRS), "too many release entries")
+            check(entry.mode & ~0o777 == 0 and entry.mode & 0o022 == 0, "unsafe archive mode")
+            if entry.isdir():
+                check(name in TREE_DIRS and name not in directories and entry.size == 0,
+                      "unexpected or duplicate directory")
+                check(entry.mode in (0o700, 0o755), "unsafe directory mode")
+                directories.add(name)
                 continue
-            total += m.size
-            check(m.isreg() and not m.issparse() and m.name in ALLOWED and m.name not in names and
-                  0 < m.size <= 64*1024**2 and total <= 256*1024**2, "unexpected release contents")
-            dst = root / m.name
-            dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with bundle.extractfile(m) as source, dst.open("xb") as out:
-                shutil.copyfileobj(source, out)
-                check(out.tell() == m.size, "partial file")
-            if m.name in EXECUTABLES:
-                dst.chmod(0o700)
-            names.add(m.name)
-    check(FILES - ARM_ONLY <= names, "incomplete bundle")
+            total += entry.size
+            check(entry.isreg() and not entry.issparse() and name in ALLOWED and name not in records
+                  and len(records) < MAX_FILES and 0 < entry.size <= MAX_FILE and total <= MAX_TOTAL,
+                  "unexpected release contents")
+            if name in markers:
+                check(entry.size <= (MAX_LAYOUT if name == LAYOUT else 16384), "invalid package marker")
+            checksum = hashlib.sha256()
+            content, header, count = bytearray(), b"", 0
+            destination = None
+            if root is not None:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                destination = path.open("xb")
+            try:
+                with bundle.extractfile(entry) as data:
+                    while chunk := data.read(512 * 1024):
+                        count += len(chunk)
+                        check(count <= entry.size, "partial file")
+                        checksum.update(chunk)
+                        if len(header) < 20:
+                            header = (header + chunk)[:20]
+                        if name in markers:
+                            content.extend(chunk)
+                        if destination:
+                            destination.write(chunk)
+                check(count == entry.size, "partial file")
+            finally:
+                if destination:
+                    destination.close()
+            if root is not None:
+                path.chmod(file_mode(name) & 0o700)
+            records[name] = {"path": name, "size": count, "mode": entry.mode,
+                             "sha256": checksum.hexdigest()}
+            if name in markers:
+                values[name] = bytes(content)
+            if name.startswith("bin/"):
+                headers[name] = header
+    while tail := reader.read(512 * 1024):
+        check(not tail.strip(b"\0"), "unexpected archive tail")
+    check(not reader.decoder.unused_data and not stream.read(1), "extra compressed archive data")
+    check("SHA256SUMS" in values, "missing package hashes")
+    check(sorted(values["SHA256SUMS"].splitlines()) == sorted(
+        f"{item['sha256']}  {name}".encode() for name, item in records.items() if name != "SHA256SUMS"),
+        "package hashes do not match release tree")
+    marker = values.get("platform/armada/build-target")
+    if marker is None:
+        machine = "aarch64"
+    else:
+        check(marker in {(target + "\n").encode() for target in TARGETS.values()}, "unsupported release")
+        machine = next(arch for arch, target in TARGETS.items() if marker == (target + "\n").encode())
+    compatible(records.keys(), marker, machine)
+    check(directories <= parent_directories(records), "unexpected empty directory")
+    metadata = None
+    if LAYOUT in records:
+        check(all(item["mode"] == file_mode(name) for name, item in records.items()), "invalid package permissions")
+        check(values.get("platform/armada/library-version") == f"{LIBRARY_VERSION}\n".encode(), "incompatible library")
+        metadata = validate_layout(values[LAYOUT], records, TARGETS[machine], LIBRARY_VERSION)
+    else:
+        check(not records.keys() & SYSTEM_FILES, "unsigned component metadata")
+    for header in headers.values():
+        check_elf(header, machine)
+    return values, records, metadata
+
+def extract(stream, root):
+    inspect_archive(stream, root)
 
 def verify(root, *, expected_tree=None, machine=None, recovery_only=False):
     # Validate the filesystem layout before reading anything through it.
     # Rollback operates on an existing directory which may have been edited.
-    installed = set()
+    installed, records, directories = set(), {}, set()
+    total = 0
     for path in root.rglob("*"):
         name = str(path.relative_to(root))
         info = path.lstat()
         check(info.st_uid == os.getuid() and info.st_mode & 0o022 == 0, "unsafe release ownership or mode")
-        if name in DIRS:
+        if name in TREE_DIRS:
             check(stat.S_ISDIR(info.st_mode), "unexpected directory")
+            directories.add(name)
             continue
         check(name in ALLOWED and stat.S_ISREG(info.st_mode) and
-              info.st_nlink == 1 and 0 < info.st_size <= 64*1024**2, "unexpected release path")
+              info.st_nlink == 1 and 0 < info.st_size <= MAX_FILE, "unexpected release path")
+        total += info.st_size
+        check(len(installed) < MAX_FILES and total <= MAX_TOTAL, "release exceeds limits")
         if name in EXECUTABLES:
             check(info.st_mode & stat.S_IXUSR and os.access(path, os.X_OK), "unexecutable file " + name)
         installed.add(name)
+        records[name] = {"path": name, "size": info.st_size, "mode": file_mode(name)}
     check(FILES - ARM_ONLY <= installed and (root/"SHA256SUMS").stat().st_size <= 16384, "incomplete release")
     host = os.uname().machine
     check(machine is None or machine == host, "unexpected machine")
@@ -131,8 +366,21 @@ def verify(root, *, expected_tree=None, machine=None, recovery_only=False):
         path = root / name
         check(path.is_file() and path.resolve() == path, "unexpected path")
         with path.open("rb") as f:
-            check(hashlib.file_digest(f, "sha256").hexdigest() == digest, "release hash mismatch")
+            actual = hashlib.file_digest(f, "sha256").hexdigest()
+            check(actual == digest, "release hash mismatch")
+            records[name]["sha256"] = actual
     check(seen == installed, "unexpected files")
+    if LAYOUT in installed:
+        check((root / LAYOUT).stat().st_size <= MAX_LAYOUT, "invalid release metadata size")
+        check(all(stat.S_IMODE((root / name).stat().st_mode) == 0o700 for name in directories),
+              "release directory permissions changed")
+        for name in installed:
+            check(stat.S_IMODE((root / name).stat().st_mode) == file_mode(name) & 0o700,
+                  "release permissions changed")
+        validate_layout((root / LAYOUT).read_bytes(), records, TARGETS[host], LIBRARY_VERSION)
+        check(directories == parent_directories(installed), "unexpected release directories")
+    else:
+        check(not installed & SYSTEM_FILES and not directories - DIRS, "unexpected legacy contents")
     for f in (root/"bin").iterdir():
         with f.open("rb") as binary:
             check_elf(binary.read(20), host)
@@ -153,6 +401,34 @@ def verify_scripts(root, installed):
             subprocess.run(["/usr/bin/bash", "-n", root/"platform/armada"/name], check=True, timeout=8)
     for name in (ARM_OLED | ARM_HANDOFF | ARM_MANAGER) & installed:
         compile((root / name).read_bytes(), name, "exec", dont_inherit=True)
+    for name in SYSTEM_FILES & installed:
+        if name.endswith(".py") or Path(name).name in ("lease", "fan-service", "update-helper"):
+            compile((root / name).read_bytes(), name, "exec", dont_inherit=True)
+
+def verify_startup(root):
+    private(root)
+    verify(root, recovery_only=True)
+    base = root.parent.parent
+    if any(os.path.lexists(base / name) for name in ("update-state.json", "update-trust.json")):
+        # Reuse the journal reader without repairing or activating anything.
+        # The installed scripts have passed the tree check before importing.
+        api = runpy.run_path(str(Path(__file__).resolve().with_name("wdeck-update.py")))
+        journal = api["Journal"](base)
+        if os.path.lexists(journal.config):
+            journal.read_trusted()
+            state = journal.data
+        else:
+            # Enrollment writes its initial state before the trust file. Let
+            # that exact interrupted first registration start and be resumed.
+            state = journal.state()
+            check(state["current"] == state["active"] and state["high"] == state["current"]["serial"]
+                  and journal.selection_link()[0] == root.name
+                  and all(state[name] is None for name in ("seen", "previous", "pending", "prepared")),
+                  "incomplete update registration")
+        items = [state[name] for name in ("current", "active", "pending")]
+        expected = [item for item in items if item and item["tag"] == root.name]
+        tree = hashlib.sha256((root / "SHA256SUMS").read_bytes()).hexdigest()
+        check(expected and all(item["tree"] == tree for item in expected), "release is not the registered tree")
 
 def sync_dir(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -396,6 +672,8 @@ def main():
         if opt.archive:
             check(not final.exists() and not final.is_symlink(), "release already exists")
             with opt.archive.open("rb") as stream:
+                info = os.fstat(stream.fileno())
+                check(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_TOTAL, "invalid archive size or type")
                 check(hashlib.file_digest(stream, "sha256").hexdigest() == opt.sha256.lower(), "archive SHA256 mismatch")
                 stream.seek(0)
                 with tempfile.TemporaryDirectory(dir=releases, prefix=".stage-") as temp:
@@ -415,4 +693,9 @@ def main():
         print("Selected", final.name, "for the next wDeck start")
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--verify-tree":
+        root = Path(sys.argv[2])
+        check(root.is_absolute() and root.resolve(strict=True) == root, "invalid release root")
+        verify_startup(root)
+    else:
+        main()

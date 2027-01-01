@@ -91,22 +91,19 @@ install -m 644 tools/{wdeck-update.py,install-armada.py} "$stage/platform/armada
 printf '%s\n' "$platform" > "$stage/platform/armada/build-target"
 printf '8\n' > "$stage/platform/armada/library-version"
 install -m 644 platform/armada/{notifications.py,handheld.py,controller.py,controller.sh,devices.json} "$stage/platform/armada/"
-python3 -I -B - "$stage" "$platform" <<'PY'
+python3 -I -B - "$stage" "$platform" "${WDECK_RELEASE_FORMAT:-2}" <<'PY'
 from pathlib import Path
 import runpy, sys
-stage = Path(sys.argv[1])
-installer = runpy.run_path("tools/install-armada.py")
-expected = installer["required_files"](sys.argv[2])
-if sys.argv[2] == "armada-aarch64":
-    expected |= installer["ARM_HANDOFF"] | installer["ARM_MANAGER"]
-actual = {str(p.relative_to(stage)) for p in stage.rglob("*") if p.is_file()} | {"SHA256SUMS"}
-if actual != expected:
-    raise SystemExit(f"Package layout differs from installer: {sorted(actual ^ expected)}")
+runpy.run_path("tools/package-delivery.py")["materials"](Path(sys.argv[1]), sys.argv[2], sys.argv[3])
 PY
 (
     cd "$stage"
-    find bin licenses platform -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS
-    tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - bin licenses platform SHA256SUMS |
+    find . -type f ! -name SHA256SUMS -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS
+    chmod 644 SHA256SUMS
+    members=(bin licenses platform SHA256SUMS)
+    [[ ! -f release-layout.json ]] || members+=(release-layout.json)
+    [[ ! -d system ]] || members+=(system)
+    tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - "${members[@]}" |
         xz -T4 -2 -c >"$tmp/package.tar.xz"
 )
 install -m 600 "$tmp/package.tar.xz" "$out"

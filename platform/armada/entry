@@ -216,6 +216,8 @@ entry_main() {
     unset arm_lock
     entry_receipt= entry_run_dir= entry_launcher= entry_launcher_start= entry_started=0 entry_pending_token=
     setup_paths && startup_paths || stock_fallback 'runtime directory is unavailable'
+    /usr/bin/python3 -IB "$armada_dir/install-armada.py" --verify-tree "$release" ||
+        stock_fallback 'release files do not match the verified tree'
     [[ $# == 1 && ( "$identifier" == default || "$identifier" =~ ^[a-f0-9]{64}$ || "$identifier" =~ ^[a-f0-9]{32}$ ) ]] ||
         stock_fallback 'no valid request'
     open_arm_lock || stock_fallback 'could not acquire the launch lock'

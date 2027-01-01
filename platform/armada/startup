@@ -21,7 +21,7 @@ ExecStart=
 ExecStart=:/usr/bin/bash -c 'root="$HOME/.local/share/wdeck"; stamp="$root/last-startup-boot"; boot=$(cat /proc/sys/kernel/random/boot_id); \
     if [[ -n "$boot" && -d "$root" && -O "$root" && ! -L "$root" && ! -L "$stamp" && ( ! -e "$stamp" || -f "$stamp" ) ]] && ! grep -qxF "$boot" "$stamp" 2>/dev/null; then \
         d=$(realpath -e -- "$root/current") && [[ -f "$d/platform/armada/startup" && -r "$d/platform/armada/entry" && -r "$d/platform/armada/arm" ]] && \
-        (cd -- "$d" && timeout 12 sha256sum --status --check SHA256SUMS) && exec /usr/bin/bash "$d/platform/armada/entry" default; \
+        timeout 12 /usr/bin/python3 -IB "$d/platform/armada/install-armada.py" --verify-tree "$d" && exec /usr/bin/bash "$d/platform/armada/entry" default; \
         t=$(mktemp "$root/.boot.XXXXXXXX") && echo "$boot" >"$t" && mv -fT -- "$t" "$stamp"; \
     fi; exec /usr/bin/bash /usr/share/gamescope-session-plus/gamescope-session-plus steam'
 UNIT

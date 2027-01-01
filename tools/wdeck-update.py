@@ -341,17 +341,25 @@ class Github:
                 and doc.get("prerelease") is False and doc.get("published_at")
                 and doc.get("url") == f"{GITHUB_RELEASES}/{self.id}", "source")
         listing = doc.get("assets")
-        require(type(listing) is list and len(listing) == 3, "source")
+        require(type(listing) is list and 3 <= len(listing) <= 32, "source")
         limits = {"release.json": MAX_MANIFEST, "release.sig": 64, self.tag + ".tar.xz": MAX_BYTES}
         self.assets = {}
+        names, ids = set(), set()
         for asset in listing:
             require(type(asset) is dict, "source")
             name, asset_id, size = asset.get("name"), asset.get("id"), asset.get("size")
-            require(isinstance(name, str) and name in limits and name not in self.assets and valid_number(asset_id)
-                    and valid_number(size, limits[name]) and asset.get("state") == "uploaded"
+            require(isinstance(name, str) and 0 < len(name) <= 160 and name not in names
+                    and all(c.isprintable() for c in name) and "/" not in name and "\\" not in name
+                    and valid_number(asset_id) and asset_id not in ids
+                    and (valid_number(size, limits[name]) if name in limits
+                         else type(size) is int and 0 <= size <= MAX_BYTES)
+                    and asset.get("state") == "uploaded"
                     and asset.get("url") == f"{GITHUB_RELEASES}/assets/{asset_id}", "source")
-            self.assets[name] = (asset_id, size)
-        require(len({value[0] for value in self.assets.values()}) == len(limits)
+            names.add(name)
+            ids.add(asset_id)
+            if name in limits:
+                self.assets[name] = (asset_id, size)
+        require(self.assets.keys() == limits.keys()
                 and self.assets["release.sig"][1] == 64, "source")
         self.notes = release_notes(doc.get("body"))
 
@@ -391,9 +399,14 @@ def manifest(trust, scratch, source=None, github=None, deadline=None, *, expecte
     require(verified.returncode == 0, "signature")
     raw = read_regular(payload, MAX_MANIFEST)
     doc = decode(raw)
-    require(set(doc) == MANIFEST and doc["kind"] == "wdeck-release-1" and valid_name(doc["tag"])
+    version = doc.get("kind")
+    require((version == "wdeck-release-1" and set(doc) == MANIFEST
+             or version == "wdeck-release-2" and set(doc) == MANIFEST | {"min_updater"}
+             and type(doc["min_updater"]) is int and doc["min_updater"] == INSTALL["UPDATER_VERSION"])
+            and valid_name(doc["tag"])
             and valid_number(doc["serial"]) and valid_number(doc["size"], MAX_BYTES)
-            and HEX.fullmatch(doc["sha256"]) and HEX.fullmatch(doc["tree"]), "malformed")
+            and type(doc["sha256"]) is str and HEX.fullmatch(doc["sha256"])
+            and type(doc["tree"]) is str and HEX.fullmatch(doc["tree"]), "malformed")
     require(doc["channel"] == trust["channel"] and doc["target"] == (expected_target or TARGET)
             and doc["schema"] == SCHEMA and type(doc["schema"]) is int, "incompatible")
     validity(doc)
@@ -407,6 +420,29 @@ def release(doc):
 def validate_release(item):
     require(type(item) is dict and set(item) == RELEASE and valid_name(item["tag"])
             and valid_number(item["serial"]) and HEX.fullmatch(item["tree"]))
+
+def component_compatibility(layouts, installed):
+    """Pure U5 check; installed is independently verified system-side state.
+
+    layouts contains verified current/target/rollback metadata (None for v1).
+    Only enabled components belong in installed: {id: {digest, protocol}}.
+    A compatible installed helper need not have the target material's digest.
+    This does not grant permission to install or attest the actual services.
+    """
+    require(type(layouts) in (list, tuple) and 1 <= len(layouts) <= 3
+            and type(installed) is dict and installed.keys() <= INSTALL["SYSTEM_COMPONENTS"].keys(), "incompatible")
+    ranges = []
+    for layout in layouts:
+        protocol = {"min": 1, "max": 1} if layout is None else layout["protocol"]
+        ranges.append(protocol)
+    incompatible = []
+    for identity, state in sorted(installed.items()):
+        require(type(state) is dict and set(state) == {"digest", "protocol"}
+                and type(state["digest"]) is str and HEX.fullmatch(state["digest"])
+                and type(state["protocol"]) is int and state["protocol"] > 0, "incompatible")
+        if any(not span["min"] <= state["protocol"] <= span["max"] for span in ranges):
+            incompatible.append(identity)
+    return {"compatible": not incompatible, "incompatible": incompatible}
 
 
 def verify(directory, item):
@@ -428,8 +464,14 @@ def evidence(directory):
     # Reuse the exact file set the installer verified. Check every file again
     # on the far side of the authorization barrier without launching tools.
     snapshot = {}
-    handoff = {name for name in INSTALL["ARM_HANDOFF"] | INSTALL["ARM_MANAGER"] if os.path.lexists(directory / name)}
-    for name in NEEDED | handoff | INSTALL["DIRS"] | {""}:
+    # Include every bounded file/directory, including optional signed materials.
+    paths = set()
+    for path in directory.rglob("*"):
+        name = path.relative_to(directory).as_posix()
+        require(name in INSTALL["ALLOWED"] | INSTALL["TREE_DIRS"], "incompatible")
+        paths.add(name)
+        require(len(paths) <= INSTALL["MAX_FILES"] + len(INSTALL["TREE_DIRS"]), "incompatible")
+    for name in paths | {""}:
         meta = (directory / name).lstat()
         snapshot[name] = (meta.st_dev, meta.st_ino, meta.st_ctime_ns, meta.st_mtime_ns,
                           meta.st_size, meta.st_mode, meta.st_nlink)
@@ -819,7 +861,10 @@ class Journal:
             # matching release manifest and verification of the complete tree.
             require(item in (self.data["previous"], self.data["pending"], self.data["prepared"]),
                     "conflict")
-            return final, validated(final, item)
+            tree = validated(final, item)
+            require(os.path.lexists(final / INSTALL["LAYOUT"]) == (doc["kind"] == "wdeck-release-2"),
+                    "incompatible")
+            return final, tree
         check_space(self.releases, doc["size"])
         archive = scratch / "bundle"
         package = item["tag"] + ".tar.xz"
@@ -846,7 +891,12 @@ class Journal:
             require(count == doc["size"] and verified.hexdigest() == doc["sha256"], "checksum")
             stream.seek(0)
             emit(event="phase", phase="extracting")
-            INSTALL["extract"](stream, fresh)
+            try:
+                INSTALL["extract"](stream, fresh)
+            except SystemExit:
+                raise Failure("incompatible") from None
+        require((INSTALL["LAYOUT"] in {p.name for p in fresh.iterdir()})
+                == (doc["kind"] == "wdeck-release-2"), "incompatible")
         emit(event="phase", phase="checking")
         tree = validated(fresh, item)
         sync_tree(fresh)
@@ -967,7 +1017,7 @@ def reclaim(base):
                 and (st.st_dev, st.st_ino) == (info["dev"], info["inode"]), "scratch")
         mount = private_mount(releases)
         require(private_mount(root) == mount, "scratch")
-        directories = {"unpacked"} | {"unpacked/" + item for item in INSTALL["DIRS"]}
+        directories = {"unpacked"} | {"unpacked/" + item for item in INSTALL["TREE_DIRS"]}
         regular = {"release.json", "release.sig", "pinned.der", "bundle", "github.json"}
         regular.update("unpacked/" + item for item in INSTALL["ALLOWED"])
         # Validate the bounded shape before removing anything. Don't follow symlinks.

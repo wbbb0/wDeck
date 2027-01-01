@@ -88,6 +88,10 @@ pub struct Scene {
     pub layer: Option<Layer>,
 }
 impl Scene {
+    /// A display-only layer does not cover the base for task activation.
+    pub(super) fn base_exposed(&self) -> bool {
+        self.layer.as_ref().is_none_or(Layer::passthrough)
+    }
     fn interactive_layer(&self) -> Option<&Layer> {
         self.layer.as_ref().filter(|l| !l.passive())
     }
@@ -312,6 +316,13 @@ impl Focus {
                 scene.layer = None;
             }
         }
+        // A lost display surface cannot be committed again. Keyboard returns
+        // retain their own stricter validation in valid_keyboard_return.
+        if let Some(next) = &mut self.target {
+            if next.layer.as_ref().is_some_and(Layer::passthrough) {
+                next.layer = None;
+            }
+        }
     }
     pub fn game_target(&self, generation: u64) -> Option<&Target> {
         let scene = self.current.as_ref()?;
@@ -505,7 +516,7 @@ impl Focus {
             return None;
         }
         let scene = self.target.take()?;
-        if scene.base.task != "home" && scene.layer.is_none() {
+        if scene.base.task != "home" && scene.base_exposed() {
             self.history.retain(|k| *k != scene.base.task);
             self.history.push_front(scene.base.task.clone());
             self.history.truncate(64);
@@ -735,6 +746,44 @@ mod tests {
         assert_eq!(f.reject_banner(late_hide), None);
         assert_eq!(f.current.as_ref().unwrap().keyboard_host(), Some(51));
         assert!(f.valid(epoch, Role::Home));
+    }
+
+    #[test]
+    fn sidebar_to_hud_verifies_the_game_without_hiding_the_shell() {
+        for disconnected in [false, true] {
+            let mut f = Focus::default();
+            let mut game = scene("game", 45);
+            game.base.role = None;
+            game.layer = Some(Layer::new(Role::Shell, 50, false));
+            focus(&mut f, game.clone());
+            let sidebar = f.epoch;
+            game.layer = Some(Layer::new(Role::Shell, 50, true));
+            let epoch = f.request(game.clone());
+            assert!(!f.valid(sidebar, Role::Shell));
+            assert!(matches!(
+                f.commands().as_slice(),
+                [Command::Layer {
+                    window: 50,
+                    base: 45,
+                    mode: LayerMode::Passthrough,
+                    ..
+                }]
+            ));
+            assert!(f.ack_window(f.compositor, 50).is_none());
+            assert!(f.ack_window(f.compositor, 45).is_some());
+            assert!(f.game_target(epoch).is_none());
+            if disconnected {
+                f.forget_passive_shell();
+            }
+            let generation = f.output_ready(epoch).unwrap();
+            assert!(f.commit(generation - 1).is_none());
+            assert!(f.commit(generation).is_some());
+            assert_eq!(f.game_target(epoch), Some(&game.base));
+            assert_eq!(f.passive_shell_visible(), !disconnected);
+            assert_eq!(f.current.as_ref().unwrap().layer.is_none(), disconnected);
+            focus(&mut f, scene("home", 42));
+            assert_eq!(f.last(|_| true), "game");
+        }
     }
 
     #[test]

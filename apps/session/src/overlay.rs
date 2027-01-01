@@ -222,6 +222,25 @@ impl Core {
         self.overlay_host().map(|host| host.role)
     }
 
+    // A completed sidebar slide leaves the HUD docked. Reuse its surface
+    // only when returning to the same base through the same bound client.
+    pub(super) fn retain_sidebar_hud(&self, next: &mut Scene) {
+        let Some(old) = self.focus.current.as_ref() else {
+            return;
+        };
+        if self.focus.confirmed
+            && next.layer.is_none()
+            && next.base == old.base
+            && self.control.leaving.is_none()
+            && self.overlays.hud_host.is_some()
+            && self.overlays.hud_host == self.overlay_host()
+        {
+            next.layer = old
+                .sidebar_host()
+                .map(|w| focus::Layer::new(Role::Shell, w, true));
+        }
+    }
+
     fn emit_host(&self, host: Host, event: Event) {
         if self.ui.epoch(host.role) == Some(host.epoch) {
             self.ui.emit(host.role, event);
@@ -1063,6 +1082,58 @@ mod tests {
         wait(&mut core, |c| c.focus.valid(c.focus.epoch, Role::Shell))?;
         assert_eq!(core.pages.shelf, ShelfTab::Notices);
         assert!(core.overlays.live().is_none());
+
+        // A full close hands the same mapped surface to Home. In particular,
+        // don't wait for a second, passive map after committing the base.
+        core.set_hud_enabled(true)?;
+        assert_eq!(core.overlays.hud_host, Some(shell));
+        let current = core.focus.current.as_ref().unwrap();
+        let mut keyboard = current.return_to_keyboard().unwrap();
+        core.retain_sidebar_hud(&mut keyboard);
+        assert_eq!(keyboard.keyboard_host(), current.sidebar_host());
+        let mut other = Scene {
+            base: current.base.clone(),
+            layer: None,
+        };
+        other.base.window += 1;
+        core.retain_sidebar_hud(&mut other);
+        assert!(other.layer.is_none());
+        let from = core.focus.epoch;
+        core.return_from_layer()?;
+        assert!(!core.focus.valid(from, Role::Shell));
+        wait(&mut core, |c| c.focus.phase == Phase::Frame)?;
+        assert_eq!(core.overlays.hud_host, Some(shell));
+        assert_eq!(core.focus.page_receiver(from, Role::Shell), None);
+        assert!(core.focus.active().is_none());
+        wait(&mut core, |c| c.focus.valid(c.focus.epoch, Role::Home))?;
+        assert!(core.focus.passive_shell_visible());
+        assert_eq!(core.overlays.hud_host, Some(shell));
+        assert_eq!(
+            core.focus.page_receiver(core.focus.epoch, Role::Shell),
+            None
+        );
+        // Reject the direct handoff before the real X11 reply arrives.
+        // Recovery must first revalidate Home without the rejected layer.
+        core.layer(Role::Shell, false)?;
+        wait(&mut core, |c| c.focus.valid(c.focus.epoch, Role::Shell))?;
+        core.return_from_layer()?;
+        wait(&mut core, |c| c.focus.phase == Phase::Compositor)?;
+        assert!(core.focus.overlay.as_ref().is_some_and(Layer::passthrough));
+        let rejected = core.focus.epoch;
+        core.display(platform::Event::Failed {
+            generation: core.focus.compositor,
+            message: "rejected sidebar return".into(),
+        })?;
+        assert_ne!(core.focus.epoch, rejected);
+        assert!(core.focus.target.as_ref().unwrap().layer.is_none());
+        assert!(core.focus.active().is_none());
+        wait(&mut core, |c| c.focus.passive_shell_visible())?;
+        assert!(core.focus.valid(core.focus.epoch, Role::Home));
+        assert_eq!(core.overlays.hud_host, Some(shell));
+        core.cancel_passive_volume_indicator();
+        core.set_hud_enabled(false)?;
+        assert!(core.overlays.hud_host.is_none());
+        wait(&mut core, |c| c.focus.unobstructed())?;
         Ok(())
     }
 

@@ -367,7 +367,7 @@ impl Core {
         // Returning can publish a new Page or restore a Files tab. Commit
         // the verified content first, or the client rejects the old proof
         // and keeps input gated for the rest of this activation.
-        if scene.layer.is_none() {
+        if scene.base_exposed() {
             self.finish_app_return(&scene.base.task)?;
         }
         self.activated(scene)

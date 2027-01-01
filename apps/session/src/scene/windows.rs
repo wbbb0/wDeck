@@ -103,7 +103,7 @@ impl Core {
     ) -> Option<Target> {
         let base = &scene.base;
         if base.role.is_some()
-            || scene.layer.as_ref().is_some_and(|l| !l.passthrough())
+            || !scene.base_exposed()
             || base.task.starts_with("window:")
             || !inventory.iter().any(|w| w.modal)
             || self

@@ -272,7 +272,7 @@ fn activation_scene(focus: &Focus, request: platform::Activation) -> Option<&Sce
         || base.app_id != request.app_id
         || base.window == request.window
         || base.app_id == 0
-        || scene.layer.as_ref().is_some_and(|l| !l.passthrough())
+        || !scene.base_exposed()
     {
         return None;
     }
@@ -1047,6 +1047,7 @@ impl Core {
         self.cancel_frame();
         self.abandon_management_entry(&scene.base.task)?;
         self.remember_game_input();
+        self.retain_sidebar_hud(&mut scene);
         self.keyboard_handoff(&mut scene);
         let owner = scene.owner();
         self.launch_focus_to(owner.role, &owner.task);
@@ -1977,7 +1978,7 @@ impl Core {
         if s.switcher().is_none() {
             self.focus_guard.windows.clear_switcher();
         }
-        if s.layer.is_none() && owner.role.is_none() {
+        if s.base_exposed() && owner.role.is_none() {
             // A newly confirmed dialog can replace a previewable document
             // without another window event. Retire that image even in standby.
             let changed = self.ui.alive(Role::Switcher)

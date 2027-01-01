@@ -4,6 +4,7 @@ import ctypes
 import os
 from pathlib import Path
 import runpy
+import select
 import sys
 import tempfile
 import time
@@ -179,18 +180,51 @@ def sidebar_edge(delta, unit):
     return strip[0] if strip else delta.width
 
 
-def check_sidebar_frame(delta, unit, role):
+def check_sidebar_frame(delta, unit, role, dock=None):
     edge = sidebar_edge(delta, unit)
     grid = role == "switcher"
+    dock = dock or ("top_right" if grid else "bottom_right")
     bottom = delta.height - round(55 * unit) if grid else delta.height
     box = delta.crop((0, 0, edge - 2, bottom)).getbbox()
-    assert box and abs(edge - box[2] - 8 * unit) < 4, (role, edge, box)
+    assert box, (role, dock, edge)
+    offset = edge - box[2] if dock.endswith("right") else box[0]
+    assert abs(offset - 8 * unit) < 4, (role, dock, edge, box)
     width, height = (214, 216) if grid else (415, 32)
-    margin = box[1] if grid else delta.height - box[3]
+    margin = box[1] if dock.startswith("top") else delta.height - box[3]
     assert abs(margin - 8 * unit) < 3, (role, edge, box)
     assert abs(box[2] - box[0] - width * unit) < 3, (role, edge, box)
     assert abs(box[3] - box[1] - height * unit) < 3, (role, edge, box)
     return edge
+
+
+def close_to_hud(binary, tmp):
+    with client(binary, "shell", tmp) as (link, _):
+        passive = dict(active=False, visible=True, task="shell")
+        send(link, {"Activation": dict(passive, generation=2)})
+        blank = shot(link, 501)
+        u = min(blank.width / 960, blank.height / 536)
+        for i, dock in enumerate(("top_left", "top_right", "bottom_left", "bottom_right")):
+            generation = 3 + 2 * i
+            page = nested["quick_page"](30 + i, 60, 70, 0, "rail.controls", "brightness")["Page"]
+            send(link, hud(dock=dock))
+            send(link, {"Activation": dict(passive, generation=generation, active=True)}, page=page)
+            opened = shot(link, 502 + i, generation)
+            edge = check_sidebar_frame(ImageChops.difference(blank, opened), u, "shell", dock)
+            assert abs(edge - blank.width + 402*u) < 3
+            closing = dict(generation=generation, destination="home", direction=0, token=71 + i)
+            send(link, {"Transition": closing})
+            for frame in frames(2):
+                check_sidebar_frame(ImageChops.difference(blank, frame), u, "shell", dock)
+                if select.select([link], [], [], 0)[0]:
+                    break
+            expect(link, {"TransitionDone": 71 + i}, generation)
+            # Session keeps the mapped host visible and withdraws sidebar input.
+            send(link, {"Activation": dict(passive, generation=generation + 1)})
+            send(link, hud(dock=dock, fps=601))
+            edges = [check_sidebar_frame(ImageChops.difference(blank, frame), u, "shell", dock)
+                     for frame in frames(.4)]
+            assert edges and edges[-1] == blank.width, (dock, edges)
+        print("All four HUD corners held through the complete sidebar return", flush=True)
 
 
 def motion(binary, tmp, role):
@@ -447,6 +481,7 @@ if __name__ == "__main__":
     binaries = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="wdeck-hud-") as root:
         shell(binaries / "wdeck-shell", Path(root))
+        close_to_hud(binaries / "wdeck-shell", Path(root))
         switcher(binaries / "wdeck-switcher", Path(root))
         os.environ["SLINT_SLOW_ANIMATIONS"] = "3"
         motion(binaries / "wdeck-shell", Path(root), "shell")

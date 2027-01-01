@@ -340,7 +340,7 @@ impl Core {
     pub(super) fn schedule_preview(&mut self, scene: &focus::Scene) {
         self.monitor.preview_timer = None;
         self.monitor.builtin_previews.flight = None;
-        if scene.layer.is_some() || !eligible(scene.base.role, &scene.base.task) {
+        if !scene.base_exposed() || !eligible(scene.base.role, &scene.base.task) {
             return;
         }
         let Some(role) = scene.base.role else {

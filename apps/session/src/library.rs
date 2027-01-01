@@ -1340,13 +1340,7 @@ impl Core {
         if !self.tasks.steam_prompt(window)
             || self.focus.phase != focus::Phase::Idle
             || !self.focus.confirmed
-            || self
-                .focus
-                .current
-                .as_ref()?
-                .layer
-                .as_ref()
-                .is_some_and(|l| !l.passthrough())
+            || !self.focus.current.as_ref()?.base_exposed()
             || self.monitor.motion.closing(self.focus.epoch)
             || !self.launch_handoff_allowed()
             || !self.monitor.seat.accepts_input()

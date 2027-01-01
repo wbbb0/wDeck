@@ -753,6 +753,24 @@ class AdapterFixture(unittest.TestCase):
 
 
 class AdapterTest(AdapterFixture):
+    def test_installation_probe_neither_grants_nor_writes(self):
+        self.start()
+        self.grant.close()
+        self.pump()
+        (self.root / "lease").unlink()
+        for invalid in (False, True):
+            if invalid:
+                self.power.fan_pwm.write_text("41")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as link:
+                link.settimeout(.5)
+                link.connect(f"\0wdeck-armada-fan-v1-{self.pid}")
+                link.sendall(b"V1")
+                self.pump()
+                self.assertEqual(link.recv(8), b"" if invalid else b"V1")
+                self.assertEqual(set(self.control.handles), {"root"})
+                self.assertFalse(self.control.failed)
+                self.vendor.write_text.assert_not_called()
+
     def test_hwmon_and_power_temperature_failures(self):
         power = FakePower(self.root)
         io = hw.Hardware(power, self.vendor)
@@ -801,6 +819,45 @@ class AdapterTest(AdapterFixture):
                 service.main()
                 execute.assert_called_once_with(service.DAEMON, [str(service.DAEMON), *args])
                 self.assertEqual(configure.call_count, int(not args))
+
+    def test_launcher_rejects_partial_publication_before_import(self):
+        data = self.root / "data"
+        data.mkdir()
+        helper = self.root / "helper"
+        helper.write_bytes((HERE / "lease").read_bytes())
+        for name in ("profiles", "handheld", "cpu", "fan_adapter", "fan_hardware", "fan_policy"):
+            path = (HERE.parent if name == "handheld" else HERE) / (name + ".py")
+            (data / path.name).write_bytes(path.read_bytes())
+        with patch.multiple(service, trusted=Mock(), DATA=data, HELPER=helper):
+            self.assertEqual(len(service.sources()), 7)
+            for path in (helper, *data.iterdir()):
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                with self.subTest(name=path.name), self.assertRaisesRegex(ValueError, "incomplete fan"):
+                    service.sources()
+                path.write_bytes(original)
+            # The internal helper imports the current trusted source, never a
+            # timestamp-valid cache left over from the previous group.
+            with patch.multiple(lease, DATA=data, regular_file=Mock(), trusted_directory=lambda p: p), \
+                    patch.dict(sys.modules):
+                self.assertEqual(lease.load_data("profiles").fan_capabilities()["min_pwm"], 40)
+                self.assertEqual(lease.load_data("cpu").AUTO, b"1")
+            vendor = self.root / "powerd"
+            vendor.write_bytes(b"class ArmadaPower: pass\n")
+            load = service.load
+
+            def isolated(name, path, source):
+                module = load(name, path, source)
+                if name == "handheld":
+                    module.detect = lambda: module.ODIN_3
+                return module
+
+            with patch.dict(sys.modules), patch.multiple(
+                    service, DAEMON=vendor, DIGEST=service.sha256(vendor.read_bytes()).hexdigest(),
+                    load=isolated):
+                for module in ("profiles", "handheld", "fan_policy", "fan_adapter", "fan_hardware"):
+                    sys.modules.pop(module, None)
+                self.assertEqual(service.configure().ArmadaPower.__name__, "ManagedPower")
 
     def test_latch_precedes_adapter_import_and_persists_only_on_failure(self):
         with patch.object(service, "configure") as configure, patch.object(
@@ -852,13 +909,13 @@ class AdapterTest(AdapterFixture):
     def test_mismatching_root_does_not_get_a_fan_grant(self):
         with patch.object(lease.socket, "socket") as sock:
             sock.return_value.getsockopt.return_value = adapter.struct.pack("3i", 34, 0, 0)
-            with lease.fan_grant([1000, 10, 20], "ayn,odin3", 88):
-                pass
+            with self.assertRaises(lease.Refused), lease.fan_grant([1000, 10, 20], "ayn,odin3", 88):
+                self.fail()
             sock.return_value.sendall.assert_not_called()
             sock.return_value.close.assert_called_once()
             sock.reset_mock()
-            with lease.fan_grant([1000, 10, 20], "unknown", 88):
-                pass
+            with self.assertRaises(lease.Refused), lease.fan_grant([1000, 10, 20], "unknown", 88):
+                self.fail()
             sock.assert_not_called()
 
     def test_restore_requires_positive_controller_receipt(self):

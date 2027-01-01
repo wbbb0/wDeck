@@ -4,27 +4,15 @@
 
 ## 管理员安装
 
-从同一已审核的源码版本取得以下四个文件。在可信构建环境记录 SHA-256，传到设备上仅管理员可写的目录并复核摘要。以下命令在 wDeck 会话之外执行。
+新版由受信系统安装端整组管理。先阅读[迁移与恢复](../../../docs/power-migration.md)。已能正常工作的旧版可以继续使用原入口。请保留整套旧文件，不要单独复制新版助手，也不要修改免密规则。
 
-```sh
-sha256sum platform/armada/power/lease platform/armada/power/profiles.py \
-    platform/armada/power/cpu.py platform/armada/handheld.py
-sudo install -d -o root -g root -m 0755 \
-    /var/usrlocal/libexec /var/usrlocal/libexec/wdeck-armada-power
-sudo install -o root -g root -m 0644 platform/armada/power/profiles.py \
-    platform/armada/power/cpu.py platform/armada/handheld.py \
-    /var/usrlocal/libexec/wdeck-armada-power/
-sudo install -o root -g root -m 0755 platform/armada/power/lease \
-    /var/usrlocal/libexec/wdeck-power-session
-```
-
-助手只用设备已有的非交互 sudo 权限。安装不新增授权规则、启动服务或替换 Armada 文件。用户安装包不会激活助手。服务使用 Python pidfd 和 systemd；只在正式会话申请租约后启动。启用需要 root 管理且已存在的 `/etc/armada/power-profiles.conf`、Armada 电源服务与 PID 1 共用的挂载命名空间、可用的同步 Reload，以及目前支持的 SELinux 禁用部署。
+启用需要 root 管理且已存在的 `/etc/armada/power-profiles.conf`、Armada 电源服务与 PID 1 共用的挂载命名空间、可用的同步 Reload，以及目前支持的 SELinux 禁用部署。正式会话依赖系统总线、logind、Python pidfd 和 systemd。
 
 ## 自动风扇
 
 临时配置用同一个机型下限生成三档曲线的低温段和 `[fan].min_pwm`。Odin 3 为 40，Pocket DS 为 32。调速仍由 Armada 执行，助手不直接写风扇节点。量化、升降速度、平滑、充电、休眠和失温保护沿用系统设置。两台样机的 `[suspend].fan_low_pwm` 均独立设为 51。若发行版省略此项，需先核实休眠是否会继承运行下限。
 
-更新时同步安装 `profiles.py` 和 `lease`。退出会话后按下文的恢复流程重新加载原配置。助手校验风扇管理模式，具体 PWM 仍需在转速稳定后复核。测量条件及限制见[低温风扇曲线](../../../docs/validation/power-profiles.md#低温风扇曲线)。
+退出会话后按下文的恢复流程重新加载原配置。助手校验风扇管理模式，具体 PWM 仍需在转速稳定后复核。测量条件及限制见[低温风扇曲线](../../../docs/validation/power-profiles.md#低温风扇曲线)。
 
 ## CPU 加速
 
@@ -42,8 +30,6 @@ sudo install -o root -g root -m 0755 platform/armada/power/lease \
 - 避免在申请或恢复时同时重载 Armada 电源服务、编辑电源配置或更新系统。这些管理员操作不使用 wDeck 的互斥锁。已有挂载、环境变化或校验失败会拒绝或撤回会话配置。普通退出会使用当时存在的原配置，因此外部有意修改的配置仍然生效。
 - 若日志提示恢复待处理，先查看 `journalctl -u wdeck-armada-power-session.service` 与 `findmnt --mountpoint /etc/armada/power-profiles.conf`，排查冲突或恢复原厂服务后再重新进入正式会话。运行时记录保存在 `/run/wdeck-armada-power` 供下一次启动恢复。不要直接删除记录或盲目卸载未知挂载。
 
-移除或更新助手前，先退出 wDeck 并核对临时服务已停止、绑定已移除且恢复记录已清空。若有可选风扇适配，移除助手前先按下文撤销适配。此后可删除 `/var/usrlocal/libexec/wdeck-power-session` 和 `/var/usrlocal/libexec/wdeck-armada-power` 中上面安装的三个 Python 文件。
-
 ## 可选风扇控制
 
 以下扩展在 Armada 原有的电源服务内运行。仅支持通过下列检查的 Odin 3 和 Pocket DS。普通安装包不会安装特权文件。仅更新前端、未安装扩展或授权失败时无法应用新的高温点，原有自动控制继续工作。不要单独运行第二个风扇服务。
@@ -60,29 +46,7 @@ sudo install -o root -g root -m 0755 platform/armada/power/lease \
 1. 在 wDeck 会话外，确认无人使用掌机、供电正常、温度平稳、没有待恢复租约和绑定挂载。记录两个配置文件的摘要、原始单元及所有 drop-in、服务状态、原助手文件和权限，在受信的管理员目录中备份。确保可以现场撤回改动。先完成隔离验证，再安排受控重启。
 2. 核对实际单元为 root、原始 `ExecStart` 仅运行下列脚本、自动重启和 15 秒看门狗有效，原 `--fan-safe` 退出保障保留。若路径、参数、沙箱权限或摘要不同，继续使用原厂服务。不要放宽单元权限。核实内核板名、pwmfan 驱动、唯一正确的 hwmon 来源、`pwm1_enable=3`、量化 8 和上限 255。脚本的原厂摘要为 `aaabfa35b90ac325838c59118e41fb43294f197201cec1477d1429e589e30129`。
 3. 在安装前核实 `armada-power status` 为 `fan_mode=managed`。风扇应来自 `/sys/devices/platform/pwm-fan/hwmon/hwmon*/`，不能按 hwmon 编号识别。检查 `/sys/class/thermal/thermal_zone*/cdev*` 的绑定，确认没有温区控制 `pwm-fan`，也没有其它调速服务。`cooling_device*` 本身存在不能说明有温区绑定。核实 CPU、GPU 等控制温区可读，供电状态可辨，转速有反馈时记录实际读数。Pocket DS 已核对的系统参数为每 3 秒升 36、降 6，平滑系数 0.5，睡眠低温 51、55°C 起或失温 128。不同系统版本须独立核对。
-4. 先备份，再按「管理员安装」安装同一审核版本的基础助手，连同下列扩展一并更新。只从 root 控制的暂存目录安装，勿从可被普通用户编辑的检出目录执行。首次安装需确认以下单元片段路径未占用。已有适配时先核对其归属，退出正式会话并备份对应版本的全部文件。以下命令使用 Bash。
-
-```bash
-set -e
-systemctl cat armada-powerd.service
-systemctl show armada-powerd.service -p ExecStart -p ExecStopPost -p MainPID -p User -p WatchdogUSec -p Restart
-sha256sum /usr/libexec/armada/armada-powerd /etc/armada/power-profiles.conf /usr/share/armada/power-profiles.conf
-sha256sum platform/armada/power/{fan-service,fan_adapter.py,fan_hardware.py,fan_policy.py,50-wdeck-fan.conf}
-D=/var/usrlocal/libexec/wdeck-armada-power
-sudo install -o root -g root -m 0644 platform/armada/power/{fan-service,fan_adapter.py,fan_hardware.py,fan_policy.py} "$D/"
-sha256sum "$D"/{fan-service,fan_adapter.py,fan_hardware.py,fan_policy.py,profiles.py,cpu.py,handheld.py} /var/usrlocal/libexec/wdeck-power-session
-for name in fan-service fan_adapter.py fan_hardware.py fan_policy.py profiles.py cpu.py; do
-    cmp "platform/armada/power/$name" "$D/$name"
-done
-cmp platform/armada/handheld.py "$D/handheld.py"
-cmp platform/armada/power/lease /var/usrlocal/libexec/wdeck-power-session
-unit=/etc/systemd/system/armada-powerd.service.d/50-wdeck-fan.conf
-sudo install -D -o root -g root -m 0644 platform/armada/power/50-wdeck-fan.conf "$unit"
-cmp platform/armada/power/50-wdeck-fan.conf "$unit"
-sudo systemctl daemon-reload
-sudo systemctl restart armada-powerd.service
-systemctl status armada-powerd.service
-```
+4. 核对[迁移条件](../../../docs/power-migration.md)和上一组备份。现有助手、厂商配置或其他单元片段的归属不明时停止操作。
 
 单元先检查 `/run/wdeck-fan-fallback`，再按摘要加载同版本的 `fan-service`。启动器缺失、损坏或载入异常时直接在同一个 PID 执行原厂程序。修改启动器后需同步更新单元中的 SHA-256。启动器在导入适配代码前独占创建熔断文件，核验 root 管理的代码、机型和实际脚本摘要，仅在匹配时为原厂进程选择控制器子类。参数调用（包括 `--fan-safe`）及版本不符均转原厂程序。正常退出移除熔断文件，适配载入失败、异常退出或控制故障会保留，防止同一启动周期反复尝试。先核验无租约的自动调节、看门狗连续正常、原厂退出保障和原配置摘要，异常立即回退。
 
@@ -110,27 +74,13 @@ PWM 回读只能证明输出设定，不能推断叶轮确已复起。真实冷�
 
 新核心在 v1 的 hello 同时请求 `hot`、`boost`、`linked`。Pocket DS 只接受完整握手，返回 `hot=true`、`linked=true`、`boost=false` 和 `stop=false`，用 `fixed` 提供各档的温度及原始 PWM 前缀，提交时只允许改变 `hot` 百分比。旧核心和旧助手在 Pocket DS 继续用静态三档。Odin 3 兼容原有普通握手与增压联动握手，未协商 `hot` 时仍是旧四点曲线和原保护线。旧适配明确拒绝扩展时，新核心回退普通握手。回退再升级后应复核已保存的档位和高温点。
 
-撤销整个适配时先退出 wDeck 并核对真实自动输出和恢复记录。仅移出本次部署的 `50-wdeck-fan.conf`，再执行 `systemctl daemon-reload` 和受控重启。核对原始单元、原厂可执行文件、看门狗、自动风扇、两个配置摘要和无挂载后，才能移除新增适配文件，按需恢复备份助手。若适配崩溃后需重新试用，先在原厂服务运行时排除原因、保留日志并核实旧适配进程已退出，再由管理员移走遗留的启动熔断文件。
-
-以下命令从同一份已核验源码撤销对应片段。若内容已变化，先检查管理员或系统的其它变更。
-
-```bash
-set -e
-unit=/etc/systemd/system/armada-powerd.service.d/50-wdeck-fan.conf
-cmp platform/armada/power/50-wdeck-fan.conf "$unit"
-backup=$(sudo mktemp -d /var/tmp/wdeck-fan.XXXXXXXX)
-sudo mv -- "$unit" "$backup/"
-sudo systemctl daemon-reload
-sudo systemctl restart armada-powerd.service
-systemctl show armada-powerd.service -p ActiveState -p ExecStart -p ExecStopPost -p WatchdogUSec
-armada-power status
-sha256sum /etc/armada/power-profiles.conf /usr/share/armada/power-profiles.conf
-```
+完整退出 wDeck 后，通过受信入口停用整组或恢复已核实的前一组。核对自动调速、退出保障、配置和无挂载状态。遇到遗留的熔断文件，先保留现场并排查故障，按[恢复说明](../../../docs/power-migration.md)处理。
 
 ## 验证
 
 ```sh
 python3 -I -B platform/armada/power/test_lease.py
+python3 -I -B platform/armada/power/test_power_adapter.py
 python3 -I -B platform/armada/power/test_profiles.py
 python3 -I -B platform/armada/power/test_fan.py
 python3 -I -B platform/armada/power/test_pocket_fan.py

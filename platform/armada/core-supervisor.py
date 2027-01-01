@@ -440,7 +440,7 @@ class PowerFailure(Refusal):
 
 def power_request(operation):
     # Private pipes to the outer shell, never inherited by a core or its
-    # helpers. The shell bounds sudo and recovery independently of startup.
+    # helpers. The shell bounds the lease and recovery independently of startup.
     message = operation.encode() + b"\n"
     try:
         if (os.write(4, message) == len(message) and select.select([3], [], [], 75)[0]

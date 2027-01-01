@@ -107,18 +107,45 @@ trusted_power_helper() {
     done
 }
 
+system_power_request() {
+    # exec keeps the bus sender a direct child of this supervisor. A lost
+    # receipt is not evidence that the system service declined the request.
+    local result
+    result=$(unset DBUS_SYSTEM_BUS_ADDRESS
+        exec /usr/bin/busctl --system --timeout=48 --allow-interactive-authorization=no \
+        call org.wdeck.System1 /org/wdeck/System1 org.wdeck.System1 "$1" ut \
+        "$power_owner_pid" "$power_owner_start") || return 1
+    case "$result" in
+        'y 1') return 0 ;;
+        'y 2') [[ $1 == Acquire ]] && power_owner_start='' ;;
+    esac
+    return 1
+}
+
 acquire_power_profiles() {
-    if linux_entry || [[ -z ${WDECK_RUN_DIR:-} || ${WDECK_TRIAL:-0} == 1 || ! -x /usr/bin/sudo ]] ||
+    if linux_entry || [[ -z ${WDECK_RUN_DIR:-} || ${WDECK_TRIAL:-0} == 1 ]] ||
        ! trusted_power_helper; then
         return 0
     fi
     local receipt result=0
+    power_system=0
+    if /usr/bin/grep -Fxq '# wDeck System1 power lease' -- "$power_helper" 2>/dev/null; then
+        power_system=1
+    elif [[ ! -x /usr/bin/sudo ]]; then
+        return 0
+    fi
     power_owner_pid=${1:-$$}
     if [[ -n ${2:-} ]]; then
         power_owner_start=$2
     else
         power_owner_start=$(process_start "$power_owner_pid") || return 0
     fi
+    if (( power_system )); then
+        system_power_request Acquire || say 'system power lease unconfirmed'
+        return 0
+    fi
+    # Existing administrator installations retain their old, noninteractive
+    # contract until the complete managed group has been installed.
     receipt=$(/usr/bin/timeout --foreground -k 2s 48s /usr/bin/sudo -n -- \
         "$power_helper" acquire "$power_owner_pid" "$power_owner_start") || result=$?
     if (( result != 0 )); then
@@ -131,6 +158,10 @@ acquire_power_profiles() {
 
 release_power_profiles() {
     [[ -n ${power_owner_start:-} ]] || return 0
+    if (( power_system )); then
+        system_power_request Release
+        return
+    fi
     trusted_power_helper || return 1
     /usr/bin/timeout --foreground -k 2s 42s /usr/bin/sudo -n -- \
         "$power_helper" release "$power_owner_pid" "$power_owner_start"
@@ -366,7 +397,7 @@ supervise_main() {
     local child_pid='' child_start='' oled_alias='' oled_owner='' created_oled_alias=0 controller_prepared=0
     local controller_pid='' controller_start='' performance_recovery_result=''
     local run_state core perf_recover wayland_socket oled_helper
-    local power_helper=/var/usrlocal/libexec/wdeck-power-session power_owner_pid='' power_owner_start=''
+    local power_helper=/var/usrlocal/libexec/wdeck-power-session power_owner_pid='' power_owner_start='' power_system=0
     [[ -n ${WDECK_SESSION_ID:-} && -n ${WDECK_RELEASE_DIR:-} && -n ${DISPLAY:-} &&
        -n ${GAMESCOPE_WAYLAND_DISPLAY:-} && -n ${XDG_RUNTIME_DIR:-} ]] || { say 'managed session environment is incomplete'; return 1; }
     resolved_release=$(realpath -e -- "$WDECK_RELEASE_DIR") || return 1

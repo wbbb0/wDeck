@@ -114,9 +114,21 @@ class Adapter:
             self.revoke()
             return
         try:
-            check(link.recv(8) == b"F1")
+            request = link.recv(8)
             pid, uid, _ = credentials(link)
             record = self.lease.record()
+            if request == b"V1":
+                # Installation health probe. It cannot create a grant, change
+                # policy, start a timer or write a fan target.
+                check(uid == 0 and record is None and not self.preparing and
+                      not self.power.suspended and not self.active and self.policy is None)
+                (mean, _), online = self.io.sample()
+                check(mean is not None and online is not None and
+                      self.io.read() == self.power.last_pwm > 0)
+                link.sendall(b"V1")
+                self.remove("grant")
+                return
+            check(request == b"F1")
             check(uid == 0 and record and record.get("watch") == pid and "original" in record)
             # Only the original Odin watcher ever granted access without a board.
             check(record.get("board", "ayn,odin3") == self.board)

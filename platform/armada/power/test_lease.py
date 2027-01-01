@@ -80,10 +80,11 @@ class LeaseTest(unittest.TestCase):
             sock.close.assert_called_once()
             sock.reset_mock()
             sock.connect.side_effect = ConnectionRefusedError()
-            with lease.fan_grant(OWNER, "ayaneo,pocketds", 88):
-                sock.close.assert_called_once()
-                sock.sendall.assert_not_called()
-                self.assertEqual(lease.record(), saved)
+            with self.assertRaises(ConnectionRefusedError), lease.fan_grant(OWNER, "ayaneo,pocketds", 88):
+                self.fail()
+            sock.close.assert_called_once()
+            sock.sendall.assert_not_called()
+            self.assertEqual(lease.record(), saved)
 
     def test_overlay_preserves_unrelated_settings_and_original_bytes(self):
         lease.write_overlay(SETTINGS)
@@ -175,7 +176,9 @@ class LeaseTest(unittest.TestCase):
         self.assertTrue((self.state / "profiles.conf").exists())
 
     def test_release_rejects_unregistered_overlay(self):
-        lease.release(OWNER)
+        with patch.multiple(lease, service_busy=Mock(return_value=False),
+                            overlay_mounts=Mock(return_value=[])):
+            lease.release(OWNER)
         lease.write_overlay(SETTINGS)
         with self.assertRaisesRegex(lease.Refused, "unregistered power overlay"):
             lease.release(OWNER)
@@ -231,6 +234,73 @@ class LeaseTest(unittest.TestCase):
             if child.poll() is None:
                 child.kill()
             child.wait(timeout=5)
+
+    def test_monitor_is_quiet_until_a_change_and_revokes_on_seat_loss(self):
+        poll = Mock()
+        monitor = Mock()
+        monitor.sd_login_monitor_get_fd.return_value = 9
+        monitor.sd_login_monitor_flush.return_value = 0
+        events = lease.SeatEvents(poll, OWNER, "5", monitor, object())
+        poll.poll.side_effect = [[], [(9, 1)], [(2, 1)], [(9, 1), (2, 1)]]
+        with patch.object(lease, "local_session", side_effect=["5", "7"]) as active:
+            self.assertEqual(events.poll(0), [])
+            active.assert_not_called()
+            self.assertEqual(events.poll(), [(2, 1)])
+            with self.assertRaises(lease.Refused):
+                events.poll()
+        self.assertEqual(monitor.sd_login_monitor_flush.call_count, 2)
+
+    def test_live_fan_disconnect_wakes_watch_and_leaves_restore_evidence(self):
+        lease.save_record({"owner": OWNER, "session": "5"})
+        events = lease.select.poll()
+        bounded = Mock()
+        bounded.register = events.register
+        bounded.poll.side_effect = lambda timeout=500: events.poll(timeout)
+        left, right = lease.socket.socketpair()
+        fuse = self.root / "latch"
+        fuse.write_text(f"{os.getpid()}\n")
+        with left, right, patch.multiple(
+                lease, FUSE=fuse, watch_events=Mock(return_value=nullcontext(bounded)),
+                trusted_directory=Mock(side_effect=lambda p: p), run=Mock(),
+                daemon_pid=Mock(return_value=os.getpid()), settings_for_board=Mock(
+                    return_value=("ayn,odin3", SETTINGS)), status=Mock(side_effect=[ORIGINAL, APPLIED]),
+                overlay_mounts=Mock(return_value=[]), mount_overlay=Mock(), unmount_overlay=Mock(),
+                owned_mount=Mock(return_value=True), fan_grant=Mock(return_value=nullcontext(left)),
+                cpu_listener=Mock(return_value=None), notify_ready=Mock(side_effect=right.close)):
+            with patch.object(Path, "exists", return_value=False):
+                lease.watch(OWNER)
+            lease.notify_ready.assert_called_once_with()
+            self.assertIn(left.fileno(), [fd for fd, _ in events.poll(0)])
+            self.assertEqual(lease.record()["before"], ORIGINAL)
+            self.assertTrue((self.state / "profiles.conf").exists())
+
+    def test_local_identity_includes_unlocked_active_gamescope(self):
+        valid = "Seat=seat0\nUser=1000\nRemote=no\nActive=yes\nLockedHint=no\nDesktop=gamescope\n"
+        for field in valid.splitlines():
+            with self.subTest(field=field), patch.object(
+                    lease, "run", side_effect=["2", valid.replace(field, "")]):
+                with self.assertRaises(lease.Refused):
+                    lease.local_session(1000)
+        with patch.object(lease, "run", side_effect=["2", valid]):
+            self.assertEqual(lease.local_session(1000), "2")
+
+    def test_stop_post_and_queued_job_remain_busy_without_watcher(self):
+        idle = dict(LoadState="loaded", ActiveState="inactive", Transient="yes",
+                    FragmentPath="/run/systemd/transient/" + lease.UNIT, MainPID=0, ControlPID=0, Job="")
+        for change in ({}, {"ControlPID": 42}, {"Job": 7}, {"MainPID": 42},
+                       {"ActiveState": "deactivating"}):
+            reply = "\n".join(f"{k}={v}" for k, v in (idle | change).items())
+            with self.subTest(change=change), patch.object(lease, "run", return_value=reply):
+                self.assertEqual(lease.service_busy(), bool(change))
+
+    def test_new_helper_exposes_no_public_cli(self):
+        with patch.object(lease.os, "geteuid", return_value=0), patch.object(lease.os, "umask"), \
+                patch.object(lease, "prepare_state") as prepare, patch.dict(
+                    os.environ, {"SUDO_UID": "1000"}, clear=True):
+            for action in ("acquire", "release", "_watch", "_restore"):
+                with self.subTest(action=action), self.assertRaises(lease.Refused):
+                    lease.main([action, *map(str, OWNER if action.startswith("_") else OWNER[1:])])
+            prepare.assert_not_called()
 
     def test_dynamic_profile_reads_typed_armada_status_and_rejects_bad_or_stale_data(self):
         state = {"profile": {"type": "s", "data": "Balanced"},
@@ -475,6 +545,42 @@ release_power_profiles
                     capture_output=True, text=True, timeout=5,
                 )
                 self.assertEqual(result.stdout, released)
+
+    def test_managed_lease_uses_direct_noninteractive_bus_peer_and_never_falls_back(self):
+        bus = self.root / "busctl"
+        bus.write_text(r'''#!/usr/bin/bash
+set -eu
+[[ $PPID == "$SUPERVISOR" && $1 == --system && $2 == --timeout=48 &&
+   $3 == --allow-interactive-authorization=no && $4 == call &&
+   $5 == org.wdeck.System1 && $6 == /org/wdeck/System1 && $7 == "$5" &&
+   $9 == ut && $# == 11 && ${10} == "$PPID" && ${11} =~ ^[0-9]+$ ]] || exit 3
+echo "$8" >>"$TRACE"
+if [[ $8 == Acquire ]]; then echo "$RECEIPT"; else echo "$RELEASE"; fi
+''')
+        bus.chmod(0o700)
+        script = Path(__file__).resolve().parents[1] / "supervise"
+        copy = self.root / "supervise"
+        copy.write_text(script.read_text().replace("/usr/bin/sudo", "/does-not-exist")
+                        .replace("/usr/bin/busctl", str(bus)))
+        fixture = r'''
+source "$1"
+unset WDECK_PLATFORM WDECK_TRIAL
+WDECK_RUN_DIR=$2 power_helper=$3 power_owner_start=''
+export SUPERVISOR=$$
+trusted_power_helper() { :; }
+acquire_power_profiles
+release_power_profiles
+'''
+        trace = self.root / "trace"
+        for receipt, release in (("y 2", ""), ("y 1", "y 1"), ("y 0", "y 1"), ("", "y 0")):
+            trace.write_text("")
+            result = subprocess.run(["/usr/bin/bash", "-c", fixture, "test", str(copy),
+                                     str(self.root), str(script.parent / "power/lease")],
+                                    env={**os.environ, "RECEIPT": receipt, "RELEASE": release,
+                                         "TRACE": str(trace)}, capture_output=True, timeout=5)
+            expected = ["Acquire"] if receipt == "y 2" else ["Acquire", "Release"]
+            self.assertEqual(trace.read_text().splitlines(), expected, result.stderr)
+            self.assertEqual(result.returncode, int(release == "y 0"), result.stderr)
 
 
 if __name__ == "__main__":

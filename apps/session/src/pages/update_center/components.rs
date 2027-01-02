@@ -7,19 +7,7 @@ impl Core {
         let mut page = Page::new("updates.components", "组件详情");
         let u = &self.updater;
         if u.armada_supported() {
-            page.push(
-                row(
-                    "component.armada",
-                    "Armada 系统更新服务",
-                    match u.system.local.as_ref() {
-                        Some(l) if l.helper.ready() => "可用",
-                        Some(_) => "未检测到可用服务",
-                        None if u.system.busy() => "正在读取",
-                        None => "暂时无法确认",
-                    },
-                )
-                .section("系统组件"),
-            );
+            page.push(armada::service(u).section("系统组件"));
             if let Some(status) = self.control.fan.service_status() {
                 page.push(row("component.power", "电源与散热服务", status));
                 if self

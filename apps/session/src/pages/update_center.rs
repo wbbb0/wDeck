@@ -4,6 +4,7 @@ use crate::updater::frontend::{Action as FrontendAction, SourceKind};
 use crate::updater::{Destination, Progress, Proposal, Reboot, Schedule, Screen};
 use wdeck_device::armada::Action;
 use wdeck_launcher::steam_update::Status as SteamStatus;
+mod armada;
 mod components;
 mod steam;
 
@@ -242,39 +243,6 @@ impl Core {
         Ok(())
     }
 
-    fn armada_summary(&self) -> String {
-        let u = &self.updater;
-        if u.active() {
-            return "处理中".into();
-        }
-        if let Some(l) = &u.system.local {
-            if l.rollback {
-                return "待重启回退".into();
-            }
-            if l.pending.is_some() {
-                return "等待重启".into();
-            }
-        }
-        if u.system.checking() {
-            return "检查中".into();
-        }
-        if u.system.local.is_none() && !u.system.error.is_empty() {
-            return "无法读取".into();
-        }
-        if !u.system.error.is_empty() {
-            return "检查失败".into();
-        }
-        if !u.job_error.is_empty() {
-            return "操作未完成".into();
-        }
-        match u.candidate() {
-            Some(c) if c.available => "有更新",
-            Some(_) => "已是最新版本",
-            None if u.system.busy() => "读取中",
-            _ => "未检查",
-        }
-        .into()
-    }
     fn hub(&self) -> Page {
         let u = &self.updater;
         let checking = self.update_checking();
@@ -329,7 +297,7 @@ impl Core {
                     .value(self.armada_summary())
                     .note(u.system.local.as_ref().map_or("", |l| l.current.as_str())),
             );
-            self.armada_actions(&mut page);
+            self.armada_actions(&mut page, false);
         }
         self.steam_fields(&mut page, false);
         let b = &u.banana;
@@ -376,106 +344,6 @@ impl Core {
         for field in page.fields.iter_mut().skip(1) {
             field.primary = false;
         }
-        page
-    }
-
-    fn armada_actions(&self, page: &mut Page) {
-        let u = &self.updater;
-        if let Some(p) = u.system_progress() {
-            page.push(progress("armada.progress", &p));
-            return;
-        }
-        let Some(l) = &u.system.local else {
-            return;
-        };
-        if l.pending.is_some() || l.rollback {
-            let pending = l.pending.as_ref().or(l.previous.as_ref());
-            page.push(
-                Field::new("armada.reboot", "重启设备")
-                    .action()
-                    .primary()
-                    .note(
-                        pending
-                            .map_or_else(|| "重启后生效".to_owned(), |v| format!("重启后使用 {v}")),
-                    )
-                    .unavailable_if(!u.writable || u.system_busy(), "正在核对待重启的系统版本")
-                    .unavailable_if(u.unverified_deployment(), REBOOT_UNVERIFIED),
-            );
-        } else if let Some(candidate) = u.candidate().filter(|c| c.available) {
-            page.push(
-                with_size(
-                    Field::new("install", "更新 Armada 系统")
-                        .action()
-                        .primary()
-                        .value(&candidate.version),
-                    candidate.download_bytes,
-                )
-                .unavailable_if(
-                    !u.writable || !l.helper.ready() || u.armada_locked(),
-                    "当前无法核实系统更新服务",
-                )
-                .unavailable_if(u.system_busy() || u.system.key.is_empty(), "系统操作进行中")
-                .unavailable_if(!u.system.error.is_empty(), "请重新检查有效的更新")
-                .unavailable_if(candidate.enough_space == Some(false), "存储空间不足"),
-            );
-        }
-    }
-
-    fn armada_page(&self) -> Page {
-        let u = &self.updater;
-        let mut page = Page::new("updates.armada", "Armada 系统");
-        if u.system_progress().is_none() {
-            page.note = self.armada_summary();
-        }
-        page.error = if u.active() {
-            String::new()
-        } else if !u.job_error.is_empty() {
-            u.job_error.clone()
-        } else {
-            u.system.error.clone()
-        };
-        if let Some(local) = &u.system.local {
-            page.push(row("current", "当前版本", &local.current));
-        }
-        self.armada_actions(&mut page);
-        page.push(check_button(u.active() || u.system.checking()));
-        page.push(Field::new("armada.advanced", "通道与恢复").child());
-        page
-    }
-
-    fn armada_advanced(&self) -> Page {
-        let u = &self.updater;
-        let mut page = Page::new("updates.armada.advanced", "Armada 通道与恢复");
-        if let Some(local) = &u.system.local {
-            let pending = local.pending.is_some() || local.rollback;
-            let locked = !u.writable
-                || !local.helper.ready()
-                || u.armada_locked()
-                || u.system_busy()
-                || pending;
-            let selected = local.channels.iter().position(|v| v == &local.channel);
-            page.push(if let Some(index) = selected.filter(|_| !locked) {
-                Field::new("channel", "更新通道")
-                    .choice(local.channels.iter().map(|v| channel(v)), index)
-            } else {
-                row("channel", "更新通道", channel(&local.channel))
-            });
-            if let Some(previous) = &local.previous {
-                page.push(row("previous", "上一版本", previous));
-                if !pending && local.previous_checksum.is_some() {
-                    page.push(
-                        Field::new("rollback", "回退到上一版本")
-                            .action()
-                            .danger()
-                            .off(locked),
-                    );
-                }
-            }
-            if !local.helper.ready() {
-                page.note = "系统更新服务暂不可用。".into();
-            }
-        }
-        page.push(row("checked", "上次成功检查", when(u.last(true))));
         page
     }
 
@@ -872,7 +740,10 @@ impl Core {
                 Field::new("notify", "发现更新时通知").toggle(u.notify()),
                 Field::new("proxy", "网络代理").jump(),
             ]),
-            Screen::Confirm(c) => prompt(c),
+            Screen::Confirm(c) if u.proposal_current(c) => prompt(c),
+            Screen::Confirm(_) => Page::new("updates.confirm", "系统状态已变化")
+                .style(Style::Confirm)
+                .fields([Field::new("cancel", "返回").cancel()]),
             Screen::RestartSteam(offer) if self.steam_restart_offer() == Some(offer) => confirm(
                 "重启 Steam？",
                 "将正常退出并重新启动 Steam，由客户端应用更新。",
@@ -882,11 +753,17 @@ impl Core {
             Screen::RestartSteam(_) => Page::new("updates.confirm", "客户端状态已变化")
                 .style(Style::Confirm)
                 .fields([Field::new("cancel", "返回").cancel()]),
-            Screen::Reboot(reboot) if self.reboot_current(reboot) && self.armada_reviewed() => {
-                self.confirm_page("restart")
+            Screen::Reboot(reboot) if self.reboot_current(reboot) && u.reboot_check.reading() => {
+                Page::new("confirm.restart", "正在核实待重启版本")
+                    .style(Style::Confirm)
+                    .fields([Field::new("cancel", "取消").cancel()])
             }
-            Screen::Reboot(reboot) if self.reboot_current(reboot) && self.updater.reboot_check.reading() => Page::new("confirm.restart","正在核实待重启版本")
-                .style(Style::Confirm).fields([Field::new("cancel","取消").cancel()]),
+            Screen::Reboot(reboot) if self.reboot_current(reboot) && self.armada_reviewed() => {
+                let Reboot::Armada(local) = reboot;
+                let mut page = self.confirm_page("restart");
+                page.note = format!("{}。{}", armada::reboot_note(local), page.note);
+                page
+            }
             Screen::Reboot(_) => Page::new("confirm.restart", "重启设备")
                 .style(Style::Confirm)
                 .note("待生效的版本已变化或尚未核实。")
@@ -1143,16 +1020,19 @@ impl Core {
                         None => return Ok(()),
                     },
                 };
-                return self.push(
-                    r,
-                    View::Updates(Screen::Confirm(Box::new(Proposal {
-                        local: l.clone(),
-                        action,
-                        key: u.system.key.clone(),
-                    }))),
-                );
+                let proposal = Proposal {
+                    local: l.clone(),
+                    action,
+                    key: u.system.key.clone(),
+                };
+                if u.proposal_current(&proposal) {
+                    return self.push(r, View::Updates(Screen::Confirm(Box::new(proposal))));
+                }
             }
             (Screen::Confirm(c), "yes") => {
+                if !self.updater.proposal_current(c) {
+                    return self.render_page(r);
+                }
                 if self.busy()
                     || self.control.leaving.is_some()
                     || self.control.idle.sleep_in_progress(Instant::now())

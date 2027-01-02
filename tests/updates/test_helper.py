@@ -480,22 +480,79 @@ class Service(Isolated):
         self.assertEqual(self.perform()["error"], "busy")
         self.assertEqual(subprocess.Popen.call_count, 1)
 
-    def test_stop_post_recovers_interrupted_snapshot_write(self):
+    def interrupt_snapshot(self, *, twice=False):
         self.invoke(INSTALL)
         write = helper.publish
 
         def cut(name, data, *args, **kwargs):
-            if name == "status.json" and data["state"] == "done":
+            if name == "status.json" and data["state"] != "running":
                 raise OSError("process interrupted")
             return write(name, data, *args, **kwargs)
 
-        with patch.object(helper, "publish", side_effect=cut), self.assertRaises(OSError):
-            helper.worker()
+        with patch.object(helper, "publish", side_effect=cut):
+            with self.assertRaises(OSError):
+                helper.worker()
+            if twice:
+                with self.assertRaises(OSError):
+                    helper.finish()
         self.assertEqual(json.loads(self.status.read_bytes())["state"], "running")
+        self.assertFalse((self.root / "request").exists())
+        return helper.result_path(INSTALL)
+
+    def test_stop_post_recovers_interrupted_snapshot_write(self):
+        self.interrupt_snapshot()
         helper.finish()
         helper.finish()
         self.assertEqual(json.loads(self.status.read_bytes())["state"], "done")
         self.assertEqual(subprocess.Popen.call_count, 1)
+
+    def test_locked_maintenance_recovers_after_worker_and_stop_post_interruption(self):
+        result = self.interrupt_snapshot(twice=True)
+        terminal = result.read_bytes()
+        self.assertEqual(json.loads(terminal)["state"], "done")
+        with (self.root / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with patch.object(installer, "systemctl", return_value=properties(STOPPED).encode()):
+                installer.require_maintenance(vars(helper), base=self.root)
+        self.assertEqual(self.status.read_bytes(), terminal)
+        self.assertEqual(result.read_bytes(), terminal)
+        self.assertTrue(self.invoke(INSTALL)["accepted"])
+        self.assertEqual(subprocess.Popen.call_count, 1)
+
+    def test_failed_receipt_restores_only_after_idle_and_exact_match(self):
+        self.remote = ACTIVE
+        result = self.interrupt_snapshot(twice=True)
+        running = self.status.read_bytes()
+        terminal = result.read_bytes()
+        self.assertEqual(json.loads(terminal)["error"], "changed")
+        stopped = dict(STOPPED, ActiveState="failed", SubState="failed")
+
+        def blocked(**delta):
+            with self.assertRaisesRegex(helper.Refused, "busy"):
+                helper.require_maintenance(dict(stopped, **delta), self.root)
+            self.assertEqual(self.status.read_bytes(), running)
+
+        with (self.root / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for delta in (dict(Job="1"), dict(MainPID="4"), dict(ControlPID="5"),
+                          dict(ActiveState="active", SubState="running")):
+                blocked(**delta)
+            with patch.object(helper, "require_idle", side_effect=helper.Refused("busy")):
+                blocked()
+            pending = self.root / "request"
+            pending.write_text("{}")
+            blocked()
+            pending.unlink()
+            result.unlink()
+            blocked()
+            for delta in (dict(id="b" * 32), dict(action="channel"), dict(target=ACTIVE),
+                          dict(state="running"), dict(state="done"), dict(extra="private")):
+                result.write_text(json.dumps(dict(json.loads(terminal), **delta)))
+                blocked()
+            result.write_bytes(terminal)
+            helper.require_maintenance(stopped, self.root)
+        self.assertEqual(self.status.read_bytes(), terminal)
+        subprocess.Popen.assert_not_called()
 
     def test_network_failure_retained_then_fresh_confirmation(self):
         def offline(*args, **kwargs):

@@ -109,21 +109,21 @@ impl Layouts {
     fn preview_bindings(&self, preset: &store::LayoutPreset) -> Vec<LayoutBinding> {
         self.map_parts(preset, false)
             .map(|part| {
-                let output = |layer| match part {
-                    MapPart::Stick(right)
-                        if matches!(
-                            StickOutput::current(preset, right, layer),
-                            StickOutput::Mode(StickMode::Mouse | StickMode::Scroll)
-                        ) =>
-                    {
-                        views::stick_summary(preset.stick_for_layer(usize::from(right), layer))
+                let (value, fn_value) = match part {
+                    MapPart::Button(button) => {
+                        if let Some(name) = views::button_role(self.system_keys(), preset, button) {
+                            (name.into(), None)
+                        } else {
+                            let base = self.button_binding(preset, button, false);
+                            let other = preset.fn_bindings.get(&button).filter(|b| **b != base);
+                            (
+                                self.preview_name(&base),
+                                other.map(|b| self.preview_name(b)),
+                            )
+                        }
                     }
-                    _ => part.map_value(self, preset, layer),
+                    MapPart::Stick(right) => self.preview_stick(preset, right),
                 };
-                let value = output(false);
-                let fn_value = (part.has_fn_override(preset) && !part.is_fn_source(preset))
-                    .then(|| output(true))
-                    .filter(|other| *other != value);
                 LayoutBinding {
                     key: part.key(),
                     value,
@@ -131,6 +131,45 @@ impl Layouts {
                 }
             })
             .collect()
+    }
+
+    fn preview_name(&self, binding: &Binding) -> String {
+        match binding {
+            Binding::SwitchApplication { id } => self.applications.title(id),
+            _ => views::binding_name(binding),
+        }
+    }
+
+    fn preview_stick(&self, preset: &Preset, right: bool) -> (String, Option<String>) {
+        let index = usize::from(right);
+        let base = preset.stick_for_layer(index, false);
+        let other = preset.stick_for_layer(index, true);
+        let different = base.mode != other.mode
+            || match base.mode {
+                StickMode::Directions => {
+                    preset.directions_for_layer(index, false)
+                        != preset.directions_for_layer(index, true)
+                }
+                StickMode::Mouse | StickMode::Scroll => base.speed != other.speed,
+                StickMode::Gamepad if preset.mode == OutputMode::MappedXbox => {
+                    let side = StickSide::from_right(right);
+                    preset.xbox_stick_for_layer(side, false)
+                        != preset.xbox_stick_for_layer(side, true)
+                }
+                _ => false,
+            };
+        let output = |layer| match StickOutput::current(preset, right, layer) {
+            StickOutput::Mode(StickMode::Mouse | StickMode::Scroll) => {
+                views::stick_summary(preset.stick_for_layer(index, layer))
+            }
+            StickOutput::Custom => {
+                groups::direction_values(preset.directions_for_layer(index, layer), |b| {
+                    self.preview_name(b)
+                })
+            }
+            _ => groups::stick_layer_value(preset, right, layer),
+        };
+        (output(false), different.then(|| output(true)))
     }
 
     pub(super) fn set_default(&self, db: &Connection, id: &str) -> Result<bool> {
@@ -187,5 +226,72 @@ impl Layouts {
             Action::Delete(id.into(), impact),
         );
         Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(names: [&str; 2]) -> (Layouts, store::LayoutPreset) {
+        let db = Connection::open_in_memory().unwrap();
+        store::install_schema(&db).unwrap();
+        let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
+        ui.refresh_applications(
+            &db,
+            [
+                ("one.desktop".into(), names[0].into()),
+                ("two.desktop".into(), names[1].into()),
+            ],
+        )
+        .unwrap();
+        (ui, store::resolve(&db, store::DESKTOP_ID).unwrap().0)
+    }
+
+    fn switch(id: &str) -> Binding {
+        Binding::SwitchApplication { id: id.into() }
+    }
+
+    #[test]
+    fn same_title_different_targets_remain_distinct_in_the_preview() {
+        let (ui, mut preset) = fixture(["工具", "工具"]);
+        let button = Button::South;
+        preset.value.bindings.insert(button, switch("one.desktop"));
+        let preview = |preset: &store::LayoutPreset| {
+            ui.preview_bindings(preset)
+                .into_iter()
+                .find(|b| b.key == "layout.button.South")
+                .unwrap()
+        };
+        preset
+            .value
+            .fn_bindings
+            .insert(button, switch("one.desktop"));
+        assert!(preview(&preset).fn_value.is_none());
+        preset
+            .value
+            .fn_bindings
+            .insert(button, switch("two.desktop"));
+        let row = preview(&preset);
+        assert_eq!(row.value, "one.desktop · 工具");
+        assert_eq!(row.fn_value.as_deref(), Some("two.desktop · 工具"));
+    }
+
+    #[test]
+    fn custom_stick_preview_compares_resolved_directions_and_bounds_titles() {
+        let (ui, mut preset) = fixture(["画图", &"音乐".repeat(1000)]);
+        preset.value.left_stick.mode = StickMode::Directions;
+        let up = Direction::Up.index();
+        preset.value.stick_directions[0][up] = switch("one.desktop");
+        let mut other = preset.stick_directions[0].clone();
+        preset.value.fn_stick_directions[0] = Some(other.clone());
+        assert!(ui.preview_stick(&preset, false).1.is_none());
+        other[up] = switch("two.desktop");
+        preset.value.fn_stick_directions[0] = Some(other);
+        let (base, other) = ui.preview_stick(&preset, false);
+        assert!(base.contains("上 画图"));
+        let other = other.unwrap();
+        assert!(other.contains("上 音乐") && other.contains('…'));
+        assert!(other.chars().count() < 160);
     }
 }

@@ -667,18 +667,18 @@ pub(super) fn stick_layer_value(preset: &Preset, right: bool, fn_layer: bool) ->
         }
         StickOutput::Mode(_) => stick_value(stick),
         StickOutput::Arrows => ButtonScheme::Arrows.title().into(),
-        StickOutput::Custom => Direction::ALL
-            .into_iter()
-            .map(|direction| {
-                format!(
-                    "{} {}",
-                    direction.title(),
-                    binding_name(&preset.directions_for_layer(index, fn_layer)[direction.index()])
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" · "),
+        StickOutput::Custom => {
+            direction_values(preset.directions_for_layer(index, fn_layer), binding_name)
+        }
     }
+}
+
+pub(super) fn direction_values(values: &[Binding; 4], name: impl Fn(&Binding) -> String) -> String {
+    Direction::ALL
+        .into_iter()
+        .map(|direction| format!("{} {}", direction.title(), name(&values[direction.index()])))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 impl Direction {

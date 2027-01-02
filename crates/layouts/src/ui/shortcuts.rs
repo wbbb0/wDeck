@@ -36,9 +36,17 @@ pub(super) struct Picker {
 }
 
 impl Applications {
-    fn title(&self, id: &str) -> String {
+    pub(super) fn title(&self, id: &str) -> String {
         if let Some(index) = self.positions.get(id) {
-            return self.rows[*index].1.clone();
+            let title = &self.rows[*index].1;
+            if title.is_empty() {
+                return id.into();
+            }
+            return if self.duplicates.contains(title) {
+                format!("{id} · {title}")
+            } else {
+                title.clone()
+            };
         }
         let name = if id == wdeck_protocol::SYSTEM_MONITOR_ID {
             "系统监视器"

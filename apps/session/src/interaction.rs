@@ -732,6 +732,9 @@ impl Core {
     }
     pub(super) fn work(&mut self, event: Update) -> Result<()> {
         match event {
+            Update::InputNetwork(scan) => self.remote_scanned(*scan)?,
+            // State is sampled before the next wait, also when the queue was full.
+            Update::InputActivity => {}
             Update::Memory(reading) => self.memory_ready(reading),
             Update::VerifiedFile(request, result) => self.verified_file(request, result)?,
             Update::VerifiedLocal(ticket, result) => self.verified_local(ticket, result)?,

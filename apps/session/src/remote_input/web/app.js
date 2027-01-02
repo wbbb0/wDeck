@@ -12,8 +12,7 @@ let draftError = "";
 let message = "", warning = false;
 const encoder = new TextEncoder();
 
-async function post(path, body, timeout) {
-  const controller = new AbortController();
+async function post(path, body, timeout, controller = new AbortController()) {
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
     const response = await fetch(new URL(path, base), {
@@ -65,7 +64,7 @@ function render() {
   const idle = !s.busy && !s.queue.length && !contacts.size;
   send.disabled = !ready(s) || !idle || !s.text || composing || !draft.value || Boolean(error);
   const hint = error || message || (s.sending ? "正在发送…" :
-    ready(s) && !s.text ? "请先点选掌机上的输入位置" : "连接未加密，请勿发送重要密码");
+    ready(s) && !s.text ? "请点选输入框，已选中时请关闭后重开" : "连接未加密，请勿发送重要密码");
   if (feedback.textContent !== hint) feedback.textContent = hint;
   feedback.classList.toggle("warn", Boolean(error) || warning);
 }
@@ -116,6 +115,7 @@ function leave(error) {
   if (s) {
     reset(s);
     clearTimeout(s.timer);
+    s.ping?.controller.abort();
     release(s.connection);
   }
   clearDraft();
@@ -123,6 +123,7 @@ function leave(error) {
   byId("idle").hidden = false;
   byId("status").textContent = "未连接";
   byId("reason").textContent = error === 409 ? "已有其他页面正在控制" :
+    error === 410 && s?.sending ? "连接已失效，请先在掌机核对发送结果，再重新打开地址" :
     error === 410 ? "本次连接已失效，请重新打开掌机上的地址" :
     s?.sending ? "连接已断开，发送结果请在掌机核对" :
     error ? "连接已中断，请检查掌机和网络" : "已断开连接";
@@ -156,21 +157,29 @@ function held() {
 }
 
 function schedule(s) {
-  if (s !== active || s.pinging) return;
-  clearTimeout(s.timer);
+  if (!s || s !== active) return;
   const pressing = held();
+  if (s.ping) {
+    if (!pressing || s.ping.pressing) return;
+    // An idle heartbeat may outlive the server's held-button deadline.
+    s.ping.controller.abort();
+    s.ping = null;
+  }
+  clearTimeout(s.timer);
   const delay = pressing ? 120 : s.reason === "local" || s.reason === "disabled" ? 300 : 1000;
   s.timer = setTimeout(async () => {
     const revision = s.revision;
-    s.pinging = true;
+    const ping = s.ping = {pressing, controller: new AbortController()};
     try {
-      const state = await post("ping", {connection: s.connection}, pressing ? 350 : 1800);
-      if (s === active && s.revision === revision && !s.cancelling) apply(s, state);
+      const state = await post("ping", {connection: s.connection}, pressing ? 350 : 1800, ping.controller);
+      if (s.ping === ping && s === active && s.revision === revision && !s.cancelling) apply(s, state);
     } catch (error) {
-      if (s === active) leave(error);
+      if (s.ping === ping && s === active) leave(error);
     } finally {
-      s.pinging = false;
-      schedule(s);
+      if (s.ping === ping) {
+        s.ping = null;
+        schedule(s);
+      }
     }
   }, delay);
 }
@@ -265,7 +274,7 @@ async function submit(s, actions, draftVersion) {
           inform("已发送");
         }
       } else {
-        inform(state.outcome === "rejected" ? "未发送，请重新点选输入位置" :
+        inform(state.outcome === "rejected" ? "未发送，请关闭输入框后重开" :
           state.outcome === "partial" ? "仅发送了部分文字，请核对掌机" : "结果不明，请核对掌机", true);
       }
     } else if (s.revision === revision && state.outcome !== "sent") {

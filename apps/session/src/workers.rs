@@ -160,6 +160,8 @@ pub(super) enum QuickReadback {
 }
 
 pub enum Update {
+    InputNetwork(Box<crate::remote_input::Scan>),
+    InputActivity,
     VerifiedFile(u64, Option<PickedPath>),
     VerifiedLocal(u64, Option<PickedPath>),
     AudioReset(String),
@@ -233,6 +235,7 @@ pub enum Update {
 }
 pub struct Workers {
     pub rx: Receiver<Update>,
+    pub(super) reports: Sender<Update>,
     directories: directory::DirectoryWorkers,
     devices: device::DeviceWorkers,
     chassis: Sender<Work>,
@@ -253,6 +256,7 @@ impl Workers {
 
     pub fn new(paths: &Paths, seat: Option<String>) -> Self {
         let (tx, rx) = bounded(100);
+        let reports = tx.clone();
         let directories = directory::DirectoryWorkers::new(paths.home.clone(), tx.clone());
         let devices = device::DeviceWorkers::new(tx.clone(), seat.clone(), paths.runtime.clone());
         let (chassis, buttons) = bounded(8);
@@ -527,6 +531,7 @@ impl Workers {
         });
         Self {
             rx,
+            reports,
             chassis,
             directories,
             devices,

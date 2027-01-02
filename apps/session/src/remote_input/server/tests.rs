@@ -94,6 +94,26 @@ fn read(mut socket: TcpStream, code: u16) -> String {
     response.split_once("\r\n\r\n").unwrap().1.to_owned()
 }
 
+#[test]
+fn abandoned_start_never_serves_a_page() {
+    let (_link, monitor) = UnixStream::pair().unwrap();
+    let listener = lan::bind(Ipv4Addr::LOCALHOST, None, 0).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::listen(listener, monitor, Arc::new(Fake::default()), 1, || {}).unwrap();
+    let mut stream = request(addr, "/", None);
+    stream
+        .set_read_timeout(Some(Duration::from_millis(75)))
+        .unwrap();
+    let mut b = [0];
+    assert!(matches!(
+        stream.read(&mut b).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ));
+    drop(server);
+    assert!(!matches!(stream.read(&mut b), Ok(1)));
+    assert!(lan::bind(Ipv4Addr::LOCALHOST, None, addr.port()).is_ok());
+}
+
 impl Site {
     fn new() -> Self {
         let fake = Arc::new(Fake::default());
@@ -102,11 +122,12 @@ impl Site {
         let addr = listener.local_addr().unwrap();
         let notices = Arc::new(AtomicU64::new(0));
         let changed = notices.clone();
-        let server = Server::listen(listener, monitor, fake.clone(), 1, move || {
+        let mut server = Server::listen(listener, monitor, fake.clone(), 1, move || {
             changed.fetch_add(1, Ordering::Release);
         })
         .unwrap();
         assert_eq!(server.url(), format!("http://{addr}/"));
+        server.activate();
         let root = read(request(addr, "/", None), 200);
         let prefix = root
             .split_once("/app.js\"")

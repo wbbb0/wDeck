@@ -983,6 +983,7 @@ impl Core {
         let now = Instant::now();
         let offset = suspend_offset();
         if self.control.idle.observe_resume(offset, now) {
+            self.stop_remote_input()?;
             self.control.audio.retire_steps();
             self.sync.wake();
             self.monitor.hud_sampling.retire();
@@ -1027,6 +1028,11 @@ impl Core {
             idle.wake_for("playback");
         }
         self.idle_wake();
+        let display_control = self.control.idle.display_control;
+        let developer = display_control
+            && (self.control.idle.settings.enabled || self.remote_panel().enabled)
+            && developer_dark(&self.paths.runtime);
+        self.remote_input.dark = developer;
         if !self.control.idle.settings.enabled {
             self.control.idle.diagnose(
                 plugged,
@@ -1076,8 +1082,6 @@ impl Core {
             );
         let lit_blocked = display_blocks.any();
         let sleep_blocked = sleep_blocks.any();
-        let display_control = self.control.idle.display_control;
-        let developer = display_control && developer_dark(&self.paths.runtime);
         let guarded = self.control.idle.sleep_guard_blocked();
         self.control.idle.diagnose(
             plugged,

@@ -77,7 +77,19 @@ impl Core {
         Ok(())
     }
 
+    pub(crate) fn remote_shortcut_allowed(&self) -> bool {
+        self.shortcut_page(self.focus.epoch, false).is_some()
+    }
+
+    pub(crate) fn remote_input_allowed(&self) -> bool {
+        self.stable_page(self.focus.epoch, false, true).is_some()
+    }
+
     pub(super) fn shortcut_page(&self, generation: u64, keyboard: bool) -> Option<u64> {
+        self.stable_page(generation, keyboard, false)
+    }
+
+    fn stable_page(&self, generation: u64, keyboard: bool, allow_editor: bool) -> Option<u64> {
         if generation != self.focus.epoch
             || !self.focus.confirmed
             || self.focus.phase != Phase::Idle
@@ -92,7 +104,9 @@ impl Core {
             || self.monitor.motion.closing(generation)
             || self.waiting_launch().is_some()
             || self.layouts.observing_device()
-            || !keyboard && (self.control.keyboard.holds_surface() || self.has_internal_editor())
+            || !keyboard
+                && (self.control.keyboard.holds_surface()
+                    || !allow_editor && self.has_internal_editor())
         {
             return None;
         }

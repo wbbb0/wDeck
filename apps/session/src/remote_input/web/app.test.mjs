@@ -290,6 +290,35 @@ test("lost capture, cancellation, blur and stale movement flush unsent actions w
   assert.equal(r.calls.at(-1).kind, "leave");
 });
 
+test("a press replaces an outstanding idle ping without losing its keepalive", async () => {
+  const r = await remote();
+  let finish;
+  r.next.ping = new Promise(resolve => { finish = resolve; });
+  const pending = r.ping(1000);
+  r.next.ping = {};
+  r.point("left", "down", 1);
+  await flush();
+  for (let i = 0; i < 6; i++) await r.ping(120);
+  finish(410);
+  await pending;
+  await r.ping(120);
+  assert.equal(r.calls.filter(c => c.kind === "leave").length, 0);
+  r.point("left", "up", 1);
+  await flush();
+  assert.deepEqual(r.actions().map(a => a.down), [true, false]);
+});
+
+test("a lost controller never suggests resending unconfirmed text", async () => {
+  const r = await remote();
+  r.type("test");
+  r.next.input = 410;
+  r.send();
+  await flush();
+  assert.match(r.el("reason").textContent, /核对/);
+  assert.equal(r.el("join").hidden, true);
+  assert.equal(r.draft.value, "");
+});
+
 test("a ping that predates a click cannot restore the old editor or send to it", async () => {
   const r = await remote();
   r.type("draft");

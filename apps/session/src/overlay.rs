@@ -379,7 +379,6 @@ impl Core {
 
     // The service owner supplies the lifetime. A visible connection panel
     // takes its place and must never borrow the badge's presentation proof.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_remote_badge(&mut self, badge: Option<RemoteBadge>) -> Result<()> {
         let old = self.overlays.badge;
         if old == badge {
@@ -400,7 +399,6 @@ impl Core {
         self.sync_overlays()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn remote_badge_ready(&self, service: u64) -> bool {
         self.control.leaving.is_none()
             && self.focus.confirmed

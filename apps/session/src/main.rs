@@ -45,6 +45,7 @@ mod pause;
 mod playtime;
 mod previews;
 mod proxy_health;
+mod remote_input;
 mod repair;
 mod resources;
 mod routes;
@@ -504,6 +505,7 @@ struct Core {
     patches: patches::Patches,
     transfers: library_transfer::Transfers,
     steam_list: steam_list::State,
+    remote_input: remote_input::State,
     share: share::State,
     gallery: pages::gallery::State,
     downloads: downloads::State,
@@ -684,6 +686,12 @@ impl Core {
             sync: save_sync::State::open(&db)?,
             patch_jobs: patch_jobs::Jobs::open(&db)?,
             steam_list: steam_list::State::new(&paths.data, paths.home.clone()),
+            remote_input: remote_input::State::new(
+                &db,
+                services.input.remote(),
+                workers.reports.clone(),
+                managed && idle::developer_dark(&paths.runtime),
+            )?,
             share: share::State::new(&paths),
             gallery: pages::gallery::State::new(&paths, &db)?,
             downloads: downloads::State::load(&db)?,
@@ -964,7 +972,9 @@ impl Core {
         clients: Receiver<clients::Update>,
     ) -> Result<Option<workers::SystemAction>> {
         loop {
-            self.serve(&signals, &clients)?;
+            let outcome = self.serve(&signals, &clients);
+            self.remote_input.stop();
+            outcome?;
             let Some((role, action, seat)) = self.control.transition.take() else {
                 return Ok(None);
             };
@@ -1016,6 +1026,7 @@ impl Core {
                 .map(|scene| scene.base.task.as_str());
             self.workflow.set_foreground_import(foreground);
             self.check_share();
+            self.check_remote_input()?;
             self.gallery_tick()?;
             self.refresh_capture();
             let pause_due = self.pause.timer.as_ref().unwrap_or(&never);

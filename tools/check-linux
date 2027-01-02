@@ -13,6 +13,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 if command -v node >/dev/null; then
     node --test apps/session/src/downloads/firefox/test_*.cjs
+    node --test apps/session/src/remote_input/web/app.test.mjs crates/share/web/app.test.mjs
 else
     echo "Firefox extension JavaScript tests skipped (Node.js unavailable)" >&2
 fi
@@ -89,7 +90,8 @@ fi
 "${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" cargo test --locked -p wdeck-session share_actor -- --ignored --test-threads=1
 # Each actor starts a session that owns focus and grabs keys on this X server.
 # Only private loopback is needed for the browser handoff's local HTTP origin.
-"${ns[@]}" bash -ec 'ip link set dev lo up; exec "$@"' _ dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" WD_HUD_SETTINGS_FIXTURE="$scratch/out/hud-settings.json" WD_SWITCH_REVIEW_FIXTURE="$scratch/out/switch-review.json" cargo test --locked -p wdeck-session -- --ignored --test-threads=1 frame_actor warnings_actor sidebar_actor stop_actor
+"${ns[@]}" bash -ec 'ip link set dev lo up; exec "$@"' _ dbus-run-session -- "${x[@]}" env WD_REMOTE_PANEL_FIXTURE="$scratch/out/remote-panel.json" WD_STORAGE_BIN="$bin" WD_HUD_SETTINGS_FIXTURE="$scratch/out/hud-settings.json" WD_SWITCH_REVIEW_FIXTURE="$scratch/out/switch-review.json" cargo test --locked -p wdeck-session -- --ignored --test-threads=1 frame_actor warnings_actor sidebar_actor stop_actor
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/test-remote-panel.py "$bin/wdeck-shell" "$scratch/out/remote-panel.json"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -I -B tests/updates/test_switch_ui.py "$bin/wdeck-home" "$scratch/out/switch-review.json"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/session"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/import-lifetime" --import-lifetime

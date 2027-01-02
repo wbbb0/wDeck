@@ -2266,12 +2266,9 @@ fn paired_shortcut(action: SystemAction) {
         attach(&mut engine, 3, vec![], [0.; 6], now);
         assert!(preset.validate().is_ok());
         let mut preset = preset;
-        preset.fn_bindings.insert(
-            Button::Up,
-            Binding::System {
-                action: action.clone(),
-            },
-        );
+        preset
+            .fn_bindings
+            .insert(Button::Up, Binding::System { action });
         focus(&mut engine, target, preset);
         let shortcut = if engine.mapped_mode() {
             engine.set_mapped_sources(Some([2, 1]));
@@ -2280,12 +2277,12 @@ fn paired_shortcut(action: SystemAction) {
             InputEvent::MappedSystem {
                 request: 1,
                 generation: 1,
-                action: action.clone(),
+                action,
             }
         } else {
             InputEvent::System {
                 generation: 1,
-                action: action.clone(),
+                action,
             }
         };
         take(&mut engine);

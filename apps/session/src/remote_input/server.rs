@@ -28,6 +28,7 @@ const HELD: Duration = Duration::from_millis(600);
 pub(super) struct Server {
     shared: Arc<Shared>,
     url: String,
+    activate: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Server {
@@ -37,9 +38,11 @@ impl Server {
         control: Control,
         speed: u8,
         notify: impl Fn() + Send + Sync + 'static,
+        cancel: &AtomicBool,
     ) -> anyhow::Result<Self> {
         let session = std::env::var("WDECK_SESSION_ID")?;
         let watch = Watch::start_input(&link, &session)?;
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "cancelled");
         let listener = lan::bind(
             link.address,
             Some((&link.interface, link.index)),
@@ -84,12 +87,30 @@ impl Server {
             last_activity: None,
             last_notice: Instant::now(),
         };
+        // Do not accept any HTTP request until Session has adopted this
+        // exact scan. Dropping a stale reply disconnects the worker.
+        let (activate, ready) = std::sync::mpsc::channel();
         thread::Builder::new()
             .name("input-http".into())
             .spawn(move || {
-                let _ = worker.run();
+                if ready.recv().is_ok()
+                    && worker.shared.open.load(Ordering::Acquire)
+                    && worker.watch.valid()
+                {
+                    let _ = worker.run();
+                }
             })?;
-        Ok(Self { shared, url })
+        Ok(Self {
+            shared,
+            url,
+            activate: Some(activate),
+        })
+    }
+
+    pub(super) fn activate(&mut self) {
+        if let Some(activate) = self.activate.take() {
+            let _ = activate.send(());
+        }
     }
 
     pub(super) fn url(&self) -> &str {

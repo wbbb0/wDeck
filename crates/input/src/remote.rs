@@ -576,4 +576,5 @@ pub(crate) struct Observation {
     pub held: bool,
     pub activity: bool,
     pub direct_mouse: bool,
+    pub pending: bool,
 }

@@ -318,10 +318,13 @@ impl Backend for LinuxBackend {
         self.idle_tracking(self.observe_activity);
     }
     fn remote_observation(&self) -> remote::Observation {
-        self.activity
+        let mut observation = self
+            .activity
             .as_ref()
             .and_then(|m| m.direct.as_ref())
-            .map_or_else(Default::default, |d| d.observation)
+            .map_or_else(Default::default, |d| d.observation);
+        observation.pending = !self.devices.remote_boundary();
+        observation
     }
     fn remote_drained(&mut self) -> bool {
         if !self.devices.remote_boundary() {

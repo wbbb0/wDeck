@@ -1985,6 +1985,7 @@ impl Runtime {
                     c.hud.directions(&c.w, None);
                 }
                 if changed {
+                    c.insertion = Default::default();
                     c.cancel_tune();
                     c.cancel_picker_press();
                     if active {

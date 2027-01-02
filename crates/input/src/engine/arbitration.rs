@@ -13,7 +13,13 @@ pub(super) struct Arbitration {
     held: bool,
     trusted: bool,
     work: Option<Work>,
-    sticks: BTreeMap<u64, [bool; 2]>,
+    sticks: BTreeMap<u64, StickState>,
+}
+
+#[derive(Default)]
+struct StickState {
+    held: [bool; 2],
+    axes: [f32; 4],
 }
 impl Arbitration {
     pub(super) fn deadline(&self) -> Option<Instant> {
@@ -88,6 +94,12 @@ impl Engine {
         if !self.remote.active {
             return;
         }
+        if observation.pending {
+            // A partial report is not evidence of activity yet. Retire the
+            // old lease now, but let decoded levels decide the quiet period.
+            c.set_held(true);
+            self.remote_stop(c);
+        }
         let mut active = observation.activity;
         for event in batch {
             let Ok(event) = event else {
@@ -118,8 +130,17 @@ impl Engine {
                             let config = self
                                 .preset
                                 .stick_for_layer(index, d.is_some_and(|d| d.fn_active));
-                            let other = d.map_or(0., |d| d.axes[axis.index() ^ 1]);
-                            let m = normalized.hypot(other);
+                            // Several reports can arrive before Engine::physical
+                            // updates Device. Include earlier axes in this batch.
+                            let state = self.remote.sticks.entry(id).or_insert_with(|| {
+                                let mut state = StickState::default();
+                                if let Some(d) = d {
+                                    state.axes.copy_from_slice(&d.axes[..4]);
+                                }
+                                state
+                            });
+                            state.axes[axis.index()] = normalized;
+                            let m = normalized.hypot(state.axes[axis.index() ^ 1]);
                             active |= m > 0. && m >= config.deadzone + config.hysteresis;
                         }
                     }
@@ -140,11 +161,12 @@ impl Engine {
         self.remote.trusted = observation.trusted;
     }
     fn pads_held(&mut self) -> bool {
-        let mut held = self.bottom.touching();
+        let mut held = self.bottom.touching() || self.touching();
         for (&id, d) in &self.devices {
             held |= !d.held.is_empty();
-            let active = self.remote.sticks.entry(id).or_default();
-            for (i, pressed) in active.iter_mut().enumerate() {
+            let state = self.remote.sticks.entry(id).or_default();
+            state.axes.copy_from_slice(&d.axes[..4]);
+            for (i, pressed) in state.held.iter_mut().enumerate() {
                 let cfg = self.preset.stick_for_layer(i, d.fn_active);
                 let (x, y) = vector(d, i);
                 let m = x.hypot(y);
@@ -183,7 +205,8 @@ impl Engine {
             Reason::Untrusted
         } else if held || until.is_some() {
             Reason::Local
-        } else if self.pending
+        } else if observation.pending
+            || self.pending
             || self.suspended
             || !self.main_awake
             || self.focus_seat_sequence != backend.active_seat_sequence()
@@ -193,7 +216,13 @@ impl Engine {
             Reason::Ready
         };
         let drained = backend.remote_drained();
-        c.set_held(held || matches!(reason, Reason::Untrusted | Reason::Unavailable) || !drained);
+        c.set_held(
+            observation.pending
+                || held
+                || reason == Reason::Untrusted
+                || self.focus_seat_sequence != backend.active_seat_sequence()
+                || !drained,
+        );
         if !drained && reason == Reason::Ready {
             self.remote.next = None;
             return Ok(false);

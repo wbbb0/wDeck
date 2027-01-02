@@ -178,6 +178,7 @@ pub(super) struct Source<L> {
     last_attempt: i64,
     checked_this_boot: bool,
     epoch: Arc<AtomicU64>,
+    generation: u64,
     started: u64,
 }
 impl<L> Default for Source<L> {
@@ -191,10 +192,21 @@ impl<L> Default for Source<L> {
             last_attempt: 0,
             checked_this_boot: false,
             epoch: Default::default(),
+            generation: 0,
             started: 0,
         }
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeResult {
+    Ignore,
+    Retry(Request),
+    Applied {
+        save: bool,
+        proxy: Option<(String, bool)>,
+    },
+}
+
 impl<L> Source<L> {
     pub fn busy(&self) -> bool {
         self.pending.is_some()
@@ -212,6 +224,7 @@ impl<L> Source<L> {
             return false;
         }
         self.started = self.epoch.load(Ordering::Acquire);
+        self.generation = self.generation.wrapping_add(1);
         self.pending = Some(req);
         if self.checking() {
             self.error.clear();
@@ -233,26 +246,34 @@ impl<L> Source<L> {
     }
     fn accept<T>(
         &mut self,
+        generation: u64,
         cache: &mut Option<Cache<T>>,
         r: Report<L, T>,
-    ) -> (bool, Option<(String, bool)>)
+    ) -> ProbeResult
     where
         L: PartialEq,
     {
-        let checking = self.pending.is_some_and(|r| r != Request::Local);
+        if generation != self.generation || !self.busy() {
+            return ProbeResult::Ignore;
+        }
+        let checking = self.pending != Some(Request::Local);
         if checking && self.started != self.epoch.load(Ordering::Acquire) {
             self.invalidate();
         }
         self.pending = None;
-        if self.retry.is_some() {
-            return (false, None);
+        if let Some(req) = self.retry.take() {
+            return ProbeResult::Retry(req);
         }
         if !checking && r.key.is_empty() && r.online.is_ok() {
             if self.local != r.local {
                 self.key.clear();
+                self.error.clear();
             }
             self.local = r.local;
-            return (false, None);
+            return ProbeResult::Applied {
+                save: false,
+                proxy: None,
+            };
         }
         let new_key = r.key;
         if self.key != new_key {
@@ -273,11 +294,14 @@ impl<L> Source<L> {
                     at: db::now(),
                     result,
                 });
-                return (checking, proxy);
+                return ProbeResult::Applied {
+                    save: checking,
+                    proxy,
+                };
             }
             Ok(None) => {}
         }
-        (false, proxy)
+        ProbeResult::Applied { save: false, proxy }
     }
 }
 struct Report<L, T> {
@@ -387,8 +411,8 @@ struct Keys {
 enum Reply {
     Shortcut(shortcut::State),
     Keys(Keys),
-    System(Box<Report<os::Local, os::Candidate>>),
-    Steam(Report<steam::Local, u64>),
+    System(u64, Box<Report<os::Local, os::Candidate>>),
+    Steam(u64, Report<steam::Local, u64>),
     Accepted(Result<String, String>, Option<String>),
     Job(Result<Option<os::Job>, String>, bool),
     Log(u64, Option<Phase>),
@@ -679,14 +703,18 @@ impl Center {
             return;
         }
         self.next_job = Some(Instant::now());
+        let generation = self.system.generation;
         if !self.spawn(move || {
-            Reply::System(Box::new(probe(
-                os::local,
-                || route(Scope::Armada),
-                system_key,
-                req,
-                |local, route| (os::check(local, route), None),
-            )))
+            Reply::System(
+                generation,
+                Box::new(probe(
+                    os::local,
+                    || route(Scope::Armada),
+                    system_key,
+                    req,
+                    |local, route| (os::check(local, route), None),
+                )),
+            )
         }) {
             self.system.pending = None;
             self.system.error = "无法启动检查".into()
@@ -700,14 +728,18 @@ impl Center {
             self.phase = None;
         }
         let home = home.to_owned();
+        let generation = self.client.generation;
         if !self.spawn(move || {
-            Reply::Steam(probe(
-                || steam::local(&home),
-                || route(Scope::Steam),
-                client_key,
-                req,
-                steam::check_observed,
-            ))
+            Reply::Steam(
+                generation,
+                probe(
+                    || steam::local(&home),
+                    || route(Scope::Steam),
+                    client_key,
+                    req,
+                    steam::check_observed,
+                ),
+            )
         }) {
             self.client.pending = None;
             self.client.error = "无法启动检查".into()
@@ -878,6 +910,9 @@ impl Center {
     pub fn stop_watching(&mut self) {
         self.watch = None;
         self.watch_generation = self.watch_generation.wrapping_add(1);
+        if self.client.busy() {
+            self.client.invalidate();
+        }
         self.phase = None;
     }
     pub fn watch_steam(&mut self, home: &std::path::Path) {
@@ -1086,7 +1121,7 @@ impl Core {
             if !u.armada_supported()
                 && matches!(
                     &reply,
-                    Reply::System(_) | Reply::Accepted(_, _) | Reply::Job(_, _)
+                    Reply::System(..) | Reply::Accepted(_, _) | Reply::Job(_, _)
                 )
             {
                 continue;
@@ -1105,15 +1140,20 @@ impl Core {
                     }
                 }
                 Reply::Keys(keys) => u.restore_keys(keys),
-                Reply::System(r) => {
+                Reply::System(generation, r) => {
                     let old = u.candidate().map(|c| c.digest.clone());
                     let local = u.system.pending == Some(Request::Local);
-                    save = u.system.accept(&mut u.prefs.system, *r).0;
+                    match u.system.accept(generation, &mut u.prefs.system, *r) {
+                        ProbeResult::Ignore => continue,
+                        ProbeResult::Retry(req) => {
+                            u.os_probe(req);
+                            render = true;
+                            continue;
+                        }
+                        ProbeResult::Applied { save: checked, .. } => save = checked,
+                    }
                     if local {
                         u.refresh_cached_routes();
-                    }
-                    if let Some(req) = u.system.retry.take() {
-                        u.os_probe(req)
                     }
                     if !u.active() {
                         if let (Some(target), Some(l)) = (&u.prefs.deployment, &u.system.local) {
@@ -1143,15 +1183,26 @@ impl Core {
                         }
                     }
                 }
-                Reply::Steam(r) => {
+                Reply::Steam(generation, r) => {
                     let old = u.latest();
                     let local = u.client.pending == Some(Request::Local);
-                    (save, proxy) = u.client.accept(&mut u.prefs.client, r);
+                    match u.client.accept(generation, &mut u.prefs.client, r) {
+                        ProbeResult::Ignore => continue,
+                        ProbeResult::Retry(req) => {
+                            u.client_probe(&self.paths.home, req);
+                            render = true;
+                            continue;
+                        }
+                        ProbeResult::Applied {
+                            save: checked,
+                            proxy: evidence,
+                        } => {
+                            save = checked;
+                            proxy = evidence;
+                        }
+                    }
                     if local {
                         u.refresh_cached_routes();
-                    }
-                    if let Some(req) = u.client.retry.take() {
-                        u.client_probe(&self.paths.home, req)
                     }
                     if save && u.notify() {
                         if let Some(version) = u.latest().filter(|v| {
@@ -1211,6 +1262,9 @@ impl Core {
                     }
                     u.phase = Some(phase);
                     if matches!(phase, Phase::Ready | Phase::Failed | Phase::Restarting) {
+                        if u.client.busy() {
+                            u.client.invalidate();
+                        }
                         u.client_probe(&self.paths.home, Request::Local);
                     }
                     if phase == Phase::Pending {

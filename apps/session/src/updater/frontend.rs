@@ -1223,6 +1223,57 @@ mod tests {
     }
 
     #[test]
+    fn local_inspection_preserves_only_a_matching_signed_offer() {
+        for change in [
+            "none", "channel", "active", "serial", "source", "proof", "prepared",
+        ] {
+            let (mut f, events) = fixture();
+            let task = f.task.as_mut().unwrap();
+            task.request = Action::Inspect;
+            task.proposal = None;
+            let mut fresh = f.status.clone().unwrap();
+            fresh.candidate = None;
+            fresh.size = None;
+            fresh.install = None;
+            match change {
+                "channel" => fresh.channel = "other".into(),
+                "active" => fresh.active = Some("X".into()),
+                "serial" => fresh.selected_serial = Some(7),
+                "source" => fresh.source_kind = Some(SourceKind::Github),
+                "proof" => fresh.rollback = Some("a".repeat(64)),
+                "prepared" => fresh = waiting(),
+                _ => {}
+            }
+            events.send(Reply::complete(Ok(fresh), None)).unwrap();
+            let effect = f.poll(false).unwrap();
+            assert!(!effect.checked && !effect.installed && effect.message.is_none());
+            assert_eq!(f.offer(false).is_some(), change == "none", "{change}");
+            assert_eq!(f.last, 0);
+        }
+    }
+
+    #[test]
+    fn online_checks_coalesce_behind_inspect_and_do_not_replace_retained_material() {
+        let (mut f, events) = fixture();
+        let task = f.task.as_mut().unwrap();
+        task.request = Action::Inspect;
+        task.proposal = None;
+        for _ in 0..3 {
+            f.request(Request::Check);
+            f.inspect();
+            assert!(f.checking());
+        }
+        events.send(Reply::complete(Ok(waiting()), None)).unwrap();
+        f.poll(false).unwrap();
+        assert!(!f.busy());
+        f.request(Request::Automatic);
+        f.request(Request::Check);
+        assert!(!f.busy());
+        assert!(f.offer(false).is_none());
+        assert_eq!(f.offer(true).unwrap().action, Action::Discard);
+    }
+
+    #[test]
     fn interrupted_discard_never_offers_install_or_rollback() {
         let (mut f, _) = fixture();
         let mut status = waiting();

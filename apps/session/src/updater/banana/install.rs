@@ -100,14 +100,26 @@ pub(super) fn local(data: &Path, job: &Job) -> Result<(Selection, bool)> {
     inspect_selection(data, job, selection)
 }
 
-/// Status reads must not create directories or clean up slots and game packs.
-pub(super) fn inspect(data: &Path, job: &Job) -> Result<(Selection, bool)> {
+// Status reads must not create directories or clean up slots and game packs.
+fn read_selection(data: &Path) -> Result<(Selection, fs::File)> {
     let dir = data.join("runtimes/banana");
     if dir.canonicalize().as_ref().ok() != Some(&dir) {
         return Err(STORAGE);
     }
-    let _reader = slots::lock(&dir)?;
-    inspect_selection(data, job, Selection::load(&dir)?)
+    let reader = slots::lock(&dir)?;
+    Ok((Selection::load(&dir)?, reader))
+}
+
+pub(super) fn ensure_current(data: &Path, expected: Option<&Release>) -> Result<()> {
+    let (selection, _reader) = read_selection(data)?;
+    (selection.current() == expected)
+        .then_some(())
+        .ok_or(CHANGED)
+}
+
+pub(super) fn inspect(data: &Path, job: &Job) -> Result<(Selection, bool)> {
+    let (selection, _reader) = read_selection(data)?;
+    inspect_selection(data, job, selection)
 }
 
 fn inspect_selection(data: &Path, job: &Job, selection: Selection) -> Result<(Selection, bool)> {

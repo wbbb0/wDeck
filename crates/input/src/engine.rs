@@ -1,3 +1,4 @@
+mod directions;
 mod gestures;
 mod mapped;
 mod recovery;
@@ -253,6 +254,7 @@ pub(crate) struct Engine {
     keyboard_repeats: [Option<(Destination, Instant)>; 3],
     pub(crate) private_route: crate::worker::GamepadRoute,
     mapped: mapped::Runtime,
+    directions: directions::Runtime,
     system_repeats: BTreeMap<SystemAction, Instant>,
     gamepad: Option<u64>,
     gamepad_axes: [f32; 6],
@@ -294,6 +296,7 @@ impl Default for Engine {
             keyboard_repeats: [None; 3],
             private_route: crate::worker::GamepadRoute::default(),
             mapped: mapped::Runtime::default(),
+            directions: directions::Runtime::default(),
             system_repeats: BTreeMap::new(),
             gamepad: None,
             gamepad_axes: [0.0; 6],
@@ -394,6 +397,7 @@ impl Engine {
                 return;
             }
             self.reset_pad_gate();
+            self.invalidate_directions(false);
             self.keyboard_pending_until = Some((
                 now + KEYBOARD_REQUEST_TIMEOUT,
                 self.devices[&device].controller,
@@ -403,6 +407,7 @@ impl Engine {
     }
 
     fn end_keyboard_request(&mut self) {
+        self.directions.keyboard = None;
         if self.keyboard_pending_until.take().is_some() {
             self.reset_pad_gate();
         }
@@ -589,6 +594,7 @@ impl Engine {
     fn start_keyboard_capture(&mut self, token: u64) {
         self.observe = None;
         self.keyboard_pending_until = None;
+        self.invalidate_directions(false);
         self.reset_pad_gate();
         self.keyboard_token = Some(token);
         self.latest_keyboard_token = token;
@@ -721,6 +727,7 @@ impl Engine {
     }
 
     pub fn close_gate(&mut self) {
+        self.invalidate_directions(false);
         self.cancel_contacts(|_, _| true);
         self.observe = None;
         self.revoke_mapped(false);
@@ -747,6 +754,8 @@ impl Engine {
         }
         self.close_gate();
         self.generation = generation;
+        self.directions.table = None;
+        self.directions.version = 0;
         self.routing = Routing::default();
         self.latest_keyboard_token = 0;
         self.pending = true;
@@ -798,6 +807,7 @@ impl Engine {
     }
 
     fn store_preset(&mut self, preset: Preset) {
+        self.invalidate_directions(false);
         self.mapped = mapped::Runtime {
             rules: (preset.mode == OutputMode::MappedXbox)
                 .then(|| Box::new(mapped::Rules::compile(&preset))),
@@ -816,6 +826,16 @@ impl Engine {
 
     pub fn configure(&mut self, command: InputCommand, now: Instant) {
         match command {
+            InputCommand::SetDirections {
+                generation,
+                version,
+                table,
+            } if generation == self.generation => {
+                self.install_directions(version, table);
+            }
+            InputCommand::CancelDirectionKeyboard { token } => {
+                self.cancel_direction_keyboard(token)
+            }
             InputCommand::RecordSidebarBanner { changed_at, banner } => self
                 .sidebar
                 .get_or_insert_with(Default::default)
@@ -854,6 +874,7 @@ impl Engine {
             InputCommand::SetMainAwake(awake) => {
                 self.main_awake = awake;
                 if !awake {
+                    self.invalidate_directions(false);
                     self.cancel_contacts(|_, _| true);
                     self.bottom.invalidate();
                     self.observe = None;
@@ -1056,6 +1077,7 @@ impl Engine {
         );
         let was_moving = control_edge && self.continuous_game_output();
         match event {
+            PhysicalEvent::ReportGroup(report) => self.direction_report(report),
             PhysicalEvent::ReadBefore { device, stamp } => self.settle_quick(device, stamp, now),
             PhysicalEvent::QuickEdge {
                 device,
@@ -1176,6 +1198,7 @@ impl Engine {
                 held,
                 mut axes,
             } => {
+                self.invalidate_directions(false);
                 // A snapshot cannot renew either half of a paired chord.
                 // Verified level-only Xbox recovery consumes its snapshot earlier.
                 self.stop_controller(id);
@@ -1203,6 +1226,9 @@ impl Engine {
                 }
             }
             PhysicalEvent::Disconnect { device } => {
+                if self.managed_controller(device) {
+                    self.invalidate_directions(false);
+                }
                 self.cancel_contacts(|c, _| c.device == device);
                 if !self.devices.contains_key(&device) {
                     return;
@@ -1318,6 +1344,9 @@ impl Engine {
     }
 
     fn stop_controller(&mut self, id: u64) {
+        if self.managed_controller(id) {
+            self.invalidate_directions(false);
+        }
         let sources: Vec<_> = self
             .devices
             .keys()
@@ -1491,6 +1520,9 @@ impl Engine {
         }
         if observing {
             self.observe_sample(id, DeviceSample::Button { button, pressed });
+        }
+        if self.direction_button(id, button, pressed, blocked, now) {
+            return;
         }
         if blocked {
             return;

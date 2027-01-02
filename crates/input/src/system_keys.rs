@@ -15,6 +15,12 @@ pub enum SystemKeys {
 }
 
 impl SystemKeys {
+    pub const fn direction_button(self) -> Option<Button> {
+        match self {
+            Self::Odin3 | Self::PocketDs => Some(Button::BackRight),
+            Self::Generic => None,
+        }
+    }
     pub(crate) const DOUBLE: Duration = Duration::from_millis(230);
     pub(crate) const HOLD: Duration = Duration::from_millis(400);
     pub(crate) const UI_MODIFIER: Button = Button::BackLeft;

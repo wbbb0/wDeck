@@ -15,6 +15,18 @@
 
 应用目标以 `Binding::SwitchApplication { id }` 保存。会话在交付有效预设前调用一次 `Preset::compile_applications(version)`，保留返回的去重 ID 表。按钮和摇杆方向共用该表，未编译的绑定不执行。运行时 `SystemAction::SwitchApplication { version, index }` 不能序列化，按原有 `System` 或 `MappedSystem` 事件回传。会话核对来源、焦点代次、表版本、索引和私有手柄请求后执行切换，布局换代时淘汰旧表。
 
+### 方向指令
+
+会话按当前布局与授权编译 `DirectionTable`，通过 `SetDirections { generation, version, table }` 交给输入线程。同代次版本从正数递增；同版本不重新解释条目。`None` 关闭入口，`Some` 空表表示仍接管本轮但无可用动作。表最多 8 条，每条 2–6 个物理四向，拒绝重复和互为前缀。输入线程只匹配表内下标和键盘标记，不读取动作、名称或应用目录。`Preset::direction_conflict()` 将右背键任一层显式绑定（包括禁用）、Fn 使用右背键或四向视为占用；Fn 是否启用不改变占用判断。
+
+`SystemKeys::direction_button()` 只为 Odin 3、Pocket DS 的已核验 InputPlumber 键盘和 Xbox 配对提供右背键。入口及四向必须属于同一前台实例，Xbox 还须有当前转发请求。外接节点、摇杆、采样、键盘接管、休眠和失权不能开始。先按修饰键获权，完整报告内同时按下时 Fn 优先；不同报告保留原顺序，跨节点同刻键盘先处理。一个报告中两个新方向忽略并等待四向释放，同刻但独立的报告仍逐步接收。同刻松入口并按新方向时整组消费，已交给原目标的按住仍正常释放。
+
+`DirectionProgress` 可合并，只携带来源令牌、输入长度、候选位集、可见性和错误反馈。`DirectionComplete` 独立有序，带同一令牌、条目下标与键盘标记，至多一次，并先于该手势隐藏和键盘撤销转发回执。令牌含焦点代次、表版本、手势号、机身键盘 ID、前台实例、适用的私有请求及不可序列化的来源/授权租约；会话须核对 `current()` 及当前表、去重和动作可用性。松入口不撤回合法完成，换主、表变更、来源重建或失权使旧令牌失效。取消或完成后同所有者继续吞本轮方向至入口松开，真正换主只封锁已按住的来源。
+
+键盘完成立即沿用原按住释放流程并进入接管等待，不另发通用 `ToggleKeyboard`。会话只执行一次原键盘流程，拒绝时回送 `CancelDirectionKeyboard { token }`，仅原凭据可解除原等待；不会撤掉后续请求。清单不依赖宿主首帧。Linux 将完整报告边界用于所有模式，按时间戳分组、同刻键盘优先；顺序未知或丢事件不恢复手势，末方向尚未松开时也不能从快照补回游戏。
+
+模拟集成可使用 `spawn_simulated_with_keys(SystemKeys::Odin3)`，连接路径分别为 `inputplumber:keyboard`、`inputplumber:xb360` 的两节点，按正常焦点握手确认 UI 或键鼠目标，再发送有效表。用配对键盘的右背键与 Xbox 四向产生带租约的事件；完整报告用 `MappedFrameStart/End` 包围，跨节点同刻组可用 `ReportGroup`。这些接口仅用于输入后端和隔离模拟，不授予客户端设备身份。
+
 ### 分层路由
 
 Session 校验实例、窗口和能力后发送完整的 `InputRoutes` 快照。同代次修订从正数递增。更新已有层时保持 `InputOwner`，明确撤销时调用 `disable(原实例)`，后续快照保留停用记录。重新授权的 `instance` 必须更大。临时穿透可用 `set(owner, &[])` 保留实例。新修订即使规则不变也会结束键盘快捷键的临时锁并返回 `RoutesReady`。失效快照不改动旧表，也不发成功回执。

@@ -443,6 +443,16 @@ impl Default for Preset {
 }
 
 impl Preset {
+    /// Explicit Disabled is an assignment too. A disabled Fn still reserves
+    /// its configured physical source for conflict and editor diagnostics.
+    pub fn direction_conflict(&self) -> bool {
+        self.bindings.contains_key(&Button::BackRight)
+            || self.fn_bindings.contains_key(&Button::BackRight)
+            || self
+                .fn_button
+                .is_some_and(|button| button == Button::BackRight || button.dpad_index().is_some())
+    }
+
     pub const DEADZONE_RANGE: std::ops::RangeInclusive<f32> = 0.0..=0.8;
     pub const HYSTERESIS_RANGE: std::ops::RangeInclusive<f32> = 0.0..=0.2;
     pub const MOUSE_SPEED_RANGE: std::ops::RangeInclusive<f32> = 1.0..=4000.0;

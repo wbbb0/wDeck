@@ -4,6 +4,7 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
+mod directions;
 pub(crate) mod gestures;
 mod shortcuts;
 

@@ -149,6 +149,9 @@ impl Engine {
         if !self.mapped_mode() {
             return;
         }
+        if !keep_keyboard_request || self.directions.keyboard.is_none() {
+            self.invalidate_directions(false);
+        }
         self.effects.retain(|effect| match effect {
             Effect::Output(OutputEvent::Button(_, false) | OutputEvent::RawAxis(_, 0)) => true,
             Effect::Output(_) => false,
@@ -190,6 +193,15 @@ impl Engine {
         events: &mut Vec<PhysicalEvent>,
         now: Instant,
     ) {
+        let owns_group = self.directions.report.is_none();
+        let mut report = DirectionReport::default();
+        for event in events.iter() {
+            report.observe(event);
+        }
+        self.directions.frame_directions = report.directions;
+        if owns_group {
+            self.direction_report(Some(report));
+        }
         if let Some(start) = self.mapped.resume_after {
             if self.mapped.sources.is_some_and(|pair| device == pair[0])
                 && events
@@ -200,7 +212,7 @@ impl Engine {
             }
         }
         let modifier = self.modifier().filter(|button| {
-            self.mapped.includes(device)
+            (self.mapped.includes(device) || self.managed_controller(device))
                 && !(*button == Button::Extra
                     && self.chassis_owns_extra(
                         device,
@@ -262,6 +274,10 @@ impl Engine {
             self.button(device, modifier, false, now);
         }
         self.mapped_axes();
+        self.directions.frame_directions = 0;
+        if owns_group {
+            self.direction_report(None);
+        }
     }
 
     pub(super) fn mapped_axes(&mut self) {

@@ -663,14 +663,23 @@ fn unordered_conflict(
     modifier: Option<Button>,
     peer_idle: impl Fn(bool) -> bool,
 ) -> bool {
-    let Some(modifier) = modifier else {
-        return false;
-    };
     let layer_input = |event: &PhysicalEvent| event.sample().is_some();
-    if let Some((_, xbox, _)) = pending
-        .iter()
-        .find(|(_, _, event)| engine::modifier_sample(event, modifier).is_some())
-    {
+    if let Some((_, xbox, _)) = pending.iter().find(|(_, _, event)| {
+        modifier.is_some_and(|modifier| engine::modifier_sample(event, modifier).is_some())
+            || event.sample().is_some_and(|(_, sample)| {
+                matches!(
+                    sample,
+                    DeviceSample::Button {
+                        button: Button::BackRight
+                            | Button::Up
+                            | Button::Right
+                            | Button::Down
+                            | Button::Left,
+                        ..
+                    }
+                )
+            })
+    }) {
         return !peer_idle(!xbox)
             || pending
                 .iter()
@@ -1137,13 +1146,11 @@ impl Devices {
                     } else {
                         SystemTime::UNIX_EPOCH
                     };
-                    if mapped {
-                        self.order.pending.push((
-                            at,
-                            xbox,
-                            PhysicalEvent::MappedFrameStart { device: id },
-                        ));
-                    }
+                    self.order.pending.push((
+                        at,
+                        xbox,
+                        PhysicalEvent::MappedFrameStart { device: id },
+                    ));
                     let mut frame = std::mem::take(&mut device.frame);
                     for input in frame.drain(..) {
                         decode_managed(
@@ -1158,13 +1165,11 @@ impl Devices {
                     }
                     device.frame = frame;
                     device.partial_since = None;
-                    if mapped {
-                        self.order.pending.push((
-                            at,
-                            xbox,
-                            PhysicalEvent::MappedFrameEnd { device: id },
-                        ));
-                    }
+                    self.order.pending.push((
+                        at,
+                        xbox,
+                        PhysicalEvent::MappedFrameEnd { device: id },
+                    ));
                 }
                 if paired_clock {
                     let mut fd = [crate::wake::readable(device.raw.as_raw_fd())];
@@ -1548,7 +1553,9 @@ mod filter_tests {
         for _ in 0..2 {
             assert!(unordered_conflict(&reports, MODIFIER, |xbox| xbox));
             assert!(unordered_conflict(&reports, MODIFIER, |_| false));
-            assert!(!unordered_conflict(&reports, None, |_| false));
+            // An unread paired node may carry the independent direction key,
+            // including when the layout has disabled its Fn source.
+            assert!(unordered_conflict(&reports, None, |_| false));
             reports.reverse();
         }
     }
@@ -1635,7 +1642,7 @@ mod filter_tests {
             ));
             devices.poll(now, None, &mut out);
             assert!(
-                matches!(out.as_slice(),[Ok(PhysicalEvent::Axis {raw:value,..})] if *value == raw)
+                matches!(out.as_slice(),[Ok(PhysicalEvent::ReportGroup(Some(_))), Ok(PhysicalEvent::Axis {raw:value,..}), Ok(PhysicalEvent::ReportGroup(None))] if *value == raw)
             );
             if raw > 1 {
                 assert_eq!(out.capacity(), capacity);

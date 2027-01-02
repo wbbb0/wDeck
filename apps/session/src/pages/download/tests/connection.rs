@@ -10,6 +10,9 @@ use std::{
     thread,
 };
 
+#[path = "connection/probe.rs"]
+mod probe;
+
 const WAIT: Duration = Duration::from_secs(8);
 const FILE: &str = "captured.zip";
 const BODY: &[u8] = b"PK\x03\x04\x00\xffFirefox capture fixture\r\n";

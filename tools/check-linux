@@ -27,6 +27,8 @@ for suite in tools/test-theme.py tools/test-handoff.py tests/updates/test_guard.
 done
 command -v dbus-run-session >/dev/null || { echo "required: dbus-run-session" >&2; exit 1; }
 /usr/bin/python3 -I -B tests/updates/test_components_bus.py
+/usr/bin/python3 -I -B tests/updates/test_migration_bus.py
+/usr/bin/python3 -I -B tests/updates/test_admin.py
 dbus-run-session -- python3 -I -B crates/device/tests/platform_test.py
 if (( $# == 0 )); then
     exit 0

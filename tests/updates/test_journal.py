@@ -51,6 +51,55 @@ class Journal(unittest.TestCase):
         for state in self.inventory["components"].values():
             state.update(status="enabled", version="a" * 64, digest="a" * 64, protocol=1)
 
+    def test_discovery_never_creates_a_kit(self):
+        data = self.f.base / "empty-data"
+        with patch.dict(os.environ, XDG_DATA_HOME=str(data)):
+            self.assertFalse(API["desktop_kit"]({"release": {"tag": "example"}}, ""))
+        self.assertFalse(data.exists())
+
+    def test_current_layout_without_retained_material_and_rollback_selection(self):
+        journal = self.journal()
+        state = journal.data
+        item = state["current"]
+        name = API["INSTALL"]["LAYOUT"]
+        layout = API["encode"]({"components": [{"id": "power"}]})
+        checksums = (API["digest"](layout) + "  " + name + "\n").encode()
+        item["tree"] = API["digest"](checksums)
+        state.update(active=item, prepared=item)
+        files = {"SHA256SUMS": checksums, name: layout}
+        with patch.dict(journal.report.__globals__, read_regular=lambda path, _: files[path.name]):
+            self.assertIsNone(journal.installable_prepared())
+            self.assertEqual(journal.maintenance(None), {"power": "repair", "desktop_kit": False})
+            files[name] += b" "
+            self.assertIsNone(journal.maintenance(None))
+        other = dict(item, tag="test-other")
+        state.update(previous=other, prepared=other)
+        self.assertIsNone(journal.installable_prepared())
+        state.update(previous=None)
+        self.assertEqual(journal.installable_prepared(), other)
+        state.update(pending=other)
+        self.assertEqual(journal.installable_prepared(), other)
+        state.update(pending=item)
+        self.assertIsNone(journal.installable_prepared())
+
+    def test_incomplete_current_material_does_not_disable_status(self):
+        self.prepare()
+        journal = self.journal()
+        record = journal.material_record()
+        (journal.materials / "bundle").unlink()
+        with self.assertRaisesRegex(API["Failure"], "materials"):
+            journal.material_record()
+        journal.data["previous"] = record["release"]
+        self.assertIsNone(journal.material_record())
+        self.assertEqual(journal.material_record(allow_incomplete=True), record)
+        journal.report()
+        self.assertNotIn("continue", self.events[-1])
+        (journal.materials / "record.json").write_bytes(b"invalid")
+        journal.report()
+        self.assertNotIn("continue", self.events[-1])
+        with self.assertRaises(API["Failure"]):
+            journal.material_record(allow_incomplete=True)
+
     def test_system_wait_keeps_raw_materials_and_selection_without_ready(self):
         result = self.prepare()
         self.assertEqual(result["selected"], self.f.old.name)

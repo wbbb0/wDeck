@@ -632,7 +632,10 @@ def desktop_kit(record, key):
     target = record["release"]
     kit = data / "applications" / ("wdeck-migrate-" + target["tag"])
     try:
-        INSTALL["private"](kit)
+        info = kit.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700 or kit.resolve(strict=True) != kit):
+            return False
         identity = decode(read_regular(kit / "identity.json", 1024, private=True))
         if (identity != dict(version=1, serial=target["serial"], manifest=record["manifest"],
                              key=digest(bytes.fromhex(key)))
@@ -724,7 +727,25 @@ class Journal:
     def materials(self):
         return self.base / "update-materials"
 
-    def material_record(self):
+    def installable_prepared(self):
+        state = self.data
+        item = state["prepared"]
+        if (state["active"] != state["current"] or state["pending"] not in (None, item)
+                or item in (state["current"], state["previous"])):
+            return None
+        return item
+
+    def advisory_record(self):
+        try:
+            return self.material_record()
+        except (Failure, OSError, ValueError):
+            if self.installable_prepared() is not None:
+                raise
+            # A damaged optional copy must not conceal the running version.
+            # Mutations continue to require the full material inventory.
+            return None
+
+    def material_record(self, *, allow_incomplete=False):
         if not os.path.lexists(self.materials):
             return None
         INSTALL["private"](self.materials)
@@ -745,7 +766,13 @@ class Journal:
                 and type(record["manifest"]) is str and HEX.fullmatch(record["manifest"]), "materials")
         validate_release(record["release"])
         if "cleanup" not in record:
-            require(len(names) == 4, "materials")
+            if len(names) != 4:
+                # Obsolete originals are optional. Never discard the identity
+                # needed to exchange the set after a new verified download.
+                require(record["release"] in (self.data["current"], self.data["active"],
+                                              self.data["previous"]), "materials")
+                if not allow_incomplete:
+                    return None
         else:
             cleanup = record["cleanup"]
             require(type(cleanup) is dict and "" in cleanup and len(cleanup) <= INSTALL["MAX_FILES"] + len(INSTALL["TREE_DIRS"]) + 1
@@ -754,14 +781,29 @@ class Journal:
                             for meta in cleanup.values()), "materials")
         return record
 
+    def matches_originals(self, doc, scratch):
+        # Compare against the freshly authenticated manifest and signature.
+        try:
+            for name, limit in (("release.json", MAX_MANIFEST), ("release.sig", 64)):
+                if read_regular(self.materials / name, limit, private=True) != read_regular(scratch / name, limit):
+                    return False
+            fd = os.open(self.materials / "bundle", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                return (stat.S_ISREG(info.st_mode) and info.st_size == doc["size"]
+                        and hashlib.file_digest(stream, "sha256").hexdigest() == doc["sha256"])
+        except (OSError, Failure):
+            return False
+
     def retain(self, doc, scratch, source, github):
         record = {"version": 1, "size": doc["size"], "trust": digest(encode(self.trust)),
                   "manifest": digest(read_regular(scratch / "release.json", MAX_MANIFEST)), "release": release(doc)}
-        before = self.material_record()
+        before = self.material_record(allow_incomplete=True)
         if before is not None:
-            if before == record:
+            if before == record and self.matches_originals(doc, scratch):
                 return
-            require(before["release"] in (self.data["current"], self.data["active"], self.data["previous"]), "materials-conflict")
+            require(before == record or before["release"] in (
+                self.data["current"], self.data["active"], self.data["previous"]), "materials-conflict")
         if not (scratch / "bundle").exists():
             if github:
                 github.download(doc["tag"] + ".tar.xz", scratch / "bundle", doc["size"], progress=True)
@@ -782,7 +824,7 @@ class Journal:
         rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
         # Replace a previous handoff only after verifying the new materials.
         # The old set is now under the registered scratch tree for recovery.
-        require(self.material_record() == before, "materials-conflict")
+        require(self.material_record(allow_incomplete=True) == before, "materials-conflict")
         flag = 2 if before else 1  # RENAME_EXCHANGE or RENAME_NOREPLACE
         require(rename(-100, os.fsencode(stage), -100, os.fsencode(self.materials), flag) == 0,
                 "materials-conflict")
@@ -1171,14 +1213,14 @@ class Journal:
             return True
 
     def maintenance(self, record):
-        # Only advertise the retained set matching the running or prepared
-        # release. A previous release is rollback material, not an upgrade.
-        if record is None or "cleanup" in record:
+        # Older installers did not retain the signed bundle. The current
+        # verified layout can still identify optional groups for the UI.
+        current = self.data["current"]
+        if (current["tag"] != self.running or current != self.data["active"]
+                or self.data["pending"] not in (None, self.installable_prepared()) or record and "cleanup" in record):
             return None
-        item = record["release"]
-        if (item not in (self.data["current"], self.data["prepared"])
-                or item == self.data["previous"] or self.data["current"]["tag"] != self.running):
-            return None
+        prepared = self.installable_prepared()
+        item = prepared if record and record["release"] == prepared else current
         directory = self.releases / item["tag"]
         try:
             checksums = read_regular(directory / "SHA256SUMS", 16384)
@@ -1192,7 +1234,8 @@ class Journal:
             inventory = system_inventory()
             advice = service_advice(groups, inventory, inventory is None and system_registration_present())
             if advice:
-                advice["desktop_kit"] = desktop_kit(record, self.trust["key"])
+                advice["desktop_kit"] = bool(record and record["release"] == item
+                                             and desktop_kit(record, self.trust["key"]))
             return advice
         except (OSError, Failure, KeyError, TypeError, ValueError):
             return None
@@ -1209,8 +1252,8 @@ class Journal:
             result["relogin_required"] = self.relogin_required()
         if previous and previous["tag"] != current["tag"]:
             result.update(previous=previous["tag"], rollback=self.token("rollback", previous))
-        record = self.material_record()
-        if (record is not None and (record["release"] == self.data["prepared"] or "cleanup" in record)
+        record = self.advisory_record()
+        if (record is not None and (record["release"] == self.installable_prepared() or "cleanup" in record)
                 and self.data["active"] == current and current["tag"] == self.running
                 and self.selection_link()[0] == current["tag"]
                 and record["release"] not in (current, self.data["active"], self.data["previous"])):

@@ -689,11 +689,19 @@ pub enum Style {
     /// A continuous text document with an optional list of actions.
     Reader,
 }
+/// A destination relative to the visible source. It grants no authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Navigation {
+    Child,
+    Jump,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Control {
-    #[default]
     Link,
+    Jump,
     Menu,
+    #[default]
     Action,
     Read,
     Path,
@@ -722,10 +730,25 @@ pub enum Control {
         done: u64,
         total: u64,
         quick: Box<str>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quick_navigation: Option<Navigation>,
     },
     Image(String),
     Color(u8),
     Curve(Box<crate::Curve>),
+}
+impl Control {
+    pub fn navigation(&self) -> Option<Navigation> {
+        match self {
+            Self::Link | Self::Download { .. } => Some(Navigation::Child),
+            Self::Jump => Some(Navigation::Jump),
+            _ => None,
+        }
+    }
+
+    pub fn is_button(&self) -> bool {
+        matches!(self, Self::Action | Self::Link | Self::Jump | Self::Menu)
+    }
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Emphasis {
@@ -944,15 +967,38 @@ impl Field {
             .value(if selected { "✓" } else { "" })
             .action()
     }
+    pub fn child(mut self) -> Self {
+        self.control = Control::Link;
+        self
+    }
+    pub fn jump(mut self) -> Self {
+        self.control = Control::Jump;
+        self
+    }
+    pub fn menu(mut self) -> Self {
+        self.control = Control::Menu;
+        self
+    }
     pub fn action(mut self) -> Self {
         self.control = Control::Action;
         self
     }
-    pub fn download(mut self, done: u64, total: u64, quick: impl Into<String>) -> Self {
+    pub fn download(self, done: u64, total: u64, quick: impl Into<String>) -> Self {
+        self.download_with_navigation(done, total, quick, None)
+    }
+    pub fn download_with_navigation(
+        mut self,
+        done: u64,
+        total: u64,
+        quick: impl Into<String>,
+        navigation: Option<Navigation>,
+    ) -> Self {
+        let quick = quick.into().into_boxed_str();
         self.control = Control::Download {
             done,
             total,
-            quick: quick.into().into_boxed_str(),
+            quick_navigation: navigation.filter(|_| !quick.is_empty()),
+            quick,
         };
         self
     }
@@ -963,7 +1009,7 @@ impl Field {
             nav,
             Nav::B | Nav::X | Nav::Y | Nav::Lb | Nav::Rb | Nav::Lt | Nav::Select | Nav::New
         ));
-        debug_assert!(matches!(self.control, Control::Action));
+        debug_assert!(self.control.is_button());
         self.footer = Some(FooterAction {
             nav,
             emphasis,
@@ -1831,16 +1877,11 @@ impl Page {
         let host = Role::App(ManagementKind::Downloads);
         let mut page = Self::new(host.task(), host.caption()).note(speed);
         page.tab_bar(&labels, index);
-        for (key, label, nav) in [
-            ("downloads.add", "添加链接", Nav::New),
-            ("downloads.more", "更多", Nav::Select),
+        for (field, nav) in [
+            (Field::new("downloads.add", "添加链接").child(), Nav::New),
+            (Field::new("downloads.more", "更多").menu(), Nav::Select),
         ] {
-            page.push(
-                Field::new(key, label)
-                    .action()
-                    .footer(nav, Emphasis::Normal)
-                    .show_hint(false),
-            );
+            page.push(field.footer(nav, Emphasis::Normal).show_hint(false));
         }
         page
     }
@@ -2068,6 +2109,24 @@ impl Pick {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_is_explicit_and_independent_of_status_and_permissions() {
+        let field = Field::new("item", "Item");
+        assert_eq!(field.control, Control::Action);
+        assert_eq!(field.clone().menu().control.navigation(), None);
+        for (item, target) in [
+            (field.clone().child(), Navigation::Child),
+            (field.jump(), Navigation::Jump),
+        ] {
+            assert!(item.checked("") && !item.checked("1"));
+            let busy = item.value("42%").off(true);
+            let line: Field = serde_json::from_value(serde_json::to_value(busy).unwrap()).unwrap();
+            assert_eq!(line.control.navigation(), Some(target));
+            assert!(!line.checked(""));
+            assert_eq!(line.confirm(Emphasis::Normal).control.navigation(), None);
+        }
+    }
 
     #[test]
     fn dismiss_needs_a_current_notification_header() {

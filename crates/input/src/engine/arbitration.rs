@@ -267,11 +267,13 @@ impl Engine {
                 return Ok(false);
             }
             if work.plan.is_none() {
-                let Action::Text(text) = work.action() else {
-                    unreachable!()
-                };
-                match backend.remote_plan(text) {
-                    Ok(Some(plan)) if !plan.is_empty() => work.plan = Some(plan),
+                let alphabet = work.alphabet();
+                if alphabet.is_empty() {
+                    c.finish(work, Outcome::Rejected);
+                    return Ok(true);
+                }
+                match backend.remote_plan(&alphabet) {
+                    Ok(Some(plan)) if plan.len() == alphabet.len() => work.plan = Some(plan),
                     Ok(_) => {
                         c.finish(work, Outcome::Rejected);
                         return Ok(true);
@@ -326,7 +328,7 @@ impl Engine {
             };
         }
         let step = match *work.action() {
-            Action::Text(_) => work.plan.as_ref().unwrap()[work.sent],
+            Action::Text(ref text) => work.character(text),
             Action::Move(x, y) => Step::Move(x, y),
             Action::Scroll(x, y) => {
                 if x != 0 {

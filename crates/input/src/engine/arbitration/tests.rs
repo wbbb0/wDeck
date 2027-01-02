@@ -445,3 +445,101 @@ fn simulated_worker_releases_drag_on_cancel_and_shutdown() {
     assert_eq!(control.status().epoch, 0);
     assert!(control.local_held());
 }
+
+#[test]
+fn external_plan_preserves_repeated_characters_and_group_order() {
+    let mut s = Sim::new(Host::External);
+    let text = s.submit(1, Action::Text("zAaAz".into()));
+    for _ in 0..5 {
+        s.tick(0, vec![]);
+    }
+    assert_eq!(text.try_recv().unwrap(), Outcome::Sent);
+    let sent: Vec<_> = s
+        .delivered
+        .iter()
+        .map(|step| match step {
+            Step::Character { symbol, .. } => *symbol,
+            _ => panic!(),
+        })
+        .collect();
+    assert_eq!(sent, b"zAaAz");
+    let long = s.submit(2, Action::Text("z".repeat(remote::MAX_TEXT_BYTES)));
+    s.tick(0, vec![]);
+    assert_eq!(
+        s.engine
+            .remote
+            .work
+            .as_ref()
+            .unwrap()
+            .plan
+            .as_ref()
+            .unwrap()
+            .len(),
+        1
+    );
+    s.control.sender(4).cancel();
+    s.tick(0, vec![]);
+    assert_eq!(long.try_recv().unwrap(), Outcome::Partial);
+}
+#[test]
+fn releasing_one_of_several_panel_contacts_cannot_end_local_priority() {
+    let mut s = Sim::new(Host::External);
+    let mut routes = InputRoutes::new(1);
+    routes
+        .set(
+            InputOwner {
+                layer: InputLayer::Foreground,
+                instance: 7,
+            },
+            &[InputRule::receive(InputMask::ALL)],
+        )
+        .unwrap();
+    s.engine.configure(
+        InputCommand::SetRoutes {
+            generation: 3,
+            routes: Box::new(routes),
+        },
+        s.now,
+    );
+    s.engine
+        .configure(InputCommand::SetBottomState(BottomState::On), s.now);
+    let main = |press, phase| InputCommand::Contact {
+        generation: 3,
+        revision: 1,
+        contact: Contact {
+            press,
+            device: 3,
+            kind: ContactKind::Touch(press),
+            bottom_group: None,
+            point: (0, 0),
+        },
+        phase,
+    };
+    let bottom = |count| InputCommand::BottomContacts {
+        generation: 3,
+        sequence: 1,
+        count,
+        editor: None,
+    };
+    let cmd = |s: &mut Sim, cmd| {
+        s.engine.remote_command(&s.control, &cmd, s.now);
+        s.engine.configure(cmd, s.now);
+        s.tick(0, vec![]);
+    };
+    cmd(&mut s, main(1, InputPhase::Press));
+    cmd(&mut s, main(2, InputPhase::Press));
+    cmd(&mut s, bottom(2));
+    cmd(&mut s, main(1, InputPhase::Release));
+    cmd(&mut s, bottom(1));
+    s.tick(4000, vec![]);
+    assert!(s.control.local_held());
+    cmd(&mut s, bottom(0));
+    s.tick(4000, vec![]);
+    assert!(s.control.local_held());
+    cmd(&mut s, main(2, InputPhase::Cancel));
+    assert!(!s.control.local_held());
+    s.tick(2999, vec![]);
+    assert_eq!(s.epoch(), 0);
+    s.tick(1, vec![]);
+    assert_ne!(s.epoch(), 0);
+}

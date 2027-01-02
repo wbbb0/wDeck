@@ -20,7 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod direct;
 pub(super) struct Monitor {
+    pub direct: Option<direct::Direct>,
     stop: Arc<AtomicBool>,
     pub events: Receiver<PhysicalEvent>,
 }
@@ -30,12 +32,15 @@ impl Drop for Monitor {
     }
 }
 impl Monitor {
-    pub fn start(wake: Option<Arc<crate::wake::Wake>>) -> Self {
+    pub fn start(wake: Option<Arc<crate::wake::Wake>>, remote: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let (output, events) = mpsc::sync_channel(8);
+        let (registry, direct) = direct::channel();
+
         thread::spawn(move || {
             let mut devices = BTreeMap::<PathBuf, RawDevice>::new();
+            let mut nodes = BTreeMap::new();
             let request = ObserverRequest::open();
             let mut request_at = Instant::now() - Duration::from_secs(5);
             let mut request_ok = false;
@@ -62,15 +67,34 @@ impl Monitor {
                             }
                         })
                         .unwrap_or_default();
-                    let (uncovered, matched) = scan(&mut devices, &proxy);
-                    proxied = matched != 0;
-                    reliable = uncovered.is_empty();
-                    let coverage = (uncovered, devices.len(), matched);
-                    if last_coverage.as_ref() != Some(&coverage) {
-                        eprintln!("wDeck idle input coverage={} direct_nodes={} proxy_sources={} uncovered={:?}",
+                    if remote {
+                        let (uncovered, matched) = scan(&mut nodes, &proxy, direct::Node::new);
+                        let coverage = ActivityCoverage {
+                            observed_at: scanned,
+                            reliable: uncovered.is_empty() && (!nodes.is_empty() || matched != 0),
+                            direct: !nodes.is_empty(),
+                            proxy: matched != 0,
+                        };
+                        if registry.try_send((coverage, nodes.clone())).is_ok() {
+                            if let Some(wake) = &wake {
+                                wake.notify();
+                            }
+                        }
+                    } else {
+                        let (uncovered, matched) = scan(&mut devices, &proxy, |raw| raw);
+                        proxied = matched != 0;
+                        reliable = uncovered.is_empty();
+                        let coverage = (uncovered, devices.len(), matched);
+                        if last_coverage.as_ref() != Some(&coverage) {
+                            eprintln!("wDeck idle input coverage={} direct_nodes={} proxy_sources={} uncovered={:?}",
                             if reliable { "ready" } else { "unavailable" }, coverage.1, coverage.2, coverage.0);
-                        last_coverage = Some(coverage);
+                            last_coverage = Some(coverage);
+                        }
                     }
+                }
+                if remote {
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
                 }
                 let mut active = false;
                 let mut direct = false;
@@ -151,7 +175,11 @@ impl Monitor {
                 thread::sleep(Duration::from_millis(100));
             }
         });
-        Self { stop, events }
+        Self {
+            stop,
+            events,
+            direct: remote.then_some(direct),
+        }
     }
 }
 fn activity_key(key: KeyCode) -> bool {
@@ -175,9 +203,10 @@ fn axis_active(code: u16, value: i32, min: i32, max: i32) -> bool {
         (2 * value - span).abs() * 100 > span * 35
     }
 }
-fn scan(
-    devices: &mut BTreeMap<PathBuf, RawDevice>,
+fn scan<T: AsRawFd>(
+    devices: &mut BTreeMap<PathBuf, T>,
     proxy: &[ProxySource],
+    attach: impl Fn(RawDevice) -> T,
 ) -> (BTreeSet<PathBuf>, usize) {
     let mut uncovered = BTreeSet::new();
     let mut matched = 0;
@@ -213,7 +242,13 @@ fn scan(
             continue;
         };
         // Avoid opening accelerometers and I2C sensors on the input path.
-        if !has_keys && !has_relative {
+        if !has_keys
+            && !has_relative
+            && !fs::read_to_string(caps.join("abs"))
+                .ok()
+                .and_then(|text| u64::from_str_radix(text.split_whitespace().last()?, 16).ok())
+                .is_some_and(|v| v & (1 << 57) != 0)
+        {
             continue;
         }
         let node = Path::new("/dev/input").join(entry.file_name());
@@ -246,7 +281,7 @@ fn scan(
             uncovered.insert(node);
             continue;
         }
-        devices.insert(node, raw);
+        devices.insert(node, attach(raw));
     }
     devices.retain(|node, _| present.contains(node));
     (uncovered, matched)

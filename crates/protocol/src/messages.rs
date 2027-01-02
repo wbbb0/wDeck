@@ -312,6 +312,10 @@ pub enum Command {
         revision: u64,
         target: Option<u64>,
     },
+    RemoteEditor {
+        offer: EditorTicket,
+        reply: EditorReply,
+    },
     ManagementEditor {
         task: String,
         revision: u64,
@@ -465,8 +469,32 @@ pub struct TaskMemory {
     pub estimated: bool,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EditorTicket {
+    pub epoch: u64,
+    pub sequence: u64,
+    pub generation: u64,
+    pub editor: u64,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub enum EditorReply {
+    Ready,
+    Rejected,
+    Applied,
+    Unknown,
+}
+
+// This payload may include a password. Never include it in diagnostics.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct EditorText(pub String);
+
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
+    RemoteEditor {
+        offer: EditorTicket,
+        text: Option<EditorText>,
+    },
     Share(crate::ShareView),
     ShareChoices {
         id: u64,

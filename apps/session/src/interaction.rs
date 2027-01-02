@@ -383,6 +383,9 @@ impl Core {
             }
         }
         match msg.command {
+            Command::RemoteEditor { offer, reply } if r.is_management() => {
+                self.remote_editor_reply(r, offer, reply);
+            }
             Command::ManagementEditor {
                 task,
                 revision,

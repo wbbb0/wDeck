@@ -13,6 +13,7 @@ mod hud;
 mod images;
 mod import_context;
 mod input;
+mod insertion;
 pub mod keyboard;
 mod launch;
 mod layout;
@@ -333,6 +334,7 @@ pub struct Context {
     edit: Option<Edit>,
     editor_limit: usize,
     editor_token: u64,
+    insertion: insertion::Request,
     private_surface: Option<u64>,
     pending_secret: Option<PendingSecret>,
     pointer_action: bool,
@@ -879,6 +881,7 @@ impl Context {
         }
     }
     fn end_edit(&mut self) {
+        self.insertion = Default::default();
         if self.pending_secret.take().is_some() {
             self.send(Command::PrivateSurface(Privacy::End(self.editor_token)));
             return;
@@ -1384,6 +1387,10 @@ impl Runtime {
             if self.c.role == Role::Shell && !self.c.active && self.c.w.get_scene_visible() {
                 self.c.hud.directions(&self.c.w, hint);
             }
+            return;
+        }
+        if let Action::Receive(Event::RemoteEditor { offer, text }) = event {
+            self.c.remote_editor(offer, text);
             return;
         }
         if let Action::Receive(event) = &event {

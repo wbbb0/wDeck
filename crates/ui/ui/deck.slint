@@ -406,6 +406,11 @@ export component Deck inherits Window {
     in property <bool> keyboard-backdrop;
     in property <bool> keyboard-top;
     in property <bool> editing;
+    in property <int> insertion;
+    out property <int> edit-version;
+    changed value => { if root.editing { root.edit-version += 1; } }
+    callback deliver(int,int,int,bool) -> int;
+    callback delivered(int,bool);
     in-out property <string> value;
     in property <string> editor-title;
     in property <WordBar> word-bar;
@@ -1044,6 +1049,9 @@ export component Deck inherits Window {
         }
     }
     if editing && !sidebar-view : Editor {
+        insertion: root.insertion;
+        deliver(id,a,b,ready)=>{return root.deliver(id,a,b,ready);}
+        delivered(id,ok)=>{root.delivered(id,ok);}
         x:0px; y:0px; width:parent.width; height:parent.height;
         title:root.editor-title; secret:root.secret; reveal:root.reveal-password; value<=>root.value; interactive:root.active;
         words:root.word-bar;

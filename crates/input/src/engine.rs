@@ -1,3 +1,4 @@
+mod arbitration;
 mod directions;
 mod gestures;
 mod mapped;
@@ -31,6 +32,7 @@ enum Source {
     Stick(u64, usize),
     StickDirection(u64, usize, usize),
     Bottom(OutputButton),
+    Remote,
     Keyboard,
 }
 
@@ -269,6 +271,7 @@ pub(crate) struct Engine {
     recording_center: bool,
     latest_observation: u64,
     waiting_neutral: bool,
+    remote: arbitration::Arbitration,
     bottom: BottomGate,
     idle_tracking: bool,
     main_awake: bool,
@@ -313,6 +316,7 @@ impl Default for Engine {
             recording_center: false,
             latest_observation: 0,
             waiting_neutral: false,
+            remote: Default::default(),
             bottom: BottomGate::default(),
             idle_tracking: false,
             main_awake: true,
@@ -2114,6 +2118,7 @@ impl Engine {
             self.keyboard_pending_until.map(|(until, _)| until),
             self.home.as_ref().map(|press| press.due),
             self.repeat.map(|(_, due)| due),
+            self.remote.deadline(),
             self.bottom.deadline(),
             self.keyboard_intercepting()
                 .then_some(now + Duration::from_millis(50)),

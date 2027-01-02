@@ -220,6 +220,21 @@ export component Editor inherits Rectangle {
     callback word-key(string, bool, bool, bool) -> bool;
     in-out property <string> value <=> input.text;
     callback action(string);
+    in property <int> insertion;
+    callback deliver(int,int,int,bool) -> int;
+    callback delivered(int,bool);
+    private property <int> caret;
+    changed insertion => {
+        if root.insertion != 0 {
+            root.caret = root.deliver(root.insertion, input.anchor-position-byte-offset,
+                input.cursor-position-byte-offset, input.has-focus && input.preedit-text == "" && !root.composing);
+            if root.caret >= 0 {
+                input.set-selection-offsets(root.caret, root.caret);
+                root.delivered(root.insertion, input.anchor-position-byte-offset == root.caret
+                    && input.cursor-position-byte-offset == root.caret);
+            }
+        }
+    }
     public function take-focus(){input.focus();input.select-all();}
     changed expanded=>{if root.interactive {input.focus();}}
     changed interactive=>{if root.interactive {input.focus();}}

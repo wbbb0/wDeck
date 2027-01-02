@@ -345,6 +345,22 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
             }
         });
     });
+    w.on_deliver(|id, anchor, cursor, ready| {
+        RT.with(|slot| {
+            let mut rt = slot.try_borrow_mut().ok()?;
+            Some(rt.as_mut()?.c.deliver(id, anchor, cursor, ready))
+        })
+        .unwrap_or(-1)
+    });
+    w.on_delivered(|id, ok| {
+        RT.with(|slot| {
+            if let Ok(mut rt) = slot.try_borrow_mut() {
+                if let Some(rt) = rt.as_mut() {
+                    rt.c.delivered(id, ok);
+                }
+            }
+        });
+    });
     w.on_word_key(|text, modified, shift, repeat| {
         RT.with(|slot| {
             slot.try_borrow_mut().is_ok_and(|mut runtime| {
@@ -607,6 +623,7 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
         edit: None,
         editor_limit: 0,
         editor_token: 0,
+        insertion: Default::default(),
         private_surface: None,
         pending_secret: None,
         pointer_action: false,

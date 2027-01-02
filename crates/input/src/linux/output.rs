@@ -17,6 +17,7 @@ use x11rb::{
 };
 
 mod deadline;
+mod delivery;
 #[cfg(test)]
 mod fault_tests;
 mod recovery;
@@ -676,6 +677,10 @@ impl X11 {
     }
 
     fn pointer_allowed(&self, target: u32, gamescope: bool) -> Result<bool, OutputLoss> {
+        self.hit_test(target, gamescope, true)
+    }
+
+    fn hit_test(&self, target: u32, gamescope: bool, menus: bool) -> Result<bool, OutputLoss> {
         // X11 mouse buttons go to the pointer's window, not necessarily keyboard focus.
         let geometry = self
             .connection
@@ -716,6 +721,9 @@ impl X11 {
                 .map_err(xerror)?
                 .parent;
             if parent == self.root {
+                if !menus && root_pointer.child != 0 {
+                    return Ok(root_pointer.child == top);
+                }
                 return self.pointer_hits(target, top, gamescope, &root_pointer);
             }
             if parent <= 1 {

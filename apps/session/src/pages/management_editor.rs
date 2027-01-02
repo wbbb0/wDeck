@@ -167,6 +167,72 @@ impl Core {
         })
     }
 
+    fn remote_editor(&self) -> Option<&Grant> {
+        self.pages
+            .management_editor
+            .as_ref()
+            .filter(|grant| self.editor_owner_live(grant) && self.editor_field_live(grant))
+    }
+
+    pub(crate) fn remote_editor_token(&self) -> Option<u64> {
+        self.remote_editor().map(|g| g.token)
+    }
+
+    pub(crate) fn poll_remote_editor(&self, control: &wdeck_input::remote::Control) {
+        let Some(offer) = control.take_editor_offer() else {
+            return;
+        };
+        let Some(g) = self
+            .remote_editor()
+            .filter(|g| g.token == offer.editor && g.generation == offer.generation)
+        else {
+            control.finish_editor(offer, wdeck_input::remote::Outcome::Rejected);
+            return;
+        };
+        let offer = EditorTicket {
+            epoch: offer.epoch,
+            sequence: offer.sequence,
+            generation: g.generation,
+            editor: g.token,
+        };
+        self.ui
+            .emit(g.role, Event::RemoteEditor { offer, text: None });
+    }
+
+    pub(crate) fn remote_editor_reply(&self, role: Role, ticket: EditorTicket, reply: EditorReply) {
+        use wdeck_input::remote::{EditorOffer, Outcome};
+        if ticket.generation != self.focus.epoch
+            || !self.management_editor_live(role, ticket.editor)
+        {
+            return;
+        }
+        let control = self.services.input.remote();
+        let offer = EditorOffer {
+            epoch: ticket.epoch,
+            sequence: ticket.sequence,
+            generation: ticket.generation,
+            editor: ticket.editor,
+        };
+        let outcome = match reply {
+            EditorReply::Ready => {
+                if let Some(text) = control.editor_text(offer) {
+                    self.ui.emit(
+                        role,
+                        Event::RemoteEditor {
+                            offer: ticket,
+                            text: Some(EditorText(text)),
+                        },
+                    );
+                }
+                return;
+            }
+            EditorReply::Rejected => Outcome::Rejected,
+            EditorReply::Applied => Outcome::Sent,
+            EditorReply::Unknown => Outcome::Unknown,
+        };
+        control.finish_editor(offer, outcome);
+    }
+
     pub(crate) fn retire_management_editor(&mut self) {
         self.pages.management_editor = None;
     }

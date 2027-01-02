@@ -102,6 +102,12 @@ impl Views {
             .is_some_and(|view| view.hidden || (in_library && !view.open))
     }
 
+    pub(super) fn entered_from_switcher(&mut self, key: &str) {
+        if let Some(view) = self.tasks.get_mut(key) {
+            view.origin = None;
+        }
+    }
+
     pub(super) fn origin(&self, key: &str) -> Option<&str> {
         self.tasks.get(key)?.origin.as_deref()
     }
@@ -188,8 +194,8 @@ impl Core {
                     && self.switchable_task(&base.task)
             })
             .map(|base| base.task.clone());
-        if let (Some(view), Some(origin)) = (self.imports.tasks.get_mut(task), origin) {
-            view.origin = Some(origin);
+        if let Some(view) = self.imports.tasks.get_mut(task) {
+            view.origin = origin;
         }
         if details {
             self.workflow.open_details(task);

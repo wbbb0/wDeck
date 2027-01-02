@@ -40,6 +40,7 @@ pub struct Browser {
     net: network::Network,
     ordinary: bool,
     return_at_start: bool,
+    visit: Option<(u64, PathBuf)>,
     layout: u64,
     pub path: PathBuf,
     pub entries: Vec<Item>,
@@ -567,7 +568,12 @@ impl Browser {
             } else {
                 item.size.map(crate::uri::bytes).unwrap_or_default()
             };
-            page.push(entry_field(i.to_string(), &item.name, item.directory, info));
+            let field = entry_field(i.to_string(), &item.name, item.directory, info);
+            page.push(if !item.directory && self.picker.is_none() {
+                field.menu()
+            } else {
+                field
+            });
         }
         if self.ready {
             page_links(&mut page, self.start, self.entries.len(), self.total);
@@ -589,12 +595,27 @@ impl Browser {
             page.push(
                 Field::new(SHARE_FILES, "远程文件管理")
                     .glyph("wifi")
-                    .action(),
+                    .child(),
             );
         }
         page
     }
+    /// Ordinary tabs keep their own history. A jump temporarily stops Back
+    /// at its destination, even when the tab already had a parent.
+    pub fn set_visit(&mut self, request: Option<u64>) {
+        self.visit = request.map(|id| (id, self.path.clone()));
+    }
+
+    pub fn visit_at_start(&self) -> Option<u64> {
+        self.visit.as_ref().and_then(|(id, path)| {
+            (*path == self.path && self.filter.is_empty() && !self.net.active).then_some(*id)
+        })
+    }
+
     pub fn up(&mut self, c: &mut Context) -> bool {
+        if self.visit_at_start().is_some() {
+            return false;
+        }
         if !self.filter.is_empty() {
             self.search(c, String::new());
             return true;
@@ -781,14 +802,10 @@ impl Browser {
             p.push(
                 Field::new("send", "作为游戏导入")
                     .off(self.selected().is_none())
-                    .action(),
+                    .jump(),
             );
             if let Some((key, _)) = self.patch_source() {
-                p.push(
-                    Field::new(key, "作为游戏补丁安装")
-                        .glyph("gamepad")
-                        .action(),
-                );
+                p.push(Field::new(key, "作为游戏补丁安装").glyph("gamepad").jump());
             }
         }
         p.fields.extend(extra);
@@ -796,7 +813,7 @@ impl Browser {
             p.push(
                 Field::new("inspect-file", "文件属性")
                     .off(self.selected().is_none_or(|item| item.directory))
-                    .action(),
+                    .child(),
             );
         }
         if !files
@@ -824,7 +841,7 @@ impl Browser {
         if self.ready && self.start + self.entries.len() < self.total {
             p.push(Field::new("next-page", "下一页").action());
         }
-        p.push(Field::new("roots", "所有位置").glyph("folder").action());
+        p.push(Field::new("roots", "所有位置").glyph("folder").jump());
         p.push(Field::new("search", "搜索当前目录").action());
         p.push(Field::new("refresh", "重新读取").action());
         p.push(
@@ -906,6 +923,7 @@ impl Browser {
         };
         c.w.set_data(content);
         let up = if self.path.as_os_str().is_empty()
+            || self.visit_at_start().is_some()
             || (self.return_at_start && self.stack.is_empty() && self.filter.is_empty())
         {
             "返回"
@@ -931,10 +949,14 @@ impl Browser {
     }
 }
 pub(crate) fn entry_field(key: String, name: &str, directory: bool, detail: String) -> Field {
-    Field::new(key, name)
+    let field = Field::new(key, name)
         .glyph(if directory { "folder" } else { "file" })
-        .value(detail)
-        .action()
+        .value(detail);
+    if directory {
+        field.child()
+    } else {
+        field
+    }
 }
 
 pub(crate) fn page_links(page: &mut Page, start: usize, count: usize, total: usize) {
@@ -1048,6 +1070,24 @@ impl SourceScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_visit_stops_only_on_the_original_unfiltered_directory() {
+        let mut tab = Browser::ordinary("/games".into());
+        tab.stack.push(PathBuf::new());
+        tab.set_visit(Some(7));
+        assert_eq!(tab.visit_at_start(), Some(7));
+        tab.filter = "filter".into();
+        assert_eq!(tab.visit_at_start(), None);
+        tab.filter.clear();
+        tab.path.push("nested");
+        assert_eq!(tab.visit_at_start(), None);
+        tab.path.pop();
+        assert_eq!(tab.visit_at_start(), Some(7));
+        tab.set_visit(None);
+        assert_eq!(tab.visit_at_start(), None);
+        assert_eq!(tab.stack, [PathBuf::new()]);
+    }
 
     #[test]
     fn only_an_ordinary_locations_page_offers_sharing() {

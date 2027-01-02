@@ -863,6 +863,7 @@ impl Core {
                     if let Some(game) = self.registered_import(key) {
                         start.key = format!("existing-{}", game.install.id);
                         start.label = "查看已入库游戏".into();
+                        start.control = Control::Jump;
                         start.disabled = false;
                         start.unavailable.clear();
                         page.primary.clone_from(&start.key);

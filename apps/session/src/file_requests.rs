@@ -97,7 +97,15 @@ pub(super) struct Requests {
     entries: Vec<Entry>,
     current: Option<(u64, u64)>,
     ordinary: Option<Ordinary>,
+    visit: Option<Visit>,
     browser_check: Option<(u64, Check)>,
+}
+
+struct Visit {
+    request: u64,
+    owner: Owner,
+    view: Option<View>,
+    provider: Option<u64>,
 }
 
 enum Ordinary {
@@ -454,12 +462,90 @@ impl Core {
     }
 
     fn open_ordinary_files(&mut self, action: Ordinary) -> Result<()> {
+        self.end_file_visit();
+        let source = self
+            .focus
+            .base()
+            .filter(|_| self.focus.confirmed && !matches!(action, Ordinary::Open(None)))
+            .and_then(|base| base.role)
+            .filter(|role| *role != Role::Files && !role.is_layer());
+        if let Some(role) = source {
+            let request = self
+                .file_requests
+                .next
+                .checked_add(1)
+                .context("file visit exhausted")?;
+            self.file_requests.next = request;
+            self.file_requests.visit = Some(Visit {
+                request,
+                owner: self.source(role),
+                view: self.pages.view(role),
+                provider: None,
+            });
+        }
         self.file_requests.ordinary = Some(action);
         if let Err(error) = self.open_task("files") {
             self.file_requests.ordinary = None;
+            self.end_file_visit();
             return Err(error);
         }
         Ok(())
+    }
+
+    pub(super) fn end_file_visit(&mut self) {
+        if let Some(visit) = self.file_requests.visit.take() {
+            if visit.provider.is_some() && visit.provider == self.ui.epoch(Role::Files) {
+                self.ui.emit(Role::Files, Event::EndFileVisit);
+            }
+        }
+    }
+
+    pub(super) fn file_base_changed(&mut self, role: Option<Role>) {
+        if role != Some(Role::Files)
+            && self
+                .file_requests
+                .visit
+                .as_ref()
+                .is_some_and(|v| v.provider.is_some())
+        {
+            self.end_file_visit();
+        }
+    }
+
+    pub(super) fn return_file_visit(
+        &mut self,
+        epoch: u64,
+        generation: u64,
+        request: u64,
+    ) -> Result<()> {
+        if !self.accepts_page_reply(Role::Files, generation)
+            || self.patch_picker_ticket(Role::Files).is_some()
+        {
+            return Ok(());
+        }
+        let Some(visit) = self
+            .file_requests
+            .visit
+            .as_ref()
+            .filter(|v| v.request == request && v.provider == Some(epoch))
+        else {
+            return Ok(());
+        };
+        let owner = &visit.owner;
+        let role = owner.role;
+        let valid = self.ui.epoch(role) == owner.epoch
+            && self.switchable_task(&owner.task)
+            && !self.import_hidden(&owner.task)
+            && match (role, &visit.view) {
+                (SETTINGS, Some(v)) => self.pages.settings_current(role, v),
+                (_, Some(v)) if role.is_management() => self.pages.tool_top(role, &owner.task, v),
+                _ => self.pages.view_ref(role) == visit.view.as_ref(),
+            };
+        if !valid {
+            return self.back_from_app(Role::Files);
+        }
+        let task = owner.task.clone();
+        self.resume_management_source(&task)
     }
 
     fn source(&self, role: Role) -> Owner {
@@ -563,6 +649,7 @@ impl Core {
             self.inform("已有两项文件选择，请先完成其中一项");
             return Ok(());
         };
+        self.end_file_visit();
         self.file_requests.ordinary = None;
         if self.go("files").is_err() {
             self.complete_file_request(request, None, false)?;
@@ -588,6 +675,7 @@ impl Core {
         else {
             return Ok(false);
         };
+        self.end_file_visit();
         self.file_requests.ordinary = None;
         if self.go("files").is_err() {
             self.retire_file_request(id);
@@ -645,9 +733,23 @@ impl Core {
             self.ui.emit(Role::Files, event);
         }
         if let Some(action) = self.file_requests.ordinary.take() {
+            let reveal = matches!(action, Ordinary::Reveal(_));
             let event = match action {
-                Ordinary::Open(path) => path.map_or(Event::OpenFiles, Event::OpenPath),
-                Ordinary::Reveal(path) => Event::RevealFile(path),
+                Ordinary::Open(None) => Event::OpenFiles,
+                Ordinary::Open(Some(path)) | Ordinary::Reveal(path) => {
+                    if let Some(visit) = self.file_requests.visit.as_mut() {
+                        visit.provider = Some(epoch);
+                        Event::VisitFiles {
+                            request: visit.request,
+                            path,
+                            reveal,
+                        }
+                    } else if reveal {
+                        Event::RevealFile(path)
+                    } else {
+                        Event::OpenPath(path)
+                    }
+                }
             };
             self.ui.emit(Role::Files, event);
         } else if self.file_requests.entries.is_empty() {
@@ -715,6 +817,7 @@ impl Core {
     pub(super) fn close_file_provider(&mut self) -> Result<()> {
         self.file_requests.ordinary = None;
         self.file_requests.current = None;
+        self.file_requests.visit = None;
         let pending = std::mem::take(&mut self.file_requests.entries);
         for entry in pending {
             if !matches!(entry.phase, Phase::Retiring)
@@ -758,7 +861,7 @@ impl Core {
     }
 
     // Delivery to Files and provider cleanup are connection-scoped. Only the
-    // Finish command passes through the focused page/input permission check.
+    // Finish and Return commands pass through the focused page/input permission check.
     pub(super) fn file_tab_lifecycle(&mut self, epoch: u64, command: FileTabCommand) -> Result<()> {
         match command {
             FileTabCommand::Opened { request, browser } => {
@@ -844,7 +947,7 @@ impl Core {
                     }
                 }
             }
-            FileTabCommand::Finish { .. } => {}
+            FileTabCommand::Finish { .. } | FileTabCommand::Return { .. } => {}
         }
         Ok(())
     }
@@ -1101,6 +1204,52 @@ mod tests {
         assert!(book.ordinary_browser(42, 1));
         book.activate(41, Some(2));
         assert!(book.ordinary_browser(42, 1));
+    }
+
+    #[test]
+    #[ignore = "requires isolated Xvfb and built Files"]
+    fn storage_actor_ordinary_folder_returns_only_to_its_live_origin() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"), "isolated only");
+        if !crate::test_process::isolated()? {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+        pages::present_actor(&mut core, Role::Home)?;
+        core.open(Role::Home, Route::Storage)?;
+        let task = pages::present_actor(&mut core, pages::STORAGE)?;
+        let files = Role::Files;
+        core.ui
+            .start(&core.paths.bin, files, &core.theme, &core.status)?;
+        core.open_files(Some(temp.path().into()))?;
+        let epoch = core.ui.epoch(files).context("missing Files")?;
+        core.waiting.take();
+        core.focus.current = Some(focus::Scene {
+            base: focus::Target::ui(files, files.app_id(), files.task().into()),
+            layer: None,
+        });
+        core.focus.phase = focus::Phase::Idle;
+        core.focus.confirmed = true;
+        core.show_file_requests();
+        let visit = core.file_requests.visit.as_ref().unwrap();
+        assert_eq!(visit.provider, Some(epoch));
+        assert_eq!(visit.owner.task, task);
+        assert_eq!(visit.view, Some(View::Storage));
+        assert!(!core.file_requests.has_delegation());
+        let request = visit.request;
+        let generation = core.focus.epoch;
+        core.return_file_visit(epoch + 1, generation, request)?;
+        core.return_file_visit(epoch, generation + 1, request)?;
+        core.return_file_visit(epoch, generation, request + 1)?;
+        assert!(core.waiting.is_none());
+        core.return_file_visit(epoch, generation, request)?;
+        assert_eq!(pages::present_actor(&mut core, pages::STORAGE)?, task);
+        core.file_base_changed(Some(pages::STORAGE));
+        assert!(core.file_requests.visit.is_none());
+        assert_eq!(core.pages.view(pages::STORAGE), Some(View::Storage));
+        Ok(())
     }
 
     #[test]

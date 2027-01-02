@@ -79,7 +79,7 @@ impl Organize {
             Field::new("organize-do-file", "新建空白文件")
                 .action()
                 .off(!available),
-            Field::new("organize-do-history", "文件操作记录").action(),
+            Field::new("organize-do-history", "文件操作记录").child(),
         ];
         if self.marked {
             fields.push(
@@ -310,14 +310,29 @@ impl Files {
         }
     }
     fn open(&mut self, c: &mut Context, path: PathBuf, force: bool) {
+        self.open_path(c, path, force, false, None);
+    }
+
+    fn open_path(
+        &mut self,
+        c: &mut Context,
+        path: PathBuf,
+        force: bool,
+        reveal: bool,
+        visit: Option<u64>,
+    ) {
+        if let Some(tab) = self.tabs.get_mut(self.index) {
+            tab.set_visit(None);
+        }
         if self.source_scope.dismiss() {
             c.clear();
         }
-        if !force {
+        if !force && !reveal {
             if let Some(n) = self.tabs.iter().position(|b| {
                 self.link(b.browser_ref().0).is_none() && !b.network_active() && b.path == path
             }) {
                 self.index = n;
+                self.tabs[n].set_visit(visit);
                 self.tabs[n].refresh(c);
                 return;
             }
@@ -326,8 +341,24 @@ impl Files {
             c.message("已有 9 个标签页，请先关闭一个");
             return;
         }
-        let mut tab = Browser::ordinary(path);
-        tab.refresh(c);
+        let mut tab = if reveal {
+            let Some(mut tab) = Browser::reveal(&path, false) else {
+                return;
+            };
+            // With file actions enabled the new active tab refreshes after
+            // its Browser registration. Otherwise request the listing here.
+            if self.organize.enabled && c.active && !c.picker_active() {
+                tab.ensure_id();
+            } else {
+                tab.refresh(c);
+            }
+            tab
+        } else {
+            let mut tab = Browser::ordinary(path);
+            tab.refresh(c);
+            tab
+        };
+        tab.set_visit(visit);
         self.index = self.tabs.len();
         self.tabs.push(tab);
     }
@@ -423,6 +454,7 @@ impl wdeck_ui::Application for Files {
                 | Action::Nav(Nav::Lb | Nav::Rb | Nav::New | Nav::Close)
                 | Action::Receive(
                     Event::OpenPath(_)
+                        | Event::VisitFiles { .. }
                         | Event::RevealFile(_)
                         | Event::RestoreFileTab(_)
                         | Event::FileRequest { .. }
@@ -472,18 +504,17 @@ impl wdeck_ui::Application for Files {
                 }
             }
             Action::Receive(Event::OpenPath(path)) => self.open(c, path, false),
-            Action::Receive(Event::RevealFile(path)) => {
-                if !self.has_ordinary_slot() {
-                    c.message("已有 9 个标签页，请先关闭一个");
-                } else if let Some(mut tab) = Browser::reveal(&path, false) {
-                    if self.source_scope.dismiss() {
-                        c.clear();
-                    }
-                    tab.ensure_id();
-                    self.index = self.tabs.len();
-                    self.tabs.push(tab);
+            Action::Receive(Event::VisitFiles {
+                request,
+                path,
+                reveal,
+            }) => self.open_path(c, path, false, reveal, Some(request)),
+            Action::Receive(Event::EndFileVisit) => {
+                if let Some(tab) = self.tabs.get_mut(self.index) {
+                    tab.set_visit(None);
                 }
             }
+            Action::Receive(Event::RevealFile(path)) => self.open_path(c, path, false, true, None),
             // Focus restoration also sends OpenFiles. Only an actual change
             // of tab below should end an existing share.
             Action::Receive(Event::OpenFiles) => self.open_ordinary(c, None),
@@ -598,14 +629,21 @@ impl wdeck_ui::Application for Files {
                 };
                 match action {
                     Operation::Back if tab.picker.is_some() || linked => self.close(c, None),
-                    Operation::Back => c.show(
-                        Page::new("files-home", "返回主页？")
-                            .style(Style::Confirm)
-                            .fields([
-                                Field::new("cancel", "取消").cancel(),
-                                Field::new("files-home", "返回主页").confirm(Emphasis::Primary),
-                            ]),
-                    ),
+                    Operation::Back => {
+                        if let Some(request) = tab.visit_at_start() {
+                            c.send(Command::FileTab(FileTabCommand::Return { request }));
+                        } else {
+                            c.show(
+                                Page::new("files-home", "返回主页？")
+                                    .style(Style::Confirm)
+                                    .fields([
+                                        Field::new("cancel", "取消").cancel(),
+                                        Field::new("files-home", "返回主页")
+                                            .confirm(Emphasis::Primary),
+                                    ]),
+                            )
+                        }
+                    }
                     Operation::Menu => {
                         tab.menu_with_actions(c, tab.picker.is_none(), self.organize.menu(tab))
                     }
@@ -630,6 +668,7 @@ impl wdeck_ui::Application for Files {
         if self.current() != browser {
             self.share.close(c);
             if let Some(index) = browser.and_then(|id| self.find_tab(id)) {
+                self.tabs[index].set_visit(None);
                 self.tabs[index].leave_connection_editor(c, true);
             }
             if !self.links.is_empty() {

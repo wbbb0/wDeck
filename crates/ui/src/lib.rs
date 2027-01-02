@@ -1423,6 +1423,7 @@ impl Runtime {
                 Action::Receive(
                     Event::Activation { .. }
                     | Event::OpenPath(_)
+                    | Event::VisitFiles { .. }
                     | Event::RevealFile(_)
                     | Event::RestoreFileTab(_)
                     | Event::Pick { .. },

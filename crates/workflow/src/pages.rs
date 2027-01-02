@@ -393,7 +393,7 @@ pub(crate) fn failure(task: &Task, can_sample: bool, in_operation: bool) -> Page
 }
 
 pub(crate) fn failure_link() -> Field {
-    button("failure-details", "查看失败详情")
+    button("failure-details", "查看失败详情").child()
 }
 
 pub(crate) fn destination(task: &Task) -> Result<PathBuf> {
@@ -618,6 +618,7 @@ pub(crate) fn page(
                 };
                 page.row([
                     button("pick-source", "选择来源")
+                        .child()
                         .section("文件来源")
                         .value(source.unwrap_or_default()),
                     if task.source_directory == Some(false)

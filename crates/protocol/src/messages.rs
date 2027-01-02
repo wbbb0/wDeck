@@ -44,6 +44,10 @@ pub struct LocalSelection {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FileTabCommand {
+    /// Return from an ordinary path opened by a different task. No picker grant.
+    Return {
+        request: u64,
+    },
     Opened {
         request: u64,
         browser: u64,
@@ -662,6 +666,13 @@ pub enum Event {
         tab: ShelfTab,
     },
     OpenPath(PathBuf),
+    /// A one-use return to the caller of an ordinary folder or file jump.
+    VisitFiles {
+        request: u64,
+        path: PathBuf,
+        reveal: bool,
+    },
+    EndFileVisit,
     /// An ordinary Files tab focused on the named file, without a picker.
     RevealFile(PathBuf),
     OpenFiles,
@@ -694,6 +705,7 @@ impl Event {
             | Self::HomeTab(_)
             | Self::Pick { .. }
             | Self::OpenPath(_)
+            | Self::VisitFiles { .. }
             | Self::RevealFile(_)
             | Self::RestoreFileTab(_)
             | Self::Library { .. }

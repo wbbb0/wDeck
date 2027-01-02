@@ -120,7 +120,7 @@ pub(super) fn menu(page: &mut Page, t: &Task, k: &str) {
         } else if !t.maker.is_empty() && t.details.makers.len() < 12 {
             page.push(action("add-maker", "添加其他制作组"));
         }
-        page.push(action("known-makers", "选择已有制作组"));
+        page.push(action("known-makers", "选择已有制作组").child());
     }
     for (i, row) in picks(t, k).into_iter().enumerate() {
         page.push(action(&format!("value-{i}"), &row.value).note(row.sources.join(" · ")));

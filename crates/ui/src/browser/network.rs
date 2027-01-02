@@ -101,12 +101,14 @@ impl Network {
         }
         page.push(
             action("net", "网络存储")
+                .child()
                 .glyph("folder")
                 .value(format!("{} 个连接", self.items().len())),
         );
         for item in self.items().iter().filter(|i| i.info.pinned) {
             page.push(
                 action(&format!("net.{}", item.info.key), &item.info.label)
+                    .child()
                     .glyph("folder")
                     .value(item.info.endpoint.protocol.label()),
             );
@@ -293,17 +295,26 @@ impl Network {
             for i in self.visible_indices() {
                 let e = &self.entries[i];
                 p.push(
-                    action(&format!("entry.{i}"), &e.name)
-                        .glyph(if e.directory { "folder" } else { "file" })
-                        .value(if server {
-                            "共享".into()
-                        } else if e.directory {
-                            "文件夹".into()
+                    {
+                        let entry = action(&format!("entry.{i}"), &e.name);
+                        if e.directory || server {
+                            entry.child()
+                        } else if picker {
+                            entry
                         } else {
-                            e.size
-                                .map(crate::uri::bytes)
-                                .unwrap_or_else(|| "文件".into())
-                        }),
+                            entry.menu()
+                        }
+                    }
+                    .glyph(if e.directory { "folder" } else { "file" })
+                    .value(if server {
+                        "共享".into()
+                    } else if e.directory {
+                        "文件夹".into()
+                    } else {
+                        e.size
+                            .map(crate::uri::bytes)
+                            .unwrap_or_else(|| "文件".into())
+                    }),
                 );
             }
             if self.page > 0 {
@@ -345,6 +356,7 @@ impl Network {
                 let pin = if info.pinned { "已固定 · " } else { "" };
                 p.push(
                     action(&format!("net.{}", info.key), &info.label)
+                        .child()
                         .glyph("folder")
                         .value(format!("{pin}{state}"))
                         .note(format!(
@@ -356,14 +368,11 @@ impl Network {
                         )),
                 );
             }
-            p.push(action(
-                "new",
-                if picker {
-                    "在文件管理中添加"
-                } else {
-                    "添加连接"
-                },
-            ));
+            p.push(if picker {
+                action("new", "在文件管理中添加").jump()
+            } else {
+                action("new", "添加连接").child()
+            });
             p
         };
         if self.login_cancelling {
@@ -473,7 +482,7 @@ impl Network {
             identity(ep),
             credentials::status(item),
         );
-        page.push(action("open", "打开"));
+        page.push(action("open", "打开").child());
         page.push(action(
             "login-edit",
             if ep.user.is_empty() {
@@ -489,7 +498,7 @@ impl Network {
             return;
         }
         page.push(action("test", "测试连接"));
-        page.push(action("edit", "编辑"));
+        page.push(action("edit", "编辑").child());
         page.push(action(
             "toggle",
             if info.pinned {
@@ -498,7 +507,7 @@ impl Network {
                 "固定到位置"
             },
         ));
-        page.push(action("duplicate", "复制为新连接"));
+        page.push(action("duplicate", "复制为新连接").child());
         if item.connected || item.remembered {
             page.push(action("disconnect", "断开"))
         }
@@ -575,18 +584,15 @@ impl Network {
     fn directory_menu(&self, c: &mut Context, picker: bool) {
         let mut p = menu(&self.name());
         if self.chosen().is_some_and(|s| self.can_import(&s.location)) {
-            p.push(action(
-                "pick",
-                if picker {
-                    "选择"
-                } else {
-                    "作为游戏导入"
-                },
-            ))
+            p.push(if picker {
+                action("pick", "选择")
+            } else {
+                action("pick", "作为游戏导入").jump()
+            })
         }
         p.push(action("search", "搜索当前目录"));
         p.push(action("retry", "刷新"));
-        p.push(action("manage", "管理连接"));
+        p.push(action("manage", "管理连接").menu());
         if !picker {
             p.push(action("close", "关闭标签页"))
         }
@@ -1222,7 +1228,7 @@ impl Network {
             Nav::Y if picker => self.select(c),
             Nav::X | Nav::Y if self.path.is_some() => self.directory_menu(c, picker),
             Nav::Y if !picker => c.show(menu("网络存储").fields([
-                action("new-smb", "添加网络连接"),
+                action("new-smb", "添加网络连接").child(),
                 action("close", "关闭标签页"),
             ])),
             _ => return,

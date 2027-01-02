@@ -1237,7 +1237,47 @@ def exercise_files_share(app, tmp):
         print("Files sharing, focus after catalog changes, protection timeout and re-entry passed")
 
 
+def exercise_file_visit(app, tmp):
+    with client(app, "files", tmp) as (link, _):
+        link.settimeout(3)
+        def listing(path, child):
+            request = read(link)["command"]["Browse"]
+            assert request["path"] == path, request
+            browse_reply(link, request, [dict(path=child, name=Path(child).name, directory=True,
+                                              size=None, detail="", icon="")])
+            browse_applied(link)
+            return request["browser"]
+
+        browser = listing("", "/folder")
+        key("Return")
+        assert listing("/folder", "/folder/sub") == browser
+        send(link, {"VisitFiles": dict(request=41, path="/folder", reveal=False)})
+        assert listing("/folder", "/folder/sub") == browser
+        key("Return")
+        listing("/folder/sub", "/folder/sub/more")
+        key("Escape")
+        listing("/folder", "/folder/sub")
+        send(link, {"Navigate": "b"})
+        assert read(link)["command"] == {"FileTab": {"Return": {"request": 41}}}
+        send(link, "EndFileVisit")
+        key("Escape")
+        assert listing("", "/folder") == browser
+
+        send(link, {"VisitFiles": dict(request=42, path="/folder/file", reveal=True)})
+        assert listing("/folder", "/folder/sub") != browser
+        key("Escape")
+        assert read(link)["command"] == {"FileTab": {"Return": {"request": 42}}}
+        key("ctrl+t")
+        listing("", "/elsewhere")
+        send(link, {"Navigate": "lb"})
+        browse_applied(link)
+        key("Escape")
+        listing("", "/folder")
+        print("File visits respect the landing, ordinary history and manual tab changes")
+
+
 def exercise_files(app, out, tmp, brand):
+    exercise_file_visit(app, tmp)
     exercise_files_share(app, tmp)
     with client(app, "files", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 文件管理"

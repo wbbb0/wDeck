@@ -2035,6 +2035,7 @@ impl Core {
         }
     }
     pub(super) fn activated(&mut self, s: Scene) -> Result<()> {
+        self.file_base_changed(s.base.role);
         self.patch_focus_changed()?;
         self.focus_guard.windows.committed(&s.base);
         self.remember_window(&s.base);

@@ -43,7 +43,7 @@ fn tile(
 }
 
 pub(super) fn gallery(page: &mut Page, t: &Task, busy: bool) {
-    let mut tools = vec![action("local-cover", "添加本地图片").off(busy)];
+    let mut tools = vec![action("local-cover", "添加本地图片").child().off(busy)];
     if t.editor.art_undo.is_some() {
         tools.push(action("undo-art", "撤销图片修改"));
     }
@@ -295,6 +295,10 @@ pub(super) fn preview(page: &mut Page, t: &Task) {
         && t.entry_options()
             .any(|(path, _)| Some(path) != t.entry.as_deref())
     {
-        page.push(action("choose-entry", "更换启动文件").off(t.pending_meta.is_some()));
+        page.push(
+            action("choose-entry", "更换启动文件")
+                .child()
+                .off(t.pending_meta.is_some()),
+        );
     }
 }

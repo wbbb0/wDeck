@@ -612,7 +612,9 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
     page.tab_bar(&TABS, tab);
     page.push(action("back", "返回").cancel());
     let next = if t.needs_entry() {
-        action("choose-entry", "选择启动入口").off(t.pending_meta.is_some())
+        action("choose-entry", "选择启动入口")
+            .child()
+            .off(t.pending_meta.is_some())
     } else if direct {
         action("confirm", "确认导入").off(
             t.name.trim().is_empty()

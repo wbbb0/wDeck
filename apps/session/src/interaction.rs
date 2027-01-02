@@ -165,7 +165,10 @@ impl Core {
         }
         if r == Role::Files {
             if let Command::FileTab(command) = &msg.command {
-                if !matches!(command, FileTabCommand::Finish { .. }) {
+                if !matches!(
+                    command,
+                    FileTabCommand::Finish { .. } | FileTabCommand::Return { .. }
+                ) {
                     if self.patch_picker_ticket(r).is_some()
                         && !matches!(
                             command,
@@ -608,6 +611,9 @@ impl Core {
                 if matches!(r, Role::Import | Role::Files) =>
             {
                 self.workers.cancel_browse(r, epoch, browser, serial);
+            }
+            Command::FileTab(FileTabCommand::Return { request }) if r == Role::Files => {
+                self.return_file_visit(epoch, generation, request)?;
             }
             Command::FileTab(FileTabCommand::Finish {
                 request,

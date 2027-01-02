@@ -1,10 +1,10 @@
 //! Edit one instruction privately. Only a complete, valid table enters the layout draft.
 use super::*;
-use wdeck_input::SystemAction;
+use wdeck_input::{DirectionTable, SystemAction};
 use wdeck_protocol::{Emphasis, Nav};
 
-const LIMIT: usize = 8;
-const STEPS: std::ops::RangeInclusive<usize> = 2..=6;
+const LIMIT: usize = DirectionTable::LIMIT;
+const STEPS: std::ops::RangeInclusive<usize> = DirectionTable::STEPS;
 const ARROWS: [(Button, &str); 4] = [
     (Button::Left, "←"),
     (Button::Up, "↑"),
@@ -211,9 +211,13 @@ impl Layouts {
                 self.instruction_title(&other.binding)
             )
         } else if steps.is_empty() {
-            "依次选择 2–6 个方向".into()
+            format!("依次选择 {}–{} 个方向", STEPS.start(), STEPS.end())
         } else {
-            format!("{steps}   ·   {} / 6 步", entry.sequence.len())
+            format!(
+                "{steps}   ·   {} / {} 步",
+                entry.sequence.len(),
+                STEPS.end()
+            )
         };
         model.add(
             Field::new("layout.instruction.target", "操作")
@@ -288,9 +292,14 @@ impl Layouts {
     pub(super) fn recording_page(&self, steps: &[Button]) -> Model {
         let mut model = Model::page("layout.recording", "录制方向");
         model.page.note = if steps.is_empty() {
-            "请按十字键，录制 2–6 步".into()
+            format!("请按十字键，录制 {}–{} 步", STEPS.start(), STEPS.end())
         } else {
-            format!("{}   ·   {} / 6 步", arrows(steps), steps.len())
+            format!(
+                "{}   ·   {} / {} 步",
+                arrows(steps),
+                steps.len(),
+                STEPS.end()
+            )
         };
         model.add(
             Field::new("layout.recording.finish", "完成录制")

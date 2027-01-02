@@ -43,7 +43,11 @@ pub fn default_directions() -> Vec<DirectionBinding> {
 
 pub fn validate_directions(table: &[DirectionBinding]) -> Result<()> {
     // Bound before cloning any caller-provided sequences.
-    if table.len() > 8 || table.iter().any(|row| row.sequence.len() > 6) {
+    if table.len() > DirectionTable::LIMIT
+        || table
+            .iter()
+            .any(|row| !DirectionTable::STEPS.contains(&row.sequence.len()))
+    {
         return Err(LayoutError::InvalidBinding);
     }
     for row in table {

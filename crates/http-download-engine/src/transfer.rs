@@ -166,7 +166,7 @@ impl<'a> Response<'a> {
         let url = self.job.url.as_ref();
         let h = &self.headers;
         if matches!(h.status, 301 | 302 | 303 | 307 | 308) {
-            if req.deny_redirects || req.replay == Replay::Once || self.job.hops >= 5 {
+            if req.direct_file || req.replay == Replay::Once || self.job.hops >= 5 {
                 return Err(Error::Redirect);
             }
             let next = parse_url(h.location.as_deref().ok_or(Error::Redirect)?, Some(url))
@@ -206,6 +206,9 @@ impl<'a> Response<'a> {
                 status: h.status,
                 retry_after: h.retry,
             });
+        }
+        if req.direct_file && h.html {
+            return Err(Error::Protocol);
         }
         let mut hash = Sha256::new();
         match &self.job.mode {

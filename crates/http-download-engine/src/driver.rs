@@ -8,7 +8,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     fs::File,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt},
+    },
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -374,6 +377,37 @@ pub fn download(
     let p = shared.state.into_inner().unwrap().progress;
     if file.metadata()?.len() != p.bytes {
         return Err(Error::InvalidTarget);
+    }
+    if request.direct_file {
+        // Inspect the assembled prefix once, including decoded and resumed files.
+        // An expired link can return a login page labelled as a binary download.
+        let mut buf = [0u8; 1024];
+        let prefix = &mut buf[..p.bytes.min(1024) as usize];
+        file.read_exact_at(prefix, 0)?;
+        let prefix = prefix
+            .strip_prefix(b"\xEF\xBB\xBF")
+            .unwrap_or(prefix)
+            .trim_ascii_start();
+        if [
+            "<!doctype html",
+            "<html",
+            "<head",
+            "<body",
+            "<form",
+            "<title",
+            "<script",
+        ]
+        .iter()
+        .any(|tag| {
+            prefix
+                .get(..tag.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(tag.as_bytes()))
+                && prefix
+                    .get(tag.len())
+                    .is_none_or(|b| *b == b'>' || b.is_ascii_whitespace())
+        }) {
+            return Err(Error::Protocol);
+        }
     }
     Ok(Outcome {
         bytes: p.bytes,

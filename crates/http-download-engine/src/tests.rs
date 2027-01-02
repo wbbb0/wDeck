@@ -125,11 +125,44 @@ fn exact_file_grant_never_follows_a_redirect_even_when_replayable() {
         destination.url
     ));
     let mut request = origin.replay();
-    request.deny_redirects = true;
+    request.direct_file = true;
     let file = tempfile().unwrap();
     assert_eq!(run(&request, &file), Err(Error::Redirect));
     assert_eq!((origin.reads(), destination.reads()), (1, 0));
     assert_eq!(file.metadata().unwrap().len(), 0);
+}
+
+#[test]
+fn direct_downloads_reject_disguised_login_pages_without_an_extra_request() {
+    for (mime, body, reject) in [
+        ("Text/HTML; charset=utf-8", "sign in", true),
+        ("application/xhtml+xml", "auth", true),
+        (
+            "application/octet-stream",
+            "\u{feff}\n  <!DOCTYPE HTML><form>",
+            true,
+        ),
+        ("application/zip", "<HTML lang=en>", true),
+        ("application/zip", "<header>ok", false),
+        ("application/zip", "PK", false),
+    ] {
+        for direct in [false, true] {
+            let server = Server::fixed(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ));
+            let mut request = Request::new(&server.url);
+            request.direct_file = direct;
+            let result = run(&request, &tempfile().unwrap());
+            if direct && reject {
+                assert_eq!(result, Err(Error::Protocol));
+            } else {
+                assert_eq!(result.unwrap().bytes, body.len() as u64);
+            }
+            assert_eq!(server.reads(), 1);
+            assert!(!server.requests.lock().unwrap()[0].contains("Range:"));
+        }
+    }
 }
 
 #[test]

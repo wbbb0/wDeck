@@ -1,4 +1,5 @@
 use super::*;
+use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -13,6 +14,7 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
         checkpoint BLOB CHECK(length(checkpoint)<=164228)
     )",
     )?;
+    super::firefox::capture_schema(db)?;
     Ok(())
 }
 impl State {
@@ -95,12 +97,13 @@ impl State {
         let l = Link::parse(url)?;
         let id = Uuid::new_v4();
         let manual = manual.trim();
-        let r = Record {
+        let mut r = Record {
             id,
             created: db::now(),
             completed: None,
             attempt: 1,
             site: l.site,
+            initiator: None,
             source: l.source,
             plain: l.plain,
             name: if manual.is_empty() {
@@ -128,6 +131,13 @@ impl State {
         };
         let tx = db::try_write(db)?;
         if let Some(request) = request {
+            r.initiator = tx
+                .query_row(
+                    "SELECT origin FROM firefox_handoff_details WHERE id=?1",
+                    [request.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()?;
             ensure!(tx.execute("UPDATE firefox_handoffs SET result='queued',url=NULL WHERE id=?1 AND result='pending' AND url=?2",rusqlite::params![request.to_string(),url])?==1,"下载请求已处理");
         }
         write_record(&tx, &r, None)?;

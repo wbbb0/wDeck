@@ -1,52 +1,74 @@
 :root {
   color-scheme: light dark;
-  --line: color-mix(in srgb, CanvasText 15%, transparent);
-  --muted: color-mix(in srgb, CanvasText 73%, Canvas);
-  --accent: light-dark(#005a9c, #85caff);
-  font: 15px/1.5 system-ui, sans-serif;
-  background: Canvas;
-  color: CanvasText;
+  --line: light-dark(#e4e7ed, #3a404b);
+  --muted: light-dark(#586271, #b7becc);
+  --accent: light-dark(#155dac, #9ccaff);
+  --fill: light-dark(#f4f6f9, #303642);
+  font: 15px/1.45 system-ui, sans-serif;
+  background: light-dark(#fff, #222630);
+  color: light-dark(#1c2027, #f4f5fa);
 }
+[hidden] { display: none !important; }
 body { margin: 0; }
-main {
-  box-sizing: border-box;
-  width: 380px;
-  margin: auto;
-  padding: 20px;
-  overflow-wrap: anywhere;
-}
-body.choice { display: grid; min-height: 100vh; background: color-mix(in srgb, CanvasText 5%, Canvas); }
-.choice main {
-  width: min(440px, 100vw);
-  padding: 28px;
-  border-radius: 18px;
-  background: Canvas;
-  border: 1px solid var(--line);
+main { width: 390px; box-sizing: border-box; padding: 0 20px 6px; margin: auto; }
+header, .row, label, .actions, .clock, #status { display: flex; align-items: center; gap: 10px; }
+header { padding: 18px 0 16px; }
+svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.logo {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  border-radius: 11px;
 }
 h1, h2, p { margin: 0; }
-h1 { font-size: 20px; }
-h2, strong { font-size: 16px; }
-strong { display: block; margin: 6px 0 20px; }
-p, footer { color: var(--muted); font-size: 14px; margin-top: 6px; }
-header, .row, .actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.actions { margin-top: 14px; flex-wrap: wrap; }
-.actions button { flex-grow: 1; }
-section section, footer { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 14px; }
-#origins .row { margin-top: 12px; }
-#result:not(:empty) { margin-top: 14px; color: var(--accent); }
-button {
-  flex: none;
-  min-height: 40px;
-  padding: 8px 14px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  color: inherit;
-  background: color-mix(in srgb, CanvasText 5%, Canvas);
+h1 { font-size: 18px; font-weight: 650; }
+h2, label { font-size: inherit; font-weight: 500; }
+#status { margin-left: auto; gap: 6px; font-size: 13px; color: var(--muted); }
+#status.connected { color: light-dark(#13734e, #72d7a9); }
+#status::before { content: ""; width: 7px; height: 7px; background: currentColor; border-radius: 50%; }
+.row, #pending { border-top: 1px solid var(--line); padding: 13px 0; justify-content: space-between; }
+label { min-width: 0; flex: 1; min-height: 44px; cursor: pointer; }
+label:has(:disabled) { color: var(--muted); cursor: default; }
+label span, .row > div { min-width: 0; }
+small, p { display: block; margin-top: 3px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+input { width: 19px; height: 19px; margin: 0; flex: none; accent-color: light-dark(#1967bb, #88c3ff); }
+.picker { position: relative; flex: 0 0 116px; }
+select, button {
   font: inherit;
-  font-weight: 550;
+  height: 44px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  color: inherit;
+  background: var(--fill);
   cursor: pointer;
 }
-button:not(:disabled):hover { border-color: var(--accent); }
-button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-button.primary { background: var(--accent); color: Canvas; }
-button:disabled { opacity: .55; cursor: default; }
+button { flex: none; color: var(--accent); font-weight: 550; }
+select { display: block; width: 100%; }
+select:not(:disabled):hover, button:not(:disabled):hover { border-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:disabled { opacity: .6; cursor: default; }
+.clock {
+  pointer-events: none;
+  position: absolute;
+  inset: 1px;
+  border-radius: 8px;
+  background: var(--fill);
+  color: var(--accent);
+  justify-content: center;
+  gap: 6px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.actions { margin-top: 12px; flex-wrap: wrap; }
+.actions button { flex-grow: 1; }
+#result:not(:empty) { padding: 0 0 12px; color: var(--accent); }
+@media (max-width: 355px) {
+  main { padding: 0 12px 6px; }
+  label, .clock { gap: 6px; font-size: 14px; }
+  .picker { flex-basis: 106px; }
+  select { padding: 0 5px; }
+}

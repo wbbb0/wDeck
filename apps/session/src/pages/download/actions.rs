@@ -24,25 +24,13 @@ impl Core {
             return self.open_management(ManagementKind::Downloads, None, None);
         }
         if let Some(id) = id {
-            let Some(done) = self
-                .downloads
-                .get(id)
-                .map(Task::done)
-                .or_else(|| {
-                    self.browser_downloads
-                        .tasks()
-                        .iter()
-                        .find(|t| t.id == id)
-                        .map(firefox::finished)
-                })
-                .or_else(|| {
-                    self.browser_downloads
-                        .intents()
-                        .iter()
-                        .any(|i| i.id == id)
-                        .then_some(false)
-                })
-            else {
+            let Some(done) = self.downloads.get(id).map(Task::done).or_else(|| {
+                self.browser_downloads
+                    .intents()
+                    .iter()
+                    .any(|i| i.id == id)
+                    .then_some(false)
+            }) else {
                 self.inform("下载记录已移除");
                 return Ok(());
             };
@@ -51,9 +39,8 @@ impl Core {
             self.focus_download(id);
         } else if first {
             self.download_ui.completed = self.browser_downloads.intents().is_empty()
-                && (!self.downloads.tasks.is_empty() || !self.browser_downloads.tasks().is_empty())
-                && self.downloads.tasks.iter().all(Task::done)
-                && self.browser_downloads.tasks().iter().all(firefox::finished);
+                && !self.downloads.tasks.is_empty()
+                && self.downloads.tasks.iter().all(Task::done);
         }
         let view = id.map(|_| View::Download(Screen::List));
         self.open_management(ManagementKind::Downloads, None, view)
@@ -73,7 +60,7 @@ impl Core {
     }
     pub(crate) fn browser_intent_form(&mut self, id: Uuid, url: String) -> Result<()> {
         ensure!(self.pages.view_ref(DOWNLOADS) == Some(&View::Download(Screen::Intent(id))));
-        self.start_form(url, false, Some(id))
+        self.start_form(url, true, Some(id))
     }
     fn start_form(&mut self, url: String, once: bool, handoff: Option<Uuid>) -> Result<()> {
         let directory = self.downloads.config.directory.clone();
@@ -84,6 +71,15 @@ impl Core {
             }
         }
         self.download_ui.draft = Draft {
+            name: handoff
+                .and_then(|id| {
+                    self.browser_downloads
+                        .intents()
+                        .iter()
+                        .find(|i| i.id == id)
+                        .map(|i| i.name.clone())
+                })
+                .unwrap_or_default(),
             url,
             once,
             directory,
@@ -93,7 +89,6 @@ impl Core {
         self.push(DOWNLOADS, View::Download(Screen::Add))
     }
     fn reset_download_form(&mut self) {
-        self.pages.browser_rule_draft = None;
         // A replacement can enter Add again before the file provider's next tick.
         self.withdraw_file_view(DOWNLOADS, &View::Download(Screen::Add));
         self.withdraw_file_view(DOWNLOADS, &View::Download(Screen::Settings));
@@ -125,9 +120,6 @@ impl Core {
     }
     pub(crate) fn download_back(&mut self, role: Role, s: Screen) -> Result<()> {
         if role == DOWNLOADS {
-            if s == Screen::ReviewRule {
-                self.pages.browser_rule_draft = None;
-            }
             // A direct Firefox offer keeps the draft until its caller has
             // actually presented. An interrupted return can then be retried.
             if s == Screen::Add && self.at_management_landing(role) {
@@ -262,7 +254,7 @@ impl Core {
                     return Ok(());
                 };
                 let Some(id) = key.strip_prefix("file.") else {
-                    return self.browser_row_field(key, value, attempt);
+                    return self.browser_row_field(key);
                 };
                 let id = Uuid::parse_str(id)?;
                 if !self.downloads.get(id).is_some_and(|t| {
@@ -326,12 +318,7 @@ impl Core {
                 self.browser_action(role, downloads::firefox::model::Action::HideInstallHint)?;
                 return self.show_list();
             }
-            (Screen::Browser | Screen::Rules | Screen::ReviewRule | Screen::Rule(_), _) => {
-                return self.browser_setting_field(role, s, key, value)
-            }
-            (Screen::Firefox(id, generation, revision, page), _) => {
-                return self.firefox_field(id, generation, revision, page, key)
-            }
+            (Screen::Browser, _) => return self.browser_setting_field(role, key, value),
             (Screen::Intent(id) | Screen::Discard(id), _) => {
                 return self.browser_intent_field(id, s, key)
             }

@@ -34,14 +34,10 @@ impl ExitReview {
                 .readonly(),
             );
         }
-        if self.browser {
+        if self.browser && !keep_apps {
             page.push(
                 Field::new("exit.firefox", "Firefox 下载")
-                    .note(if keep_apps {
-                        "仍由 Firefox 管理，重新连接后核对状态"
-                    } else {
-                        "退出浏览器可能中断下载，请先在 Firefox 中核对"
-                    })
+                    .note("退出浏览器可能中断下载，请先在 Firefox 中核对")
                     .readonly(),
             );
         }
@@ -66,7 +62,9 @@ impl Core {
                 .iter()
                 .map(|i| i.id)
                 .collect(),
-            browser: self.firefox_observed(),
+            browser: self
+                .tasks
+                .present(&format!("app:{}", downloads::firefox::APP)),
         }
     }
 
@@ -74,12 +72,11 @@ impl Core {
         if self.browser_downloads.exit_busy() || self.downloads.locations != 0 {
             return Some("请等待 Firefox 操作或下载目录检查完成");
         }
-        if self.pages.reviewing_download_rule()
-            || !self.download_ui.draft.url.is_empty()
+        if !self.download_ui.draft.url.is_empty()
             || !self.download_ui.draft.name.is_empty()
             || self.download_ui.draft.replacement.is_some()
         {
-            return Some("请先处理下载链接或 Firefox 扩展的规则草稿");
+            return Some("请先处理下载草稿");
         }
         if self.downloads.pending_write() {
             return Some("请等待下载保存、清理或恢复完成");

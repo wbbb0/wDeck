@@ -18,7 +18,7 @@ API = runpy.run_path(str(TOOL))
 ASSETS = API["ASSETS"]
 ADDON_ID = API["ADDON_ID"]
 UPDATE = "https://distribution.example.invalid/addon/updates.json"
-DOWNLOAD = "https://distribution.example.invalid/addon/wdeck-downloads-2.0.xpi"
+DOWNLOAD = "https://distribution.example.invalid/addon/wdeck-downloads-3.0.xpi"
 SIGNATURE = {"META-INF/manifest.mf": b"fixture mf",
              "META-INF/mozilla.sf": b"fixture sf",
              "META-INF/mozilla.rsa": b"fixture rsa"}
@@ -35,7 +35,7 @@ class Extension(unittest.TestCase):
             (self.source / name).write_bytes(f"{name}\r\n".encode())
         (self.source / "manifest.json").write_text(json.dumps({
             "manifest_version": 3,
-            "version": "2.0",
+            "version": "3.0",
             "browser_specific_settings": {"gecko": {"id": ADDON_ID}},
         }), encoding="utf-8")
         (self.source / "unrelated.txt").write_text("not packaged")
@@ -55,7 +55,7 @@ class Extension(unittest.TestCase):
         self.assertEqual(package, API["build"](self.payload()))
         with zipfile.ZipFile(io.BytesIO(package)) as archive:
             self.assertEqual(archive.namelist(), list(ASSETS))
-            self.assertEqual(archive.read("downloads.js"), b"downloads.js\n")
+            self.assertEqual(archive.read("pause.js"), b"pause.js\n")
             manifest = json.loads(archive.read("manifest.json"))
             self.assertEqual(manifest["browser_specific_settings"]["gecko"]["update_url"], UPDATE)
         with self.assertRaisesRegex(ValueError, "HTTPS"):
@@ -66,9 +66,9 @@ class Extension(unittest.TestCase):
         package = API["build"](payload)
         digest = hashlib.sha256(package).hexdigest()
         updates, registration = self.verify(package)
-        self.assertEqual(registration, {"url": DOWNLOAD, "version": "2.0", "sha256": digest})
+        self.assertEqual(registration, {"url": DOWNLOAD, "version": "3.0", "sha256": digest})
         self.assertEqual(updates, {"addons": {ADDON_ID: {"updates": [{
-            "version": "2.0", "update_link": DOWNLOAD, "update_hash": f"sha256:{digest}",
+            "version": "3.0", "update_link": DOWNLOAD, "update_hash": f"sha256:{digest}",
         }]}}})
         with self.assertRaisesRegex(ValueError, "does not match"):
             self.verify(package, sha256="0" * 64)

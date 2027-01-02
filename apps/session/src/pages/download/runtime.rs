@@ -14,10 +14,6 @@ impl Core {
                 Screen::List
                     | Screen::More
                     | Screen::Browser
-                    | Screen::Rules
-                    | Screen::ReviewRule
-                    | Screen::Rule(_)
-                    | Screen::Firefox(..)
                     | Screen::Intent(_)
                     | Screen::Discard(_)
             ))

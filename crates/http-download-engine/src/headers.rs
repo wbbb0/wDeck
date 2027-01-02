@@ -12,6 +12,7 @@ pub(super) struct Headers {
     pub filename: Option<String>,
     pub encoding: Option<String>,
     pub retry: Option<Duration>,
+    pub html: bool,
     chunked: bool,
     ended: bool,
     size: usize,
@@ -136,12 +137,16 @@ impl Headers {
                     }
                     self.chunked = true;
                 }
-                "content-type"
-                    if value()?
+                "content-type" => {
+                    let mime = value()?.split(';').next().unwrap_or_default().trim();
+                    if mime
                         .get(..10)
-                        .is_some_and(|s| s.eq_ignore_ascii_case("multipart/")) =>
-                {
-                    return Err(Error::Protocol)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("multipart/"))
+                    {
+                        return Err(Error::Protocol);
+                    }
+                    self.html |= mime.eq_ignore_ascii_case("text/html")
+                        || mime.eq_ignore_ascii_case("application/xhtml+xml");
                 }
                 "content-disposition" if self.filename.is_none() => {
                     self.filename = value().ok().and_then(filename);

@@ -46,7 +46,7 @@ fn execute(
     } else {
         Replay::Once
     };
-    request.deny_redirects = direct;
+    request.direct_file = direct;
     request.max_bytes = max_bytes;
     request.proxy = proxy;
     request.no_proxy = no_proxy;

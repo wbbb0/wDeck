@@ -1,5 +1,4 @@
-//! Browser tasks stay in Firefox. A menu can offer a draft or commit a
-//! separately authorized, durable handoff through the normal download queue.
+//! A menu offer creates a draft. Automatic handoffs have a separate, confirmed commit.
 use super::Link;
 use crate::{
     notices::DownloadAction,
@@ -11,18 +10,22 @@ use crate::{
     Core,
 };
 use anyhow::Result;
-use std::{collections::VecDeque, path::Path};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 pub(crate) mod bridge;
 mod capture;
 pub(crate) mod model;
-mod native;
 mod receive;
-mod selection;
 mod session;
 mod transport;
+#[cfg(test)]
+pub(crate) use transport::Event as ProbeEvent;
 mod wire;
+pub(super) use capture::install as capture_schema;
 use receive::{Inbox, Request};
 use wdeck_protocol::ManagementKind;
 
@@ -57,6 +60,7 @@ struct Candidate {
 #[derive(Default)]
 pub(crate) struct State {
     pub inbox: Inbox,
+    listener_dir: Option<PathBuf>,
     service: session::Service,
     candidate: Option<Candidate>,
     seen: VecDeque<Decision>,
@@ -79,16 +83,21 @@ pub(crate) fn now_ns() -> u64 {
     crate::idle::clock_time(libc::CLOCK_BOOTTIME).map_or(u64::MAX, |v| v.as_nanos() as u64)
 }
 impl State {
-    pub(crate) fn new(managed: bool, runtime: &Path) -> Self {
-        let inbox = if managed {
-            runtime.parent().and_then(|p| Inbox::listen(p).ok())
-        } else {
-            None
-        };
+    fn new(managed: bool, runtime: &Path) -> Self {
+        let listener_dir = runtime
+            .parent()
+            .filter(|_| managed && !crate::enabled("WDECK_TRIAL"));
         Self {
-            inbox: inbox.unwrap_or_default(),
+            inbox: listener_dir
+                .and_then(|p| Inbox::listen(p).ok())
+                .unwrap_or_default(),
+            listener_dir: listener_dir.map(Path::to_owned),
             ..Default::default()
         }
+    }
+    fn listener_lost(&mut self) {
+        self.inbox = Inbox::default();
+        self.service.stop();
     }
     fn matches(&self, id: Uuid) -> bool {
         self.candidate
@@ -98,14 +107,7 @@ impl State {
 }
 
 impl Core {
-    pub(crate) fn browser_request(
-        &mut self,
-        request: Result<Request, crossbeam_channel::RecvError>,
-    ) -> Result<()> {
-        let Ok(request) = request else {
-            self.browser_downloads.inbox = Inbox::default();
-            return Ok(());
-        };
+    fn browser_request(&mut self, request: Request) -> Result<()> {
         let accepted = request.is_live()
             && self.receive_browser_link(request.id, request.created, &request.url);
         request.reply(accepted);
@@ -137,7 +139,6 @@ impl Core {
         }
         let until = now.saturating_add(90 * SECOND);
         let accepted = state.candidate.is_none()
-            && !self.pages.reviewing_download_rule()
             && !self.download_leaving()
             && !self.downloads.closing
             && (self.downloads.live || !self.downloads.busy());
@@ -200,7 +201,7 @@ impl Core {
         Ok(())
     }
     pub(crate) fn check_browser_handoffs(&self) -> Result<()> {
-        // Reservation and queue insertion are synchronous transactions on
+        // Confirmation and queue insertion are synchronous transactions on
         // this actor. A lost browser reply must remain queryable on reconnect.
         let saved = capture::Capture::load(&self.db)?;
         anyhow::ensure!(saved.intents.iter().map(|i| i.id).eq(self
@@ -231,8 +232,7 @@ impl Core {
         if c.approved {
             return Ok(());
         }
-        if self.pages.reviewing_download_rule()
-            || c.task.as_deref() != self.pages.management_task(pages::DOWNLOADS)
+        if c.task.as_deref() != self.pages.management_task(pages::DOWNLOADS)
             || c.entry != self.pages.tool_entry(pages::DOWNLOADS)
             || c.draft != self.download_ui.draft
         {
@@ -272,7 +272,6 @@ impl Core {
         self.notices.retire_browser(id);
         let accepted = c.approved
             && active
-            && !self.pages.reviewing_download_rule()
             && self.downloads.accepting()
             && !self.download_leaving()
             && self.focus.valid(self.focus.epoch, pages::DOWNLOADS)

@@ -1,22 +1,18 @@
 use super::{
     bridge,
     capture::Capture,
-    model::{self, Action, Settings, Status},
-    native::List,
+    model::{self, Action, Status},
     now_ns,
-    wire::{Connection, Pending},
-    State, APP, SECOND,
+    wire::Connection,
+    Inbox, State, APP, SECOND,
 };
-use crate::{
-    db,
-    pages::{self, View},
-    Core, Role,
-};
+use crate::{db, pages, Core, Role};
 use anyhow::{ensure, Result};
 use crossbeam_channel::Receiver;
 use std::{collections::HashMap, path::PathBuf, time::Instant};
 use uuid::Uuid;
 
+const ASK_LOCATION: &str = "firefox-downloads.askLocation";
 const PREF: &str = "firefox-downloads";
 // Keep this independent of the sharing preferences, including writes by older releases.
 const HIDE_HINT: &str = "firefox-downloads.hideInstallHint";
@@ -27,21 +23,19 @@ enum RegistrationAction {
     Refresh,
     Check,
 }
-type Outcome = Result<bridge::Registration>;
+struct Outcome {
+    registration: Result<bridge::Registration>,
+    listener: Option<Inbox>,
+}
 
 #[derive(Default)]
 pub(super) struct Service {
-    pub settings: Settings,
+    opted_out: bool,
+    pub ask_location: bool,
     pub peers: HashMap<Uuid, Connection>,
-    pub epochs: HashMap<Uuid, Uuid>,
-    pub list: List,
-    pub commands: HashMap<Uuid, Pending>,
     pub capture: Capture,
-    pub generation: u64,
     pub mismatch: bool,
     pub dirty: bool,
-    pub selected: Option<super::selection::Selection>,
-    pub visible: bool,
     pub ready: bool,
     pub lease: Uuid,
     pub entry: Option<u64>,
@@ -68,34 +62,36 @@ impl Service {
     pub(super) fn manual_offer_allowed(&self) -> bool {
         // On an old manual opt-out, require the current extension to reconnect
         // before accepting even an explicit menu offer. This grants no sharing.
-        self.settings.enabled != Some(false) || self.connected()
+        !self.opted_out || self.connected()
     }
     pub(super) fn hide_hint(&mut self, db: &rusqlite::Connection) -> Result<()> {
         if !self.hide_install_hint {
+            ensure!(db::save_preference(db, HIDE_HINT, &true)?);
             self.hide_install_hint = true;
             self.dirty = true;
-            ensure!(db::save_preference(db, HIDE_HINT, &true)?);
         }
         Ok(())
     }
     fn load_settings(&mut self, db: &rusqlite::Connection) -> Result<()> {
-        self.settings = db::preference(db, PREF)?.unwrap_or_default();
-        // A pre-migration registration wasn't an opt-in to sharing. Never
-        // revive dormant grants or rules when the host becomes available.
-        let p = &mut self.settings;
-        let shared =
-            p.show || p.mode != 0 || p.ask_location || !p.rules.is_empty() || !p.hidden.is_empty();
-        if p.enabled != Some(true) && shared {
-            *p = Settings {
-                enabled: p.enabled,
-                ..Settings::default()
-            };
-        }
+        // Read only the legacy flags needed for migration. Old grants and
+        // rule lists remain untouched for rollback, never sent to this extension.
+        let old: serde_json::Value = db::preference(db, PREF)?.unwrap_or_default();
+        self.opted_out = old["enabled"] == false;
+        let enabled = old["enabled"] == true;
+        let shared = enabled
+            && (old["show"] == true
+                || old["ask_location"] == true
+                || old["mode"].as_u64().is_some_and(|n| n > 0)
+                || ["rules", "hidden"]
+                    .iter()
+                    .any(|k| old[*k].as_array().is_some_and(|a| !a.is_empty())));
+        self.ask_location =
+            db::preference(db, ASK_LOCATION)?.unwrap_or(enabled && old["ask_location"] == true);
         self.hide_install_hint = db::preference(db, HIDE_HINT)?.unwrap_or(false);
         // Only options that required a live, capable peer, or a durable
         // browser handoff, prove the old installation actually connected.
         if !self.hide_install_hint
-            && (shared && p.enabled == Some(true)
+            && (shared
                 || db.query_row("SELECT EXISTS(SELECT 1 FROM firefox_handoffs)", [], |r| {
                     r.get::<_, bool>(0)
                 })?)
@@ -105,50 +101,10 @@ impl Service {
         }
         Ok(())
     }
-    fn register(&mut self, home: PathBuf, action: RegistrationAction) -> Result<()> {
-        ensure!(self.registering.is_none());
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        std::thread::Builder::new()
-            .name("browser-setup".into())
-            .spawn(move || {
-                use RegistrationAction::*;
-                let _ = tx.send((|| {
-                    match action {
-                        Check => (),
-                        Refresh | Repair => bridge::install(&home)?,
-                    }
-                    bridge::registration(&home)
-                })());
-            })?;
-        self.registering = Some(rx);
-        Ok(())
-    }
-    pub(super) fn save(&mut self, db: &rusqlite::Connection, next: Settings) -> Result<()> {
-        ensure!(
-            db::save_preference(db, PREF, &next)?,
-            "无法保存 Firefox 扩展设置"
-        );
-        if self.settings.grant != next.grant {
-            self.list = List::default();
-            self.commands.clear();
-            for c in self.peers.values_mut() {
-                c.snapshot = Default::default();
-            }
-        }
-        self.capture.invalidate();
-        self.lease = Uuid::new_v4();
-        self.settings = next;
-        self.dirty = true;
-        self.broadcast();
-        Ok(())
-    }
     pub(super) fn stop(&mut self) {
         for (_, c) in self.peers.drain() {
             c.peer.close();
         }
-        self.commands.clear();
-        self.list = List::default();
-        self.epochs.clear();
         self.capture.invalidate();
         self.mismatch = false;
         self.dirty = true;
@@ -165,24 +121,81 @@ impl State {
         s.service.lease = Uuid::new_v4();
         s.service.load_settings(db)?;
         s.service.capture = Capture::load(db)?;
-        s.service.refresh_after_activation = managed && !crate::enabled("WDECK_TRIAL");
+        s.service.dirty = !s.service.capture.intents.is_empty();
+        s.service.refresh_after_activation = s.listener_dir.is_some();
         Ok(s)
+    }
+    fn register(&mut self, home: PathBuf, action: RegistrationAction) -> Result<()> {
+        ensure!(self.service.registering.is_none());
+        ensure!(self.listener_dir.is_some() || matches!(action, RegistrationAction::Check));
+        let restart = self
+            .listener_dir
+            .as_ref()
+            .filter(|_| !self.inbox.listening())
+            .cloned();
+        if restart.is_some() {
+            // A terminated worker may still own the socket lock until its
+            // disconnect event is processed. Retire that generation first.
+            self.listener_lost();
+        }
+        let install = match action {
+            RegistrationAction::Refresh => true,
+            RegistrationAction::Repair => matches!(
+                self.service.registration,
+                Some(bridge::Registration::Missing | bridge::Registration::Outdated)
+            ),
+            RegistrationAction::Check => false,
+        };
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::Builder::new()
+            .name("browser-setup".into())
+            .spawn(move || {
+                let registration = (|| {
+                    if install {
+                        bridge::install(&home)?;
+                    }
+                    bridge::registration(&home)
+                })();
+                let listener = restart.and_then(|dir| Inbox::listen(&dir).ok());
+                let _ = tx.send(Outcome {
+                    registration,
+                    listener,
+                });
+            })?;
+        self.service.registering = Some(rx);
+        self.service.dirty = true;
+        Ok(())
+    }
+    fn poll_registration(&mut self) {
+        let s = &mut self.service;
+        let Some(rx) = &s.registering else { return };
+        let result = match rx.try_recv() {
+            Ok(outcome) => {
+                if let Some(inbox) = outcome.listener {
+                    self.inbox = inbox;
+                }
+                outcome.registration
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            Err(_) => Err(anyhow::anyhow!("setup stopped")),
+        };
+        s.registering = None;
+        s.dirty = true;
+        let Ok(status) = result else {
+            s.registration = None;
+            s.error = Some("无法核实本机通信组件或存在同名文件，请检查用户目录");
+            s.stop();
+            return;
+        };
+        s.registration = Some(status);
+        s.error = None;
+        if !s.enabled() {
+            s.stop();
+        }
     }
     pub(crate) fn exit_busy(&self) -> bool {
         let service = &self.service;
-        service.registering.is_some()
-            || service.refresh_after_activation
-            || service.selected.is_some()
-            || !service.commands.is_empty()
-    }
-    pub(crate) fn overflow(&self) -> bool {
-        self.service.list.overflow || self.service.peers.values().any(|c| c.snapshot.overflow)
-    }
-    pub(crate) fn tasks(&self) -> &[model::Task] {
-        &self.service.list.rows
-    }
-    pub(crate) fn rules(&self) -> &[model::Rule] {
-        &self.service.settings.rules
+        service.registering.is_some() || service.refresh_after_activation
     }
     pub(crate) fn intents(&self) -> &[model::Intent] {
         &self.service.capture.intents
@@ -190,23 +203,18 @@ impl State {
     pub(crate) fn status(&self) -> Status<'static> {
         use model::State::*;
         let s = &self.service;
-        let p = &s.settings;
         let busy = s.refresh_after_activation || s.registering.is_some();
-        let connected = s.connected();
-        let can_show = s.enabled() && s.live().any(|c| c.downloads);
+        let offline = self.listener_dir.is_some() && !self.inbox.listening();
+        let connected = !offline && s.connected();
         let (state, reason) = if connected {
-            (
-                Connected,
-                if self.overflow() {
-                    "部分任务未显示，请在 Firefox 中查看"
-                } else if p.show && !can_show {
-                    "请在 Firefox 中允许访问下载"
-                } else {
-                    ""
-                },
-            )
+            (Connected, "")
         } else if busy {
             (Waiting, "正在检查本机通信")
+        } else if offline {
+            (
+                Repair,
+                "本机通信监听未启动，请检查运行目录权限和同名文件后重新检测",
+            )
         } else if let Some(msg) = s.error {
             (Waiting, msg)
         } else if matches!(s.registration, Some(bridge::Registration::Outdated)) {
@@ -228,11 +236,7 @@ impl State {
             install_hint: published && !connected && !s.hide_install_hint,
             firefox_open: s.firefox_open,
             busy,
-            show: p.show,
-            can_show,
-            mode: p.mode,
-            can_capture: s.enabled() && s.live().any(|c| c.capture),
-            ask_location: p.ask_location,
+            ask_location: s.ask_location,
         }
     }
 }
@@ -278,24 +282,6 @@ fn release_url(raw: &str) -> Option<url::Url> {
     .then_some(u)
 }
 impl Core {
-    pub(crate) fn firefox_observed(&self) -> bool {
-        let browser = &self.browser_downloads;
-        !browser.service.peers.is_empty() || !browser.tasks().is_empty() || self.tasks.present(TASK)
-    }
-    fn registration_result(&mut self, result: Outcome) {
-        let s = &mut self.browser_downloads.service;
-        s.dirty = true;
-        let Ok(status) = result else {
-            s.error = Some("无法核实本机通信组件或存在同名文件，请检查用户目录");
-            s.stop();
-            return;
-        };
-        s.registration = Some(status);
-        s.error = None;
-        if !s.enabled() {
-            s.stop();
-        }
-    }
     pub(crate) fn browser_action(&mut self, role: Role, a: Action) -> Result<()> {
         if self.ending_session()
             || role != pages::DOWNLOADS
@@ -312,13 +298,12 @@ impl Core {
     fn apply_browser_action(&mut self, a: Action) -> Result<()> {
         use Action::*;
         let status = self.browser_downloads.status();
-        if a == HideInstallHint {
-            ensure!(status.install_hint && self.has_application(APP));
-            return self.browser_downloads.service.hide_hint(&self.db);
-        }
-        ensure!(!status.busy);
-        let s = &mut self.browser_downloads.service;
+        ensure!(!status.busy || a == HideInstallHint);
         match a {
+            HideInstallHint => {
+                ensure!(status.install_hint && self.has_application(APP));
+                self.browser_downloads.service.hide_hint(&self.db)?;
+            }
             Repair | Check => {
                 let op = if a == Repair {
                     ensure!(
@@ -330,7 +315,8 @@ impl Core {
                 } else {
                     RegistrationAction::Check
                 };
-                s.register(self.paths.home.clone(), op)?;
+                self.browser_downloads
+                    .register(self.paths.home.clone(), op)?;
             }
             Open | Install => {
                 ensure!(self.has_application(APP));
@@ -344,45 +330,22 @@ impl Core {
                     self.application(APP)?;
                 }
             }
-            Show(_) | Mode(_) | AskLocation(_) | AddRule(_) | ToggleRule(..) | RemoveRule(_) => {
-                // Revoking prior permissions never requires a working host.
-                let revoke = match a {
-                    Show(false) => status.show,
-                    Mode(0) => status.mode != 0,
-                    ToggleRule(id, false) | RemoveRule(id) => {
-                        s.settings.rules.iter().any(|r| r.id == id)
-                    }
-                    _ => false,
-                };
-                ensure!(s.enabled() || revoke);
-                if a == Show(true) {
-                    ensure!(status.can_show);
-                }
-                if matches!(
-                    a,
-                    Mode(1 | 2) | AskLocation(true) | AddRule(_) | ToggleRule(_, true)
-                ) {
-                    ensure!(status.can_capture);
-                }
-                let mut next = s.settings.clone();
-                next.apply(a)?;
-                // Only an explicit sharing action enables the legacy preference.
-                next.enabled = Some(true);
-                s.save(&self.db, next)?;
+            AskLocation(value) => {
+                let s = &mut self.browser_downloads.service;
+                ensure!(db::save_preference(&self.db, ASK_LOCATION, &value)?);
+                s.ask_location = value;
+                s.capture.invalidate();
+                s.lease = Uuid::new_v4();
+                s.dirty = true;
+                s.broadcast();
             }
             Recover(id) | Discard(id) => {
                 self.resolve_intent(id, matches!(a, Recover(_)))?;
-            }
-            _ => {
-                self.browser_control(a)?;
             }
         }
         Ok(())
     }
     pub(crate) fn poll_firefox(&mut self) -> Result<()> {
-        if self.browser_downloads.service.selected.is_some() {
-            self.apply_browser_file()?;
-        }
         let s = &mut self.browser_downloads.service;
         if s.refresh_after_activation
             && self.monitor.sequence > 0
@@ -390,69 +353,40 @@ impl Core {
             && s.registering.is_none()
         {
             s.refresh_after_activation = false;
-            if s.register(self.paths.home.clone(), RegistrationAction::Refresh)
+            if self
+                .browser_downloads
+                .register(self.paths.home.clone(), RegistrationAction::Refresh)
                 .is_err()
             {
-                s.error = Some("无法维护本机通信");
+                self.browser_downloads.service.error = Some("无法维护本机通信");
             }
         }
-        if let Some(rx) = &s.registering {
-            let result = match rx.try_recv() {
-                Ok(x) => Some(x),
-                Err(crossbeam_channel::TryRecvError::Empty) => None,
-                Err(_) => Some(Err(anyhow::anyhow!("setup stopped"))),
-            };
-            if let Some(result) = result {
-                s.registering = None;
-                self.registration_result(result);
-            }
-        }
+        self.browser_downloads.poll_registration();
         let s = &mut self.browser_downloads.service;
         let open = self.tasks.desktop_runs.contains_key(TASK);
         if s.firefox_open != open {
             s.firefox_open = open;
             s.dirty = true;
         }
-        if s.peers.is_empty() && !s.dirty && s.commands.is_empty() {
-            return Ok(());
-        }
         if !s.peers.is_empty() {
-            let visible = self.focus.valid(self.focus.epoch, pages::DOWNLOADS)
-                && matches!(
-                    self.pages.view_ref(pages::DOWNLOADS),
-                    Some(View::Download(
-                        pages::download::Screen::List
-                            | pages::download::Screen::Firefox(
-                                _,
-                                _,
-                                _,
-                                pages::download::TaskPage::Detail | pages::download::TaskPage::Menu
-                            )
-                    ))
-                );
             let ready = self.capture_ready();
             let entry = self.pages.tool_entry(pages::DOWNLOADS);
             let s = &mut self.browser_downloads.service;
-            if visible != s.visible || ready != s.ready || entry != s.entry {
-                if ready != s.ready || entry != s.entry {
-                    s.capture.invalidate();
-                    s.entry = entry;
-                    s.lease = Uuid::new_v4();
-                }
-                s.visible = visible;
+            if ready != s.ready || entry != s.entry {
+                s.capture.invalidate();
+                s.entry = entry;
+                s.lease = Uuid::new_v4();
                 s.ready = ready;
                 s.broadcast();
             }
-            self.poll_captures()?;
         }
+        self.poll_captures()?;
         let s = &mut self.browser_downloads.service;
-        s.dirty |= s.list.expire_rates(s.visible, now_ns());
-        if !s.dirty && s.commands.is_empty() {
+        if !s.dirty {
             return Ok(());
         }
         let now = now_ns();
-        s.expire_commands(now);
-        if s.dirty && now >= s.repaint {
+        if now >= s.repaint {
             s.dirty = false;
             s.repaint = now + SECOND / 5;
             self.refresh_browser_downloads()?;
@@ -462,6 +396,8 @@ impl Core {
     }
     pub(super) fn capture_ready(&self) -> bool {
         self.downloads.accepting()
+            && !self.updater.frontend.writing()
+            && self.monitor.seat.accepts_input()
             && !self.download_leaving()
             && !self.control.idle.sleep_in_progress(Instant::now())
             && !self.ending_session()
@@ -482,6 +418,172 @@ mod tests {
         Ok(db)
     }
 
+    use std::{path::Path, thread, time::Duration};
+    fn check(state: &mut State, home: &Path, action: RegistrationAction) -> Result<()> {
+        state.register(home.to_owned(), action)?;
+        assert!(state.status().busy);
+        assert!(state
+            .register(home.to_owned(), RegistrationAction::Check)
+            .is_err());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.status().busy {
+            state.poll_registration();
+            ensure!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn listener_conflict_and_disconnect_are_recoverable_without_replacing_live_peers() -> Result<()>
+    {
+        use super::super::transport::Event;
+        use std::{
+            fs,
+            io::{BufRead, BufReader, Write},
+            os::unix::{
+                fs::{MetadataExt, PermissionsExt},
+                net::UnixStream,
+            },
+        };
+        if !crate::test_process::enter(|program| {
+            let mut cmd = std::process::Command::new(program);
+            cmd.env_remove("WDECK_TRIAL").env("WD_ISOLATED", "1");
+            cmd
+        })? {
+            return Ok(());
+        }
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        let socket = root.join("wdeck-downloads.sock");
+        let unmanaged = State::new(false, &root.join("wdeck"));
+        assert!(unmanaged.listener_dir.is_none());
+        assert!(!unmanaged.inbox.listening());
+        fs::write(&socket, "preserve")?;
+        let mut state = State::new(true, &root.join("wdeck"));
+        check(&mut state, root, RegistrationAction::Refresh)?;
+        assert!(state.service.enabled());
+        assert_eq!(state.status().state, model::State::Repair);
+        assert!(state.status().reason.contains("监听"));
+        check(&mut state, root, RegistrationAction::Repair)?;
+        assert_eq!(fs::read_to_string(&socket)?, "preserve");
+        assert!(!state.inbox.listening());
+        fs::remove_file(&socket)?;
+        check(&mut state, root, RegistrationAction::Check)?;
+        assert!(state.inbox.listening());
+        assert_eq!(state.status().state, model::State::Waiting);
+        let inode = fs::metadata(&socket)?.ino();
+        let mut client = UnixStream::connect(&socket)?;
+        let wait = Duration::from_secs(3);
+        client.set_read_timeout(Some(wait))?;
+        let hello = json!({"type":"hello","version":3,"profile":Uuid::new_v4()});
+        writeln!(client, "{hello}")?;
+        let Event::Connected { peer, hello } = state.inbox.connections.recv_timeout(wait)? else {
+            anyhow::bail!("expected hello");
+        };
+        let db = preferences()?;
+        state.service.connect(&db, peer, hello)?;
+        let mut lines = BufReader::new(client).lines();
+        let welcome: serde_json::Value = serde_json::from_str(&lines.next().unwrap()?)?;
+        assert_eq!(welcome["type"], "welcome");
+        check(&mut state, root, RegistrationAction::Check)?;
+        assert_eq!(fs::metadata(&socket)?.ino(), inode);
+        assert_eq!(state.status().state, model::State::Connected);
+        assert_eq!(state.service.peers.len(), 1);
+        state.inbox.interrupt();
+        assert!(matches!(
+            state.inbox.connections.recv_timeout(wait)?,
+            Event::Disconnected { .. }
+        ));
+        assert_ne!(state.status().state, model::State::Connected);
+        assert!(matches!(
+            state.inbox.connections.recv_timeout(wait),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
+        state.listener_lost();
+        assert_eq!(state.status().state, model::State::Repair);
+        check(&mut state, root, RegistrationAction::Repair)?;
+        assert!(state.inbox.listening());
+        assert_eq!(state.status().state, model::State::Waiting);
+        assert_eq!(db::preference(&db, HIDE_HINT)?, Some(true));
+        assert!(state.service.hide_install_hint);
+        Ok(())
+    }
+
+    #[test]
+    fn trials_cannot_reactivate_the_browser_listener() -> Result<()> {
+        if !crate::test_process::enter(|program| {
+            let mut cmd = std::process::Command::new(program);
+            cmd.env("WDECK_TRIAL", "1");
+            cmd
+        })? {
+            return Ok(());
+        }
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+        let mut state = State::new(true, &root.join("wdeck"));
+        assert!(state.listener_dir.is_none());
+        check(&mut state, root, RegistrationAction::Check)?;
+        assert_eq!(
+            state.service.registration,
+            Some(bridge::Registration::Missing)
+        );
+        for action in [RegistrationAction::Repair, RegistrationAction::Refresh] {
+            assert!(state.register(root.to_owned(), action).is_err());
+        }
+        assert!(!state.inbox.listening());
+        assert_eq!(root.read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn earlier_pending_downloads_and_existing_receipts_remain_readable() -> Result<()> {
+        let db = preferences()?;
+        let profile = Uuid::new_v4().to_string();
+        for result in ["pending", "queued", "rejected"] {
+            db.execute(
+                "INSERT INTO firefox_handoffs VALUES(?1,?2,?3,?4)",
+                rusqlite::params![
+                    Uuid::new_v4().to_string(),
+                    profile,
+                    (result == "pending").then_some("https://example.org/old.zip"),
+                    result
+                ],
+            )?;
+        }
+        let capture = Capture::load(&db)?;
+        assert_eq!(capture.intents.len(), 1);
+        assert_eq!(capture.intents[0].name, "old.zip");
+        assert_eq!(capture.intents[0].origin, "example.org");
+        let old = json!({"enabled":true,"ask_location":true,"rules":[]});
+        db::set(&db, PREF, &old)?;
+        let mut s = Service::default();
+        s.load_settings(&db)?;
+        assert!(s.ask_location);
+        db::set(&db, ASK_LOCATION, &false)?;
+        s.load_settings(&db)?;
+        assert!(!s.ask_location);
+        assert_eq!(db::preference(&db, PREF)?, Some(old));
+        Ok(())
+    }
+    #[test]
+    fn failed_hint_write_remains_retryable() -> Result<()> {
+        let db = preferences()?;
+        let mut service = Service::default();
+        db.execute_batch("PRAGMA query_only=ON")?;
+        assert!(service.hide_hint(&db).is_err());
+        assert!(!service.hide_install_hint);
+        db.execute_batch("PRAGMA query_only=OFF")?;
+        service.hide_hint(&db)?;
+        let mut restored = Service::default();
+        restored.load_settings(&db)?;
+        assert!(restored.hide_install_hint);
+        Ok(())
+    }
+
     #[test]
     fn registration_alone_does_not_imply_connection_or_sharing() -> Result<()> {
         let db = preferences()?;
@@ -493,7 +595,7 @@ mod tests {
         service.firefox_open = true;
         assert!(!service.hide_install_hint);
         assert!(service.enabled());
-        assert!(!service.settings.show);
+        assert!(!service.ask_location);
         assert_eq!(state.status().state, model::State::Waiting);
         assert_eq!(db::preference::<bool>(&db, HIDE_HINT)?, None);
         for enabled in [Some(false), None] {
@@ -508,8 +610,7 @@ mod tests {
             s.load_settings(&db)?;
             assert!(!s.hide_install_hint);
             assert_eq!(s.manual_offer_allowed(), enabled.is_none());
-            assert!(!s.settings.show && !s.settings.ask_location && s.settings.rules.is_empty());
-            assert_eq!(s.settings.mode, 0);
+            assert!(!s.ask_location);
         }
         Ok(())
     }
@@ -540,7 +641,7 @@ mod tests {
             assert_eq!(db::preference(&db, PREF)?, Some(old));
             assert_eq!(db::preference(&db, HIDE_HINT)?, Some(true));
             // Rewriting legacy preferences on an older frontend must not rearm it.
-            db::set(&db, PREF, &Settings::default())?;
+            db::set(&db, PREF, &json!({}))?;
             let mut next = Service::default();
             next.load_settings(&db)?;
             assert!(next.hide_install_hint);
@@ -567,8 +668,7 @@ mod tests {
         let (server, client) = UnixStream::pair()?;
         client.set_read_timeout(Some(wait))?;
         let (events, rx) = Events::channel();
-        let hello = json!({"type":"hello","version":2,"profile":Uuid::new_v4(),
-            "epoch":Uuid::new_v4(),"downloads":true,"capture":true});
+        let hello = json!({"type":"hello","version":3,"profile":Uuid::new_v4()});
         let worker =
             std::thread::spawn(move || transport::serve(server.into(), &events, hello, &[]));
         let Event::Connected { peer, hello } = rx.recv_timeout(wait)? else {
@@ -580,16 +680,14 @@ mod tests {
         assert_eq!(db::preference(&db, HIDE_HINT)?, Some(true));
         let mut lines = BufReader::new(client).lines();
         let config: serde_json::Value = serde_json::from_str(&lines.nth(1).unwrap()?)?;
-        assert_eq!(config["show"], false);
-        assert_eq!(config["mode"], "off");
-        assert_eq!(config["rules"], json!([]));
+        assert_eq!(config["ready"], false);
+        assert_eq!(config.as_object().unwrap().len(), 4);
         drop(lines);
         assert!(matches!(rx.recv_timeout(wait)?, Event::Disconnected { .. }));
         worker.join().unwrap()?;
         // The disconnect event can still be waiting in the session queue.
         assert_eq!(state.status().state, model::State::Waiting);
         assert!(!state.service.manual_offer_allowed());
-        assert!(!state.status().can_capture && !state.status().can_show);
         Ok(())
     }
 

@@ -62,12 +62,12 @@ fn desktop_launch_keeps_the_x11_session_route_and_run_identity() -> anyhow::Resu
     fs::write(
         root.join("probe.py"),
         r#"
-import os, socket
+import os, socket, sys
 os.chdir(os.environ['HOME'])
 with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
     s.settimeout(5)
     s.bind(str(os.getpid()))
-    s.sendto(str(os.getpid()).encode(), 'ready')
+    s.sendto((str(os.getpid()) + " " + " ".join(sys.argv[1:])).encode(), 'ready')
     s.recv(1)
 "#,
     )?;
@@ -89,12 +89,25 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
             root.join("wdeck/proxy.json"),
             serde_json::to_vec(&settings)?,
         )?;
+        let url = url::Url::parse("https://example.org/firefox.xpi")?;
+        let page = |existing| {
+            Some(InstallPage {
+                url: url.clone(),
+                existing,
+            })
+        };
+        let cold = if proxy.is_some() { page(None) } else { None };
         runtime
             .requests
-            .send(Start::Desktop(app.clone(), Instant::now() + timeout, None))?;
-        let mut bytes = [0; 16];
-        let n = socket.recv(&mut bytes)?;
-        let pid = std::str::from_utf8(&bytes[..n])?.parse()?;
+            .send(Start::Desktop(app.clone(), Instant::now() + timeout, cold))?;
+        let receive = |expected: &str| -> anyhow::Result<u32> {
+            let mut bytes = [0; 128];
+            let n = socket.recv(&mut bytes)?;
+            let (pid, arg) = std::str::from_utf8(&bytes[..n])?.split_once(' ').unwrap();
+            assert_eq!(arg, expected);
+            Ok(pid.parse()?)
+        };
+        let pid = receive(if proxy.is_some() { url.as_str() } else { "" })?;
         let id = launch::inspect_process(pid)?;
         let env = fs::read_to_string(format!("/proc/{pid}/environ"))?;
         let value = |key: &str| {
@@ -110,6 +123,29 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
         else {
             anyhow::bail!("desktop did not acquire its observed process");
         };
+        // A stale request must not replace the observed run. The next request
+        // must hand off exactly one URL and keep the same run marker.
+        runtime.requests.send(Start::Desktop(
+            app.clone(),
+            Instant::now() + timeout,
+            page(Some(Uuid::new_v4())),
+        ))?;
+        assert!(matches!(
+            runtime.messages.recv_timeout(timeout)?,
+            Update::Warning(_)
+        ));
+        runtime.requests.send(Start::Desktop(
+            app.clone(),
+            Instant::now() + timeout,
+            page(Some(token)),
+        ))?;
+        let forwarded = receive(url.as_str())?;
+        assert_ne!(forwarded, pid);
+        assert_eq!(
+            desktop_token(launch::inspect_process(forwarded)?),
+            Some(token)
+        );
+        socket.send_to(b"done", root.join(forwarded.to_string()))?;
         socket.send_to(b"done", root.join(pid.to_string()))?;
         runtime.drain_for_switch()?;
         assert_eq!(task, "app:probe.desktop");

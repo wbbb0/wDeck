@@ -27,6 +27,11 @@ use wdeck_protocol::Runner;
 
 pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(90);
 const EXPIRED: &str = "启动准备超时，已取消";
+pub struct InstallPage {
+    pub url: url::Url,
+    pub existing: Option<Uuid>,
+}
+
 pub enum Start {
     CloseNested {
         task: String,
@@ -41,7 +46,7 @@ pub enum Start {
         permit: Option<Permit>,
     },
     Game(Box<Record>, Instant, Option<Ticket>),
-    Desktop(wdeck_browse::DesktopApp, Instant, Option<url::Url>),
+    Desktop(wdeck_browse::DesktopApp, Instant, Option<InstallPage>),
     Client,
     SteamLibrary(Instant),
     SteamListInstall(Box<crate::steam_list::Install>),
@@ -1447,30 +1452,40 @@ impl Runtime {
                             });
                         }
                         Start::Desktop(app, deadline, install) => {
-                            let token = Uuid::new_v4();
                             let task = format!("app:{}", app.id);
                             let result = desk_tx.clone();
-                            desktop.insert(
-                                task.clone(),
-                                Desktop {
-                                    id: app.id.clone(),
-                                    token,
-                                    start: Instant::now(),
-                                    seen: false,
-                                    opening: true,
-                                    last: vec![],
-                                },
-                            );
-                            let group = groups.as_ref().and_then(|g| g.child());
+                            let existing = install.as_ref().and_then(|page| page.existing);
+                            let (token, members, group) = if let Some(token) = existing {
+                                let Some(run) = desktop.get_mut(&task).filter(|run| {
+                                    run.token == token && !run.opening && !run.last.is_empty()
+                                }) else {
+                                    let _ =
+                                        tx.send(Update::Warning("Firefox 状态已变化，请稍后重试"));
+                                    continue;
+                                };
+                                run.opening = true;
+                                (token, run.last.clone(), None)
+                            } else {
+                                let token = Uuid::new_v4();
+                                desktop.insert(
+                                    task.clone(),
+                                    Desktop {
+                                        id: app.id.clone(),
+                                        token,
+                                        start: Instant::now(),
+                                        seen: false,
+                                        opening: true,
+                                        last: vec![],
+                                    },
+                                );
+                                (token, vec![], groups.as_ref().and_then(|g| g.child()))
+                            };
                             if let Some(group) = &group {
                                 let _ = tx.send(Update::Resources(task.clone(), group.clone()));
                             }
                             thread::spawn(move || {
                                 let mut reason = "无法打开该应用";
                                 let launched = app.launch_with(token, deadline, |cmd| {
-                                    if let Some(url) = install {
-                                        cmd.arg(url.as_str());
-                                    }
                                     launch::configure_x11(cmd);
                                     let route = wdeck_proxy::network::launch_policy(
                                         wdeck_proxy::Scope::System,
@@ -1480,6 +1495,16 @@ impl Runtime {
                                     })?;
                                     if let wdeck_proxy::PolicyRoute::Apply(route) = route {
                                         route.apply(cmd);
+                                    }
+                                    if let Some(page) = install {
+                                        reason = "无法打开 Firefox 扩展安装页";
+                                        anyhow::ensure!(
+                                            page.existing.is_none()
+                                                || members
+                                                    .iter()
+                                                    .any(|&p| desktop_token(p) == Some(token))
+                                        );
+                                        cmd.arg(page.url.as_str());
                                     }
                                     if let Some(group) = group {
                                         group.attach(cmd);
@@ -1596,9 +1621,13 @@ impl Runtime {
                     };
                     app.opening = false;
                     app.start = Instant::now();
-                    if let (false, Err(reason)) = (app.seen, result) {
-                        desktop.remove(&task);
-                        let _ = tx.send(Update::Error(task, reason));
+                    if let Err(reason) = result {
+                        if app.seen {
+                            let _ = tx.send(Update::Warning(reason));
+                        } else {
+                            desktop.remove(&task);
+                            let _ = tx.send(Update::Error(task, reason));
+                        }
                     }
                 }
                 for (task, result) in open_rx.try_iter() {

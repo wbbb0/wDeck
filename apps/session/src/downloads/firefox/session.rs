@@ -5,7 +5,7 @@ use super::{
     native::List,
     now_ns,
     wire::{Connection, Pending},
-    State, SECOND,
+    State, APP, SECOND,
 };
 use crate::{
     db,
@@ -18,14 +18,14 @@ use std::{collections::HashMap, path::PathBuf, time::Instant};
 use uuid::Uuid;
 
 const PREF: &str = "firefox-downloads";
-const APP: &str = "org.mozilla.firefox.desktop";
+// Keep this independent of the sharing preferences, including writes by older releases.
+const HIDE_HINT: &str = "firefox-downloads.hideInstallHint";
+const TASK: &str = "app:org.mozilla.firefox.desktop";
 #[derive(Clone, Copy)]
 enum RegistrationAction {
-    Enable,
     Repair,
     Refresh,
     Check,
-    Disable,
 }
 type Outcome = Result<bridge::Registration>;
 
@@ -50,15 +50,60 @@ pub(super) struct Service {
     pub repaint: u64,
     refresh_after_activation: bool,
     firefox_open: bool,
+    hide_install_hint: bool,
     registration: Option<bridge::Registration>,
-    registering: Option<(RegistrationAction, Receiver<Outcome>)>,
+    registering: Option<Receiver<Outcome>>,
     error: Option<&'static str>,
 }
 impl Service {
     pub fn enabled(&self) -> bool {
-        self.settings.enabled == Some(true)
-            && self.error.is_none()
-            && matches!(self.registration, Some(bridge::Registration::Ready))
+        self.error.is_none() && matches!(self.registration, Some(bridge::Registration::Ready))
+    }
+    fn live(&self) -> impl Iterator<Item = &Connection> {
+        self.peers.values().filter(|c| c.peer.is_open())
+    }
+    fn connected(&self) -> bool {
+        self.enabled() && self.live().next().is_some()
+    }
+    pub(super) fn manual_offer_allowed(&self) -> bool {
+        // On an old manual opt-out, require the current extension to reconnect
+        // before accepting even an explicit menu offer. This grants no sharing.
+        self.settings.enabled != Some(false) || self.connected()
+    }
+    pub(super) fn hide_hint(&mut self, db: &rusqlite::Connection) -> Result<()> {
+        if !self.hide_install_hint {
+            self.hide_install_hint = true;
+            self.dirty = true;
+            ensure!(db::save_preference(db, HIDE_HINT, &true)?);
+        }
+        Ok(())
+    }
+    fn load_settings(&mut self, db: &rusqlite::Connection) -> Result<()> {
+        self.settings = db::preference(db, PREF)?.unwrap_or_default();
+        // A pre-migration registration wasn't an opt-in to sharing. Never
+        // revive dormant grants or rules when the host becomes available.
+        let p = &mut self.settings;
+        let shared =
+            p.show || p.mode != 0 || p.ask_location || !p.rules.is_empty() || !p.hidden.is_empty();
+        if p.enabled != Some(true) && shared {
+            *p = Settings {
+                enabled: p.enabled,
+                ..Settings::default()
+            };
+        }
+        self.hide_install_hint = db::preference(db, HIDE_HINT)?.unwrap_or(false);
+        // Only options that required a live, capable peer, or a durable
+        // browser handoff, prove the old installation actually connected.
+        if !self.hide_install_hint
+            && (shared && p.enabled == Some(true)
+                || db.query_row("SELECT EXISTS(SELECT 1 FROM firefox_handoffs)", [], |r| {
+                    r.get::<_, bool>(0)
+                })?)
+        {
+            // Do not fail a session start if storage is temporarily read-only.
+            let _ = self.hide_hint(db);
+        }
+        Ok(())
     }
     fn register(&mut self, home: PathBuf, action: RegistrationAction) -> Result<()> {
         ensure!(self.registering.is_none());
@@ -70,14 +115,12 @@ impl Service {
                 let _ = tx.send((|| {
                     match action {
                         Check => (),
-                        Enable | Repair => bridge::install(&home)?,
-                        Refresh => bridge::install(&home)?,
-                        Disable => bridge::disable(&home)?,
+                        Refresh | Repair => bridge::install(&home)?,
                     }
                     bridge::registration(&home)
                 })());
             })?;
-        self.registering = Some((action, rx));
+        self.registering = Some(rx);
         Ok(())
     }
     pub(super) fn save(&mut self, db: &rusqlite::Connection, next: Settings) -> Result<()> {
@@ -120,7 +163,7 @@ impl State {
     ) -> Result<Self> {
         let mut s = Self::new(managed, &paths.runtime);
         s.service.lease = Uuid::new_v4();
-        s.service.settings = db::preference(db, PREF)?.unwrap_or_default();
+        s.service.load_settings(db)?;
         s.service.capture = Capture::load(db)?;
         s.service.refresh_after_activation = managed && !crate::enabled("WDECK_TRIAL");
         Ok(s)
@@ -144,48 +187,51 @@ impl State {
     pub(crate) fn intents(&self) -> &[model::Intent] {
         &self.service.capture.intents
     }
-    pub(crate) fn status(&self) -> Status<'_> {
+    pub(crate) fn status(&self) -> Status<'static> {
         use model::State::*;
         let s = &self.service;
         let p = &s.settings;
-        let connected = !s.peers.is_empty();
-        let (state, reason) = if let Some(msg) = s.error {
-            (Repair, msg)
-        } else if p.enabled != Some(true) {
-            (Disabled, "")
-        } else if s.refresh_after_activation || s.registering.is_some() {
-            (Waiting, "正在检查本机通信")
-        } else if matches!(s.registration, Some(bridge::Registration::Outdated)) {
-            (Repair, "本机通信组件版本已变化，请修复")
-        } else if !s.enabled() {
-            (Repair, "找不到本机通信组件")
-        } else if connected {
+        let busy = s.refresh_after_activation || s.registering.is_some();
+        let connected = s.connected();
+        let can_show = s.enabled() && s.live().any(|c| c.downloads);
+        let (state, reason) = if connected {
             (
                 Connected,
-                if s.list.overflow || s.peers.values().any(|c| c.snapshot.overflow) {
+                if self.overflow() {
                     "部分任务未显示，请在 Firefox 中查看"
-                } else if p.show && !s.peers.values().any(|c| c.downloads) {
+                } else if p.show && !can_show {
                     "请在 Firefox 中允许访问下载"
                 } else {
                     ""
                 },
             )
+        } else if busy {
+            (Waiting, "正在检查本机通信")
+        } else if let Some(msg) = s.error {
+            (Waiting, msg)
+        } else if matches!(s.registration, Some(bridge::Registration::Outdated)) {
+            (Repair, "本机通信组件版本已变化，请修复")
+        } else if matches!(s.registration, Some(bridge::Registration::Missing)) {
+            (Repair, "找不到本机通信组件")
         } else if s.mismatch {
             (Outdated, "请更新 Firefox 扩展")
         } else if s.firefox_open {
-            (Waiting, "本机通信已启用，等待扩展连接")
+            (Waiting, "请在 Firefox 的扩展面板中选择「重新连接」")
         } else {
-            (Waiting, "本机通信已启用，请打开 Firefox")
+            (Waiting, "")
         };
+        let published = release().is_some();
         Status {
             state,
             reason,
-            published: release().is_some(),
-            busy: s.refresh_after_activation || s.registering.is_some(),
+            published,
+            install_hint: published && !connected && !s.hide_install_hint,
+            firefox_open: s.firefox_open,
+            busy,
             show: p.show,
-            can_show: s.enabled() && s.peers.values().any(|c| c.downloads),
+            can_show,
             mode: p.mode,
-            can_capture: s.enabled() && s.peers.values().any(|c| c.capture),
+            can_capture: s.enabled() && s.live().any(|c| c.capture),
             ask_location: p.ask_location,
         }
     }
@@ -194,13 +240,27 @@ impl State {
 // Only a reviewed, pinned distribution descriptor in the signed running build
 // can supply a link. Firefox makes the final signature and install decision.
 fn release() -> Option<url::Url> {
+    static LINK: std::sync::OnceLock<Option<url::Url>> = std::sync::OnceLock::new();
+    LINK.get_or_init(|| release_url(include_str!("release.json")))
+        .clone()
+}
+fn release_url(raw: &str) -> Option<url::Url> {
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Release {
         url: String,
         sha256: String,
         version: String,
     }
-    let r: Release = serde_json::from_str(include_str!("release.json")).ok()?;
+    let r: Release = serde_json::from_str(raw).ok()?;
+    let source = r.url.strip_prefix("https://")?;
+    if r.url.len() > 2048
+        || !r.url.bytes().all(|c| c.is_ascii_graphic() && c != b'\\')
+        || source.split('/').next()?.contains('@')
+        || source.starts_with('/')
+    {
+        return None;
+    }
     let u = url::Url::parse(&r.url).ok()?;
     (r.sha256.len() == 64
         && r.sha256.bytes().all(|x| x.is_ascii_hexdigit())
@@ -208,7 +268,8 @@ fn release() -> Option<url::Url> {
             == serde_json::from_str::<serde_json::Value>(include_str!("extension/manifest.json"))
                 .ok()?["version"]
                 .as_str()?
-        && u.scheme() == "https"
+        && u.port() != Some(0)
+        && u.has_host()
         && u.username().is_empty()
         && u.password().is_none()
         && u.query().is_none()
@@ -219,34 +280,21 @@ fn release() -> Option<url::Url> {
 impl Core {
     pub(crate) fn firefox_observed(&self) -> bool {
         let browser = &self.browser_downloads;
-        !browser.service.peers.is_empty()
-            || !browser.tasks().is_empty()
-            || self.tasks.present("app:org.mozilla.firefox.desktop")
+        !browser.service.peers.is_empty() || !browser.tasks().is_empty() || self.tasks.present(TASK)
     }
-    fn registration_result(&mut self, op: RegistrationAction, result: Outcome) -> Result<()> {
+    fn registration_result(&mut self, result: Outcome) {
         let s = &mut self.browser_downloads.service;
         s.dirty = true;
-        s.mismatch = false;
         let Ok(status) = result else {
             s.error = Some("无法核实本机通信组件或存在同名文件，请检查用户目录");
             s.stop();
-            return Ok(());
+            return;
         };
         s.registration = Some(status);
         s.error = None;
-        if matches!(op, RegistrationAction::Enable | RegistrationAction::Repair) {
-            let next = Settings {
-                enabled: Some(true),
-                ..s.settings.clone()
-            };
-            if s.save(&self.db, next).is_err() {
-                s.error = Some("无法保存本机通信设置");
-            }
-        }
         if !s.enabled() {
             s.stop();
         }
-        Ok(())
     }
     pub(crate) fn browser_action(&mut self, role: Role, a: Action) -> Result<()> {
         if self.ending_session()
@@ -264,55 +312,62 @@ impl Core {
     fn apply_browser_action(&mut self, a: Action) -> Result<()> {
         use Action::*;
         let status = self.browser_downloads.status();
+        if a == HideInstallHint {
+            ensure!(status.install_hint && self.has_application(APP));
+            return self.browser_downloads.service.hide_hint(&self.db);
+        }
         ensure!(!status.busy);
         let s = &mut self.browser_downloads.service;
         match a {
-            Enable | Repair | Check | Disable => {
-                let op = match a {
-                    Disable => {
-                        s.save(
-                            &self.db,
-                            Settings {
-                                enabled: Some(false),
-                                ..Default::default()
-                            },
-                        )?;
-                        s.stop();
-                        self.close_browser_offers();
-                        RegistrationAction::Disable
-                    }
-                    Enable => RegistrationAction::Enable,
-                    Repair => RegistrationAction::Repair,
-                    _ => RegistrationAction::Check,
+            Repair | Check => {
+                let op = if a == Repair {
+                    ensure!(
+                        self.managed
+                            && !crate::enabled("WDECK_TRIAL")
+                            && status.state == model::State::Repair
+                    );
+                    RegistrationAction::Repair
+                } else {
+                    RegistrationAction::Check
                 };
-                self.browser_downloads
-                    .service
-                    .register(self.paths.home.clone(), op)?;
+                s.register(self.paths.home.clone(), op)?;
             }
             Open | Install => {
                 ensure!(self.has_application(APP));
                 if a == Install {
+                    ensure!(status.state != model::State::Connected);
                     let url = release().ok_or_else(|| anyhow::anyhow!("Firefox 扩展尚未发布"))?;
                     self.open_firefox_install(url)?;
-                } else if self.tasks.desktop_runs.contains_key(&format!("app:{APP}")) {
-                    self.go(&format!("app:{APP}"))?;
+                } else if self.tasks.desktop_runs.contains_key(TASK) {
+                    self.go(TASK)?;
                 } else {
                     self.application(APP)?;
                 }
             }
             Show(_) | Mode(_) | AskLocation(_) | AddRule(_) | ToggleRule(..) | RemoveRule(_) => {
-                ensure!(s.enabled());
+                // Revoking prior permissions never requires a working host.
+                let revoke = match a {
+                    Show(false) => status.show,
+                    Mode(0) => status.mode != 0,
+                    ToggleRule(id, false) | RemoveRule(id) => {
+                        s.settings.rules.iter().any(|r| r.id == id)
+                    }
+                    _ => false,
+                };
+                ensure!(s.enabled() || revoke);
                 if a == Show(true) {
-                    ensure!(s.peers.values().any(|c| c.downloads));
+                    ensure!(status.can_show);
                 }
                 if matches!(
                     a,
                     Mode(1 | 2) | AskLocation(true) | AddRule(_) | ToggleRule(_, true)
                 ) {
-                    ensure!(s.peers.values().any(|c| c.capture));
+                    ensure!(status.can_capture);
                 }
                 let mut next = s.settings.clone();
                 next.apply(a)?;
+                // Only an explicit sharing action enables the legacy preference.
+                next.enabled = Some(true);
                 s.save(&self.db, next)?;
             }
             Recover(id) | Discard(id) => {
@@ -341,35 +396,25 @@ impl Core {
                 s.error = Some("无法维护本机通信");
             }
         }
-        if let Some((op, rx)) = &s.registering {
+        if let Some(rx) = &s.registering {
             let result = match rx.try_recv() {
                 Ok(x) => Some(x),
                 Err(crossbeam_channel::TryRecvError::Empty) => None,
                 Err(_) => Some(Err(anyhow::anyhow!("setup stopped"))),
             };
             if let Some(result) = result {
-                let op = *op;
                 s.registering = None;
-                self.registration_result(op, result)?;
+                self.registration_result(result);
             }
         }
         let s = &mut self.browser_downloads.service;
-        if s.peers.is_empty()
-            && !s.dirty
-            && s.registering.is_none()
-            && s.settings.enabled != Some(true)
-            && s.summary.is_none()
-        {
-            return Ok(());
-        }
-        let open = self
-            .tasks
-            .desktop_runs
-            .keys()
-            .any(|k| k == "app:org.mozilla.firefox.desktop");
+        let open = self.tasks.desktop_runs.contains_key(TASK);
         if s.firefox_open != open {
             s.firefox_open = open;
             s.dirty = true;
+        }
+        if s.peers.is_empty() && !s.dirty && s.commands.is_empty() {
+            return Ok(());
         }
         if !s.peers.is_empty() {
             let visible = self.focus.valid(self.focus.epoch, pages::DOWNLOADS)
@@ -421,5 +466,152 @@ impl Core {
             && !self.control.idle.sleep_in_progress(Instant::now())
             && !self.ending_session()
             && self.pages.management_task(pages::DOWNLOADS).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    fn preferences() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE preferences(name TEXT PRIMARY KEY,value TEXT NOT NULL)")?;
+        crate::downloads::install_schema(&db)?;
+        Ok(db)
+    }
+
+    #[test]
+    fn registration_alone_does_not_imply_connection_or_sharing() -> Result<()> {
+        let db = preferences()?;
+        let mut state = State::default();
+        let service = &mut state.service;
+        db::set(&db, PREF, &json!({"enabled":true}))?;
+        service.load_settings(&db)?;
+        service.registration = Some(bridge::Registration::Ready);
+        service.firefox_open = true;
+        assert!(!service.hide_install_hint);
+        assert!(service.enabled());
+        assert!(!service.settings.show);
+        assert_eq!(state.status().state, model::State::Waiting);
+        assert_eq!(db::preference::<bool>(&db, HIDE_HINT)?, None);
+        for enabled in [Some(false), None] {
+            db::set(
+                &db,
+                PREF,
+                &json!({"enabled":enabled,"show":true,"mode":2,
+                "ask_location":true,"rules":[{"id":Uuid::new_v4(),"origin":"https://example.org",
+                "url":"https://example.org/sample.zip","enabled":true}]}),
+            )?;
+            let mut s = Service::default();
+            s.load_settings(&db)?;
+            assert!(!s.hide_install_hint);
+            assert_eq!(s.manual_offer_allowed(), enabled.is_none());
+            assert!(!s.settings.show && !s.settings.ask_location && s.settings.rules.is_empty());
+            assert_eq!(s.settings.mode, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_peer_evidence_or_dismissal_without_changing_old_grants() -> Result<()> {
+        for old in [
+            json!({"enabled":true,"show":true}),
+            json!({"enabled":true,"mode":1}),
+            json!({"enabled":false}),
+            json!({}),
+        ] {
+            let db = preferences()?;
+            db::set(&db, PREF, &old)?;
+            if old["enabled"] == false {
+                db.execute(
+                    "INSERT INTO firefox_handoffs VALUES(?1,?2,NULL,'rejected')",
+                    [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()],
+                )?;
+            }
+            let mut s = Service::default();
+            s.load_settings(&db)?;
+            if old == json!({}) {
+                assert!(!s.hide_install_hint);
+                s.hide_hint(&db)?;
+            }
+            assert!(s.hide_install_hint);
+            assert_eq!(db::preference(&db, PREF)?, Some(old));
+            assert_eq!(db::preference(&db, HIDE_HINT)?, Some(true));
+            // Rewriting legacy preferences on an older frontend must not rearm it.
+            db::set(&db, PREF, &Settings::default())?;
+            let mut next = Service::default();
+            next.load_settings(&db)?;
+            assert!(next.hide_install_hint);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opted_out_connection_only_allows_explicit_menu_while_live() -> Result<()> {
+        use super::super::transport::{self, Event, Events};
+        use std::{
+            io::{BufRead, BufReader},
+            os::unix::net::UnixStream,
+            time::Duration,
+        };
+
+        let db = preferences()?;
+        db::set(&db, PREF, &json!({"enabled":false}))?;
+        let mut state = State::default();
+        state.service.load_settings(&db)?;
+        state.service.registration = Some(bridge::Registration::Ready);
+        assert!(!state.service.manual_offer_allowed());
+        let wait = Duration::from_secs(3);
+        let (server, client) = UnixStream::pair()?;
+        client.set_read_timeout(Some(wait))?;
+        let (events, rx) = Events::channel();
+        let hello = json!({"type":"hello","version":2,"profile":Uuid::new_v4(),
+            "epoch":Uuid::new_v4(),"downloads":true,"capture":true});
+        let worker =
+            std::thread::spawn(move || transport::serve(server.into(), &events, hello, &[]));
+        let Event::Connected { peer, hello } = rx.recv_timeout(wait)? else {
+            anyhow::bail!("expected hello")
+        };
+        state.service.connect(&db, peer, hello)?;
+        assert_eq!(state.status().state, model::State::Connected);
+        assert!(state.service.manual_offer_allowed());
+        assert_eq!(db::preference(&db, HIDE_HINT)?, Some(true));
+        let mut lines = BufReader::new(client).lines();
+        let config: serde_json::Value = serde_json::from_str(&lines.nth(1).unwrap()?)?;
+        assert_eq!(config["show"], false);
+        assert_eq!(config["mode"], "off");
+        assert_eq!(config["rules"], json!([]));
+        drop(lines);
+        assert!(matches!(rx.recv_timeout(wait)?, Event::Disconnected { .. }));
+        worker.join().unwrap()?;
+        // The disconnect event can still be waiting in the session queue.
+        assert_eq!(state.status().state, model::State::Waiting);
+        assert!(!state.service.manual_offer_allowed());
+        assert!(!state.status().can_capture && !state.status().can_show);
+        Ok(())
+    }
+
+    #[test]
+    fn only_offer_the_matching_published_extension() {
+        let version =
+            serde_json::from_str::<serde_json::Value>(include_str!("extension/manifest.json"))
+                .unwrap();
+        let descriptor = |url: &str| {
+            json!({"url":url, "version":version["version"], "sha256":"a".repeat(64)}).to_string()
+        };
+        assert!(release_url("{}").is_none());
+        for url in [
+            "http://example.org/a.xpi",
+            "https://example.org/a.xpi?q",
+            "https://user@example.org/a.xpi",
+            "https://example.org:0/a.xpi",
+            "https://example.org/a.zip",
+        ] {
+            assert!(release_url(&descriptor(url)).is_none());
+        }
+        let url = "https://example.org/addon.xpi";
+        assert_eq!(release_url(&descriptor(url)).unwrap().as_str(), url);
     }
 }

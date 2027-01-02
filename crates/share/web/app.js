@@ -1,5 +1,8 @@
 "use strict";
 (() => {
+  // Resolve every operation against the script delivered with this page, even
+  // when the address bar contains only the permanent root.
+  const prefix = document.currentScript.getAttribute("src").replace(/app\.js$/, "");
   const $ = id => document.getElementById(id);
   const MAX_FILES = 150000, MAX_GROUPS = 2048, QUEUE_ROWS = 24, MAX_SELECTION = 256, MAX_REPLACEMENTS = 64, PAGE_ROWS = 120;
   const state = { listing: null, trail: [], cursors: [undefined], page: 0, localPage: 0,
@@ -21,7 +24,7 @@
   const uncertain = job => job.state === "interrupted" && (job.finishSent || job.cancelRequested);
   function endpoint(kind, id) {
     if (typeof id !== "string" || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("文件标识已失效，请刷新目录。");
-    return `${kind}/${id}`;
+    return `${prefix}${kind}/${id}`;
   }
   function uuid() {
     const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
@@ -37,19 +40,30 @@
   }
   let messageTimer;
   function message(text, persistent = false) {
+    if (state.expired && text !== expiredMessage) return;
     clearTimeout(messageTimer); $("message").textContent = text; $("message").hidden = false;
     if (!persistent) messageTimer = setTimeout(() => { $("message").hidden = true; }, 6500);
+  }
+  const expiredMessage = "本次共享已结束，请刷新网页进入新的共享。";
+  function checkRound(status) {
+    if (status !== 410 || state.expired) return;
+    state.expired = true;
+    closePage();
+    message(expiredMessage, true);
   }
   async function api(payload, signal, wait = false) {
     let backoff = 700, attempts = 0;
     for (;;) {
+      if (state.expired) throw new Error(expiredMessage);
       if (signal?.aborted) throw new DOMException("操作已取消", "AbortError");
       const controller = new AbortController(), abort = () => controller.abort();
       signal?.addEventListener("abort", abort, { once: true });
       const timeout = setTimeout(abort, 30000);
       try {
-        const response = await fetch("api", { method: "POST", headers: { "Content-Type": "application/json" },
+        const response = await fetch(prefix + "api", { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload), cache: "no-store", credentials: "omit", redirect: "error", signal: controller.signal });
+        checkRound(response.status);
+        if (state.expired) throw new Error(expiredMessage);
         const data = await response.json().catch(() => ({}));
         // Only an explicit group receipt settles a rejected manifest. Check
         // it before deciding whether a busy request can be retried.
@@ -164,7 +178,7 @@
     pumpThumbnails();
   }
   function pumpThumbnails() {
-    while (!thumbnailsPaused && thumbnailActive < 2 && thumbnailQueue.length) {
+    while (!state.expired && !thumbnailsPaused && thumbnailActive < 2 && thumbnailQueue.length) {
       const id = thumbnailQueue.shift(), entry = thumbnails.get(id);
       if (!entry || entry.url || entry.controller) continue;
       const controller = new AbortController(); entry.controller = controller; thumbnailActive++;
@@ -172,8 +186,9 @@
       (async () => {
         try {
           for (let attempt = 0; attempt < 8; attempt++) {
-            if (controller.signal.aborted) return;
+            if (state.expired || controller.signal.aborted) return;
             const response = await fetch(endpoint("thumb", id), { cache: "no-store", credentials: "omit", redirect: "error", signal: controller.signal });
+            checkRound(response.status);
             if (response.status === 429) {
               await response.body?.cancel(); await pause(Math.min(500 * 2 ** attempt, 6000)); continue;
             }
@@ -441,6 +456,7 @@
       xhr.upload.addEventListener("progress", progress);
       xhr.addEventListener("load", () => {
         clean(); let result; try { result = JSON.parse(xhr.responseText); } catch { result = {}; }
+        checkRound(xhr.status);
         if (xhr.status >= 200 && xhr.status < 300) resolve(result); else reject(new Error(result.error || "文件上传未确认。"));
       });
       xhr.addEventListener("error", () => { clean(); reject(new Error("传输中断。")); });
@@ -612,7 +628,7 @@
     }, 150);
   }
   function retry(job) {
-    if (job.state !== "interrupted" || job.controller || !state.jobs.includes(job)) return;
+    if (state.expired || job.state !== "interrupted" || job.controller || !state.jobs.includes(job)) return;
     job.state = "queued"; job.note = "等待核对"; renderQueue(); runQueue();
   }
   function removeRecord(job) {
@@ -695,16 +711,17 @@
       if ($(id).disabled) $(delta > 0 ? "queue-previous" : "queue-next").focus();
     });
   }
-  globalThis.addEventListener?.("pagehide", () => {
+  function closePage() {
     state.closed = true; state.loading?.controller.abort();
     for (const job of state.jobs) {
       if (terminal(job) || !job.controller) continue;
       job.controller.abort(); job.controller = null; job.sent.clear();
       job.state = "interrupted"; job.note = "连接已关闭，请重新核对结果。";
     }
-  });
+  }
+  globalThis.addEventListener?.("pagehide", closePage);
   globalThis.addEventListener?.("pageshow", event => {
-    if (event.persisted) { state.closed = false; renderQueue(); runQueue(); }
+    if (event.persisted && !state.expired) { state.closed = false; renderQueue(); runQueue(); }
   });
   $("refresh").addEventListener("click", () => load());
   $("queue-toggle").addEventListener("click", () => showQueue($("transfers").hidden));

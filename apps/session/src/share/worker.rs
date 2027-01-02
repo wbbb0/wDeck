@@ -206,9 +206,26 @@ impl Session {
             return Err(Failure::Expired);
         }
         let scope = Arc::new(scope);
+        let entry = if self.selection.is_some() {
+            wdeck_share::Entry::Selection
+        } else {
+            wdeck_share::Entry::Files
+        };
         let server = Arc::new(
-            wdeck_share::serve_on(link.address, &link.interface, link.index, scope.clone())
-                .map_err(|_| Failure::Conflict("无法在此网络开启共享"))?,
+            wdeck_share::serve_on(
+                entry,
+                link.address,
+                &link.interface,
+                link.index,
+                scope.clone(),
+            )
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AddrInUse && self.selection.is_none() {
+                    Failure::Conflict("文件管理端口被占用，请关闭占用程序后重试")
+                } else {
+                    Failure::Conflict("无法在此网络开启共享")
+                }
+            })?,
         );
         {
             let mut current = self.gate.server.lock().unwrap();

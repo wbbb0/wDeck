@@ -19,7 +19,7 @@ class Element {
   select() {}
 }
 const source = readFileSync(new URL("./app.js", import.meta.url), "utf8");
-function harness(handler, put = async () => ({ state: "ready", received: 1, completed: 1 }), media = async () => ({ ok: true, status: 200, blob: async () => ({}) })) {
+function harness(handler, put = async () => ({ state: "ready", received: 1, completed: 1 }), media = async () => ({ ok: true, status: 200, blob: async () => ({}) }), prefix = "") {
   const nodes = new Map(), calls = [], revoked = [], lifecycle = new Map(), xhrs = []; let active = 0, peak = 0, sends = 0, urlSerial = 0;
   class Xhr extends Element {
     constructor() { super(); this.upload = new Element(); xhrs.push(this); }
@@ -37,14 +37,14 @@ function harness(handler, put = async () => ({ state: "ready", received: 1, comp
     abort() { this.listeners.get("abort")?.(); }
   }
   const context = vm.createContext({
-    document: { getElementById(id) { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); },
+    document: { currentScript: { getAttribute: () => prefix + "app.js" }, getElementById(id) { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); },
       createElement: tag => new Element(tag), body: new Element(), addEventListener() {} },
     addEventListener: (event, callback) => lifecycle.set(event, callback),
     crypto: webcrypto, AbortController, DOMException, XMLHttpRequest: Xhr,
     URL: { createObjectURL: () => `blob:${++urlSerial}`, revokeObjectURL: url => revoked.push(url) },
     setTimeout: (callback, ms) => ms >= 30000 ? null : setTimeout(callback, 0), clearTimeout,
     fetch: async (url, options) => {
-      if (url !== "api") return media(url, options);
+      if (url !== prefix + "api") return media(url, options);
       const payload = JSON.parse(options.body); calls.push(payload);
       const answer = await handler(payload, options);
       const code = answer?.http || 200;
@@ -55,6 +55,18 @@ function harness(handler, put = async () => ({ state: "ready", received: 1, comp
     '  globalThis.web = {state,api,uuid,endpoint,stripOuter,processJob,cancelJob,runQueue,renderQueue,enqueue,render,renderItems,renderSelection,load,dropped,thumbnail,thumbnailScope,thumbnails,chooseReplacement,replacementEntries};'), context);
   return { ...context.web, nodes, calls, revoked, lifecycle, xhrs, stats: () => ({ active, peak, sends }) };
 }
+test("a bookmarked root keeps its original round until a full reload", async () => {
+  const h = harness(async () => ({http:410}), undefined, undefined, "/round1/");
+  for (const kind of ["file", "zip", "put", "preview", "thumb"]) {
+    assert.equal(h.endpoint(kind, "item"), "/round1/" + kind + "/item");
+  }
+  await assert.rejects(h.api({op:"finish"}, undefined, true), /共享已结束/);
+  h.lifecycle.get("pageshow")({persisted:true});
+  await assert.rejects(h.api({op:"begin"}), /共享已结束/);
+  assert.equal(h.calls.length, 1);
+  assert.ok(h.state.closed);
+});
+
 function job(files) {
   return { name: "Folder", directory: true, files, bytes: files.reduce((n, f) => n + f.size, 0),
     parent: "inbox1", parentName: "导入区", request: "request1", group: null, manifestOffset: 0,

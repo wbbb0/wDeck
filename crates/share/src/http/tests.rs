@@ -88,6 +88,92 @@ fn one_scope_and_strict_ranges() {
     assert_eq!(byte_range("bytes=0-0", 0), None);
 }
 #[test]
+fn management_reopens_on_the_same_port_without_admitting_old_tabs() {
+    let start = |port| {
+        Server::listen(
+            Ipv4Addr::LOCALHOST,
+            None,
+            Arc::new(Fixture::default()),
+            Some(port),
+        )
+    };
+    let server = start(0).unwrap();
+    let port = server.address.port();
+    let url = server.url().to_owned();
+    assert_eq!(url, format!("http://{}/", server.address));
+    assert_eq!(start(port).err().unwrap().kind(), io::ErrorKind::AddrInUse);
+    let index = |server: &Server| {
+        let page = send(server, "GET", "", "", "");
+        assert!(page.starts_with("HTTP/1.1 200") && !page.contains("Location:"));
+        assert!(page.contains("Cache-Control: no-store"));
+        let path = page
+            .split_once("src=\"/")
+            .unwrap()
+            .1
+            .split_once("app.js\"")
+            .unwrap()
+            .0;
+        assert_eq!(path.len(), 33);
+        assert!(page.contains(&format!("href=\"/{path}style.css\"")));
+        path.to_string()
+    };
+    let mut old = index(&server);
+    let mut server = server;
+    for _ in 0..12 {
+        server.close();
+        assert!(TcpStream::connect(server.address).is_err());
+        server = start(port).unwrap();
+        assert_eq!(server.url(), url);
+        let next = index(&server);
+        assert_ne!(old, next);
+        for (method, path) in [
+            ("GET", "app.js"),
+            ("GET", "file/sample"),
+            ("GET", "preview/sample"),
+            ("GET", "zip/a"),
+            ("GET", "thumb/a"),
+            ("POST", "api"),
+            ("PUT", "put/a"),
+        ] {
+            let reply = send(
+                &server,
+                method,
+                &format!("{old}{path}"),
+                "Content-Length: 0\r\n",
+                "",
+            );
+            assert!(reply.starts_with("HTTP/1.1 410"), "{method} {path}");
+        }
+        let file = format!("{next}file/sample");
+        assert!(send(&server, "GET", &file, "Range: bytes=0-1\r\n", "").ends_with("ab"));
+        assert!(send(
+            &server,
+            "GET",
+            &file,
+            "Origin: http://foreign.invalid\r\n",
+            ""
+        )
+        .starts_with("HTTP/1.1 404"));
+        assert!(
+            send(&server, "GET", &file, "Host: extra.invalid\r\n", "").starts_with("HTTP/1.1 404")
+        );
+        let header = format!(
+            "Origin: http://{}\r\nContent-Type: application/json\r\n",
+            server.address
+        );
+        assert!(send(
+            &server,
+            "POST",
+            &format!("{next}api"),
+            &header,
+            r#"{"op":"list","id":"root"}"#
+        )
+        .contains("收件"));
+        old = next;
+    }
+}
+
+#[test]
 fn stop_revokes_and_interrupts_incomplete_requests() {
     let api = Arc::new(Fixture::default());
     let server = serve(Ipv4Addr::LOCALHOST, api.clone()).unwrap();

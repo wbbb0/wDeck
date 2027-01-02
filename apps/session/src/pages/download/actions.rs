@@ -10,12 +10,15 @@ impl Core {
         // delegation. Resume that work just as a normal task activation would.
         if id.is_some()
             && !first
-            && !matches!(
-                self.pages.view_ref(DOWNLOADS),
-                Some(View::Download(
-                    Screen::List | Screen::Detail(_) | Screen::Menu(_) | Screen::More
+            && (self
+                .pages
+                .contains_view(DOWNLOADS, &View::Download(Screen::Add))
+                || !matches!(
+                    self.pages.view_ref(DOWNLOADS),
+                    Some(View::Download(
+                        Screen::List | Screen::Detail(_) | Screen::Menu(_) | Screen::More
+                    ))
                 ))
-            )
         {
             self.inform("请先处理下载管理中的当前操作");
             return self.open_management(ManagementKind::Downloads, None, None);
@@ -69,7 +72,7 @@ impl Core {
         self.start_form(url, true, None)
     }
     pub(crate) fn browser_intent_form(&mut self, id: Uuid, url: String) -> Result<()> {
-        self.show_list()?;
+        ensure!(self.pages.view_ref(DOWNLOADS) == Some(&View::Download(Screen::Intent(id))));
         self.start_form(url, false, Some(id))
     }
     fn start_form(&mut self, url: String, once: bool, handoff: Option<Uuid>) -> Result<()> {
@@ -101,6 +104,25 @@ impl Core {
         self.reset_download_form();
         self.push(DOWNLOADS, View::Download(Screen::List))
     }
+    // A task opened from the duplicate prompt sits above an unfinished Add.
+    // Completing a task action must not consume that separate draft.
+    fn finish_task_action(&mut self) -> Result<()> {
+        if self
+            .pages
+            .contains_view(DOWNLOADS, &View::Download(Screen::Add))
+        {
+            self.download_ui.draft.replacement = None;
+            self.push(DOWNLOADS, View::Download(Screen::Add))
+        } else {
+            self.show_list()
+        }
+    }
+    pub(crate) fn finish_download_return(&mut self) -> Result<()> {
+        if self.pages.view_ref(DOWNLOADS) == Some(&View::Download(Screen::Add)) {
+            self.show_list()?;
+        }
+        Ok(())
+    }
     pub(crate) fn download_back(&mut self, role: Role, s: Screen) -> Result<()> {
         if s == Screen::ReviewRule {
             self.pages.browser_rule_drafts.remove(&role);
@@ -114,6 +136,11 @@ impl Core {
             }
         }
         if role == DOWNLOADS {
+            // A direct Firefox offer keeps the draft until its caller has
+            // actually presented. An interrupted return can then be retried.
+            if s == Screen::Add && self.at_management_landing(role) {
+                return self.return_from_management(role);
+            }
             self.download_ui
                 .location
                 .take_if(|(_, source)| *source == s);
@@ -124,21 +151,20 @@ impl Core {
             }
             return self.push(DOWNLOADS, View::Download(Screen::Close));
         }
-        if matches!(s, Screen::Add | Screen::Link(_)) {
+        if s == Screen::Add {
             self.download_ui.draft = Draft::default();
+        } else if matches!(s, Screen::Link(_)) {
+            self.download_ui.draft.replacement = None;
         }
         self.pop_back(role)
     }
     fn choose_link(&mut self, id: Uuid) -> Result<()> {
-        self.download_ui.draft = Draft {
-            replacement: Some(id),
-            ..Default::default()
-        };
+        self.download_ui.draft.replacement = None;
         self.push(DOWNLOADS, View::Download(Screen::Link(id)))
     }
     fn quick_download(&mut self, id: Uuid) -> Result<()> {
         let Some(t) = self.downloads.get(id) else {
-            return self.show_list();
+            return self.finish_task_action();
         };
         match quick(t) {
             None => return Ok(()),
@@ -267,7 +293,12 @@ impl Core {
                 self.show_list()?;
                 return self.back_from_app(DOWNLOADS);
             }
-            (Screen::Add | Screen::Link(_), "url") => {
+            (Screen::Link(id), "url") => {
+                let url = value.trim();
+                self.download_ui.draft.replacement = (!url.is_empty()).then(|| (id, url.into()));
+                return self.render_page(role);
+            }
+            (Screen::Add, "url") => {
                 self.download_ui.draft.url = value.trim().into();
                 return self.render_page(role);
             }
@@ -284,11 +315,7 @@ impl Core {
             }
             (Screen::Add, "start") => return self.add_download(false),
             (Screen::Duplicate(_), "copy") => return self.add_download(true),
-            (Screen::Duplicate(id), "show") => {
-                self.focus_download(id);
-                self.download_ui.completed = false;
-                return self.show_list();
-            }
+            (Screen::Duplicate(id), "show") => Screen::Detail(id),
             (Screen::More, "pause") => {
                 self.downloads.pause(None);
                 return self.show_list();
@@ -333,32 +360,33 @@ impl Core {
             }
             (Screen::Forget(id), "ok") => {
                 self.downloads.clear_history(&self.db, Some(id))?;
-                return self.show_list();
+                return self.finish_task_action();
             }
             (Screen::Link(id), "apply") => {
-                let link = Link::parse(&self.download_ui.draft.url)?;
+                let link = Link::parse(
+                    self.download_ui
+                        .draft
+                        .replacement_url(id)
+                        .context("请填写新链接")?,
+                )?;
                 if self
                     .downloads
                     .get(id)
                     .is_some_and(|t| t.record.source == link.source && !t.needs_reset())
                 {
                     self.downloads.restart(&self.db, id, Some(&link.url))?;
-                    return self.show_list();
+                    return self.finish_task_action();
                 }
                 Screen::Restart(id)
             }
             (Screen::Restart(id), "ok") => {
-                let u = &self.download_ui.draft.url;
-                self.downloads.restart(
-                    &self.db,
-                    id,
-                    (self.download_ui.draft.replacement == Some(id) && !u.is_empty()).then_some(u),
-                )?;
-                return self.show_list();
+                self.downloads
+                    .restart(&self.db, id, self.download_ui.draft.replacement_url(id))?;
+                return self.finish_task_action();
             }
             (Screen::Cancel(id), "ok") => {
                 self.downloads.remove(&self.db, id)?;
-                return self.show_list();
+                return self.finish_task_action();
             }
             (Screen::Detail(id) | Screen::Menu(id), k) => match k {
                 "quick" => return self.quick_download(id),
@@ -374,7 +402,7 @@ impl Core {
                 }
                 "first" => {
                     self.downloads.prioritize(id);
-                    return self.show_list();
+                    return self.finish_task_action();
                 }
                 "cancel" => Screen::Cancel(id),
                 "forget" => Screen::Forget(id),

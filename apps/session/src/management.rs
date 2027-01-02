@@ -49,6 +49,15 @@ struct Entry {
     origin: Option<String>,
 }
 
+impl Entry {
+    fn browser_offer(&self) -> Option<Uuid> {
+        match self.view {
+            Some(View::Download(pages::download::Screen::Incoming(id))) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 struct Return {
     from: String,
     target: String,
@@ -249,20 +258,19 @@ impl Instances {
     // Only an accepted frame changes the return chain. During presentation
     // Focus::base() refers to the candidate, not the last committed task.
     pub(super) fn browser_offer(&self, task: &str) -> Option<Uuid> {
-        match self
-            .entry
+        self.entry
             .as_ref()
-            .filter(|e| e.task == task)?
-            .view
-            .as_ref()?
-        {
-            View::Download(pages::download::Screen::Incoming(id)) => Some(*id),
-            _ => None,
-        }
+            .filter(|e| e.task == task)
+            .and_then(Entry::browser_offer)
     }
     pub(super) fn commit(&mut self, task: &str, previous: Option<&str>, pages: &pages::Pages) {
         if let Some(instance) = self.live.get_mut(task) {
             instance.committed = true;
+        }
+        // Firefox presents the unchanged form until its offer is rechecked
+        // after the frame commit. Only then is the new Add step known.
+        if self.browser_offer(task).is_some() {
+            return;
         }
         let entry = self.entry.take_if(|entry| entry.task == task);
         if let Some(mut entry) = entry {
@@ -296,6 +304,22 @@ impl Instances {
 }
 
 impl Core {
+    pub(crate) fn commit_browser_offer(&mut self, id: Uuid) -> Result<()> {
+        let Some(entry) = self
+            .management
+            .entry
+            .take_if(|entry| entry.browser_offer() == Some(id))
+        else {
+            return Ok(());
+        };
+        if self.accept_browser_offer(id)? {
+            let landing = Landing::current(&self.pages, pages::DOWNLOADS);
+            self.management
+                .set_origin(&entry.task, entry.origin, landing);
+        }
+        Ok(())
+    }
+
     pub(super) fn at_management_landing(&self, role: Role) -> bool {
         let Some(active) = self
             .focus
@@ -459,6 +483,8 @@ impl Core {
                 .is_some_and(View::home_sheet)
         {
             self.pop(Role::Home)?;
+        } else if !pending.close && self.management.role(&pending.from) == Some(pages::DOWNLOADS) {
+            self.finish_download_return()?;
         } else if pending.close {
             // Recheck shared work at commit. Back only retires the outgoing UI,
             // never another picker, an unsaved layout or an import job.

@@ -55,8 +55,16 @@ pub(crate) struct Draft {
     pub name: String,
     pub directory: Option<Destination>,
     pub once: bool,
-    pub replacement: Option<Uuid>,
+    replacement: Option<(Uuid, String)>,
     handoff: Option<Uuid>,
+}
+impl Draft {
+    fn replacement_url(&self, id: Uuid) -> Option<&str> {
+        self.replacement
+            .as_ref()
+            .filter(|(task, url)| *task == id && !url.is_empty())
+            .map(|(_, url)| url.as_str())
+    }
 }
 #[derive(Default)]
 pub(crate) struct Ui {
@@ -391,13 +399,19 @@ impl Core {
                         .off(link.is_none() || a.directory.is_none()),
                 ])
             }
-            Screen::Link(_) => Page::new("downloads.link", "更换链接")
-                .note("资源发生变化时将从头下载。")
-                .fields([
-                    url_field(&self.download_ui.draft.url),
-                    Field::new("apply", "确认链接")
-                        .off(Link::parse(&self.download_ui.draft.url).is_err()),
-                ]),
+            Screen::Link(id) => {
+                let url = self
+                    .download_ui
+                    .draft
+                    .replacement_url(id)
+                    .unwrap_or_default();
+                Page::new("downloads.link", "更换链接")
+                    .note("资源发生变化时将从头下载。")
+                    .fields([
+                        url_field(url),
+                        Field::new("apply", "确认链接").off(Link::parse(url).is_err()),
+                    ])
+            }
             Screen::Detail(id)
             | Screen::Menu(id)
             | Screen::Cancel(id)

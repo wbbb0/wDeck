@@ -77,6 +77,7 @@ impl Core {
         if !self.pages.browser_rule_drafts.is_empty()
             || !self.download_ui.draft.url.is_empty()
             || !self.download_ui.draft.name.is_empty()
+            || self.download_ui.draft.replacement.is_some()
         {
             return Some("请先处理下载链接或浏览器规则草稿");
         }

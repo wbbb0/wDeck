@@ -581,6 +581,19 @@ impl Panel {
         }
         self.page.fields.get(self.index)
     }
+    pub(crate) fn header_back(&self) -> &str {
+        match self.footer(Nav::B) {
+            Some((field, _))
+                if field.key == "layout.back"
+                    && field.checked("")
+                    && field.footer.is_some_and(|hint| !hint.show_hint) =>
+            {
+                &field.label
+            }
+            None if self.page.device_map.is_some() && self.page.id == "layout.editor" => "返回",
+            _ => "",
+        }
+    }
     pub fn locate(&mut self, key: &str) -> bool {
         if let Some(i) = self.page.fields.iter().position(|f| f.key == key) {
             if self.flow.notice_header(i) || i == 0 && self.flow.metrics.theme_preview {
@@ -712,7 +725,10 @@ impl Panel {
             w.get_sidebar_width()
         } else if p.id == "settings.categories" {
             w.get_category_width()
-        } else if p.settings.is_some() && w.get_settings_page() && w.get_settings_wide() {
+        } else if (p.settings.is_some() || p.layout_library.is_some())
+            && w.get_settings_page()
+            && w.get_settings_wide()
+        {
             w.get_view_w() - w.get_category_width()
         } else {
             w.get_view_w()
@@ -1012,13 +1028,7 @@ impl Panel {
             note_height: metrics.note_height,
             hide_title,
             binding: binding::is_picker(&p.id),
-            back_label: self
-                .footer(Nav::B)
-                .filter(|(f, _)| {
-                    f.key == "layout.back" && f.footer.is_some_and(|hint| !hint.show_hint)
-                })
-                .map_or("", |(f, _)| f.label.as_str())
-                .into(),
+            back_label: self.header_back().into(),
             mouse_left: self.flow.mouse.left,
             mouse_top: self.flow.mouse.top,
             mouse_width: self.flow.mouse.width,

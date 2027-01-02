@@ -4796,8 +4796,9 @@ def exercise_settings_categories(app, out, tmp):
             ("network", [dict(label, key=f"network.{i}", label=f"网络设置 {i}") for i in range(18)]),
             ("display", [dict(label, key=f"display.{i}", label=f"显示设置 {i}", icon="sun", inline=i == 2)
                          for i in range(3)]),
-            ("input", [dict(sample["fields"][0], key="sensitivity", label="摇杆鼠标灵敏度", icon="gamepad"),
-                       dict(sample["fields"][4], label="手柄预设")]),
+            ("input", [dict(sample["fields"][0], key="repeat", label="按键重复速度", icon="gamepad"),
+                       dict(sample["fields"][4], label="输入模式"),
+                       dict(label, key="layouts", label="按键布局管理")]),
         ]
 
         def page(category, revision):
@@ -4982,7 +4983,7 @@ def exercise_settings_categories(app, out, tmp):
         send(link, {"Page": page("input", 13)})
         fence()
         key("Right", "Return", "Left")
-        expect_page_field(link, 13, "sensitivity", "40", generation=generation)
+        expect_page_field(link, 13, "repeat", "40", generation=generation)
         nav("b", "down", "a", "left", "down", "a")
         expect_page_field(link, 13, "profile", "1", generation=generation)
         nav("left", "up")
@@ -5079,6 +5080,147 @@ def device_map_regions(size, device, face):
         "faces": (inset, top, unit, unit),
         "layer": (width - inset, top, unit, unit),
     }
+
+
+def exercise_layout_library(app, out, tmp):
+    # One management entry holds both the preset projection and its editor.
+    with client(app, {"app": "layouts"}, tmp) as (link, win):
+        revision = 0
+        base = quick_page(1, 42, 40, 0, "layout.library", "")["Page"]
+        row = dict(base["fields"][2], icon="", value="", control="Action")
+        layer = dict(row, key="layout.layer", label="切换编辑层")
+        back = dict(row, key="layout.back", label="返回", footer=dict(nav="b", emphasis="Normal", show_hint=False))
+        names = ["自定义手柄 · 长名称与预设内容测试", "桌面键鼠", "Xbox 手柄"]
+        keys = ["layout.preset." + str(i) for i in range(3)]
+        parts = {"South": "回车", "East": "Esc", "West": "空格", "North": "Tab",
+                 "Up": "↑", "Down": "↓", "Left": "←", "Right": "→",
+                 "LeftStick": "鼠标中键", "RightStick": "暂停",
+                 "LeftShoulder": "上一页", "RightShoulder": "下一页",
+                 "LeftTrigger": "鼠标右键", "RightTrigger": "鼠标左键",
+                 "Start": "开始", "Select": "选择", "BackLeft": "L", "BackRight": "R"}
+        values = {"layout.button." + k: v for k, v in parts.items()}
+        values.update({"layout.stick.left": "方向键", "layout.stick.right": "鼠标移动"})
+        function = {"layout.button.Up": "主屏键盘", "layout.button.Down": "切换系统监视器",
+                    "layout.button.South": "Ctrl + Shift + Alt + Enter"}
+        geometry = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", win).splitlines())
+        width, height = int(geometry["WIDTH"]), int(geometry["HEIGHT"])
+        unit = min(width / 960, height / 536)
+
+        def project(**changes):
+            nonlocal revision
+            revision += 1
+            send(link, {"Page": dict(base, revision=revision, style="List", **changes)})
+
+        def library(fn=False, initial=False):
+            previews = []
+            fields = [dict(row, key="layout.defaults", label="默认设置", icon="settings",
+                           detail="桌面键鼠 · 1200 px/s"), layer, back,
+                      dict(base["fields"][4], key="layout.assign", label="默认布局",
+                           control={"Choice": dict(items=names, index=1)}),
+                      dict(base["fields"][5], key="layout.link", label="左右摇杆联动"),
+                      dict(base["fields"][0], key="layout.speed", label="左摇杆鼠标速度", icon=""),
+                      dict(base["fields"][0], key="layout.right", label="右摇杆鼠标速度", icon="")]
+            for i, name in enumerate(names):
+                fields.append(dict(row, key=keys[i], label=name, icon="gamepad" if i == 2 else "keyboard",
+                                   section=["我的预设", "内置", ""][i]))
+                assign = "" if i == 1 else f"layout.default.{i}"
+                more = "" if i else "layout.more.0"
+                if assign:
+                    fields.append(dict(row, key=assign))
+                if more:
+                    fields.append(dict(row, key=more))
+                bindings = [dict(key=k, value=function.get(k, v) if fn else v,
+                                 inherited=k not in function) for k, v in values.items()]
+                previews.append(dict(key=keys[i], set_default=assign, more=more, bindings=bindings))
+            project(title="按键布局管理", fields=fields, cursor=keys[1] if initial else "",
+                    layout_library=dict(device=device, fn_layer=fn, defaults="layout.defaults",
+                                        presets=previews))
+
+        def editor():
+            fields = [dict(row, key="layout.options", label="布局选项"), layer,
+                      dict(row, key="layout.save", label="保存", footer=dict(nav="y", emphasis="Primary"))]
+            fields.extend(dict(row, key=k, value=function.get(k, v)) for k, v in values.items())
+            items = [dict(key=k, reset="", other=v, inherited=k not in function) for k, v in values.items()]
+            project(title="桌面键鼠 · 副本", id="layout.editor", fields=fields,
+                    device_map=dict(device=device, fn_layer=True, items=items))
+
+        def nav(*buttons):
+            for button in buttons:
+                send(link, {"Navigate": button})
+
+        def snap(name):
+            time.sleep(.2)
+            return screenshot(out, f"presets-{device}-{theme}-{name}")
+
+        def fence():
+            send(link, {"Ping": revision})
+            request = read(link)["command"]
+            assert request == {"Pong": revision}, request
+
+        for device in ("PocketDs", "Odin3"):
+            for theme in ("dark", "light"):
+                send(link, {"Theme": dict(light=theme == "light", accent=3)})
+                library(initial=True)
+                fence()
+                front = snap("base")
+                nav("x", "y", "rb")
+                expect_page_field(link, revision, "layout.layer")
+                library(fn=True)
+                fn = snap("fn")
+                # No moving or resizing the machine to accommodate longer rows.
+                box = (round(width * .45), round(unit * 125), round(width * .88), round(unit * 252))
+                assert front.crop(box).tobytes() == fn.crop(box).tobytes()
+                nav("a")
+                expect_page_field(link, revision, keys[1])
+                editor()
+                nav("a", "x", "y", "rb", "lb", "b")
+                assert read(link)["command"] == "Back"
+                library(fn=True)
+                fence()
+                time.sleep(.35)
+                nav("a")
+                expect_page_field(link, revision, keys[1])
+                editor()
+                fence()
+                time.sleep(.10)
+                ImageGrab.grab().convert("RGB").save(out / f"presets-{device}-{theme}-opening.png")
+                snap("editor")
+                nav("a", "b")
+                expect_page_field(link, revision, "layout.button.South")
+                assert read(link)["command"] == "Back"
+                library(fn=True)
+                fence()
+                time.sleep(.10)
+                ImageGrab.grab().convert("RGB").save(out / f"presets-{device}-{theme}-closing.png")
+                snap("return")
+                nav("up", "y", "x", "a")
+                for field in ("layout.more.0", "layout.default.0", keys[0]):
+                    expect_page_field(link, revision, field)
+                snap("custom")
+                xd("mousemove", "--window", win, round(width * .17), round(99 * unit), "click", 1)
+                snap("defaults")
+                key("Right", "Return", "Down", "Return")
+                expect_page_field(link, revision, "layout.assign", "2")
+                # Header Back must return from the defaults controls to the
+                # rail, and only a second Back may leave the library.
+                xd("mousemove", "--window", win, round(63 * unit), round(30 * unit), "click", 1)
+                fence()
+                nav("down", "down")
+                fence()
+        send(link, {"Theme": dict(reduced=True)})
+        nav("a")
+        expect_page_field(link, revision, keys[1])
+        editor()
+        nav("a", "lb", "b")
+        expect_page_field(link, revision, "layout.button.South")
+        assert read(link)["command"] == "Back"
+        library(fn=True)
+        nav("a")
+        expect_page_field(link, revision, keys[1])
+        editor()
+        nav("a")
+        expect_page_field(link, revision, "layout.button.LeftTrigger")
+        print("Layout previews, defaults, motion reversal, layer and view retention passed")
 
 
 def exercise_device_map(app, out, tmp, role):
@@ -5918,6 +6060,7 @@ if __name__=="__main__":
             exercise_warning_status(home, args.out, Path(path))
             raise SystemExit(0)
         if not (args.motion_only or args.settings_only or args.shell_only):
+            exercise_layout_library(home, args.out, Path(path))
             exercise_device_map(home, args.out, Path(path), {"app": "layouts"})
             exercise_device_map(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
             exercise_direction_editor(home, args.out, Path(path))

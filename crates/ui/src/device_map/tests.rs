@@ -1,6 +1,42 @@
 use super::*;
 use std::collections::HashSet;
 
+#[test]
+fn library_summary_prioritizes_motion_and_face_buttons_in_physical_order() {
+    for device in [
+        DeviceKind::PocketDs,
+        DeviceKind::Odin3,
+        DeviceKind::Ally,
+        DeviceKind::Generic,
+    ] {
+        let page = editor(device);
+        let preset = LayoutPreview {
+            bindings: page
+                .fields
+                .iter()
+                .rev()
+                .map(|field| LayoutBinding {
+                    key: field.key.clone(),
+                    value: field.key.clone(),
+                    inherited: field.key.ends_with("South"),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let summary = library::summary(device, &preset);
+        let labels = summary
+            .iter()
+            .take(6)
+            .map(|b| b.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["左摇杆", "右摇杆", "A", "B", "X", "Y"]);
+        assert_eq!(summary[0].value, "layout.stick.left");
+        assert_eq!(summary[1].value, "layout.stick.right");
+        assert!(summary[2].inherited);
+        assert_eq!(summary.len(), preset.bindings.len());
+    }
+}
+
 fn editor(device: DeviceKind) -> Page {
     let mut page = Page::new("layout.editor", "测试");
     let mut map = DeviceMap {

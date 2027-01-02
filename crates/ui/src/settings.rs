@@ -29,6 +29,7 @@ impl SettingsSnapshot {
         }
         Some(Self {
             underlay: Some(parent.backdrop()),
+            map_focus: self.map_focus.backdrop(),
             ..Self::default()
         })
     }
@@ -119,6 +120,9 @@ impl Context {
         self.w.set_editor_title("".into());
         self.w.set_data(Default::default());
         self.w.set_map_data(Default::default());
+        self.w.set_map_visible(false);
+        self.w.set_map_linked(false);
+        self.w.set_map_library(false);
         self.w.set_dialog_data(Default::default());
         self.w.set_dropdown_data(Default::default());
         self.w.set_category_data(Default::default());
@@ -348,8 +352,9 @@ impl Context {
     }
 
     pub(crate) fn settings_categories_focused(&self) -> bool {
-        self.current_settings().is_some()
-            && self.categories.as_ref().is_some_and(|cats| cats.focused)
+        self.layout_rail_focused()
+            || self.current_settings().is_some()
+                && self.categories.as_ref().is_some_and(|cats| cats.focused)
     }
 
     pub(super) fn settings_waiting(&self) -> bool {
@@ -465,6 +470,9 @@ impl Context {
     }
 
     pub(super) fn pan_categories(&mut self, dy: f32, dragging: bool) -> bool {
+        if let Some(moved) = self.pan_layout_rail(dy, dragging) {
+            return moved;
+        }
         if self.current_settings().is_none() {
             return false;
         }
@@ -479,6 +487,15 @@ impl Context {
     }
 
     pub(super) fn render_categories(&mut self) -> bool {
+        if self
+            .underlay
+            .as_ref()
+            .or(self.remote.as_ref())
+            .is_some_and(|p| p.page.layout_library.is_some())
+        {
+            self.render_layout_rail();
+            return false;
+        }
         // Local choices and remote confirmations both keep their parent rail.
         let Some(cats) = self.categories.as_mut().filter(|_| {
             self.underlay

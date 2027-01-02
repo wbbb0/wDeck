@@ -29,9 +29,9 @@ import {ScrollInput,RangeSample} from "scroll.slint";
 export {RangeSample}
 import {CurveView,PlotPoint} from "theme.slint";
 export {CurveView,PlotPoint}
-import {DeviceMapView, MapData, MapFace} from "device-map.slint";
+import {DeviceMapView, MapData, MapFace, MapBinding} from "device-map.slint";
 import {MapKey} from "device-keys.slint";
-export {MapData, MapKey, MapFace}
+export {MapData, MapKey, MapFace, MapBinding}
 export {LaunchVisual}
 import {TaskGrid,TaskLayout,TaskFrame} from "task-grid.slint";
 export {TaskFrame}
@@ -201,6 +201,16 @@ export component Deck inherits Window {
     in property <bool> backed-dialog;
     in property <bool> page;
     in property <bool> map-visible;
+    in property <bool> map-library;
+    in property <bool> map-linked;
+    private property <bool> map-editor: map-visible && !map-library;
+    out property <float> map-stage: map-editor ? 1 : 0;
+    animate map-stage {
+        duration: root.active && root.map-linked && !Palette.reduced ? 260ms : 0ms;
+        easing: Curves.surface;
+    }
+    private property <float> map-progress: map-linked && active && !Palette.reduced ? map-stage : map-editor ? 1 : 0;
+    out property <bool> map-moving: map-editor ? map-progress < 1 : map-progress > 0;
     in property <bool> wide-editor;
     in property <MapData> map-data;
     in property <bool> subpage;
@@ -634,7 +644,8 @@ export component Deck inherits Window {
     if wide-editor : Rectangle { background:Palette.bg; }
     if sheet-mode : Header {
         visible:root.home-chrome>0;
-        interactive:root.active && !root.picker && !root.motion-busy;
+        interactive:root.active && !root.picker && !root.motion-busy
+            && !(root.map-library && (root.map-moving || root.modal || root.dropdown || root.data.editing || root.data.back-label==""));
         opacity:root.home-chrome;
         over-art:root.artwork;art-progress:root.have-featured ? root.displacement : 1;dragging:root.dragging;
         x:0px;y:0px;width:parent.width;height:root.head;
@@ -755,12 +766,6 @@ export component Deck inherits Window {
             hit=>{root.action("ReloadCatalog");}
         }}
     }
-    if map-visible : DeviceMapView {
-        x:0px;y:root.head;width:parent.width;height:root.content;
-        data:root.map-data;
-        interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
-        click(id)=>{root.click(id);}
-    }
     if sheet-mode && page && !map-visible && data.order.active : Rectangle {
         x:0px;y:root.head;width:parent.width;height:root.content;
         private property <bool> interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
@@ -796,14 +801,15 @@ export component Deck inherits Window {
             gesture(op,px,py)=>{root.gesture("order:" + op,px,py);}
         }
     }
-    if sheet-mode && page && !map-visible && !data.order.active : Rectangle {
+    if sheet-mode && page && (!map-visible || map-progress<1) && !data.order.active : Rectangle {
         x:0px;y:root.head;width:root.width;height:root.content;
-        property <bool> split:root.settings-page && root.settings-wide;
-        property <bool> show-rail:root.settings-page && (root.settings-wide || root.categories-focused);
+        opacity: root.map-visible ? max(0, 1 - root.map-progress * 2) : 1;
+        property <bool> split:root.map-visible || (root.settings-page && root.settings-wide);
+        property <bool> show-rail:root.map-visible || (root.settings-page && (root.settings-wide || root.categories-focused));
         property <bool> focus-active:root.show-focus && !root.modal && !root.editing && !root.dropdown;
-        property <bool> interactive:root.active && !root.modal && !root.dropdown && !root.editing && !root.motion-busy;
+        property <bool> interactive:root.active && !root.modal && !root.dropdown && !root.editing && !root.motion-busy && !root.map-moving;
         body:=Sheet {
-            visible:parent.split || !parent.show-rail;
+            visible:!root.map-visible && (parent.split || !parent.show-rail);
             external-focus:parent.split;
             focus-active:parent.focus-active && !root.progress-open && (!root.settings-page || !root.categories-focused);
             interactive:self.visible && parent.interactive && !root.picker && !root.progress-open
@@ -848,6 +854,14 @@ export component Deck inherits Window {
                         height:body.focus-height,radius:body.focus-radius};
             }
         }
+    }
+    if map-visible : DeviceMapView {
+        x:0px;y:root.head;width:parent.width;height:root.content;
+        data:root.map-data;
+        progress:root.map-progress;
+        rail-width:root.category-width*Palette.u;
+        interactive:root.active && !root.modal && !root.dropdown && !root.editing && !root.motion-busy && !root.map-moving;
+        click(id)=>{root.click(id);}
     }
     if sheet-mode && page && root.show-detail : Sheet {
         focus-active:false;

@@ -814,7 +814,7 @@ impl Context {
         if matches!(event, Action::Nav(Nav::Lt)) && self.inspect_transfer() {
             return None;
         }
-        if self.map_input(&event) {
+        if self.layout_input(&event) || self.map_input(&event) {
             return None;
         }
         let suspended = self.remote_suspended();

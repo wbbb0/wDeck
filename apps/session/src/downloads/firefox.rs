@@ -71,6 +71,7 @@ struct Decision {
     accepted: bool,
 }
 
+pub(crate) const APP: &str = "org.mozilla.firefox.desktop";
 const SECOND: u64 = 1_000_000_000;
 
 // Same suspend-aware clock as the local native host.
@@ -116,7 +117,7 @@ impl Core {
     pub(crate) fn receive_browser_link(&mut self, id: Uuid, created: u64, url: &str) -> bool {
         let now = now_ns();
         if self.ending_session()
-            || self.browser_downloads.service.settings.enabled == Some(false)
+            || !self.browser_downloads.service.manual_offer_allowed()
             || now == u64::MAX
             || created <= self.browser_downloads.closed_at
             || created > now

@@ -77,6 +77,19 @@ impl Service {
             self.dirty = true;
         }
     }
+    pub(super) fn connect(
+        &mut self,
+        db: &rusqlite::Connection,
+        peer: Peer,
+        hello: Value,
+    ) -> Result<()> {
+        let id = peer.id();
+        self.attach(peer, hello);
+        if self.peers.get(&id).is_some_and(|c| c.peer.is_open()) {
+            self.hide_hint(db)?;
+        }
+        Ok(())
+    }
     fn attach(&mut self, peer: Peer, hello: Value) {
         let Ok(h) = serde_json::from_value::<Hello>(hello) else {
             self.mismatch = true;
@@ -230,7 +243,14 @@ impl Core {
         match event {
             Ok(Event::Offer(request)) => return self.browser_request(Ok(request)),
             Ok(Event::Connected { peer, hello }) => {
-                self.browser_downloads.service.attach(peer, hello)
+                if self
+                    .browser_downloads
+                    .service
+                    .connect(&self.db, peer, hello)
+                    .is_err()
+                {
+                    self.inform("未能保存 Firefox 扩展提示设置");
+                }
             }
             Ok(Event::Disconnected { id }) => self.browser_downloads.service.detach(id),
             Ok(Event::Message { id, message }) => {

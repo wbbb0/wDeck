@@ -994,22 +994,36 @@ impl Core {
         }
     }
     pub(crate) fn open_firefox_install(&mut self, url: url::Url) -> Result<()> {
-        let id = "org.mozilla.firefox.desktop";
-        if self.tasks.desktop_runs.contains_key(&format!("app:{id}")) {
-            self.inform("请先退出 Firefox，再打开扩展安装页");
-            return Ok(());
-        }
+        let id = downloads::firefox::APP;
+        let task = applications::task_id(id);
         let app = self
             .apps
             .iter()
             .find(|a| a.id == id)
             .context("Firefox unavailable")?
             .clone();
-        self.launch(
-            &format!("app:{id}"),
-            Start::Desktop(app, Instant::now() + run::LAUNCH_TIMEOUT, Some(url)),
-            None,
-        )
+        let existing = self.tasks.desktop_runs.get(&task).map(|run| run.token);
+        let request = Start::Desktop(
+            app,
+            Instant::now() + run::LAUNCH_TIMEOUT,
+            Some(run::InstallPage { url, existing }),
+        );
+        if existing.is_some() {
+            // Forward the address without binding another launch to this task.
+            if !self.admit_task() || self.run.requests.try_send(request).is_err() {
+                self.inform("系统正忙，请稍后重试");
+                return Ok(());
+            }
+            if self.known_task(&task) {
+                self.open_task(&task)?;
+            }
+            return Ok(());
+        }
+        if self.pending_launch.contains_key(&task) || self.tasks.present(&task) {
+            self.inform("Firefox 正在启动，请稍后重试");
+            return Ok(());
+        }
+        self.launch(&task, request, None)
     }
     pub(super) fn application(&mut self, id: &str) -> Result<()> {
         ensure!(id != STEAM_APP_ID, "absent application");

@@ -6,7 +6,6 @@ use uuid::Uuid;
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum State {
     #[default]
-    Disabled,
     Waiting,
     Connected,
     Outdated,
@@ -18,6 +17,8 @@ pub(crate) struct Status<'a> {
     pub state: State,
     pub reason: &'a str,
     pub published: bool,
+    pub install_hint: bool,
+    pub firefox_open: bool,
     pub busy: bool,
     pub show: bool,
     pub can_show: bool,
@@ -70,12 +71,11 @@ pub(crate) struct Intent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Action {
-    Enable,
+    HideInstallHint,
     Install,
     Open,
     Check,
     Repair,
-    Disable,
     Show(bool),
     Mode(usize),
     AskLocation(bool),

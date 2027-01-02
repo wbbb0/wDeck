@@ -71,6 +71,21 @@ def exercise(binary, pages, output, light, width=1280, height=720):
         expect(link, 9, "cancel")
         send(link, {"Navigate": "y"})
         expect(link, 9, "yes")
+        show("managed", 10)
+        send(link, {"Navigate": "a"})
+        expect(link, 10, "steam.open")
+        send(link, {"Navigate": "y"})
+        expect(link, 10, "updates.refresh")
+        show("incomplete", 11)
+        UI["xd"]("mousemove", width // 2, height * 165 // 720, "click", 1)
+        expect(link, 11, "steam.open")
+        show("downloading", 12)
+        show("pending", 13)
+        UI["key"]("Return")
+        expect(link, 13, "steam.open")
+        show("absent", 14)
+        send(link, {"Navigate": "y"})
+        expect(link, 14, "updates.refresh")
 
 
 if __name__ == "__main__":

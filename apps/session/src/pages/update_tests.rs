@@ -308,11 +308,87 @@ fn frontend_actor_bridge_projections() -> Result<()> {
     let mut warning = components.clone();
     warning.cursor = "component.plasma".into();
     warning.cursor_request = 1;
-    let fixtures = serde_json::json!({"hub":hub,"install":install,"blocked":blocked,"resume":resume,"warning":warning,
+    let mut fixtures = serde_json::json!({"hub":hub,"install":install,"blocked":blocked,"resume":resume,"warning":warning,
         "recovery":recovery,"discard":discard,"components":components,"repair":repair});
+    steam_projections(&mut core, &mut fixtures)?;
     if let Some(path) = std::env::var_os("WD_CENTER_FIXTURE") {
         fs::write(path, serde_json::to_vec(&fixtures)?)?;
     }
+    Ok(())
+}
+
+fn steam_projections(core: &mut Core, fixtures: &mut serde_json::Value) -> Result<()> {
+    use wdeck_launcher::steam_update::{Phase, Status};
+    core.pages
+        .stacks
+        .insert(UPDATES, vec![View::Updates(Screen::Steam)]);
+    for (name, status, phase, summary, open) in [
+        ("managed", Status::Managed, None, "由 Steam 管理", true),
+        (
+            "incomplete",
+            Status::Incomplete,
+            None,
+            "安装信息不完整",
+            true,
+        ),
+        (
+            "pending",
+            Status::Managed,
+            Some(Phase::Pending),
+            "请在 Steam 中处理更新",
+            true,
+        ),
+        (
+            "failed",
+            Status::Managed,
+            Some(Phase::Failed),
+            "Steam 更新失败",
+            true,
+        ),
+        (
+            "ready",
+            Status::Managed,
+            Some(Phase::Ready),
+            "由 Steam 管理",
+            true,
+        ),
+        ("absent", Status::Absent, None, "未安装", false),
+        ("unread", Status::Unread, None, "暂时无法确认", false),
+    ] {
+        core.updater.steam_status = status;
+        core.updater.phase = phase;
+        core.render_page(UPDATES)?;
+        let p = page(core);
+        assert_eq!(p.note, summary);
+        assert_eq!(
+            core.update_page(&Screen::Hub)
+                .field("client")
+                .unwrap()
+                .value,
+            summary
+        );
+        assert!(p.field("steam.restart").is_none() && p.field("online").is_none());
+        assert!(p.field("current").is_none());
+        assert_eq!(p.accepts(p.revision, "steam.open", ""), open);
+        if open {
+            assert_eq!(p.field("steam.open").unwrap().label, "打开 Steam");
+            assert_eq!(p.field("steam.open").unwrap().control, Control::Action);
+        }
+        assert_eq!(p.field("updates.refresh").unwrap().label, "重新读取");
+        fixtures[name] = serde_json::to_value(p)?;
+    }
+    let old = fixtures["managed"]["revision"].as_u64().unwrap();
+    assert!(core
+        .pages
+        .authorize(UPDATES, old, "steam.open", "")
+        .is_none());
+    core.updater.steam_status = Status::Managed;
+    core.updater.phase = Some(Phase::Downloading(Some(37)));
+    core.render_page(UPDATES)?;
+    let progress = page(core);
+    assert_eq!(progress.field("steam.progress").unwrap().value, "37%");
+    assert!(progress.field("steam.open").is_none() && progress.field("online").is_none());
+    fixtures["downloading"] = serde_json::to_value(progress)?;
     Ok(())
 }
 
@@ -580,7 +656,7 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
             }
         );
         assert!(!page(&core).accepts(page(&core).revision, &meter.key, ""));
-        assert!(page(&core).field("steam.update").is_none());
+        assert!(page(&core).field("steam.open").is_none());
     }
     press(&mut core, "client")?;
     assert!(page(&core).field("steam.progress").is_some());

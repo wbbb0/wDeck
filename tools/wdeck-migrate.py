@@ -9,9 +9,11 @@ import tempfile
 TOOLS = Path(__file__).resolve().parent
 ISSUE = runpy.run_path(str(TOOLS / "issue-release.py"))
 API = ISSUE["API"]
+SYSTEM = runpy.run_path(str(TOOLS / "migration-system.py"))
 PUBLIC = TOOLS / "public.pem"
 TITLE = "wDeck 安装与恢复"
 ERRORS = {
+    "system-state": "无法核实系统组件登记，请保留原文件并检查管理服务。",
     "busy": "请先退出 wDeck，等安装和恢复任务结束后再试。",
     "older": "设备已见过更高版本或同序号的其他内容。请取得更新的迁入工具和发行文件。",
     "expired": "签名已过期或系统时间不正确。请校准时间，取得有效的新版本。",
@@ -46,9 +48,9 @@ def dialog(*args):
     return result.stdout.removesuffix("\n")
 
 
-def choose(prompt, options):
-    result = dialog("--menu", prompt, "cancel", "取消",
-                    *(part for pair in options.items() for part in pair))
+def choose(prompt, options, *, prefer_full=False):
+    choices = {**options, "cancel": "取消"} if prefer_full else {"cancel": "取消", **options}
+    result = dialog("--menu", prompt, *(part for pair in choices.items() for part in pair))
     if result in (None, "cancel"):
         return None
     require(result in options, "changed")
@@ -100,7 +102,19 @@ def checked_selection(target, registered):
         return release, registered and journal.data["active"] == target
 
 
-def update(action, target, key, journal):
+def configure(setup, source=None, previous=""):
+    try:
+        message = setup.run(source, full=source is not None)
+        return "\n\n".join(filter(None, (previous, message)))
+    except SYSTEM["Deferred"] as error:
+        message = str(error) + "\n" + SYSTEM["LATER"]
+    except (OSError, ValueError, TypeError, ImportError, SystemExit, subprocess.SubprocessError, API["Failure"]):
+        message = "请检查原始材料、登记、会话及管理服务。\n" + SYSTEM["LATER"]
+    completed = "已完成以下变更\n" + "\n".join(setup.completed) if setup.completed else ""
+    return "\n\n".join(filter(None, (previous, completed, message)))
+
+
+def update(action, target, key, journal, setup=None):
     tag = target["tag"]
     folder = dialog("--getexistingdirectory", str(Path.home()))
     if not folder:
@@ -111,17 +125,23 @@ def update(action, target, key, journal):
     with tempfile.TemporaryDirectory() as tmp:
         document, _ = API["manifest"]({"channel": "stable", "key": key}, Path(tmp), folder)
     require(document["kind"] == "wdeck-release-2" and API["release"](document) == target, "target")
+
+    def done(message):
+        return configure(setup, source, message) if setup else message
+
     if action == "direct":
         require(journal.state() == journal.data and journal.selected() == journal.data["active"]["tag"],
                 "changed")
         result = relay("direct", folder, tag)
         require(result.get("event") == "status", "changed")
+        if result.get("prepared") == tag:
+            return done("新版已准备，尚未切换。完成设置后请回到更新中心继续安装。")
         if result["selected"] != tag:
             require(journal.data["active"]["tree"] == target["tree"]
                     and result["selected"] == journal.data["active"]["tag"], "changed")
-            return "当前生效版内容相同，已更新签名记录。"
+            return "当前生效版内容相同，已更新签名记录。系统组件未变更。"
         checked_selection(target, True)
-        return f"已选择 {tag}。请完整退出并重新进入 wDeck。首次启动失败可在此离线恢复。"
+        return done(f"已选择 {tag}。请完整退出并重新进入 wDeck。首次启动失败可在此离线恢复。")
     try:
         if action == "install":
             with ISSUE["INSTALL"]["session_lock"]():
@@ -129,7 +149,7 @@ def update(action, target, key, journal):
                 if os.path.lexists(library):
                     API["database_ready"](journal.base, API["database_identity"](journal.base))
                 ISSUE["onboard"]("install", source, PUBLIC, tag)
-            return "安装完成。请重新打开工具进入 wDeck，再从应用列表打开本工具，完成首次登记。"
+            return done("前端安装完成。请重新打开工具进入 wDeck，再从应用列表打开本工具，完成首次登记。")
         ISSUE["onboard"]("enroll", source, PUBLIC, tag)
         journal.read_trusted()
         require(journal.data["active"] == target and journal.trust["key"] == key, "changed")
@@ -148,7 +168,7 @@ def migrate():
     registered = os.path.lexists(journal.config)
     tag = target["tag"]
     options = {}
-    prompt = f"目标 {tag}\n仅安装用户版。请确认已独立核验工具包并备份游戏库和存档。"
+    prompt = f"目标 {tag}\n请确认已独立核验工具包并备份游戏库和存档。"
     if registered:
         journal.read_trusted()
         selected = journal.selection_link()[0]
@@ -178,9 +198,32 @@ def migrate():
             options["install"] = "安装并选择此版本"
     if selected == tag and not os.getenv("WDECK_APP_RUN_ID"):
         options["enter"] = "从独立桌面进入 wDeck"
-    action = choose(prompt, options)
+    action = "direct" if registered else "install"
+    setup = None
+    if SYSTEM["desktop"]():
+        setup = SYSTEM["Setup"](API, TOOLS, journal, target, key, choose, dialog)
+        if action in options:
+            options[action] = "仅安装前端" if not registered else "仅迁入前端，保留原登记"
+            try:
+                available = SYSTEM["administrator"](API, setup.identity) or API["system_inventory"]() is not None
+            except API["Failure"]:
+                available = False
+            if available:
+                options = {"full": "完整安装（推荐）" if not registered else "迁入并完成设置（推荐）", **options}
+                prompt += "\n完整安装会核对电源与散热服务和 Armada 系统更新服务，再逐项确认。"
+            else:
+                prompt += "\n" + SYSTEM["NO_ADMIN"]
+        if selected == tag or (registered and journal.data["prepared"] == target):
+            options["components"] = "完成设置、修复或移除系统组件"
+    elif action in options:
+        prompt += "\n仅安装前端。系统组件需在独立 Plasma 桌面完成设置。"
+    action = choose(prompt, options, prefer_full="full" in options)
     if not action:
         return None
+    if action == "full":
+        return update("direct" if registered else "install", target, key, journal, setup)
+    if action == "components":
+        return configure(setup)
     if action == "recover":
         return recover()
     if action in ("check", "enter"):
@@ -198,6 +241,8 @@ def main():
     os.environ["PATH"] = "/usr/bin:/bin"
     try:
         message = migrate()
+    except SYSTEM["Deferred"] as failure:
+        message = str(failure)
     except BlockingIOError:
         message = ERRORS["busy"]
     except API["Failure"] as failure:

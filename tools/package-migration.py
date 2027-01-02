@@ -51,13 +51,19 @@ def build(directory, public, expected, output):
     document, hashes = ISSUE["verified_assets"](directory.resolve(strict=True), key)
     if document["kind"] != "wdeck-release-2" or document["tag"] != expected:
         raise SystemExit("Expected a matching signed v2 release")
+    with tempfile.TemporaryDirectory() as tmp:
+        pinned, stamp = API["manifest"]({"key": key, "channel": "stable"}, Path(tmp),
+                                         str(directory.resolve()), expected_target=ISSUE["ARM"])
+        API["require"](pinned == document, "changed")
     # Export only canonical public material, never additional input PEM blocks.
     der = bytes.fromhex(key)
     files = {"public.pem": b"-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(der)
              + b"\n-----END PUBLIC KEY-----\n",
-             "target.json": API["encode"](API["release"](document))}
+             "target.json": API["encode"](API["release"](document)),
+             "identity.json": API["encode"](dict(version=1, serial=document["serial"], manifest=stamp,
+                                                key=API["digest"](der)))}
     for name in ("issue-release.py", "sign-update.py", "wdeck-update.py", "install-armada.py",
-                 "device-status.py", "wdeck-migrate.py"):
+                 "device-status.py", "wdeck-migrate.py", "migration-system.py"):
         files[name] = (TOOLS / name).read_bytes()
         if name in ("install-armada.py", "wdeck-update.py"):
             if API["digest"](files[name]) != hashes["platform/armada/" + name]:

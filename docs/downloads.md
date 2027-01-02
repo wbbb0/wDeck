@@ -28,7 +28,9 @@
 
 ### Firefox 扩展
 
-在「下载管理 → 更多 → Firefox 扩展」中启用本机通信，然后在 Firefox 中安装对应扩展。本机通信注册、浏览器启动、扩展的版本握手和授权分别检查。扩展尚未发布时只提供相应状态，不会安装未签名扩展。可重新检测或修复本机通信。停用后撤回连接并清理自有注册，扩展在 Firefox 中管理。新核心首帧和激活确认通过后，才会刷新已启用的自有注册。不会接管同名外来文件。
+在「下载管理 → 更多 → Firefox 扩展」中查看连接状态。正式安装源可用时，从这里打开安装地址并在 Firefox 中确认。关闭安装提示或首次连接成功后，下载列表不再重复提醒。扩展由 Firefox 管理。只有当前握手成功才显示已连接，未发布时隐藏安装操作。
+
+正式安装会补齐缺失的本机通信注册。升级和回退时，等新核心首帧和激活确认通过后才维护自己的注册。遇到异常可重新检测或修复。保留同名外来文件。
 
 在 wDeck 打开 Firefox 任务显示，并在 Firefox 的扩展面板授予下载权限。只跟踪获准的在途项和新增项。管理器关闭后 Firefox 继续传输，wDeck 仅暂停自己的任务。限速、目录、代理和分段设置只影响 wDeck 任务。浏览器进度在列表和任务详情等可见时最多每秒采样两次，后台保留状态变化，活动摘要不重复弹出完成横幅。会话最多保留 64 个未结束项和 200 个结束项，溢出时请打开 Firefox 查看。
 
@@ -44,7 +46,7 @@
 
 ### 隔离加载和分发
 
-`wdeck-session --firefox-download-tools <新目录>` 导出本机通信组件、含绝对路径的 `wdeck.downloads.json` 和 `extension/`。命令不安装扩展或修改 Firefox 配置。使用独立的用户目录和 Firefox 配置，将导出的清单放在该用户的 `.mozilla/native-messaging-hosts/`，保持组件位置不变。该组件需要 Python 3 和同一用户的 `XDG_RUNTIME_DIR`。在 `about:debugging` 的「此 Firefox」临时加载 `extension/manifest.json`，重启后失效。测试完移除临时配置和导出目录。若要验证完整双向连接，在隔离用户下通过「下载管理 → 更多 → Firefox 扩展」启用本机通信，避免与手工清单并用。
+`wdeck-session --firefox-download-tools <新目录>` 导出本机通信组件、含绝对路径的 `wdeck.downloads.json` 和 `extension/`。命令不安装扩展或修改 Firefox 配置。验证完整双向连接时，使用隔离账户、独立的 Firefox 配置和临时用户目录，由受管会话维护本机通信注册。保留导出的清单用于检查，手工复制会与会话管理的注册冲突。该组件需要 Python 3 和同一用户的 `XDG_RUNTIME_DIR`。在 `about:debugging` 的「此 Firefox」临时加载 `extension/manifest.json`，重启后失效。测试完移除临时配置和导出目录。
 
 `python3 tools/firefox-extension.py build --output <新文件.xpi> --update-url <HTTPS更新清单地址>` 生成可交给 Firefox 签名的包。固定扩展 ID，每次发行提升版本。取得并独立核验 Firefox 签名和摘要后，用 `release --signed <签名包> --sha256 <已核验摘要> --url <HTTPS安装地址> --update-url <同一更新清单地址> --updates <更新清单> --registration <安装元数据>` 生成配套材料。审核后将安装元数据作为 `apps/session/src/downloads/firefox/release.json` 随核心打包。工具不签名、不上传。扩展安装和更新由 Firefox 确认，独立于前端的系统更新。
 

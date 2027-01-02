@@ -256,6 +256,21 @@ fn frame_actor_firefox_install_prompt_requires_both_browser_and_source() -> Resu
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_can_revoke_capture_while_offline() -> Result<()> {
+    connection_actor(|core| {
+        setup(core, &json!({"enabled":true, "mode":2}))?;
+        press(core, Screen::List, "downloads.more", "")?;
+        press(core, Screen::More, "browser", "")?;
+        press(core, Screen::Browser, "stop-capture", "")?;
+        assert_eq!(core.browser_downloads.status().mode, 0);
+        let (_browser, config) = Browser::connect(core, Uuid::new_v4(), Uuid::new_v4())?;
+        assert_eq!(config["mode"], "off");
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
 fn frame_actor_firefox_refreshes_more_and_extension_on_connection_changes() -> Result<()> {
     connection_actor(|core| {
         setup(core, &json!({"enabled":true}))?;

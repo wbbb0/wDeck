@@ -77,13 +77,16 @@ fn settings(s: Status<'_>, rules: usize, available: bool, managed: bool) -> Page
         );
     }
     if s.can_capture || s.mode != 0 || rules != 0 {
-        p.push(
-            Field::new("mode", "用 wDeck 下载")
-                .choice(["关闭", "每次询问", "自动"], s.mode)
-                .note("仅适用于 Firefox 右键菜单中的已授权直链。")
-                .off(s.busy)
-                .unavailable_if(!s.can_capture, "请连接支持此功能的扩展"),
-        );
+        if s.can_capture {
+            p.push(
+                Field::new("mode", "用 wDeck 下载")
+                    .choice(["关闭", "每次询问", "自动"], s.mode)
+                    .note("仅适用于 Firefox 右键菜单中的已授权直链。")
+                    .off(s.busy),
+            );
+        } else if s.mode != 0 {
+            p.push(Field::new("stop-capture", "关闭直链接管").off(s.busy));
+        }
         if s.mode != 0 {
             p.push(
                 Field::new("ask", "下载前确认保存位置")
@@ -214,6 +217,7 @@ impl Core {
             (Screen::Browser, "check") => Action::Check,
             (Screen::Browser, "show") => Action::Show(value == "true"),
             (Screen::Browser, "mode") => Action::Mode(value.parse()?),
+            (Screen::Browser, "stop-capture") => Action::Mode(0),
             (Screen::Browser, "ask") => Action::AskLocation(value == "true"),
             (Screen::Browser, "rules") => return self.push(role, View::Download(Screen::Rules)),
             (Screen::Rules, "rule-url") => {
@@ -461,6 +465,8 @@ mod tests {
         );
         assert!(offline.accepts(offline.revision, "show", "false"));
         assert!(!offline.accepts(offline.revision, "mode", "1"));
+        assert!(offline.accepts(offline.revision, "stop-capture", ""));
+        assert!(!page.accepts(page.revision, "stop-capture", ""));
         assert!(offline.accepts(offline.revision, "rules", ""));
         for view in [page, offline] {
             assert_eq!(view.field("rules").unwrap().control, Control::Link);

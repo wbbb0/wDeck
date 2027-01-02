@@ -72,9 +72,9 @@ impl Service {
     }
     pub(super) fn hide_hint(&mut self, db: &rusqlite::Connection) -> Result<()> {
         if !self.hide_install_hint {
+            ensure!(db::save_preference(db, HIDE_HINT, &true)?);
             self.hide_install_hint = true;
             self.dirty = true;
-            ensure!(db::save_preference(db, HIDE_HINT, &true)?);
         }
         Ok(())
     }
@@ -480,6 +480,21 @@ mod tests {
         db.execute_batch("CREATE TABLE preferences(name TEXT PRIMARY KEY,value TEXT NOT NULL)")?;
         crate::downloads::install_schema(&db)?;
         Ok(db)
+    }
+
+    #[test]
+    fn failed_hint_write_remains_retryable() -> Result<()> {
+        let db = preferences()?;
+        let mut service = Service::default();
+        db.execute_batch("PRAGMA query_only=ON")?;
+        assert!(service.hide_hint(&db).is_err());
+        assert!(!service.hide_install_hint);
+        db.execute_batch("PRAGMA query_only=OFF")?;
+        service.hide_hint(&db)?;
+        let mut restored = Service::default();
+        restored.load_settings(&db)?;
+        assert!(restored.hide_install_hint);
+        Ok(())
     }
 
     #[test]

@@ -2396,12 +2396,22 @@ impl Runtime {
                         add(hint(Nav::B, "退出调整", Emphasis::Normal, false));
                     }
                 }
+                if let Some(field) = p.field().filter(|_| !c.settings_categories_focused()) {
+                    let caption = match field.control {
+                        Control::Link => Some("进入"),
+                        Control::Jump => Some("跳转"),
+                        Control::Menu => Some("打开菜单"),
+                        _ => None,
+                    };
+                    if let Some(caption) = caption {
+                        add(hint(Nav::A, caption, Emphasis::Normal, field.disabled));
+                    }
+                }
                 if p.page.capacity.is_some() || p.page.layout_library.is_some() {
                     if let Some(field) = p.field() {
                         let caption = match field.control {
                             Control::Choice { .. } => Some("选择"),
                             Control::Toggle(_) if p.page.layout_library.is_some() => Some("切换"),
-                            Control::Link | Control::Menu => Some("打开"),
                             Control::Action => Some("执行"),
                             _ => None,
                         };

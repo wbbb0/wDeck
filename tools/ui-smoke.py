@@ -2241,6 +2241,70 @@ def exercise_management_instances(app, tmp):
         print(kind, "isolated installation drafts, navigation and retirement passed")
 
 
+def exercise_navigation(app, out, tmp):
+    """A change of destination may only replace the icon in the same row slot."""
+    with client(app, {"app": "updates"}, tmp) as (link, win):
+        geo = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", win).splitlines())
+        width, height = int(geo["WIDTH"]), int(geo["HEIGHT"])
+        u = min(width / 960, height / 536)
+        page = quick_page(1, 40, 50, 0, "updates.components", "entry")["Page"]
+        row = dict(page["fields"][2], icon="settings", key="entry", label="网络代理",
+                   detail="管理 Steam 客户端与更新代理", value="")
+        page.update(title="组件详情", style="List")
+        revision = 0
+
+        def project(kind, status="", disabled=False):
+            nonlocal revision
+            revision += 1
+            page.update(revision=revision, fields=[
+                dict(row, control=kind, disabled=disabled, value=status),
+                dict(row, key="version", label="版本与恢复", detail="", value="正在读取…", control="Link"),
+                dict(row, key="more", label="更多", detail="", icon="", control="Menu"),
+                dict(row, key="pause", label="暂停全部下载", detail="", icon="", control="Action"),
+                dict(row, key="offline", label="下载助手", detail="暂时不可用", value="未连接",
+                     control="Jump", disabled=True),
+                dict(row, key="status", label="组件状态", detail="", value="已安装",
+                     control="Read", disabled=True)])
+            send(link, {"Page": page})
+            browse_applied(link)
+            time.sleep(.16)
+            return ImageGrab.grab().convert("RGB")
+
+        for theme in ("dark", "light"):
+            xd("mousemove", 1, 1)
+            send(link, {"Theme": dict(light=theme == "light", reduced=True, accent=3)})
+            project("Action")
+            child = project("Link")
+            jump = project("Jump")
+            region = (width // 2, round(64 * u), width, height - round(58 * u))
+            box = ImageChops.difference(child, jump).crop(region).getbbox()
+            assert box and 4*u <= box[2]-box[0] <= 19*u and 4*u <= box[3]-box[1] <= 19*u, box
+            left, top = region[0] + box[0], region[1] + box[1]
+            x, y = left + (box[2]-box[0])//2, top + (box[3]-box[1])//2
+            slot = (left - 2, top - 2, left + box[2]-box[0] + 2, top + box[3]-box[1] + 2)
+            assert left > width * .8
+            long = project("Jump", "网络已连接，正在核验更新服务" * 8)
+            assert jump.crop(slot).tobytes() == long.crop(slot).tobytes()
+            long.save(out / f"navigation-{theme}.png")
+            send(link, {"Navigate": "a"})
+            expect_page_field(link, revision, "entry")
+            key("Return")
+            expect_page_field(link, revision, "entry")
+            xd("mousemove", "--window", win, x, y, "click", 1)
+            expect_page_field(link, revision, "entry")
+            xd("mousemove", "--window", win, width//3, y, "click", 1)
+            expect_page_field(link, revision, "entry")
+            blocked = project("Jump", "不可用", True)
+            assert blocked.crop(slot).tobytes() != long.crop(slot).tobytes()
+            xd("mousemove", "--window", win, x, y, "click", 1)
+            send(link, {"Navigate": "a"})
+            browse_applied(link)
+            project("Link", "更新中")
+            send(link, {"Navigate": "a"})
+            expect_page_field(link, revision, "entry")
+        print("Navigation glyphs, status changes, activation and disabled rows passed")
+
+
 def exercise_dialog(app, out, tmp):
     with client(app, {"app": "storage"}, tmp) as (link, _):
         link.settimeout(3)
@@ -5121,14 +5185,14 @@ def exercise_layout_library(app, out, tmp):
                       dict(base["fields"][0], key="layout.speed", label="左摇杆鼠标速度", icon=""),
                       dict(base["fields"][0], key="layout.right", label="右摇杆鼠标速度", icon="")]
             for i, name in enumerate(names):
-                fields.append(dict(row, key=keys[i], label=name, icon="gamepad" if i == 2 else "keyboard",
+                fields.append(dict(row, key=keys[i], label=name, control="Link", icon="gamepad" if i == 2 else "keyboard",
                                    section=["我的预设", "内置", ""][i]))
                 assign = "" if i == 1 else f"layout.default.{i}"
                 more = "" if i else "layout.more.0"
                 if assign:
                     fields.append(dict(row, key=assign))
                 if more:
-                    fields.append(dict(row, key=more))
+                    fields.append(dict(row, key=more, control="Menu"))
                 bindings = [dict(key=k, value=function.get(k, v) if fn else v,
                                  inherited=k not in function) for k, v in values.items()]
                 previews.append(dict(key=keys[i], set_default=assign, more=more, bindings=bindings))
@@ -5139,7 +5203,7 @@ def exercise_layout_library(app, out, tmp):
         def editor():
             fields = [dict(row, key="layout.options", label="布局选项"), layer,
                       dict(row, key="layout.save", label="保存", footer=dict(nav="y", emphasis="Primary"))]
-            fields.extend(dict(row, key=k, value=function.get(k, v)) for k, v in values.items())
+            fields.extend(dict(row, key=k, value=function.get(k, v), control="Link") for k, v in values.items())
             items = [dict(key=k, reset="", other=v, inherited=k not in function) for k, v in values.items()]
             project(title="桌面键鼠 · 副本", id="layout.editor", fields=fields,
                     device_map=dict(device=device, fn_layer=True, items=items))
@@ -6097,6 +6161,7 @@ if __name__=="__main__":
             brand=exercise(home, args.out, Path(path))
             exercise_management_instances(home, Path(path))
             exercise_game_tabs(home, args.out, Path(path))
+            exercise_navigation(home, args.out, Path(path))
             exercise_dialog(home,args.out,Path(path))
             exercise_files_frame_setup(home.with_name("wdeck-files"), Path(path))
             for role in ("files", "import"):

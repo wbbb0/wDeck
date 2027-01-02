@@ -39,14 +39,13 @@ impl LayoutRail {
         }
         self.permitted = actions
             .values()
-            .filter(|f| f.movable_row() && f.checked(""))
+            .filter(|f| f.footer.is_none() && f.control.is_button() && f.checked(""))
             .map(|f| f.key.clone())
             .collect();
         let mut rail = Page::new("settings.categories", &page.title);
         rail.cursor = std::mem::take(&mut page.cursor);
         rail.cursor_request = std::mem::take(&mut page.cursor_request);
-        if let Some(mut field) = actions.remove(&library.defaults) {
-            field.control = Control::Link;
+        if let Some(field) = actions.remove(&library.defaults) {
             rail.push(field);
         }
         for p in &library.presets {
@@ -326,7 +325,7 @@ mod tests {
         page.push(Field::new("settings", "鼠标").toggle(true));
         for i in 0..98 {
             let key = format!("preset.{i}");
-            page.push(Field::new(&key, "预设").action());
+            page.push(Field::new(&key, "预设").child());
             library.presets.push(LayoutPreview {
                 key,
                 ..Default::default()
@@ -346,6 +345,8 @@ mod tests {
         assert_eq!(initial.fields.len(), 1);
         assert_eq!(initial.fields[0].key, "settings");
         assert_eq!(rail.rows.field().unwrap().key, "preset.95");
+        assert_eq!(rail.rows.field().unwrap().control, Control::Link);
+        assert_eq!(rail.rows.page.fields[0].control, Control::Action);
         assert!(rail.rows.step(Nav::Down));
         rail.rows.restore_anchor(72.);
         let mut refreshed = library();

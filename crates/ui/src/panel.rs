@@ -7,7 +7,7 @@ use crate::{
 use slint::ComponentHandle;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
-use wdeck_protocol::{Control, Emphasis, Field, Nav, Page, Style};
+use wdeck_protocol::{Control, Emphasis, Field, Nav, Navigation, Page, Style};
 
 const DOUBLE_PRESS: Duration = Duration::from_millis(450);
 
@@ -534,8 +534,7 @@ impl Panel {
             (hint.nav == nav).then_some((field, hint.emphasis))
         });
         let (field, emphasis) = fields.next()?;
-        (fields.next().is_none() && matches!(field.control, Control::Action))
-            .then_some((field, emphasis))
+        (fields.next().is_none() && field.control.is_button()).then_some((field, emphasis))
     }
     pub(crate) fn install_action(&self) -> bool {
         self.footer(Nav::Y)
@@ -1007,6 +1006,10 @@ impl Panel {
             curve,
             ranges,
             tunable: self.editor.is_some(),
+            add_kind: self
+                .footer(Nav::New)
+                .map(|(f, _)| destination_kind(f.control.navigation()).into())
+                .unwrap_or_default(),
             control_header: if p.style == Style::ControlDetail {
                 p.fields
                     .first()
@@ -1151,6 +1154,14 @@ pub(crate) fn range_sample(f: &Field, intent: Option<i32>) -> crate::RangeSample
     }
 }
 
+pub(super) fn destination_kind(target: Option<Navigation>) -> &'static str {
+    match target {
+        Some(Navigation::Child) => "link",
+        Some(Navigation::Jump) => "jump",
+        None => "",
+    }
+}
+
 fn image_line(f: &Field, cache: &mut Cache, image_size: Size, intent: Option<i32>) -> Line {
     let mut out = Line {
         id: f.key.as_str().into(),
@@ -1173,7 +1184,7 @@ fn image_line(f: &Field, cache: &mut Cache, image_size: Size, intent: Option<i32
     };
     let ty = match &f.control {
         Control::Action => "action",
-        Control::Link => "link",
+        Control::Link | Control::Jump => destination_kind(f.control.navigation()),
         Control::Menu => "menu",
         Control::Read => "read",
         Control::Path => "path",
@@ -1200,8 +1211,14 @@ fn image_line(f: &Field, cache: &mut Cache, image_size: Size, intent: Option<i32
             out.value = sample.value;
             "range"
         }
-        Control::Download { done, total, quick } => {
+        Control::Download {
+            done,
+            total,
+            quick,
+            quick_navigation,
+        } => {
             out.compact_value = quick.as_ref().into();
+            out.compact_kind = destination_kind(*quick_navigation).into();
             out.title_tail = f
                 .label
                 .rsplit_once('.')
@@ -1417,6 +1434,30 @@ mod tests {
         assert!(panel.step(Nav::Up));
         reveal(&mut panel);
         assert!(panel.flow.scroll < end && panel.flow.scroll > 0.);
+    }
+
+    #[test]
+    fn destinations_survive_value_and_availability_changes() {
+        let mut cache = Cache::new();
+        let item = Field::new("item", "Item");
+        for (field, kind) in [
+            (item.clone(), "action"),
+            (item.clone().menu(), "menu"),
+            (item.clone().child(), "link"),
+            (item.clone().jump(), "jump"),
+            (item.clone().readonly(), "read"),
+        ] {
+            for value in ["", "42%", "a long status that competes with the title"] {
+                let row = line(&field.clone().value(value).off(true), &mut cache);
+                assert_eq!(row.kind.as_str(), kind);
+                assert_eq!(row.value.as_str(), value);
+                assert!(row.disabled);
+            }
+        }
+        let task = item.download_with_navigation(3, 9, "Locate", Some(Navigation::Jump));
+        let row = line(&task, &mut cache);
+        assert_eq!(row.kind.as_str(), "download");
+        assert_eq!(row.compact_kind.as_str(), "jump");
     }
 
     #[test]

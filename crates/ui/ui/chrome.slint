@@ -1,4 +1,4 @@
-import { Curves, Palette, Glyph, Label, Hint, HintTone, ButtonPrompt } from "theme.slint";
+import { Curves, Palette, Glyph, ControlMark, Label, Hint, HintTone, ButtonPrompt } from "theme.slint";
 import { MemoryBar, MemoryMeter } from "memory.slint";
 import { StatusIcons, StatusIndicators } from "sidebar-status.slint";
 
@@ -8,6 +8,7 @@ export component Pill inherits Rectangle {
     in property <bool> over-art;
     in property <string> icon;
     in property <string> prompt;
+    in property <string> kind;
     in property <bool> square;
     in property <bool> interactive:true;
     in property <string> press-target;
@@ -19,7 +20,7 @@ export component Pill inherits Rectangle {
     private property <length> prompt-space:keyed ? badge.width + 4*Palette.u : 0px;
     private property <length> prefix:prompt-space + (icon=="" ? 0 : keyed ? 26 : 22)*Palette.u;
     height: 44*Palette.u;
-    width: t.preferred-width + prefix + (keyed || icon!="" ? 36 : 34)*Palette.u;
+    width: t.preferred-width + prefix + mark.width + (keyed || icon!="" ? 36 : 34)*Palette.u;
     border-radius: square ? 10*Palette.u : self.height/2;
     background: primary ? Palette.accent : over-art ? Palette.paper.with-alpha(0.84) : Palette.paper;
     border-width: over-art || primary ? 0px : 1px;
@@ -29,8 +30,14 @@ export component Pill inherits Rectangle {
         y:(parent.height - self.height)/2;width:15*Palette.u;kind:root.icon;ink:t.color;
     }
     badge:=ButtonPrompt {visible:root.keyed;x:14*Palette.u;y:(parent.height - self.height)/2;code:root.prompt;ink:t.color;}
+    accessible-role:button;
+    accessible-label:label + mark.description;
+    mark:=ControlMark {
+        kind:root.kind;ink:t.color;
+        x:parent.width - self.width - 12*Palette.u;
+    }
     t := Label { x:root.prefix;
-        width:parent.width - self.x; height:parent.height;
+        width:max(0px,parent.width - self.x - mark.width); height:parent.height;
         color: root.primary ? Palette.on-accent : Palette.ink;
         text:root.label; font-weight:root.primary ? 750 : 550; horizontal-alignment:center; }
     opacity: tap.pressed && accepts-press ? 0.72 : 1;

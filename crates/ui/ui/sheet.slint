@@ -2,7 +2,7 @@ import { CandidateText } from "candidate-text.slint";
 import { EditorTabs } from "editor-tabs.slint";
 import { DownloadRow } from "downloads.slint";
 import { SourceRail, SearchHeading, ArtworkCard, PreviewGame, PreviewValue } from "metadata.slint";
-import {Palette,Label,Glyph,Line,SheetData,HintTone,Hint,ButtonPrompt,Toggle,RangeTrack} from "theme.slint";
+import {Palette,Label,Glyph,ControlMark,Line,SheetData,HintTone,Hint,ButtonPrompt,Toggle,RangeTrack} from "theme.slint";
 import {ThemePreview} from "theme-preview.slint";
 
 import {FocusRing} from "focus.slint";
@@ -80,7 +80,7 @@ component BindingTile inherits Rectangle {
     background:keycap ? Palette.line : transparent;
     border-radius:radius;
     accessible-role:button;
-    accessible-label:data.title + (caption == "" ? "" : " " + caption);
+    accessible-label:data.title + (caption == "" ? "" : " " + caption) + mark.description;
     Rectangle {
         y:root.keycap && touch.pressed ? 2*Palette.u : 0px;
         height:parent.height - (root.keycap ? 3*Palette.u : 0px) - self.y;
@@ -90,9 +90,13 @@ component BindingTile inherits Rectangle {
         border-width:1px;
         border-color:root.data.on ? Palette.accent-edge : Palette.line;
         border-radius:root.radius;
+        mark:=ControlMark {
+            kind:root.data.kind;ink:root.ink;disabled:root.data.disabled;
+            x:parent.width - 9*Palette.u - self.width;
+        }
         Label {
             x:(root.keycap ? 3 : 9)*Palette.u;
-            width:parent.width - 2*self.x;
+            width:max(0px,parent.width - 2*self.x - mark.width);
             y:root.caption == "" ? 0px : -8*Palette.u;
             height:parent.height;
             horizontal-alignment:root.utility ? left : center;
@@ -102,7 +106,7 @@ component BindingTile inherits Rectangle {
             color:root.ink;
         }
         if root.caption != "" : Label {
-            x:9*Palette.u;y:12*Palette.u;width:parent.width - 2*self.x;height:parent.height;
+            x:9*Palette.u;y:12*Palette.u;width:max(0px,parent.width - 2*self.x - mark.width);height:parent.height;
             text:root.caption;font-size:11*Palette.u;color:Palette.subtle;
         }
     }
@@ -125,7 +129,6 @@ component ItemRow inherits Rectangle {
     in property <bool> previewed;
     callback hover(bool);
     in property <bool> marked;
-    in property <bool> capacity-row;
     in property <bool> interactive;
     in property <int> input-context;
     in property <string> scroll-surface:"sheet";
@@ -216,22 +219,29 @@ component ItemRow inherits Rectangle {
             font-size:13*Palette.u;font-weight:root.data.on ? 750 : 550;
         }
     }
-    private property <bool> forward:data.kind=="link" && !tile && (capacity-row || data.value=="");
     private property <bool> pickable:data.kind=="pick" || data.kind=="check";
-    property <length> menu-room: pickable ? 48*Palette.u : data.kind=="menu" || data.kind=="choice" || (capacity-row && forward) ? 24*Palette.u : 0px;
-    property <length> value-room: data.kind=="toggle" ? 57*Palette.u : shown!="" ? min(trailing.preferred-width + 14*Palette.u, self.width*(compact && data.kind=="choice" ? 0.62 : 0.53)) : data.kind=="link" && !tile ? 25*Palette.u : 0px;
+    property <length> menu-room: pickable ? 48*Palette.u : mark.width;
+    private property <length> text-room:max(0px,self.width - start - margin - menu-room);
+    property <length> value-room: data.kind=="toggle" ? 57*Palette.u : shown!="" ?
+        min(trailing.preferred-width + 14*Palette.u, text-room*(compact && data.kind=="choice" ? 0.62 : 0.53)) : 0px;
+    if mark.description!="" : Rectangle {
+        accessible-role:button;
+        accessible-label:root.data.title + " " + root.shown + " " + root.data.note + mark.description;
+        accessible-enabled:!root.data.disabled && root.interactive;
+        accessible-action-default=>{if self.accessible-enabled {root.click(root.data.id);}}
+    }
     trailing:=Label {
         visible:root.data.kind!="path";
         text:root.shown;
         x:parent.width - self.width - root.margin - root.menu-room;
         y:root.meter ? -6*Palette.u : 0px; width:root.value-room;height:parent.height;
         font-size:root.shown=="" ? 21*Palette.u : root.compact ? 12.5*Palette.u : 14*Palette.u;
-        color:root.disabled-range ? Palette.low : root.hot ? Palette.on-accent : root.selected ? Palette.accent-ink : Palette.subtle;
+        color:root.data.disabled && root.data.kind!="read" ? Palette.low : root.hot ? Palette.on-accent : root.selected ? Palette.accent-ink : Palette.subtle;
         horizontal-alignment:right;
     }
-    if data.kind=="menu" || data.kind=="choice" || forward : Glyph {
-        x:parent.width - root.margin - self.width;y:(parent.height - self.height)/2;
-        width:17*Palette.u;kind:root.data.kind=="menu" ? "more" : root.data.kind=="choice" ? "down" : "forward";ink:trailing.color;
+    mark:=ControlMark {
+        x:parent.width - root.margin - self.width;
+        kind:root.data.kind;ink:trailing.color;disabled:root.data.disabled;
     }
     if data.kind=="toggle" : Toggle {checked:root.data.on;x:parent.width - root.margin - self.width;y:(parent.height - self.height)/2;}
     private property <length> track-width:max(1px,root.width - 2*root.margin);
@@ -740,7 +750,6 @@ export component Sheet inherits Rectangle {
                                     else if root.preview-hover==i {root.preview-hover=-1;}
                                 }
                                 compact:root.compact; dialog:root.modal || root.compact;
-                                capacity-row:root.data.capacity.visible;
                                 marked:root.data.marked==entry.id;scroll-surface:root.scroll-surface;
                                 pan(phase,dy)=>{root.pan(phase,dy);}
                                 wheel(amount)=>{root.wheel(amount);} click(key)=>{root.click(key);}

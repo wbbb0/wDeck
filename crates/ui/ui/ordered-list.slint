@@ -1,4 +1,4 @@
-import {Curves, Palette, Label, Glyph, SheetData, Line} from "theme.slint";
+import {Curves, Palette, Label, Glyph, ControlMark, SheetData, Line} from "theme.slint";
 import {ScrollSurface} from "scroll.slint";
 
 component ListRow inherits Rectangle {
@@ -20,7 +20,13 @@ component ListRow inherits Rectangle {
         ink:root.picked ? Palette.on-accent : root.item.danger ? Palette.danger : Palette.accent-ink;
     }
     private property <length> inset:(item.icon=="" ? 16 : 49)*Palette.u;
-    private property <length> extra:max(0px,self.width - self.inset - self.handle);
+    mark:=ControlMark {
+        x:parent.width - root.handle - self.width;
+        kind:root.item.kind;ink:root.title-ink;disabled:root.item.disabled;
+    }
+    accessible-role:button;
+    accessible-label:item.title + " " + item.value + " " + item.note + mark.description;
+    private property <length> extra:max(0px,mark.x - self.inset);
     private property <length> tail:item.value=="" ? 0px : min(self.extra * 0.4,trailing.preferred-width + 12*Palette.u);
     Label {
         text:root.item.title; x:root.inset; width:max(0px,root.extra - root.tail);
@@ -32,7 +38,7 @@ component ListRow inherits Rectangle {
         font-size:12*Palette.u;color:root.picked ? Palette.on-accent : Palette.subtle;
     }
     trailing:=Label {
-        text:root.item.value; x:parent.width - root.handle - self.width;width:root.tail;height:root.height;
+        text:root.item.value; x:mark.x - self.width;width:root.tail;height:root.height;
         font-size:13*Palette.u;color:root.picked ? Palette.on-accent : Palette.subtle;horizontal-alignment:right;
     }
     if item.can-drag : Rectangle {

@@ -1,4 +1,4 @@
-import { Palette, Label, ButtonPrompt } from "theme.slint";
+import { Palette, Label, ButtonPrompt, ControlMark } from "theme.slint";
 import { PocketFrame, PocketFront, HandheldFront, AllyCase, ControllerFront, TopCase, RearCase } from "device-cases.slint";
 import { MapKey, MapTap, PhysicalKey, DirectionBacking, KeyTag } from "device-keys.slint";
 
@@ -27,6 +27,7 @@ export struct MapData {
     reset: bool,
     keys: [MapKey],
     current: string,
+    action-kind: string,
     context: int,
 }
 
@@ -34,6 +35,7 @@ component MapAction inherits Rectangle {
     in property <string> label;
     in property <string> prompt;
     in property <string> action;
+    in property <string> kind;
     in property <int> context;
     in property <bool> interactive;
     in property <bool> primary;
@@ -53,9 +55,16 @@ component MapAction inherits Rectangle {
         y: (parent.height - self.height) / 2;
         visible: root.prompt != "";
     }
+    accessible-role:button;
+    accessible-label:label + mark.description;
+    accessible-enabled:tap.enabled;
+    mark := ControlMark {
+        x: parent.width - self.width - 10 * root.unit;
+        unit: root.unit; kind: root.kind; ink: root.ink;
+    }
     Label {
         x: root.prompt == "" ? 0px : 47 * root.unit;
-        width: parent.width - self.x - 8 * root.unit;
+        width: max(0px, parent.width - self.x - 8 * root.unit - mark.width);
         text: root.label;
         font-size: 15 * root.unit;
         font-weight: root.primary ? 690 : 550;
@@ -136,6 +145,7 @@ component BindingPreview inherits Rectangle {
             label: root.data.picking ? "选用此键" : "更改布局";
             prompt: "A";
             action: "map-edit:" + root.data.current;
+            kind: root.data.action-kind;
             primary: true;
             context: root.data.context;
             interactive: root.interactive && root.data.current != "";

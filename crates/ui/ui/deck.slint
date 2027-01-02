@@ -658,7 +658,7 @@ export component Deck inherits Window {
         back=>{root.action("B");}
         if root.data.style=="downloads" && root.subpage : DownloadHeader {
             x:132*Palette.u;width:max(0px,parent.status-start - self.x - 18*Palette.u);height:parent.height;
-            title:root.data.title;speed:root.data.note;
+            title:root.data.title;speed:root.data.note;add-kind:root.data.add-kind;
             interactive:root.active && !root.modal && !root.dropdown && !root.editing && !root.motion-busy;
             selected:self.interactive && root.show-focus ? root.data.selected-button : "";
             input-context:root.dialog-context;hit(key)=>{root.action(key);}

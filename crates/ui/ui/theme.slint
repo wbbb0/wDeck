@@ -100,7 +100,7 @@ export struct LaunchBounds { x: float, y: float, width: float, height: float, vi
 export enum HintTone { normal, primary, warning, danger }
 export struct Hint { key: string, label: string, action: string, tone: HintTone, disabled: bool, priority: bool, }
 export struct Line {
-    title-tail: string, compact-value: string,
+    title-tail: string, compact-value: string, compact-kind: string,
     phased: bool, pinned: bool,
     range-token: string,
     live-range: bool,
@@ -154,7 +154,7 @@ export struct SheetData {
     note-height: float,
     ranges: bool,
     curve:CurveView, tunable:bool,
-    control-header: Line,
+    control-header: Line, add-kind: string,
     fixed: float, inset: float, rail: [Line], source: int, preview: PreviewView,
     order: OrderView,
     capacity: CapacityView,
@@ -286,6 +286,7 @@ export component Glyph inherits Rectangle {
         root.kind=="more" ? @image-url("tabler/dots.svg") :
         root.kind=="back" ? @image-url("tabler/chevron-left.svg") :
         root.kind=="forward" ? @image-url("tabler/chevron-right.svg") :
+        root.kind=="jump" ? @image-url("tabler/arrow-up-right.svg") :
         root.kind=="down" ? @image-url("tabler/chevron-down.svg") :
         root.kind=="details" ? @image-url("tabler/info-circle.svg") :
         root.kind=="keyboard" ? @image-url("keyboard.svg") :
@@ -307,6 +308,24 @@ export component Glyph inherits Rectangle {
         root.kind=="dpad-up" ? @image-url("tabler/circle-arrow-up.svg") :
         root.kind=="dpad-down" || root.kind=="download" ? @image-url("tabler/circle-arrow-down.svg") :
         @image-url("tabler/file.svg");
+    }
+}
+
+// The owner reserves this slot inside its existing hit target.
+export component ControlMark inherits Rectangle {
+    in property <string> kind;
+    in property <color> ink;
+    in property <bool> disabled;
+    in property <length> unit: Palette.u;
+    private property <string> symbol: kind=="link" || kind=="download" ? "forward"
+        : kind=="jump" ? "jump" : kind=="menu" ? "more" : kind=="choice" ? "down" : "";
+    out property <string> description: symbol=="forward" ? "，进入子页" : symbol=="jump" ? "，跳转"
+        : symbol=="more" ? "，菜单" : symbol=="down" ? "，选择" : "";
+    width: symbol=="" ? 0px : 24*unit;
+    accessible-role:none;
+    if symbol!="" : Glyph {
+        x:parent.width - self.width; y:(parent.height - self.height)/2;
+        width:17*root.unit; kind:root.symbol; ink:root.disabled ? Palette.low : root.ink;
     }
 }
 

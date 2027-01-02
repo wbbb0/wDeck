@@ -282,6 +282,8 @@ impl Context {
                     let item = p.item(page).unwrap();
                     let field = page.field(p.id).unwrap();
                     data.current = p.id.into();
+                    data.action_kind =
+                        crate::panel::destination_kind(field.control.navigation()).into();
                     data.title = p.title.unwrap_or(&field.label).into();
                     data.badge = p.label.into();
                     data.value = field.value.as_str().into();

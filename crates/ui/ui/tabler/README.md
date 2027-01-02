@@ -1,6 +1,6 @@
 # Tabler Icons
 
-This directory contains 41 unmodified SVGs from the outline and filled sets in
+This directory contains 42 unmodified SVGs from the outline and filled sets in
 [`@tabler/icons` 3.34.1](https://www.npmjs.com/package/@tabler/icons/v/3.34.1).
 See the [upstream project](https://github.com/tabler/tabler-icons) and
 [MIT license](LICENSE.txt). The device package includes the license in

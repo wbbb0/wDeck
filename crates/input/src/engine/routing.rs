@@ -550,7 +550,7 @@ impl Engine {
             };
             if button.dpad_index().is_some() {
                 if self.directions.frame_directions.count_ones() > 1 {
-                    self.recording_center = true;
+                    self.recording_center = !self.direction_centered(device);
                     return;
                 }
                 if self.recording_center {

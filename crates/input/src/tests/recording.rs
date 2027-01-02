@@ -47,6 +47,42 @@ fn observed(observation: Observation, button: Button) -> InputEvent {
 }
 
 #[test]
+fn same_report_diagonal_releases_rearm_the_next_recording_step() {
+    let now = Instant::now();
+    for released in [true, false] {
+        let (mut engine, observation) = fixture(now);
+        let mut samples = vec![
+            (Button::Up, true),
+            (Button::Right, true),
+            (Button::Up, false),
+        ];
+        if released {
+            samples.push((Button::Right, false));
+        }
+        frame(&mut engine, &samples, now);
+        frame(
+            &mut engine,
+            &[(Button::Left, true), (Button::Left, false)],
+            now,
+        );
+        if !released {
+            assert_eq!(take(&mut engine), (vec![], vec![]));
+            frame(&mut engine, &[(Button::Right, false)], now);
+            frame(
+                &mut engine,
+                &[(Button::Left, true), (Button::Left, false)],
+                now,
+            );
+        }
+        assert_eq!(
+            take(&mut engine),
+            (vec![observed(observation, Button::Left)], vec![]),
+            "released={released}"
+        );
+    }
+}
+
+#[test]
 fn recording_accepts_only_the_verified_pair_xbox_with_a_live_ui_lease() {
     let now = Instant::now();
     for variant in 0..6 {

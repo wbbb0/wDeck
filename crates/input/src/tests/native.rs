@@ -485,6 +485,16 @@ fn check_recording(
     };
     // Same-report diagonal is not two steps. Its center release lets the next
     // full report start the sequence. Real axes and the paired Fn stay silent.
+    xb.emit(&[
+        E::new(3, 16, 1),
+        E::new(3, 17, -1),
+        E::new(3, 16, 0),
+        E::new(3, 17, 0),
+    ])
+    .unwrap();
+    xb.emit(&[E::new(3, 16, -1)]).unwrap();
+    sample(Button::Left);
+    xb.emit(&[E::new(3, 16, 0)]).unwrap();
     xb.emit(&[E::new(3, 16, 1), E::new(3, 17, -1)]).unwrap();
     xb.emit(&[E::new(3, 16, 0), E::new(3, 17, 0)]).unwrap();
     kb.emit(&[E::new(1, 185, 1), E::new(1, 185, 0)]).unwrap();

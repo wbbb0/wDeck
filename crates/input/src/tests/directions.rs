@@ -51,6 +51,93 @@ fn terminals(events: &[InputEvent]) -> usize {
 }
 
 #[test]
+fn same_report_diagonal_releases_rearm_runtime_instructions() {
+    let now = Instant::now();
+    for released in [true, false] {
+        let mut engine = setup(UI, Preset::desktop(), now);
+        command(&mut engine, true, now);
+        let mut samples = vec![
+            (Button::Up, true),
+            (Button::Right, true),
+            (Button::Up, false),
+        ];
+        if released {
+            samples.push((Button::Right, false));
+        }
+        engine.mapped_frame(
+            1,
+            &mut samples
+                .into_iter()
+                .map(|(button, pressed)| PhysicalEvent::Button {
+                    device: 1,
+                    button,
+                    pressed,
+                })
+                .collect(),
+            now,
+        );
+        if !released {
+            for key in [Button::Up, Button::Down, Button::Left] {
+                tap(&mut engine, key, now);
+            }
+            let events = take(&mut engine).0;
+            assert_eq!(terminals(&events), 0);
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                InputEvent::DirectionProgress { entered: 1.., .. }
+                    | InputEvent::DirectionProgress { error: true, .. }
+            )));
+            button(&mut engine, 1, Button::Right, false, now);
+        }
+        for key in [Button::Up, Button::Right, Button::Down] {
+            tap(&mut engine, key, now);
+        }
+        assert_eq!(terminals(&take(&mut engine).0), 1, "released={released}");
+    }
+}
+
+#[test]
+fn direction_table_exposes_and_checks_shared_limits() {
+    assert_eq!(DirectionTable::LIMIT, 8);
+    assert_eq!(DirectionTable::STEPS, 2..=6);
+    for length in [
+        *DirectionTable::STEPS.start() - 1,
+        *DirectionTable::STEPS.start(),
+        *DirectionTable::STEPS.end(),
+        *DirectionTable::STEPS.end() + 1,
+    ] {
+        let table = DirectionTable {
+            entries: vec![DirectionEntry {
+                sequence: vec![Button::Up; length],
+                keyboard: false,
+            }],
+        };
+        assert_eq!(
+            table.validate().is_ok(),
+            DirectionTable::STEPS.contains(&length)
+        );
+    }
+    let directions = [Button::Up, Button::Right, Button::Down, Button::Left];
+    let mut table = DirectionTable {
+        entries: (0..DirectionTable::LIMIT)
+            .map(|i| DirectionEntry {
+                sequence: vec![
+                    directions[i / directions.len()],
+                    directions[i % directions.len()],
+                ],
+                keyboard: false,
+            })
+            .collect(),
+    };
+    assert!(table.validate().is_ok());
+    table.entries.push(DirectionEntry {
+        sequence: vec![Button::Down, Button::Up],
+        keyboard: false,
+    });
+    assert!(table.validate().is_err());
+}
+
+#[test]
 fn direction_table_and_conflicts_are_explicit_and_bounded() {
     assert!(table().validate().is_ok());
     for sequence in [

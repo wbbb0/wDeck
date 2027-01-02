@@ -14,12 +14,15 @@ pub struct DirectionTable {
 }
 
 impl DirectionTable {
+    pub const LIMIT: usize = 8;
+    pub const STEPS: std::ops::RangeInclusive<usize> = 2..=6;
+
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.entries.len() > 8 {
+        if self.entries.len() > Self::LIMIT {
             return Err("at most eight direction instructions are supported");
         }
         for (i, entry) in self.entries.iter().enumerate() {
-            if !(2..=6).contains(&entry.sequence.len())
+            if !Self::STEPS.contains(&entry.sequence.len())
                 || entry
                     .sequence
                     .iter()

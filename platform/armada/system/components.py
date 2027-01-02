@@ -40,16 +40,75 @@ def initial(material, board):
                 previous={}, pending=None, receipts=[])
 
 
-def publish_missing(temp, path):
-    # A file may appear between the last inspection and publication.
+def rename_atomic(source, destination, *, exchange=False):
     rename = ctypes.CDLL(None, use_errno=True).renameat2
     rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-    if rename(-100, os.fsencode(temp), -100, os.fsencode(path), 1) != 0:  # AT_FDCWD, RENAME_NOREPLACE
-        raise OSError(ctypes.get_errno(), "cannot publish missing component")
+    flags = 2 if exchange else 1  # RENAME_EXCHANGE or RENAME_NOREPLACE
+    if rename(-100, os.fsencode(source), -100, os.fsencode(destination), flags) != 0:  # AT_FDCWD
+        raise OSError(ctypes.get_errno(), "cannot move component")
 
 
 def file_identity(info):
     return [info.st_dev, info.st_ino]
+
+
+def staging(path, operation):
+    check(len(operation) == 32 and all(char in "0123456789abcdef" for char in operation))
+    return path.parent / (".wdeck-" + operation)
+
+
+def verify_member(path, mode, data, expected):
+    check(read_file(path, mode) == data, "changed component")
+    actual = path.lstat()
+    check(os.path.samestat(actual, expected) and actual.st_mtime_ns == expected.st_mtime_ns,
+          "changed component identity")
+
+
+def write_member(path, data, mode):
+    with path.open("xb") as output:
+        output.write(data)
+        output.flush()
+        os.fchmod(output.fileno(), mode)
+        os.fsync(output.fileno())
+        return os.fstat(output.fileno())
+
+
+def displace(path, mode, previous, data, expected, stage, sync):
+    # Never unlink or overwrite the public name. Inspect the object actually
+    # removed by the rename inside a private, transaction-specific directory.
+    stage.mkdir(mode=0o700)
+    held = stage / "held"
+    try:
+        sync(path.parent)
+        if data is None:
+            rename_atomic(path, held)
+            check(not os.path.lexists(path), "component reappeared")
+        else:
+            incoming = write_member(held, data, mode)
+            rename_atomic(held, path, exchange=True)
+            verify_member(path, mode, data, incoming)
+        try:
+            verify_member(held, mode, previous, expected)
+        except Exception:
+            if data is not None:
+                # Only vacate our own replacement. A second contender keeps
+                # its name, or its copy in the private directory.
+                if not os.path.samestat(path.lstat(), incoming):
+                    raise
+                saved = stage / "incoming"
+                rename_atomic(path, saved)
+                if not os.path.samestat(saved.lstat(), incoming):
+                    rename_atomic(saved, path)
+                    raise
+            rename_atomic(held, path)
+            raise
+        held.unlink()
+    except BaseException:
+        # Even an empty stage marks an unresolved interruption or conflict.
+        sync(stage)
+        sync(path.parent)
+        raise
+    stage.rmdir()
 
 
 @contextmanager
@@ -325,6 +384,8 @@ class Components:
     def _publish(self, name, before, after, state=None):
         adapter = self.material.adapters[name]
         repairs = state["receipts"][-1].get("repairs") if state is not None else None
+        operation = state["pending"]["operation"] if state is not None else secrets.token_hex(16)
+        sync = self.material.install["sync_dir"]
         # An interrupted reload can outlive the client. Recheck before both
         # forward publication and compensating writes under the same guard.
         adapter.before_publish()
@@ -337,34 +398,30 @@ class Components:
             path, mode = adapter.targets[key]
             data = after.get(key)
             private_directory(path.parent)
+            expected = path.lstat() if key in before else None
             check(read_file(path, mode) == before.get(key), "changed")
             if data == before.get(key):
                 continue
-            if data is None:
-                if repairs is not None:
-                    check(repairs.get(key) == file_identity(path.lstat()), "unverified repair owner")
-                path.unlink()
+            stage = staging(path, operation)
+            if key in before:
+                if repairs is not None and data is None:
+                    check(repairs.get(key) == file_identity(expected), "unverified repair owner")
+                displace(path, mode, before[key], data, expected, stage, sync)
             else:
-                temp = path.with_name(".wdeck-" + secrets.token_hex(12))
-                with temp.open("xb") as output:
-                    try:
-                        output.write(data)
-                        output.flush()
-                        os.fchmod(output.fileno(), mode)
-                        os.fsync(output.fileno())
-                        check(read_file(path, mode) == before.get(key), "changed")
-                        if key in before:
-                            temp.replace(path)
-                        else:
-                            if repairs is not None:
-                                # The same bytes could be restored independently.
-                                # Bind compensation to our inode before publishing.
-                                repairs[key] = file_identity(os.fstat(output.fileno()))
-                                self._save(state)
-                            publish_missing(temp, path)
-                    finally:
-                        temp.unlink(missing_ok=True)
-            self.material.install["sync_dir"](path.parent)
+                stage.mkdir(mode=0o700)
+                temp = stage / "incoming"
+                try:
+                    incoming = write_member(temp, data, mode)
+                    check(read_file(path, mode) is None, "changed")
+                    if repairs is not None:
+                        # Bind compensation to our inode before publication.
+                        repairs[key] = file_identity(incoming)
+                        self._save(state)
+                    rename_atomic(temp, path)
+                finally:
+                    temp.unlink(missing_ok=True)
+                    stage.rmdir()
+            sync(path.parent)
         check(self._files(name) == after, "unconfirmed")
 
     def _rollback(self, state):
@@ -374,6 +431,8 @@ class Components:
         after = self.material.verified(name, tx["after"])
         old = {key: before[key] for key in tx["existing"]}
         actual = self._files(name)
+        for path, _ in self.material.adapters[name].targets.values():
+            check(not os.path.lexists(staging(path, tx["operation"])), "unresolved component displacement")
         for key in self.material.adapters[name].targets:
             check(actual.get(key) in (old.get(key), after.get(key)), "unverified recovery")
         self._publish(name, actual, old, state)

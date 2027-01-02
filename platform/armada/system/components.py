@@ -58,7 +58,7 @@ def staging(path, operation):
 
 
 def verify_member(path, mode, data, expected):
-    check(read_file(path, mode) == data, "changed component")
+    check(read_file(path, mode, len(data)) == data, "changed component")
     actual = path.lstat()
     check(os.path.samestat(actual, expected) and actual.st_mtime_ns == expected.st_mtime_ns,
           "changed component identity")
@@ -124,7 +124,7 @@ def exclusive(root):
 
 
 class Components:
-    def __init__(self, material, detect, authority):
+    def __init__(self, material, detect, authority, *, inspect_only=False):
         self.material = material
         self.api = material.api
         self.detect = detect
@@ -134,6 +134,9 @@ class Components:
         self.work = threading.Lock()
         self.activation = threading.Lock()
         self.reservation = self.request = None
+        if inspect_only:
+            check(authority is None)
+            return
         self.material.clear()
         state = self._load()
         if state["receipts"] and state["receipts"][-1]["state"] == VERIFYING:
@@ -142,6 +145,9 @@ class Components:
     def _load(self):
         raw = read_file(self.file, 0o600, MAX_STATE)
         check(raw is not None, "missing installation record")
+        return self.checked_state(raw)
+
+    def checked_state(self, raw):
         state = self.api["decode"](raw)
         check(state.keys() == initial(self.material, None).keys() and state["version"] == 1
               and state["trust"] == self.material.identity and state["board"] == self.detect()

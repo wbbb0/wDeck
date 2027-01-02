@@ -507,7 +507,7 @@ impl Share {
             }
         }
         if files {
-            page.push(Field::new("share-inbox", "关闭并打开导入区").action());
+            page.push(Field::new("share-inbox", "关闭并打开导入区").jump());
         }
         page.push(Field::new("share-close", "返回并停止共享").cancel());
         page.cursor.clone_from(&self.focus);
@@ -617,6 +617,7 @@ mod tests {
         assert!(page.field("share-allow-id-0").unwrap().disabled);
         assert!(page.field("share-allow-id-1").is_some_and(|f| !f.disabled));
         assert!(page.field("share-choices-next").is_some());
+        assert_eq!(page.field("share-inbox").unwrap().control, Control::Jump);
         share.choices_offset = 16;
         assert_eq!(
             share

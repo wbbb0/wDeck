@@ -2344,6 +2344,42 @@ def exercise_navigation(app, out, tmp):
             expect_page_field(link, revision, "entry")
         print("Navigation glyphs, status changes, activation and disabled rows passed")
 
+    with client(app, {"app": "downloads"}, tmp) as (link, win):
+        def button(key, nav, control):
+            return dict(row, key=key, control=control, footer=dict(nav=nav, emphasis="Normal", show_hint=False))
+
+        def download(key, title, label, target):
+            return dict(row, key=key, label=title, detail="12 MiB / 30 MiB", value="进行中",
+                        icon="download", control={"Download": dict(done=12, total=30, quick=label,
+                                                                  quick_navigation=target)})
+
+        page.update(id="downloads", title="下载管理", cursor="a", tabs=True,
+                    steps=["下载中", "已完成"], fields=[
+                        button("downloads.add", "new", "Link"), button("downloads.more", "select", "Menu"),
+                        download("a", "游戏资源包" * 16 + ".zip", "更换链接", "Child"),
+                        download("b", "运行环境", "定位", "Jump"),
+                        download("c", "视频", "暂停", None)])
+        for revision, theme in enumerate(("dark", "light"), 90):
+            send(link, {"Theme": dict(light=theme == "light", reduced=True)})
+            send(link, {"Page": dict(page, revision=revision)})
+            browse_applied(link)
+            time.sleep(.22)
+            ImageGrab.grab().convert("RGB").save(out / f"download-navigation-{theme}.png")
+            for nav, value in (("a", ""), ("y", "menu"), ("x", "quick")):
+                send(link, {"Navigate": nav})
+                expect_page_field(link, revision, "a", value)
+            for offset, value in ((228, ""), (85, "quick")):
+                xd("mousemove", "--window", win, width - round(offset*u), round(162*u), "click", 1)
+                expect_page_field(link, revision, "a", value)
+            send(link, {"Navigate": "up"})
+            send(link, {"Navigate": "a"})
+            expect_page_field(link, revision, "downloads.add")
+            send(link, {"Navigate": "right"})
+            send(link, {"Navigate": "a"})
+            expect_page_field(link, revision, "downloads.more")
+            send(link, {"Navigate": "down"})
+        print("Download primary, secondary and header targets passed")
+
 
 def exercise_dialog(app, out, tmp):
     with client(app, {"app": "storage"}, tmp) as (link, _):
@@ -4326,8 +4362,8 @@ def exercise_wireless(app, out, tmp, role="shell"):
         disconnect = row("device.wifi.disconnect","断开连接","wifi")
         forget = row("device.wifi.forget.1","忘记此网络","remove")
         network_id = "da56e6f9-3097-4da2-92d7-238c93120a21"
-        proxy = (row("sidebar.settings.wifi-proxy."+network_id,"代理",detail="前往设置")
-                 if role == "shell" else row("device.wifi.proxy."+network_id,"代理","settings",value="工作室"))
+        proxy = (row("sidebar.settings.wifi-proxy."+network_id,"代理",detail="前往设置",control="Jump")
+                 if role == "shell" else row("device.wifi.proxy."+network_id,"代理","settings",value="工作室",control="Jump"))
         menu = dict(page,id=active["key"]+".actions",style="Menu",revision=42,title="Studio 5G",
                     note="已连接 · Studio 5G · da56e6f9 · 信号 88%",fields=[disconnect,proxy,forget,cancel])
         show(menu,"wifi-menu")
@@ -4673,7 +4709,7 @@ def exercise_notices(app, out, tmp):
         xd("mousemove", 1200, 75, "click", 1)
         expect({"OpenBanner": 72})
         send(link, {"Toast": None})
-        action = dict(base, key="notices.task", label="查看导入任务")
+        action = dict(base, key="notices.task", label="查看导入任务", control="Jump")
         remove = dict(base, key="notices.close", label="消除")
         expanded = dict(page, revision=39, cursor=header(0), cursor_request=1,
                         notice_expanded=header(0), notice_banner=7, body=toast["body"],
@@ -5649,7 +5685,7 @@ def exercise_binding_picker(app, out, tmp, role):
             if tab in categories:
                 utilities += [dict(field("keys", "按键或组合键", inline=True), value="Ctrl+S",
                                    detail="例如 Enter、Ctrl+Shift+S", control={"Text": dict(secret=False, limit=100)}),
-                              field("group", "整组设置", inline=True)]
+                              field("group", "整组设置", inline=True, control="Menu")]
                 tabs = [dict(field("tab." + name, label, inline=i > 0), value="selected" if name == tab else "")
                         for i, (name, label) in enumerate(categories.items())]
                 footer = [field("prev", "上一个分类", footer=dict(nav="lb", emphasis="Normal")),
@@ -5737,6 +5773,7 @@ def exercise_binding_picker(app, out, tmp, role):
                         ["主页", "上一应用", "后台", "侧栏", "电源菜单"])
                   + row("system", ["ToggleKeyboard", "Screenshot", "SwitchApplication"],
                         ["显示或收起主屏键盘", "截图", "切换应用"]))
+        system[-1]["control"] = "Link"
         show("system", system)
         nav("right", "right", "down", "a")
         expect("system.DoNotDisturb")

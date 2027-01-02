@@ -58,6 +58,7 @@ component MapAction inherits Rectangle {
     accessible-role:button;
     accessible-label:label + mark.description;
     accessible-enabled:tap.enabled;
+    accessible-action-default=>{if tap.enabled {root.activated(root.action);}}
     mark := ControlMark {
         x: parent.width - self.width - 10 * root.unit;
         unit: root.unit; kind: root.kind; ink: root.ink;

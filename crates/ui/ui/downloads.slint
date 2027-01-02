@@ -56,6 +56,8 @@ export component DownloadRow inherits Rectangle {
     private property <bool> measured:data.fraction>=0;
     accessible-role:button;
     accessible-label:data.title + " " + data.note + " " + data.value + mark.description;
+    accessible-enabled:interactive && !data.disabled;
+    accessible-action-default=>{if self.accessible-enabled {root.click(root.data.id);}}
     mark:=ControlMark {
         x:parent.width - root.action-width - 16*Palette.u - self.width;
         kind:root.data.kind;ink:Palette.subtle;disabled:root.data.disabled;
@@ -97,7 +99,9 @@ export component DownloadRow inherits Rectangle {
         Pill {
             x:6*Palette.u;y:(parent.height - self.height)/2;width:parent.width - 22*Palette.u;
             height:40*Palette.u;square:true;prompt:root.selected ? "X" : "";label:root.data.compact-value;kind:root.data.compact-kind;
-            interactive:false;border-color:action.has-hover ? Palette.accent-edge : Palette.line;
+            interactive:root.interactive && !root.data.disabled;pointer-enabled:false;
+            border-color:action.has-hover ? Palette.accent-edge : Palette.line;
+            hit=>{root.quick(root.data.id);}
         }
         action:=ScrollSurface {
             surface:"sheet";identity:root.data.id;input-context:root.input-context;enabled:root.interactive;

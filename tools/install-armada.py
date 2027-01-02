@@ -635,6 +635,18 @@ def select_release(release, base, restore, *, before_switch=None):
         undo.unlink(missing_ok=True)
 
 
+def register_firefox(release):
+    # Later selections may still have another active core. Only that core
+    # may replace a registration, after its activation has been confirmed.
+    if not os.getuid() or os.getuid() != os.geteuid() or os.getenv("WDECK_TRIAL") == "1":
+        return
+    try:
+        subprocess.run([release / "bin/wdeck-session", "--firefox-native-host", "install"],
+                       timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError):
+        print("Could not register the Firefox host. Check Downloads after startup.", file=sys.stderr)
+
+
 def enable_first_boot(release):
     # Only the normal installer selects a first release. Updates, repairs and
     # rollback must preserve the existing user unit, including its absence.
@@ -691,6 +703,7 @@ def main():
             verify(final)
         select_release(final, base, opt.restore_v1)
         if first_install:
+            register_firefox(final)
             enable_first_boot(final)
         print("Selected", final.name, "for the next wDeck start")
 

@@ -5,7 +5,7 @@ use wdeck_storage::fs::{remove_child, Dir};
 
 #[path = "registration.rs"]
 mod registration;
-pub(crate) use registration::{disable, install, refresh, registration, Registration};
+pub(crate) use registration::{disable, install, registration, Registration};
 
 const MANIFEST: &str = include_str!("extension/manifest.json");
 const SCRIPTS: [(&str, &str); 6] = [
@@ -19,6 +19,45 @@ const SCRIPTS: [(&str, &str); 6] = [
 const HOST: &str = include_str!("wdeck-download-host.py");
 const HELPER: &str = "wdeck-download-host.py";
 const NATIVE: &str = "wdeck.downloads.json";
+
+/// Run without opening the library or starting a session. The installer holds
+/// install.lock for the first selection. Removal must also exclude a live core.
+pub(crate) fn maintain(action: &OsStr) -> Result<()> {
+    use std::{env, path::PathBuf};
+    registration::check_user()?;
+    let home = PathBuf::from(env::var_os("HOME").context("HOME required")?).canonicalize()?;
+    let base = home.join(".local/share/wdeck");
+    let root = Dir::open(&base)?;
+    root.check_private()?;
+    match action.to_str() {
+        Some("install") => {
+            let release = base.join("current").canonicalize()?;
+            let mut releases = std::fs::read_dir(base.join("releases"))?;
+            let only = releases.next().transpose()?.context("missing release")?;
+            ensure!(
+                release == only.path()
+                    && env::current_exe()? == release.join("bin/wdeck-session")
+                    && releases.next().is_none()
+                    && !root.has_name(OsStr::new("update-state.json"))?
+                    && !root.has_name(OsStr::new("update-trust.json"))?,
+                "Firefox setup requires a first installation"
+            );
+            registration::first_install(&home)
+        }
+        Some("remove") => {
+            let _install = super::FileLock::acquire(root.read(OsStr::new("install.lock"))?)?;
+            let runtime =
+                PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("runtime required")?);
+            let dir = Dir::open(&runtime)?;
+            dir.check_private()?;
+            dir.ensure_child(OsStr::new("wdeck"), 0o700)?
+                .check_private()?;
+            let _core = crate::db::core_lock(&runtime.join("wdeck"))?;
+            disable(&home)
+        }
+        _ => anyhow::bail!("expected install or remove"),
+    }
+}
 
 fn write(dir: &Dir, name: &str, data: &str, mode: u32) -> Result<()> {
     let mut file = dir.create_file(OsStr::new(name), mode)?;

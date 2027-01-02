@@ -93,18 +93,41 @@ class Installer(unittest.TestCase):
         env = {"HOME": str(self.home), "XDG_RUNTIME_DIR": str(self.runtime),
                "XDG_DATA_HOME": str(self.home/".local/share")}
         hook = mock.Mock(side_effect=first_boot)
+        firefox = mock.Mock(side_effect=first_boot)
         old_mask = os.umask(0o077)
         self.addCleanup(os.umask, old_mask)
-        with mock.patch.dict(os.environ, env), mock.patch.dict(main.__globals__, enable_first_boot=hook):
+        with mock.patch.dict(os.environ, env), mock.patch.dict(
+                main.__globals__, enable_first_boot=hook, register_firefox=firefox):
             with self.assertRaises(SystemExit):
                 install("bad", self.pack(forged=True))
             hook.assert_not_called()
+            firefox.assert_not_called()
             install("one", self.pack())
             install("two", self.pack())
             install("one")
             self.current.unlink()
             install("repair", self.pack())
             hook.assert_called_once_with(self.root / "releases/one")
+            firefox.assert_called_once_with(self.root / "releases/one")
+
+    def test_firefox_setup_is_optional_and_only_for_the_login_user(self):
+        with mock.patch.object(subprocess, "run") as run, mock.patch.dict(os.environ, WDECK_TRIAL="0"):
+            for uid, effective in ((0, 0), (1000, 0), (0, 1000), (1000, 1001)):
+                with mock.patch.object(os, "getuid", return_value=uid), \
+                     mock.patch.object(os, "geteuid", return_value=effective):
+                    SPEC["register_firefox"](self.home)
+            with mock.patch.object(os, "getuid", return_value=1000), \
+                 mock.patch.object(os, "geteuid", return_value=1000):
+                with mock.patch.dict(os.environ, WDECK_TRIAL="1"):
+                    SPEC["register_firefox"](self.home)
+                run.assert_not_called()
+                run.side_effect = subprocess.TimeoutExpired("wdeck-session", 10)
+                with mock.patch.object(sys, "stderr", io.StringIO()) as warning:
+                    SPEC["register_firefox"](self.home)
+                    self.assertIn("Firefox host", warning.getvalue())
+            run.assert_called_once_with(
+                [self.home / "bin/wdeck-session", "--firefox-native-host", "install"],
+                timeout=10, check=True)
 
     def test_startup_is_optional_and_never_run_as_root(self):
         script = self.home / "platform/armada/startup"

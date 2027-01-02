@@ -71,7 +71,7 @@ impl Service {
                     match action {
                         Check => (),
                         Enable | Repair => bridge::install(&home)?,
-                        Refresh => bridge::refresh(&home)?,
+                        Refresh => bridge::install(&home)?,
                         Disable => bridge::disable(&home)?,
                     }
                     bridge::registration(&home)
@@ -122,7 +122,7 @@ impl State {
         s.service.lease = Uuid::new_v4();
         s.service.settings = db::preference(db, PREF)?.unwrap_or_default();
         s.service.capture = Capture::load(db)?;
-        s.service.refresh_after_activation = managed && s.service.settings.enabled == Some(true);
+        s.service.refresh_after_activation = managed && !crate::enabled("WDECK_TRIAL");
         Ok(s)
     }
     pub(crate) fn exit_busy(&self) -> bool {
@@ -332,14 +332,13 @@ impl Core {
         if s.refresh_after_activation
             && self.monitor.sequence > 0
             && !self.switching.blocks_commands()
+            && s.registering.is_none()
         {
             s.refresh_after_activation = false;
-            if s.settings.enabled == Some(true)
-                && s.registering.is_none()
-                && s.register(self.paths.home.clone(), RegistrationAction::Refresh)
-                    .is_err()
+            if s.register(self.paths.home.clone(), RegistrationAction::Refresh)
+                .is_err()
             {
-                s.error = Some("无法检查本机通信");
+                s.error = Some("无法维护本机通信");
             }
         }
         if let Some((op, rx)) = &s.registering {

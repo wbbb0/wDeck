@@ -1309,6 +1309,14 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     }
     let mut arguments = std::env::args_os().skip(1);
     let first = arguments.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--firefox-native-host")) {
+        let action = arguments.next().context("Firefox host action required")?;
+        ensure!(
+            arguments.next().is_none(),
+            "unexpected Firefox host arguments"
+        );
+        return downloads::firefox::bridge::maintain(&action);
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--firefox-download-tools")) {
         let dest = arguments.next().context("new output directory required")?;
         ensure!(arguments.next().is_none(), "unexpected export arguments");

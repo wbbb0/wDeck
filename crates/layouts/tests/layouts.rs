@@ -677,18 +677,39 @@ fn preview_details_use_device_labels_and_include_fn_output() {
     edit(&mut ui, &db, &mut page, "layout.layer", "");
     edit(&mut ui, &db, &mut page, "layout.button.South", "");
     edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
+    edit(&mut ui, &db, &mut page, "layout.button.East", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.keys", "Escape");
+    edit(&mut ui, &db, &mut page, "layout.button.West", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.disable", "");
     edit(&mut ui, &db, &mut page, "layout.button.Share", "");
     edit(&mut ui, &db, &mut page, "layout.binding.keys", "Space");
     edit(&mut ui, &db, &mut page, "layout.save", "");
-    assert!(page.layout_library.as_ref().unwrap().fn_layer);
+    assert!(page.field("layout.layer").is_none());
     assert_eq!(
         preview(&page, &id, "layout.button.BackLeft").value,
         "Fn 修饰键"
     );
-    assert_eq!(preview(&page, &id, "layout.button.South").value, "Tab");
-    assert!(!preview(&page, &id, "layout.button.South").inherited);
-    assert_eq!(preview(&page, &id, "layout.button.Share").value, "Space");
-    edit(&mut ui, &db, &mut page, "layout.layer", "");
+    assert_eq!(preview(&page, &id, "layout.button.BackLeft").fn_value, None);
+    assert_eq!(preview(&page, &id, "layout.button.East").fn_value, None);
+    assert_eq!(preview(&page, &id, "layout.button.North").fn_value, None);
+    assert_eq!(
+        preview(&page, &id, "layout.button.West")
+            .fn_value
+            .as_deref(),
+        Some("禁用")
+    );
+    assert_eq!(
+        preview(&page, &id, "layout.button.South")
+            .fn_value
+            .as_deref(),
+        Some("Tab")
+    );
+    assert_eq!(
+        preview(&page, &id, "layout.button.Share")
+            .fn_value
+            .as_deref(),
+        Some("Space")
+    );
     assert_eq!(preview(&page, &id, "layout.button.South").value, "Enter");
 
     associate(&db, None, Some(&id), false).unwrap();
@@ -1219,7 +1240,9 @@ fn fn_reset_masks_parent_override_and_preserves_other_parts_and_layers() {
         [&parent, &child],
     )
     .unwrap();
-    edit(&mut ui, &db, &mut page, "layout.layer", "");
+    assert!(preview(&page, &parent, "layout.stick.left")
+        .fn_value
+        .is_some());
     edit(
         &mut ui,
         &db,
@@ -2319,6 +2342,7 @@ fn library_is_grouped_and_preview_is_read_only() {
         "layout.temporary_edit",
         "layout.devices",
         "layout.shortcuts",
+        "layout.layer",
         "layout.preset.example-vn",
         "layout.more.desktop",
         "layout.more.xbox",
@@ -2332,10 +2356,7 @@ fn library_is_grouped_and_preview_is_read_only() {
     for key in ["layout.preset.desktop", "layout.preset.xbox"] {
         assert_eq!(field(&page, key).control, Control::Link);
         assert_eq!(field(&page, "layout.defaults").control, Control::Action);
-        let layer = page.layout_library.as_ref().unwrap().fn_layer;
-        edit(&mut ui, &db, &mut page, "layout.layer", "");
         let preview = page.layout_library.as_ref().unwrap();
-        assert_eq!(preview.fn_layer, !layer);
         let bindings = &preview
             .presets
             .iter()
@@ -2355,13 +2376,15 @@ fn library_is_grouped_and_preview_is_read_only() {
                 .any(|b| b.key == control && !b.value.is_empty()));
         }
         edit(&mut ui, &db, &mut page, key, "");
-        assert_eq!(page.device_map.as_ref().unwrap().fn_layer, !layer);
         for entry in ["layout.options", "layout.button.South", "layout.stick.left"] {
             assert_eq!(field(&page, entry).control, Control::Link);
         }
+        assert!(!page.device_map.as_ref().unwrap().fn_layer);
+        edit(&mut ui, &db, &mut page, "layout.layer", "");
+        assert!(page.device_map.as_ref().unwrap().fn_layer);
         edit(&mut ui, &db, &mut page, "layout.back", "");
         assert_eq!(page.id, "layout.library");
-        assert_eq!(page.layout_library.as_ref().unwrap().fn_layer, !layer);
+        assert!(page.field("layout.layer").is_none());
         assert!(!ui.has_draft());
     }
     assert_eq!(db.total_changes(), before);
@@ -2698,7 +2721,7 @@ fn ordinary_layout_edits_survive_only_the_same_live_object() {
 }
 
 #[test]
-fn full_library_fits_the_wire_at_both_layers() {
+fn full_library_fits_the_wire_with_both_layers() {
     let db = db();
     for i in 0..96 {
         copy(
@@ -2713,23 +2736,17 @@ fn full_library_fits_the_wire_at_both_layers() {
         .with_native(true)
         .with_device(DeviceKind::PocketDs);
     let start = Instant::now();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    eprintln!("Full library open {:?}", start.elapsed());
     let before = db.total_changes();
-    for _ in 0..2 {
-        let library = page.layout_library.as_ref().unwrap();
-        assert_eq!(library.presets.len(), 98);
-        assert!(library.presets.iter().all(|p| p.bindings.len() <= 32));
-        let bytes = serde_json::to_vec(&page).unwrap().len();
-        assert!(bytes < wdeck_protocol::EVENT_LIMIT);
-        let start = Instant::now();
-        edit(&mut ui, &db, &mut page, "layout.layer", "");
-        eprintln!(
-            "Full library {bytes} bytes, layer switch {:?}",
-            start.elapsed()
-        );
-    }
-    assert_eq!(db.total_changes(), before);
+    let page = ui.open(&db, None).unwrap().page.unwrap();
+    let library = page.layout_library.as_ref().unwrap();
+    assert_eq!(library.presets.len(), 98);
+    assert!(library.presets.iter().all(|p| p.bindings.len() <= 32));
+    let bytes = serde_json::to_vec(&page).unwrap().len();
+    assert!(bytes < wdeck_protocol::EVENT_LIMIT);
+    eprintln!(
+        "Full library {bytes} bytes, open and encode {:?}",
+        start.elapsed()
+    );
     // Simulate a catalog with an exceptionally long title repeated on every
     // preset, without granting the display text authority over the app ID.
     let title = "😀".repeat(65_536);
@@ -2738,16 +2755,14 @@ fn full_library_fits_the_wire_at_both_layers() {
         .unwrap()
         .page
         .unwrap();
-    let layer = ui
-        .edit(&db, page.revision, "layout.layer", "")
-        .unwrap()
-        .page
-        .unwrap();
-    let bytes = serde_json::to_vec(&layer).unwrap().len();
+    let bytes = serde_json::to_vec(&page).unwrap().len();
     assert!(bytes < wdeck_protocol::EVENT_LIMIT);
-    assert!(preview(&layer, "desktop", "layout.button.Down")
-        .value
+    assert!(preview(&page, "desktop", "layout.button.Down")
+        .fn_value
+        .as_deref()
+        .unwrap()
         .ends_with('…'));
+    assert_eq!(db.total_changes(), before);
     eprintln!("Full library with long application titles {bytes} bytes");
 }
 
@@ -2862,8 +2877,8 @@ fn named_copy_can_be_cancelled_and_keeps_its_own_bindings_and_directions() {
     let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
     for key in [
-        "layout.layer",
         "layout.preset.desktop",
+        "layout.layer",
         "layout.button.Up",
         "layout.binding.disable",
         "layout.options",
@@ -2884,7 +2899,12 @@ fn named_copy_can_be_cancelled_and_keeps_its_own_bindings_and_directions() {
     let key = page.cursor.clone();
     let source = key.strip_prefix("layout.preset.").unwrap();
     let more = format!("layout.more.{source}");
-    assert_eq!(preview(&page, source, "layout.button.Up").value, "禁用");
+    assert_eq!(
+        preview(&page, source, "layout.button.Up")
+            .fn_value
+            .as_deref(),
+        Some("禁用")
+    );
     let before = db.total_changes();
     for key in [&*more, "layout.copy", "layout.options"] {
         edit(&mut ui, &db, &mut page, key, "");
@@ -2914,6 +2934,7 @@ fn named_copy_can_be_cancelled_and_keeps_its_own_bindings_and_directions() {
     );
     for field in [
         &*key,
+        "layout.layer",
         "layout.reset.Up",
         "layout.reset.confirm",
         "layout.save",

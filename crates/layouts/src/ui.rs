@@ -309,7 +309,6 @@ impl Sample {
 // permits and the device map from current data on every resume.
 struct Suspended {
     view: View,
-    preview_fn: bool,
     draft: Option<Draft>,
 }
 
@@ -335,7 +334,6 @@ pub struct Layouts {
     device: DeviceKind,
     launching: bool,
     selected: Option<String>,
-    preview_fn: bool,
     base: String,
     owner: Option<String>,
     view: View,
@@ -369,7 +367,6 @@ impl Layouts {
             device: DeviceKind::default(),
             launching: false,
             selected: None,
-            preview_fn: false,
             base: store::DESKTOP_ID.into(),
             owner: None,
             view: View::Closed,
@@ -606,7 +603,6 @@ impl Layouts {
                 self.owner.take(),
                 Suspended {
                     view,
-                    preview_fn: self.preview_fn,
                     draft: self.draft.take(),
                 },
             );
@@ -622,7 +618,6 @@ impl Layouts {
         self.owner = owner;
         if let Some(saved) = self.suspended.remove(&self.owner) {
             self.view = saved.view;
-            self.preview_fn = saved.preview_fn;
             self.draft = saved.draft;
         } else {
             self.view = self.root();
@@ -740,7 +735,6 @@ impl Layouts {
         self.owner = None;
         self.launching = false;
         self.view = View::Closed;
-        self.preview_fn = false;
         self.selected = None;
         self.base = store::DESKTOP_ID.into();
         self.active = None;
@@ -858,12 +852,8 @@ impl Layouts {
             Action::PickApplication(source) => self.pick_application(source)?,
             Action::Application(id) => self.apply_application(id)?,
             Action::ChangeLayer => {
-                if matches!(self.view, View::Library) {
-                    self.preview_fn = !self.preview_fn;
-                } else {
-                    let draft = self.draft.as_mut().ok_or(LayoutError::Changed)?;
-                    draft.fn_layer = !draft.fn_layer;
-                }
+                let draft = self.draft.as_mut().ok_or(LayoutError::Changed)?;
+                draft.fn_layer = !draft.fn_layer;
             }
             Action::FnSource(choices) => {
                 let source = *choice(&choices, value)?;
@@ -1000,10 +990,7 @@ impl Layouts {
                 let draft = self.draft.take().ok_or(LayoutError::Changed)?;
                 match draft.target {
                     EditTarget::New(_) if self.launching => View::NewLayout,
-                    EditTarget::New(_) | EditTarget::Named(_) => {
-                        self.preview_fn = draft.fn_layer;
-                        View::Library
-                    }
+                    EditTarget::New(_) | EditTarget::Named(_) => View::Library,
                     _ => View::Main,
                 }
             }
@@ -1170,8 +1157,7 @@ impl Layouts {
         }
         let stamp = self.draft_stamp(db, &target, lower.mode)?;
         self.draft = Some(Draft {
-            fn_layer: matches!(target, EditTarget::New(_) | EditTarget::Named(_))
-                && self.preview_fn,
+            fn_layer: false,
             target,
             title,
             lower,
@@ -1312,7 +1298,6 @@ impl Layouts {
                 if self.launching {
                     View::Launch
                 } else {
-                    self.preview_fn = draft.fn_layer;
                     View::Library
                 }
             }
@@ -1326,7 +1311,6 @@ impl Layouts {
                     draft.revision,
                     self.allow_virtual_gamepad,
                 )?;
-                self.preview_fn = draft.fn_layer;
                 View::Library
             }
             EditTarget::Owner(owner) if draft.lower.mode == OutputMode::MappedXbox => {

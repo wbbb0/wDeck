@@ -18,7 +18,7 @@ fn library_summary_prioritizes_motion_and_face_buttons_in_physical_order() {
                 .map(|field| LayoutBinding {
                     key: field.key.clone(),
                     value: field.key.clone(),
-                    inherited: field.key.ends_with("South"),
+                    fn_value: field.key.ends_with("South").then(|| "Esc".into()),
                 })
                 .collect(),
             ..Default::default()
@@ -32,7 +32,8 @@ fn library_summary_prioritizes_motion_and_face_buttons_in_physical_order() {
         assert_eq!(labels, ["左摇杆", "右摇杆", "A", "B", "X", "Y"]);
         assert_eq!(summary[0].value, "layout.stick.left");
         assert_eq!(summary[1].value, "layout.stick.right");
-        assert!(summary[2].inherited);
+        assert_eq!(summary[2].fn_value, "Esc");
+        assert!(summary[1].fn_value.is_empty());
         assert_eq!(summary.len(), preset.bindings.len());
     }
 }

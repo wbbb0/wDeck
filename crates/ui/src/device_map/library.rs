@@ -18,7 +18,7 @@ impl LayoutRail {
         let library = page.layout_library.as_ref().unwrap();
         // Keep the normal sheet as the sole handler for dropdowns, ranges
         // and toggles. No preset action is reachable by stepping those rows.
-        let mut keys = HashSet::from([library.defaults.as_str(), "layout.layer"]);
+        let mut keys = HashSet::from([library.defaults.as_str()]);
         for p in &library.presets {
             keys.extend([p.key.as_str(), &p.more, &p.set_default]);
         }
@@ -71,7 +71,6 @@ impl LayoutRail {
             Nav::A => &preset.key,
             Nav::X => &preset.set_default,
             Nav::Y => &preset.more,
-            Nav::Rb => "layout.layer",
             _ => return None,
         };
         self.permitted.contains(key).then(|| Command::Field {
@@ -188,17 +187,6 @@ impl Context {
             }
             Action::Nav(Nav::B) => return false,
             Action::Nav(n) if rail.focused => *n,
-            Action::Click(key)
-                if key.starts_with("map-layer:") && rail.selected(library).is_some() =>
-            {
-                if !matches!(
-                    (&key["map-layer:".len()..], library.fn_layer),
-                    ("next", _) | ("fn", false) | ("base", true)
-                ) {
-                    return true;
-                }
-                Nav::Rb
-            }
             Action::Click(_) | Action::Range(..) | Action::Change(..)
                 if rail.selected(library).is_none() =>
             {
@@ -300,7 +288,7 @@ pub(super) fn summary(device: DeviceKind, preset: &LayoutPreview) -> Vec<MapBind
                     MapBinding {
                         label: label.into(),
                         value: value.value.as_str().into(),
-                        inherited: value.inherited,
+                        fn_value: value.fn_value.as_deref().unwrap_or_default().into(),
                     },
                 ));
             }
@@ -321,7 +309,6 @@ mod tests {
             ..Default::default()
         };
         page.push(Field::new("defaults", "默认设置").action());
-        page.push(Field::new("layout.layer", "切换层").action());
         page.push(Field::new("settings", "鼠标").toggle(true));
         for i in 0..98 {
             let key = format!("preset.{i}");
@@ -351,12 +338,6 @@ mod tests {
         rail.rows.restore_anchor(72.);
         let mut refreshed = library();
         refreshed.revision = 42;
-        refreshed
-            .fields
-            .iter_mut()
-            .find(|f| f.key == "layout.layer")
-            .unwrap()
-            .disabled = true;
         rail.refresh(&mut refreshed);
         assert_eq!(rail.rows.anchor(), Some(72.));
         assert!(matches!(rail.command(&refreshed, Nav::A),

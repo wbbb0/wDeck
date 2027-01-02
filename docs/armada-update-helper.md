@@ -38,7 +38,7 @@ sudo /usr/bin/python3 -IBS tools/install-update-helper.py install \
 | `/etc/systemd/system/wdeck-armada-update.service` | 独立执行、阻止常规睡眠和关机、意外退出收尾，0644 |
 | `/etc/polkit-1/rules.d/49-wdeck-update.rules` | 仅允许本机活动的 Armada 用户请求上述入口，0644 |
 
-支持普通 `/usr/local` 和 Fedora 的 `/usr/local → /var/usrlocal`。安装器检查目录归属和写权限，拒绝未知链接、不同内容、权限异常或服务仍忙。重复安装同一版可补齐缺失文件。更换版本先用旧版移除，确认成功后再装新版。卸载前等待更新结束，使用同一套已核对文件。
+支持普通 `/usr/local` 和 Fedora 的 `/usr/local → /var/usrlocal`。安装器检查目录归属和写权限，拒绝未知链接、不同内容、权限异常或服务仍忙。独立安装和受管维护共用运行目录锁及停止判定。只接受原单元或确认未安装的状态，拒绝覆盖文件和附加配置。允许已停止的 `inactive/dead` 和 `failed/failed`，要求无排队作业、主进程、控制进程、待接管请求、未结束任务或厂商写入进程。无法核实则停止维护。重复安装同一版可补齐缺失文件。更换版本先用旧版移除，确认成功后再装新版。卸载前等待更新结束，使用同一套已核对文件。
 
 ```bash
 sudo /usr/bin/python3 -IBS tools/install-update-helper.py uninstall \
@@ -51,9 +51,11 @@ sudo /usr/bin/python3 -IBS tools/install-update-helper.py uninstall \
 
 - 调用方式为 `/usr/bin/pkexec --disable-internal-agent /usr/local/libexec/wdeck-update <操作>`。入口只接受 `install`、`channel` 或 `rollback`。polkit 检查请求者，服务和系统服务再次用 logind 确认当前 seat0 属于该用户、活动、本地且未锁定。若用户服务未被 polkit 识别为本机活动会话，拒绝操作。不要为此放宽到所有远程或后台用户。
 - 规则授予符合条件的同一用户进程请求这三种固定操作的能力，无法凭此验证物理按键或区分同一用户的各应用。需由设备管理员评估此范围。服务拒绝命令、路径、自定义仓库、凭据、活动部署不一致和多余字段。仅接受原厂签名部署与支持的公开频道。
-- 标准输入为一份最多 16 KiB 的 JSON。所有操作都带官方仓库 `repository`、当前所选频道 `channel`、当前启动镜像摘要 `booted`。安装另带候选摘要 `target`、无认证 HTTP 代理 `proxy`（直连为 null）和 `no_proxy`。切换频道另带 `value`。回退另带已确认的上一部署 OSTree `checksum`。镜像摘要与 OSTree 校验值不可替换。
-- 接受后返回 `{"accepted":true,"id":"…"}`，拒绝时返回 `{"error":"…"}`。授权进程失败或超时时，先刷新服务及任务状态。不要仅凭请求连接断开就重复提交。受理仅代表交接到系统服务。
-- 服务启动前，短暂的 `/run/wdeck-update/request` 仅 root 可读写。服务认领后移除，延迟超过 25 秒的请求失效。每次只保留一个任务的 `/run/wdeck-update/status.json`，包含 `id`、`action`、`state`、`progress` 和 `error`。状态为 `running`、`done` 或 `failed`。代理、命令输出、诊断原文不写入公开状态。服务意外终止时，`ExecStopPost` 把未完成任务标为 `interrupted`。重启会清空运行时状态，之后以实际启动、待生效及回退部署为准。
+- 核对服务身份后，普通用户可直接运行 `/usr/local/libexec/wdeck-update --protocol` 查询协议。当前输出 `2`。此查询不接触系统服务，不能单独证明单元、规则、原厂依赖或当前授权可用。旧接口缺少操作标识或目标时保留只读查询。
+- 标准输入为一份最多 16 KiB 的 JSON。每次操作由会话先保存唯一 `id`（32 位小写十六进制）、动作及目标，再交接给服务。所有请求带 `id`、官方仓库 `repository`、当前所选频道 `channel`、当前启动镜像摘要 `booted`。安装另带候选摘要 `target`、无认证 HTTP 代理 `proxy`（直连为 null）和 `no_proxy`。切换频道另带 `value`。回退另带已确认的上一部署 OSTree `checksum`。镜像摘要与 OSTree 校验值不可替换。
+- 受理时返回 `{"accepted":true,"id":"…","action":"…","target":"…"}`。这里和任务状态中的 `target` 按动作分别取安装摘要、频道值或回退校验值。受理后仍需核对终态。拒绝返回 `{"error":"…"}`，其中 `unconfirmed` 表示交接未确认。遇到该结果、超时、退出或丢失回执时，先按已保存的标识、动作及目标核对系统服务、记录和真实部署，未确认前禁止重发。单凭目标相同无法区分原厂工具独立完成的操作。
+- `/run/wdeck-update/request` 仅 root 可读写。服务认领后先发布 `running` 再移除请求，延迟超过 25 秒的请求在认领时失效。最新任务的 `status.json` 包含 `id`、`action`、`target`、`state`、`progress` 和 `error`。命令成功且复查目标吻合才写入 `done`。失败写入 `failed`，不承诺已撤销原厂动作。代理、命令输出、诊断原文不写入公开状态。
+- 在同一运行目录先独占写入终态 `<id>.json`，再更新最新任务。服务意外终止时，`ExecStopPost` 用已保存的终态补齐快照，未完成的标为 `interrupted`。同一标识不能覆盖记录或再次执行。每次开机至多保留 256 条终态，每条最多 4096 字节，满额时以 `limit` 拒绝新请求。重启会清空这些记录，之后须重新核实实际启动、待生效和回退部署。
 - 外接电源必须在线，有可读的内置电量时要求至少 30%。更改频道无需外接电源。已有待生效部署或排队回退时阻止新的操作。入口通过文件锁和系统服务状态串行交接，执行前再检查原厂进程与部署。外部更新器不共用此锁，最终互斥由系统更新工具负责。
 - 代理只传入本次镜像查询和原厂更新进程。服务使用固定的干净环境，显式设置大小写的代理与绕过变量，失败不会自行切换到直连。保留原厂签名和空间校验。频道会影响原版系统更新，Preview 对应镜像标签 `testing`。可识别的频道不保证已经发布镜像。
 - 调用原厂 [armada-update](https://github.com/armada-os/armada/blob/dfed5d6/system_files/usr/libexec/armada/armada-update) 完成下载、导入和暂存。这是同一次操作，百分比是原厂综合进度。退出页面不会取消更新。原厂按可变频道标签安装，无法锁定远端标签。服务会在执行前比对目标摘要，结束后核对实际暂存摘要与镜像。若发布者在期间更换目标，可能已经暂存另一版，此时显示目标变化，必须重新查看系统状态，服务不会自动重启或覆盖。
@@ -62,6 +64,6 @@ sudo /usr/bin/python3 -IBS tools/install-update-helper.py uninstall \
 
 ## 验证范围
 
-`python3 -I -B tests/updates/test_helper.py` 使用临时目录、假系统调用和本地替身更新器，覆盖任务交接、授权、请求校验、代理环境、供电、并发、进度、更新目标变化、回退、服务中断及安装回滚。安装文件归属的正向用例需隔离环境中的 root。测试不安装系统服务。
+`python3 -I -B tests/updates/test_helper.py` 使用临时目录、假系统调用和本地替身更新器，覆盖交接前后超时、丢回执、同标识重复请求、首次读取终态、记录上限、授权、请求校验、代理、断网、供电、厂商竞争、进度、目标变化、回退、服务中断、维护互斥及安装回滚。安装文件归属的正向用例需隔离环境中的 root。测试不安装系统服务。
 
 首次在具体 Armada 版本启用前，需验证系统目录及 SELinux 标签、用户服务的 polkit 活动会话身份、实际 bootc 镜像字段、代理能否覆盖镜像层下载、关机同步和重启后的部署。隔离模拟不能证明上述实机行为。

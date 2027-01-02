@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import pwd
 import re
-import secrets
 import signal
 import stat
 import subprocess
@@ -23,8 +22,12 @@ ENV = {"PATH": "/usr/sbin:/usr/bin", "HOME": "/root", "LANG": "C.UTF-8"}
 CHANNELS = {"stable": "stable", "beta": "beta", "preview": "testing"}
 REPOS = {"ghcr.io/armada-os/armada", "ghcr.io/virtudude/armada"}
 FIELDS = {"install": {"target", "proxy", "no_proxy"}, "channel": {"value"}, "rollback": {"checksum"}}
+TARGET = {"install": "target", "channel": "value", "rollback": "checksum"}
+OPERATION = r"[0-9a-f]{32}"
 DIGEST = r"sha256:[0-9a-f]{64}"
 MAX_REQUEST = 16 * 1024
+MAX_STATUS = 4096
+MAX_RESULTS = 256
 
 
 class Refused(Exception):
@@ -83,8 +86,9 @@ def network_environment(request):
 
 def validate(action, request):
     require(action in FIELDS and type(request) is dict)
-    require(request.keys() == {"repository", "channel", "booted"} | FIELDS[action])
+    require(request.keys() == {"id", "repository", "channel", "booted"} | FIELDS[action])
     require(all(type(x) is str or x is None for x in request.values()))
+    require(re.fullmatch(OPERATION, request["id"] or ""))
     require(request["channel"] in CHANNELS and request["repository"] in REPOS)
     require(re.fullmatch(DIGEST, request["booted"] or ""))
     if action == "install":
@@ -144,19 +148,54 @@ def require_idle(root=Path("/proc")):
             continue
         try:
             name = (entry / "comm").read_bytes().rstrip(b"\n")
-            if name not in {b"armada-update", b"steamos-update", b"bootc", b"armada-select-b"}:
+            if name not in {b"armada-update", b"steamos-update", b"bootc", b"armada-select-b",
+                            b"armada-tools-pr", b"rpm-ostree"}:
                 continue
             status = (entry / "status").read_bytes()
             if not re.search(rb"^Uid:\s+\d+\s+0\s", status, re.M) or re.search(rb"^State:\s+Z", status, re.M):
                 continue
-            if name == b"bootc":
+            if name in {b"bootc", b"rpm-ostree", b"armada-tools-pr"}:
                 with (entry / "cmdline").open("rb") as f:
-                    if f.read(512).split(b"\0")[1:2] == [b"status"]:
+                    argv = f.read(512).split(b"\0")
+                    if name == b"armada-tools-pr":
+                        if b"get-os" in argv[1:3]:
+                            continue
+                    elif argv[1:2] == [b"status"] or (
+                            name == b"rpm-ostree" and argv[1:2] == [b"start-daemon"]):
                         continue
             raise Refused("busy")
         except (FileNotFoundError, ProcessLookupError):
             if entry.exists():
                 raise Refused("busy") from None
+
+
+def stopped(state):
+    return ((state.get("ActiveState"), state.get("SubState"))
+            in {("inactive", "dead"), ("failed", "failed")}
+            and state.get("Job") in ("", "0")
+            and state.get("ControlPID") == state.get("MainPID") == "0")
+
+
+def read_record(path, limit=MAX_STATUS):
+    try:
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o022 and info.st_size <= limit, "busy")
+        value = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    except FileNotFoundError:
+        return None
+    except (ValueError, RecursionError, Refused):
+        raise Refused("busy") from None
+    require(type(value) is dict, "busy")
+    return value
+
+
+def require_maintenance(state, base):
+    # Caller owns the runtime lock and checks the expected unit identity.
+    require(stopped(state) and not os.path.lexists(base / "request"), "busy")
+    last = read_record(base / "status.json")
+    require(last is None or last.get("state") in ("done", "failed"), "busy")
+    require_idle()
 
 
 def deployment():
@@ -183,7 +222,8 @@ def preflight(action, request):
             local["booted"]["ostree"]["checksum"] == booted["checksum"], "changed")
     rpm = json.loads(capture("/usr/bin/rpm-ostree", "status", "--json"))
     active = [d for d in rpm["deployments"] if d.get("booted")]
-    require(len(active) == 1 and active[0]["checksum"] == booted["checksum"], "changed")
+    require(len(active) == 1 and active[0]["checksum"] == booted["checksum"] and
+            active[0].get("container-image-reference-digest") == request["booted"], "changed")
     require(active[0].get("container-image-reference") == "ostree-image-signed:docker://" + booted["image"],
             "unsupported")
     if action == "rollback":
@@ -202,6 +242,7 @@ def preflight(action, request):
         require(request["value"] in state["channels"], "unsupported")
     else:
         require_power()
+    return booted["checksum"]
 
 
 def apply(action, request, uid, progress):
@@ -212,25 +253,35 @@ def apply(action, request, uid, progress):
         digest = capture("/usr/bin/skopeo", "inspect", "--format", "{{.Digest}}", "docker://" + target,
                          timeout=60, env=env, error="network")
         require(digest == request["target"], "changed")
-        # Refresh deployment, power and activity after the potentially slow fetch.
-        preflight(action, request)
-        require_session(uid)
+    # Refresh deployment, power and activity after potentially slow queries.
+    booted = preflight(action, request)
+    require_session(uid)
+    require_idle()
+    if action == "install":
         install(env, progress)
-        staged = deployment().get("staged")
+        local = deployment()
+        require(local["booted"]["ostree"]["checksum"] == booted and
+                local["booted"]["image"]["imageDigest"] == request["booted"] and
+                not local.get("rollbackQueued"), "changed")
+        staged = local.get("staged")
         require(staged, "failed")
         image = staged["image"]
         require(image["image"]["image"] == target and image["imageDigest"] == digest, "changed")
     else:
-        preflight(action, request)
-        require_session(uid)
         if action == "rollback":
             capture(TOOLS, "rollback-os", request["checksum"], timeout=None)
-            state = summary()
-            require(state["rollback_queued"] and state["rollback"]["checksum"] == request["checksum"],
-                    "changed")
         else:
             capture(TOOLS, "channel-" + request["value"], timeout=None)
-            require(summary()["channel"] == request["value"], "changed")
+        state = summary()
+        require(state["booted"]["checksum"] == booted and not state["staged"] and
+                state["repository"] == request["repository"] and
+                state["channel"] == request.get("value", request["channel"]), "changed")
+        rollback = action == "rollback"
+        require(state["rollback_queued"] is rollback and state["reboot_ready"] is rollback, "changed")
+        if rollback:
+            require(state["rollback"] and state["rollback"]["checksum"] == request["checksum"],
+                    "changed")
+    require_idle()
 
 
 def install(env, progress):
@@ -257,25 +308,56 @@ def runtime():
     BASE.chmod(0o755)
 
 
-def publish(name, data, mode=0o600):
+def publish(name, data, mode=0o600, *, exclusive=False):
+    payload = json.dumps(data, separators=(",", ":")).encode() + b"\n"
+    if mode == 0o644:
+        require(len(payload) <= MAX_STATUS)
     with tempfile.NamedTemporaryFile(dir=BASE, delete=False) as temp:
         path = Path(temp.name)
         try:
-            temp.write(json.dumps(data, separators=(",", ":")).encode() + b"\n")
+            temp.write(payload)
             temp.flush()
             os.fchmod(temp.fileno(), mode)
-            path.replace(BASE / name)
+            if exclusive:
+                os.link(path, BASE / name)
+            else:
+                path.replace(BASE / name)
         finally:
             path.unlink(missing_ok=True)
 
 
+def identity(item):
+    return {key: item[key] for key in ("id", "action", "target")}
+
+
+def result_path(item):
+    require(re.fullmatch(OPERATION, item["id"]))
+    return BASE / (item["id"] + ".json")
+
+
 def report(item, state, progress=None, error=None):
-    publish("status.json", dict(id=item["id"], action=item["action"], state=state,
-                                progress=progress, error=error), 0o644)
+    data = dict(identity(item), state=state, progress=progress, error=error)
+    if state != "running":
+        # Keep the authoritative result even if a new operation replaces the
+        # latest snapshot. ExecStopPost repairs a torn pair from this copy.
+        publish(result_path(item).name, data, 0o644, exclusive=True)
+    publish("status.json", data, 0o644)
+
+
+def unit_state():
+    raw = capture("/usr/bin/systemctl", "show", "--all", UNIT, "-pActiveState", "-pSubState",
+                  "-pJob", "-pControlPID", "-pMainPID", "-pFragmentPath", "-pDropInPaths",
+                  "-pLoadState")
+    state = unique_fields([line.split("=", 1) for line in raw.splitlines()])
+    require(state.get("LoadState") == "loaded" and state.get("DropInPaths") == ""
+            and state.get("FragmentPath") == "/etc/systemd/system/" + UNIT, "unsupported")
+    return state
 
 
 def submit(action, request, uid):
     validate(action, request)
+    operation = dict(id=request["id"], action=action, target=request[TARGET[action]])
+    accepted = dict(operation, accepted=True)
     require_session(uid)
     runtime()
     with (BASE / "lock").open("a") as lock:
@@ -283,27 +365,52 @@ def submit(action, request, uid):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Refused("busy") from None
-        inactive = capture("/usr/bin/systemctl", "show", UNIT, "-p", "ActiveState", "--value")
-        require(inactive in ("inactive", "failed"), "busy")
+        prior = read_record(result_path(operation))
+        if prior is not None:
+            require(identity(prior) == operation and prior.get("state") in ("done", "failed"))
+            return accepted
+        # The service publishes its receipt before dropping the private
+        # request. Never replace an unclaimed request, even on a timeout.
+        pending = read_record(BASE / "request", MAX_REQUEST)
+        if pending is not None:
+            if pending.get("id") == operation["id"]:
+                require(identity(pending) == operation)
+                raise Refused("unconfirmed")
+            raise Refused("busy")
+        last = read_record(BASE / "status.json")
+        if last is not None and last.get("id") == operation["id"]:
+            require(identity(last) == operation and last["state"] in ("running", "done", "failed"))
+            return accepted
+        require_maintenance(unit_state(), BASE)
+        require(sum(1 for p in BASE.iterdir() if re.fullmatch(OPERATION + r"\.json", p.name))
+                < MAX_RESULTS, "limit")
         if action != "channel":
             require_power()
-        item = dict(id=secrets.token_hex(16), uid=uid, action=action, request=request,
+        item = dict(operation, uid=uid, request=request,
                     expires=time.monotonic() + 25)
-        publish("request", item)
-        # Type=exec waits for the isolated system service to start, not for
-        # updates to finish. The worker takes ownership of the request.
+        # No error beyond this point proves rejection. Type=exec waits only
+        # for the service to start. The worker takes ownership of the request.
         try:
-            capture("/usr/bin/systemctl", "start", UNIT, timeout=10)
-        except Refused:
-            if capture("/usr/bin/systemctl", "show", UNIT, "-p", "ActiveState", "--value") in (
-                    "inactive", "failed"):
-                finish()
-            raise
-        return {"accepted": True, "id": item["id"]}
+            publish("request", item, exclusive=True)
+            try:
+                capture("/usr/bin/systemctl", "start", UNIT, timeout=10)
+            except Refused:
+                if stopped(unit_state()):
+                    finish()
+                current = read_record(BASE / "status.json")
+                require(current is not None and identity(current) == operation, "unconfirmed")
+        except Exception:
+            raise Refused("unconfirmed") from None
+        return accepted
 
 
 def worker():
-    item = json.loads((BASE / "request").read_bytes())
+    item = read_record(BASE / "request", MAX_REQUEST)
+    require(item is not None)
+    action, request = item["action"], item["request"]
+    validate(action, request)
+    require(request["id"] == item["id"] and request[TARGET[action]] == item["target"])
+    require(not os.path.lexists(result_path(item)))
     report(item, "running")
     (BASE / "request").unlink()
     last = -1
@@ -319,8 +426,6 @@ def worker():
 
     try:
         require(time.monotonic() <= item["expires"], "interrupted")
-        action, request = item["action"], item["request"]
-        validate(action, request)
         require_session(item["uid"])
         apply(action, request, item["uid"], progress)
     except Exception as error:
@@ -333,17 +438,18 @@ def worker():
 def finish():
     # Also runs when the worker was killed or failed before claiming a job.
     pending = BASE / "request"
-    status = BASE / "status.json"
-    if pending.exists():
-        item = json.loads(pending.read_bytes())
-        pending.unlink()
-    elif status.exists():
-        item = json.loads(status.read_bytes())
-        if item["state"] != "running":
+    item = read_record(pending, MAX_REQUEST)
+    if item is None:
+        item = read_record(BASE / "status.json")
+        if item is None or item["state"] != "running":
             return
+    completed = read_record(result_path(item))
+    if completed is None:
+        report(item, "failed", error="interrupted")
     else:
-        return
-    report(item, "failed", error="interrupted")
+        require(identity(completed) == identity(item) and completed["state"] in ("done", "failed"))
+        publish("status.json", completed, 0o644)
+    pending.unlink(missing_ok=True)
 
 
 def unique_fields(entries):
@@ -353,6 +459,9 @@ def unique_fields(entries):
 
 
 def main():
+    if sys.argv[1:] == ["--protocol"]:
+        print("2")
+        return 0
     os.umask(0o077)
     if os.geteuid() or len(sys.argv) != 2:
         return 1

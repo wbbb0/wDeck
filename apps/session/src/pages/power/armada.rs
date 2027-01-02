@@ -5,10 +5,9 @@ use super::*;
 use crate::updater::{Reboot, Screen};
 use wdeck_device::armada as os;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Offer,
-    Confirm,
+    Confirm(Box<Review>),
     Commit,
 }
 
@@ -66,25 +65,23 @@ impl Core {
 
     pub(in crate::pages) fn confirm_armada_reboot(&mut self) -> Result<()> {
         if self.armada_reviewed() && !self.updater.reboot_check.reading() {
-            let review = self
+            let Some(review) = self
                 .pages
                 .permits
                 .get(&UPDATES)
-                .and_then(|p| p.power.clone());
-            if review.is_none() {
+                .and_then(|p| p.power.clone())
+            else {
                 return self.render_page(UPDATES);
-            }
-            self.check_armada(Phase::Confirm)?;
-            // Revoke the action while waiting. Keep only the already-reviewed
-            // application list for the ordinary power path to recheck.
+            };
+            // The review belongs to this check, never to the loading page.
+            self.check_armada(Phase::Confirm(review))?;
             self.updater.reboot_check.reviewed = None;
             self.render_page(UPDATES)?;
             if let (Some(check), Some(permit)) = (
                 &mut self.updater.reboot_check.reading,
-                self.pages.permits.get_mut(&UPDATES),
+                self.pages.permits.get(&UPDATES),
             ) {
                 check.revision = permit.wire.revision;
-                permit.power = review;
             }
         }
         Ok(())
@@ -168,7 +165,7 @@ impl Core {
             && check.seat.current()
             && self.monitor.seat.accepts_input()
             && self.pages.permits.get(&UPDATES).is_some_and(|p| {
-                check.phase != Phase::Confirm || p.wire.revision == check.revision
+                !matches!(check.phase, Phase::Confirm(_)) || p.wire.revision == check.revision
             })
             && self.reboot_current(reboot);
         let Reboot::Armada(expected) = reboot;
@@ -193,7 +190,7 @@ impl Core {
                 self.updater.reboot_check.reviewed = Some(check.entry);
                 self.render_page(UPDATES)
             }
-            Phase::Confirm => self.execute(UPDATES, "restart"),
+            Phase::Confirm(review) => self.execute_reviewed(UPDATES, "restart", Some(&review)),
             Phase::Commit => {
                 if self.control.power_exit.is_some() {
                     self.updater.reboot_check.commit = Some(check.entry);

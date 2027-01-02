@@ -957,6 +957,11 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     assert!(page(&core).field("yes").is_none());
     core.power_tick()?;
     press(&mut core, "yes")?;
+    // Unrelated probes can redraw Updates while deployment verification runs.
+    let checking = page(&core).revision;
+    core.render_page(UPDATES)?;
+    assert_eq!(page(&core).revision, checking);
+    assert!(core.pages.permits[&UPDATES].power.is_none());
     core.power_tick()?;
     assert_eq!(page(&core).id, "power.wait");
     press(&mut core, "cancel")?;
@@ -999,6 +1004,26 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
         assert!(page(&core).field("yes").is_none());
         press(&mut core, "cancel")?;
     }
+
+    // An unchanged deployment does not authorize pausing a new download.
+    core.download_tick()?;
+    core.updater.reboot_check.fixture = core.updater.system.local.clone();
+    press(&mut core, "armada.reboot")?;
+    core.power_tick()?;
+    press(&mut core, "yes")?;
+    core.downloads.live = true;
+    let id = core.downloads.add(
+        &core.db,
+        "https://example.invalid/game.zip",
+        "",
+        wdeck_storage::downloads::Destination::select(&core.paths.home)?,
+        true,
+    )?;
+    core.render_page(UPDATES)?;
+    core.power_tick()?;
+    assert!(core.downloads.get(id).unwrap().live());
+    assert!(core.control.power_exit.is_none() && system.is_empty() && requests.is_empty());
+    assert!(page(&core).field("yes").is_none());
     Ok(())
 }
 

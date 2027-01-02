@@ -938,6 +938,9 @@ impl Panel {
                 }
             }
             item.section = field.section.as_str().into();
+            if p.id == "layout.instruction" && row.fields.len() == 4 {
+                item.kind = "direction".into();
+            }
             item.column = column as i32;
             item.columns = if row.image
                 || p.style == Style::Tiles
@@ -1009,6 +1012,13 @@ impl Panel {
             note_height: metrics.note_height,
             hide_title,
             binding: binding::is_picker(&p.id),
+            back_label: self
+                .footer(Nav::B)
+                .filter(|(f, _)| {
+                    f.key == "layout.back" && f.footer.is_some_and(|hint| !hint.show_hint)
+                })
+                .map_or("", |(f, _)| f.label.as_str())
+                .into(),
             mouse_left: self.flow.mouse.left,
             mouse_top: self.flow.mouse.top,
             mouse_width: self.flow.mouse.width,

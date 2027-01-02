@@ -5297,6 +5297,71 @@ def exercise_device_map(app, out, tmp, role):
         print(role, "device views, layers, guarded system keys and reset shortcuts passed")
 
 
+
+def exercise_direction_editor(app, out, tmp):
+    """Drive the shared instruction rows, action picker and sampling controls."""
+    with client(app, {"app": "layouts"}, tmp) as (link, win):
+        base = quick_page(81, 60, 40, 0, "layout.instruction", "")["Page"]
+        row = dict(base["fields"][2], icon="", value="", control="Action")
+        geometry = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", win).splitlines())
+        width, height = int(geometry["WIDTH"]), int(geometry["HEIGHT"])
+        scale = min(width / 960, height / 536)
+
+        def field(name, label, **extra):
+            return dict(row, key="layout." + name, label=label, **extra)
+
+        def show(page_id, title, note, items, cancel="取消"):
+            base["revision"] += 1
+            back = field("back", cancel, footer=dict(nav="b", emphasis="Normal", show_hint=False))
+            send(link, {"Page": dict(base, id="layout." + page_id, title=title, style="List", note=note,
+                                     fields=items + [back])})
+            browse_applied(link)
+            time.sleep(.16)
+
+        def click(x, y):
+            xd("mousemove", "--window", win, round(x * scale), round(y * scale), "click", 1)
+
+        def expect(name):
+            expect_page_field(link, base["revision"], "layout." + name)
+
+        def nav(*buttons):
+            for button in buttons:
+                send(link, {"Navigate": button})
+
+        for theme in ("dark", "light"):
+            send(link, {"Theme": dict(light=theme == "light", quiet=True, reduced=True)})
+            actions = [field("instruction.target", "操作", value="切换应用 · Steam")]
+            actions += [field("instruction." + name, arrow, inline=i > 0)
+                        for i, (name, arrow) in enumerate(zip(["Left", "Up", "Down", "Right"], "←↑↓→"))]
+            actions += [field("instruction.record", "用十字键录制"),
+                        field("instruction.delete", "删除指令", danger=True),
+                        field("instruction.undo", "撤回一步", footer=dict(nav="x", emphasis="Normal")),
+                        field("instruction.apply", "完成", footer=dict(nav="y", emphasis="Primary"))]
+            show("instruction", "编辑指令", "↓  →  ↓   ·   3 / 6 步", actions)
+            screenshot(out, "instruction-" + theme)
+            click(144, 186)
+            expect("instruction.Left")
+            key("Right", "Return")
+            expect("instruction.Up")
+            nav("right", "a", "x", "y")
+            for name in ("Down", "undo", "apply"):
+                expect("instruction." + name)
+            targets = ["Switcher", "Previous", "ToggleKeyboard", "Mute", "DoNotDisturb", "Home", "SwitchApplication"]
+            labels = ["多任务", "上一个应用", "主屏键盘", "切换静音", "免打扰", "返回主页", "切换应用"]
+            show("binding", "选择操作", "",
+                 [field("binding.system." + name, label, inline=i not in (0, 3), value="selected" if i == 0 else "")
+                  for i, (name, label) in enumerate(zip(targets, labels))], "返回")
+            click(800, 140)
+            expect("binding.system.SwitchApplication")
+            show("recording", "录制方向", "↓  →  ↓   ·   3 / 6 步", [field("recording.finish", "完成录制")])
+            screenshot(out, "recording-" + theme)
+            click(100, 125)
+            expect("recording.finish")
+            click(60, 30)
+            expect("back")
+        print("Instruction editing, picker, keyboard, pointer and recording controls passed")
+
+
 def exercise_binding_picker(app, out, tmp, role):
     with client(app, role, tmp) as (link, win):
         prefix = "layout.binding."
@@ -5855,6 +5920,7 @@ if __name__=="__main__":
         if not (args.motion_only or args.settings_only or args.shell_only):
             exercise_device_map(home, args.out, Path(path), {"app": "layouts"})
             exercise_device_map(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
+            exercise_direction_editor(home, args.out, Path(path))
             exercise_binding_picker(home, args.out, Path(path), {"app": "layouts"})
             exercise_binding_picker(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
         if args.map_only or not (args.settings_only or args.motion_only):

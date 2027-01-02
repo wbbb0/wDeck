@@ -1,4 +1,7 @@
-use crate::{store, BuiltinLayout, Direction, LayoutError, LayoutPatch, LayoutSource, Result};
+use crate::{
+    store, BuiltinLayout, Direction, DirectionBinding, LayoutError, LayoutPatch, LayoutSource,
+    Result,
+};
 use rusqlite::Connection;
 use std::{
     collections::BTreeMap,
@@ -12,6 +15,7 @@ use wdeck_input::{
 };
 use wdeck_protocol::{DeviceKind, Field, Page, Style};
 
+mod directions;
 mod editor;
 mod groups;
 mod sensitivity;
@@ -20,6 +24,7 @@ mod shortcut_tests;
 mod shortcuts;
 mod views;
 
+use directions::{DirectionEdit, Instruction};
 use editor::BindingTab;
 use groups::{BindingSource, ButtonScheme, GroupSource, StickOutput};
 use shortcuts::{Applications, Picker};
@@ -49,6 +54,7 @@ pub struct LayoutSummary {
 }
 
 pub struct RuntimeLayout {
+    pub directions: Vec<DirectionBinding>,
     pub preset: Preset,
     pub source: LayoutSource,
 }
@@ -69,6 +75,10 @@ enum View {
     Delete(String),
     Editor,
     EditorOptions,
+    Directions,
+    Instruction(Instruction),
+    DirectionTarget(Instruction),
+    Recording(Instruction, Vec<Button>),
     ShortcutKey(Option<Button>),
     Conflict(Button, Button),
     Applications(Picker),
@@ -101,6 +111,8 @@ struct Draft {
     lower: store::LayoutPreset,
     patch: LayoutPatch,
     original: LayoutPatch,
+    // Turning the switch back on before saving restores unsaved custom rows.
+    paused_directions: Option<Vec<DirectionBinding>>,
     revision: i64,
     fn_layer: bool,
     stamp: Option<DraftStamp>,
@@ -199,7 +211,8 @@ enum Action {
     Move(Button, Button, bool),
     ResetShortcuts,
     Review,
-    PickApplication(BindingSource),
+    Direction(DirectionEdit),
+    PickApplication(shortcuts::PickerSource),
     Application(String),
     FnSource(Vec<Option<Option<Button>>>),
     ConfirmReset(MapPart),
@@ -253,7 +266,7 @@ struct Live {
     buttons: BTreeMap<Button, bool>,
     axes: BTreeMap<Axis, (i32, f32)>,
     last_publish: Option<Instant>,
-    preset: Option<Preset>,
+    preset: Option<store::LayoutPreset>,
 }
 
 #[derive(Default)]
@@ -448,12 +461,14 @@ impl Layouts {
     ) -> Result<RuntimeLayout> {
         if let Some(builtin) = manual {
             return Ok(RuntimeLayout {
+                directions: crate::default_directions(),
                 preset: builtin.preset(db)?,
                 source: LayoutSource::Manual(builtin),
             });
         }
         let (source, layout) = self.resolved(db, owner)?;
         Ok(RuntimeLayout {
+            directions: layout.preset.directions,
             preset: layout.preset.value,
             source,
         })
@@ -541,6 +556,7 @@ impl Layouts {
             // about a shared preset that another context could have changed.
             let view = match std::mem::replace(&mut self.view, View::Closed) {
                 View::Test(_) | View::Calibration(..) => View::Devices,
+                View::Recording(entry, _) => View::Instruction(entry),
                 View::Delete(id) => View::Preset(id),
                 View::Applications(mut picker) => {
                     picker.frozen = None;
@@ -638,14 +654,17 @@ impl Layouts {
         effect
     }
 
-    /// Covering the UI revokes sampling, not the mapping draft. Returning to the
-    /// device list requires an explicit new selection before any samples can land.
+    /// Covering the UI revokes sampling but preserves the draft from before recording.
     pub fn stop_observation(&mut self, db: &Connection) -> Result<LayoutEffect> {
         if self.observed.is_none() {
             return Ok(LayoutEffect::default());
         }
         let mut effect = self.retire_observation();
-        self.view = View::Devices;
+        match &self.view {
+            View::Recording(entry, _) => self.view = View::Instruction(entry.clone()),
+            View::Test(_) | View::Calibration(..) => self.view = View::Devices,
+            _ => {}
+        }
         effect.page = self.publish(db, false)?.page;
         Ok(effect)
     }
@@ -654,13 +673,17 @@ impl Layouts {
         if !self.devices.contains_key(&device) {
             return Err(LayoutError::Missing);
         }
-        let preset = self.preset(db, self.owner.as_deref())?;
+        let preset = if matches!(self.view, View::Instruction(_)) {
+            None
+        } else {
+            Some(self.resolved(db, self.owner.as_deref())?.1.preset)
+        };
         self.observation_generation = self
             .observation_generation
             .checked_add(1)
             .ok_or(LayoutError::Changed)?;
         let mut effect = self.retire_observation();
-        self.live.preset = Some(preset);
+        self.live.preset = preset;
         self.observed = Some(Observation {
             device,
             generation: self.observation_generation,
@@ -770,6 +793,7 @@ impl Layouts {
                     title,
                     lower,
                     original: patch.clone(),
+                    paused_directions: None,
                     patch,
                     revision: 0,
                     fn_layer: false,
@@ -843,6 +867,7 @@ impl Layouts {
             Action::ResetShortcuts => {
                 self.change_patch(|patch, _, _, _| patch.fn_bindings.clear())?
             }
+            Action::Direction(edit) => effect = self.edit_direction(db, edit, value)?,
             Action::PickApplication(source) => self.pick_application(source)?,
             Action::Application(id) => self.apply_application(id)?,
             Action::ChangeLayer => {
@@ -1002,7 +1027,11 @@ impl Layouts {
             }
             View::ShortcutKey(None) => View::Editor,
             View::Conflict(from, _) => View::ShortcutKey(Some(*from)),
-            View::Applications(picker) => View::Binding(picker.source, BindingTab::System),
+            View::Applications(picker) => picker.source.back(),
+            View::Directions => View::EditorOptions,
+            View::Instruction(_) => View::Directions,
+            View::DirectionTarget(entry) => View::Instruction(entry.clone()),
+            View::Recording(..) => return self.stop_observation(db),
             View::Group(button, tab) => View::Binding(BindingSource::Button(*button), *tab),
             View::Custom(group, _) | View::ConfirmCustom(group) => group.back(),
             View::ConfirmXboxArrows(right) => View::Stick(*right),
@@ -1024,7 +1053,7 @@ impl Layouts {
         if self.observing_device() {
             return self.stop_observation(db);
         }
-        if matches!(self.view, View::Devices)
+        if matches!(self.view, View::Devices | View::Instruction(_))
             || (self.device == DeviceKind::Generic
                 && matches!(
                     self.view,
@@ -1053,6 +1082,16 @@ impl Layouts {
             }
             InputEvent::Observed {
                 observation,
+                sample:
+                    DeviceSample::Button {
+                        button,
+                        pressed: true,
+                    },
+            } if self.observed == Some(*observation) && self.recording_directions() => {
+                return self.record_direction(db, *button);
+            }
+            InputEvent::Observed {
+                observation,
                 sample: DeviceSample::Button { button, pressed },
             } if self.observed == Some(*observation) && matches!(self.view, View::Test(_)) => {
                 self.live.buttons.insert(*button, *pressed);
@@ -1066,7 +1105,7 @@ impl Layouts {
                         raw,
                         normalized,
                     },
-            } if self.observed == Some(*observation) => {
+            } if self.observed == Some(*observation) && !self.recording_directions() => {
                 if !normalized.is_finite() {
                     return Ok(LayoutEffect::default());
                 }
@@ -1153,6 +1192,7 @@ impl Layouts {
             title,
             lower,
             original: patch.clone(),
+            paused_directions: None,
             patch,
             revision,
             stamp: Some(stamp),

@@ -65,7 +65,24 @@ impl Layouts {
             Some(Button::Up | Button::Right | Button::Down | Button::Left) => {
                 "方向键用作 Fn".into()
             }
-            _ => format!("{} 已占用", self.device_button_name(button)),
+            Some(source) if source == button => {
+                format!("{} 用作 Fn", self.device_button_name(button))
+            }
+            _ => {
+                let mut assignments = Vec::new();
+                for (layer, bindings) in
+                    [("基础层", &preset.bindings), ("Fn 层", &preset.fn_bindings)]
+                {
+                    if let Some(binding) = bindings.get(&button) {
+                        assignments.push(format!("{layer}「{}」", self.describe(binding)));
+                    }
+                }
+                format!(
+                    "{} 已被{}占用",
+                    self.device_button_name(button),
+                    assignments.join("、")
+                )
+            }
         };
         if !page.note.is_empty() && !page.note.ends_with('。') {
             page.note.push_str(" · ");
@@ -79,14 +96,16 @@ impl Layouts {
         if draft.target == EditTarget::Shortcuts {
             return self.shortcut_page(draft, stale);
         }
-        let mut preset = draft.effective()?.value;
+        let mut preset = draft.effective()?;
         if !stale {
             if let Some(speed) = self.editor_speed(db, draft)? {
-                speed.apply(&mut preset);
+                speed.apply(&mut preset.value);
             }
         }
         let mut model = Model::page("layout.editor", draft.title.clone());
-        self.note_direction_conflict(&mut model.page, &preset);
+        if !preset.directions.is_empty() {
+            self.note_direction_conflict(&mut model.page, &preset);
+        }
         let review = stale
             && draft.stamp.as_ref().is_some_and(|stamp| {
                 self.draft_stamp(db, &draft.target, draft.lower.mode)
@@ -212,7 +231,9 @@ impl Layouts {
                 );
             }
         }
-        self.note_direction_conflict(&mut model.page, &preset);
+        if !preset.directions.is_empty() {
+            self.note_direction_conflict(&mut model.page, &preset);
+        }
         let current_source = preset.fn_button.filter(|&button| {
             !preset.inherits_builtin_fn_source || self.has_editable_button(button)
         });
@@ -259,6 +280,17 @@ impl Layouts {
                     .readonly(),
             );
         }
+        model.add(
+            Field::new("layout.directions", "方向指令")
+                .value(directions::summary(&preset.directions))
+                .note(if draft.patch.directions.is_some() {
+                    "自定义"
+                } else {
+                    "继承上一级"
+                })
+                .action(),
+            Action::Open(View::Directions),
+        );
         if !self.has_editable_button(Button::LeftTrigger)
             && !self.has_editable_button(Button::RightTrigger)
         {
@@ -306,14 +338,14 @@ impl Layouts {
 
     pub(super) fn reset_page(&self, db: &Connection, part: MapPart) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let mut current = draft.effective()?.value;
+        let mut current = draft.effective()?;
         if !part.overridden(draft, &current) {
             return Err(LayoutError::Changed);
         }
         let mut restored = part.restored(draft)?;
         if let Some(speed) = self.editor_speed(db, draft)? {
-            speed.apply(&mut current);
-            speed.apply(&mut restored);
+            speed.apply(&mut current.value);
+            speed.apply(&mut restored.value);
         }
         let label = match part {
             MapPart::Button(button) => self.device_button_name(button),
@@ -546,7 +578,11 @@ impl Layouts {
         }
         add_binding_targets(&mut model, source, selected, tab, mapped);
         if tab == BindingTab::System {
-            shortcuts::application_target(&mut model, source, selected);
+            shortcuts::application_target(
+                &mut model,
+                shortcuts::PickerSource::Mapping(source),
+                selected,
+            );
         }
         Ok(model)
     }
@@ -789,17 +825,17 @@ fn changed_stick_value(
 }
 
 impl MapPart {
-    fn restored(self, draft: &Draft) -> Result<Preset> {
+    fn restored(self, draft: &Draft) -> Result<store::LayoutPreset> {
         let mut patch = draft.patch.clone();
         self.reset(&mut patch, &draft.lower, draft.fn_layer);
-        Ok(draft.lower.clone().apply(&patch)?.value)
+        draft.lower.clone().apply(&patch)
     }
 
     fn inherited<'a>(
         self,
         draft: &'a Draft,
-        current: &'a Preset,
-    ) -> Result<std::borrow::Cow<'a, Preset>> {
+        current: &'a store::LayoutPreset,
+    ) -> Result<std::borrow::Cow<'a, store::LayoutPreset>> {
         use std::borrow::Cow;
         if draft.fn_layer {
             Ok(Cow::Borrowed(current))
@@ -816,7 +852,7 @@ impl MapPart {
         matches!(self, Self::Button(button) if preset.fn_button == Some(button))
     }
 
-    fn map_value(self, layouts: &Layouts, preset: &Preset, fn_layer: bool) -> String {
+    fn map_value(self, layouts: &Layouts, preset: &store::LayoutPreset, fn_layer: bool) -> String {
         if let Self::Button(button) = self {
             if let Some(label) = views::button_role(layouts.system_keys(), preset, button) {
                 return label.into();
@@ -963,19 +999,32 @@ fn add_binding_targets(
             }
         }
         BindingTab::System => {
-            for row in SYSTEM_TARGETS {
-                for (index, &action) in row.iter().enumerate() {
-                    add_target(
-                        model,
-                        source,
-                        current,
-                        format!("layout.binding.system.{action:?}"),
-                        system_name(action),
-                        Binding::System { action },
-                        index > 0,
-                    );
-                }
-            }
+            system_targets(model, current, SYSTEM_TARGETS, system_name, |binding| {
+                Action::Binding(source, Some(binding))
+            })
+        }
+    }
+}
+
+pub(super) fn system_targets(
+    model: &mut Model,
+    current: Option<&Binding>,
+    rows: &[&[SystemAction]],
+    title: impl Fn(SystemAction) -> &'static str,
+    select: impl Fn(Binding) -> Action,
+) {
+    for row in rows {
+        for (index, &action) in row.iter().enumerate() {
+            let binding = Binding::System { action };
+            let mut field = Field::new(format!("layout.binding.system.{action:?}"), title(action))
+                .value(if current == Some(&binding) {
+                    "selected"
+                } else {
+                    ""
+                })
+                .action();
+            field.inline = index > 0;
+            model.add(field, select(binding));
         }
     }
 }

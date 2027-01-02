@@ -640,7 +640,8 @@ export component Deck inherits Window {
         x:0px;y:0px;width:parent.width;height:root.head;
         show-brand:root.role=="home" && !root.subpage && root.tabs.length>0;
         subpage:root.subpage || root.wide-editor;
-        back-prompt:root.data.style=="downloads" ? "B" : "";
+        back-prompt:root.data.style=="downloads" || root.data.back-label!="" ? "B" : "";
+        back-label:root.data.back-label!="" ? root.data.back-label : "返回";
         page-title:root.data.style=="downloads" ? "" : root.gallery ? root.gallery-title : root.settings-page && !root.settings-wide && !root.categories-focused
             ? root.setting-category-title : root.data.title;
         back=>{root.action("B");}

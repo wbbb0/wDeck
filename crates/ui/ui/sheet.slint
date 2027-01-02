@@ -132,9 +132,10 @@ component ItemRow inherits Rectangle {
     in property <bool> highlighted: marked || selected || (tracks-preview ? previewed : area.has-hover);
     in property <bool> image: data.pix.width > 0;
     in property <bool> icon: data.icon!="" || image;
-    private property <bool> keycap: data.columns >= 5 && data.kind=="action" && !icon && data.note=="";
+    private property <bool> record-finish: data.id=="layout.recording.finish";
+    private property <bool> keycap: data.kind=="direction" || (data.columns >= 5 && data.kind=="action" && !icon && data.note=="");
     in property <length> margin: (keycap ? 2 : compact ? 12 : tile ? 23 : 18)*Palette.u;
-    in property <length> start: margin + (icon ? (tile ? 58 : compact ? 31 : 41) : 0)*Palette.u;
+    in property <length> start: margin + (record-finish ? 32 : icon ? (tile ? 58 : compact ? 31 : 41) : 0)*Palette.u;
     private property <bool> indeterminate: data.kind=="indeterminate";
     private property <bool> disabled-range: data.kind=="range" && data.disabled;
     in property <bool> meter: data.kind=="range" || data.kind=="progress" || indeterminate;
@@ -167,6 +168,9 @@ component ItemRow inherits Rectangle {
     border-color:hot || marked ? Palette.accent-edge : Palette.line;
     border-radius:(compact ? 9 : tile ? 16 : 12)*Palette.u;
     opacity: area.pressed ? 0.75 : 1;
+    if root.record-finish : ButtonPrompt {
+        code:"A";x:root.margin;y:(parent.height - self.height)/2;ink:root.data.disabled ? Palette.low : Palette.ink;
+    }
     if root.icon && !root.image : Glyph { kind:root.data.icon; x:root.margin; y:(root.height - self.height)/2;
         width:(root.tile ? 33 : root.compact ? 21 : 27)*Palette.u;ink:root.data.danger && !root.data.disabled ? Palette.danger : root.hot ? Palette.on-accent : Palette.accent-edge; }
     if root.image : Image { x:root.margin;y:(root.height - self.height)/2;
@@ -187,7 +191,7 @@ component ItemRow inherits Rectangle {
             text:root.data.title + (root.data.deferred ? "   · 下次启动" : ""); color:root.data.danger && !root.data.disabled ? Palette.danger : root.hot ? Palette.on-accent : root.data.disabled && root.data.kind!="read" ? Palette.low : Palette.ink;
             font-weight:root.tile || root.data.primary ? 750 : 600;
             horizontal-alignment:root.keycap ? center : left;
-            font-size:(root.keycap && root.data.title.character-count>3 ? 13 : root.tile ? 20 : root.compact ? 13 : root.dialog ? 15 : 16)*Palette.u;
+            font-size:(root.data.kind=="direction" ? 22 : root.keycap && root.data.title.character-count>3 ? 13 : root.tile ? 20 : root.compact ? 13 : root.dialog ? 15 : 16)*Palette.u;
             width:parent.width; height:parent.height;
             y:root.data.note!="" ? (root.tile ? -13 : -10)*Palette.u : 0px;
         }

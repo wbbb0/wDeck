@@ -117,7 +117,7 @@ pub(super) fn observe(
         return (job, Activity::Busy);
     }
     let activity = match os::handoff_pending() {
-        Ok(true) if expected.is_some() && os::worker_active() == Ok(false) => Activity::Unclaimed,
+        Ok(true) if os::worker_active() == Ok(false) => Activity::Unclaimed,
         Ok(true) => Activity::Busy,
         Err(_) => Activity::Unknown,
         Ok(false) => {
@@ -243,7 +243,7 @@ impl Center {
         let previous = self.active();
         self.next_job = None;
         let own = self.expected.as_ref().map(|p| &p.operation);
-        let activity = if activity == Activity::Unclaimed && own.is_some() {
+        let activity = if activity == Activity::Unclaimed {
             match self.handoff {
                 Handoff::None => {
                     self.handoff = Handoff::Waiting(Instant::now());
@@ -253,7 +253,7 @@ impl Center {
                 Handoff::Checked => Activity::Idle,
             }
         } else {
-            if matches!(self.handoff, Handoff::Waiting(_)) {
+            if own.is_none() || matches!(self.handoff, Handoff::Waiting(_)) {
                 self.handoff = Handoff::None;
             }
             activity
@@ -330,7 +330,14 @@ impl Center {
                 refresh: Request::Local,
             };
         }
-        if activity == Activity::Idle {
+        // An unavailable unit manager must not strand a recovered intent
+        // before we can even read the current boot. Never release a known
+        // live worker on this evidence, or allow another submission.
+        let unknown_handoff = activity == Activity::Unknown
+            && own.is_some()
+            && job.is_none()
+            && !self.job.as_ref().is_some_and(|j| j.state == "running");
+        if activity == Activity::Idle || unknown_handoff {
             if own.is_some() {
                 if self.unresolved {
                     return Change::None;

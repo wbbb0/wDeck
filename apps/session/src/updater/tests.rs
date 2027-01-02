@@ -1099,3 +1099,40 @@ fn an_unclaimed_request_gets_one_delayed_reconciliation_and_no_resubmit() {
     assert!(c.armada_locked() && !c.active());
     assert!(!c.proposal_current(&proposal));
 }
+
+#[test]
+fn expired_foreign_handoff_blocks_writes_but_does_not_hold_the_power_menu() {
+    let db = journal();
+    let mut c = Center::for_platform(&db, true, true);
+    c.observe_job(0, Ok(None), jobs::Activity::Unclaimed);
+    assert!(c.active() && c.armada_locked());
+    assert!(c.handoff.due(Instant::now() + Duration::from_secs(27)));
+    c.observe_job(c.work_epoch, Ok(None), jobs::Activity::Unclaimed);
+    assert!(c.armada_locked() && !c.active());
+    assert!(!c.prevent_sleep() && c.expected.is_none());
+    c.observe_job(c.work_epoch, Ok(None), jobs::Activity::Idle);
+    assert!(!c.armada_locked());
+}
+
+#[test]
+fn missing_unit_query_can_still_reconcile_an_earlier_boot_without_resubmission() {
+    let db = journal();
+    let mut c = Center::for_platform(&db, true, true);
+    let proposal = transaction_proposal("install");
+    assert!(c.record(&db, Some(jobs::Pending::new(&proposal).unwrap())));
+    assert!(matches!(
+        c.observe_job(0, Ok(None), jobs::Activity::Unknown),
+        jobs::Change::Finished {
+            refresh: Request::Local,
+            ..
+        }
+    ));
+    assert!(c.armada_locked() && !c.active());
+    let mut local = proposal.local;
+    local.boot_id = Some("2".repeat(32));
+    c.system.local = Some(local);
+    let mut notice = None;
+    assert!(c.review_deployment(&mut notice));
+    assert!(notice.unwrap().1.contains("无法确认"));
+    assert!(!c.armada_locked());
+}

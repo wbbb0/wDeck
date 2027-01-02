@@ -227,6 +227,13 @@ fn health(
     if matches!(reg, R::Missing | R::Conflict) {
         return Health::Incomplete;
     }
+    if reg == R::Unknown
+        && files
+            .iter()
+            .all(|f| matches!(f, File::Unknown | File::Absent))
+    {
+        return Health::Unknown;
+    }
     if reg == R::Absent && files[..2] == [File::Absent; 2] && files[2] == File::Unknown {
         return Health::Absent;
     }
@@ -335,6 +342,14 @@ mod tests {
         let inspect = |reg, files| health(reg, files, || Valid, || Some(true));
         assert_eq!(inspect(Registration::Absent, [Absent; 3]), Health::Absent);
         assert_eq!(inspect(Registration::Unknown, [Absent; 3]), Health::Unknown);
+        assert_eq!(
+            inspect(Registration::Unknown, [Absent, Absent, Unknown]),
+            Health::Unknown
+        );
+        assert_eq!(
+            inspect(Registration::Absent, [Absent, Absent, Unknown]),
+            Health::Absent
+        );
         assert_eq!(inspect(Registration::Unknown, [Valid; 3]), Health::Ready);
         for index in 0..3 {
             let mut files = [Valid; 3];

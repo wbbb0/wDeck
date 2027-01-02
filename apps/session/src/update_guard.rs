@@ -13,14 +13,19 @@ pub(crate) fn armada_supported() -> bool {
     std::env::var_os("WDECK_PLATFORM").is_none_or(|value| value != "gamescope-x86_64")
 }
 
+/// Unclaimed requests exclude a second Armada operation. A stale handoff
+/// must not prevent ordinary logout or power actions after the unit stopped.
+pub(crate) fn armada_check() -> wdeck_launcher::Result<()> {
+    match wdeck_device::armada::handoff_pending() {
+        Ok(false) => check(),
+        Ok(true) => Err(LauncherError::SystemUpdating),
+        Err(_) => Err(LauncherError::SystemActivityUnknown),
+    }
+}
+
 pub(crate) fn check() -> wdeck_launcher::Result<()> {
     let armada = armada_supported();
     if armada {
-        match wdeck_device::armada::handoff_pending() {
-            Ok(false) => (),
-            Ok(true) => return Err(LauncherError::SystemUpdating),
-            Err(_) => return Err(LauncherError::SystemActivityUnknown),
-        }
         match wdeck_device::armada::job() {
             Ok(Some(job)) if job.state == "running" => {
                 match wdeck_device::armada::worker_active() {

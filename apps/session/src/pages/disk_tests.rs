@@ -125,11 +125,11 @@ fn hidden_rows_stay_inert_until_the_home_frame_commits() {
         View::Hidden,
         Page::new("hidden", "已隐藏的游戏").fields([Field::new("unhide:id", "恢复").action()]),
     );
-    pages.hidden_candidate = Some(42);
+    pages.home_sheet_candidate = Some(42);
     assert!(pages
         .authorize(HOME, wire.revision, "unhide:id", "")
         .is_none());
-    pages.hidden_candidate = None;
+    pages.home_sheet_candidate = None;
     assert!(pages
         .authorize(HOME, wire.revision, "unhide:id", "")
         .is_some());
@@ -615,7 +615,7 @@ fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Res
     core.field(SETTINGS, revision, "hidden", String::new())?;
     assert!(core.pages.view(HOME).is_none(), "no early Home mutation");
     core.present_home_page()?;
-    core.finish_hidden_frame(core.focus.epoch, false);
+    core.finish_home_sheet_frame(core.focus.epoch, false);
     assert!(core.pages.view(HOME).is_none());
     assert!(!core.pages.permits.contains_key(&HOME));
     assert_eq!(present_actor(&mut core, HOME)?, "home");
@@ -1181,6 +1181,16 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     assert!(core.transfers.blocks(id));
     assert!(core.transfers.busy());
     assert!(!core.archive_available(&original.id())?);
+    // The notice activates Storage exactly once, even with a running job
+    // and another editor below it. A second switch to Home would cancel it.
+    let operation: String = core.db.query_row(
+        "SELECT id FROM library_transfers WHERE settled=0 AND installation=?1",
+        [id.to_string()],
+        |row| row.get(0),
+    )?;
+    core.visit_task(&format!("migration:{operation}"))?;
+    present_actor(&mut core, STORAGE)?;
+    assert_eq!(core.pages.view(STORAGE), Some(View::LibraryTransfer(id)));
     // Execution remains owned by the service after A closes. B keeps its draft.
     core.back(STORAGE)?;
     core.exchange_focus_to(Some(Role::Shell))?;

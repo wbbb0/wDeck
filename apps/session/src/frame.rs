@@ -333,10 +333,13 @@ impl Core {
         };
         let offer = self.management.browser_offer(&scene.base.task);
         if matches!(scene.active_host(), Some(Role::Home | Role::App(_))) {
-            self.management
-                .commit(&scene.base.task, same_task.then_some(&scene.base.task));
+            self.management.commit(
+                &scene.base.task,
+                same_task.then_some(&scene.base.task),
+                &self.pages,
+            );
         }
-        self.finish_hidden_frame(generation, true);
+        self.finish_home_sheet_frame(generation, true);
         self.pages.finish_tool_frame(generation, true);
         self.trace("active");
         if let Some(plan) = self.monitor.frame.take() {
@@ -412,7 +415,7 @@ impl Core {
 
     pub(super) fn cancel_frame(&mut self) {
         if let Some(plan) = self.monitor.frame.take() {
-            self.finish_hidden_frame(plan.target.generation, false);
+            self.finish_home_sheet_frame(plan.target.generation, false);
             self.pages.finish_tool_frame(plan.target.generation, false);
             if plan.host == pages::SETTINGS {
                 self.pages

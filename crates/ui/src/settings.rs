@@ -199,6 +199,7 @@ pub(super) struct Categories {
     rail: Panel,
     selected: SettingsCategory,
     focused: bool,
+    direct: bool,
     preview: Option<Panel>,
 }
 
@@ -210,6 +211,7 @@ impl Categories {
             rail,
             selected: settings.active,
             focused: true,
+            direct: false,
             preview: None,
         }
     }
@@ -229,6 +231,9 @@ impl Categories {
         let Some(nav) = page.settings_navigation else {
             return;
         };
+        if nav.movement == SettingsMove::Category {
+            self.direct = false;
+        }
         if nav.movement != SettingsMove::Open {
             return;
         }
@@ -246,6 +251,7 @@ impl Categories {
         {
             self.preview = None;
             self.focused = false;
+            self.direct = true;
         }
     }
 
@@ -441,6 +447,10 @@ impl Context {
                 self.w.set_settings_crossing(self.w.get_settings_wide());
                 cats.focused = false;
             }
+            Action::Nav(Nav::B) if cats.focused || cats.direct && self.adjusting.is_none() => {
+                self.cancel_category_preview();
+                self.send(Command::Back);
+            }
             Action::Nav(Nav::B | Nav::Left) if !cats.focused && self.adjusting.is_none() => {
                 // As in the sidebar, adjacent cells take priority. Never move
                 // the old sheet's cursor underneath a pending visual preview.
@@ -453,10 +463,6 @@ impl Context {
                 self.w.set_settings_crossing(self.w.get_settings_wide());
                 cats.focused = true;
                 cats.rail.locate(cats.selected.id());
-            }
-            Action::Nav(Nav::B) if cats.focused => {
-                self.cancel_category_preview();
-                self.send(Command::Back);
             }
             Action::Click(_) | Action::Range(..) | Action::Context(_) | Action::Change(..) => {
                 self.w.set_settings_crossing(false);
@@ -596,6 +602,7 @@ mod tests {
         let mut cats = Categories::new(&settings);
         cats.target_content(&page, None);
         assert!(!cats.focused);
+        assert!(cats.direct);
         let previous = Panel::new(page.clone());
         assert_eq!(previous.field().unwrap().key, "bottom.seconds");
         cats.focused = true;
@@ -616,6 +623,10 @@ mod tests {
         page.settings_navigation.as_mut().unwrap().movement = SettingsMove::Replay;
         cats.target_content(&page, None);
         assert!(cats.focused);
+        assert!(cats.direct);
+        page.settings_navigation.as_mut().unwrap().movement = SettingsMove::Category;
+        cats.target_content(&page, None);
+        assert!(!cats.direct);
     }
 
     #[test]

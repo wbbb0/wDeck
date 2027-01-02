@@ -689,7 +689,7 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false)?;
         // This fixture supplies its own window. Mirror the successful frame
         // commit which makes Files the return target in the real session.
-        core.management.commit(&task, Some("files"));
+        core.management.commit(&task, Some("files"), &core.pages);
         let first = &core.pages.permits[&SETTINGS].wire;
         assert_eq!(first.cursor, selected);
         assert_eq!(first.cursor_request, ticket);
@@ -706,19 +706,22 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         assert_eq!(refreshed.cursor_request, 0);
         assert!(core.pages.authorize(SETTINGS, old, selected, "").is_none());
 
-        // Settings owns history. Exercise the exact parent / retained route
-        // replies before asking Session to return to the original Files task.
-        for category in [SettingsCategory::Network, SettingsCategory::Display] {
-            let revision = core.pages.permits[&SETTINGS].wire.revision;
-            core.request_settings_back()?;
-            core.settings_return(revision, Some(SettingsRoute::Category(category)))?;
-            if category == SettingsCategory::Display {
-                assert_eq!(core.pages.view(SETTINGS), Some(origin.clone()));
-                read_display(&mut core)?;
-            } else {
-                assert_eq!(core.pages.view(SETTINGS), Some(View::System(category)));
-            }
-        }
+        // Neither the catalogue parent nor the parked Display page precedes
+        // the confirmed Files caller. An abandoned return keeps that caller.
+        let revision = refreshed.revision;
+        core.request_settings_back()?;
+        core.settings_return(
+            revision,
+            Some(SettingsRoute::Category(SettingsCategory::Display)),
+        )?;
+        let (destination, target, _, _) = core.waiting.take().unwrap();
+        assert_eq!((destination, target.as_str()), (Role::Files, "files"));
+        core.abandon_management_entry("")?;
+        core.focus.confirmed = true;
+        core.focus.phase = crate::focus::Phase::Idle;
+        core.manual_management_switch(&task);
+        core.navigate_settings(origin.clone(), SettingsMove::Back)?;
+        read_display(&mut core)?;
 
         // Replace the adapter at the same index with the same display name.
         // Its new identity cannot inherit a cursor, a permit or a password.
@@ -754,7 +757,7 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         core.request_settings_back()?;
         core.settings_return(revision, None)?;
         let (destination, task, _, _) = core.waiting.take().unwrap();
-        assert_eq!((destination, task.as_str()), (Role::Files, "files"));
+        assert_eq!((destination, task.as_str()), (Role::Home, "home"));
     }
     Ok(())
 }

@@ -178,8 +178,7 @@ fn frame_actor_downloads_close_after_caller_commit_and_revoke_on_loss() -> Resul
     press(&mut core, Screen::Settings, "count", "3")?;
     assert_eq!(core.downloads.config.simultaneous, 4);
     core.back(DOWNLOADS)?;
-    shown(&core, Screen::More);
-    core.back(DOWNLOADS)?;
+    shown(&core, Screen::List);
     let id = queued(&mut core)?;
     let row = format!("file.{id}");
     press(&mut core, Screen::List, &row, "menu")?;
@@ -226,6 +225,13 @@ fn frame_actor_downloads_close_after_caller_commit_and_revoke_on_loss() -> Resul
     press(&mut core, Screen::List, &row, "quick")?;
     assert!(core.downloads.get(id).unwrap().live());
     let revision = shown(&core, Screen::List).revision;
+    // A targeted notification can return without requesting that the active
+    // queue be paused, unlike a normal launch of the Downloads application.
+    core.back(DOWNLOADS)?;
+    assert!(!core.download_leaving());
+    assert_eq!(present_actor(&mut core, SETTINGS)?, settings);
+    assert!(core.downloads.get(id).unwrap().live());
+    assert!(core.known_task(&reopened));
     core.lost_management(DOWNLOADS)?;
     core.field(DOWNLOADS, revision, &row, "quick".into())?;
     assert!(!core.known_task(&reopened) && !core.downloads.live);
@@ -271,6 +277,9 @@ fn frame_actor_downloads_notification_cannot_reuse_a_different_draft() -> Result
     present_actor(&mut core, Role::Home)?;
     core.download_notice_action(crate::notices::DownloadAction::Details((id, 1)))?;
     assert_eq!(present_actor(&mut core, DOWNLOADS)?, task);
+    shown(&core, Screen::Add);
+    assert_eq!(core.download_ui.draft.url, other);
+    core.back(DOWNLOADS)?;
     press(&mut core, Screen::List, &row, "quick")?;
     press(&mut core, Screen::Restart(id), "ok", "")?;
     let record = &core.downloads.get(id).unwrap().record;
@@ -317,6 +326,38 @@ fn download_actor(check: impl FnOnce(&mut Core) -> Result<()>) -> Result<()> {
 
 fn browser_time() -> u64 {
     crate::downloads::firefox::now_ns()
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_browser_link_stops_at_browser_after_drilling_into_rules() -> Result<()> {
+    download_actor(|core| {
+        core.open(Role::Home, Route::Updates)?;
+        let caller = present_actor(core, UPDATES)?;
+        core.open_management(
+            ManagementKind::Settings,
+            None,
+            Some(View::Download(Screen::Browser)),
+        )?;
+        present_actor(core, SETTINGS)?;
+        let first = core.pages.permits[&SETTINGS].wire.revision;
+        core.push(SETTINGS, View::Download(Screen::Rules))?;
+        assert!(!core.at_management_landing(SETTINGS));
+        core.back(SETTINGS)?;
+        assert_eq!(
+            core.pages.view(SETTINGS),
+            Some(View::Download(Screen::Browser))
+        );
+        let rev = core.pages.permits[&SETTINGS].wire.revision;
+        assert_ne!(first, rev);
+        core.back(SETTINGS)?;
+        core.settings_return(first, SettingsRoute::Downloads.parent())?;
+        assert!(core.waiting.is_none());
+        core.settings_return(rev, SettingsRoute::Downloads.parent())?;
+        assert_eq!(present_actor(core, UPDATES)?, caller);
+        assert!(core.pages.authorize(UPDATES, rev, "rules", "").is_none());
+        Ok(())
+    })
 }
 
 fn claim(core: &mut Core, id: Uuid, replace: bool) -> Result<()> {
@@ -637,8 +678,6 @@ fn frame_actor_firefox_settings_return_to_the_correct_owner_and_revoke_old_contr
             .is_none());
         core.back(DOWNLOADS)?;
         shown(core, Screen::Settings);
-        core.back(DOWNLOADS)?;
-        shown(core, Screen::More);
         core.back(DOWNLOADS)?;
         shown(core, Screen::List);
         assert!(!core.download_leaving());

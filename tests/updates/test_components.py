@@ -30,6 +30,7 @@ KEY = "system/armada-update/"
 OWNER = c.Peer(":1.23", 1000, 120, 51, "c1")
 AUTH = c.Peer(":1.24", 1000, 121, 53, "c1")
 HELPER = runpy.run_path(str(ROOT / "tools/install-update-helper.py"))
+WORKER = runpy.run_path(str(ROOT / "platform/armada/update-helper"))
 
 
 class Loss(BaseException):
@@ -274,6 +275,125 @@ class Backend(Fixture):
         os.link(self.root / "0", policy)
         self.assertEqual(self.status(), "conflict")
 
+    def _repair_after_newer_reservation(self, restore):
+        self.apply()
+        before = self.service._files(NAME)
+        if restore:
+            self.apply("update", "B")
+            self.apply("restore", None)
+        else:
+            self.assertEqual(self.service.cancel(OWNER, *self.reserve("update", "B")), c.CANCELLED)
+        state = self.service._load()
+        self.assertEqual(state["high"], 2)
+        self.adapter.targets[KEY + "policy.rules"][0].unlink()
+        self.restart()
+        self.assertEqual(self.status(), "missing")
+        for label, reason in (("A", "older"), ("B", "wrong repair"), ("C", "older")):
+            with self.assertRaisesRegex(RuntimeError, reason):
+                self.reserve("repair", label)
+        self.apply("repair", None)
+        self.restart()
+        self.assertEqual(self.status(), "enabled")
+        self.assertEqual(self.service._files(NAME), before)
+        repaired = self.service._load()
+        for key in ("high", "seen", "groups", "previous", "trust", "board"):
+            self.assertEqual(repaired[key], state[key])
+        with self.assertRaisesRegex(RuntimeError, "older"):
+            self.reserve("update", "A")
+        self.apply("update", "B")
+
+    def test_repair_current_after_cancelled_newer_reservation(self):
+        self._repair_after_newer_reservation(False)
+
+    def test_repair_current_after_restore_to_older_group(self):
+        self._repair_after_newer_reservation(True)
+
+    def test_local_repair_requires_registered_missing_members_and_verifiable_copy(self):
+        with self.assertRaises(RuntimeError):
+            self.reserve("repair", None)
+        self.apply()
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            self.reserve("repair", None)
+        policy = self.adapter.targets[KEY + "policy.rules"][0]
+        policy.unlink()
+        state = self.service._load()
+        entry = state["groups"][NAME]
+        for change in (dict(digest="f" * 64), dict(uid=entry["uid"] + 1), dict(files={}),
+                       dict(modes={}), dict(files=entry["files"] | material.pack({KEY + "policy.rules": b"new"}))):
+            state["groups"][NAME] = entry | change
+            self.service._save(state)
+            self.assertEqual(self.status(), "conflict")
+            with self.assertRaises(RuntimeError):
+                self.reserve("repair", None)
+        state["groups"].clear()
+        self.service._save(state)
+        with self.assertRaises(RuntimeError):
+            self.reserve("repair", None)
+        self.assertFalse(policy.exists())
+
+    def test_local_repair_rechecks_owner_and_members_and_recovers_exact_missing_set(self):
+        self.apply()
+        policy = self.adapter.targets[KEY + "policy.rules"][0]
+        policy.unlink()
+        self.request.check.return_value = c.DENIED
+        self.apply("repair", None, c.DENIED)
+        self.assertFalse(policy.exists())
+        self.request.check.return_value = c.ACCEPTED
+        key = self.reserve("repair", None)
+        policy.write_bytes(b"external")
+        policy.chmod(0o644)
+        self.assertEqual(self.service.apply(AUTH, *key), c.FAILED)
+        self.assertEqual(policy.read_bytes(), b"external")
+        policy.unlink()
+        self.adapter.targets[KEY + "service"][0].unlink()
+        before = self.service._files(NAME)
+        key = self.reserve("repair", None)
+        self.adapter.during = Mock(side_effect=Loss)
+        with self.assertRaises(Loss):
+            self.service.apply(AUTH, *key)
+        self.restart()
+        self.service.recover()
+        self.assertEqual(self.service.status(AUTH, *key), c.FAILED)
+        self.assertEqual(self.service._files(NAME), before)
+        self.assertEqual(self.status(), "missing")
+        self.adapter.during = lambda: None
+        self.apply("repair", None)
+        self.assertEqual(self.status(), "enabled")
+
+    def test_local_repair_does_not_overwrite_racing_creation(self):
+        self.apply()
+        policy = self.adapter.targets[KEY + "policy.rules"][0]
+        policy.unlink()
+        key = self.reserve("repair", None)
+        def concurrent_file(path, mode, *args):
+            data = material.read_file(path, mode, *args)
+            if path == policy and data is None and any(self.system.glob(".wdeck-*")):
+                policy.write_bytes(b"external")
+                policy.chmod(mode)
+            return data
+        with patch.object(c, "read_file", concurrent_file):
+            self.assertEqual(self.service.apply(AUTH, *key), c.ACCEPTED)
+        self.assertEqual(policy.read_bytes(), b"external")
+        self.assertEqual(self.status(), "recovering")
+        self.assertFalse(any(self.system.glob(".wdeck-*")))
+
+    def test_matching_external_repair_is_not_ours_to_undo_after_restart(self):
+        self.apply()
+        policy = self.adapter.targets[KEY + "policy.rules"][0]
+        policy.unlink()
+        key = self.reserve("repair", None)
+        def race(temp, path):
+            path.write_bytes(temp.read_bytes())
+            path.chmod(0o644)
+            raise Loss()
+        with patch.object(c, "publish_missing", race), self.assertRaises(Loss):
+            self.service.apply(AUTH, *key)
+        self.restart()
+        with self.assertRaisesRegex(RuntimeError, "unverified repair owner"):
+            self.service.recover()
+        self.assertEqual(policy.read_bytes(), HELPER["POLICY"])
+        self.assertEqual(self.status(), "recovering")
+
     def test_unmanaged_group_requires_exact_reviewed_legacy_digest(self):
         self.apply()
         state = self.service._load()
@@ -405,6 +525,11 @@ class Backend(Fixture):
             self.service.reserve(OWNER, "install", ["power"], fds)
         self.assertEqual(self.service.lease(AUTH, "acquire", 45, 67), 2)
         power.request.assert_not_called()
+        state = self.service._load()
+        state["groups"]["power"] = self.material.image("power", dict.fromkeys(power.targets, b"managed"))
+        self.service._save(state)
+        with self.assertRaisesRegex(RuntimeError, "no protected copy"):
+            self.service.reserve(OWNER, "repair", ["power"], [])
 
     def test_power_entry_protects_dependencies_in_both_directions(self):
         power = Mock()
@@ -427,23 +552,67 @@ class Backend(Fixture):
             self.service._publish("power", managed, legacy)
             self.assertEqual(published, [Path(key).name for key in reversed(keys)])
 
-    def test_armada_unit_drop_in_or_pending_request_blocks_transaction(self):
+    @contextmanager
+    def maintenance(self):
         ctl = Mock()
-        trusted = (dict(systemctl=ctl), {})
-        listed = b"ActiveState=inactive\nFragmentPath=\nLoadState=not-found\nDropInPaths="
-        with patch.object(armada_adapter, "_trusted", return_value=trusted), \
-                patch.object(armada_adapter, "BASE", self.system):
-            ctl.return_value = listed
+        proc = self.root / "proc"
+        proc.mkdir()
+        installer = HELPER["require_maintenance"].__globals__
+        worker = WORKER["require_maintenance"].__globals__
+        idle = WORKER["require_idle"]
+        props = dict(ActiveState="inactive", SubState="dead", Job="", ControlPID="0", MainPID="0",
+                     FragmentPath="", LoadState="not-found", DropInPaths="")
+        def systemctl(*args):
+            if args == ("daemon-reload",):
+                return b""
+            self.assertEqual(args[:3], ("show", "--all", armada_adapter.UNIT))
+            self.assertEqual(set(args[3:]), {"-p" + key for key in props})
+            return "\n".join(f"{key}={value}" for key, value in props.items()).encode()
+        ctl.side_effect = systemctl
+        with patch.object(armada_adapter, "_trusted", return_value=(installer, WORKER)), \
+                patch.object(armada_adapter, "BASE", self.system), \
+                patch.dict(installer, systemctl=ctl), \
+                patch.dict(worker, require_idle=lambda: idle(proc)):
+            yield props, proc, ctl
+
+    def test_armada_unit_identity_transitions_or_pending_request_block_transaction(self):
+        with self.maintenance() as (state, _, _):
             self.assertEqual(armada_adapter.snapshot()["LoadState"], "not-found")
-            for value in (listed + b"/another.conf", listed.replace(b"inactive", b"active"),
-                          listed.replace(b"not-found", b"loaded")):
-                ctl.return_value = value
-                with self.assertRaises(RuntimeError):
+            for change in (dict(DropInPaths="/another.conf"), dict(LoadState="loaded"),
+                           dict(LoadState="masked"), dict(FragmentPath="/another.service"),
+                           dict(ActiveState="active"), dict(ActiveState="deactivating"),
+                           dict(ActiveState="activating"), dict(SubState="stop-post"),
+                           dict(Job="312"), dict(ControlPID="31"), dict(MainPID="42")):
+                with self.subTest(change=change), patch.dict(state, change), self.assertRaises(RuntimeError):
                     armada_adapter.snapshot()
-            ctl.return_value = listed
             (self.system / "request").touch()
-            with self.assertRaises(RuntimeError):
-                armada_adapter.snapshot()
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                armada_adapter.before_publish()
+
+    def test_maintenance_accepts_stopped_failed_unit(self):
+        with self.maintenance() as (state, proc, ctl):
+            state.update(ActiveState="failed", SubState="failed", Job="0", LoadState="loaded",
+                         FragmentPath=str(armada_adapter.targets[KEY + "service"][0]))
+            status = self.system / "status.json"
+            status.write_text('{"state":"failed"}')
+            self.assertEqual(armada_adapter.snapshot()["ActiveState"], "failed")
+            for value in ('{"state":"running"}', '{"state":"unknown"}', '{'):
+                status.write_text(value)
+                with self.assertRaisesRegex(RuntimeError, "busy"):
+                    armada_adapter.before_publish()
+            status.write_text('{"state":"done"}')
+            armada_adapter.before_publish()
+            vendor = proc / "123"
+            vendor.mkdir()
+            (vendor / "comm").write_bytes(b"armada-update\n")
+            (vendor / "status").write_bytes(b"Uid:\t0\t0\t0\t0\n")
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                armada_adapter.activate(state, True)
+            self.assertNotIn(("daemon-reload",), [call.args for call in ctl.call_args_list])
+
+    def test_recover_missing_unit_does_not_require_a_stale_cached_fragment(self):
+        with self.maintenance(), patch.object(armada_adapter, "targets", self.adapter.targets):
+            armada_adapter.restore(dict(LoadState="loaded"))
 
     def test_lost_journal_or_changed_device_never_bootstraps(self):
         self.apply()

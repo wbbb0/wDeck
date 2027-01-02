@@ -234,20 +234,25 @@ class Setup:
             result.returncode, "管理服务结果未核实，请保留原件并重新打开工具检查。"))
         check(not recovering(), "管理服务操作未完成，请先恢复。")
 
+    def applies(self, selected, registered):
+        if not registered:
+            return selected == self.target["tag"]
+        j = self.journal
+        return (j.trust["key"] == self.key and j.trust["channel"] == "stable"
+                and selected == j.data["current"]["tag"]
+                and (self.target == j.installable_prepared()
+                     or self.target == j.data["current"] and j.data["pending"] is None))
+
     def layouts(self):
         api, j = self.api, self.journal
         with api["installation"](recovery=True):
-            releases = [self.target]
-            if os.path.lexists(j.config):
+            registered = os.path.lexists(j.config)
+            if registered:
                 j.read_trusted()
-                check(j.trust["key"] == self.key and j.trust["channel"] == "stable"
-                      and j.selected() == j.data["current"]["tag"]
-                      and self.target in (j.data["current"], j.data["prepared"])
-                      and j.data["pending"] is None,
-                      "请使用与当前选择或已准备版本匹配的安装与恢复工具。")
+            check(self.applies(j.selected(), registered), "请使用与当前选择或已准备版本匹配的安装与恢复工具。")
+            releases = [self.target]
+            if registered:
                 releases.extend((j.data["active"], j.fallback()))
-            else:
-                check(j.selected() == self.target["tag"])
             layouts = []
             for index, release in enumerate(releases):
                 if release is not None and release not in releases[:index]:
@@ -260,18 +265,35 @@ class Setup:
     @contextmanager
     def files(self, source):
         api, j = self.api, self.journal
-        retained = False
         if source is None and os.path.lexists(j.config):
             with api["installation"](recovery=True):
-                record = j.material_record()
+                record = j.advisory_record()
                 retained = bool(record and "cleanup" not in record and record["release"] == self.target
                                 and record["manifest"] == self.identity["manifest"])
             if retained:
-                source = j.materials
+                # Only verification may request a replacement. Never retry a
+                # failure from the caller after passing it any descriptors.
+                with ExitStack() as stack:
+                    try:
+                        inputs = stack.enter_context(self.verified_files(j.materials, retained=True))
+                    except (OSError, api["Failure"], Deferred):
+                        if self.target != j.data["active"] or self.target != j.data["current"]:
+                            raise
+                        check(self.dialog("--msgbox", "本机保留的发行文件未通过核验。请重新选择同一版本的原始发行文件。")
+                              is not None, "已取消选择。")
+                    else:
+                        yield inputs
+                        return
         if source is None:
             folder = self.dialog("--getexistingdirectory", str(Path.home()))
             check(folder, "已取消选择。")
             source = Path(folder)
+        with self.verified_files(source) as inputs:
+            yield inputs
+
+    @contextmanager
+    def verified_files(self, source, *, retained=False):
+        api = self.api
         check(source.is_absolute() and api["valid_location"](str(source)) and source.resolve() == source)
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             scratch = Path(tmp)

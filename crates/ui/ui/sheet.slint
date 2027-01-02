@@ -81,6 +81,8 @@ component BindingTile inherits Rectangle {
     border-radius:radius;
     accessible-role:button;
     accessible-label:data.title + (caption == "" ? "" : " " + caption) + mark.description;
+    accessible-enabled:interactive && !data.disabled;
+    accessible-action-default=>{if self.accessible-enabled {root.click(root.data.id);}}
     Rectangle {
         y:root.keycap && touch.pressed ? 2*Palette.u : 0px;
         height:parent.height - (root.keycap ? 3*Palette.u : 0px) - self.y;
@@ -175,7 +177,8 @@ component ItemRow inherits Rectangle {
         code:"A";x:root.margin;y:(parent.height - self.height)/2;ink:root.data.disabled ? Palette.low : Palette.ink;
     }
     if root.icon && !root.image : Glyph { kind:root.data.icon; x:root.margin; y:(root.height - self.height)/2;
-        width:(root.tile ? 33 : root.compact ? 21 : 27)*Palette.u;ink:root.data.danger && !root.data.disabled ? Palette.danger : root.hot ? Palette.on-accent : Palette.accent-edge; }
+        width:(root.tile ? 33 : root.compact ? 21 : 27)*Palette.u;
+        ink:root.data.disabled && mark.width>0px ? Palette.low : root.data.danger && !root.data.disabled ? Palette.danger : root.hot ? Palette.on-accent : Palette.accent-edge; }
     if root.image : Image { x:root.margin;y:(root.height - self.height)/2;
         height:min(root.height - 10*Palette.u,(root.tile ? 46 : root.compact ? 26 : 36)*Palette.u);
         width:self.height;image-fit:contain;source:root.data.pix; }
@@ -199,7 +202,7 @@ component ItemRow inherits Rectangle {
             y:root.data.note!="" ? (root.tile ? -13 : -10)*Palette.u : 0px;
         }
         if root.data.note!="" : Label { y:(root.tile ? 16 : 11)*Palette.u;
-            text:root.data.note; color:root.hot ? Palette.on-accent : Palette.subtle;
+            text:root.data.note; color:root.data.disabled && mark.width>0px ? Palette.low : root.hot ? Palette.on-accent : Palette.subtle;
             width:parent.width; height:parent.height; font-size:(root.compact ? 11 : 12.5)*Palette.u; }
     }
     if root.tile-color : Rectangle {
@@ -223,7 +226,8 @@ component ItemRow inherits Rectangle {
     property <length> menu-room: pickable ? 48*Palette.u : mark.width;
     private property <length> text-room:max(0px,self.width - start - margin - menu-room);
     property <length> value-room: data.kind=="toggle" ? 57*Palette.u : shown!="" ?
-        min(trailing.preferred-width + 14*Palette.u, text-room*(compact && data.kind=="choice" ? 0.62 : 0.53)) : 0px;
+        min(trailing.preferred-width + 14*Palette.u, mark.width>0px && data.kind!="choice" ? text-room*0.53
+            : self.width*(compact && data.kind=="choice" ? 0.62 : 0.53)) : 0px;
     if mark.description!="" : Rectangle {
         accessible-role:button;
         accessible-label:root.data.title + " " + root.shown + " " + root.data.note + mark.description;

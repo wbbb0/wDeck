@@ -11,6 +11,7 @@ export component Pill inherits Rectangle {
     in property <string> kind;
     in property <bool> square;
     in property <bool> interactive:true;
+    in property <bool> pointer-enabled:interactive;
     in property <string> press-target;
     callback hit();
     private property <bool> held;
@@ -32,6 +33,8 @@ export component Pill inherits Rectangle {
     badge:=ButtonPrompt {visible:root.keyed;x:14*Palette.u;y:(parent.height - self.height)/2;code:root.prompt;ink:t.color;}
     accessible-role:button;
     accessible-label:label + mark.description;
+    accessible-enabled:interactive;
+    accessible-action-default=>{if root.interactive {root.hit();}}
     mark:=ControlMark {
         kind:root.kind;ink:t.color;
         x:parent.width - self.width - 12*Palette.u;
@@ -42,7 +45,7 @@ export component Pill inherits Rectangle {
         text:root.label; font-weight:root.primary ? 750 : 550; horizontal-alignment:center; }
     opacity: tap.pressed && accepts-press ? 0.72 : 1;
     tap:=TouchArea {
-        enabled:root.interactive;
+        enabled:root.pointer-enabled;
         pointer-event(e) => {
             if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {
                 root.held = true;

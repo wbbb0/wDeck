@@ -118,7 +118,7 @@ fn valid_tag(tag: &str) -> bool {
 impl Status {
     // Inspect reports local facts only. Keep the last signed offer solely
     // for the same installation. Install rechecks its proof at the source.
-    fn retain_offer(&mut self, old: &Self) {
+    fn retain_offer(&mut self, old: &Self) -> bool {
         if self.selected == old.selected
             && self.active == old.active
             && self.selected_serial == old.selected_serial
@@ -134,7 +134,17 @@ impl Status {
             self.install.clone_from(&old.install);
             self.notes.clone_from(&old.notes);
             self.size = old.size;
+            return true;
         }
+        false
+    }
+
+    fn forget_offer(&mut self) {
+        self.candidate = None;
+        self.candidate_serial = None;
+        self.install = None;
+        self.notes = None;
+        self.size = None;
     }
 
     pub fn needs_system(&self) -> bool {
@@ -746,6 +756,7 @@ pub(crate) struct Frontend {
     pub progress: Progress,
     pub generation: u64,
     pub message: String,
+    online: Option<(u64, &'static str)>,
     pub checked: bool,
     pub last: i64,
     wait_for_heartbeat: bool,
@@ -854,7 +865,7 @@ impl Frontend {
                 bytes: None,
                 withdraw,
             })
-        } else if !withdraw {
+        } else if !withdraw && self.current_route() {
             Some(Proposal {
                 action: Action::Install,
                 proof: status.install.clone()?,
@@ -869,7 +880,17 @@ impl Frontend {
     pub(super) fn set_network_epoch(&mut self, epoch: Arc<AtomicU64>) {
         self.network_epoch = epoch;
     }
+    fn current_route(&self) -> bool {
+        self.online
+            .is_none_or(|(epoch, _)| epoch == self.network_epoch.load(Ordering::Acquire))
+    }
     pub(super) fn network_changed(&mut self) {
+        if self.online.take().is_some() {
+            self.message.clear();
+        }
+        if let Some(status) = &mut self.status {
+            status.forget_offer();
+        }
         if let Some(task) = &mut self.task {
             task.check_epoch = None;
         }
@@ -1054,6 +1075,7 @@ impl Frontend {
                 let previous = self.status.as_ref().and_then(|s| s.candidate.clone());
                 if task.request == Action::Check {
                     if task.check_epoch != Some(self.network_epoch.load(Ordering::Acquire)) {
+                        self.network_changed();
                         self.message = "网络已变化，请重新检查更新".into();
                         return Some(effect);
                     }
@@ -1064,6 +1086,12 @@ impl Frontend {
                 match result {
                     Err(reason) => {
                         self.message = reason.into();
+                        self.online = task
+                            .check_epoch
+                            .filter(|_| {
+                                local.is_some() && !matches!(reason, ERROR | CANCELLED | CHANGED)
+                            })
+                            .map(|epoch| (epoch, reason));
                         self.status = local;
                         if task.proposal.is_some() && task.committing && reason != SEAT_CHANGED {
                             self.message = if task.request == Action::Discard {
@@ -1084,10 +1112,18 @@ impl Frontend {
                         }
                     }
                     Ok(mut status) => {
-                        if task.request == Action::Inspect {
-                            if let Some(old) = self.status.as_ref() {
-                                status.retain_offer(old);
+                        if task.request == Action::Inspect
+                            && self.current_route()
+                            && self
+                                .status
+                                .as_ref()
+                                .is_some_and(|old| status.retain_offer(old))
+                        {
+                            if let Some((_, message)) = self.online {
+                                self.message = message.into();
                             }
+                        } else {
+                            self.online = None;
                         }
                         if let Some(note) = status.preparation_note() {
                             self.message = note.into();
@@ -1111,11 +1147,16 @@ impl Frontend {
                             };
                             effect.message = Some(self.message.clone());
                         } else if let Some(tag) = &status.candidate {
+                            if task.request == Action::Check {
+                                self.online = task.check_epoch.map(|epoch| (epoch, ""));
+                            }
                             if task.automatic && previous.as_ref() != Some(tag) {
                                 effect.message = Some("有新版本可供下载".into());
                             }
                         } else if task.request == Action::Check {
-                            self.message = "已是最新版本".into();
+                            const CURRENT: &str = "已是最新版本";
+                            self.message = CURRENT.into();
+                            self.online = task.check_epoch.map(|epoch| (epoch, CURRENT));
                         }
                         self.status = Some(status);
                         if task.check_after_inspect && !task.cancel.load(Ordering::Acquire) {
@@ -1220,6 +1261,57 @@ mod tests {
         assert!(done.matches_response(&Action::Discard, Some(&discard), true, "A"));
         assert!(!done.matches_response(&Action::Discard, Some(&discard), false, "A"));
         assert!(!done.matches_response(&Action::Inspect, None, false, "A"));
+    }
+
+    #[test]
+    fn local_refresh_retains_only_the_same_online_conclusion() {
+        fn reply(f: &mut Frontend, action: Action, result: Result<Status>, local: Option<Status>) {
+            let (mut worker, sender) = fixture();
+            let mut task = worker.task.take().unwrap();
+            task.check_epoch =
+                (action == Action::Check).then_some(f.network_epoch.load(Ordering::Acquire));
+            task.request = action;
+            task.proposal = None;
+            f.task = Some(task);
+            f.message.clear();
+            sender.send(Reply::complete(result, local)).unwrap();
+            f.poll(false).unwrap();
+        }
+        for failure in [false, true] {
+            let (mut f, _) = fixture();
+            let mut local = f.status.clone().unwrap();
+            local.candidate = None;
+            local.install = None;
+            local.size = None;
+            let check = || {
+                if failure {
+                    Err(reason("source"))
+                } else {
+                    Ok(local.clone())
+                }
+            };
+            let expected = if failure {
+                reason("source")
+            } else {
+                "已是最新版本"
+            };
+            reply(&mut f, Action::Check, check(), Some(local.clone()));
+            assert_eq!(f.message, expected);
+            reply(&mut f, Action::Inspect, Ok(local.clone()), None);
+            assert_eq!(f.message, expected);
+            assert!(f.offer(false).is_none());
+            let mut changed = local.clone();
+            changed.channel = "other".into();
+            reply(&mut f, Action::Inspect, Ok(changed), None);
+            assert!(f.message.is_empty());
+            reply(&mut f, Action::Check, check(), Some(local.clone()));
+            f.network_changed();
+            assert!(f.message.is_empty());
+            reply(&mut f, Action::Inspect, Err(ERROR), None);
+            assert_eq!(f.message, ERROR);
+            reply(&mut f, Action::Inspect, Ok(local), None);
+            assert!(f.message.is_empty());
+        }
     }
 
     #[test]
@@ -1429,7 +1521,8 @@ mod tests {
             let effect = f.poll(true).unwrap();
             assert!(!effect.checked && effect.message.is_none());
             assert!(!f.checked && f.last == 0);
-            assert_eq!(f.offer(false).unwrap().target, "B");
+            assert!(f.offer(false).is_none());
+            assert!(f.offer(true).is_some());
         }
     }
 

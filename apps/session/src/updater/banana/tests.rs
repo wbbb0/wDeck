@@ -353,6 +353,64 @@ fn synthetic_nup_is_sandboxed_prepared_launched_and_revalidated() {
     assert_eq!(cache::load(data).get(&r.install.id), Some(&proof));
 }
 
+#[test]
+#[ignore = "requires isolated X11 and a temporary home"]
+fn armada_update_center_banana_keeps_online_results_after_local_refresh() -> anyhow::Result<()> {
+    anyhow::ensure!(crate::enabled("WD_ISOLATED"));
+    let temp = tempfile::tempdir()?;
+    let paths = crate::pages::fixture_paths(temp.path())?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(paths, false, tx, updates)?;
+    core.updater.banana = State::actor_fixture(&core.paths).0;
+    fn finish(core: &mut Core) -> anyhow::Result<()> {
+        let end = Instant::now() + Duration::from_secs(6);
+        while core.updater.banana.busy() {
+            anyhow::ensure!(Instant::now() < end);
+            core.poll_banana()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+    for failed in [false, true] {
+        let b = &mut core.updater.banana;
+        let current = b.current().unwrap().clone();
+        b.begin(Kind::Check { automatic: false }, "checking", move |_, _| {
+            Ok(Completed::Checked(if failed {
+                Err(PROXY)
+            } else {
+                Ok(current)
+            }))
+        });
+        finish(&mut core)?;
+        let expected = if failed { PROXY } else { "已是最新版本" };
+        assert_eq!(core.updater.banana.message, expected);
+        core.refresh_update_screen(&Screen::BananaAdvanced);
+        finish(&mut core)?;
+        assert_eq!(core.updater.banana.message, expected);
+        core.updater.banana.network_changed();
+        assert!(core.updater.banana.message.is_empty());
+    }
+    let b = &mut core.updater.banana;
+    let next = Build::fixture(&core.paths.data, 3, SCRIPT);
+    let release = next.release.clone();
+    b.begin(Kind::Check { automatic: false }, "checking", move |_, _| {
+        Ok(Completed::Checked(Ok(release)))
+    });
+    finish(&mut core)?;
+    assert!(core.updater.banana.offer(false).is_some());
+    let next = Selection {
+        active: Some(next),
+        previous: None,
+    };
+    job::atomic_json(&core.paths.data.join("runtimes/banana/active.json"), &next).unwrap();
+    core.refresh_update_screen(&Screen::BananaAdvanced);
+    finish(&mut core)?;
+    assert!(core.updater.banana.message.is_empty());
+    assert!(core.updater.banana.offer(false).is_none());
+    Ok(())
+}
+
 impl State {
     pub(crate) fn actor_fixture(paths: &Paths) -> (Self, Record) {
         let script = SCRIPT

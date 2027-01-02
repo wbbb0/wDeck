@@ -458,6 +458,7 @@ pub(super) struct Center {
     expected: Option<String>,
     pub job: Option<os::Job>,
     pub job_error: String,
+    missed_boot: Option<String>,
     watch: Option<Sender<()>>,
     watch_generation: u64,
     pub phase: Option<Phase>,
@@ -506,6 +507,7 @@ impl Center {
             expected: None,
             job: None,
             job_error: String::new(),
+            missed_boot: None,
             watch: None,
             watch_generation: 0,
             phase: None,
@@ -1187,21 +1189,7 @@ impl Core {
                     if local {
                         u.refresh_cached_routes();
                     }
-                    if !u.active() {
-                        if let (Some(target), Some(l)) = (&u.prefs.deployment, &u.system.local) {
-                            if l.pending.is_none() {
-                                if &l.digest == target {
-                                    notice = Some((true, format!("已启动 Armada {}", l.current)));
-                                } else if u.job_error.is_empty() {
-                                    u.job_error = "未启动预期的更新版本，请核对系统部署".into();
-                                }
-                                u.prefs.deployment = None;
-                                save = true;
-                            } else if l.pending_digest.as_ref() != Some(target) {
-                                u.job_error = "待重启版本与预期不符，请在 Armada 工具中核对".into();
-                            }
-                        }
-                    }
+                    save |= u.review_deployment(&mut notice);
                     if save
                         && u.notify()
                         && u.system.local.as_ref().is_some_and(|l| l.pending.is_none())
@@ -1254,6 +1242,7 @@ impl Core {
                             u.expected = Some(id);
                             u.job = None;
                             u.prefs.system = None;
+                            u.missed_boot = None;
                             u.prefs.deployment = target;
                             save = true;
                         }

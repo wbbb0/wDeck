@@ -420,6 +420,25 @@ impl Layouts {
         Ok(effect)
     }
 
+    fn select_game(&self, db: &Connection, owner: &str, selection: Option<&str>) -> Result<()> {
+        if selection.is_none() {
+            // A previously offered default can become unusable while the
+            // chooser is open. Never turn the unavailable row into consent.
+            let default = store::assigned_id(db, None)?.ok_or(LayoutError::Changed)?;
+            let mode = store::resolve(db, &default)?.0.mode;
+            if !store::available(mode, self.allow_virtual_gamepad, self.native) {
+                return Err(LayoutError::GamepadUnavailable);
+            }
+        }
+        store::select(
+            db,
+            Some(owner),
+            selection,
+            self.allow_virtual_gamepad,
+            self.native,
+        )
+    }
+
     pub fn selected_xbox(&self, db: &Connection, owner: &str) -> Result<bool> {
         store::uses_xbox(db, owner)
     }
@@ -766,13 +785,7 @@ impl Layouts {
                         self.set_default(db, selection.as_deref().ok_or(LayoutError::Changed)?)?;
                 } else {
                     let owner = self.owner.as_deref().ok_or(LayoutError::Changed)?;
-                    store::select(
-                        db,
-                        Some(owner),
-                        selection.as_deref(),
-                        self.allow_virtual_gamepad,
-                        self.native,
-                    )?;
+                    self.select_game(db, owner, selection.as_deref())?;
                     if let Some(run) = self.xbox_run(owner) {
                         self.xbox_temporary.remove(&run);
                     }
@@ -793,18 +806,12 @@ impl Layouts {
                 let EditTarget::New(source) = &draft.target else {
                     return Err(LayoutError::Changed);
                 };
-                let name = self.copy_name(db, source, Some(value))?;
+                let name = store::copy_name(db, source, Some(value))?;
                 self.draft.as_mut().ok_or(LayoutError::Changed)?.title = name;
             }
             Action::Launch => {
                 let id = self.owner.clone().ok_or(LayoutError::InvalidOwner)?;
-                store::select(
-                    db,
-                    Some(&id),
-                    self.selected.as_deref(),
-                    self.allow_virtual_gamepad,
-                    self.native,
-                )?;
+                self.select_game(db, &id, self.selected.as_deref())?;
                 effect = self.end_view();
                 effect.changed = true;
                 effect.back = true;
@@ -1116,7 +1123,7 @@ impl Layouts {
         let (title, lower, patch, revision) = match &target {
             EditTarget::New(source) => {
                 let (lower, patch) = store::copy_base(db, source)?;
-                (self.copy_name(db, source, name)?, lower, patch, 0)
+                (store::copy_name(db, source, name)?, lower, patch, 0)
             }
             EditTarget::Named(id) => {
                 let row = store::row(db, id)?;

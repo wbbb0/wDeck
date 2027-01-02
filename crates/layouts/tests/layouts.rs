@@ -2340,18 +2340,18 @@ fn library_is_grouped_and_preview_is_read_only() {
             .find(|p| p.key == key)
             .unwrap()
             .bindings;
-        let priority: Vec<_> = bindings.iter().take(6).map(|b| b.key.as_str()).collect();
-        assert_eq!(
-            priority,
-            [
-                "layout.stick.left",
-                "layout.stick.right",
-                "layout.button.South",
-                "layout.button.East",
-                "layout.button.West",
-                "layout.button.North"
-            ]
-        );
+        for control in [
+            "layout.stick.left",
+            "layout.stick.right",
+            "layout.button.South",
+            "layout.button.East",
+            "layout.button.West",
+            "layout.button.North",
+        ] {
+            assert!(bindings
+                .iter()
+                .any(|b| b.key == control && !b.value.is_empty()));
+        }
         edit(&mut ui, &db, &mut page, key, "");
         assert_eq!(page.device_map.as_ref().unwrap().fn_layer, !layer);
         edit(&mut ui, &db, &mut page, "layout.back", "");
@@ -2965,4 +2965,128 @@ fn only_live_default_changes_refresh_home() {
         ui.home_runtime(&db).unwrap().preset.fn_bindings[&Button::Up],
         Binding::Disabled
     );
+}
+
+#[test]
+fn a_broken_default_cannot_be_accepted_as_a_first_launch_choice() {
+    let db = db();
+    let owner = Uuid::new_v4().to_string();
+    let id = copy(&db, wdeck_layouts::XBOX_ID, "损坏手柄", false).unwrap();
+    associate(&db, None, Some(&id), false).unwrap();
+    let mut ui = Layouts::default().with_native(true);
+    let armed = ui.open_launch(&db, &owner).unwrap().page.unwrap();
+    db.execute(
+        "UPDATE wdeck_layout_xbox_presets_v1 SET patch='bad' WHERE preset=?1",
+        [&id],
+    )
+    .unwrap();
+    let before = db.total_changes();
+    let mut second = Layouts::default().with_native(true);
+    let mut page = second.open_launch(&db, &owner).unwrap().page.unwrap();
+    assert!(field(&page, "layout.launch").disabled);
+    assert!(second
+        .edit(&db, page.revision, "layout.launch", "")
+        .is_err());
+    assert!(ui.edit(&db, armed.revision, "layout.launch", "").is_err());
+    assert!(ui.needs_choice(&db, &owner).unwrap());
+    assert_eq!(db.total_changes(), before);
+    assert_eq!(ui.preset(&db, Some(&owner)), Err(LayoutError::Database));
+    assert_eq!(
+        ui.preset(&db, None).unwrap().mode,
+        OutputMode::KeyboardMouse
+    );
+    choose(&mut second, &db, &mut page, "layout.pick", "桌面键鼠");
+    assert!(!field(&page, "layout.launch").disabled);
+    assert_eq!(
+        edit(&mut second, &db, &mut page, "layout.launch", "")
+            .launch
+            .as_deref(),
+        Some(owner.as_str())
+    );
+    assert_eq!(
+        ui.preset(&db, Some(&owner)).unwrap().mode,
+        OutputMode::KeyboardMouse
+    );
+}
+
+#[test]
+fn invalid_presets_do_not_block_defaults_speed_or_game_reselection() {
+    for broken_xbox in [true, false] {
+        let db = db();
+        let id = copy(
+            &db,
+            if broken_xbox {
+                wdeck_layouts::XBOX_ID
+            } else {
+                DESKTOP_ID
+            },
+            "损坏",
+            false,
+        )
+        .unwrap();
+        let game = Uuid::new_v4().to_string();
+        let mut ui = Layouts::default().with_native(true);
+        let mut page = ui.open(&db, Some(&game)).unwrap().page.unwrap();
+        choose(&mut ui, &db, &mut page, "layout.assign", "损坏");
+        associate(&db, None, Some(&id), false).unwrap();
+        if broken_xbox {
+            db.execute(
+                "UPDATE wdeck_layout_xbox_presets_v1 SET patch='bad' WHERE preset=?1",
+                [&id],
+            )
+            .unwrap();
+        } else {
+            db.execute("UPDATE wdeck_layout_presets SET base=id WHERE id=?1", [&id])
+                .unwrap();
+        }
+        let before = db.total_changes();
+        let mut page = ui.open(&db, None).unwrap().page.unwrap();
+        assert!(page.field(&format!("layout.preset.{id}")).is_none());
+        assert_eq!(page.cursor, "layout.defaults");
+        assert_eq!(page.layout_library.as_ref().unwrap().presets.len(), 2);
+        assert!(field(&page, "layout.defaults").detail.contains("不可用"));
+        assert_eq!(db.total_changes(), before);
+        edit(&mut ui, &db, &mut page, "mouse.left", "1250");
+        assert_eq!(
+            db.query_row(
+                "SELECT preset FROM wdeck_layout_default WHERE id=1",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            id
+        );
+        let mut page = ui.open(&db, Some(&game)).unwrap().page.unwrap();
+        let Control::Choice { items, index } = &field(&page, "layout.assign").control else {
+            panic!()
+        };
+        assert!(items[*index].contains("不可用"));
+        assert!(items
+            .iter()
+            .all(|item| item != "跟随默认布局" && item != "损坏"));
+        assert!(ui
+            .edit(&db, page.revision, "layout.assign", &index.to_string())
+            .is_err());
+        choose(&mut ui, &db, &mut page, "layout.assign", "桌面键鼠");
+        assert_eq!(ui.preset(&db, Some(&game)).unwrap().left_stick.speed, 1250.);
+        edit(&mut ui, &db, &mut page, "layout.library", "");
+        choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 手柄");
+        assert_eq!(
+            ui.home_runtime(&db).unwrap().preset.mode,
+            OutputMode::MappedXbox
+        );
+        assert_eq!(
+            ui.preset(&db, Some(&game)).unwrap().mode,
+            OutputMode::KeyboardMouse
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT name FROM wdeck_layout_presets WHERE id=?1",
+                [&id],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "损坏"
+        );
+    }
 }

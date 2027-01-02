@@ -607,72 +607,111 @@ fn effective_named(
 }
 
 pub fn list(db: &Connection, allow_virtual_gamepad: bool) -> Result<Vec<LayoutInfo>> {
-    library(db, allow_virtual_gamepad, true)
+    library(db, allow_virtual_gamepad, true, |info, _| info)
 }
 
-pub(crate) fn library(
+pub(crate) fn available(mode: OutputMode, allow_virtual_gamepad: bool, show_xbox: bool) -> bool {
+    match mode {
+        OutputMode::KeyboardMouse => true,
+        OutputMode::Gamepad => allow_virtual_gamepad,
+        OutputMode::MappedXbox => show_xbox,
+    }
+}
+
+/// Choices and previews must agree about availability, including legacy chains.
+/// Shared storage and built-in errors fail the page. An unreadable custom row
+/// revokes only that option, leaving its original data and references intact.
+pub(crate) fn library<T>(
     db: &Connection,
     allow_virtual_gamepad: bool,
     show_xbox: bool,
-) -> Result<Vec<LayoutInfo>> {
-    let mut layouts = vec![LayoutInfo {
-        id: DESKTOP_ID.into(),
-        name: builtin_name(DESKTOP_ID).into(),
-        base: None,
-        mode: OutputMode::KeyboardMouse,
-    }];
-    if show_xbox {
-        layouts.push(LayoutInfo {
-            id: XBOX_ID.into(),
-            name: XBOX_NAME.into(),
-            base: None,
-            mode: OutputMode::MappedXbox,
-        });
+    project: impl Fn(LayoutInfo, LayoutPreset) -> T,
+) -> Result<Vec<T>> {
+    let mut layouts = Vec::new();
+    for id in [DESKTOP_ID, XBOX_ID] {
+        if id == XBOX_ID && !show_xbox {
+            continue;
+        }
+        let (preset, name) = resolve(db, id)?;
+        layouts.push(project(
+            LayoutInfo {
+                id: id.into(),
+                name,
+                base: None,
+                mode: preset.mode,
+            },
+            preset,
+        ));
     }
-    // Listing only needs identity, family and the previous custom order.
-    // Resolve actual bindings on demand, once per preview or assignment.
     let mut statement = db.prepare_cached(
-        "SELECT p.id,p.name,p.base,x.preset IS NOT NULL FROM wdeck_layout_presets p
-         LEFT JOIN wdeck_layout_xbox_presets_v1 x ON x.preset=p.id
+        "SELECT p.id,p.base FROM wdeck_layout_presets p
          LEFT JOIN wdeck_layout_order o ON o.preset=p.id
          ORDER BY o.position IS NULL,o.position,p.name_key,p.id LIMIT ?",
     )?;
-    let rows = statement.query_map([MAX_CUSTOM], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, bool>(3)?,
-        ))
-    })?;
-    for row in rows {
-        let (id, name, mut base, xbox) = row?;
-        let mode = match (xbox, base.as_str()) {
-            (true, _) => {
-                if base == GAMEPAD_ID {
-                    base = XBOX_ID.into();
-                }
-                OutputMode::MappedXbox
-            }
-            (false, DESKTOP_ID) => OutputMode::KeyboardMouse,
-            (false, GAMEPAD_ID) => OutputMode::Gamepad,
-            // Legacy copies can still refer to other custom profiles.
-            _ => resolve(db, &id)?.0.mode,
+    let mut rows = statement.query([MAX_CUSTOM])?;
+    while let Some(row) = rows.next()? {
+        let (Ok(id), Ok(mut base)) = (row.get::<_, String>(0), row.get::<_, String>(1)) else {
+            continue;
         };
-        if match mode {
-            OutputMode::KeyboardMouse => true,
-            OutputMode::Gamepad => allow_virtual_gamepad,
-            OutputMode::MappedXbox => show_xbox,
-        } {
-            layouts.push(LayoutInfo {
+        let Ok((preset, name)) = resolve(db, &id) else {
+            continue;
+        };
+        let mode = preset.mode;
+        if !available(mode, allow_virtual_gamepad, show_xbox) {
+            continue;
+        }
+        if mode == OutputMode::MappedXbox && base == GAMEPAD_ID {
+            base = XBOX_ID.into();
+        }
+        layouts.push(project(
+            LayoutInfo {
                 id,
                 name,
                 base: Some(base),
                 mode,
-            });
-        }
+            },
+            preset,
+        ));
     }
     Ok(layouts)
+}
+
+/// Even a currently unusable preset still owns its name.
+pub(crate) fn copy_name(db: &Connection, source: &str, name: Option<&str>) -> Result<String> {
+    if let Some(name) = name {
+        let name = normalize_name(name)?;
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wdeck_layout_presets WHERE name_key=?1)",
+            [name.to_lowercase()],
+            |row| row.get(0),
+        )?;
+        return (!exists).then_some(name).ok_or(LayoutError::DuplicateName);
+    }
+    let original = match source {
+        DESKTOP_ID | XBOX_ID | GAMEPAD_ID => builtin_name(source).to_owned(),
+        _ => db.query_row(
+            "SELECT name FROM wdeck_layout_presets WHERE id=?1",
+            [source],
+            |row| row.get(0),
+        )?,
+    };
+    let mut names = db.prepare_cached("SELECT name_key FROM wdeck_layout_presets LIMIT ?1")?;
+    let keys = names
+        .query_map([MAX_CUSTOM], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    for n in 1..=keys.len() + 1 {
+        let suffix = if n == 1 {
+            " 副本".into()
+        } else {
+            format!(" 副本 {n}")
+        };
+        let mut title: String = original.chars().take(64 - suffix.chars().count()).collect();
+        title.push_str(&suffix);
+        if !keys.contains(&title.to_lowercase()) {
+            return Ok(title);
+        }
+    }
+    Err(LayoutError::DuplicateName)
 }
 
 pub fn rename(db: &Connection, id: &str, new_name: &str) -> Result<()> {

@@ -153,48 +153,88 @@ impl Layouts {
         });
     }
 
+    fn game_choices(
+        &self,
+        db: &Connection,
+        model: &mut Model,
+        current: Option<&str>,
+    ) -> Result<Option<OutputMode>> {
+        let default = store::assigned_id(db, None)?;
+        let mut available =
+            store::library(db, self.allow_virtual_gamepad, self.native, |info, _| info)?;
+        available.sort_by_key(|layout| layout.id != store::XBOX_ID);
+        let mut choices = Vec::with_capacity(available.len() + 2);
+        if let Some(layout) = available
+            .iter()
+            .find(|layout| Some(&layout.id) == default.as_ref())
+        {
+            let label = if self.launching {
+                format!("跟随默认 · {}", layout.name)
+            } else {
+                "跟随默认布局".into()
+            };
+            choices.push((None, label, layout.mode));
+        }
+        if !self.launching && self.native {
+            let owner = self.owner.as_deref().ok_or(LayoutError::Changed)?;
+            if store::xbox::has_game_override(db, owner).unwrap_or(false) {
+                choices.push((
+                    Some(store::xbox::GAME_XBOX_ID.into()),
+                    store::xbox::GAME_XBOX_NAME.into(),
+                    OutputMode::MappedXbox,
+                ));
+            }
+        }
+        choices.extend(
+            available
+                .into_iter()
+                .map(|layout| (Some(layout.id), layout.name, layout.mode)),
+        );
+        let index = choices
+            .iter()
+            .position(|(id, _, _)| id.as_deref() == current);
+        let selected = index.map(|i| choices[i].2);
+        let (ids, mut names): (Vec<_>, Vec<_>) = choices
+            .into_iter()
+            .map(|(id, label, _)| (id, label))
+            .unzip();
+        let index = index.unwrap_or_else(|| {
+            // Display the unavailable selection without an action or a
+            // synthetic None (which would mean "follow the default").
+            names.push("当前配置在此会话不可用".into());
+            names.len() - 1
+        });
+        if self.launching {
+            model.add(
+                Field::new("layout.pick", "按键预设").choice(names, index),
+                Action::Select(ids),
+            );
+        } else {
+            model.add(
+                Field::new("layout.assign", "关联布局").choice(names, index),
+                Action::Association(ids),
+            );
+        }
+        Ok(selected)
+    }
+
     fn launch_page(&self, db: &Connection) -> Result<Model> {
         let mut m = Model::page("layout.launch", "选择游戏按键布局");
         m.page.style = Style::Dialog;
-        let mut names = vec![format!(
-            "跟随默认 · {}",
-            store::resolve(
-                db,
-                &store::assigned_id(db, None)?.ok_or(LayoutError::Changed)?
-            )?
-            .1
-        )];
-        let mut ids = vec![None];
-        let mut available = store::library(db, self.allow_virtual_gamepad, self.native)?;
-        available.sort_by_key(|layout| layout.id != store::XBOX_ID);
-        for layout in available {
-            names.push(layout.name);
-            ids.push(Some(layout.id));
-        }
-        let index = ids
-            .iter()
-            .position(|id| *id == self.selected)
-            .ok_or(LayoutError::Changed)?;
-        m.page.note = if let Some(id) = self
-            .selected
-            .as_deref()
-            .filter(|id| *id != store::DESKTOP_ID)
-        {
-            if store::resolve(db, id)?.0.mode == OutputMode::MappedXbox {
-                "仅向已确认的前台游戏发送输入。Home 和侧栏键保留给系统。".into()
-            } else {
-                "记住本次选择。以后可在游戏菜单中更改。".into()
+        let selected = self.game_choices(db, &mut m, self.selected.as_deref())?;
+        m.page.note = match selected {
+            None => "当前配置在此会话不可用，请重新选择按键预设。",
+            Some(OutputMode::MappedXbox) => {
+                "仅向已确认的前台游戏发送输入。Home 和侧栏键保留给系统。"
             }
-        } else {
-            "记住本次选择。以后可在游戏菜单中更改。".into()
-        };
-        m.add(
-            Field::new("layout.pick", "按键预设").choice(names, index),
-            Action::Select(ids),
-        );
+            Some(_) => "记住本次选择。以后可在游戏菜单中更改。",
+        }
+        .into();
         m.button("layout.new", "新增预设", Action::Open(View::NewLayout));
         m.add(
-            Field::new("layout.launch", "保存并启动").confirm(Emphasis::Primary),
+            Field::new("layout.launch", "保存并启动")
+                .confirm(Emphasis::Primary)
+                .off(selected.is_none()),
             Action::Launch,
         );
         Ok(m)
@@ -205,7 +245,7 @@ impl Layouts {
         m.page.style = Style::Dialog;
         let mut names = Vec::new();
         let mut ids = Vec::new();
-        for layout in store::library(db, self.allow_virtual_gamepad, self.native)? {
+        for layout in store::library(db, self.allow_virtual_gamepad, self.native, |info, _| info)? {
             names.push(layout.name);
             ids.push(layout.id);
         }
@@ -230,43 +270,14 @@ impl Layouts {
         let owner = self.owner.as_deref().ok_or(LayoutError::Changed)?;
         let mut model = Model::page("layout.main", "游戏按键布局");
         let current = store::assigned_id(db, Some(owner))?;
-        let selected_xbox = self.selected_xbox(db, owner)?;
-        let effective = match self.summary(db, self.owner.as_deref()) {
-            Ok(layout) => Some(layout),
-            Err(_) if selected_xbox => None,
-            Err(error) => return Err(error),
-        };
-        let mut available = store::library(db, self.allow_virtual_gamepad, self.native)?;
-        available.sort_by_key(|layout| layout.id != store::XBOX_ID);
-        let mut names = vec!["跟随默认布局".into()];
-        let mut ids = vec![None];
-        if self.native && store::xbox::has_game_override(db, owner)? {
-            names.push(store::xbox::GAME_XBOX_NAME.into());
-            ids.push(Some(store::xbox::GAME_XBOX_ID.into()));
-        }
-        for layout in available {
-            ids.push(Some(layout.id));
-            names.push(layout.name);
-        }
-        let index = ids.iter().position(|id| *id == current);
-        let selected = if let Some(index) = index {
-            index
-        } else {
-            names.push("当前配置在此会话不可用".into());
-            ids.push(current);
-            ids.len() - 1
-        };
-        let xbox = selected_xbox;
-        let run = self.xbox_run(owner);
-        model.add(
-            Field::new("layout.assign", "关联布局").choice(names, selected),
-            Action::Association(ids),
-        );
-        let Some(effective) = effective else {
-            model.page.error = "无法读取 Xbox 布局。可重新选择内置 Xbox 手柄或键鼠布局。".into();
+        let selected = self.game_choices(db, &mut model, current.as_deref())?;
+        let Some(effective) = selected.and_then(|_| self.summary(db, Some(owner)).ok()) else {
+            model.page.error = "当前配置在此会话不可用，请重新选择关联布局。".into();
             model.button("layout.library", "预设库", Action::Open(View::Library));
             return Ok(model);
         };
+        let xbox = effective.mode == OutputMode::MappedXbox;
+        let run = self.xbox_run(owner);
         if effective.mode.private_gamepad() {
             model.page.note = "仅向已核验的前台游戏输出。切回后请松开按键并让摇杆回中。".into();
         }

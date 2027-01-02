@@ -5,17 +5,22 @@ use wdeck_protocol::{Emphasis, LayoutBinding, LayoutLibrary, LayoutPreview};
 impl Layouts {
     pub(super) fn library_page(&self, db: &Connection) -> Result<Model> {
         let mut model = Model::page("layout.library", "按键布局管理");
-        let mut layouts = store::library(db, self.allow_virtual_gamepad, true)?;
+        let mut layouts = store::library(db, self.allow_virtual_gamepad, true, |info, preset| {
+            (
+                info,
+                views::mode_name(&preset),
+                self.preview_bindings(&preset),
+            )
+        })?;
         // A stable partition retains the existing order within each section.
-        layouts.sort_by_key(|layout| layout.base.is_none());
+        layouts.sort_by_key(|(layout, _, _)| layout.base.is_none());
         let default = store::assigned_id(db, None)?.ok_or(LayoutError::Changed)?;
         let mut names = Vec::with_capacity(layouts.len());
         let mut ids = Vec::with_capacity(layouts.len());
         let mut previews = Vec::with_capacity(layouts.len());
         let mut group = None;
-        for layout in layouts {
+        for (layout, mode, bindings) in layouts {
             let id = layout.id;
-            let preset = store::resolve(db, &id)?.0;
             let builtin = layout.base.is_none();
             let key = format!("layout.preset.{id}");
             let mut field = Field::new(&key, &layout.name)
@@ -24,7 +29,7 @@ impl Layouts {
                 } else {
                     "gamepad"
                 })
-                .note(views::mode_name(&preset))
+                .note(mode)
                 .action();
             if group != Some(builtin) {
                 field = field.section(if builtin { "内置" } else { "我的预设" });
@@ -38,7 +43,7 @@ impl Layouts {
             model.add(field, Action::Edit(target));
             let mut preview = LayoutPreview {
                 key,
-                bindings: self.preview_bindings(&preset),
+                bindings,
                 ..LayoutPreview::default()
             };
             if id != default {
@@ -104,18 +109,7 @@ impl Layouts {
     }
 
     fn preview_bindings(&self, preset: &store::LayoutPreset) -> Vec<LayoutBinding> {
-        let mut parts: Vec<_> = self.map_parts(preset, self.preview_fn).collect();
-        parts.sort_by_key(|part| match part {
-            MapPart::Stick(false) => 0,
-            MapPart::Stick(true) => 1,
-            MapPart::Button(Button::South) => 2,
-            MapPart::Button(Button::East) => 3,
-            MapPart::Button(Button::West) => 4,
-            MapPart::Button(Button::North) => 5,
-            _ => 6,
-        });
-        parts
-            .into_iter()
+        self.map_parts(preset, self.preview_fn)
             .map(|part| LayoutBinding {
                 key: part.key(),
                 value: match part {
@@ -170,16 +164,18 @@ impl Layouts {
         let impact = store::delete_impact(db, id)?;
         let mut m = Model::page("layout.delete", "删除预设");
         m.page.style = Style::Confirm;
+        let count = impact.games;
+        let references = if preset.mode == OutputMode::MappedXbox {
+            format!(
+                "{count} 个游戏直接关联此预设或保存了它的覆盖。此预设的 Xbox 游戏覆盖也将删除。"
+            )
+        } else {
+            format!("{count} 个游戏直接关联此预设。")
+        };
         m.page.note = format!(
-            "删除「{name}」？影响 {} 个游戏，关联此预设的游戏将跟随默认布局。{}{}",
-            impact.games,
-            if preset.mode == OutputMode::MappedXbox {
-                "此预设的 Xbox 游戏覆盖也将删除。"
-            } else {
-                ""
-            },
+            "删除「{name}」？{references}直接关联的游戏将跟随默认布局。{}",
             if impact.is_default {
-                "默认布局将恢复为桌面键鼠。"
+                "默认布局将恢复为桌面键鼠，原本跟随默认布局的游戏也会随之切换。"
             } else {
                 "默认布局不变。"
             }
@@ -190,40 +186,5 @@ impl Layouts {
             Action::Delete(id.into(), impact),
         );
         Ok(m)
-    }
-
-    pub(super) fn copy_name(
-        &self,
-        db: &Connection,
-        source: &str,
-        name: Option<&str>,
-    ) -> Result<String> {
-        let layouts = store::library(db, true, true)?;
-        let names: std::collections::HashSet<_> =
-            layouts.iter().map(|p| p.name.to_lowercase()).collect();
-        if let Some(name) = name {
-            let name = store::normalize_name(name)?;
-            return (!names.contains(&name.to_lowercase()))
-                .then_some(name)
-                .ok_or(LayoutError::DuplicateName);
-        }
-        let original = &layouts
-            .iter()
-            .find(|p| p.id == source)
-            .ok_or(LayoutError::Missing)?
-            .name;
-        for n in 1..=names.len() + 1 {
-            let suffix = if n == 1 {
-                " 副本".into()
-            } else {
-                format!(" 副本 {n}")
-            };
-            let mut title: String = original.chars().take(64 - suffix.chars().count()).collect();
-            title.push_str(&suffix);
-            if !names.contains(&title.to_lowercase()) {
-                return Ok(title);
-            }
-        }
-        Err(LayoutError::DuplicateName)
     }
 }

@@ -7,7 +7,7 @@ import runpy
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_components_bus as wire
@@ -25,6 +25,7 @@ class Desktop(wire.Wire):
         self.path.mkdir()
         self.answers = []
         self.prompts = []
+        self.options = []
         self.module = desk["Setup"].__init__.__globals__
         self.enterContext(patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root)))
         self.enterContext(patch.dict(API["manifest"].__globals__, TARGET=self.trust["target"]))
@@ -53,6 +54,7 @@ class Desktop(wire.Wire):
 
     def choose(self, message, options):
         self.prompts.append(message)
+        self.options.append(options)
         result = self.answers.pop(0)
         self.assertTrue(result is None or result in options, (result, options))
         return result
@@ -90,7 +92,7 @@ class Desktop(wire.Wire):
         path = next(iter(self.adapter.targets.values()))[0]
         path.unlink()
         # Repair A after restoring from B must use the protected copy, not B's archive.
-        self.run_actions("apply", "yes")
+        self.run_actions("repair:" + NAME, "yes")
         self.assertEqual(self.service._files(NAME), original)
         self.run_actions("disable:" + NAME, "yes")
         self.assertEqual(self.status(), "absent")
@@ -99,6 +101,54 @@ class Desktop(wire.Wire):
         path.write_text("external")
         self.assertIn("保留现场", self.run_actions())
         self.assertEqual(path.read_text(), "external")
+        self.assertEqual(self.service._load()["high"], 2)
+
+    def test_rollback_keeps_protected_power_repair_independent_of_release_files(self):
+        power = wire.fixtures.Adapter(self.system)
+        power.targets = {key: (self.system / ("power-" + Path(key).name), 0o644)
+                         for key in API["INSTALL"]["SYSTEM_COMPONENTS"]["power"]}
+        power.validate = Mock()
+        power.can_apply = power.managed = Mock(return_value=True)
+        power.snapshot = Mock(return_value={"active": True})
+        power.before_publish = Mock()
+        self.material.adapters["power"] = power
+        self.run_actions("apply", "yes", "yes")
+        old = self.service._files(NAME)
+        original_power = self.service._files("power")
+        self.select("B")
+        self.run_actions("apply", "yes")
+        newer = self.service._files(NAME)
+        self.assertNotEqual(old, newer)
+        self.select("A")
+        self.setup.dialog = Mock(side_effect=AssertionError)
+        journal = API["Journal"](self.root)
+        journal.data = self.service._load()
+        self.setup.journal = journal
+        path = next(iter(power.targets.values()))[0]
+        path.unlink()
+        with patch.object(self.remote, "reserve", wraps=self.remote.reserve) as reserve:
+            self.run_actions("repair:power", "yes")
+            reserve.assert_called_once_with("power", "repair", [])
+        self.assertNotIn("apply", self.options[-2])
+        self.assertIn("restore:" + NAME, self.options[-2])
+        self.assertNotIn("　更新", self.prompts[-2])
+        self.assertEqual(self.service._files("power"), original_power)
+        self.assertEqual(self.service._files(NAME), newer)
+        self.assertEqual(self.service._load()["high"], 2)
+        # Even without the frontend high-water evidence, repair must be
+        # reachable separately when a different group needs verification.
+        journal.data["high"] = 1
+        with self.assertRaisesRegex(desk["Deferred"], "本机登记"):
+            with self.setup.files(self.path):
+                self.fail("same serial with another manifest accepted")
+        journal.data["seen"] = self.setup.identity["manifest"]
+        path.unlink()
+        self.run_actions("repair:power", "yes")
+        self.assertIn("apply", self.options[-2])
+        self.assertNotIn("　更新", self.prompts[-2])
+        self.assertEqual(self.service._files("power"), original_power)
+        self.run_actions("restore:" + NAME, "yes")
+        self.assertEqual(self.service._files(NAME), old)
         self.assertEqual(self.service._load()["high"], 2)
 
     def test_cancellation_denial_and_lost_apply_only_queries_status(self):

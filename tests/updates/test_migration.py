@@ -396,7 +396,31 @@ class Migration(unittest.TestCase):
         self.assertIn("尚未生效", self.ui("check")[-1][1])
         self.assertIsNone(self.journal()["pending"])
         self.assertIn("已选回", self.ui("recover", tag)[-1][1])
+        system = self.entry["SYSTEM"]
+        module = system["Setup"].run.__globals__
+        api = self.entry["API"]
+        journal = api["Journal"](self.base)
+        kit = system["Setup"](api, self.kit, journal, json.loads((self.kit / "target.json").read_bytes()),
+                              api["key_bytes"](self.public.read_bytes()), Mock(), Mock())
         if tools == TOOLS:
+            # Simulate interruption after the durable discard and before the
+            # first unlink. The entire B tree and its original media still exist.
+            self.assertTrue(kit.layouts()[0]["components"])
+            record = journal.material_record()
+            stored = journal.materials / "record.json"
+            cleanup = {name: list(meta) for name, meta in api["evidence"](selected).items()}
+            api["save"](stored, dict(record, cleanup=cleanup))
+            with patch.dict(system, desktop=lambda: True, administrator=lambda *_: True), \
+                    patch.dict(module, desktop=lambda: True, recovering=lambda: False), \
+                    patch.dict(api, system_inventory=Mock(side_effect=AssertionError)):
+                menu, = self.ui(None)
+                self.assertIn("recover", menu)
+                self.assertFalse({"direct", "full", "components"}.intersection(menu))
+                with self.assertRaises(system["Deferred"]):
+                    kit.run()
+                kit.dialog.assert_not_called()
+                kit.choose.assert_not_called()
+            api["save"](stored, record)
             # A cancelled switch may retain the pending selection intent.
             recovered = self.journal()
             API["save"](self.state, dict(recovered, pending=recovered["prepared"]))
@@ -409,12 +433,6 @@ class Migration(unittest.TestCase):
         self.assertIn("已选择", self.ui("direct", str(self.assets))[-1][1])
         self.assertEqual(self.link.resolve().stat().st_ino, inode)
         # A normal signed update keeps exactly the original release inputs.
-        system = self.entry["SYSTEM"]
-        module = system["Setup"].run.__globals__
-        api = self.entry["API"]
-        journal = api["Journal"](self.base)
-        kit = system["Setup"](api, self.kit, journal, json.loads((self.kit / "target.json").read_bytes()),
-                              api["key_bytes"](self.public.read_bytes()), Mock(), Mock())
         with patch.dict(module, desktop=lambda: True):
             self.assertTrue(kit.layouts()[0]["components"])
             with kit.files(None) as inputs:

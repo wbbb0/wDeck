@@ -130,7 +130,8 @@ def update(action, target, key, journal, setup=None):
         return configure(setup, source, message) if setup else message
 
     if action == "direct":
-        require(journal.state() == journal.data and journal.selected() == journal.data["active"]["tag"],
+        require(journal.state() == journal.data and journal.selected() == journal.data["active"]["tag"]
+                and SYSTEM["available_target"](API, journal, target),
                 "changed")
         result = relay("direct", folder, tag)
         require(result.get("event") == "status", "changed")
@@ -173,7 +174,9 @@ def migrate():
         journal.read_trusted()
         selected = journal.selection_link()[0]
         prompt += f"\n最近生效 {journal.data['active']['tag']}　下次启动 {selected}"
-        if selected == tag:
+        if not SYSTEM["available_target"](API, journal, target):
+            prompt += "\n请先在更新中心核对并完成上次清理。"
+        elif selected == tag:
             options["check"] = "核对已选择的版本"
         elif selected != journal.data["active"]["tag"]:
             prompt += "\n已有待生效版本，请先完整重登或撤回。"

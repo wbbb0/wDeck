@@ -65,6 +65,19 @@ impl LayoutRail {
         }
     }
 
+    fn edit_hint(&self, preset: &LayoutPreview) -> Option<Hint> {
+        let field = self.rows.field().filter(|f| f.key == preset.key)?;
+        let mut edit = field_hint(Nav::A, field, Emphasis::Normal);
+        edit.label = if preset.more.is_empty() {
+            "复制并编辑"
+        } else {
+            "编辑"
+        }
+        .into();
+        edit.disabled = !self.permitted.contains(&field.key);
+        Some(edit)
+    }
+
     fn command(&self, page: &Page, nav: Nav) -> Option<Command> {
         let preset = self.selected(page.layout_library.as_ref()?)?;
         let key = match nav {
@@ -235,15 +248,7 @@ impl Context {
         };
         add(Nav::X, "设为默认", &preset.set_default);
         add(Nav::Y, "更多", &preset.more);
-        add(
-            Nav::A,
-            if preset.more.is_empty() {
-                "复制并编辑"
-            } else {
-                "编辑"
-            },
-            &preset.key,
-        );
+        hints.extend(rail.edit_hint(preset));
         hints
     }
 
@@ -322,6 +327,39 @@ mod tests {
         page.cursor = "preset.95".into();
         page.layout_library = Some(Box::new(library));
         page
+    }
+
+    #[test]
+    fn preset_shortcuts_keep_the_destination_and_respect_current_permits() {
+        let mut rail = LayoutRail::default();
+        let mut page = library();
+        rail.refresh(&mut page);
+        let preset = rail
+            .selected(page.layout_library.as_ref().unwrap())
+            .unwrap();
+        let copy = rail.edit_hint(preset).unwrap();
+        assert_eq!(copy.label, "复制并编辑");
+        assert_eq!(copy.kind, "link");
+        assert!(!copy.disabled);
+
+        let mut custom = library();
+        custom.layout_library.as_mut().unwrap().presets[95].more = "more".into();
+        let field = custom
+            .fields
+            .iter_mut()
+            .find(|f| f.key == preset.key)
+            .unwrap();
+        field.control = Control::Jump;
+        field.disabled = true;
+        rail.refresh(&mut custom);
+        let preset = rail
+            .selected(custom.layout_library.as_ref().unwrap())
+            .unwrap();
+        let edit = rail.edit_hint(preset).unwrap();
+        assert_eq!(edit.label, "编辑");
+        assert_eq!(edit.kind, "jump");
+        assert!(edit.disabled);
+        assert!(rail.command(&custom, Nav::A).is_none());
     }
 
     #[test]

@@ -186,14 +186,26 @@ fn same_file(dir: &Dir, name: &str, meta: &Metadata) -> bool {
     })
 }
 
-fn delete(dir: &Dir, name: &str, meta: &Metadata) -> Result<()> {
+impl Entry {
+    // An editor can rewrite the same inode. Recheck the bounded contents and
+    // ownership even after moving the old entry out of the public name.
+    fn unchanged(&self, dir: &Dir, name: &str) -> bool {
+        let mode = self.metadata.mode() & 0o7777;
+        matches!(file(dir, name, self.metadata.len(), mode), Ok(Some(entry))
+            if entry.metadata.dev() == self.metadata.dev()
+                && entry.metadata.ino() == self.metadata.ino()
+                && entry.bytes == self.bytes)
+    }
+}
+
+fn delete(dir: &Dir, name: &str, previous: &Entry) -> Result<()> {
     let temp = temporary();
     ensure!(
-        same_file(dir, name, meta),
+        previous.unchanged(dir, name),
         "Firefox registration changed during removal"
     );
     dir.rename_noreplace(OsStr::new(name), dir, OsStr::new(&temp))?;
-    if !same_file(dir, &temp, meta) {
+    if !previous.unchanged(dir, &temp) {
         dir.rename_noreplace(OsStr::new(&temp), dir, OsStr::new(name))?;
         anyhow::bail!("Firefox registration changed during removal");
     }
@@ -221,11 +233,11 @@ fn atomic_file(
         file.sync_all()?;
         if let Some(previous) = previous {
             ensure!(
-                same_file(dir, name, &previous.metadata),
+                previous.unchanged(dir, name),
                 "Firefox registration changed during update"
             );
             dir.rename_exchange(temp_name, dir, dest)?;
-            if !same_file(dir, &temp, &previous.metadata) {
+            if !previous.unchanged(dir, &temp) {
                 ensure!(
                     same_file(dir, name, &meta),
                     "Firefox registration changed during update"
@@ -246,13 +258,23 @@ fn atomic_file(
     result
 }
 
-fn register(home: &Path, create: bool) -> Result<()> {
-    let Some(dir) = host_dir(home, create)? else {
-        return Ok(());
-    };
+pub(super) fn check_user() -> Result<()> {
+    let uid = unsafe { libc::getuid() };
+    ensure!(
+        uid != 0 && uid == unsafe { libc::geteuid() } && !crate::enabled("WDECK_TRIAL"),
+        "Firefox registration requires a normal login user"
+    );
+    Ok(())
+}
+
+fn register(home: &Path, first: bool) -> Result<()> {
+    #[cfg(not(test))]
+    check_user()?;
+    let dir = host_dir(home, true)?.context("missing Firefox host directory")?;
     let _lock = lock(&dir)?;
     let previous = installed(home, &dir)?;
-    if previous.is_none() && !create {
+    // Selection alone must not replace a helper from an earlier installation.
+    if first && previous.is_some() {
         return Ok(());
     }
     let name = script_name();
@@ -277,18 +299,18 @@ fn register(home: &Path, create: bool) -> Result<()> {
     )?;
     if let Some(entry) = previous {
         if let Some(helper) = entry.helper {
-            delete(&dir, &entry.name, &helper.metadata)?;
+            delete(&dir, &entry.name, &helper)?;
         }
     }
     Ok(())
 }
 
 pub(crate) fn install(home: &Path) -> Result<()> {
-    register(home, true)
+    register(home, false)
 }
 
-pub(crate) fn refresh(home: &Path) -> Result<()> {
-    register(home, false)
+pub(super) fn first_install(home: &Path) -> Result<()> {
+    register(home, true)
 }
 
 pub(crate) fn disable(home: &Path) -> Result<()> {
@@ -299,9 +321,9 @@ pub(crate) fn disable(home: &Path) -> Result<()> {
     let Some(entry) = installed(home, &dir)? else {
         return Ok(());
     };
-    delete(&dir, NATIVE, &entry.manifest.metadata)?;
+    delete(&dir, NATIVE, &entry.manifest)?;
     if let Some(helper) = entry.helper {
-        delete(&dir, &entry.name, &helper.metadata)?;
+        delete(&dir, &entry.name, &helper)?;
     }
     Ok(())
 }
@@ -316,11 +338,10 @@ mod tests {
         let home = tempfile::tempdir()?;
         let home = home.path();
         assert_eq!(registration(home)?, Registration::Missing);
-        refresh(home)?;
         disable(home)?;
         assert!(!home.join(".mozilla").exists());
 
-        install(home)?;
+        first_install(home)?;
         let dir = host_dir(home, false)?.unwrap();
         let name = script_name();
         let initial = installed(home, &dir)?.unwrap();
@@ -328,7 +349,7 @@ mod tests {
         assert_eq!(initial.helper.unwrap().bytes, HOST.as_bytes());
         assert_eq!(registration(home)?, Registration::Ready);
         install(home)?;
-        refresh(home)?;
+        first_install(home)?;
         assert!(same_file(&dir, NATIVE, &initial.manifest.metadata));
 
         dir.unlink(OsStr::new(&name), false)?;
@@ -351,15 +372,37 @@ mod tests {
             Some(&initial.manifest),
         )?;
         assert_eq!(registration(home)?, Registration::Outdated);
-        refresh(home)?;
+        first_install(home)?;
+        assert_eq!(registration(home)?, Registration::Outdated);
+        assert!(dir.has_name(OsStr::new(&old_name))?);
+        install(home)?;
         assert_eq!(registration(home)?, Registration::Ready);
         assert!(!dir.has_name(OsStr::new(&old_name))?);
 
         disable(home)?;
         disable(home)?;
-        refresh(home)?;
         assert_eq!(registration(home)?, Registration::Missing);
         assert_eq!(fs::read_dir(dir.descriptor_location())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_in_place_edits_between_inspection_and_publish_or_remove() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        install(home.path())?;
+        let dir = host_dir(home.path(), false)?.unwrap();
+        let previous = installed(home.path(), &dir)?.unwrap().manifest;
+        let path = dir.descriptor_location().join(NATIVE);
+        let changed = vec![b'x'; previous.bytes.len()];
+        fs::write(&path, &changed)?;
+        assert!(same_file(&dir, NATIVE, &previous.metadata));
+        assert!(atomic_file(&dir, NATIVE, b"{}", 0o600, Some(&previous)).is_err());
+        assert!(delete(&dir, NATIVE, &previous).is_err());
+        assert_eq!(fs::read(&path)?, changed);
+        fs::write(&path, &previous.bytes)?;
+        fs::hard_link(&path, home.path().join("keep"))?;
+        assert!(disable(home.path()).is_err());
+        assert_eq!(fs::read(path)?, previous.bytes);
         Ok(())
     }
 
@@ -370,7 +413,7 @@ mod tests {
         let home = home.path();
         let dir = host_dir(home, true)?.unwrap();
         atomic_file(&dir, NATIVE, b"{}", 0o600, None)?;
-        for operation in [install, refresh, disable] {
+        for operation in [install, first_install, disable] {
             assert!(operation(home).is_err());
             assert_eq!(
                 file(&dir, NATIVE, MAX_MANIFEST, 0o600)?.unwrap().bytes,

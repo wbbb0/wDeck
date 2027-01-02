@@ -292,7 +292,7 @@ impl Paths {
     }
 }
 
-fn core_lock(runtime: &Path) -> Result<std::fs::File> {
+pub(crate) fn core_lock(runtime: &Path) -> Result<std::fs::File> {
     use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
     let f = fs::OpenOptions::new()
         .read(true)

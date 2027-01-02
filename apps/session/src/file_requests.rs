@@ -534,8 +534,7 @@ impl Core {
         let owner = &visit.owner;
         let role = owner.role;
         let valid = self.ui.epoch(role) == owner.epoch
-            && self.switchable_task(&owner.task)
-            && !self.import_hidden(&owner.task)
+            && self.return_target_live(&owner.task)
             && match (role, &visit.view) {
                 (SETTINGS, Some(v)) => self.pages.settings_current(role, v),
                 (_, Some(v)) if role.is_management() => self.pages.tool_top(role, &owner.task, v),

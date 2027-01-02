@@ -317,6 +317,10 @@ impl Core {
     }
 
     pub(super) fn manual_management_switch(&mut self, task: &str) {
+        self.imports.entered_from_switcher(task);
+        if task == Role::Files.task() {
+            self.end_file_visit();
+        }
         // Even choosing the underlying card from its own switcher is a
         // deliberate activation, unlike dismissing the overlay with Back.
         if self.focus.base().is_some_and(|base| base.task == task) {

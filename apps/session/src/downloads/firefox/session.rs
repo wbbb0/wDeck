@@ -5,7 +5,7 @@ use super::{
     native::List,
     now_ns,
     wire::{Connection, Pending},
-    State, APP, SECOND,
+    Inbox, State, APP, SECOND,
 };
 use crate::{
     db,
@@ -27,7 +27,10 @@ enum RegistrationAction {
     Refresh,
     Check,
 }
-type Outcome = Result<bridge::Registration>;
+struct Outcome {
+    registration: Result<bridge::Registration>,
+    listener: Option<Inbox>,
+}
 
 #[derive(Default)]
 pub(super) struct Service {
@@ -105,24 +108,6 @@ impl Service {
         }
         Ok(())
     }
-    fn register(&mut self, home: PathBuf, action: RegistrationAction) -> Result<()> {
-        ensure!(self.registering.is_none());
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        std::thread::Builder::new()
-            .name("browser-setup".into())
-            .spawn(move || {
-                use RegistrationAction::*;
-                let _ = tx.send((|| {
-                    match action {
-                        Check => (),
-                        Refresh | Repair => bridge::install(&home)?,
-                    }
-                    bridge::registration(&home)
-                })());
-            })?;
-        self.registering = Some(rx);
-        Ok(())
-    }
     pub(super) fn save(&mut self, db: &rusqlite::Connection, next: Settings) -> Result<()> {
         ensure!(
             db::save_preference(db, PREF, &next)?,
@@ -165,8 +150,76 @@ impl State {
         s.service.lease = Uuid::new_v4();
         s.service.load_settings(db)?;
         s.service.capture = Capture::load(db)?;
-        s.service.refresh_after_activation = managed && !crate::enabled("WDECK_TRIAL");
+        s.service.refresh_after_activation = s.listener_dir.is_some();
         Ok(s)
+    }
+    fn register(&mut self, home: PathBuf, action: RegistrationAction) -> Result<()> {
+        ensure!(self.service.registering.is_none());
+        ensure!(self.listener_dir.is_some() || matches!(action, RegistrationAction::Check));
+        let restart = self
+            .listener_dir
+            .as_ref()
+            .filter(|_| !self.inbox.listening())
+            .cloned();
+        if restart.is_some() {
+            // A terminated worker may still own the socket lock until its
+            // disconnect event is processed. Retire that generation first.
+            self.listener_lost();
+        }
+        let install = match action {
+            RegistrationAction::Refresh => true,
+            RegistrationAction::Repair => matches!(
+                self.service.registration,
+                Some(bridge::Registration::Missing | bridge::Registration::Outdated)
+            ),
+            RegistrationAction::Check => false,
+        };
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::Builder::new()
+            .name("browser-setup".into())
+            .spawn(move || {
+                let registration = (|| {
+                    if install {
+                        bridge::install(&home)?;
+                    }
+                    bridge::registration(&home)
+                })();
+                let listener = restart.and_then(|dir| Inbox::listen(&dir).ok());
+                let _ = tx.send(Outcome {
+                    registration,
+                    listener,
+                });
+            })?;
+        self.service.registering = Some(rx);
+        self.service.dirty = true;
+        Ok(())
+    }
+    fn poll_registration(&mut self) {
+        let s = &mut self.service;
+        let Some(rx) = &s.registering else { return };
+        let result = match rx.try_recv() {
+            Ok(outcome) => {
+                if let Some(inbox) = outcome.listener {
+                    self.inbox = inbox;
+                }
+                outcome.registration
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            Err(_) => Err(anyhow::anyhow!("setup stopped")),
+        };
+        s.registering = None;
+        s.dirty = true;
+        let Ok(status) = result else {
+            s.registration = None;
+            s.error = Some("无法核实本机通信组件或存在同名文件，请检查用户目录");
+            s.stop();
+            return;
+        };
+        s.registration = Some(status);
+        s.error = None;
+        if !s.enabled() {
+            s.stop();
+        }
     }
     pub(crate) fn exit_busy(&self) -> bool {
         let service = &self.service;
@@ -192,8 +245,9 @@ impl State {
         let s = &self.service;
         let p = &s.settings;
         let busy = s.refresh_after_activation || s.registering.is_some();
-        let connected = s.connected();
-        let can_show = s.enabled() && s.live().any(|c| c.downloads);
+        let offline = self.listener_dir.is_some() && !self.inbox.listening();
+        let connected = !offline && s.connected();
+        let can_show = connected && s.live().any(|c| c.downloads);
         let (state, reason) = if connected {
             (
                 Connected,
@@ -207,6 +261,11 @@ impl State {
             )
         } else if busy {
             (Waiting, "正在检查本机通信")
+        } else if offline {
+            (
+                Repair,
+                "本机通信监听未启动，请检查运行目录权限和同名文件后重新检测",
+            )
         } else if let Some(msg) = s.error {
             (Waiting, msg)
         } else if matches!(s.registration, Some(bridge::Registration::Outdated)) {
@@ -231,7 +290,7 @@ impl State {
             show: p.show,
             can_show,
             mode: p.mode,
-            can_capture: s.enabled() && s.live().any(|c| c.capture),
+            can_capture: connected && s.live().any(|c| c.capture),
             ask_location: p.ask_location,
         }
     }
@@ -282,20 +341,6 @@ impl Core {
         let browser = &self.browser_downloads;
         !browser.service.peers.is_empty() || !browser.tasks().is_empty() || self.tasks.present(TASK)
     }
-    fn registration_result(&mut self, result: Outcome) {
-        let s = &mut self.browser_downloads.service;
-        s.dirty = true;
-        let Ok(status) = result else {
-            s.error = Some("无法核实本机通信组件或存在同名文件，请检查用户目录");
-            s.stop();
-            return;
-        };
-        s.registration = Some(status);
-        s.error = None;
-        if !s.enabled() {
-            s.stop();
-        }
-    }
     pub(crate) fn browser_action(&mut self, role: Role, a: Action) -> Result<()> {
         if self.ending_session()
             || role != pages::DOWNLOADS
@@ -330,7 +375,8 @@ impl Core {
                 } else {
                     RegistrationAction::Check
                 };
-                s.register(self.paths.home.clone(), op)?;
+                self.browser_downloads
+                    .register(self.paths.home.clone(), op)?;
             }
             Open | Install => {
                 ensure!(self.has_application(APP));
@@ -390,23 +436,15 @@ impl Core {
             && s.registering.is_none()
         {
             s.refresh_after_activation = false;
-            if s.register(self.paths.home.clone(), RegistrationAction::Refresh)
+            if self
+                .browser_downloads
+                .register(self.paths.home.clone(), RegistrationAction::Refresh)
                 .is_err()
             {
-                s.error = Some("无法维护本机通信");
+                self.browser_downloads.service.error = Some("无法维护本机通信");
             }
         }
-        if let Some(rx) = &s.registering {
-            let result = match rx.try_recv() {
-                Ok(x) => Some(x),
-                Err(crossbeam_channel::TryRecvError::Empty) => None,
-                Err(_) => Some(Err(anyhow::anyhow!("setup stopped"))),
-            };
-            if let Some(result) = result {
-                s.registering = None;
-                self.registration_result(result);
-            }
-        }
+        self.browser_downloads.poll_registration();
         let s = &mut self.browser_downloads.service;
         let open = self.tasks.desktop_runs.contains_key(TASK);
         if s.firefox_open != open {
@@ -480,6 +518,128 @@ mod tests {
         db.execute_batch("CREATE TABLE preferences(name TEXT PRIMARY KEY,value TEXT NOT NULL)")?;
         crate::downloads::install_schema(&db)?;
         Ok(db)
+    }
+
+    use std::{path::Path, thread, time::Duration};
+    fn check(state: &mut State, home: &Path, action: RegistrationAction) -> Result<()> {
+        state.register(home.to_owned(), action)?;
+        assert!(state.status().busy);
+        assert!(state
+            .register(home.to_owned(), RegistrationAction::Check)
+            .is_err());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.status().busy {
+            state.poll_registration();
+            ensure!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn listener_conflict_and_disconnect_are_recoverable_without_replacing_live_peers() -> Result<()>
+    {
+        use super::super::transport::Event;
+        use std::{
+            fs,
+            io::{BufRead, BufReader, Write},
+            os::unix::{
+                fs::{MetadataExt, PermissionsExt},
+                net::UnixStream,
+            },
+        };
+        if !crate::test_process::enter(|program| {
+            let mut cmd = std::process::Command::new(program);
+            cmd.env_remove("WDECK_TRIAL").env("WD_ISOLATED", "1");
+            cmd
+        })? {
+            return Ok(());
+        }
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        let socket = root.join("wdeck-downloads.sock");
+        let unmanaged = State::new(false, &root.join("wdeck"));
+        assert!(unmanaged.listener_dir.is_none());
+        assert!(!unmanaged.inbox.listening());
+        fs::write(&socket, "preserve")?;
+        let mut state = State::new(true, &root.join("wdeck"));
+        check(&mut state, root, RegistrationAction::Refresh)?;
+        assert!(state.service.enabled());
+        assert_eq!(state.status().state, model::State::Repair);
+        assert!(state.status().reason.contains("监听"));
+        check(&mut state, root, RegistrationAction::Repair)?;
+        assert_eq!(fs::read_to_string(&socket)?, "preserve");
+        assert!(!state.inbox.listening());
+        fs::remove_file(&socket)?;
+        check(&mut state, root, RegistrationAction::Check)?;
+        assert!(state.inbox.listening());
+        assert_eq!(state.status().state, model::State::Waiting);
+        let inode = fs::metadata(&socket)?.ino();
+        let mut client = UnixStream::connect(&socket)?;
+        let wait = Duration::from_secs(3);
+        client.set_read_timeout(Some(wait))?;
+        let hello = json!({"type":"hello","version":2,"profile":Uuid::new_v4(),
+                         "epoch":Uuid::new_v4(),"downloads":false,"capture":false});
+        writeln!(client, "{hello}")?;
+        let Event::Connected { peer, hello } = state.inbox.connections.recv_timeout(wait)? else {
+            anyhow::bail!("expected hello");
+        };
+        let db = preferences()?;
+        state.service.connect(&db, peer, hello)?;
+        let mut lines = BufReader::new(client).lines();
+        let welcome: serde_json::Value = serde_json::from_str(&lines.next().unwrap()?)?;
+        assert_eq!(welcome["type"], "welcome");
+        check(&mut state, root, RegistrationAction::Check)?;
+        assert_eq!(fs::metadata(&socket)?.ino(), inode);
+        assert_eq!(state.status().state, model::State::Connected);
+        assert_eq!(state.service.generation, 1);
+        state.inbox.interrupt();
+        assert!(matches!(
+            state.inbox.connections.recv_timeout(wait)?,
+            Event::Disconnected { .. }
+        ));
+        assert_ne!(state.status().state, model::State::Connected);
+        assert!(matches!(
+            state.inbox.connections.recv_timeout(wait),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
+        state.listener_lost();
+        assert_eq!(state.status().state, model::State::Repair);
+        check(&mut state, root, RegistrationAction::Repair)?;
+        assert!(state.inbox.listening());
+        assert_eq!(state.status().state, model::State::Waiting);
+        assert_eq!(db::preference(&db, HIDE_HINT)?, Some(true));
+        assert!(state.service.hide_install_hint);
+        Ok(())
+    }
+
+    #[test]
+    fn trials_cannot_reactivate_the_browser_listener() -> Result<()> {
+        if !crate::test_process::enter(|program| {
+            let mut cmd = std::process::Command::new(program);
+            cmd.env("WDECK_TRIAL", "1");
+            cmd
+        })? {
+            return Ok(());
+        }
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+        let mut state = State::new(true, &root.join("wdeck"));
+        assert!(state.listener_dir.is_none());
+        check(&mut state, root, RegistrationAction::Check)?;
+        assert_eq!(
+            state.service.registration,
+            Some(bridge::Registration::Missing)
+        );
+        for action in [RegistrationAction::Repair, RegistrationAction::Refresh] {
+            assert!(state.register(root.to_owned(), action).is_err());
+        }
+        assert!(!state.inbox.listening());
+        assert_eq!(root.read_dir()?.count(), 0);
+        Ok(())
     }
 
     #[test]

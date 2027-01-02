@@ -52,6 +52,9 @@ pub(super) fn save_profile(db: &Connection, id: &str, patch: &LayoutPatch) -> Re
 
 fn patch(db: &Connection, owner: &str, base: &str) -> Result<LayoutPatch> {
     let owner = owner_id(owner)?;
+    if owner_revision(db, &owner)? <= 0 || base != XBOX_ID && !profile(db, base)? {
+        return Ok(LayoutPatch::default());
+    }
     let saved = db
         .query_row(
             "SELECT patch FROM wdeck_layout_xbox_patches_v1 WHERE owner=?1 AND base=?2",
@@ -59,10 +62,12 @@ fn patch(db: &Connection, owner: &str, base: &str) -> Result<LayoutPatch> {
             |row| row.get::<_, String>(0),
         )
         .optional()?;
-    let Some(saved) = saved else {
-        return Ok(LayoutPatch::default());
-    };
-    let mut patch = decode(&saved)?;
+    // Older editors delete an empty JSON carrier. Direction-only overrides
+    // belong to the still-live owner and base, independently of that carrier.
+    let mut patch = saved
+        .map(|saved| decode(&saved))
+        .transpose()?
+        .unwrap_or_default();
     Scope::xbox(&owner, base).load(db, &mut patch)?;
     Ok(patch)
 }

@@ -1,57 +1,153 @@
 "use strict";
 
-// This menu owns the entire gesture. No page listener, navigation interception,
-// or request cancellation ever races the browser for the same transfer.
-const captureMenu = "wdeck-capture";
-const permissionFor = url => url.protocol + "//" + url.hostname + "/*";
-const siteAllowed = url => browser.permissions.contains({origins: [permissionFor(url)]});
-const unresolved = "未确认接收。请在扩展中查询结果，避免重复下载。";
-let choice;
-let expiry;
+// Only main-frame requests are observed. No bodies, cookies or request headers
+// are requested. The native side never receives the source page's path.
+const capturePermissions = ["webRequest", "webRequestBlocking"];
+const requests = new Map();
+const utf8 = new TextEncoder();
+const blockedText = /[\\\p{Cc}\p{Cf}\p{Cs}]/u;
+const formats = /\.(?:zip|rar|7z|exe|iso|msi|tar|tgz|gz|bz2|xz|zst|deb|rpm|appimage)$/i;
+const protectedFile = /\.(?:xpi|crx|js|mjs|html?|xhtml|svg|css|xml|pdf|woff2?|ttf|otf|png|jpe?g|gif|webp|avif|ico)$/i;
+const packageType = /^application\/(?:zip|x-zip-compressed|x-rar-compressed|vnd\.rar|x-7z-compressed|x-iso9660-image|x-msdownload|x-msdos-program|x-dosexec|vnd\.microsoft\.portable-executable|x-tar|gzip|x-gzip|x-bzip2|x-xz|zstd)$/;
+let transfer;
 let exchange;
-let policy = 0;
-let shown;
 let notice = "";
+let reconciling;
 
-function rule(link) {
-  if (typeof link !== "string" || link.length > 1024 || /[@;?#\\\s]/.test(link)) return;
+function address(value) {
+  if (typeof value !== "string" || value.length > 4096 || blockedText.test(value)) return;
   try {
-    const url = new URL(link);
-    if (/^https?:$/.test(url.protocol) && url.href === link && url.hostname &&
-        url.port !== "0" && !url.pathname.endsWith("/")) return url;
+    const url = new URL(value);
+    if (/^https?:$/.test(url.protocol) && url.hostname && url.port !== "0" &&
+        !url.username && !url.password) return url;
   } catch {}
 }
 
-function candidate(info, tab) {
-  const config = current?.config;
-  if (!publicTab(tab) || info.frameId !== 0 || info.frameUrl || !config?.ready ||
-      config.mode === "off" || !config.rules.includes(info.linkUrl)) return;
-  const url = rule(info.linkUrl);
-  if (!url || !info.pageUrl) return;
+function downloadUrl(value) {
+  const url = address(value);
+  if (!url || url.href !== value || value.includes("#") || value.endsWith("?")) return;
+  if (url.search) {
+    const seen = new Set();
+    for (const field of url.search.slice(1).split("&")) {
+      const key = field.split("=")[0];
+      if (seen.has(key) || !/^(?:(?:download|dl|raw)=(?:0|1|true|false)|(?:version|v)=\d{1,6}(?:\.\d{1,6}){0,3}|lang=[A-Za-z]{2,3}(?:-[A-Za-z]{2})?)$/.test(field)) return;
+      seen.add(key);
+    }
+  }
   try {
-    const page = new URL(info.pageUrl);
-    if (page.origin === url.origin && !page.username && !page.password &&
-        /^https?:$/.test(page.protocol)) return url;
+    const path = decodeURIComponent(url.pathname);
+    if (!/%2f/i.test(url.pathname) && !blockedText.test(path) && !protectedFile.test(path)) return url;
   } catch {}
 }
 
-browser.menus.onShown.addListener((info, tab) => {
-  // Firefox withholds page data here unless permission for this site exists.
-  const visible = Boolean(candidate(info, tab));
-  shown = visible ? {tab: tab.id, policy, link: info.linkUrl, until: Date.now() + 30000} : null;
-  const title = current?.config?.mode === "auto" ? "按规则用 wDeck 下载" : "选择下载方式…";
-  browser.menus.update(captureMenu, {visible, title}).catch(() => {});
-  browser.menus.refresh().catch(() => {});
-});
-
-function sitesChanged() {
-  shown = null;
-  policy++;
+function leaf(value) {
+  return value && value !== "." && value !== ".." && value.trim() === value &&
+    !value.includes("/") && !blockedText.test(value) && !protectedFile.test(value) &&
+    utf8.encode(value).length <= 255;
 }
 
-function captureDisconnected(conn) {
-  if (exchange?.conn === conn) exchange.finish();
-  sitesChanged();
+function dispositionName(value) {
+  // Prefer RFC 5987 UTF-8. An ambiguous or invalid name must not silently
+  // change the extension or turn a remote path into a local file name.
+  const parts = value.split(";").slice(1);
+  let plain, encoded;
+  for (const part of parts) {
+    const field = part.trim();
+    if (!field) continue;
+    const pair = /^(filename\*?)\s*=\s*(.*)$/i.exec(field);
+    if (!pair) return;
+    let name = pair[2];
+    if (pair[1].endsWith("*")) {
+      const match = /^UTF-8'[a-z-]*'(.+)$/i.exec(name);
+      if (!match || encoded) return;
+      try { name = decodeURIComponent(match[1]); } catch { return; }
+      encoded = name;
+    } else {
+      if (plain) return;
+      if (name.startsWith('"') && name.endsWith('"')) name = name.slice(1, -1);
+      plain = name;
+    }
+    if (!leaf(name) || name.includes('"')) return;
+  }
+  return encoded || plain || "";
+}
+
+function candidate(d, url) {
+  if (d.statusCode !== 200 || d.fromCache || !Array.isArray(d.responseHeaders)) return;
+  let content, disposition;
+  for (const h of d.responseHeaders) {
+    const key = h.name.toLowerCase();
+    if (key === "content-type") {
+      if (content !== undefined || !h.value) return;
+      content = h.value.split(";")[0].trim().toLowerCase();
+    } else if (key === "content-disposition") {
+      if (disposition !== undefined || !h.value || h.value.length > 2048) return;
+      disposition = h.value.trim();
+    }
+  }
+  if (disposition && !/^attachment(?:\s*;|$)/i.test(disposition)) return;
+  const archive = packageType.test(content);
+  if (content && !archive && content !== "application/octet-stream") return;
+  const suggested = dispositionName(disposition || "");
+  if (suggested === undefined) return;
+  const name = suggested || decodeURIComponent(url.pathname.split("/").pop());
+  if (name && !leaf(name)) return;
+  if (!disposition && (!formats.test(name) || !archive && content !== "application/octet-stream")) return;
+  return name;
+}
+
+function mainNavigation(d) {
+  return d.incognito === false && d.method === "GET" && d.type === "main_frame" &&
+    d.frameId === 0 && Number.isSafeInteger(d.tabId) && d.tabId >= 0;
+}
+
+function same(run, d) {
+  return mainNavigation(d) && d.tabId === run.tab && d.url === run.url &&
+    address(d.originUrl)?.origin === run.origin;
+}
+
+function pattern(url) {
+  return url.protocol + "//" + url.hostname + "/*";
+}
+
+function beforeRequest(d) {
+  const previous = requests.get(d.requestId);
+  if (previous) {
+    if (previous.ignore) return;
+    if (previous.redirect && same(previous, d)) previous.redirect = false;
+    else release(previous);
+    return;
+  }
+  if (!mainNavigation(d) || typeof capturePauses === "undefined") return;
+  const source = address(d.originUrl);
+  const target = downloadUrl(d.url);
+  if (!source || !target) return;
+  const now = Date.now();
+  for (const run of requests.values()) {
+    if (run !== transfer && now - run.start > 60000) requests.delete(run.id);
+  }
+  if (requests.size >= 32) return;
+  const origin = source.origin;
+  requests.set(d.requestId, {
+    id: d.requestId, start: now, origin, original: d.url, url: d.url, tab: d.tabId,
+    hosts: new Set([pattern(source), pattern(target)]), hops: 0,
+    pause: capturePauses.snapshot(origin).catch(() => null),
+  });
+}
+
+function redirect(d) {
+  const run = requests.get(d.requestId);
+  const next = downloadUrl(d.redirectUrl);
+  if (!run || run.ignore || run === transfer || !same(run, d) || !next || ++run.hops > 5 ||
+      (d.url.startsWith("https:") && next.protocol !== "https:")) {
+    // A disallowed redirect must not reappear as a fresh, eligible request.
+    if (run) release(run);
+    if (requests.size < 32) requests.set(d.requestId, {id: d.requestId, start: Date.now(), ignore: true});
+    return;
+  }
+  run.hosts.add(pattern(next));
+  run.redirect = true;
+  run.url = d.redirectUrl;
 }
 
 function captureReply(conn, message) {
@@ -73,151 +169,193 @@ function askHost(conn, data, reply) {
   });
 }
 
-async function eligible(action) {
-  const tab = await browser.tabs.get(action.source).catch(() => null);
-  return publicTab(tab) && tab.url === action.page && await siteAllowed(action.url) &&
-    current === action.conn && policy === action.policy && Date.now() < action.until &&
-    current.config.ready && current.config.lease === action.lease &&
-    current.config.mode === action.mode &&
-    current.config.rules.includes(action.url.href);
+function command(run, type) {
+  return {type, request: run.request, lease: run.lease, expires: Date.now() + 3500};
 }
 
-async function report(reply) {
-  if (!reply || !["queued", "pending", "rejected"].includes(reply.status)) {
-    notice = unresolved;
-  } else {
-    await browser.storage.local.remove("handoff");
-    notice = {
-      queued: "已加入 wDeck 下载队列。",
-      pending: "请在 wDeck 下载管理中确认。",
-      rejected: "wDeck 未接收。请返回原页选择下载方式。",
-    }[reply.status];
+function release(run) {
+  if (requests.get(run.id) !== run) return;
+  requests.delete(run.id);
+  if (run !== transfer) return;
+  transfer = undefined;
+  clearTimeout(run.timer);
+  if (run.request) {
+    if (exchange?.request === run.request) exchange.finish();
+    run.conn.send(command(run, "abort"));
   }
-  changed();
-  return notice;
-}
-
-let sending = false;
-async function transfer(action) {
-  if (sending || exchange) return "上一次操作尚未结束，请稍后重试。";
-  sending = true;
-  try {
-    if ((await browser.storage.local.get("handoff")).handoff) return unresolved;
-    if (!await eligible(action)) return "规则或页面已变化，请返回原页重新选择。";
-    const conn = action.conn;
-    const request = crypto.randomUUID();
-    // Persist only a correlation key. Never replay the original link on reconnect.
-    await browser.storage.local.set({handoff: request});
-    if (!await eligible(action)) return report({status: "rejected"});
-    const response = await askHost(conn, {
-      type: "reserve", request, url: action.url.href, origin: action.url.origin,
-      lease: action.lease, expires: Date.now() + 3500,
-    }, "reserved");
-    if (!response) return await report();
-    if (response.ok !== true) return await report({status: "rejected"});
-    if (!await eligible(action)) return await report();
-    return await report(await askHost(conn, {
-      type: "commit", request, lease: action.lease, expires: Date.now() + 3500,
-    }, "committed"));
-  } finally {
-    sending = false;
+  if (run.saving) {
+    reconciling = true;
+    run.saving.then(() => browser.storage.local.remove("handoff"))
+      .catch(() => {}).finally(() => { reconciling = false; });
   }
-}
-
-async function captureClick(info, tab) {
-  const url = candidate(info, tab);
-  const binding = shown;
-  shown = null;
-  if (!url || binding?.tab !== tab.id || binding.policy !== policy ||
-      binding.link !== info.linkUrl || Date.now() >= binding.until ||
-      (info.button !== undefined && info.button !== 0) || info.modifiers?.length) {
-    return badge(tab.id, "未执行，请返回原页重新选择");
-  }
-  const action = {
-    url, source: tab.id, page: info.pageUrl, mode: current.config.mode, conn: current,
-    policy, lease: current.config.lease, until: Date.now() + 30000,
-  };
-  if (action.mode === "auto") {
-    const result = await transfer(action);
-    notice = result;
+  if (run.armed) {
+    notice = "下载已中断，未确认接管。";
+    badge(run.tab, notice);
     changed();
-    return badge(tab.id, result === "已加入 wDeck 下载队列。" ? "" : result);
   }
-  if (!await eligible(action)) return badge(tab.id, "规则或页面已变化，请重新选择");
-  const page = browser.tabs.create({url: panelUrl + "#choose", active: true});
-  choice = {...action, pageId: page.then(t => t.id)};
-  clearTimeout(expiry);
-  expiry = setTimeout(() => {
-    choice = null;
-    changed();
-  }, 30000);
-  await choice.pageId;
-  changed();
 }
 
-async function matchingChoice(sender) {
-  const action = choice;
-  if (action && publicTab(sender.tab) && sender.tab.id === await action.pageId &&
-      choice === action && Date.now() < action.until) return action;
+function invalidateCapture() {
+  for (const run of requests.values()) release(run);
 }
 
-async function panelStatus(sender) {
-  const [action, permissions, {handoff}] = await Promise.all([
-    matchingChoice(sender), browser.permissions.getAll(), browser.storage.local.get("handoff"),
+function captureDisconnected(conn) {
+  if (exchange?.conn === conn) exchange.finish();
+  invalidateCapture();
+}
+
+
+function live(run) {
+  return transfer === run && run.conn === current && current?.config?.ready &&
+    current.config.lease === run.lease && capturePauses.valid(run.token);
+}
+
+async function allowed(run) {
+  const [tab, granted] = await Promise.all([
+    browser.tabs.get(run.tab),
+    browser.permissions.contains({permissions: capturePermissions, origins: [...run.hosts]}),
   ]);
-  const config = current?.config;
-  const sites = new Map();
-  for (const link of config?.rules || []) {
-    const url = rule(link);
-    if (url) sites.set(permissionFor(url), url.origin);
-  }
-  for (const origin of permissions.origins) {
-    if (/^https?:\/\/[^/*]+\/\*$/.test(origin) && !sites.has(origin)) {
-      sites.set(origin, origin.slice(0, -2));
-    }
-  }
-  return {
-    connected: Boolean(config), show: config?.show, ready: config?.ready, mode: config?.mode,
-    downloads: permissions.permissions.includes("downloads"), notice, query: validId(handoff),
-    sites: Array.from(sites, ([pattern, label]) => ({
-      pattern, label, allowed: permissions.origins.includes(pattern),
-    })),
-    choice: action && {origin: action.url.origin, name: action.url.pathname.split("/").pop(),
-      until: action.until, ready: action.conn === current && action.policy === policy},
-  };
+  return granted && publicTab(tab) && address(tab.url)?.origin === run.origin &&
+    Date.now() < run.until && live(run);
 }
 
-async function panelAction(message, sender) {
-  if (message?.type === "choose") {
-    const action = await matchingChoice(sender);
-    if (!action || choice !== action) return "选择已过期，请返回原页。";
-    choice = null;
-    clearTimeout(expiry);
-    if (message.by === "wdeck") return transfer(action);
-    if (message.by === "firefox") {
-      // An explicit browser download of this dedicated link. No submitted
-      // request is ever retried, redirected, or turned back into a navigation.
-      const source = await browser.tabs.get(action.source).catch(() => null);
-      if (!publicTab(source) || source.url !== action.page || !await siteAllowed(action.url) ||
-          Date.now() >= action.until) return "页面或授权已变化，请返回原页。";
-      await browser.downloads.download({url: action.url.href});
-      return "已交给 Firefox 下载。";
-    }
+async function reserve(run, name) {
+  const [token, conn, stored] = await Promise.all([
+    run.pause, connect(), browser.storage.local.get("handoff"),
+  ]);
+  if (!token || transfer !== run || !conn?.config?.ready || validId(stored.handoff)) return false;
+  run.token = token;
+  run.conn = conn;
+  run.lease = conn.config.lease;
+  if (!await allowed(run) || !live(run)) return false;
+  run.request = crypto.randomUUID();
+  const result = await askHost(conn, {
+    ...command(run, "reserve"), origin: run.origin, original: run.original, url: run.url, name,
+  }, "reserved");
+  if (result?.ok !== true || !live(run) || Date.now() >= run.until) return false;
+  // Persist only a correlation ID. Cancel only once we can query that ID
+  // after a restart, and recheck the tab, site and lease after the write.
+  run.saving = browser.storage.local.set({handoff: run.request});
+  await run.saving;
+  return allowed(run);
+}
+
+async function decide(run, name) {
+  transfer = run;
+  run.until = Date.now() + 500;
+  const expired = new Promise(resolve => { run.timer = setTimeout(resolve, 500); });
+  const ok = await Promise.race([reserve(run, name), expired]).catch(() => false);
+  clearTimeout(run.timer);
+  if (!ok || Date.now() >= run.until || !live(run)) {
+    release(run);
+    return {};
   }
-  if (message?.type === "query" && current?.config && !sending && !exchange) {
+  run.armed = true;
+  run.timer = setTimeout(() => release(run), 1500);
+  return {cancel: true};
+}
+
+function headers(d) {
+  const run = requests.get(d.requestId);
+  if (!run || run.ignore) return;
+  if (!same(run, d) || run.redirect || Date.now() - run.start > 60000) return release(run);
+  if (d.statusCode >= 300 && d.statusCode < 400) return;
+  if (transfer || reconciling || (!current && !opening)) return release(run);
+  const name = candidate(d, new URL(d.url));
+  if (name === undefined) return release(run);
+  return decide(run, name);
+}
+
+async function report(result) {
+  if (result && ["queued", "pending", "rejected"].includes(result.status) &&
+      result.ok === (result.status !== "rejected")) {
+    await browser.storage.local.remove("handoff");
+    notice = result.status === "rejected" ? "wDeck 未接收这次下载。" : "";
+  } else {
+    notice = "未确认接收，请查询本次下载结果。";
+  }
+  changed();
+}
+
+async function confirm(run) {
+  clearTimeout(run.timer);
+  requests.delete(run.id);
+  let result = await askHost(run.conn, command(run, "commit"), "committed");
+  if (run.conn === current && (!result || result.status === "unknown")) {
+    result = await askHost(run.conn, {type: "query", request: run.request}, "committed");
+  }
+  await report(result);
+  if (notice) badge(run.tab, notice);
+}
+
+function failed(d) {
+  const run = requests.get(d.requestId);
+  if (!run) return;
+  // Returning cancel is not confirmation. A tab close, a normal completion
+  // or a response that already started must never unlock a second transfer.
+  if (!run.armed || d.error !== "NS_ERROR_ABORT" || !same(run, d) || !live(run)) return release(run);
+  confirm(run).catch(() => {
+    release(run);
+    badge(run.tab, "未确认接收，请检查 wDeck");
+  }).finally(() => {
+    if (transfer === run) transfer = undefined;
+    changed();
+    if (run.conn !== current && current?.config) reconcile().catch(() => {});
+  });
+}
+
+function finished(d) {
+  const run = requests.get(d.requestId);
+  if (run) release(run);
+}
+
+browser.tabs.onRemoved.addListener(id => {
+  for (const run of requests.values()) {
+    if (run.tab === id) release(run);
+  }
+});
+
+function listenCapture() {
+  const api = browser.webRequest;
+  if (!api || typeof capturePauses === "undefined" ||
+      api.onBeforeRequest.hasListener(beforeRequest)) return;
+  const filter = {urls: ["http://*/*", "https://*/*"], types: ["main_frame"]};
+  api.onBeforeRequest.addListener(beforeRequest, filter);
+  api.onBeforeRedirect.addListener(redirect, filter);
+  api.onHeadersReceived.addListener(headers, filter, ["blocking", "responseHeaders"]);
+  api.onResponseStarted.addListener(finished, filter);
+  api.onCompleted.addListener(finished, filter);
+  api.onErrorOccurred.addListener(failed, filter);
+}
+
+async function panelStatus() {
+  const {handoff} = await browser.storage.local.get("handoff");
+  const config = current?.config;
+  return {connected: Boolean(config), ready: Boolean(config?.ready), notice,
+    query: !transfer && validId(handoff)};
+}
+
+async function reconcile() {
+  if (transfer || reconciling || !current?.config) return;
+  reconciling = true;
+  try {
     const {handoff} = await browser.storage.local.get("handoff");
-    if (validId(handoff) && current?.config && !sending && !exchange) {
-      sending = true;
-      try {
-        return await report(await askHost(current, {type: "query", request: handoff}, "committed"));
-      } finally {
-        sending = false;
-      }
+    if (validId(handoff) && current?.config) {
+      await report(await askHost(current, {type: "query", request: handoff}, "committed"));
     }
+  } finally {
+    reconciling = false;
   }
-  if (message?.type === "dismiss" && !sending && !exchange) {
+}
+
+async function dismissReceipt() {
+  if (transfer || reconciling) return;
+  reconciling = true;
+  try {
     await browser.storage.local.remove("handoff");
     notice = "";
     changed();
+  } finally {
+    reconciling = false;
   }
 }

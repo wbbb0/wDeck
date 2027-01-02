@@ -18,7 +18,7 @@ ADDON_ID = "downloads@wdeck.local"
 ASSETS = (
     "manifest.json",
     "background.js",
-    "downloads.js",
+    "pause.js",
     "capture.js",
     "panel.html",
     "panel.css",

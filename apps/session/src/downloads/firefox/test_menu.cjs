@@ -40,7 +40,6 @@ async function fixture({stored = {}, allowed = true, origins = [site], pause = t
     async getAll() { return {origins}; },
     async remove() { origins = []; return true; },
     async contains(request) {
-      assert.deepEqual([...request.permissions], ["webRequest", "webRequestBlocking"]);
       return allowed && request.origins.every(origin => origins.includes(origin));
     },
   };
@@ -155,8 +154,11 @@ async function fixture({stored = {}, allowed = true, origins = [site], pause = t
 test("MV3 default permissions and one-shot send remain independent of new capabilities", async () => {
   assert.equal(manifest.version, "3.0");
   assert.equal(manifest.incognito, "not_allowed");
-  assert.deepEqual(manifest.permissions, ["menus", "nativeMessaging", "storage", "activeTab"]);
-  assert.deepEqual(manifest.optional_permissions, ["webRequest", "webRequestBlocking"]);
+  assert.deepEqual(manifest.permissions, [
+    "menus", "nativeMessaging", "storage", "activeTab", "webRequest", "webRequestBlocking",
+  ]);
+  assert.deepEqual(manifest.optional_host_permissions, ["http://*/*", "https://*/*"]);
+  assert.equal(manifest.optional_permissions, undefined);
   assert.ok(!manifest.host_permissions && !manifest.content_scripts);
   const f = await fixture({allowed: false, origins: []});
   assert.deepEqual(f.messages[0], {type: "hello", version: 3, profile: f.stored.profile});

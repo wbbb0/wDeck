@@ -13,8 +13,7 @@
     }
   },
   "incognito": "not_allowed",
-  "permissions": ["menus", "nativeMessaging", "storage", "activeTab"],
-  "optional_permissions": ["webRequest", "webRequestBlocking"],
+  "permissions": ["menus", "nativeMessaging", "storage", "activeTab", "webRequest", "webRequestBlocking"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "background": { "scripts": ["pause.js", "capture.js", "background.js"] },
   "action": { "default_title": "用 wDeck 下载", "default_popup": "panel.html" }

@@ -2,7 +2,6 @@
 
 // Only main-frame requests are observed. No bodies, cookies or request headers
 // are requested. The native side never receives the source page's path.
-const capturePermissions = ["webRequest", "webRequestBlocking"];
 const requests = new Map();
 const utf8 = new TextEncoder();
 const blockedText = /[\\\p{Cc}\p{Cf}\p{Cs}]/u;
@@ -213,7 +212,7 @@ function live(run) {
 async function allowed(run) {
   const [tab, granted] = await Promise.all([
     browser.tabs.get(run.tab),
-    browser.permissions.contains({permissions: capturePermissions, origins: [...run.hosts]}),
+    browser.permissions.contains({origins: [...run.hosts]}),
   ]);
   return granted && publicTab(tab) && address(tab.url)?.origin === run.origin &&
     Date.now() < run.until && live(run);
@@ -317,8 +316,9 @@ browser.tabs.onRemoved.addListener(id => {
 
 function listenCapture() {
   const api = browser.webRequest;
-  if (!api || typeof capturePauses === "undefined" ||
-      api.onBeforeRequest.hasListener(beforeRequest)) return;
+  // Firefox only primes event-page listeners registered synchronously at
+  // startup. Site access remains opt-in, including after a v2 upgrade.
+  if (!api || typeof capturePauses === "undefined") return;
   const filter = {urls: ["http://*/*", "https://*/*"], types: ["main_frame"]};
   api.onBeforeRequest.addListener(beforeRequest, filter);
   api.onBeforeRedirect.addListener(redirect, filter);

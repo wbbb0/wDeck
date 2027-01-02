@@ -1,13 +1,19 @@
 //! Update center. Rows carry view-scoped requests, never executable paths.
 use super::*;
 use crate::updater::frontend::{Action as FrontendAction, SourceKind};
-use crate::updater::{Destination, Progress, Proposal, Reboot, Request, Schedule, Screen};
+use crate::updater::{Destination, Progress, Proposal, Reboot, Schedule, Screen};
 use wdeck_device::armada::Action;
 use wdeck_launcher::steam_update::Phase;
 mod components;
 
 const UPDATE_BUSY: &str = "请退出游戏和 Steam，并等待其他任务完成";
 const REBOOT_UNVERIFIED: &str = "待重启的系统版本尚未核实";
+
+// The warning is the only external component destination. Ordinary visits
+// and refreshes retain the cursor managed by the client.
+pub(super) fn landing_cursor(screen: &Screen, movement: SettingsMove) -> Option<&'static str> {
+    (*screen == Screen::Components && movement == SettingsMove::Open).then_some("component.plasma")
+}
 
 fn channel(value: &str) -> &str {
     match value {
@@ -132,21 +138,6 @@ fn prompt(p: &Proposal) -> Page {
     }
 }
 impl Core {
-    pub(super) fn probe_update_screen(&mut self, screen: &Screen) {
-        if *screen == Screen::Components {
-            self.inspect_components();
-        }
-        if matches!(screen, Screen::Hub | Screen::Frontend) {
-            self.updater.frontend.request(Request::Local);
-        }
-        if matches!(screen, Screen::Hub | Screen::Armada) {
-            self.updater.os_probe(Request::Local);
-        }
-        if matches!(screen, Screen::Hub | Screen::Steam) {
-            self.updater.client_probe(&self.paths.home, Request::Local);
-        }
-    }
-
     /// Resolve the request only once the singleton owns its new focus epoch.
     /// A link may replace a previous link, never the user's ordinary path or
     /// a pending confirmation. No navigation action owns the underlying job.
@@ -166,6 +157,11 @@ impl Core {
                 self.management.decline_destination(UPDATES);
                 Destination::Resume
             }
+            Destination::Components if !self.shortcut_supported() => {
+                self.management.decline_destination(UPDATES);
+                self.inform("桌面入口已不可用");
+                Destination::Resume
+            }
             _ if !self.updater.current_target(target) => {
                 self.inform("该更新任务已结束");
                 self.management.decline_destination(UPDATES);
@@ -173,6 +169,9 @@ impl Core {
             }
             _ => target,
         };
+        if let (Some(View::Updates(screen)), Destination::Resume) = (&current, target) {
+            self.probe_updates(screen);
+        }
         if current.is_some() && target == Destination::Resume {
             return self.render_page(UPDATES);
         }
@@ -215,11 +214,12 @@ impl Core {
         {
             self.schedule_switch_link();
         }
-        if current == Some(View::Updates(screen.clone())) {
+        if target != Destination::Components && current == Some(View::Updates(screen.clone())) {
+            self.probe_updates(&screen);
             return self.render_page(UPDATES);
         }
         if screen != Screen::Hub && current.is_none() {
-            self.probe_update_screen(&Screen::Hub);
+            self.probe_updates(&Screen::Hub);
         }
         self.open_tool_step(UPDATES, View::Updates(screen.clone()))?;
         if let (
@@ -284,6 +284,9 @@ impl Core {
             Some(Phase::Failed) => return "客户端更新失败".into(),
             _ => {}
         }
+        if u.client.checking() {
+            return "检查中".into();
+        }
         if u.client.local.is_none() && !u.client.error.is_empty() {
             return "无法读取".into();
         }
@@ -302,33 +305,55 @@ impl Core {
     }
     fn hub(&self) -> Page {
         let u = &self.updater;
-        let checking = u.system.checking()
-            || u.client.checking()
-            || u.frontend.checking()
-            || u.banana.checking();
-        let mut page = Page::new("updates", "更新");
-        // Initial selection comes from row order. A background check that
-        // inserts the action must not issue a new cursor request.
-        let promote = self.frontend_offer();
-        if promote {
-            self.frontend_actions(&mut page, Screen::Hub);
-        }
-        let check = Field::new(
-            "online",
-            if checking {
-                "正在检查更新…"
+        let checking = self.update_checking();
+        let mut page = Page::new("updates", "更新中心");
+        page.push(
+            Field::new("online", "检查更新")
+                .action()
+                .primary()
+                .off(checking)
+                .value(if checking { "正在检查…" } else { "" }),
+        );
+        let f = &u.frontend;
+        let status = if f.checking() {
+            "检查中"
+        } else if f.busy() {
+            "处理中"
+        } else if self.frontend_pending().is_some() {
+            "待生效"
+        } else if f.status.as_ref().is_some_and(|s| s.prepared.is_some()) {
+            if f.offer(false).is_some() {
+                "可继续"
             } else {
-                "检查更新"
-            },
-        )
-        .action()
-        .off(checking);
-        page.push(if promote { check } else { check.primary() });
+                "待处理"
+            }
+        } else if f.offer(false).is_some() {
+            "有更新"
+        } else if f.running().is_none() {
+            "当前会话不可更新"
+        } else if f.message.is_empty() {
+            "未检查"
+        } else {
+            &f.message
+        };
+        let mut frontend = Field::new("version.wdeck", "wDeck")
+            .child()
+            .section("系统与应用")
+            .value(status);
+        if let Some(reason) = f
+            .status
+            .as_ref()
+            .filter(|s| s.needs_system() && !f.busy())
+            .and_then(|s| s.preparation_note())
+        {
+            frontend = frontend.note(reason);
+        }
+        page.push(frontend);
+        self.frontend_actions(&mut page, Screen::Hub);
         if u.armada_supported() {
             page.push(
                 Field::new("armada", "Armada 系统")
                     .child()
-                    .section("系统与应用")
                     .value(self.armada_summary())
                     .note(u.system.local.as_ref().map_or("", |l| l.current.as_str())),
             );
@@ -341,57 +366,50 @@ impl Core {
                 .value(self.steam_summary()),
         );
         self.steam_actions(&mut page, false);
-        let f = &u.frontend;
-        let frontend_status = if f.busy() {
-            "处理中"
-        } else if self.frontend_pending().is_some() {
-            "待生效"
-        } else if f.status.as_ref().is_some_and(|s| s.prepared.is_some()) {
-            "待处理"
-        } else if f.offer(false).is_some() {
-            "有更新"
-        } else if f.running().is_none() {
-            "当前会话不可更新"
-        } else if f.message.is_empty() {
-            "未检查"
-        } else {
-            &f.message
-        };
-        page.push(
-            Field::new("version.wdeck", "wDeck")
-                .child()
-                .value(frontend_status),
-        );
-        if !promote {
-            self.frontend_actions(&mut page, Screen::Hub);
-        }
         let b = &u.banana;
-        let banana_status = if b.busy() {
-            "处理中"
-        } else if b.damaged {
-            "需要重新安装"
-        } else if b.offer(false).is_some() {
-            if b.current().is_some() {
-                "有更新"
+        if b.supported() {
+            let status = if b.checking() {
+                "检查中"
+            } else if b.busy() {
+                "处理中"
+            } else if b.damaged {
+                "需要重新安装"
+            } else if b.offer(false).is_some() {
+                if b.current().is_some() {
+                    "有更新"
+                } else {
+                    "可安装"
+                }
+            } else if b.message.is_empty() {
+                "未检查"
             } else {
-                "可安装"
-            }
-        } else if !b.message.is_empty() {
-            &b.message
-        } else if b.supported() {
-            "未检查"
-        } else {
-            "此会话不支持"
-        };
-        page.push(
-            Field::new("updates.banana", "Banana Native")
+                &b.message
+            };
+            page.push(
+                Field::new("updates.banana", "Banana Native")
+                    .child()
+                    .section("运行器")
+                    .value(status)
+                    .note(b.current().map_or("", |v| v.tag.as_str())),
+            );
+            self.banana_actions(&mut page);
+        }
+        if u.armada_supported() {
+            let mut field = Field::new("updates.components", "组件详情")
                 .child()
-                .section("运行器")
-                .value(banana_status)
-                .note(b.current().map_or("", |v| v.tag.as_str())),
-        );
-        self.banana_actions(&mut page);
+                .section("管理");
+            if self.shortcut_supported()
+                && u.shortcut == crate::updater::shortcut::State::Incomplete
+            {
+                field = field.value("桌面入口不完整");
+            }
+            page.push(field);
+        }
         page.push(Field::new("advanced", "高级选项").child());
+        // Quick actions stay by their source. Only Check is primary on the hub.
+        for field in page.fields.iter_mut().skip(1) {
+            field.primary = false;
+        }
         page
     }
 
@@ -481,7 +499,8 @@ impl Core {
                 }
             }
             if !local.helper {
-                page.note = "系统更新助手未安装。安装或回退可使用 Armada 原厂工具。".into();
+                page.note =
+                    "未检测到 Armada 系统更新服务，可使用 Armada 原厂工具安装或回退。".into();
             }
         }
         page.push(row("checked", "上次成功检查", when(u.last(true))));
@@ -555,11 +574,6 @@ impl Core {
             .is_some_and(|s| s.relogin_required == Some(true))
     }
 
-    fn frontend_offer(&self) -> bool {
-        let f = &self.updater.frontend;
-        !f.busy() && f.offer(false).is_some()
-    }
-
     fn frontend_actions(&self, page: &mut Page, source: Screen) {
         let f = &self.updater.frontend;
         if f.busy() {
@@ -569,7 +583,9 @@ impl Core {
             }
             page.push(field);
         } else if self.frontend_pending().is_some() {
-            page.push(row("frontend.selected", "下次进入 wDeck 生效", ""));
+            if source != Screen::Hub {
+                page.push(row("frontend.selected", "下次进入 wDeck 生效", ""));
+            }
             if !self.frontend_relogin_required() {
                 page.push(
                     Field::new("frontend.switch", "现在切换")
@@ -602,14 +618,12 @@ impl Core {
                 _ => return,
             };
             page.push(action.action().primary());
-            if let Some(notes) = &status.notes {
-                let notes = Field::new("frontend.notes", "更新说明")
-                    .note(notes.lines().next().unwrap_or_default());
-                page.push(if source == Screen::Hub {
-                    notes.jump()
-                } else {
-                    notes.child()
-                });
+            if let Some(notes) = status.notes.as_ref().filter(|_| source != Screen::Hub) {
+                page.push(
+                    Field::new("frontend.notes", "更新说明")
+                        .note(notes.lines().next().unwrap_or_default())
+                        .child(),
+                );
             }
         }
     }
@@ -634,21 +648,30 @@ impl Core {
         } else {
             let status = f.status.as_ref();
             if self.frontend_pending().is_none() {
-                if !self.frontend_offer()
-                    || status.and_then(|s| s.preparation_note()) != Some(f.message.as_str())
-                {
-                    page.note = f.message.clone();
+                let note = status.and_then(|s| s.preparation_note());
+                if let Some(why) = note.filter(|_| f.offer(false).is_none()) {
+                    let field = if self.updater.armada_supported()
+                        && status.is_some_and(|s| s.needs_system())
+                    {
+                        Field::new("frontend.blocked", "查看系统组件").jump()
+                    } else {
+                        row("frontend.blocked", "已下载更新", "待处理")
+                    };
+                    page.push(field.note(why));
                 }
-                if page.note.is_empty() && status.is_some_and(|s| s.needs_system()) {
-                    page.note = "当前没有受信安装入口，可稍后继续更新。".into();
+                if note != Some(f.message.as_str()) {
+                    page.note = f.message.clone();
                 }
                 if status.is_none_or(|s| s.prepared.is_none()) {
                     page.push(check_button(false));
                 }
             }
-            page.push(Field::new("frontend.components", "组件详情").child());
-            page.push(Field::new("frontend.advanced", "版本与恢复").child());
         }
+        page.push(
+            Field::new("frontend.advanced", "版本与恢复")
+                .child()
+                .off(f.writing()),
+        );
         page
     }
 
@@ -778,8 +801,12 @@ impl Core {
             }
         } else {
             page.push(check_button(false));
-            page.push(Field::new("banana.advanced", "版本与恢复").child());
         }
+        page.push(
+            Field::new("banana.advanced", "版本与恢复")
+                .child()
+                .off(b.writing()),
+        );
         page
     }
 
@@ -843,7 +870,7 @@ impl Core {
 
     pub(super) fn update_page(&self, screen: &Screen) -> Page {
         let u = &self.updater;
-        match screen {
+        let mut page = match screen {
             Screen::Armada | Screen::ArmadaAdvanced | Screen::Confirm(_) if !u.armada_supported() => {
                 Page::new("updates.system", "系统更新").note("系统更新由当前发行版管理")
             }
@@ -935,7 +962,35 @@ impl Core {
                 .style(Style::Confirm)
                 .note("待生效的版本已变化或尚未核实。")
                 .fields([Field::new("cancel", "返回").cancel()]),
+        };
+        if self.can_refresh_updates(screen) {
+            let blocked = *screen == Screen::Frontend
+                && u.frontend.status.as_ref().is_some_and(|s| s.needs_system());
+            let field = Field::new(
+                "updates.refresh",
+                if blocked {
+                    "重新核验"
+                } else {
+                    "刷新状态"
+                },
+            );
+            let busy = match screen {
+                Screen::Frontend | Screen::FrontendAdvanced => u.frontend.busy(),
+                Screen::Banana(..) | Screen::BananaAdvanced => u.banana.busy(),
+                Screen::Armada | Screen::ArmadaAdvanced => u.active() || u.system.busy(),
+                Screen::Steam => u.client.busy(),
+                _ => false,
+            };
+            page.push(
+                if page.field("online").is_some_and(|f| f.footer.is_some()) {
+                    field.action()
+                } else {
+                    field.confirm(Emphasis::Normal)
+                }
+                .off(busy),
+            );
         }
+        page
     }
     fn submit_frontend(&mut self, proposal: &crate::updater::frontend::Proposal) -> bool {
         let recovery = matches!(
@@ -1001,7 +1056,7 @@ impl Core {
             {
                 return self.open_core_switch()
             }
-            (Screen::Hub | Screen::Frontend, "frontend.notes") => {
+            (Screen::Frontend, "frontend.notes") => {
                 return self.push(r, View::Updates(Screen::FrontendNotes));
             }
             (_, "cancel") => return self.pop_back(r),
@@ -1014,7 +1069,6 @@ impl Core {
             (Screen::BananaAdvanced, "banana.proxy") | (Screen::Preferences, "proxy") => {
                 return self.open_management(ManagementKind::Settings, None, Some(View::Proxy))
             }
-            (Screen::Banana(..), "online") => self.updater.banana.check(false),
             (Screen::Banana(..), "banana.cancel") => self.updater.banana.cancel(),
             (Screen::Hub | Screen::Banana(..), "banana.install")
             | (Screen::BananaAdvanced, "banana.rollback") => {
@@ -1058,8 +1112,22 @@ impl Core {
                 return self.pop(r);
             }
             (Screen::Hub, "version.wdeck") => return self.push(r, View::Updates(Screen::Frontend)),
-            (Screen::Frontend, "frontend.components") => {
+            (Screen::Hub, "updates.components") if self.updater.armada_supported() => {
                 return self.push(r, View::Updates(Screen::Components))
+            }
+            (Screen::Frontend, "frontend.blocked")
+                if self.updater.armada_supported()
+                    && self
+                        .updater
+                        .frontend
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| s.needs_system()) =>
+            {
+                return self.push(r, View::Updates(Screen::Components))
+            }
+            (_, "updates.refresh") if self.can_refresh_updates(screen) => {
+                self.refresh_update_screen(screen)
             }
             (Screen::Components, _) => return self.component_field(key),
             (Screen::Shortcut(expected), "yes") => {
@@ -1107,23 +1175,7 @@ impl Core {
             (Screen::Advanced, "updates.diagnostics") => return self.push(r, View::Diagnostics),
             (Screen::Advanced, "updates.check") => self.scan_runtimes(),
             (Screen::Preferences, _) => self.updater.option(&self.db, key, value)?,
-            (Screen::Frontend, "online") => self.updater.frontend.request(Request::Check),
-            (Screen::Hub | Screen::Armada | Screen::Steam, "online") => {
-                if screen == &Screen::Hub {
-                    self.updater.frontend.request(Request::Check);
-                    self.updater.banana.check(false);
-                }
-                if self.updater.armada_supported()
-                    && !self.updater.active()
-                    && screen != &Screen::Steam
-                {
-                    self.updater.job_error.clear();
-                    self.updater.os_probe(Request::Check);
-                }
-                if screen != &Screen::Armada {
-                    self.updater.client_probe(&self.paths.home, Request::Check);
-                }
-            }
+            (_, "online") => self.check_updates(screen),
             (Screen::Hub | Screen::Armada, "armada.reboot") => {
                 if let Some(reboot) = self.reboot_offer(key) {
                     return self.push(r, View::Updates(Screen::Reboot(reboot)));

@@ -100,13 +100,14 @@ fn armada_update_center_local_and_online_requests_share_only_their_own_workers()
     assert!(core.updater.system.begin(Request::Check));
     let system_id = core.updater.system.generation;
     core.updater.job_error = "old confirmation".into();
-    core.updater.expected = Some("active".into());
+    core.updater.expected = Some(pending("active", "install"));
     core.check_updates(&Screen::Armada);
     assert_eq!(core.updater.job_error, "old confirmation");
     core.updater.expected = None;
     core.check_updates(&Screen::Armada);
     assert!(core.updater.job_error.is_empty());
-    core.updater.observe_job(0, Err("old poll".into()), false);
+    core.updater
+        .observe_job(0, Err("old poll".into()), jobs::Activity::Busy);
     assert_eq!(core.updater.job_error, "old poll");
     assert!(core.can_refresh_updates(&Screen::Components));
     assert!(!core.shortcut_supported());
@@ -137,6 +138,7 @@ fn armada_update_center_local_and_online_requests_share_only_their_own_workers()
     let failure = |id| {
         Reply::System(
             id,
+            os::Service::default(),
             Box::new(Report {
                 local: None,
                 key: String::new(),
@@ -496,11 +498,12 @@ fn status_poll_and_sleep_guards_follow_the_task_not_the_visible_page() {
     let mut c = Center::for_platform(&db, false, true);
     assert!(!c.writable);
     assert!(!c.active());
-    c.expected = Some("ticket".into());
+    c.expected = Some(pending("ticket", "install"));
     assert!(c.active() && c.prevent_sleep());
     c.expected = None;
     c.job = Some(os::Job {
         id: "ticket".into(),
+        target: "target".into(),
         action: "install".into(),
         progress: Some(71),
         state: "running".into(),
@@ -508,7 +511,7 @@ fn status_poll_and_sleep_guards_follow_the_task_not_the_visible_page() {
     });
     assert!(c.system_status().unwrap().contains("71%"));
     assert_eq!(c.system_progress().unwrap().units, Some((71, 100)));
-    assert_eq!(c.system_progress().unwrap().label, "正在下载并安装");
+    assert_eq!(c.system_progress().unwrap().label, "外部系统更新");
     c.job.as_mut().unwrap().state = "done".into();
     assert!(!c.prevent_sleep());
     c.phase = Some(Phase::Installing);
@@ -529,12 +532,23 @@ fn system_fixture() -> os::Local {
         rollback: false,
         channels: vec!["stable".into(), "preview".into()],
         repository: "fixture".into(),
-        helper: true,
+        helper: os::Service {
+            registration: os::Registration::Enabled,
+            health: os::Health::Ready,
+        },
+        checksum: "source".into(),
+        boot_id: Some("boot".into()),
+        pending_checksum: None,
     }
 }
 
 fn install_fixture() -> (Center, Proposal) {
     let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute(
+        "CREATE TABLE preferences(name TEXT PRIMARY KEY,value TEXT NOT NULL)",
+        [],
+    )
+    .unwrap();
     let mut c = Center::for_platform(&db, true, true);
     c.writable = true;
     let local = system_fixture();
@@ -618,14 +632,17 @@ fn stale_route_key_cannot_rebind_another_local_snapshot() {
 fn a_failed_install_is_not_a_missed_boot() {
     for running in [false, true] {
         let (mut c, _) = install_fixture();
-        c.prefs.deployment = Some("target".into());
-        c.expected = Some("ours".into());
+        c.expected = Some(pending("ours", "install"));
         if running {
-            c.observe_job(c.work_epoch, job("ours", "running", "install"), false);
+            c.observe_job(
+                c.work_epoch,
+                job("ours", "running", "install"),
+                jobs::Activity::Busy,
+            );
         }
         let mut failed = job("ours", "failed", "install").unwrap().unwrap();
         failed.error = Some("disk full".into());
-        c.observe_job(c.work_epoch, Ok(Some(failed)), false);
+        c.observe_job(c.work_epoch, Ok(Some(failed)), jobs::Activity::Busy);
         assert!(!c.active());
         assert!(!c.review_deployment(&mut None));
         assert_eq!(c.job_error, "disk full");
@@ -633,8 +650,16 @@ fn a_failed_install_is_not_a_missed_boot() {
     }
     let (mut c, _) = install_fixture();
     c.prefs.deployment = Some("prior".into());
-    c.observe_job(c.work_epoch, job("external", "running", "install"), false);
-    c.observe_job(c.work_epoch, job("external", "failed", "install"), false);
+    c.observe_job(
+        c.work_epoch,
+        job("external", "running", "install"),
+        jobs::Activity::Busy,
+    );
+    c.observe_job(
+        c.work_epoch,
+        job("external", "failed", "install"),
+        jobs::Activity::Busy,
+    );
     assert_eq!(c.prefs.deployment.as_deref(), Some("prior"));
 }
 
@@ -662,7 +687,7 @@ fn stale_confirmation_requires_the_current_install_offer() {
     assert!(c.proposal_current(&proposal));
     c.prefs.system.as_mut().unwrap().result.digest = "C".into();
     assert!(!c.proposal_current(&proposal));
-    c.submit(proposal);
+    c.submit(&rusqlite::Connection::open_in_memory().unwrap(), proposal);
     assert!(!c.submitting && !c.job_error.is_empty());
     assert!(c.rx.try_recv().is_err());
     let (mut c, proposal) = install_fixture();
@@ -685,21 +710,28 @@ fn stale_job_poll_cannot_finish_a_later_submission() {
     c.polling = true;
     let old = c.work_epoch;
     c.work_epoch += 1;
-    c.expected = Some("new".into());
+    c.expected = Some(pending("new", "install"));
     let due = Some(Instant::now());
     c.next_job = due;
     let card = c.work_card().unwrap().id;
     assert_eq!(
-        c.observe_job(old, job("old", "running", "install"), true),
+        c.observe_job(old, job("old", "running", "install"), jobs::Activity::Idle),
         jobs::Change::None
     );
     assert!(!c.polling);
     assert_eq!(c.next_job, due);
-    assert_eq!(c.expected.as_deref(), Some("new"));
+    assert_eq!(
+        c.expected.as_ref().map(|p| p.operation.id.as_str()),
+        Some("new")
+    );
     assert_eq!(c.work_card().unwrap().id, card);
     assert!(c.prevent_sleep() && c.job_error.is_empty());
     assert_eq!(
-        c.observe_job(c.work_epoch, job("new", "running", "install"), false),
+        c.observe_job(
+            c.work_epoch,
+            job("new", "running", "install"),
+            jobs::Activity::Busy
+        ),
         jobs::Change::Progress
     );
     assert_eq!(c.job.as_ref().unwrap().id, "new");
@@ -719,11 +751,14 @@ fn ally_never_probes_armada_while_managed_steam_checks_and_guards_continue() {
     center.system.local = Some(local.clone());
     center.system.key = "fixture".into();
     center.os_probe(Request::Check);
-    center.submit(Proposal {
-        local,
-        action: os::Action::Rollback,
-        key: "fixture".into(),
-    });
+    center.submit(
+        &db,
+        Proposal {
+            local,
+            action: os::Action::Rollback,
+            key: "fixture".into(),
+        },
+    );
     assert!(center.system.pending.is_none());
     assert!(!center.submitting);
     assert!(center.job_error.is_empty());
@@ -745,10 +780,22 @@ fn ally_never_probes_armada_while_managed_steam_checks_and_guards_continue() {
     assert!(center.prevent_sleep());
 }
 
+fn pending(id: &str, action: &str) -> jobs::Pending {
+    serde_json::from_value(serde_json::json!({
+        "operation":{"id":id,"action":action,"target":if action=="channel" {"preview"} else {"target"}},
+        "boot":"boot", "checksum":"source", "digest":"current", "repository":"fixture", "channel":"stable"
+    })).unwrap()
+}
 fn job(id: &str, state: &str, action: &str) -> Result<Option<os::Job>, String> {
     Ok(Some(os::Job {
         id: id.into(),
         action: action.into(),
+        target: if action == "channel" {
+            "preview"
+        } else {
+            "target"
+        }
+        .into(),
         state: state.into(),
         progress: None,
         error: None,
@@ -759,27 +806,43 @@ fn only_the_accepted_receipt_can_complete_or_refresh_the_channel() {
     use jobs::Change;
     let db = rusqlite::Connection::open_in_memory().unwrap();
     let mut c = Center::for_platform(&db, false, true);
-    c.expected = Some("new".into());
+    c.expected = Some(pending("new", "channel"));
     assert_eq!(
-        c.observe_job(c.work_epoch, job("old", "done", "channel"), false),
+        c.observe_job(
+            c.work_epoch,
+            job("old", "done", "channel"),
+            jobs::Activity::Busy
+        ),
         Change::Progress
     );
     assert!(c.active());
     assert_eq!(
-        c.observe_job(c.work_epoch, job("new", "running", "channel"), false),
+        c.observe_job(
+            c.work_epoch,
+            job("new", "running", "channel"),
+            jobs::Activity::Busy
+        ),
         Change::Progress
     );
     assert!(c.active());
     assert!(matches!(
-        c.observe_job(c.work_epoch, job("new", "done", "channel"), false),
+        c.observe_job(
+            c.work_epoch,
+            job("new", "done", "channel"),
+            jobs::Activity::Busy
+        ),
         Change::Finished {
-            refresh: Request::Check,
+            refresh: Request::Local,
             ..
         }
     ));
     assert!(!c.active() && c.next_job.is_none());
     assert_eq!(
-        c.observe_job(c.work_epoch, job("new", "done", "channel"), false),
+        c.observe_job(
+            c.work_epoch,
+            job("new", "done", "channel"),
+            jobs::Activity::Busy
+        ),
         Change::None
     );
 }
@@ -787,16 +850,28 @@ fn only_the_accepted_receipt_can_complete_or_refresh_the_channel() {
 fn armada_card_follows_one_run_and_never_reopens_a_later_job() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     let mut c = Center::for_platform(&db, false, true);
-    c.observe_job(c.work_epoch, job("first", "running", "install"), false);
+    c.observe_job(
+        c.work_epoch,
+        job("first", "running", "install"),
+        jobs::Activity::Busy,
+    );
     let id = c.work_card().unwrap().id;
     let entry = c.work_target(&id).unwrap();
     c.job.as_mut().unwrap().progress = Some(82);
     assert_eq!(c.work_card().unwrap().id, id);
     assert_eq!(c.work_target(&id), Some(entry));
-    c.observe_job(c.work_epoch, job("first", "done", "install"), false);
+    c.observe_job(
+        c.work_epoch,
+        job("first", "done", "install"),
+        jobs::Activity::Busy,
+    );
     assert!(c.work_card().is_none());
     assert!(c.work_target(&id).is_none());
-    c.observe_job(c.work_epoch, job("second", "running", "install"), false);
+    c.observe_job(
+        c.work_epoch,
+        job("second", "running", "install"),
+        jobs::Activity::Busy,
+    );
     assert_ne!(c.work_card().unwrap().id, id);
     assert!(c.work_target(&id).is_none());
     assert!(!c.current_target(entry));
@@ -807,18 +882,202 @@ fn recovering_a_running_task_waits_for_independent_service_verification() {
     use jobs::Change;
     let db = rusqlite::Connection::open_in_memory().unwrap();
     let mut c = Center::for_platform(&db, false, true);
-    c.observe_job(c.work_epoch, job("session-a", "running", "install"), false);
+    c.observe_job(
+        c.work_epoch,
+        job("session-a", "running", "install"),
+        jobs::Activity::Busy,
+    );
     assert!(c.active());
-    c.observe_job(c.work_epoch, Ok(None), false);
+    c.observe_job(c.work_epoch, Ok(None), jobs::Activity::Busy);
     assert!(c.prevent_sleep());
     assert!(matches!(
-        c.observe_job(c.work_epoch, job("session-a", "running", "install"), true),
+        c.observe_job(
+            c.work_epoch,
+            job("session-a", "running", "install"),
+            jobs::Activity::Idle
+        ),
         Change::Finished {
             refresh: Request::Local,
             ..
         }
     ));
     assert!(!c.active() && !c.job_error.is_empty());
-    c.observe_job(c.work_epoch, job("session-a", "running", "install"), true);
+    c.observe_job(
+        c.work_epoch,
+        job("session-a", "running", "install"),
+        jobs::Activity::Idle,
+    );
     assert!(!c.active() && c.next_job.is_none());
+}
+
+fn transaction_proposal(action: &str) -> Proposal {
+    let mut local = system_fixture();
+    local.repository = "ghcr.io/armada-os/armada".into();
+    local.digest = format!("sha256:{}", "c".repeat(64));
+    local.checksum = "a".repeat(64);
+    local.previous_checksum = Some("b".repeat(64));
+    local.boot_id = Some("1".repeat(32));
+    let action = match action {
+        "install" => os::Action::Install(os::Candidate {
+            version: "V".into(),
+            digest: format!("sha256:{}", "d".repeat(64)),
+            channel: local.channel.clone(),
+            repository: local.repository.clone(),
+            booted: local.digest.clone(),
+            download_bytes: None,
+            free_bytes: None,
+            enough_space: None,
+            available: true,
+        }),
+        "rollback" => os::Action::Rollback,
+        _ => os::Action::Channel("preview".into()),
+    };
+    Proposal {
+        local,
+        action,
+        key: String::new(),
+    }
+}
+
+fn journal() -> rusqlite::Connection {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute(
+        "CREATE TABLE preferences(name TEXT PRIMARY KEY,value TEXT NOT NULL)",
+        [],
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn durable_identity_and_first_terminal_require_both_receipt_and_real_deployment() {
+    for action in ["install", "rollback", "channel"] {
+        let db = journal();
+        let proposal = transaction_proposal(action);
+        let intent = jobs::Pending::new(&proposal).unwrap();
+        let expected = intent.operation.clone();
+        assert!(expected.valid());
+        let mut before = Center::for_platform(&db, true, true);
+        assert!(before.record(&db, Some(intent)));
+        drop(before);
+        let mut c = Center::for_platform(&db, true, true);
+        assert!(c.active());
+        assert_eq!(c.expected.as_ref().unwrap().operation, expected);
+        let mut local = proposal.local;
+        match action {
+            "channel" => local.channel = expected.target.clone(),
+            "rollback" => {
+                local.rollback = true;
+                local.pending = local.previous.clone();
+                local.pending_digest = Some(format!("sha256:{}", "e".repeat(64)));
+                local.pending_checksum = local.previous_checksum.clone();
+            }
+            _ => {
+                local.pending = Some("V".into());
+                local.pending_digest = Some(expected.target.clone());
+                local.pending_checksum = Some("e".repeat(64));
+            }
+        }
+        c.system.local = Some(local.clone());
+        let terminal = os::Job {
+            id: expected.id.clone(),
+            action: action.into(),
+            target: expected.target.clone(),
+            state: "done".into(),
+            error: None,
+            progress: Some(100),
+        };
+        for key in ["id", "action", "target"] {
+            let mut foreign = terminal.clone();
+            match key {
+                "id" => foreign.id = "0".repeat(32),
+                "action" => foreign.action = "other".into(),
+                _ => foreign.target = "other".into(),
+            }
+            c.observe_job(0, Ok(Some(foreign)), jobs::Activity::Idle);
+            assert!(c.armada_locked() && !c.active());
+            assert!(!c.review_deployment(&mut None));
+            assert!(!c.proposal_current(&transaction_proposal("rollback")));
+            assert!(c.prefs.deployment.is_none());
+        }
+        let change = c.observe_job(0, Ok(Some(terminal)), jobs::Activity::Idle);
+        assert!(matches!(change,jobs::Change::Finished{message,..} if message.is_empty()));
+        assert!(c.armada_locked());
+        let mut notice = None;
+        let mut mismatch = local.clone();
+        mismatch.checksum = "f".repeat(64);
+        c.system.local = Some(mismatch);
+        assert!(!c.review_deployment(&mut notice));
+        assert!(notice.is_none() && c.armada_locked());
+        let mut mismatch = local.clone();
+        match action {
+            "channel" => mismatch.channel = "stable".into(),
+            "rollback" => mismatch.pending_checksum = Some("f".repeat(64)),
+            _ => mismatch.pending_digest = Some("wrong".into()),
+        }
+        c.system.local = Some(mismatch);
+        assert!(!c.review_deployment(&mut notice));
+        assert!(notice.is_none() && c.armada_locked());
+        c.system.local = Some(local);
+        assert!(c.review_deployment(&mut notice));
+        assert!(notice.is_some() && !c.armada_locked());
+        assert_eq!(
+            c.prefs.deployment,
+            (action != "channel").then_some(expected.target)
+        );
+        assert!(c.record(&db, None));
+        let restored = Center::for_platform(&db, true, true);
+        assert!(!restored.armada_locked());
+        assert_eq!(restored.prefs.deployment, c.prefs.deployment);
+    }
+}
+
+#[test]
+fn failed_journal_does_not_spawn_and_a_lost_reply_never_authorizes_retry() {
+    let db = journal();
+    let proposal = transaction_proposal("rollback");
+    let mut c = Center::for_platform(&db, true, true);
+    c.system.local = Some(proposal.local.clone());
+    db.execute_batch("CREATE TRIGGER ignore_armada BEFORE INSERT ON preferences WHEN NEW.name='armada_operation' BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    assert!(c.proposal_current(&proposal));
+    c.submit(&db, proposal.clone());
+    assert!(c.rx.is_empty() && !c.submitting && c.expected.is_none());
+    db.execute_batch("DROP TRIGGER ignore_armada").unwrap();
+    assert!(c.record(&db, Some(jobs::Pending::new(&proposal).unwrap())));
+    let mut c = Center::for_platform(&db, true, true);
+    c.observe_job(0, Ok(None), jobs::Activity::Idle);
+    assert!(c.armada_locked() && !c.active() && !c.prevent_sleep());
+    c.system.local = Some(proposal.local.clone());
+    assert!(!c.review_deployment(&mut None));
+    c.submit(&db, proposal.clone());
+    assert!(c.rx.is_empty() && !c.submitting && c.expected.is_some());
+    let mut local = proposal.local;
+    local.boot_id = Some("2".repeat(32));
+    local.checksum = local.previous_checksum.take().unwrap();
+    c.system.local = Some(local);
+    let mut notice = None;
+    assert!(c.review_deployment(&mut notice));
+    assert!(notice.unwrap().1.contains("无法确认"));
+    assert!(!c.armada_locked());
+}
+
+#[test]
+fn external_vendor_work_has_no_local_receipt_and_ends_with_a_read_only_probe() {
+    let db = journal();
+    let mut c = Center::for_platform(&db, true, true);
+    assert_eq!(
+        c.observe_job(0, Ok(None), jobs::Activity::Vendor),
+        jobs::Change::Progress
+    );
+    assert!(c.active() && c.expected.is_none());
+    assert!(c.system_status().unwrap().contains("外部"));
+    assert!(matches!(
+        c.observe_job(c.work_epoch, Ok(None), jobs::Activity::Idle),
+        jobs::Change::Finished {
+            refresh: Request::Local,
+            ..
+        }
+    ));
+    assert!(!c.active() && c.next_job.is_none());
+    assert!(c.prefs.deployment.is_none());
 }

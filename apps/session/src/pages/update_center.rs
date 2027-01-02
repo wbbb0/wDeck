@@ -410,7 +410,10 @@ impl Core {
                         .value(&candidate.version),
                     candidate.download_bytes,
                 )
-                .unavailable_if(!u.writable || !l.helper, "请使用 Armada 原厂工具安装")
+                .unavailable_if(
+                    !u.writable || !l.helper.ready() || u.armada_locked(),
+                    "当前无法核实系统更新服务",
+                )
                 .unavailable_if(u.system_busy() || u.system.key.is_empty(), "系统操作进行中")
                 .unavailable_if(!u.system.error.is_empty(), "请重新检查有效的更新")
                 .unavailable_if(candidate.enough_space == Some(false), "存储空间不足"),
@@ -445,7 +448,11 @@ impl Core {
         let mut page = Page::new("updates.armada.advanced", "Armada 通道与恢复");
         if let Some(local) = &u.system.local {
             let pending = local.pending.is_some() || local.rollback;
-            let locked = !u.writable || !local.helper || u.system_busy() || pending;
+            let locked = !u.writable
+                || !local.helper.ready()
+                || u.armada_locked()
+                || u.system_busy()
+                || pending;
             let selected = local.channels.iter().position(|v| v == &local.channel);
             page.push(if let Some(index) = selected.filter(|_| !locked) {
                 Field::new("channel", "更新通道")
@@ -464,9 +471,8 @@ impl Core {
                     );
                 }
             }
-            if !local.helper {
-                page.note =
-                    "未检测到 Armada 系统更新服务，可使用 Armada 原厂工具安装或回退。".into();
+            if !local.helper.ready() {
+                page.note = "系统更新服务暂不可用。".into();
             }
         }
         page.push(row("checked", "上次成功检查", when(u.last(true))));
@@ -876,9 +882,11 @@ impl Core {
             Screen::RestartSteam(_) => Page::new("updates.confirm", "客户端状态已变化")
                 .style(Style::Confirm)
                 .fields([Field::new("cancel", "返回").cancel()]),
-            Screen::Reboot(reboot) if self.reboot_current(reboot) => {
+            Screen::Reboot(reboot) if self.reboot_current(reboot) && self.armada_reviewed() => {
                 self.confirm_page("restart")
             }
+            Screen::Reboot(reboot) if self.reboot_current(reboot) && self.updater.reboot_check.reading() => Page::new("confirm.restart","正在核实待重启版本")
+                .style(Style::Confirm).fields([Field::new("cancel","取消").cancel()]),
             Screen::Reboot(_) => Page::new("confirm.restart", "重启设备")
                 .style(Style::Confirm)
                 .note("待生效的版本已变化或尚未核实。")
@@ -1102,12 +1110,12 @@ impl Core {
             (_, "online") => self.check_updates(screen),
             (Screen::Hub | Screen::Armada, "armada.reboot") => {
                 if let Some(reboot) = self.reboot_offer(key) {
-                    return self.push(r, View::Updates(Screen::Reboot(reboot)));
+                    return self.open_armada_reboot(reboot);
                 }
             }
             (Screen::Reboot(reboot), "yes") => {
                 if self.reboot_current(reboot) {
-                    return self.execute(r, "restart");
+                    return self.confirm_armada_reboot();
                 }
             }
             (Screen::Hub | Screen::Armada, "install")
@@ -1152,7 +1160,7 @@ impl Core {
                     self.inform(UPDATE_BUSY);
                     return Ok(());
                 }
-                self.updater.submit((**c).clone());
+                self.updater.submit(&self.db, (**c).clone());
                 self.cards();
                 if !matches!(c.action, Action::Install(_)) {
                     self.pop(r)?;

@@ -7,6 +7,9 @@ use crate::{
     workers::SystemAction,
 };
 
+mod armada;
+pub(crate) use armada::RebootCheck;
+
 const CHANGED: &str = "应用、会话或更新状态已变化，请重新确认";
 const WAIT: &str = "请等待启动、存档、更新或其他后台任务完成";
 
@@ -445,6 +448,7 @@ impl Core {
         if self.control.leaving.is_some() {
             return Ok(());
         }
+        self.poll_armada_reboot()?;
         if self.control.power_exit.is_none() {
             // A write may have finished while the first confirmation was
             // visible. Refresh just the affected grant when availability flips.
@@ -505,6 +509,9 @@ impl Core {
         }
         if ready && !self.managed {
             self.done = true;
+            return Ok(());
+        }
+        if ready && role == UPDATES && !self.armada_commit_ready()? {
             return Ok(());
         }
         if ready

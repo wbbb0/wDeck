@@ -5,8 +5,13 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, time::Duration};
 use wdeck_proxy::Route;
 
+mod service;
+pub use service::{Health, Registration, Service};
 mod jobs;
-pub use jobs::{job, submit, worker_active, Action, Job};
+pub use jobs::{
+    handoff_pending, job, reconcile, submit, terminal, worker_active, Action, Job, Operation,
+    Receipt,
+};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(8);
 const OFFICIAL: [&str; 2] = ["ghcr.io/armada-os/armada", "ghcr.io/virtudude/armada"];
@@ -17,6 +22,9 @@ const INVALID_IMAGE: &str = "无法确认 Armada 更新镜像";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Local {
     pub current: String,
+    pub checksum: String,
+    pub boot_id: Option<String>,
+    pub pending_checksum: Option<String>,
     pub digest: String,
     pub channel: String,
     pub previous: Option<String>,
@@ -27,7 +35,7 @@ pub struct Local {
     pub rollback: bool,
     pub channels: Vec<String>,
     pub repository: String,
-    pub helper: bool,
+    pub helper: Service,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -142,7 +150,7 @@ impl RpmStatus {
     }
 }
 
-fn parse_local(os: &[u8], rpm: &[u8], helper: bool) -> Result<Local, String> {
+fn parse_local(os: &[u8], rpm: &[u8], helper: Service) -> Result<Local, String> {
     let os: Snapshot = serde_json::from_slice(os).map_err(|_| INVALID)?;
     let rpm: RpmStatus = serde_json::from_slice(rpm).map_err(|_| INVALID)?;
     let mut active = rpm.deployments.iter().filter(|d| d.booted);
@@ -150,6 +158,7 @@ fn parse_local(os: &[u8], rpm: &[u8], helper: bool) -> Result<Local, String> {
     if active.next().is_some()
         || !os.booted.checksum.as_deref().is_some_and(|s| hex(s, 64))
         || current.checksum != os.booted.checksum
+        || (os.rollback_queued && os.staged.is_some())
         || os.reboot_ready != (os.staged.is_some() || os.rollback_queued)
     {
         return Err(INVALID.into());
@@ -168,7 +177,11 @@ fn parse_local(os: &[u8], rpm: &[u8], helper: bool) -> Result<Local, String> {
     } else {
         os.staged.as_ref()
     };
-    let pending_digest = pending.and_then(|next| rpm.other(next)?.digest());
+    let verified = pending.and_then(|next| {
+        let entry = rpm.other(next)?;
+        entry.signed_repository(next)?;
+        Some((next.checksum.clone()?, entry.digest()?.to_owned()))
+    });
     let label = |item: &Deployment| {
         version(
             &item.version,
@@ -177,6 +190,8 @@ fn parse_local(os: &[u8], rpm: &[u8], helper: bool) -> Result<Local, String> {
     };
     Ok(Local {
         current: version(&os.booted.version, digest),
+        checksum: os.booted.checksum.ok_or(INVALID)?,
+        boot_id: None,
         digest: digest.into(),
         previous: previous.map(label),
         previous_checksum: previous.and_then(|d| {
@@ -186,7 +201,8 @@ fn parse_local(os: &[u8], rpm: &[u8], helper: bool) -> Result<Local, String> {
             d.checksum.clone()
         }),
         pending: pending.map(label),
-        pending_digest: pending_digest.map(String::from),
+        pending_checksum: verified.as_ref().map(|p| p.0.clone()),
+        pending_digest: verified.map(|p| p.1),
         rollback: os.rollback_queued,
         channel: os.channel,
         channels: os
@@ -199,9 +215,26 @@ fn parse_local(os: &[u8], rpm: &[u8], helper: bool) -> Result<Local, String> {
     })
 }
 
+impl Local {
+    pub fn reboot_target(&self) -> Option<&str> {
+        self.pending.as_ref()?;
+        let checksum = self.pending_checksum.as_deref()?;
+        let digest = self.pending_digest.as_deref()?;
+        if self.rollback {
+            (self.previous_checksum.as_deref() == Some(checksum)).then_some(checksum)
+        } else {
+            Some(digest)
+        }
+    }
+}
+
+pub fn service() -> Service {
+    service::inspect()
+}
+
 /// Read the vendor's bootc view and match its checksum to rpm-ostree's image digest.
 /// This neither contacts a registry nor requires the wDeck update helper.
-pub fn local() -> Result<Local, String> {
+pub fn deployment() -> Result<Local, String> {
     if !std::path::Path::new("/usr/libexec/armada/armada-tools-priv").is_file() {
         return Err("此系统未提供 Armada Tools".into());
     }
@@ -220,7 +253,22 @@ pub fn local() -> Result<Local, String> {
     })?;
     let rpm = command::run("rpm-ostree", &["status", "--json"], LOCAL_TIMEOUT)
         .map_err(|_| "无法读取 rpm-ostree 部署信息")?;
-    parse_local(&os, &rpm, jobs::installed())
+    let mut local = parse_local(&os, &rpm, Service::default())?;
+    local.boot_id = boot_id();
+    Ok(local)
+}
+
+fn boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|v| v.trim().replace('-', ""))
+        .filter(|id| hex(id, 32))
+}
+
+pub fn local() -> Result<Local, String> {
+    let mut local = deployment()?;
+    local.helper = service();
+    Ok(local)
 }
 
 #[derive(Deserialize)]

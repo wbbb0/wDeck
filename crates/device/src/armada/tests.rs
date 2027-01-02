@@ -89,14 +89,18 @@ fn rollback_needs_one_verified_matching_official_image_but_still_displays_old_ve
 }
 
 fn parse(os: &Value, rpm: &Value) -> Result<Local, String> {
-    parse_local(os.to_string().as_bytes(), rpm.to_string().as_bytes(), false)
+    parse_local(
+        os.to_string().as_bytes(),
+        rpm.to_string().as_bytes(),
+        Service::default(),
+    )
 }
 
 #[test]
 fn selected_channel_can_differ_from_booted_without_claiming_an_update() {
     let (mut os, mut rpm) = views();
     let local = parse(&os, &rpm).unwrap();
-    assert!(!local.helper);
+    assert!(!local.helper.ready());
     assert_eq!(local.current, "A");
     assert_eq!(local.channel, "preview");
     assert_eq!(local.previous.as_deref(), Some("B"));

@@ -431,10 +431,10 @@ struct Keys {
 enum Reply {
     Shortcut(shortcut::State),
     Keys(Keys),
-    System(u64, Box<Report<os::Local, os::Candidate>>),
+    System(u64, os::Service, Box<Report<os::Local, os::Candidate>>),
     Steam(u64, Box<client::Inspection>),
-    Accepted(Result<String, String>, Option<String>),
-    Job(u64, Result<Option<os::Job>, String>, bool),
+    Accepted(u64, Result<os::Receipt, String>),
+    Job(u64, Result<Option<os::Job>, String>, jobs::Activity),
     Log(u64, Option<(Phase, Box<steam::Watch>)>),
 }
 pub(super) struct Center {
@@ -457,7 +457,12 @@ pub(super) struct Center {
     polling: bool,
     submitting: bool,
     work_epoch: u64,
-    expected: Option<String>,
+    expected: Option<jobs::Pending>,
+    handoff: jobs::Handoff,
+    unresolved: bool,
+    external: bool,
+    pub reboot_check: pages::power::RebootCheck,
+    pub armada_service: os::Service,
     pub job: Option<os::Job>,
     pub job_error: String,
     missed_boot: Option<String>,
@@ -479,6 +484,13 @@ impl Center {
             .ok()
             .flatten()
             .unwrap_or_default();
+        let recovery = db::preference::<Option<jobs::Pending>>(db, jobs::JOURNAL);
+        let invalid = armada && writable && recovery.is_err();
+        let expected = recovery
+            .ok()
+            .flatten()
+            .flatten()
+            .filter(|_| armada && writable);
         let system = Source {
             last_attempt: prefs.system.as_ref().map_or(0, |c| c.at),
             ..Source::default()
@@ -506,15 +518,27 @@ impl Center {
             polling: false,
             submitting: false,
             work_epoch: 0,
-            expected: None,
+            expected,
+            handoff: Default::default(),
+            unresolved: invalid,
+            external: false,
+            reboot_check: Default::default(),
+            armada_service: os::Service::default(),
             job: None,
-            job_error: String::new(),
+            job_error: if invalid {
+                jobs::UNKNOWN.into()
+            } else {
+                String::new()
+            },
             missed_boot: None,
             observation: Default::default(),
             steam_status: Default::default(),
             phase: None,
             restart: None,
         }
+    }
+    pub fn armada_locked(&self) -> bool {
+        self.unresolved || self.expected.is_some()
     }
     pub fn armada_supported(&self) -> bool {
         self.armada
@@ -568,16 +592,27 @@ impl Center {
         self.prefs.schedule
     }
     pub fn unverified_deployment(&self) -> bool {
-        self.armada
-            && self.prefs.deployment.as_ref().is_some_and(|target| {
-                self.system.local.as_ref().is_none_or(|local| {
-                    if local.pending.is_some() || local.rollback {
-                        local.pending_digest.as_ref() != Some(target)
-                    } else {
-                        &local.digest != target
-                    }
-                })
-            })
+        if !self.armada {
+            return false;
+        }
+        if self.armada_locked() {
+            return true;
+        }
+        let Some(local) = self.system.local.as_ref() else {
+            return self.prefs.deployment.is_some();
+        };
+        if local.pending.is_some() || local.rollback {
+            return local.reboot_target().is_none_or(|target| {
+                self.prefs
+                    .deployment
+                    .as_deref()
+                    .is_some_and(|t| t != target)
+            });
+        }
+        self.prefs
+            .deployment
+            .as_ref()
+            .is_some_and(|target| local.digest != *target && local.checksum != *target)
     }
     pub fn notify(&self) -> bool {
         self.prefs.notify
@@ -614,8 +649,9 @@ impl Center {
     }
     pub fn active(&self) -> bool {
         self.armada
-            && (self.submitting
-                || self.expected.is_some()
+            && (self.external
+                || self.submitting
+                || (self.expected.is_some() && !self.unresolved)
                 || self.job.as_ref().is_some_and(|j| j.state == "running"))
     }
     pub fn prevent_sleep(&self) -> bool {
@@ -669,12 +705,21 @@ impl Center {
         if !self.armada {
             return None;
         }
+        if self.external {
+            return Some("外部系统更新进行中".into());
+        }
         if self.submitting {
             return Some("正在提交".into());
         }
         if self.active() {
             if !self.job_error.is_empty() {
                 return Some("正在核实更新状态".into());
+            }
+            if self.expected.is_none() {
+                return Some(self.job.as_ref().and_then(|j| j.progress).map_or_else(
+                    || "外部系统更新进行中".into(),
+                    |p| format!("外部系统更新 · {p}%"),
+                ));
             }
             return Some(match self.job.as_ref() {
                 Some(j) if j.state == "running" => match j.action.as_str() {
@@ -698,8 +743,24 @@ impl Center {
                 .filter(|j| j.state == "running" && j.action == "install")
             {
                 return Some(job.progress.map_or_else(
-                    || "正在准备系统更新".into(),
-                    |n| Progress::measured("正在下载并安装", u64::from(n), 100),
+                    || {
+                        if self.expected.is_some() {
+                            "正在准备系统更新".into()
+                        } else {
+                            "外部系统更新进行中".into()
+                        }
+                    },
+                    |n| {
+                        Progress::measured(
+                            if self.expected.is_some() {
+                                "正在下载并安装"
+                            } else {
+                                "外部系统更新"
+                            },
+                            u64::from(n),
+                            100,
+                        )
+                    },
                 ));
             }
         }
@@ -731,10 +792,17 @@ impl Center {
         self.next_job = Some(Instant::now());
         let generation = self.system.generation;
         if !self.spawn(move || {
+            let service = os::service();
             Reply::System(
                 generation,
+                service,
                 Box::new(probe(
-                    os::local,
+                    || {
+                        os::deployment().map(|mut l| {
+                            l.helper = service;
+                            l
+                        })
+                    },
                     || route(Scope::Armada),
                     system_key,
                     req,
@@ -834,7 +902,8 @@ impl Center {
         if !self.writable
             || self.system_busy()
             || self.system.local.as_ref() != Some(&proposal.local)
-            || !proposal.local.helper
+            || self.armada_locked()
+            || !proposal.local.helper.ready()
             || proposal.local.pending.is_some()
             || proposal.local.rollback
         {
@@ -853,7 +922,7 @@ impl Center {
         }
     }
 
-    pub fn submit(&mut self, proposal: Proposal) {
+    pub fn submit(&mut self, db: &rusqlite::Connection, proposal: Proposal) {
         if !self.armada {
             return;
         }
@@ -862,14 +931,22 @@ impl Center {
             return;
         }
         self.job_error.clear();
-        let target = match &proposal.action {
-            os::Action::Install(c) => Some(c.digest.clone()),
-            _ => None,
+        let Ok(pending) = jobs::Pending::new(&proposal) else {
+            self.job_error = "无法核实当前部署，请重新检查".into();
+            return;
         };
+        if !self.record(db, Some(pending.clone())) {
+            return;
+        }
+        let operation = pending.operation;
+        self.job = None;
+        self.work_epoch = self.work_epoch.wrapping_add(1);
+        let work_epoch = self.work_epoch;
         let epoch = self.system.epoch.clone();
         let started = epoch.load(Ordering::Acquire);
         self.submitting = self.spawn(move || {
             Reply::Accepted(
+                work_epoch,
                 (|| {
                     update_guard::check().map_err(|e| run::reason(e).to_owned())?;
                     let online = matches!(proposal.action, os::Action::Install(_));
@@ -887,14 +964,12 @@ impl Center {
                     if online && epoch.load(Ordering::Acquire) != started {
                         return Err("网络已变化，请重新检查更新".into());
                     }
-                    os::submit(&local, &proposal.action, &r)
+                    os::submit(&local, &proposal.action, &r, &operation)
                 })(),
-                target,
             )
         });
-        if self.submitting {
-            self.work_epoch += 1;
-        } else {
+        if !self.submitting {
+            self.record(db, None);
             self.job_error = "无法提交系统更新".into()
         }
     }
@@ -951,20 +1026,19 @@ impl Center {
             && !self.polling
             && self.next_job.is_some_and(|t| now >= t)
         {
-            let resuming = !self.active();
+            let resuming = !self.active() || self.job.is_none();
             let verify = !resuming && self.last_receipt.elapsed() > Duration::from_secs(15);
             if verify {
                 self.last_receipt = now;
             }
             self.next_job = Some(now + Duration::from_secs(3));
             let work_epoch = self.work_epoch;
+            let expected = self.expected.clone();
+            let reconcile = self.handoff.due(now);
             self.polling = self.spawn(move || {
-                let result = os::job();
-                let orphan = resuming && matches!(&result,Ok(Some(job)) if job.state=="running");
-                let stopped = (verify || orphan)
-                    && matches!(os::worker_active(), Ok(false))
-                    && update_guard::vendor_idle().is_ok();
-                Reply::Job(work_epoch, result, stopped)
+                let (job, activity) =
+                    jobs::observe(expected.as_ref(), verify || resuming, reconcile);
+                Reply::Job(work_epoch, job, activity)
             });
         }
         if self.restart.as_ref().is_some_and(|(t, _)| *t <= now) {
@@ -1115,7 +1189,7 @@ impl Core {
                     }
                 }
                 Reply::Keys(keys) => u.restore_keys(keys),
-                Reply::System(generation, r) => {
+                Reply::System(generation, service, r) => {
                     let old = u.candidate().map(|c| c.digest.clone());
                     let local = u.system.pending == Some(Request::Local);
                     match u.system.accept(generation, &mut u.prefs.system, *r) {
@@ -1127,10 +1201,18 @@ impl Core {
                         }
                         ProbeResult::Applied { save: checked, .. } => save = checked,
                     }
+                    u.armada_service = service;
                     if local {
                         u.refresh_cached_routes();
                     }
+                    let checking = u.expected.is_some();
                     save |= u.review_deployment(&mut notice);
+                    if checking && u.expected.is_none() {
+                        if !u.record(&self.db, None) {
+                            notice = Some((true, u.job_error.clone()));
+                        }
+                        save = false;
+                    }
                     if save
                         && u.notify()
                         && u.system.local.as_ref().is_some_and(|l| l.pending.is_none())
@@ -1201,34 +1283,46 @@ impl Core {
                         }
                     }
                 }
-                Reply::Accepted(result, target) => {
+                Reply::Accepted(epoch, result) => {
+                    if epoch != u.work_epoch || !u.submitting {
+                        continue;
+                    }
                     u.submitting = false;
+                    u.last_receipt = Instant::now();
                     u.next_job = Some(Instant::now());
                     match result {
-                        Ok(id) => {
-                            u.last_receipt = Instant::now();
-                            u.expected = Some(id);
-                            u.job = None;
+                        Ok(receipt) => {
                             u.prefs.system = None;
                             u.missed_boot = None;
-                            u.prefs.deployment = target;
                             save = true;
+                            if receipt == os::Receipt::Unconfirmed {
+                                u.job_error = jobs::UNKNOWN.into();
+                                notice = Some((true, u.job_error.clone()));
+                            }
                         }
-                        Err(e) => {
-                            notice = Some((true, e.clone()));
-                            u.job_error = e;
+                        Err(error) => {
+                            u.job_error = error;
+                            u.record(&self.db, None);
+                            notice = Some((true, u.job_error.clone()));
                             u.os_probe(Request::Local)
                         }
                     }
                     self.cards();
                 }
-                Reply::Job(epoch, result, stopped) => {
-                    match u.observe_job(epoch, result, stopped) {
+                Reply::Job(epoch, result, activity) => {
+                    let owned = u.expected.is_some();
+                    match u.observe_job(epoch, result, activity) {
                         jobs::Change::None => continue,
                         jobs::Change::Progress => {}
                         jobs::Change::Finished { message, refresh } => {
                             save = true;
-                            notice = Some((true, message));
+                            if owned && u.expected.is_none() {
+                                u.record(&self.db, None);
+                                save = false;
+                            }
+                            if !message.is_empty() {
+                                notice = Some((true, message));
+                            }
                             u.os_probe(refresh);
                         }
                     }

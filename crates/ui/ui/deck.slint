@@ -35,8 +35,8 @@ export {MapData, MapKey, MapFace, MapBinding}
 export {LaunchVisual}
 import {TaskGrid,TaskLayout,TaskFrame} from "task-grid.slint";
 export {TaskFrame}
-import {HudPanel, HudOverlay, HudData, HudReading, HudArea, HudRect, DirectionData, DirectionLine} from "hud.slint";
-export {HudData, HudReading, HudArea, HudRect, DirectionData, DirectionLine}
+import {HudPanel, HudOverlay, HudData, HudReading, HudArea, HudRect, HudPlacement, DirectionData, DirectionLine} from "hud.slint";
+export {HudData, HudReading, HudArea, HudRect, HudPlacement, DirectionData, DirectionLine}
 export {Palette, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect}
 
 export component Deck inherits Window {
@@ -378,10 +378,20 @@ export component Deck inherits Window {
     out property <float> notice-view-height:(self.height - 2*Palette.notice-margin - 2px)/Palette.u - 53;
     in property <HudData> hud;
     in property <HudData> hud-preview;
-    pure callback hud-position(HudArea) -> HudRect;
+    pure callback hud-position(HudArea) -> HudPlacement;
+    in property <bool> badge-enabled;
+    in property <int> badge-state;
+    in property <bool> badge-right;
+    in property <bool> badge-bottom;
+    in property <bool> badge-editor;
+    in property <bool> badge-editor-top;
+    in-out property <bool> badge-placed;
+    callback badge-changed();
+    out property <bool> badge-visible:badge-enabled && badge-placed && !wide-editor && (scene-visible || active);
+    changed badge-visible => { root.badge-changed(); }
     in property <DirectionData> directions;
     in property <bool> direction-mistake;
-    pure callback direction-position(HudArea, HudRect, float, float) -> HudRect;
+    pure callback direction-position(HudArea, HudPlacement, float, float) -> HudRect;
     private property <bool> toast-visible: root.toast.id!="" && ((root.role=="shell" && !root.active)
         || (root.role=="switcher" && root.active && !root.nested-sidebar));
     in property <bool> volume-visible;
@@ -615,9 +625,12 @@ export component Deck inherits Window {
     private property <bool> sidebar-shown: sidebar-view && active && !wide-editor && !floating-reader;
     // Passive, between the task grid and the keyboard on either host.
     private property <bool> direction-visible: role=="shell" && !active && directions.shown;
-    if direction-visible || (hud.rows.length > 0 && (role=="shell" || role=="switcher")) : HudOverlay {
+    if direction-visible || ((hud.rows.length > 0 || badge-enabled) && (role=="shell" || role=="switcher")) : HudOverlay {
         width:root.width; height:root.height; data:root.hud;
         position(area)=>{return root.hud-position(area);}
+        badge-enabled:root.badge-enabled; badge-state:root.badge-state; badge-right:root.badge-right; badge-bottom:root.badge-bottom;
+        badge-editor:root.badge-editor; badge-editor-top:root.badge-editor-top;
+        badge-placement(placed)=>{root.badge-placed = placed;}
         directions:root.directions; show-directions:root.direction-visible; mistake:root.direction-mistake;
         direction-position(area,panel,w,h)=>{return root.direction-position(area,panel,w,h);}
         side:root.sidebar-shown ? root.sidebar-progress : 0;

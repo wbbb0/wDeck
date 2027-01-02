@@ -201,7 +201,8 @@ pub struct Status {
     pub capture_guard: bool,
     /// Report the editor's occupied edge even when input routing is disabled.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub hud_enabled: bool,
+    #[serde(rename = "hud_enabled")]
+    pub observe_overlay_bounds: bool,
     pub clock: String,
     /// Local day of week, Sunday = 0.
     pub weekday: Option<u8>,

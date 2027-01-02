@@ -105,6 +105,87 @@ def directions(link, blank, output=None):
     send(link, {"Theme": {}})
 
 
+def remote_indicator(binary, tmp, role):
+    generation = 2 if role == "shell" else 1
+
+    def badge(state="waiting", dock="top_right", keyboard=None, ticket=1):
+        send(link, {"RemoteBadge": dict(ticket=ticket, keyboard=keyboard,
+              badge=dict(service=97, dock=dock, state=state))})
+
+    def proof(ticket, visible=True):
+        expect(link, {"BadgePresented": dict(service=97, ticket=ticket, visible=visible)}, generation)
+
+    def capture(serial, name=None):
+        image = shot(link, serial, generation)
+        if name and os.environ.get("WD_HUD_OUT"):
+            image.save(Path(os.environ["WD_HUD_OUT"]) / f"{role}-{name}.png")
+        return image
+
+    with client(binary, role, tmp) as (link, window):
+        if role == "shell":
+            send(link, {"Activation": dict(generation=2, active=False, visible=True, task="home")})
+        else:
+            send(link, {"Tasks": [card(i) for i in range(9)]})
+        send(link, {"Theme": dict(light=False, quiet=True, reduced=True)})
+        blank = capture(601)
+        unit = min(blank.width / 960, blank.height / 536)
+        badge()
+        proof(1)
+        waiting = capture(602, "waiting")
+        box = difference(blank, waiting)
+        assert box and abs((box[2] - box[0])/unit - 112) < 2, box
+        badge("connected")
+        connected = capture(603)
+        badge("paused")
+        paused = capture(604, "paused")
+        assert difference(blank, connected) == difference(blank, paused) == box
+        assert difference(connected, paused) and difference(waiting, connected)
+        badge("active")
+        time.sleep(.12)
+        assert difference(ImageGrab.grab().convert("RGB"), connected)
+        time.sleep(.5)
+        assert not difference(connected, capture(605))
+        # No presentation fence for state or dock changes on the same ticket.
+        badge("connected", keyboard="top")
+        lower = difference(blank, capture(606))
+        assert lower and lower[1] > blank.height/2, lower
+        badge("connected", keyboard="bottom")
+        assert not difference(connected, capture(607))
+        badge("connected")
+        panel = hud(dock="top_right")
+        panel["Hud"]["transparency"] = 100
+        send(link, panel)
+        stacked = capture(608, "stacked")
+        send(link, {"RemoteBadge": None})
+        solo = capture(609)
+        delta = difference(stacked, solo)
+        assert delta and delta[1] >= box[1] + 36*unit, delta
+        badge("connected", ticket=2)
+        proof(2)
+        assert not difference(stacked, capture(610))
+        send(link, {"Hud": None})
+        assert not difference(connected, capture(611))
+        send(link, {"Theme": dict(light=True, quiet=True, reduced=True)})
+        badge("paused", "bottom_left", ticket=2)
+        capture(612, "light")
+        if role == "shell":
+            # Losing visibility revokes and restores the same service ticket.
+            for shown in [False, True]:
+                send(link, {"Activation": dict(generation=generation, active=False, visible=shown, task="home")})
+                proof(2, shown)
+        else:
+            assert int(xd("getwindowfocus")) == window
+            send(link, {"Navigate": "right"})
+            send(link, {"Navigate": "a"})
+            expect(link, {"Switch": dict(id=card(1)["id"])}, generation)
+            badge("connected", ticket=2)
+            capture(613)
+            # The badge covers the upper-right task's body, below its close button.
+            xd("mousemove", (box[0]+box[2])//2, (box[1]+box[3])//2, "click", 1)
+            expect(link, {"Switch": dict(id=card(2)["id"])}, generation)
+        send(link, {"RemoteBadge": None})
+
+
 def shell(binary, tmp):
     display = runpy.run_path(str(TOOLS / "fixtures/x11_window.py"))["Display"]()
     try:
@@ -544,6 +625,8 @@ if __name__ == "__main__":
         raise SystemExit("Use a private Xvfb display.")
     binaries = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="wdeck-hud-") as root:
+        for role in ("shell", "switcher"):
+            remote_indicator(binaries / f"wdeck-{role}", Path(root), role)
         shell(binaries / "wdeck-shell", Path(root))
         close_to_hud(binaries / "wdeck-shell", Path(root))
         switcher(binaries / "wdeck-switcher", Path(root))

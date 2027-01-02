@@ -54,6 +54,10 @@ def build(assets, public, tag, signing_key, output, legacy):
     for name, path in ADMIN["SHARED"].items():
         if API["digest"](files[name]) != hashes[path]:
             raise SystemExit("Checkout differs from release: " + name)
+    helper = runpy.run_path(str(TOOLS / "install-update-helper.py"))
+    for name, value in (("service", helper["SERVICE"]), ("policy.rules", helper["POLICY"])):
+        if API["digest"](value) != hashes["system/armada-update/" + name]:
+            raise SystemExit("Installer differs from release: " + name)
     files["action"] = (ARMADA / "system/org.wdeck.system.policy.in").read_bytes()
     files["admin_install.py"] = (ARMADA / "admin/admin_install.py").read_bytes()
     files["release.json"] = API["read_regular"](assets / "release.json", API["MAX_MANIFEST"])

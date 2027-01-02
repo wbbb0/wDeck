@@ -50,6 +50,7 @@ pub(crate) struct LinuxBackend {
     devices: devices::Devices,
     seat: Option<seat::Seat>,
     observe_activity: bool,
+    observe_remote: bool,
     output: output::Output,
     output_seat: Option<u64>,
     output_fault: Option<OutputLoss>,
@@ -78,6 +79,7 @@ impl LinuxBackend {
             devices: devices::Devices::new(options.devices),
             seat: seat::Seat::managed()?,
             observe_activity: false,
+            observe_remote: false,
             output: output::Output::new(options.display),
             output_seat: None,
             output_fault: None,
@@ -105,6 +107,9 @@ impl Backend for LinuxBackend {
             self.poll_fds.extend(seat.fds().map(readable));
         }
         self.poll_fds.extend(self.devices.fds().map(readable));
+        if let Some(d) = self.activity.as_ref().and_then(|m| m.direct.as_ref()) {
+            d.extend(&mut self.poll_fds);
+        }
         self.poll_fds.extend(self.output.focus_fd().map(readable));
         let timeout = if self.authorized() {
             interval.min(self.devices.scan_wait(Instant::now()))
@@ -300,11 +305,51 @@ impl Backend for LinuxBackend {
     }
     fn idle_tracking(&mut self, enabled: bool) {
         self.observe_activity = enabled;
-        let enabled = enabled && self.authorized();
+        let enabled = (enabled || self.observe_remote) && self.authorized();
         if self.activity.is_some() == enabled {
             return;
         }
-        self.activity = enabled.then(|| activity::Monitor::start(self.wake.clone()));
+        self.activity =
+            enabled.then(|| activity::Monitor::start(self.wake.clone(), self.observe_remote));
+    }
+    fn remote_tracking(&mut self, enabled: bool) {
+        self.observe_remote = enabled;
+        self.activity = None;
+        self.idle_tracking(self.observe_activity);
+    }
+    fn remote_observation(&self) -> remote::Observation {
+        self.activity
+            .as_ref()
+            .and_then(|m| m.direct.as_ref())
+            .map_or_else(Default::default, |d| d.observation)
+    }
+    fn remote_drained(&mut self) -> bool {
+        if !self.devices.remote_boundary() {
+            return false;
+        }
+        self.poll_fds.clear();
+        self.poll_fds.extend(self.devices.fds().map(readable));
+        if let Some(d) = self.activity.as_ref().and_then(|m| m.direct.as_ref()) {
+            d.extend(&mut self.poll_fds);
+        }
+        wait(&mut self.poll_fds, Some(Duration::ZERO)).is_ok()
+            && self.poll_fds.iter().all(|fd| fd.revents == 0)
+    }
+    fn remote_plan(&mut self, text: &str) -> Result<Option<Vec<remote::Step>>, OutputLoss> {
+        self.output.remote_plan(text)
+    }
+    fn remote_write(
+        &mut self,
+        step: remote::Step,
+        valid: &dyn Fn() -> bool,
+    ) -> Result<bool, OutputLoss> {
+        let expected = self.output_seat;
+        self.output.remote_write(step, || {
+            valid()
+                && self.seat.as_mut().is_none_or(|s| s.can_inject(expected))
+                && wait(&mut self.poll_fds, Some(Duration::ZERO)).is_ok()
+                && self.poll_fds.iter().all(|fd| fd.revents == 0)
+        })
     }
     fn poll(&mut self, now: Instant, modifier: Option<Button>, batch: &mut Batch) {
         if !self.authorized() {
@@ -312,8 +357,12 @@ impl Backend for LinuxBackend {
         }
         let preceding_fault = self.output_fault.take();
         self.devices.poll(now, modifier, batch);
-        if let Some(activity) = &self.activity {
-            batch.extend(activity.events.try_iter().map(Ok));
+        if let Some(activity) = &mut self.activity {
+            if let Some(d) = &mut activity.direct {
+                d.poll(&self.devices, now, self.observe_activity, batch);
+            } else {
+                batch.extend(activity.events.try_iter().map(Ok));
+            }
         }
         if let Some(route) = &mut self.private {
             let resynced = batch.iter().any(|event| {

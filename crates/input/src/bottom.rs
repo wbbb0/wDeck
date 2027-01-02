@@ -35,6 +35,9 @@ impl Default for BottomGate {
 }
 
 impl BottomGate {
+    pub(crate) fn touching(&self) -> bool {
+        self.contacts != 0
+    }
     pub fn invalidate(&mut self) {
         self.accepted = None;
         self.drain |= self.contacts != 0;

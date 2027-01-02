@@ -889,6 +889,25 @@ impl Devices {
         self.recovered_axes
     }
 
+    pub(super) fn observing(&self, path: &Path) -> bool {
+        self.opened.contains_key(path)
+    }
+    pub(super) fn remote_boundary(&self) -> bool {
+        self.order.pending.is_empty() && self.opened.values().all(|device| device.frame.is_empty())
+    }
+    pub(super) fn remote_trusted(&self, proxy: bool) -> bool {
+        self.failed.is_empty()
+            && self.pair_ready()
+            && (self.issued.is_none() || proxy)
+            && (!proxy
+                || ["inputplumber:xb360", "inputplumber:keyboard"]
+                    .iter()
+                    .all(|name| {
+                        self.opened
+                            .values()
+                            .any(|d| d.info.path == *name && d.raw.is_grabbed())
+                    }))
+    }
     pub fn native_queue_drained(&self, source: &NativeSource) -> Result<bool, OutputLoss> {
         let mut fds = [&source.target, &source.reserved].map(|target| {
             crate::wake::readable(

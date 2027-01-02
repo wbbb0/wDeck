@@ -182,6 +182,24 @@ pub(crate) trait Backend: Send + 'static {
     }
     fn retire_reports(&mut self) {}
     fn idle_tracking(&mut self, _enabled: bool) {}
+    fn remote_tracking(&mut self, _enabled: bool) {}
+    fn remote_observation(&self) -> remote::Observation {
+        remote::Observation::default()
+    }
+    fn remote_drained(&mut self) -> bool {
+        true
+    }
+    fn remote_plan(&mut self, _text: &str) -> Result<Option<Vec<remote::Step>>, OutputLoss> {
+        Ok(None)
+    }
+    fn remote_write(
+        &mut self,
+        _step: remote::Step,
+        _valid: &dyn Fn() -> bool,
+    ) -> Result<bool, OutputLoss> {
+        Ok(false)
+    }
+
     /// Append to an empty worker-owned batch. Partial reports stay in the backend.
     fn poll(&mut self, now: Instant, modifier: Option<Button>, batch: &mut Batch);
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss>;
@@ -234,6 +252,59 @@ struct FakeBackend {
 }
 
 impl Backend for FakeBackend {
+    fn remote_observation(&self) -> remote::Observation {
+        remote::Observation {
+            trusted: true,
+            ..Default::default()
+        }
+    }
+    fn remote_plan(&mut self, text: &str) -> Result<Option<Vec<remote::Step>>, OutputLoss> {
+        Ok(text
+            .bytes()
+            .map(|symbol| {
+                symbol
+                    .is_ascii_alphabetic()
+                    .then_some(remote::Step::Character {
+                        code: symbol.to_ascii_lowercase(),
+                        shift: symbol.is_ascii_uppercase().then_some(1),
+                        symbol,
+                    })
+            })
+            .collect())
+    }
+    fn remote_write(
+        &mut self,
+        step: remote::Step,
+        valid: &dyn Fn() -> bool,
+    ) -> Result<bool, OutputLoss> {
+        use remote::Step::*;
+        if !valid() {
+            return Ok(false);
+        }
+        match step {
+            Move(x, y) => self.output(OutputEvent::Move(x, y))?,
+            Scroll(x, y) => self.output(OutputEvent::Scroll(x, y))?,
+            Mouse(b, down) => self.output(OutputEvent::Button(OutputButton::Mouse(b), down))?,
+            Click(b) => {
+                for down in [true, false] {
+                    self.output(OutputEvent::Button(OutputButton::Mouse(b), down))?;
+                }
+            }
+            Character { code, shift, .. } => {
+                let k = Key::ALL[Key::A as usize + usize::from(code - b'a')];
+                if shift.is_some() {
+                    self.keyboard_output(Key::Shift, true)?;
+                }
+                self.keyboard_output(k, true)?;
+                self.keyboard_output(k, false)?;
+                if shift.is_some() {
+                    self.keyboard_output(Key::Shift, false)?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn poll(&mut self, _: Instant, _: Option<Button>, batch: &mut Batch) {
         batch.extend(self.physical.try_iter().take(512).map(Ok));
     }
@@ -269,6 +340,7 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
         #[cfg(target_os = "linux")]
         wake: wake.clone(),
     };
+    let remote = commands.remote();
     let (event_tx, events) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("wdeck-input".into())
@@ -285,6 +357,7 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                 let now = Instant::now();
                 backend.begin_output_batch();
                 refresh_seat(&mut engine, &mut backend, &event_tx, now);
+                engine.remote_toggle(&remote, &mut backend, now);
                 let mut command_count = 0;
                 for _ in 0..128 {
                     if stopping.load(Ordering::Acquire) {
@@ -301,6 +374,7 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                         Ok(command) => command,
                     };
                     refresh_seat(&mut engine, &mut backend, &event_tx, now);
+                    engine.remote_command(&remote, &command, now);
                     handle(&mut engine, &mut backend, &event_tx, command, now);
                     command_count += 1;
                 }
@@ -319,6 +393,15 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                     mapped_frame.clear();
                     continue;
                 }
+                if engine.remote_active() {
+                    engine.remote_physical(&remote, &batch, backend.remote_observation(), now);
+                    if !engine.effects.is_empty() {
+                        if let Err(reason) = drain(&mut engine, &mut backend, &event_tx) {
+                            fault(&mut engine, &mut backend, &event_tx, reason);
+                        }
+                    }
+                }
+                let full_read = batch.len() >= RETAINED_EVENTS;
                 let mut output_fault = backend.take_output_fault();
                 if output_fault.is_some() {
                     engine.close_gate();
@@ -504,6 +587,38 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                 if command_count == 128 || next_command.is_some() {
                     continue;
                 }
+                if engine.remote_active() {
+                    if full_read {
+                        continue;
+                    }
+                    match command_rx.try_recv() {
+                        Ok(command) => {
+                            next_command = Some(command);
+                            continue;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => break,
+                        Err(mpsc::TryRecvError::Empty) => (),
+                    }
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    backend.begin_output_batch();
+                    let result = engine.remote_dispatch(&remote, &mut backend, Instant::now());
+                    let result = result.and_then(|more| {
+                        if !engine.effects.is_empty() {
+                            drain(&mut engine, &mut backend, &event_tx)?;
+                        }
+                        Ok(more)
+                    });
+                    match result {
+                        Ok(true) => continue,
+                        Ok(false) => (),
+                        Err(e) => {
+                            fault(&mut engine, &mut backend, &event_tx, e);
+                            continue;
+                        }
+                    }
+                }
                 let interval = backend
                     .poll_interval()
                     .min(engine.next_tick(Instant::now()));
@@ -517,6 +632,8 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
+            remote.configure(false, 0, None);
+            engine.remote_toggle(&remote, &mut backend, Instant::now());
             backend.begin_output_batch();
             if let Err(reason) = retire_output(&mut engine, &mut backend, &event_tx) {
                 // The session may already have stopped consuming events.

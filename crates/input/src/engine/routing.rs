@@ -354,7 +354,7 @@ impl Engine {
                         .is_none_or(|d| old.owner(d, source) != next.owner(d, source))
                 }
                 Source::Bottom(_) => bottom_changed,
-                Source::Keyboard => false,
+                Source::Keyboard | Source::Remote => false,
             },
             true,
         );

@@ -90,10 +90,21 @@ fn frontend_actor_bridge_projections() -> Result<()> {
     fixture["notes"] = "改善离线更新和版本恢复。".into();
     core.updater.frontend.status = Some(serde_json::from_value(fixture)?);
     let hub = core.update_page(&Screen::Hub);
-    assert_eq!(hub.fields[0].key, "frontend.install");
+    assert_eq!(hub.fields[0].key, "online");
+    assert_eq!(hub.fields[1].key, "version.wdeck");
+    assert_eq!(
+        hub.field("updates.components").unwrap().control,
+        Control::Link
+    );
+    assert_eq!(
+        hub.field("updates.refresh").unwrap().control,
+        Control::Action
+    );
+    assert_eq!(hub.fields.iter().filter(|row| row.primary).count(), 1);
     assert!(!serde_json::to_string(&hub)?.contains(target));
     let install = core.update_page(&Screen::Frontend);
-    assert_eq!(hub.field("frontend.notes").unwrap().control, Control::Jump);
+    assert!(hub.field("frontend.notes").is_none());
+    assert!(install.field("frontend.components").is_none());
     assert_eq!(
         install.field("frontend.notes").unwrap().control,
         Control::Link
@@ -135,6 +146,37 @@ fn frontend_actor_bridge_projections() -> Result<()> {
     core.updater.frontend.status = Some(serde_json::from_value(waiting.clone())?);
     let blocked = core.update_page(&Screen::Frontend);
     assert!(blocked.field("frontend.continue").is_none());
+    assert_eq!(
+        blocked.field("frontend.blocked").unwrap().control,
+        Control::Jump
+    );
+    assert!(blocked
+        .field("frontend.blocked")
+        .unwrap()
+        .detail
+        .contains("系统组件"));
+    assert_eq!(blocked.field("updates.refresh").unwrap().label, "重新核验");
+    assert!(blocked.note.is_empty() && blocked.field("online").is_none());
+    for (reason, state) in [
+        ("system-incompatible", "blocked"),
+        ("system-recovery", "blocked"),
+        ("system-unavailable", "unknown"),
+    ] {
+        let mut cause = waiting.clone();
+        cause["reason"] = reason.into();
+        cause["system_state"] = state.into();
+        core.updater.frontend.status = Some(serde_json::from_value(cause)?);
+        for screen in [Screen::Hub, Screen::Frontend] {
+            let page = core.update_page(&screen);
+            assert!(page.field("frontend.continue").is_none());
+            assert!(page.note.is_empty());
+            assert!(page.field("updates.refresh").is_some());
+        }
+        assert!(core
+            .update_page(&Screen::FrontendAdvanced)
+            .field("frontend.discard")
+            .is_some());
+    }
     let mut ready = waiting.clone();
     ready["update_phase"] = "prepared".into();
     ready["system_state"] = "verified".into();
@@ -176,10 +218,27 @@ fn frontend_actor_bridge_projections() -> Result<()> {
     core.updater.shortcut = State::Incomplete;
     core.refresh_shortcut_warning()?;
     let components = core.update_page(&Screen::Components);
-    assert!(components.note.contains("稍后"));
-    for key in ["component.proxy", "component.steam"] {
-        assert_eq!(components.field(key).unwrap().control, Control::Jump);
+    assert!(components.note.is_empty());
+    for key in [
+        "component.proxy",
+        "component.steam",
+        "component.firefox",
+        "component.dark",
+    ] {
+        assert!(components.field(key).is_none());
     }
+    assert_eq!(
+        components.field("component.armada").unwrap().label,
+        "Armada 系统更新服务"
+    );
+    assert_eq!(
+        components.field("component.startup").unwrap().control,
+        Control::Jump
+    );
+    assert_eq!(
+        components.field("component.plasma").unwrap().section,
+        "应用集成"
+    );
     assert_eq!(
         components.field("component.plasma").unwrap().control,
         Control::Action
@@ -222,12 +281,20 @@ fn frontend_actor_bridge_projections() -> Result<()> {
     for screen in [Screen::Hub, Screen::Frontend] {
         let p = core.update_page(&screen);
         assert!(p.field("frontend.switch").is_none());
-        assert_eq!(
-            p.field("frontend.selected").unwrap().label,
-            "下次进入 wDeck 生效"
-        );
+        if screen == Screen::Hub {
+            assert_eq!(p.field("version.wdeck").unwrap().value, "待生效");
+            assert!(p.field("frontend.selected").is_none());
+        } else {
+            assert_eq!(
+                p.field("frontend.selected").unwrap().label,
+                "下次进入 wDeck 生效"
+            );
+        }
     }
-    let fixtures = serde_json::json!({"hub":hub,"install":install,"resume":resume,
+    let mut warning = components.clone();
+    warning.cursor = "component.plasma".into();
+    warning.cursor_request = 1;
+    let fixtures = serde_json::json!({"hub":hub,"install":install,"blocked":blocked,"resume":resume,"warning":warning,
         "recovery":recovery,"discard":discard,"components":components,"repair":repair});
     if let Some(path) = std::env::var_os("WD_CENTER_FIXTURE") {
         fs::write(path, serde_json::to_vec(&fixtures)?)?;
@@ -410,6 +477,8 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
     assert!(core.openable_task(updater::CLIENT));
     let hub = page(&core);
     assert!(hub.field("armada").is_none());
+    assert!(hub.field("updates.components").is_none());
+    assert!(hub.field("updates.banana").is_none());
     assert!(hub.field("client").is_some());
     assert!(hub.field("version.wdeck").is_some());
     assert_eq!(hub.fields.first().unwrap().key, "online");
@@ -522,11 +591,26 @@ fn frame_actor_direct_component_returns_after_children_and_can_be_cancelled() ->
     let settings = present_actor(&mut core, SETTINGS)?;
     let network = View::System(SettingsCategory::Network);
     let source = core.pages.permits[&SETTINGS].wire.revision;
+    let mut paths = fixture_paths(home.path())?;
+    paths.bin = paths.home.join(".local/share/wdeck/releases/fixture-a/bin");
+    core.updater.frontend.attach(&paths, true, 0);
+    core.updater.frontend.status = Some(serde_json::from_value(serde_json::json!({
+        "selected":"fixture-a","active":"fixture-a","channel":"stable"
+    }))?);
+    core.managed = true;
+    core.updater.shortcut = updater::shortcut::State::Incomplete;
+    core.refresh_shortcut_warning()?;
     core.open_updates(updater::Destination::Components)?;
     let task = present_updates(&mut core)?;
     let component = core.pages.tool_entry(UPDATES).unwrap();
     assert!(core.at_management_landing(UPDATES));
-    press(&mut core, "component.steam")?;
+    assert_eq!(page(&core).cursor, "component.plasma");
+    let first_cursor = page(&core).cursor_request;
+    assert_ne!(first_cursor, 0);
+    core.updater.shortcut = updater::shortcut::State::Incomplete;
+    core.render_page(UPDATES)?;
+    assert!(page(&core).cursor.is_empty());
+    press(&mut core, "component.plasma")?;
     assert!(!core.at_management_landing(UPDATES));
     let detail = page(&core).revision;
     core.back(UPDATES)?;
@@ -549,12 +633,14 @@ fn frame_actor_direct_component_returns_after_children_and_can_be_cancelled() ->
     assert!(core.pages.authorize(UPDATES, source, "wifi", "").is_none());
     assert!(core
         .pages
-        .authorize(SETTINGS, revision, "component.steam", "")
+        .authorize(SETTINGS, revision, "component.plasma", "")
         .is_none());
     // A fresh, explicit visit into a previously parked Updates stack gets
     // its own landing. Choosing the card manually clears it.
     core.open_updates(updater::Destination::Components)?;
     assert_eq!(present_updates(&mut core)?, task);
+    assert_eq!(page(&core).cursor, "component.plasma");
+    assert!(page(&core).cursor_request > first_cursor);
     core.manual_management_switch(&task);
     assert!(!core.at_management_landing(UPDATES));
     // Losing the requested setting between intent and render must neither
@@ -798,6 +884,16 @@ fn frontend_actor_bridge() -> Result<()> {
         "{}",
         page(&core).note
     );
+    let checked = core.updater.frontend.last;
+    let before = page(&core).revision;
+    press(&mut core, "updates.refresh")?;
+    assert!(page(&core).field("frontend.advanced").is_some());
+    assert!(page(&core).field("updates.refresh").unwrap().disabled);
+    core.field(UPDATES, before, "frontend.install", String::new())?;
+    assert!(!core.updater.frontend.writing());
+    finish(&mut core)?;
+    assert_eq!(core.updater.frontend.last, checked);
+    assert!(page(&core).field("frontend.install").is_some());
     let notes = "支持离线切换。".repeat(64);
     core.updater.frontend.status.as_mut().unwrap().notes = Some(notes.clone());
     core.render_page(UPDATES)?;
@@ -852,10 +948,7 @@ fn frontend_actor_bridge() -> Result<()> {
         page(&core).note
     );
     assert!(page(&core).field("frontend.progress").is_none());
-    assert_eq!(
-        page(&core).field("frontend.selected").unwrap().label,
-        "下次进入 wDeck 生效"
-    );
+    assert_eq!(page(&core).field("version.wdeck").unwrap().value, "待生效");
     core.updater.writable = true;
     core.updater.system.local = Some(pending_armada());
     core.updater.expected_deployment_fixture(Some("boot-B"));

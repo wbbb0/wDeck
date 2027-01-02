@@ -1166,14 +1166,19 @@ impl Core {
             }
             self.pages.retire_device(role);
         }
-        if let (true, View::Updates(screen)) = (added, &view) {
-            self.probe_update_screen(screen);
-        }
+        let cursor = if let View::Updates(screen) = &view {
+            if added || movement == SettingsMove::Open {
+                self.probe_updates(screen);
+            }
+            update_center::landing_cursor(screen, movement)
+        } else {
+            None
+        };
         let start_scan = view == View::Disk(disk::Screen::Overview) && !self.disk.active;
         let result = if start_scan {
             self.scan_disk(false).and_then(|()| self.render_page(role))
         } else {
-            self.render_page(role)
+            self.render_page_at(role, cursor)
         };
         if let Err(error) = result {
             if start_scan {
@@ -1434,6 +1439,10 @@ impl Core {
         self.push(role, View::Shelf(tab))
     }
     pub(super) fn render_page(&mut self, r: Role) -> Result<()> {
+        self.render_page_at(r, None)
+    }
+
+    fn render_page_at(&mut self, r: Role, cursor: Option<&str>) -> Result<()> {
         if r == DOWNLOADS {
             self.refresh_firefox_detail();
         }
@@ -1455,7 +1464,7 @@ impl Core {
             self.present(r, view, page);
             return Ok(());
         }
-        let p = match &view {
+        let mut p = match &view {
             View::LaunchSync(id) => self.sync_dialog(*id),
             View::SettingsTarget { .. } | View::WiredTarget | View::CategoryTarget(..) => {
                 anyhow::bail!("unresolved settings destination")
@@ -1605,6 +1614,10 @@ impl Core {
             },
             View::Warnings => self.monitor.warnings.page(&self.games),
         };
+        if let Some(key) = cursor.filter(|key| p.field(key).is_some()) {
+            p.cursor = key.into();
+            p.cursor_request = self.pages.next();
+        }
         self.present(r, view, p);
         self.status();
         Ok(())

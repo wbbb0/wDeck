@@ -10,6 +10,8 @@ impl QuickControl {
     pub(super) fn detail_view(self) -> Option<View> {
         if self.setting == Setting::Hud {
             Some(View::QuickHud)
+        } else if self.setting == Setting::RemoteInput {
+            Some(View::RemoteInput)
         } else {
             self.device_section().map(|id| View::Device(id.into()))
         }
@@ -24,6 +26,7 @@ impl Pages {
         };
         QuickControl::ALL.into_iter().find(|card| match view {
             View::QuickHud => card.setting == Setting::Hud,
+            View::RemoteInput => card.setting == Setting::RemoteInput,
             View::Device(section) => card.device_section() == Some(section.as_str()),
             _ => false,
         })

@@ -172,7 +172,10 @@ impl Core {
 
     fn commit_hud(&mut self, next: HudConfig) -> Result<()> {
         let old = &self.control.hud;
-        let settings = matches!(self.pages.view(SETTINGS), Some(View::Hud | View::HudEditor));
+        let settings = matches!(
+            self.pages.view(SETTINGS),
+            Some(View::Hud | View::HudEditor | View::Floating)
+        );
         if old == &next {
             if settings {
                 self.replay(SETTINGS);

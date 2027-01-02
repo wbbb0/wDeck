@@ -78,7 +78,7 @@ fn status(state: &str) -> &'static str {
     }
 }
 
-fn qr(text: &str, pixels: u32) -> Option<SharedPixelBuffer<Rgb8Pixel>> {
+pub(crate) fn qr(text: &str, pixels: u32) -> Option<SharedPixelBuffer<Rgb8Pixel>> {
     if text.is_empty() || text.len() > 2048 {
         return None;
     }

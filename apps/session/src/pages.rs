@@ -3,6 +3,7 @@
 mod control_center;
 #[cfg(test)]
 mod disk_tests;
+mod remote_panel;
 #[cfg(test)]
 pub(super) fn shared_save_fixture(core: &mut Core) -> Result<db::Record> {
     disk_tests::publish(core)
@@ -210,6 +211,8 @@ pub(super) enum View {
     Hud,
     HudEditor,
     QuickHud,
+    RemoteInput,
+    Floating,
     Device(String),
     // Trusted deep link, resolved before installing a page permit.
     SettingsTarget {
@@ -284,7 +287,8 @@ impl View {
             View::Game(..) | View::MoveGame(_) => role == GAME,
             View::Patch(..) => role == GAME,
             View::Saves(_) => role == SAVES,
-            View::SaveSync | View::FanCurve => role == SETTINGS,
+            View::SaveSync | View::FanCurve | View::Floating => role == SETTINGS,
+            View::RemoteInput => matches!(role, Role::Shell | SETTINGS),
             View::SteamList => role == STEAM_LIST,
             View::Download(screen) => {
                 role == DOWNLOADS || role == SETTINGS && *screen == download::Screen::Settings
@@ -487,16 +491,17 @@ fn device_waiting(page: Page, action: PendingAction) -> Page {
     pending
 }
 
-/// An entry intent bound to a single focus transaction. Only warnings use
-/// a floating reader. A banner always opens the regular sidebar feed.
+/// An entry intent bound to a single focus transaction. Banners open the regular feed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Reader {
     Banner { id: String, generation: u64 },
     Warnings,
+    RemoteInput,
 }
 
 #[derive(Default)]
 pub(super) struct Pages {
+    remote_waiting: Option<(u64, u64)>,
     fan: Option<fan::Editor>,
     stacks: HashMap<Role, Vec<View>>,
     tools: tool_navigation::Projections,
@@ -633,7 +638,7 @@ impl Pages {
     pub(super) fn reader_root(&self) -> bool {
         matches!(
             self.stacks.get(&Role::Shell).map(Vec::as_slice),
-            Some([View::Warnings])
+            Some([View::Warnings | View::RemoteInput])
         )
     }
     pub(super) fn take_reader(&mut self, epoch: u64) -> Option<Reader> {
@@ -1430,6 +1435,9 @@ impl Core {
             return self.open_notice_feed(&id, generation);
         }
         self.clear(role)?;
+        if reader == Some(Reader::RemoteInput) {
+            return self.push(role, View::RemoteInput);
+        }
         if reader == Some(Reader::Warnings) {
             return self.push(role, View::Warnings);
         }
@@ -1485,6 +1493,13 @@ impl Core {
             View::Activity(id) => self.activity_page(id),
             View::BackgroundExit(id, exit) => self.background_page(id, exit),
             View::Theme => system::theme_page(&self.theme),
+            View::RemoteInput => {
+                if r == Role::Shell {
+                    self.pages.scopes.entry(r).or_default();
+                }
+                self.remote_page(r)
+            }
+            View::Floating => self.floating_page(),
             View::Hud => hud::settings_page(&self.control.hud),
             View::HudEditor => hud::editor_page(
                 &self.control.hud,
@@ -1975,7 +1990,12 @@ impl Core {
     fn needs_device_page(&self, role: Role) -> bool {
         matches!(
             self.pages.view(role),
-            Some(View::Device(_) | View::Shelf(ShelfTab::Controls) | View::QuickHud)
+            Some(
+                View::Device(_)
+                    | View::Shelf(ShelfTab::Controls)
+                    | View::QuickHud
+                    | View::RemoteInput
+            )
         ) && !self.pages.permits.contains_key(&role)
             && !self.pages.device.contains_key(&role)
     }
@@ -2075,6 +2095,7 @@ impl Core {
             }
         }
         match &view {
+            View::RemoteInput | View::Floating => self.remote_field(inner, key, &value),
             View::FanCurve => self.fan_field(key, &value),
             View::LaunchSync(id) => self.sync_field(r, *id, key, &value),
             View::Disk(screen) => self.disk_field(screen, key, &value),
@@ -2254,6 +2275,9 @@ impl Core {
                 self.save_result(outcome)
             }
             View::Device(section) => {
+                if r == SETTINGS && section == "display" && key == "floating" {
+                    return self.push(r, View::Floating);
+                }
                 if r == SETTINGS && section == "display" && key == "hud" {
                     return self.push(r, View::Hud);
                 }

@@ -1,0 +1,37 @@
+import {Palette,Label,Line} from "theme.slint";
+
+// Use whole device pixels for every module and keep the quiet zone intact.
+export component QrImage inherits Image {
+    in property <image> code;
+    in property <length> area;
+    in property <float> pixel-scale:1;
+    width:code.width/pixel-scale*1px;
+    height:code.height/pixel-scale*1px;
+    x:round((area - self.width)/1px/2*pixel-scale)/pixel-scale*1px;
+    source:code;
+    image-fit:fill;
+}
+
+export component AccessCode inherits Rectangle {
+    in property <Line> data;
+    private property <bool> address:data.value!="";
+    if address && data.pix.width>0 : QrImage {
+        area:parent.width;code:root.data.pix;pixel-scale:root.data.fraction;
+        y:round((150*Palette.u - self.height)/1px/2*self.pixel-scale)/self.pixel-scale*1px;
+    }
+    Label {
+        width:parent.width;y:root.address ? 152*Palette.u : 2*Palette.u;
+        height:24*Palette.u;font-size:15*Palette.u;font-weight:650;
+        horizontal-alignment:center;text:root.data.title;
+    }
+    if address : Label {
+        width:parent.width;y:176*Palette.u;height:23*Palette.u;
+        font-size:15*Palette.u;horizontal-alignment:center;text:root.data.value;
+    }
+    Label {
+        width:min(parent.width,400*Palette.u);x:(parent.width - self.width)/2;
+        y:root.address ? 200*Palette.u : 26*Palette.u;height:parent.height - self.y;
+        font-size:13*Palette.u;color:Palette.subtle;text:root.data.note;
+        horizontal-alignment:center;wrap:word-wrap;
+    }
+}

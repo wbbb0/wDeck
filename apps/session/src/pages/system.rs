@@ -49,6 +49,7 @@ pub(super) enum Setting {
     Reduced,
     AutoKeyboard,
     DebugDark,
+    RemoteInput,
     Hud,
 }
 
@@ -59,6 +60,7 @@ impl Setting {
             Self::Bluetooth => "bluetooth",
             Self::Quiet => "quiet",
             Self::Mute => "device.audio.output.mute",
+            Self::RemoteInput => "remote.input",
             Self::Hud => "hud",
             Self::Light => "light",
             Self::AutoKeyboard => "keyboard.auto",
@@ -73,6 +75,7 @@ impl Setting {
             Self::Bluetooth => ("蓝牙", "bluetooth"),
             Self::Quiet => ("免打扰", "bell"),
             Self::Mute => ("静音", "volume"),
+            Self::RemoteInput => ("远程输入", "keyboard"),
             Self::Hud => ("性能浮层", "gamepad"),
             Self::Light => ("浅色模式", "palette"),
             Self::AutoKeyboard => ("自动弹出键盘", "edit"),
@@ -117,7 +120,7 @@ pub(crate) struct QuickControl {
 }
 
 impl QuickControl {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::new("quick.wifi", Setting::Wifi),
         Self::new("quick.bluetooth", Setting::Bluetooth),
         Self::new("quiet", Setting::Quiet),
@@ -127,6 +130,7 @@ impl QuickControl {
         Self::new("quick.auto_keyboard", Setting::AutoKeyboard),
         Self::new("sidebar.debug-dark", Setting::DebugDark),
         Self::new("quick.hud", Setting::Hud),
+        Self::new("quick.remote", Setting::RemoteInput),
     ];
 
     const fn new(key: &'static str, setting: Setting) -> Self {
@@ -150,7 +154,7 @@ impl QuickControl {
     }
 
     pub(super) fn details(self) -> &'static str {
-        if self.setting == Setting::Hud {
+        if matches!(self.setting, Setting::Hud | Setting::RemoteInput) {
             self.setting.key()
         } else {
             self.device_section().unwrap_or_default()
@@ -254,6 +258,7 @@ impl Core {
                     .value(Setting::Bluetooth.state_label(self.status.bluetooth)),
                 Field::new("wired", "有线连接").child().glyph("settings"),
                 Field::new("proxy", "网络代理").child().glyph("settings"),
+                Setting::RemoteInput.field().child(),
             ],
             Display | Audio => Vec::new(),
             Input => {
@@ -377,11 +382,18 @@ impl Core {
         }
         if active == SettingsCategory::Display {
             // A timeout edit replaces rows at the end. Keep the HUD entry last.
-            page.fields.retain(|f| f.key != "hud");
+            page.fields
+                .retain(|f| !matches!(f.key.as_str(), "hud" | "floating"));
             if let Some(field) = page.fields.first_mut() {
                 field.section = "屏幕".into();
             }
-            page.push(Setting::Hud.field().child().section("屏幕内容"));
+            page.push(
+                Field::new("floating", "悬浮窗")
+                    .child()
+                    .glyph("settings")
+                    .section("屏幕内容"),
+            );
+            page.push(Setting::Hud.field().child());
         }
     }
 
@@ -652,6 +664,7 @@ impl Core {
             ),
             Setting::Quiet => (Some(self.theme.quiet), true),
             Setting::Hud => (Some(self.hud_enabled()), true),
+            Setting::RemoteInput => (Some(self.remote_panel().enabled), true),
             Setting::Light => (Some(self.theme.light), true),
             Setting::AutoKeyboard => (Some(self.control.keyboard.auto), true),
             Setting::Reduced => (Some(self.theme.reduced), true),
@@ -682,6 +695,7 @@ impl Core {
             return Ok(());
         };
         match control.setting {
+            Setting::RemoteInput => self.set_remote_enabled(on),
             Setting::Hud => {
                 self.set_hud_enabled(on)?;
                 self.update_quick()
@@ -890,6 +904,9 @@ impl Core {
         value: String,
     ) -> Result<()> {
         match (&v, key) {
+            (View::System(SettingsCategory::Network), "remote.input") if r == SETTINGS => {
+                return self.push(r, View::RemoteInput)
+            }
             (View::System(SettingsCategory::Capture), _) if r == SETTINGS => {
                 return self.capture_field(key, &value);
             }

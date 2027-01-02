@@ -228,6 +228,7 @@ mod tests {
                 Setting::AutoKeyboard,
                 Setting::DebugDark,
                 Setting::Hud,
+                Setting::RemoteInput,
             ]
         );
         db::set(&db, PREFERENCE, &"malformed preference")?;

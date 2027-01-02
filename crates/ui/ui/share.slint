@@ -1,3 +1,4 @@
+import {QrImage} from "qr.slint";
 import {Sheet} from "sheet.slint";
 import {Palette,Label,SheetData} from "theme.slint";
 
@@ -34,12 +35,9 @@ export component ShareSurface inherits Rectangle {
         background:Palette.paper;border-radius:19*Palette.u;border-width:1px;border-color:Palette.line;
         opacity:root.presentation;
         TouchArea { enabled:root.interactive; }
-        Image {
-            width:root.code.width/root.pixel-scale*1px;
-            height:root.code.height/root.pixel-scale*1px;
-            x:round((parent.width - self.width)/1px/2*root.pixel-scale)/root.pixel-scale*1px;
+        QrImage {
+            code:root.code;pixel-scale:root.pixel-scale;area:parent.width;
             y:round(14*Palette.u/1px*root.pixel-scale)/root.pixel-scale*1px;
-            source:root.code;image-fit:fill;
         }
         Label {
             x:10*Palette.u;width:parent.width - 20*Palette.u;

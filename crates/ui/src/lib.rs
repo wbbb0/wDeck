@@ -505,6 +505,37 @@ impl Context {
             .is_some_and(|r| revision <= *r)
     }
 
+    // Opening a menu or moving focus can be entirely local. Stop allowing
+    // the first connection to dismiss this sheet before handling that input.
+    fn remote_wait(&mut self, touched: bool) {
+        let blocked =
+            self.frame.pending() || !self.active || self.local.is_some() || self.remote_suspended();
+        let Some(p) = self.remote.as_mut() else {
+            return;
+        };
+        let Some(f) = p.page.connection_code() else {
+            return;
+        };
+        if touched
+            && p.page
+                .fields
+                .first()
+                .is_some_and(|field| matches!(field.control, Control::Toggle(true)))
+        {
+            p.touched = true;
+        }
+        let next = (!blocked && !p.touched && !f.value.is_empty()).then_some(p.page.revision);
+        if next != p.waiting {
+            let previous = std::mem::replace(&mut p.waiting, next);
+            if let Some(revision) = next.or(previous) {
+                self.send(Command::RemoteWaiting {
+                    revision,
+                    waiting: next.is_some(),
+                });
+            }
+        }
+    }
+
     fn remote_suspended(&self) -> bool {
         self.remote
             .as_ref()
@@ -1237,7 +1268,33 @@ fn dispatch(action: Action) {
             return;
         };
         if let Some(rt) = guard.as_mut() {
+            let touched = rt.c.role == Role::Shell
+                && matches!(
+                    action,
+                    Action::Receive(Event::Navigate(_))
+                        | Action::Nav(_)
+                        | Action::Tab(_)
+                        | Action::Click(_)
+                        | Action::Context(_)
+                        | Action::Change(..)
+                        | Action::Range(..)
+                        | Action::Custom(_)
+                        | Action::Footer(..)
+                        | Action::Gesture(..)
+                        | Action::Wheel(..)
+                        | Action::Scroll(..)
+                        | Action::ScrollPress
+                        | Action::Touch(..)
+                        | Action::Dismiss
+                        | Action::WindowBlur
+                );
+            if touched {
+                rt.c.remote_wait(true);
+            }
             rt.handle(action);
+            if rt.c.role == Role::Shell {
+                rt.c.remote_wait(false);
+            }
             rt.c.report_visibility();
             rt.c.report_preview(&*rt.app);
         }

@@ -22,8 +22,17 @@ const DPAD_POINTER_SPEED: f32 = 1000.0;
 
 pub(crate) enum Effect {
     Event(InputEvent),
+    // A shortcut can outlive its source inside one physical batch. Keep
+    // the press lease until drain, including the other half of a paired Fn.
+    Shortcut {
+        event: InputEvent,
+        lease: SourceLease,
+    },
     Output(OutputEvent),
-    KeyboardOutput { key: Key, pressed: bool },
+    KeyboardOutput {
+        key: Key,
+        pressed: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -364,23 +373,26 @@ impl Engine {
         }
     }
 
-    fn emit_system(&mut self, action: SystemAction) {
+    fn system_event(&self, action: SystemAction) -> Option<InputEvent> {
+        let generation = self.generation;
         if self.mapped_mode() {
-            if let Some(request) = self.private_route.request.filter(|_| {
+            let request = self.private_route.request.filter(|_| {
                 self.mapped.active
                     || action == SystemAction::ToggleKeyboard && self.keyboard_intercepting()
-            }) {
-                self.event(InputEvent::MappedSystem {
-                    generation: self.generation,
-                    request,
-                    action,
-                });
-            }
-        } else {
-            self.event(InputEvent::System {
-                generation: self.generation,
+            })?;
+            Some(InputEvent::MappedSystem {
+                generation,
+                request,
                 action,
-            });
+            })
+        } else {
+            Some(InputEvent::System { generation, action })
+        }
+    }
+
+    fn emit_system(&mut self, action: SystemAction) {
+        if let Some(event) = self.system_event(action) {
+            self.event(event);
         }
     }
 
@@ -1699,7 +1711,12 @@ impl Engine {
                         self.devices.get_mut(&id).unwrap().blocked.insert(button);
                     }
                     if self.can_switch_application() {
-                        self.emit_system(action);
+                        if let Some(event) = self.system_event(action) {
+                            let lease = SourceLease(std::sync::Arc::downgrade(
+                                &self.devices[&device].lease,
+                            ));
+                            self.effects.push(Effect::Shortcut { event, lease });
+                        }
                     }
                 } else if matches!(self.target, Target::Game { .. })
                     && self.preset.mode.game_mappings()

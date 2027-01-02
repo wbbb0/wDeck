@@ -514,6 +514,24 @@ fn completed_authority_retires_on_owner_change_even_after_entry_release() {
 }
 
 #[test]
+fn completed_direction_cannot_borrow_reconnected_nodes() {
+    for device in [1, 2] {
+        let now = Instant::now();
+        let mut engine = setup(UI, Preset::desktop(), now);
+        command(&mut engine, true, now);
+        for key in [Button::Up, Button::Right, Button::Down] {
+            tap(&mut engine, key, now);
+        }
+        let InputEvent::DirectionComplete { token, .. } = take(&mut engine).0.remove(0) else {
+            unreachable!()
+        };
+        assert!(token.current());
+        gestures::reconnect(&mut engine, device, now);
+        assert!(!token.current());
+    }
+}
+
+#[test]
 fn source_replacement_cancels_and_cannot_complete_the_old_prefix() {
     let now = Instant::now();
     let mut engine = setup(UI, Preset::desktop(), now);

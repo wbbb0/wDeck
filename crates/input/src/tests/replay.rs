@@ -50,7 +50,9 @@ fn chords() {
             let keys = engine.effects.drain(..).map(|effect| match effect {
                 Effect::Output(output) => output,
                 Effect::KeyboardOutput { key: k, pressed } => key(k, pressed),
-                Effect::Event(e) => panic!("unexpected event {e:?}"),
+                Effect::Event(e) | Effect::Shortcut { event: e, .. } => {
+                    panic!("unexpected event {e:?}")
+                }
             });
             assert!(keys.eq([
                 key(Key::Control, true),

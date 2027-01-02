@@ -131,7 +131,7 @@ def guard():
             yield
 
 
-def before_publish():
+def before_publish(before=None):
     # A timed-out systemctl client can leave a live job. In particular do not
     # restore files under a daemon which is still starting or stopping.
     lease = _lease()
@@ -139,10 +139,12 @@ def before_publish():
     state = lease.properties(lease.run(lease.SYSTEMCTL, "show", "--all", lease.DAEMON,
                                        "-pJob", "-pControlPID", "-pMainPID", "-pActiveState", "-pSubState"))
     running = state["ActiveState"] == "active" and state["SubState"] == "running"
-    stopped = state["ActiveState"] in ("inactive", "failed") and state["SubState"] in ("dead", "failed")
+    stopped = (state["ActiveState"], state["SubState"]) in {("inactive", "dead"), ("failed", "failed")}
     check(state["Job"] in ("", "0") and state["ControlPID"] == "0"
           and ((running and int(state["MainPID"]) > 0) or (stopped and state["MainPID"] == "0")),
           "power service transition pending")
+    if before is not None:
+        _confirm_repair(before)
     return int(state["MainPID"])
 
 
@@ -258,12 +260,14 @@ def _daemon_identity(pid):
           "unverified daemon process")
 
 
-def _health(enabled):
+def _health(enabled, *, repair=False):
     lease = _lease()
     _idle(lease)
     config = _config(lease)
     pid = _unit(lease, enabled)
-    managed = enabled and PROTOCOL in (read_file(HELPER, 0o755) or b"").splitlines()
+    # A missing lease executable must not downgrade a managed fan probe to
+    # the compatibility handshake used only for verified legacy installations.
+    managed = enabled and (repair or PROTOCOL in (read_file(HELPER, 0o755) or b"").splitlines())
     _fan(pid, enabled, managed)
     status = lease.status()
     check(status["fan_mode"] == "managed" and status["suspended"].lower() == "false",
@@ -273,10 +277,22 @@ def _health(enabled):
     return dict(enabled=enabled, managed=managed, config=config, status=status, rpm=rpm, pid=pid)
 
 
-def snapshot():
+def snapshot(*, repair=False):
     # No publication between the release and reacquire of two cores.
     _desktop(_lease())
-    return _health(os.path.lexists(DROP))
+    enabled = os.path.lexists(DROP)
+    if repair and enabled:
+        # Restoring a missing dependency does not change the active group.
+        # Never restart a healthy daemon into an incomplete tree on rollback.
+        return dict(live_repair=_health(True, repair=True))
+    return _health(enabled)
+
+
+def _confirm_repair(before):
+    if "live_repair" not in before:
+        return False
+    check(_health(True, repair=True) == before["live_repair"], "power service changed during repair")
+    return True
 
 
 def _reload(before, enabled, restoring):
@@ -293,8 +309,10 @@ def _reload(before, enabled, restoring):
 
 
 def activate(before, enabled):
-    _reload(before, enabled, False)
+    if not _confirm_repair(before):
+        _reload(before, enabled, False)
 
 
 def restore(before):
-    _reload(before, before["enabled"], True)
+    if not _confirm_repair(before):
+        _reload(before, before["enabled"], True)

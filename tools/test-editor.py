@@ -327,12 +327,18 @@ with tempfile.TemporaryDirectory() as directory:
         assert region((112, 227, 194, 263)) != opened
         toggle()
         assert region((112, 227, 194, 263)) == opened
-        plain = region((951, 377, 995, 422))
+        shift_key = (951, 377, 995, 422)
+        plain = region(shift_key)
         pad(link, token, "lt")
-        assert region((951, 377, 995, 422)) != plain
+        assert region(shift_key) != plain
         smoke.xd("mousemove", 967, 401, "click", 1)
         pad(link, token, "lt", False)
-        assert region((951, 377, 995, 422)) == plain
+        # The input receipt precedes presentation. Wait for the released key
+        # to match its original pixels before clicking it a second time.
+        ping(link, 511)
+        deadline = time.monotonic() + 2
+        while region(shift_key) != plain:
+            assert time.monotonic() < deadline, "virtual shift remained active after LT release"
         smoke.xd("mousemove", 967, 401, "click", 1)
         for code in ["grave", *["num"+n for n in "1234567890"], "minus", "equal"]:
             editor_key(link, token, code, shift=True)

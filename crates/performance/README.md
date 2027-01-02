@@ -22,4 +22,4 @@ wdeck-performance-recover /absolute/path/performance.json --exclusive-fps
 
 只有启动阶段已经确认初始无上限并建立独占控制的会话才传 `--exclusive-fps`。恢复会检查原 D-Bus 服务实例、合成器 socket 和进程身份。每个核心代次的监督器恢复进程最多运行 20 秒，另留最多 2 秒终止宽限。已尝试恢复的代次会把结果传给退出清理，助手租约仍按各自结果清理。档位日志 v2 记录固定端点、总线 ID、唯一 owner、原值及应用或恢复写入状态。未确认的恢复写只核对原档是否已生效，同一恢复进程和后续独立进程都不会再发一次。旧档位日志 v1 只按原会话总线端点恢复。持有 v2 档位日志时，旧版恢复程序应拒绝处理。只剩限帧租约时继续使用 v1 格式。身份不符或写入结果仍不明时保留对应记录、报告失败并保留后续核对所需证据。两种能力分别恢复，某一路暂时无法确认时仍尝试恢复另一路。
 
-定向测试运行 `cargo test --locked -p wdeck-performance`。私有 D-Bus 夹具覆盖转发卡住、直连读写、回读不一致、迟到写入、不同 owner、旧日志和独立恢复。`python3 -I -B platform/armada/power/test_lease.py` 覆盖监督器时限、退出前恢复和电源助手租约归还。更新监督器或恢复二进制后按[前端交接验收](../../docs/validation/frontend-switch.md)完整重登，再分别核对 Pocket DS 和 Odin 3 上的实际写入、回读和退出还原。
+定向测试运行 `cargo test --locked -p wdeck-performance`。私有 D-Bus 夹具覆盖转发卡住、直连读写、回读不一致、迟到写入、不同 owner、旧日志和独立恢复。`python3 -I -B platform/armada/power/test_lease.py` 覆盖监督器时限、退出前恢复和电源与散热服务的租约归还。更新监督器或恢复二进制后按[前端交接验收](../../docs/validation/frontend-switch.md)完整重登，再分别核对 Pocket DS 和 Odin 3 上的实际写入、回读和退出还原。

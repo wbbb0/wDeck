@@ -235,6 +235,93 @@ fn frame_actor_firefox_refreshes_more_and_extension_on_connection_changes() -> R
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_disconnect_refreshes_the_uncommitted_downloads_page() -> Result<()> {
+    use crate::focus::Phase;
+
+    connection_actor(|core| {
+        setup(core, &json!({"enabled":true}))?;
+        let downloads = core.focus.current.clone().unwrap();
+        press(core, Screen::List, "downloads.more", "")?;
+        for (phase, screen, key) in [
+            (Phase::Frame, Screen::More, "browser"),
+            (Phase::Output, Screen::Browser, "status"),
+            (Phase::Verify, Screen::Browser, "status"),
+        ] {
+            if screen == Screen::Browser
+                && core.pages.view(DOWNLOADS) == Some(View::Download(Screen::More))
+            {
+                press(core, Screen::More, "browser", "")?;
+            }
+            core.go("home")?;
+            present_actor(core, Role::Home)?;
+            let (browser, _) = Browser::connect(core, Uuid::new_v4(), Uuid::new_v4())?;
+            let epoch = core.focus.request(downloads.clone());
+            core.focus.phase = Phase::Present;
+            core.present_management(DOWNLOADS, &downloads.base.task)?;
+            let page = shown(core, screen);
+            assert_eq!(page.field(key).unwrap().value, "已连接");
+            let revision = page.revision;
+            core.focus.phase = phase;
+            drop(browser);
+            forward(core)?;
+            until(|| {
+                core.poll_firefox()?;
+                Ok((shown(core, screen).revision != revision).then_some(()))
+            })?;
+            assert_eq!(shown(core, screen).field(key).unwrap().value, "等待连接");
+            assert!(!core.accepts_page_reply(DOWNLOADS, epoch));
+            core.focus.phase = Phase::Verify;
+            core.focus.commit(core.focus.compositor).unwrap();
+            assert!(core.focus.valid(epoch, DOWNLOADS));
+            assert_eq!(shown(core, screen).field(key).unwrap().value, "等待连接");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_refresh_skips_cancelled_and_unbound_download_targets() -> Result<()> {
+    use crate::focus::Phase;
+
+    connection_actor(|core| {
+        setup(core, &json!({"enabled":true}))?;
+        press(core, Screen::List, "downloads.more", "")?;
+        let downloads = core.focus.current.clone().unwrap();
+        let revision = shown(core, Screen::More).revision;
+        core.go("home")?;
+        present_actor(core, Role::Home)?;
+        let home = core.focus.current.clone().unwrap();
+        let (browser, _) = Browser::connect(core, Uuid::new_v4(), Uuid::new_v4())?;
+        core.refresh_browser_downloads()?;
+        assert_eq!(shown(core, Screen::More).revision, revision);
+
+        let mut stale = downloads.clone();
+        stale.base.task = format!("app:{}", Uuid::new_v4());
+        core.focus.request(stale);
+        core.focus.phase = Phase::Frame;
+        core.refresh_browser_downloads()?;
+        assert_eq!(shown(core, Screen::More).revision, revision);
+
+        core.focus.request(downloads.clone());
+        core.focus.phase = Phase::Present;
+        core.present_management(DOWNLOADS, &downloads.base.task)?;
+        let page = shown(core, Screen::More);
+        assert_eq!(page.field("browser").unwrap().value, "已连接");
+        let revision = page.revision;
+        core.focus.phase = Phase::Verify;
+        drop(browser);
+        forward(core)?;
+        core.focus.request(home);
+        core.refresh_browser_downloads()?;
+        assert_eq!(shown(core, Screen::More).revision, revision);
+        assert!(!core.accepts_page_reply(DOWNLOADS, core.focus.epoch));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
 fn frame_actor_firefox_socket_snapshot_rejects_an_old_generation() -> Result<()> {
     connection_actor(|core| {
         setup(core, &json!({"enabled":true,"show":true}))?;

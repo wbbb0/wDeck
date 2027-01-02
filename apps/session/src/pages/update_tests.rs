@@ -133,9 +133,17 @@ fn frontend_actor_bridge_projections() -> Result<()> {
         .clone(),
     );
     core.updater.frontend.status = Some(serde_json::from_value(waiting.clone())?);
+    let blocked = core.update_page(&Screen::Frontend);
+    assert!(blocked.field("frontend.continue").is_none());
+    let mut ready = waiting.clone();
+    ready["update_phase"] = "prepared".into();
+    ready["system_state"] = "verified".into();
+    ready.as_object_mut().unwrap().remove("reason");
+    core.updater.frontend.status = Some(serde_json::from_value(ready)?);
     let resume = core.update_page(&Screen::Frontend);
-    assert_eq!(resume.fields[0].key, "frontend.continue");
+    assert!(resume.field("frontend.continue").is_some());
     assert!(resume.field("online").is_none() && resume.field("frontend.install").is_none());
+    core.updater.frontend.status = Some(serde_json::from_value(waiting.clone())?);
     let recovery = core.update_page(&Screen::FrontendAdvanced);
     assert_eq!(recovery.field("frontend.target").unwrap().value, target);
     assert!(recovery

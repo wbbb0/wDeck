@@ -104,7 +104,7 @@ enum Kind {
 }
 
 enum Completed {
-    Local(Box<Selection>, bool, bool, HashMap<Uuid, Receipt>),
+    Local(Box<Selection>, bool, bool, Option<HashMap<Uuid, Receipt>>),
     Checked(Release),
     Switched(Box<Selection>, bool),
     Prepared(Receipt),
@@ -181,7 +181,20 @@ impl State {
             let (local, damaged) = install::local(&data, &job)?;
             let ready = cache::load(&data);
             let tools = !damaged && tools::ready(&job, &data, &local);
-            Ok(Completed::Local(Box::new(local), damaged, tools, ready))
+            Ok(Completed::Local(
+                Box::new(local),
+                damaged,
+                tools,
+                Some(ready),
+            ))
+        });
+    }
+
+    pub(super) fn inspect(&mut self) {
+        self.begin(Kind::Local, "正在核验本机运行器", |job, data| {
+            let (local, damaged) = install::inspect(&data, &job)?;
+            let tools = !damaged && tools::ready(&job, &data, &local);
+            Ok(Completed::Local(Box::new(local), damaged, tools, None))
         });
     }
 
@@ -305,7 +318,7 @@ impl State {
             return;
         }
         if self.broken && !self.busy() && !automatic {
-            self.load();
+            self.inspect();
         }
         if let Some(task) = self.task.as_mut() {
             if !automatic && matches!(task.kind, Kind::Local) {
@@ -540,13 +553,18 @@ impl Core {
             }
             let message = match result {
                 Ok(Completed::Local(selection, damaged, tools, ready)) => {
+                    if b.selection != *selection {
+                        b.latest = None;
+                    }
                     b.selection = *selection;
                     b.tools_ready = tools;
                     b.damaged = damaged;
-                    b.ready = ready
-                        .into_iter()
-                        .map(|(id, r)| (id, Arc::new(r.into())))
-                        .collect();
+                    if let Some(ready) = ready {
+                        b.ready = ready
+                            .into_iter()
+                            .map(|(id, r)| (id, Arc::new(r.into())))
+                            .collect();
+                    }
                     b.broken = false;
                     check_again = task.check_after_local;
                     ""

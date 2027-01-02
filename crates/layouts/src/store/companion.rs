@@ -383,13 +383,22 @@ pub(super) fn install(db: &Connection) -> Result<()> {
             "presets" => "(kind='preset' AND subject=OLD.id) OR (kind='xbox' AND base=OLD.id)",
             _ => scope,
         };
+        let direction_delete = if table == "xbox_patches_v1" {
+            // An old editor can delete an empty carrier while its owner and
+            // base still exist. Direction tables have an independent lifetime.
+            String::new()
+        } else {
+            format!(
+                "CREATE TRIGGER IF NOT EXISTS wdeck_directions_delete_{table}_v1
+                 AFTER DELETE ON wdeck_layout_{table}
+                 BEGIN DELETE FROM wdeck_layout_directions_v1 WHERE {direction_scope}; END;"
+            )
+        };
         db.execute_batch(&format!(
             "CREATE TRIGGER IF NOT EXISTS wdeck_actions_delete_{table}_v1
              AFTER DELETE ON wdeck_layout_{table}
              BEGIN DELETE FROM wdeck_layout_actions_v1 WHERE {scope}; END;
-             CREATE TRIGGER IF NOT EXISTS wdeck_directions_delete_{table}_v1
-             AFTER DELETE ON wdeck_layout_{table}
-             BEGIN DELETE FROM wdeck_layout_directions_v1 WHERE {direction_scope}; END;
+             {direction_delete}
              CREATE TRIGGER IF NOT EXISTS wdeck_actions_edit_{table}_v1
              AFTER UPDATE OF {column} ON wdeck_layout_{table}
              WHEN OLD.{column} IS NOT NEW.{column}

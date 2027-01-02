@@ -314,6 +314,14 @@ fn deleting_an_owner_or_xbox_base_retires_its_companion_scope() -> Result<()> {
         patch(table("old.desktop")),
         owner_row(&db, &owner)?.revision,
     )?;
+    db.execute(
+        "DELETE FROM wdeck_layout_xbox_patches_v1 WHERE owner=?1",
+        [&owner],
+    )?;
+    assert_eq!(
+        xbox::editor_base(&db, &owner)?.1.directions,
+        Some(table("old.desktop"))
+    );
     db.execute("DELETE FROM wdeck_layout_presets WHERE id=?1", [&base])?;
     let remaining: i64 = db.query_row(
         "SELECT COUNT(*) FROM wdeck_layout_directions_v1 WHERE kind='xbox' AND base=?1",
@@ -328,6 +336,10 @@ fn deleting_an_owner_or_xbox_base_retires_its_companion_scope() -> Result<()> {
         patch(table("other.desktop")),
         owner_row(&db, &owner)?.revision,
     )?;
+    db.execute(
+        "DELETE FROM wdeck_layout_xbox_patches_v1 WHERE owner=?1",
+        [&owner],
+    )?;
     db.execute("DELETE FROM wdeck_layout_owners WHERE owner=?1", [&owner])?;
     let remaining: i64 = db.query_row(
         "SELECT COUNT(*) FROM wdeck_layout_directions_v1 WHERE subject=?1",
@@ -335,6 +347,32 @@ fn deleting_an_owner_or_xbox_base_retires_its_companion_scope() -> Result<()> {
         |r| r.get(0),
     )?;
     assert_eq!(remaining, 0);
+    Ok(())
+}
+
+#[test]
+fn a_missing_legacy_carrier_loads_only_a_live_owners_table() -> Result<()> {
+    let db = db();
+    let owner = Uuid::new_v4().to_string();
+    xbox::select(&db, &owner, XBOX_ID)?;
+    xbox::save_game_override(&db, &owner, patch(vec![]), owner_row(&db, &owner)?.revision)?;
+    let deletes: i64 = db.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND name='wdeck_directions_delete_xbox_patches_v1'", [], |r| r.get(0))?;
+    assert_eq!(deletes, 0);
+    db.execute(
+        "DELETE FROM wdeck_layout_xbox_patches_v1 WHERE owner=?1",
+        [&owner],
+    )?;
+    assert!(xbox::has_game_override(&db, &owner)?);
+    assert_eq!(xbox::editor_base(&db, &owner)?.1.directions, Some(vec![]));
+    db.execute("DELETE FROM wdeck_layout_owners WHERE owner=?1", [&owner])?;
+    assert!(!xbox::has_game_override(&db, &owner)?);
+    // An orphan companion row cannot grant a new owner an override.
+    db.execute(
+        "INSERT INTO wdeck_layout_directions_v1 VALUES('xbox',?1,?2,1,1,'[]')",
+        params![owner, XBOX_ID],
+    )?;
+    assert!(!xbox::has_game_override(&db, &owner)?);
+    assert_eq!(xbox::editor_base(&db, &owner)?.1.directions, None);
     Ok(())
 }
 
@@ -421,12 +459,150 @@ fn real_old_editor_round_trip_keeps_direction_tables_separate_from_actions() -> 
         put_preset_patch(&db, &id, current.patch, current.revision, true)?;
         assert_eq!(resolve(&db, &id)?.0.directions, layout.directions);
     }
-    let copied: String = db.query_row(
-        "SELECT id FROM wdeck_layout_presets WHERE name='Old copied'",
+    for name in ["Legacy", "Pad", "Managed"] {
+        let copied: String = db.query_row(
+            "SELECT id FROM wdeck_layout_presets WHERE name=?1",
+            [format!("Old copied {name}")],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            resolve(&db, &copied)?.0.directions,
+            table(&format!("{name}.desktop"))
+        );
+    }
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pre-editor executable built from tests/fixtures/legacy_directions.rs"]
+fn real_old_xbox_save_keeps_direction_only_and_closed_tables_without_a_carrier() -> Result<()> {
+    let exe = std::env::var_os("WDECK_LEGACY_DIRECTION_TEST").unwrap();
+    let owner = Uuid::new_v4().to_string();
+    let path = std::env::temp_dir().join(format!("directions-xbox-{owner}.db"));
+    let seed = std::process::Command::new(&exe)
+        .args(["--exact", "seed"])
+        .env("WDECK_LAYOUT_TEST_DB", &path)
+        .env("WDECK_LAYOUT_TEST_OWNER", &owner)
+        .status()
+        .unwrap();
+    assert!(seed.success());
+    let db = Connection::open(&path)?;
+    install_schema(&db)?;
+    let named: String = db.query_row(
+        "SELECT id FROM wdeck_layout_presets WHERE name='Managed'",
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(resolve(&db, &copied)?.0.directions, table("Legacy.desktop"));
+    let mut lost = Vec::new();
+    for base in [XBOX_ID, named.as_str()] {
+        for closed in [false, true] {
+            for clear in [false, true] {
+                let owner = Uuid::new_v4().to_string();
+                xbox::select(&db, &owner, base)?;
+                let expected = if closed {
+                    vec![]
+                } else {
+                    table("keep.desktop")
+                };
+                let mut edited = patch(expected.clone());
+                if clear {
+                    edited.bindings.insert(Button::West, Binding::Disabled);
+                }
+                xbox::save_game_override(&db, &owner, edited, owner_row(&db, &owner)?.revision)?;
+                let mut legacy = std::process::Command::new(&exe);
+                legacy
+                    .args(["--exact", "xbox_save", "--nocapture"])
+                    .env("WDECK_LAYOUT_TEST_DB", &path)
+                    .env("WDECK_LAYOUT_TEST_EDIT_OWNER", &owner);
+                if clear {
+                    legacy.env("WDECK_LAYOUT_TEST_CLEAR", "1");
+                }
+                assert!(legacy.status().unwrap().success());
+                install_schema(&db)?;
+                let (_, saved, _) = xbox::editor_base(&db, &owner)?;
+                if saved.directions != Some(expected.clone()) {
+                    lost.push(format!("base={base} closed={closed} clear={clear}"));
+                    continue;
+                }
+                if base == XBOX_ID {
+                    assert_eq!(xbox::assigned(&db, &owner)?, XBOX_ID);
+                    assert_eq!(
+                        xbox::configured(&db, &owner)?.preset.directions,
+                        default_directions()
+                    );
+                    assert!(xbox::has_game_override(&db, &owner)?);
+                    xbox::select(&db, &owner, xbox::GAME_XBOX_ID)?;
+                } else {
+                    assert_eq!(xbox::assigned(&db, &owner)?, base);
+                }
+                assert_eq!(xbox::configured(&db, &owner)?.preset.directions, expected);
+                xbox::save_game_override(
+                    &db,
+                    &owner,
+                    LayoutPatch::default(),
+                    owner_row(&db, &owner)?.revision,
+                )?;
+                let (_, saved, _) = xbox::editor_base(&db, &owner)?;
+                assert_eq!(saved.directions, None);
+            }
+        }
+    }
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+    assert!(lost.is_empty(), "lost direction tables: {lost:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pre-editor executable built from tests/fixtures/legacy_directions.rs"]
+fn real_old_keyboard_save_keeps_direction_only_and_closed_tables() -> Result<()> {
+    let exe = std::env::var_os("WDECK_LEGACY_DIRECTION_TEST").unwrap();
+    let seed_owner = Uuid::new_v4().to_string();
+    let path = std::env::temp_dir().join(format!("directions-keyboard-{seed_owner}.db"));
+    assert!(std::process::Command::new(&exe)
+        .args(["--exact", "seed"])
+        .env("WDECK_LAYOUT_TEST_DB", &path)
+        .env("WDECK_LAYOUT_TEST_OWNER", &seed_owner)
+        .status()
+        .unwrap()
+        .success());
+    let db = Connection::open(&path)?;
+    install_schema(&db)?;
+    for closed in [false, true] {
+        for clear in [false, true] {
+            let owner = Uuid::new_v4().to_string();
+            let expected = if closed {
+                vec![]
+            } else {
+                table("keep.desktop")
+            };
+            let mut edited = patch(expected.clone());
+            if clear {
+                edited.bindings.insert(Button::West, Binding::Disabled);
+            }
+            put_owner_patch(&db, &owner, OutputMode::KeyboardMouse, edited, 0, false)?;
+            let mut legacy = std::process::Command::new(&exe);
+            legacy
+                .args(["--exact", "keyboard_save", "--nocapture"])
+                .env("WDECK_LAYOUT_TEST_DB", &path)
+                .env("WDECK_LAYOUT_TEST_EDIT_OWNER", &owner);
+            if clear {
+                legacy.env("WDECK_LAYOUT_TEST_CLEAR", "1");
+            }
+            assert!(legacy.status().unwrap().success());
+            install_schema(&db)?;
+            assert_eq!(
+                owner_row(&db, &owner)?.patches.keyboard.directions,
+                Some(expected.clone())
+            );
+            assert_eq!(
+                configured(&db, Some(&owner), false)?.1.preset.directions,
+                expected
+            );
+        }
+    }
     drop(db);
     std::fs::remove_file(path).unwrap();
     Ok(())

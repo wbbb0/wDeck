@@ -61,9 +61,7 @@ fn revisit() {
                 .unwrap();
         }
         rename(&db, &id, &format!("Edited {name}")).unwrap();
-        if name == "Legacy" {
-            copy(&db, &id, "Old copied", false).unwrap();
-        }
+        copy(&db, &id, &format!("Old copied {name}"), true).unwrap();
     }
     let mut ui = Layouts::new(false);
     let mut page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
@@ -81,4 +79,45 @@ fn revisit() {
             .binding(Button::North),
         Binding::Disabled
     );
+}
+
+fn save_owner() -> (Connection, String) {
+    let db = database();
+    let owner = std::env::var("WDECK_LAYOUT_TEST_EDIT_OWNER").unwrap();
+    let mut ui = Layouts::new(true).with_native(true);
+    let mut page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    page = ui
+        .edit(&db, page.revision, "layout.owner_edit", "")
+        .unwrap()
+        .page
+        .unwrap();
+    if std::env::var_os("WDECK_LAYOUT_TEST_CLEAR").is_some() {
+        for key in ["layout.button.West", "layout.binding.inherit"] {
+            page = ui.edit(&db, page.revision, key, "").unwrap().page.unwrap();
+        }
+    }
+    ui.edit(&db, page.revision, "layout.save", "").unwrap();
+    (db, owner)
+}
+
+#[test]
+fn xbox_save() {
+    let (db, owner) = save_owner();
+    let carriers: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM wdeck_layout_xbox_patches_v1 WHERE owner=?1",
+            [&owner],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        carriers, 0,
+        "old editor must actually remove the empty legacy carrier"
+    );
+}
+
+#[test]
+fn keyboard_save() {
+    let (db, owner) = save_owner();
+    preset_with_gamepad(&db, Some(&owner), false).unwrap();
 }

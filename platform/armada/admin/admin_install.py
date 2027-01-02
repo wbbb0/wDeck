@@ -164,7 +164,9 @@ class Installer:
             "state": (self.state / "state.json", 0o600),
             "retired": (self.admin / "retired.json", 0o600),
             "record": (self.admin / "record.json", 0o600),
+            "proof": (self.admin.with_name("wdeck-system-retired"), 0o644),
         })
+        self.proof = f"wdeck-system-retired-v1 {uid} {board}\n".encode("ascii")
         self.data.update(bus=BUS, unit=UNIT, action=files["action"], service=SERVICE)
         self.managed = (self.code, self.state, self.config)
 
@@ -283,7 +285,9 @@ class Installer:
                       and {key: self.digest(before[key]) for key in expected} == old["files"],
                       "modified service")
             else:
-                check(not old["files"] and before.keys() == {"record", "retired"})
+                # Earlier administration media did not publish a public receipt.
+                check(not old["files"] and before.keys() - {"proof"} == {"record", "retired"}
+                      and before.get("proof", self.proof) == self.proof)
         material = Material(self.api, trust, self.state, self.adapters)
         backend = c.Components(material, lambda: self.board, None, inspect_only=True)
         if old:
@@ -298,6 +302,10 @@ class Installer:
         for name in self.adapters:
             current, _, missing = backend._inspect(state, name)
             check(not missing and (install or not current), "component still installed or incomplete")
+            if current and name not in state["groups"]:
+                # _inspect verified every member against the independent
+                # legacy digest. Keep that exact image for later repairs.
+                state["groups"][name] = current
         if install:
             newer(self.descriptor, state["high"], state["seen"])
             state.update(high=self.descriptor["serial"], seen=self.descriptor["manifest"])
@@ -311,7 +319,7 @@ class Installer:
         if install:
             files.update(state=self.encode(state), trust=self.encode(trust))
         else:
-            files["retired"] = self.encode(state)
+            files.update(retired=self.encode(state), proof=self.proof)
         return files
 
     def write(self, key, previous, data, operation):
@@ -332,12 +340,14 @@ class Installer:
 
     def publish(self, current, target, operation):
         active = "state" in target
+        if "proof" in current and "proof" not in target:
+            self.write("proof", current["proof"], None, operation)
         if active:
             for path in self.managed:
                 ensure(path, 0o700, self.sync)
                 protected(path, 0o700)
         for key in self.paths if active else reversed(self.paths):
-            if current.get(key) != target.get(key):
+            if key != "proof" and current.get(key) != target.get(key):
                 self.write(key, current.get(key), target.get(key), operation)
         if not active:
             if os.path.lexists(self.state / "lock"):
@@ -349,7 +359,20 @@ class Installer:
                     self.sync(path.parent)
         self.contents(active)
         self.host.verify(active, self.external)
+        if "proof" in target:
+            check(not active and target["proof"] == self.proof)
+            self.verify_absent()
+            if "proof" not in current:
+                self.write("proof", None, self.proof, operation)
         check(self.snapshot() == target, "unconfirmed administration state")
+
+    def verify_absent(self):
+        # Run under both component locks, including when undoing a setup.
+        # Treat a read error or a newly occupied path as unconfirmed.
+        for adapter in self.adapters.values():
+            for path, mode in adapter.targets.values():
+                private_directory(path.parent)
+                check(read_file(path, mode) is None, "component reappeared")
 
     def journal(self, before, after):
         operation = secrets.token_hex(16)
@@ -370,10 +393,12 @@ class Installer:
         self.sync(self.pending.parent)
         return operation
 
-    def finish(self):
+    def finish(self, target):
         # Atomic detach is the commit point. A power loss before that leaves
         # a complete journal and inhibits System1 activation.
         done = self.admin / ".done"
+        if "proof" in target:
+            self.verify_absent()
         c.rename_atomic(self.pending, done)
         self.sync(self.pending.parent)
         self.sync(self.admin)
@@ -395,7 +420,7 @@ class Installer:
         check(all(actual.get(k) in (before.get(k), after.get(k)) for k in self.paths), "external change")
         self.adapters["power"].before_publish()
         self.publish(actual, before, operation)
-        self.finish()
+        self.finish(before)
 
     def execute(self, action, manifest):
         check(not os.path.lexists(self.admin / ".done"), "review completed transaction")
@@ -440,4 +465,4 @@ class Installer:
             except (Exception, SystemExit):
                 self.recover()
                 raise
-            self.finish()
+            self.finish(after)

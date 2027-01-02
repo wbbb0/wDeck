@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import stat
 import subprocess
 import sys
@@ -26,6 +27,20 @@ import admin_install as admin
 sys.path[:2] = []
 fmt, c, API = fixtures.fixtures, fixtures.c, fixtures.API
 PACKAGE = runpy.run_path(str(ROOT / "tools/package-admin.py"))
+
+
+def signed_assets(tmp, key, serial):
+    assets = tmp.base / str(serial)
+    assets.mkdir()
+    tag = f"wd-{serial}-0123456789ab"
+    tmp.archive = assets / (tag + ".tar.xz")
+    tmp.pack()
+    doc = fmt.SIGN["make_index"](tmp.archive, channel="stable", serial=serial,
+                                 valid_days=2, now=int(time.time()))
+    (assets / "release.json").write_bytes(API["encode"](doc))
+    subprocess.run(["/usr/bin/openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key,
+                    "-in", assets / "release.json", "-out", assets / "release.sig"], check=True)
+    return assets, tag
 
 
 class Cut(BaseException):
@@ -79,19 +94,10 @@ class Admin(unittest.TestCase):
         cls.admin_key, cls.admin_public = generate("manager")
         cls.releases = {}
         for serial in (50, 57):
-            assets = cls.base / str(serial)
-            assets.mkdir()
-            tag = f"wd-{serial}-0123456789ab"
-            tmp.archive = assets / (tag + ".tar.xz")
-            tmp.pack()
-            doc = fmt.SIGN["make_index"](tmp.archive, channel="stable", serial=serial,
-                                         valid_days=2, now=int(time.time()))
-            (assets / "release.json").write_bytes(API["encode"](doc))
-            subprocess.run(["/usr/bin/openssl", "pkeyutl", "-sign", "-rawin", "-inkey", cls.key,
-                            "-in", assets / "release.json", "-out", assets / "release.sig"], check=True)
+            assets, tag = signed_assets(tmp, cls.key, serial)
             output = cls.base / ("media" + str(serial))
             PACKAGE["build"](assets, cls.public, tag, cls.admin_key, output,
-                             {"power": tmp.root / "system/power"})
+                             {name: tmp.root / "system" / name for name in ("armada-update", "power")})
             script = output / "wdeck-admin"
             subprocess.run(["/usr/bin/openssl", "pkeyutl", "-verify", "-rawin", "-pubin",
                             "-inkey", cls.admin_public, "-in", script, "-sigfile", output / "wdeck-admin.sig"],
@@ -178,6 +184,25 @@ class Admin(unittest.TestCase):
             self.run_action("setup")
         self.assertFalse(self.item.state.exists())
 
+    def test_reject_signed_unit_or_policy_different_from_audited_installer(self):
+        for name in ("service", "policy.rules"):
+            with self.subTest(member=name):
+                tmp = fmt.Format()
+                tmp.setUp()
+                self.addCleanup(tmp.doCleanups)
+                shutil.copytree(self.tree, tmp.root, dirs_exist_ok=True)
+                member = tmp.root / "system/armada-update" / name
+                member.write_bytes(member.read_bytes() + b"\n")
+                (tmp.root / fmt.INSTALL["LAYOUT"]).unlink()
+                (tmp.root / "SHA256SUMS").unlink()
+                fmt.INSTALL["write_layout"](tmp.root, "armada-aarch64")
+                fmt.seal(tmp.root)
+                assets, tag = signed_assets(tmp, self.key, 50)
+                output = tmp.base / "media"
+                with self.assertRaisesRegex(SystemExit, "Installer differs from release: " + name):
+                    PACKAGE["build"](assets, self.public, tag, self.admin_key, output, {})
+                self.assertFalse(output.exists())
+
     def test_jump_upgrade_revoke_reenroll_and_reject_downgrade(self):
         self.install()
         before = self.item.snapshot()
@@ -189,12 +214,101 @@ class Admin(unittest.TestCase):
         self.assertTrue(all(not p.exists() for p in self.item.managed))
         self.assertFalse(self.host.active)
         self.assertEqual(API["decode"](self.item.snapshot()["retired"])["high"], 57)
+        marker = self.item.paths["proof"][0]
+        self.assertEqual(marker.read_bytes(), f"wdeck-system-retired-v1 {os.getuid()} {fixtures.BOARD}\n".encode())
+        self.assertEqual(stat.S_IMODE(marker.lstat().st_mode), 0o644)
+        self.assertEqual(marker.lstat().st_nlink, 1)
         self.start(50)
         with self.assertRaisesRegex(RuntimeError, "older"):
             self.run_action("provision")
         self.start(57)
         self.run_action("setup")
+        self.assertFalse(marker.exists())
         self.assertEqual(API["decode"](self.item.snapshot()["state"])["high"], 57)
+
+    def test_revoke_rechecks_both_groups_before_issuing_receipt(self):
+        self.install()
+        verify = self.host.verify
+        for key in ("system/armada-update/service", "system/power/lease"):
+            with self.subTest(key=key):
+                path, mode = self.paths[key]
+
+                def reappeared(active, external):
+                    verify(active, external)
+                    if not active:
+                        c.write_member(path, b"foreign", mode)
+
+                with patch.object(self.host, "verify", reappeared), self.assertRaisesRegex(
+                        RuntimeError, "component reappeared"):
+                    self.run_action("revoke")
+                self.assertFalse(self.item.paths["proof"][0].exists())
+                self.assertEqual(path.read_bytes(), b"foreign")
+                self.assertTrue(self.host.active)
+                path.unlink()
+
+    def test_retirement_receipt_commit_and_compensation(self):
+        self.install()
+        marker = self.item.paths["proof"][0]
+        with patch.object(self.item, "finish", side_effect=Cut), self.assertRaises(Cut):
+            self.run_action("revoke")
+        self.assertTrue(marker.is_file())
+        self.assertTrue(self.item.pending.is_dir())
+        self.run_action("recover")
+        self.assertFalse(marker.exists())
+        self.run_action("revoke")
+        token = marker.read_bytes()
+        with patch.object(self.host, "verify", side_effect=Cut), self.assertRaises(Cut):
+            self.run_action("setup")
+        self.assertFalse(marker.exists())
+        self.assertTrue(self.item.pending.is_dir())
+        self.run_action("recover")
+        self.assertEqual(marker.read_bytes(), token)
+        self.assertFalse(self.item.pending.exists())
+        marker.write_bytes(b"wrong owner")
+        with self.assertRaises(RuntimeError):
+            self.run_action("setup")
+        self.assertEqual(marker.read_bytes(), b"wrong owner")
+
+    def test_legacy_adoption_keeps_protected_images_after_helper_loss(self):
+        for key, (path, mode) in self.paths.items():
+            c.write_member(path, (self.tree / key).read_bytes(), mode)
+        self.install()
+        snapshot = self.item.snapshot()
+        state = API["decode"](snapshot["state"])
+        trust = API["decode"](snapshot["trust"])
+        material = admin.Material(API, trust, self.item.state, self.item.adapters)
+        backend = c.Components(material, lambda: fixtures.BOARD, Mock())
+        self.assertEqual(state["groups"].keys(), trust["legacy"].keys())
+        for name, image in state["groups"].items():
+            self.assertEqual(image["digest"], trust["legacy"][name])
+            self.assertEqual(material.verified(name, image), backend._files(name))
+        for key in ("system/armada-update/service", "system/power/lease"):
+            self.paths[key][0].unlink()
+        self.assertEqual({row["status"] for row in backend.inventory()["components"].values()}, {"missing"})
+        backend.authority.peer.return_value = fixtures.OWNER
+        binding = backend.reserve(fixtures.OWNER, "repair", ["armada-update"], [])
+        self.assertEqual(backend.cancel(fixtures.OWNER, *binding), c.CANCELLED)
+
+    def test_independently_approved_unmanaged_power_gains_no_lease_or_local_repair(self):
+        power = self.root / "old"
+        power.mkdir()
+        for key, (path, mode) in admin.power_adapter.targets.items():
+            data = (self.tree / key).read_bytes()
+            if key.endswith("/lease"):
+                data = data.replace(admin.power_adapter.PROTOCOL, b"# previous lease")
+            c.write_member(power / Path(key).name, data, mode)
+            c.write_member(path, data, mode)
+        self.item.trust["legacy"]["power"] = PACKAGE["legacy_digest"]("power", power)
+        self.install()
+        material = admin.Material(API, self.item.trust, self.item.state, self.item.adapters)
+        backend = c.Components(material, lambda: fixtures.BOARD, Mock())
+        with patch.object(admin.power_adapter, "request") as request:
+            self.assertEqual(backend.lease(fixtures.OWNER, "acquire", 10, 20), 2)
+            request.assert_not_called()
+        self.paths["system/power/lease"][0].unlink()
+        backend.authority.peer.return_value = fixtures.OWNER
+        with self.assertRaises(RuntimeError):
+            backend.reserve(fixtures.OWNER, "repair", ["power"], [])
 
     def test_untracked_or_changed_old_group_preserved(self):
         self.run_action("provision")
@@ -289,7 +403,7 @@ class Admin(unittest.TestCase):
 
     def test_interrupted_install_update_and_removal_preserve_prior_values(self):
         self.run_action("provision")
-        for serial, action in ((50, "setup"), (57, "setup"), (57, "revoke")):
+        for serial, action in ((50, "setup"), (57, "setup"), (57, "revoke"), (57, "setup")):
             with self.subTest(serial=serial, action=action):
                 self.start(serial)
                 self.run_action("provision")

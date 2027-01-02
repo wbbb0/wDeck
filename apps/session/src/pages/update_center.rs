@@ -3,8 +3,9 @@ use super::*;
 use crate::updater::frontend::{Action as FrontendAction, SourceKind};
 use crate::updater::{Destination, Progress, Proposal, Reboot, Schedule, Screen};
 use wdeck_device::armada::Action;
-use wdeck_launcher::steam_update::Phase;
+use wdeck_launcher::steam_update::Status as SteamStatus;
 mod components;
+mod steam;
 
 const UPDATE_BUSY: &str = "请退出游戏和 Steam，并等待其他任务完成";
 const REBOOT_UNVERIFIED: &str = "待重启的系统版本尚未核实";
@@ -274,35 +275,6 @@ impl Core {
         }
         .into()
     }
-    fn steam_summary(&self) -> String {
-        let u = &self.updater;
-        if u.steam_progress().is_some() {
-            return "处理中".into();
-        }
-        match u.phase {
-            Some(Phase::Pending) => return "等待重启 Steam".into(),
-            Some(Phase::Failed) => return "客户端更新失败".into(),
-            _ => {}
-        }
-        if u.client.checking() {
-            return "检查中".into();
-        }
-        if u.client.local.is_none() && !u.client.error.is_empty() {
-            return "无法读取".into();
-        }
-        if !u.client.error.is_empty() {
-            return "检查失败".into();
-        }
-        match (&u.client.local, u.latest()) {
-            (Some(l), Some(v)) if v > l.version => "有更新",
-            (Some(l), Some(v)) if v == l.version => "已是最新版本",
-            (Some(_), Some(_)) => "版本不同",
-            _ if u.client.busy() => "读取中",
-            _ if u.phase == Some(Phase::Ready) => "客户端已就绪",
-            _ => "未检查",
-        }
-        .into()
-    }
     fn hub(&self) -> Page {
         let u = &self.updater;
         let checking = self.update_checking();
@@ -359,13 +331,7 @@ impl Core {
             );
             self.armada_actions(&mut page);
         }
-        page.push(
-            Field::new("client", "Steam 客户端")
-                .child()
-                .glyph("steam")
-                .value(self.steam_summary()),
-        );
-        self.steam_actions(&mut page, false);
+        self.steam_fields(&mut page, false);
         let b = &u.banana;
         if b.supported() {
             let status = if b.checking() {
@@ -504,58 +470,6 @@ impl Core {
             }
         }
         page.push(row("checked", "上次成功检查", when(u.last(true))));
-        page
-    }
-
-    fn steam_actions(&self, page: &mut Page, details: bool) {
-        let u = &self.updater;
-        if let Some(p) = u.steam_progress() {
-            page.push(progress("steam.progress", &p));
-            return;
-        }
-        if self.run.steam_starting || self.pending_launch.contains_key("steam") {
-            page.push(progress("steam.progress", &"正在启动 Steam".into()));
-            return;
-        }
-        let running = self.tasks.present("steam");
-        let latest = u.latest().filter(|v| {
-            u.client.error.is_empty() && u.client.local.as_ref().is_some_and(|l| *v > l.version)
-        });
-        let field = if self.steam_restart_offer().is_some() {
-            Field::new("steam.restart", "重启 Steam").primary()
-        } else if let Some(version) = latest {
-            if running {
-                Field::new("steam.open", "转到 Steam 更新")
-                    .primary()
-                    .value(version.to_string())
-            } else {
-                Field::new("steam.update", "启动 Steam 更新")
-                    .primary()
-                    .value(version.to_string())
-            }
-        } else if details {
-            Field::new("steam.open", "打开 Steam")
-        } else {
-            return;
-        };
-        page.push(field.action().glyph("steam").unavailable_if(
-            u.active() || u.frontend.writing() || u.restart.is_some(),
-            "更新任务进行中",
-        ));
-    }
-
-    fn steam_page(&self) -> Page {
-        let u = &self.updater;
-        let mut page = Page::new("updates.steam", "Steam 客户端");
-        if u.steam_progress().is_none() {
-            page.note = self.steam_summary();
-            page.error = u.client.error.clone();
-        }
-        if let Some(local) = &u.client.local {
-            page.push(row("current", "当前版本", local.version.to_string()));
-        }
-        self.steam_actions(&mut page, true);
-        page.push(check_button(u.client.checking()));
         page
     }
 
@@ -885,7 +799,11 @@ impl Core {
             }
             Screen::Armada => self.armada_page(),
             Screen::ArmadaAdvanced => self.armada_advanced(),
-            Screen::Steam => self.steam_page(),
+            Screen::Steam => {
+                let mut page = Page::new("updates.steam", "Steam 客户端");
+                self.steam_fields(&mut page, true);
+                page
+            }
             Screen::Frontend => self.frontend_page(),
             Screen::Components => self.component_page(),
             Screen::Shortcut(state) => self.shortcut_confirm(*state),
@@ -949,12 +867,15 @@ impl Core {
                 Field::new("proxy", "网络代理").jump(),
             ]),
             Screen::Confirm(c) => prompt(c),
-            Screen::RestartSteam(_) => confirm(
+            Screen::RestartSteam(offer) if self.steam_restart_offer() == Some(offer) => confirm(
                 "重启 Steam？",
-                "Steam 将在客户端重启时应用待安装更新。",
+                "将正常退出并重新启动 Steam，由客户端应用更新。",
                 "重启 Steam",
                 false,
             ),
+            Screen::RestartSteam(_) => Page::new("updates.confirm", "客户端状态已变化")
+                .style(Style::Confirm)
+                .fields([Field::new("cancel", "返回").cancel()]),
             Screen::Reboot(reboot) if self.reboot_current(reboot) => {
                 self.confirm_page("restart")
             }
@@ -968,17 +889,17 @@ impl Core {
                 && u.frontend.status.as_ref().is_some_and(|s| s.needs_system());
             let field = Field::new(
                 "updates.refresh",
-                if blocked {
-                    "重新核验"
-                } else {
-                    "刷新状态"
+                match screen {
+                    Screen::Steam => "重新读取",
+                    _ if blocked => "重新核验",
+                    _ => "刷新状态",
                 },
             );
             let busy = match screen {
                 Screen::Frontend | Screen::FrontendAdvanced => u.frontend.busy(),
                 Screen::Banana(..) | Screen::BananaAdvanced => u.banana.busy(),
                 Screen::Armada | Screen::ArmadaAdvanced => u.active() || u.system.busy(),
-                Screen::Steam => u.client.busy(),
+                Screen::Steam => u.client.busy() || u.steam_updating() || u.restart.is_some(),
                 _ => false,
             };
             page.push(
@@ -1175,6 +1096,9 @@ impl Core {
             (Screen::Advanced, "updates.diagnostics") => return self.push(r, View::Diagnostics),
             (Screen::Advanced, "updates.check") => self.scan_runtimes(),
             (Screen::Preferences, _) => self.updater.option(&self.db, key, value)?,
+            (Screen::Steam, "online") if self.updater.steam_status != SteamStatus::Verified => {
+                return self.render_page(r);
+            }
             (_, "online") => self.check_updates(screen),
             (Screen::Hub | Screen::Armada, "armada.reboot") => {
                 if let Some(reboot) = self.reboot_offer(key) {
@@ -1235,7 +1159,9 @@ impl Core {
                 }
                 return self.pop(r);
             }
-            (Screen::Hub | Screen::Steam, "steam.open" | "steam.update") => {
+            (Screen::Hub | Screen::Steam, "steam.open")
+                if steam::openable(self.updater.steam_status) =>
+            {
                 return self.steam();
             }
             (Screen::Hub | Screen::Steam, "steam.restart") => {

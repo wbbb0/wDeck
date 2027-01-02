@@ -7,7 +7,7 @@ pub use store::{
     apply_saved_calibrations, associate, copy, default_directions, delete, direction_title,
     install_schema, list, name, name_with_gamepad, preset, preset_with_gamepad, rename,
     system_shortcuts, validate_directions, Direction, DirectionBinding, LayoutInfo, LayoutPatch,
-    LayoutSource, DESKTOP_ID, GAMEPAD_ID,
+    LayoutSource, DESKTOP_ID, GAMEPAD_ID, XBOX_ID,
 };
 pub use ui::{LayoutEffect, LayoutSummary, Layouts, RuntimeLayout};
 
@@ -59,7 +59,6 @@ pub enum LayoutError {
     ReadOnly,
     Changed,
     Missing,
-    InUse,
     TooMany,
     Calibration,
 }
@@ -76,7 +75,6 @@ impl fmt::Display for LayoutError {
             Self::ReadOnly => "内置布局可以复制后编辑",
             Self::Changed => "页面或布局已变化，请重新打开",
             Self::Missing => "布局或设备已经移除",
-            Self::InUse => "布局已被默认设置、游戏或其他布局引用",
             Self::TooMany => "布局数量或继承层数已达上限",
             Self::Calibration => "还没有采集到完整的轴范围",
         })

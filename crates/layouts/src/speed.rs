@@ -12,10 +12,6 @@ pub(crate) struct Speed {
 }
 
 impl Speed {
-    pub const READING: Self = Self {
-        left: 400,
-        right: None,
-    };
     pub fn from_legacy(preset: &Preset) -> Option<Self> {
         if preset.mode != OutputMode::KeyboardMouse {
             return None;

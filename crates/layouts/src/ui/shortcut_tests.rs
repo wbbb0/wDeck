@@ -58,6 +58,8 @@ fn direction_key_follows_the_device_and_preserves_explicit_bindings() {
     for (device, key) in [(DeviceKind::PocketDs, "RC"), (DeviceKind::Odin3, "右背键")] {
         let mut e = Editor::new();
         e.ui.device = device;
+        let owner = Uuid::new_v4().to_string();
+        e.owner(&owner);
         e.enter(&["layout.effective"]);
         assert_eq!(
             e.page.field("layout.effective.BackRight").unwrap().value,
@@ -85,16 +87,19 @@ fn direction_key_follows_the_device_and_preserves_explicit_bindings() {
         e.enter(&["layout.save", "layout.effective"]);
         assert!(e.page.note.contains("方向指令不可用"));
         assert_eq!(
-            e.ui.preset(&e.db, None).unwrap().binding(Button::BackRight),
+            e.ui.preset(&e.db, Some(&owner))
+                .unwrap()
+                .binding(Button::BackRight),
             Binding::Disabled
         );
         e.enter(&[
             "layout.back",
             "layout.temporary_clear",
-            "layout.shortcuts",
-            "layout.shortcut.Up",
-            "layout.shortcut.move",
+            "layout.owner_edit",
+            "layout.layer",
             "layout.button.BackRight",
+            "layout.binding.tab.system",
+            "layout.binding.system.ToggleKeyboard",
         ]);
         assert!(e.page.note.contains("方向指令不可用"));
         e.enter(&["layout.back"]);
@@ -114,68 +119,21 @@ fn direction_key_follows_the_device_and_preserves_explicit_bindings() {
 }
 
 #[test]
-fn moving_conflicts_and_restore_are_one_cancelable_edit_across_builtins() {
-    let mut e = Editor::new();
-    let initial = e.shortcuts();
-    e.enter(&[
-        "layout.shortcuts",
-        "layout.shortcut.Up",
-        "layout.shortcut.move",
-    ]);
-    for key in [
-        "Home",
-        "QuickAccess",
-        "BackLeft",
-        "LeftTrigger",
-        "RightTrigger",
-    ] {
-        assert!(e.page.field(&format!("layout.button.{key}")).is_none());
-    }
-    e.enter(&["layout.button.Down"]);
-    assert!(e.page.note.contains("主屏键盘") && e.page.note.contains("系统监视器"));
-    e.enter(&["layout.shortcut.swap"]);
-    assert!(e
-        .page
-        .field("layout.shortcut.Down")
-        .unwrap()
-        .value
-        .contains("主屏键盘"));
-    assert_eq!(e.shortcuts(), initial);
-    e.enter(&[
-        "layout.back",
-        "layout.shortcuts",
-        "layout.shortcut.Up",
-        "layout.shortcut.move",
-        "layout.button.Down",
-        "layout.shortcut.replace",
-        "layout.save",
-    ]);
-    for base in [store::DESKTOP_ID, store::GAMEPAD_ID, store::XBOX_ID] {
-        let preset = store::resolve(&e.db, base).unwrap().0;
-        assert!(!preset.fn_bindings.contains_key(&Button::Up));
-        assert_eq!(preset.fn_bindings[&Button::Down], KEYBOARD);
-    }
-    e.enter(&[
-        "layout.shortcuts",
-        "layout.shortcut.Up",
-        "layout.shortcut.restore",
-        "layout.shortcut.Down",
-        "layout.shortcut.move",
-        "layout.button.South",
-        "layout.save",
-    ]);
-    assert_eq!(e.shortcuts()[&Button::South], KEYBOARD);
-    assert!(!e.shortcuts().contains_key(&Button::Down));
-    e.enter(&["layout.shortcuts", "layout.shortcut.reset", "layout.save"]);
-    assert_eq!(e.shortcuts(), initial);
-}
-
-#[test]
 fn picker_pages_and_rescans_never_reassign_a_stale_selection() {
     let mut e = Editor::new();
     let rows = (0..12000).map(|n| (format!("{n}.desktop"), format!("App {n}")));
-    e.ui.refresh_applications(&e.db, rows.clone()).unwrap();
-    e.enter(&["layout.shortcuts", "layout.shortcut.Up", SWITCH]);
+    e.page =
+        e.ui.refresh_applications(&e.db, rows.clone())
+            .unwrap()
+            .page
+            .unwrap();
+    e.enter(&[
+        "layout.preset.desktop",
+        "layout.layer",
+        "layout.button.Up",
+        "layout.binding.tab.system",
+        SWITCH,
+    ]);
     assert!(e.page.fields.len() <= 51);
     let stale = e.page.revision;
     let more = [("new.desktop".into(), "A".into())]
@@ -202,7 +160,7 @@ fn picker_pages_and_rescans_never_reassign_a_stale_selection() {
     e.page = e.ui.refresh_applications(&e.db, []).unwrap().page.unwrap();
     assert!(e
         .page
-        .field("layout.shortcut.Up")
+        .field("layout.button.Up")
         .unwrap()
         .value
         .contains("暂不可用"));
@@ -216,10 +174,12 @@ fn picker_pages_and_rescans_never_reassign_a_stale_selection() {
             .unwrap()
             .page
             .unwrap();
+    e.enter(&["layout.save"]);
+    let key = e.page.cursor.clone();
     e.enter(&[
-        "layout.save",
-        "layout.shortcuts",
-        "layout.shortcut.Up",
+        &key,
+        "layout.button.Up",
+        "layout.binding.tab.system",
         SWITCH,
     ]);
     let old = e.page.revision;
@@ -228,12 +188,15 @@ fn picker_pages_and_rescans_never_reassign_a_stale_selection() {
     e.enter(&[
         "layout.back",
         "layout.back",
-        "layout.shortcut.Down",
+        "layout.button.Down",
         "layout.binding.disable",
         "layout.save",
     ]);
     assert_eq!(
-        e.shortcuts()[&Button::Up],
+        store::resolve(&e.db, key.strip_prefix("layout.preset.").unwrap())
+            .unwrap()
+            .0
+            .fn_bindings[&Button::Up],
         Binding::SwitchApplication {
             id: "48.desktop".into()
         }
@@ -241,58 +204,15 @@ fn picker_pages_and_rescans_never_reassign_a_stale_selection() {
 }
 
 #[test]
-fn game_draft_reviews_global_revision_and_retains_explicit_equal_and_null() {
+fn draft_shortcuts_and_launch_selection_have_disjoint_permits() {
     let mut e = Editor::new();
-    let owner = Uuid::new_v4().to_string();
-    e.owner(&owner);
     e.enter(&[
-        "layout.owner_edit",
+        "layout.preset.desktop",
         "layout.layer",
-        "layout.button.Up",
+        "layout.button.Down",
         "layout.binding.tab.system",
-        "layout.binding.system.ToggleKeyboard",
-        "layout.button.Down",
-        "layout.binding.inherit",
+        SWITCH,
     ]);
-    e.page = e.ui.resume(&e.db, None).unwrap().page.unwrap();
-    e.enter(&[
-        "layout.shortcuts",
-        "layout.shortcut.Up",
-        "layout.binding.disable",
-        "layout.save",
-    ]);
-    e.owner(&owner);
-    assert!(e
-        .ui
-        .edit(&e.db, e.page.revision, "layout.save", "")
-        .is_err());
-    e.enter(&["layout.review", "layout.save", "layout.effective"]);
-    for key in ["layout.effective.Up", "layout.effective.Down"] {
-        assert!(e.page.field(key).unwrap().detail.contains("游戏覆盖"));
-    }
-    let preset = e.ui.preset(&e.db, Some(&owner)).unwrap();
-    assert_eq!(preset.fn_bindings[&Button::Up], KEYBOARD);
-    assert!(!preset.fn_bindings.contains_key(&Button::Down));
-    e.enter(&[
-        "layout.back",
-        "layout.owner_edit",
-        "layout.layer",
-        "layout.button.Up",
-        "layout.binding.follow",
-        "layout.button.Down",
-        "layout.binding.follow",
-        "layout.save",
-    ]);
-    assert_eq!(
-        e.ui.preset(&e.db, Some(&owner)).unwrap().fn_bindings,
-        e.shortcuts()
-    );
-}
-
-#[test]
-fn global_shortcuts_and_launch_selection_have_disjoint_permits() {
-    let mut e = Editor::new();
-    e.enter(&["layout.shortcuts", "layout.shortcut.Down", SWITCH]);
     let old = e.page.revision;
     let owner = Uuid::new_v4().to_string();
     let launch = e.ui.open_launch(&e.db, &owner).unwrap().page.unwrap();
@@ -310,55 +230,13 @@ fn global_shortcuts_and_launch_selection_have_disjoint_permits() {
     e.enter(&[&format!("layout.app.{STEAM_APP_ID}"), "layout.save"]);
     assert!(e.ui.needs_choice(&e.db, &owner).unwrap());
     assert_eq!(
-        e.shortcuts()[&Button::Down],
+        store::resolve(&e.db, e.page.cursor.strip_prefix("layout.preset.").unwrap())
+            .unwrap()
+            .0
+            .fn_bindings[&Button::Down],
         Binding::SwitchApplication {
             id: STEAM_APP_ID.into()
         }
-    );
-}
-
-#[test]
-fn reset_restores_a_shortcut_and_explicit_base_masks_later_global_moves() {
-    let mut e = Editor::new();
-    let owner = Uuid::new_v4().to_string();
-    e.owner(&owner);
-    e.enter(&["layout.owner_edit", "layout.layer"]);
-    assert!(e.page.field("layout.reset.Up").is_none());
-    e.enter(&[
-        "layout.button.Up",
-        "layout.binding.disable",
-        "layout.reset.Up",
-    ]);
-    assert!(e.page.note.contains("跟随上一级") && e.page.note.contains("主屏键盘"));
-    e.enter(&[
-        "layout.reset.confirm",
-        "layout.button.South",
-        "layout.binding.inherit",
-        "layout.save",
-    ]);
-    e.page = e.ui.resume(&e.db, None).unwrap().page.unwrap();
-    e.enter(&[
-        "layout.shortcuts",
-        "layout.shortcut.Up",
-        "layout.shortcut.move",
-        "layout.button.South",
-        "layout.save",
-    ]);
-    assert_eq!(e.shortcuts()[&Button::South], KEYBOARD);
-    let game = e.ui.preset(&e.db, Some(&owner)).unwrap();
-    assert!(!game.fn_bindings.contains_key(&Button::South));
-    assert!(!game.fn_bindings.contains_key(&Button::Up));
-    e.owner(&owner);
-    e.enter(&[
-        "layout.owner_edit",
-        "layout.layer",
-        "layout.button.South",
-        "layout.binding.follow",
-        "layout.save",
-    ]);
-    assert_eq!(
-        e.ui.preset(&e.db, Some(&owner)).unwrap().fn_bindings[&Button::South],
-        KEYBOARD
     );
 }
 
@@ -408,11 +286,8 @@ fn migrated_base_reset_restores_system_default_unless_fn_fallback_was_explicit()
         e.db.execute_batch("DROP TABLE wdeck_layout_shortcuts_v1")
             .unwrap();
         store::install_schema(&e.db).unwrap();
-        e.enter(&[
-            "layout.library",
-            &format!("layout.preset.{id}"),
-            "layout.edit",
-        ]);
+        e.page = e.ui.open(&e.db, None).unwrap().page.unwrap();
+        e.enter(&[&format!("layout.preset.{id}")]);
         if explicit {
             e.enter(&[
                 "layout.layer",
@@ -446,12 +321,8 @@ fn migrated_base_reset_restores_system_default_unless_fn_fallback_was_explicit()
 fn legacy_gamepad_only_exposes_supported_fn_keys_and_actions() {
     let mut e = Editor::new();
     let id = store::copy(&e.db, store::GAMEPAD_ID, "Virtual", true).unwrap();
-    e.enter(&[
-        "layout.library",
-        &format!("layout.preset.{id}"),
-        "layout.edit",
-        "layout.layer",
-    ]);
+    e.page = e.ui.open(&e.db, None).unwrap().page.unwrap();
+    e.enter(&[&format!("layout.preset.{id}"), "layout.layer"]);
     assert!(e.page.field("layout.button.LeftTrigger").is_none());
     e.enter(&["layout.button.South"]);
     for key in [
@@ -472,6 +343,9 @@ fn legacy_gamepad_only_exposes_supported_fn_keys_and_actions() {
 
 impl Editor {
     fn directions(&mut self) {
+        if self.ui.owner.is_none() {
+            self.owner(&Uuid::new_v4().to_string());
+        }
         self.enter(&[
             "layout.temporary_edit",
             "layout.options",
@@ -582,7 +456,9 @@ fn manual_instruction_edit_checks_both_prefixes_and_bounds_without_a_pad() {
     assert!(e.page.field("layout.directions.6").is_some());
     e.enter(&["layout.back", "layout.back", "layout.back"]);
     assert_eq!(
-        e.ui.runtime(&e.db, None, None).unwrap().directions,
+        e.ui.runtime(&e.db, e.ui.owner.as_deref(), None)
+            .unwrap()
+            .directions,
         crate::default_directions()
     );
 }
@@ -781,7 +657,9 @@ fn instruction_recording_lives_for_one_observation_and_never_edits_the_saved_tab
     assert!(e.press(fourth, South).page.is_none());
     e.enter(&["layout.instruction.apply"]);
     assert_eq!(
-        e.ui.runtime(&e.db, None, None).unwrap().directions,
+        e.ui.runtime(&e.db, e.ui.owner.as_deref(), None)
+            .unwrap()
+            .directions,
         crate::default_directions()
     );
     e.enter(&["layout.directions.0"]);
@@ -792,7 +670,10 @@ fn instruction_recording_lives_for_one_observation_and_never_edits_the_saved_tab
     assert!(!e.ui.observing_device());
     e.enter(&["layout.back", "layout.back", "layout.back", "layout.save"]);
     assert_eq!(
-        e.ui.runtime(&e.db, None, None).unwrap().directions[0].sequence,
+        e.ui.runtime(&e.db, e.ui.owner.as_deref(), None)
+            .unwrap()
+            .directions[0]
+            .sequence,
         vec![Down, Right]
     );
 }

@@ -4,13 +4,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 use wdeck_input::{
-    Axis, AxisCalibration, Binding, Button, DeviceInfo, DeviceSelector, MouseButton, OutputMode,
-    Preset, StickConfig, StickMode, TriggerConfig, XboxStick,
+    Axis, AxisCalibration, Binding, Button, DeviceInfo, DeviceSelector, OutputMode, Preset,
+    StickConfig, TriggerConfig, XboxStick,
 };
 
 use companion::Scope;
 
 mod companion;
+mod copies;
+pub(crate) use copies::create;
+pub use copies::{copy, delete};
+pub(crate) use copies::{copy_base, delete_checked, delete_impact, DeleteImpact};
+#[cfg(test)]
+mod copy_tests;
 mod directions;
 pub use directions::{default_directions, direction_title, validate_directions, DirectionBinding};
 #[cfg(test)]
@@ -19,15 +25,15 @@ mod direction_tests;
 mod shortcut_tests;
 mod shortcuts;
 pub(crate) mod xbox;
+pub(crate) use shortcuts::shortcut_revision;
 pub use shortcuts::system_shortcuts;
-pub(crate) use shortcuts::{factory, put_shortcuts, shortcut_revision, shortcuts};
+#[cfg(test)]
+pub(crate) use shortcuts::{factory, put_shortcuts, shortcuts};
 
 pub const DESKTOP_ID: &str = "desktop";
-pub(crate) const XBOX_ID: &str = "xbox";
+pub const XBOX_ID: &str = "xbox";
 pub(crate) const XBOX_NAME: &str = "Xbox 手柄";
 pub const GAMEPAD_ID: &str = "gamepad";
-pub(crate) const VN_EXAMPLE_ID: &str = "example-vn";
-pub(crate) const VN_EXAMPLE_NAME: &str = "VN 阅读示例";
 const MAX_CUSTOM: i64 = 96;
 const MAX_ANCESTORS: usize = 16;
 
@@ -307,43 +313,6 @@ fn patch_direction_count(directions: &Option<BTreeMap<Direction, Option<Binding>
     directions.as_ref().map_or(1, BTreeMap::len)
 }
 
-pub(crate) fn vn_example() -> LayoutPatch {
-    LayoutPatch {
-        bindings: BTreeMap::from([
-            (
-                Button::West,
-                Binding::Scroll {
-                    horizontal: 0,
-                    vertical: 1,
-                },
-            ),
-            (
-                Button::North,
-                Binding::Scroll {
-                    horizontal: 0,
-                    vertical: -1,
-                },
-            ),
-            (
-                Button::RightShoulder,
-                Binding::MouseButton {
-                    button: MouseButton::Right,
-                },
-            ),
-        ]),
-        left_stick: Some(StickConfig {
-            speed: Speed::READING.left as f32,
-            exponent: 2.5,
-            ..StickConfig::for_mode(StickMode::Mouse)
-        }),
-        right_stick: Some(StickConfig {
-            speed: 12.0,
-            ..StickConfig::for_mode(StickMode::Scroll)
-        }),
-        ..LayoutPatch::default()
-    }
-}
-
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ModePatches {
@@ -466,7 +435,7 @@ pub fn preset_with_gamepad(
     owner: Option<&str>,
     allow_virtual_gamepad: bool,
 ) -> Result<Preset> {
-    Ok(configured(db, owner, allow_virtual_gamepad)?.1.preset.value)
+    Ok(saved_layout(db, owner, allow_virtual_gamepad)?.preset.value)
 }
 
 pub fn name(db: &Connection, owner: Option<&str>) -> Result<String> {
@@ -478,8 +447,16 @@ pub fn name_with_gamepad(
     owner: Option<&str>,
     allow_virtual_gamepad: bool,
 ) -> Result<String> {
-    let owner = load_owner(db, owner)?;
-    effective_named(db, &owner, allow_virtual_gamepad).map(|(_, layout)| layout.name)
+    Ok(saved_layout(db, owner, allow_virtual_gamepad)?.name)
+}
+
+fn saved_layout(db: &Connection, owner: Option<&str>, allow: bool) -> Result<ResolvedLayout> {
+    if let Some(id) = owner {
+        if uses_xbox(db, id)? {
+            return xbox::configured(db, id);
+        }
+    }
+    Ok(configured(db, owner, allow)?.1)
 }
 
 pub(crate) fn effective_base(
@@ -608,39 +585,35 @@ fn effective_named(
     owner: &OwnerRow,
     allow: bool,
 ) -> Result<(LayoutSource, ResolvedLayout)> {
-    let default = default_id(db)?;
+    // This path serves ordinary windows and clients without private Xbox
+    // output. Mapped Xbox patches are resolved separately by xbox::configured.
+    let usable = |mode| mode == OutputMode::KeyboardMouse || (allow && mode == OutputMode::Gamepad);
     let mut default_selection = LayoutSource::Default;
     if let Some(id) = owner.preset.as_deref() {
         let layout = resolve_layout(db, id)?;
-        if allow || layout.preset.mode == OutputMode::KeyboardMouse {
+        if usable(layout.preset.mode) {
             return Ok((LayoutSource::Installation, layout));
         }
         default_selection = LayoutSource::Fallback;
     }
-    let layout = resolve_layout(db, &default)?;
-    if allow || layout.preset.mode == OutputMode::KeyboardMouse {
-        return Ok((default_selection, layout));
+    let default = default_id(db)?;
+    if !xbox::is_xbox(db, &default)? {
+        let layout = resolve_layout(db, &default)?;
+        if usable(layout.preset.mode) {
+            return Ok((default_selection, layout));
+        }
     }
     Ok((LayoutSource::Fallback, resolve_layout(db, DESKTOP_ID)?))
 }
 
 pub fn list(db: &Connection, allow_virtual_gamepad: bool) -> Result<Vec<LayoutInfo>> {
-    ordered_list(db, allow_virtual_gamepad, false)
-}
-
-pub(crate) fn ordered_list(
-    db: &Connection,
-    allow_virtual_gamepad: bool,
-    example: bool,
-) -> Result<Vec<LayoutInfo>> {
-    library(db, allow_virtual_gamepad, false, example)
+    library(db, allow_virtual_gamepad, true)
 }
 
 pub(crate) fn library(
     db: &Connection,
     allow_virtual_gamepad: bool,
     show_xbox: bool,
-    example: bool,
 ) -> Result<Vec<LayoutInfo>> {
     let mut layouts = vec![LayoutInfo {
         id: DESKTOP_ID.into(),
@@ -648,14 +621,6 @@ pub(crate) fn library(
         base: None,
         mode: OutputMode::KeyboardMouse,
     }];
-    if allow_virtual_gamepad {
-        layouts.push(LayoutInfo {
-            id: GAMEPAD_ID.into(),
-            name: builtin_name(GAMEPAD_ID).into(),
-            base: None,
-            mode: OutputMode::Gamepad,
-        });
-    }
     if show_xbox {
         layouts.push(LayoutInfo {
             id: XBOX_ID.into(),
@@ -664,29 +629,41 @@ pub(crate) fn library(
             mode: OutputMode::MappedXbox,
         });
     }
-    let mut statement =
-        db.prepare("SELECT id,name,base FROM wdeck_layout_presets ORDER BY name_key,id LIMIT ?")?;
+    // Listing only needs identity, family and the previous custom order.
+    // Resolve actual bindings on demand, once per preview or assignment.
+    let mut statement = db.prepare_cached(
+        "SELECT p.id,p.name,p.base,x.preset IS NOT NULL FROM wdeck_layout_presets p
+         LEFT JOIN wdeck_layout_xbox_presets_v1 x ON x.preset=p.id
+         LEFT JOIN wdeck_layout_order o ON o.preset=p.id
+         ORDER BY o.position IS NULL,o.position,p.name_key,p.id LIMIT ?",
+    )?;
     let rows = statement.query_map([MAX_CUSTOM], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
+            row.get::<_, bool>(3)?,
         ))
     })?;
     for row in rows {
-        let (id, name, mut base) = row?;
-        let mode = if xbox::profile(db, &id)? {
-            if !show_xbox {
-                continue;
+        let (id, name, mut base, xbox) = row?;
+        let mode = match (xbox, base.as_str()) {
+            (true, _) => {
+                if base == GAMEPAD_ID {
+                    base = XBOX_ID.into();
+                }
+                OutputMode::MappedXbox
             }
-            if base == GAMEPAD_ID {
-                base = XBOX_ID.into();
-            }
-            OutputMode::MappedXbox
-        } else {
-            resolve(db, &id)?.0.mode
+            (false, DESKTOP_ID) => OutputMode::KeyboardMouse,
+            (false, GAMEPAD_ID) => OutputMode::Gamepad,
+            // Legacy copies can still refer to other custom profiles.
+            _ => resolve(db, &id)?.0.mode,
         };
-        if mode != OutputMode::Gamepad || allow_virtual_gamepad {
+        if match mode {
+            OutputMode::KeyboardMouse => true,
+            OutputMode::Gamepad => allow_virtual_gamepad,
+            OutputMode::MappedXbox => show_xbox,
+        } {
             layouts.push(LayoutInfo {
                 id,
                 name,
@@ -695,162 +672,7 @@ pub(crate) fn library(
             });
         }
     }
-    if example {
-        layouts.insert(
-            0,
-            LayoutInfo {
-                id: VN_EXAMPLE_ID.into(),
-                name: VN_EXAMPLE_NAME.into(),
-                base: None,
-                mode: OutputMode::KeyboardMouse,
-            },
-        );
-    }
-    let mut query = db.prepare("SELECT preset,position FROM wdeck_layout_order")?;
-    let order = query
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?
-        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-    if !order.is_empty() {
-        layouts.sort_by_key(|layout| order.get(&layout.id).copied().unwrap_or(i64::MAX));
-    }
     Ok(layouts)
-}
-
-/// Reorder only the displayed slots, leaving unavailable gamepad rows in place.
-pub(crate) fn reorder(
-    db: &Connection,
-    gamepad: bool,
-    xbox: bool,
-    source: &str,
-    before: Option<&str>,
-) -> Result<()> {
-    let tx = db.unchecked_transaction()?;
-    let all = library(&tx, true, true, true)?;
-    let visible = |layout: &LayoutInfo| match layout.mode {
-        OutputMode::MappedXbox => xbox,
-        OutputMode::Gamepad => gamepad,
-        _ => true,
-    };
-    let mut ids: Vec<_> = all
-        .iter()
-        .filter(|p| visible(p))
-        .map(|p| p.id.as_str())
-        .collect();
-    let old = ids
-        .iter()
-        .position(|&id| id == source)
-        .ok_or(LayoutError::Changed)?;
-    let moved = ids.remove(old);
-    let at = match before {
-        Some(next) => ids
-            .iter()
-            .position(|&id| id == next)
-            .ok_or(LayoutError::Changed)?,
-        None => ids.len(),
-    };
-    ids.insert(at, moved);
-    let mut reordered = ids.into_iter();
-    tx.execute("DELETE FROM wdeck_layout_order", [])?;
-    {
-        let mut insert =
-            tx.prepare("INSERT INTO wdeck_layout_order(preset,position) VALUES(?1,?2)")?;
-        for (position, layout) in all.iter().enumerate() {
-            let id = if visible(layout) {
-                reordered.next().ok_or(LayoutError::Changed)?
-            } else {
-                &layout.id
-            };
-            insert.execute(params![id, position as i64])?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-pub fn copy(
-    db: &Connection,
-    source: &str,
-    name: &str,
-    allow_virtual_gamepad: bool,
-) -> Result<String> {
-    create(db, source, name, allow_virtual_gamepad, None)
-}
-
-pub(crate) fn create(
-    db: &Connection,
-    source: &str,
-    name: &str,
-    allow_virtual_gamepad: bool,
-    edited: Option<&LayoutPatch>,
-) -> Result<String> {
-    let tx = db.unchecked_transaction()?;
-    // A regular desktop parent keeps the copied row readable by older versions.
-    let speed = if source == VN_EXAMPLE_ID {
-        Some(Speed::READING)
-    } else if edited.is_none() {
-        Speed::load(db, source)?
-    } else {
-        None
-    };
-    let (source, patch) = if source == VN_EXAMPLE_ID {
-        (DESKTOP_ID, vn_example())
-    } else {
-        (source, LayoutPatch::default())
-    };
-    let mode = validate_mode(db, source, allow_virtual_gamepad)?;
-    let mut ancestor = source.to_owned();
-    for _ in 0..MAX_ANCESTORS {
-        if matches!(ancestor.as_str(), DESKTOP_ID | GAMEPAD_ID | XBOX_ID) {
-            break;
-        }
-        ancestor = row(db, &ancestor)?.base;
-    }
-    if !matches!(ancestor.as_str(), DESKTOP_ID | GAMEPAD_ID | XBOX_ID) {
-        return Err(LayoutError::TooMany);
-    }
-    let count = db.query_row("SELECT COUNT(*) FROM wdeck_layout_presets", [], |row| {
-        row.get::<_, i64>(0)
-    })?;
-    if count >= MAX_CUSTOM {
-        return Err(LayoutError::TooMany);
-    }
-    let name = normalize_name(name)?;
-    let key = name.to_lowercase();
-    let preset_id = Uuid::new_v4().to_string();
-    let mut edited = edited.unwrap_or(&patch).clone();
-    resolve(&tx, source)?.0.apply(&edited)?;
-    let placeholder = LayoutPatch::default();
-    let actions = Scope::named(&preset_id, source).project(&mut edited, mode, &placeholder);
-    let xbox = mode == OutputMode::MappedXbox;
-    let result = db.execute(
-        "INSERT INTO wdeck_layout_presets(id,name,name_key,base,patch) VALUES(?1,?2,?3,?4,?5)",
-        params![
-            preset_id,
-            name,
-            key,
-            if source == XBOX_ID {
-                GAMEPAD_ID
-            } else {
-                source
-            },
-            encode(if xbox { &placeholder } else { &edited })?
-        ],
-    );
-    result.map_err(constraint_error)?;
-    if xbox {
-        xbox::save_profile(&tx, &preset_id, &edited)?;
-    }
-    actions.save(&tx, 1)?;
-    if let Some(speed) = speed {
-        speed.save(db, &preset_id)?;
-    }
-    if resolve(db, &preset_id)?.0.mode != mode {
-        return Err(LayoutError::Changed);
-    }
-    tx.commit()?;
-    Ok(preset_id)
 }
 
 pub fn rename(db: &Connection, id: &str, new_name: &str) -> Result<()> {
@@ -866,24 +688,6 @@ pub fn rename(db: &Connection, id: &str, new_name: &str) -> Result<()> {
         Ok(())
     } else {
         Err(LayoutError::ReadOnly)
-    }
-}
-
-pub fn delete(db: &Connection, id: &str) -> Result<()> {
-    row(db, id)?;
-    let changed = db.execute(
-        "DELETE FROM wdeck_layout_presets WHERE id=?1
-        AND NOT EXISTS (SELECT 1 FROM wdeck_layout_presets WHERE base=?1)
-        AND NOT EXISTS (SELECT 1 FROM wdeck_layout_default WHERE preset=?1)
-        AND NOT EXISTS (SELECT 1 FROM wdeck_layout_owners WHERE preset=?1)
-        AND NOT EXISTS (SELECT 1 FROM wdeck_layout_xbox_owners_v1 WHERE selected=?1)
-        AND NOT EXISTS (SELECT 1 FROM wdeck_layout_xbox_patches_v1 WHERE base=?1)",
-        [id],
-    )?;
-    if changed == 1 {
-        Ok(())
-    } else {
-        Err(LayoutError::InUse)
     }
 }
 
@@ -904,7 +708,7 @@ pub(crate) fn select(
     native: bool,
 ) -> Result<()> {
     if let Some(id) = id {
-        if matches!(id, XBOX_ID | xbox::GAME_XBOX_ID) || xbox::profile(db, id)? {
+        if id == xbox::GAME_XBOX_ID || owner.is_some() && xbox::is_xbox(db, id)? {
             let owner = owner
                 .filter(|_| native)
                 .ok_or(LayoutError::GamepadUnavailable)?;
@@ -947,10 +751,30 @@ pub(crate) fn choice(db: &Connection, owner: &str) -> Result<Option<bool>> {
         .optional()?)
 }
 
+/// A launch choice can explicitly follow the default (native=false, preset=NULL).
+/// Keep it distinct from the absence of a first-launch answer.
+pub(crate) fn uses_xbox(db: &Connection, owner: &str) -> Result<bool> {
+    if choice(db, owner)? == Some(true) {
+        return Ok(true);
+    }
+    Ok(xbox::inherited(db, owner)?.is_some())
+}
+
+fn owner_preset(db: &Connection, owner: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT preset FROM wdeck_layout_owners WHERE owner=?1",
+            [owner_id(owner)?],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
 pub(crate) fn assigned_id(db: &Connection, owner: Option<&str>) -> Result<Option<String>> {
     match owner {
         Some(owner) if choice(db, owner)? == Some(true) => xbox::assigned(db, owner).map(Some),
-        Some(owner) => Ok(owner_row(db, owner)?.preset),
+        Some(owner) => owner_preset(db, owner),
         None => default_id(db).map(Some),
     }
 }
@@ -1094,24 +918,13 @@ pub(crate) fn put_preset_patch(
 ) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     let row = raw_row(db, id)?;
-    resolve(db, &row.base)?.0.apply(&patch)?;
-    let mode = validate_mode(db, id, allow)?;
-    let mut patch = patch;
-    let actions = Scope::named(id, &row.base).project(&mut patch, mode, &row.patch);
-    let mut candidate = &patch;
-    let placeholder = LayoutPatch::default();
-    if mode == OutputMode::MappedXbox {
-        xbox::save_profile(&tx, id, &patch)?;
-        candidate = &placeholder;
-    }
-    let changed = tx.execute(
-        "UPDATE wdeck_layout_presets SET patch=?2,revision=revision+1 WHERE id=?1 AND revision=?3",
-        params![id, encode(candidate)?, expected],
-    )?;
-    if changed != 1 {
+    if row.revision != expected {
         return Err(LayoutError::Changed);
     }
-    actions.save(&tx, expected.checked_add(1).ok_or(LayoutError::Changed)?)?;
+    resolve(db, &row.base)?.0.apply(&patch)?;
+    let mode = validate_mode(db, id, allow)?;
+    copies::detach_children(&tx, id)?;
+    copies::replace_patch(&tx, id, &row, &row.base, mode, patch)?;
     tx.commit()?;
     Ok(())
 }
@@ -1120,10 +933,7 @@ pub(crate) fn lineage(db: &Connection, id: &str) -> Result<Vec<(String, i64)>> {
     let mut lineage = Vec::new();
     let mut current = id.to_owned();
     for _ in 0..=MAX_ANCESTORS {
-        if matches!(
-            current.as_str(),
-            DESKTOP_ID | GAMEPAD_ID | XBOX_ID | VN_EXAMPLE_ID
-        ) {
+        if matches!(current.as_str(), DESKTOP_ID | GAMEPAD_ID | XBOX_ID) {
             lineage.push((current, 0));
             return Ok(lineage);
         }

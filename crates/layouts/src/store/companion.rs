@@ -103,6 +103,23 @@ impl<'a> Scope<'a> {
             .transpose()
     }
 
+    pub(super) fn clear(self, db: &Connection) -> Result<()> {
+        let Self {
+            kind,
+            subject,
+            base,
+        } = self;
+        db.execute(
+            "DELETE FROM wdeck_layout_actions_v1 WHERE kind=?1 AND subject=?2 AND base=?3",
+            params![kind, subject, base],
+        )?;
+        db.execute(
+            "DELETE FROM wdeck_layout_directions_v1 WHERE kind=?1 AND subject=?2 AND base=?3",
+            params![kind, subject, base],
+        )?;
+        Ok(())
+    }
+
     pub(super) fn project(
         self,
         patch: &mut LayoutPatch,
@@ -156,10 +173,7 @@ impl Changes<'_> {
             subject,
             base,
         } = self.scope;
-        db.execute(
-            "DELETE FROM wdeck_layout_actions_v1 WHERE kind=?1 AND subject=?2 AND base=?3",
-            params![kind, subject, base],
-        )?;
+        self.scope.clear(db)?;
         for entry in self.entries {
             let path = self.scope.path(&entry)?;
             db.execute(
@@ -168,10 +182,6 @@ impl Changes<'_> {
                 params![kind, subject, base, path, revision, encode(&entry)?],
             )?;
         }
-        db.execute(
-            "DELETE FROM wdeck_layout_directions_v1 WHERE kind=?1 AND subject=?2 AND base=?3",
-            params![kind, subject, base],
-        )?;
         if let Some(table) = self.directions {
             validate_directions(&table)?;
             db.execute(

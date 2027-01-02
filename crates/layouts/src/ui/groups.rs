@@ -239,9 +239,7 @@ impl Layouts {
                 return Err(LayoutError::Changed);
             }
             let mut pointers = Vec::new();
-            if draft.target != EditTarget::Shortcuts
-                && effective.binding_for_layer(button, draft.fn_layer) == Binding::Pointer
-            {
+            if effective.binding_for_layer(button, draft.fn_layer) == Binding::Pointer {
                 let inherited = if draft.fn_layer {
                     &effective
                 } else {
@@ -261,8 +259,7 @@ impl Layouts {
                     set_binding(patch, lower, fn_layer, pointer, Some(Binding::Disabled));
                 }
                 if fn_layer {
-                    // An explicit base-layer choice must also mask shortcuts
-                    // that may move to this key in a later global edit.
+                    // Explicitly following the base layer masks inherited Fn bindings.
                     patch.fn_bindings.insert(button, binding);
                 } else {
                     set_binding(patch, lower, false, button, binding);

@@ -94,7 +94,7 @@ fn full_table_validation_rejects_ambiguous_sequences_and_unsafe_actions() {
 }
 
 #[test]
-fn whole_table_inheritance_explicit_close_and_reset_are_distinct() -> Result<()> {
+fn independent_table_copy_explicit_close_and_reset_are_distinct() -> Result<()> {
     let db = db();
     for base in [DESKTOP_ID, GAMEPAD_ID, XBOX_ID] {
         let inherited = resolve(&db, base)?.0;
@@ -113,7 +113,7 @@ fn whole_table_inheritance_explicit_close_and_reset_are_distinct() -> Result<()>
         put_preset_patch(&db, &named, patch(table("second.desktop")), 1, true)?;
         assert!(resolve(&db, &child)?.0.directions.is_empty());
         put_preset_patch(&db, &child, LayoutPatch::default(), 2, true)?;
-        assert_eq!(resolve(&db, &child)?.0.directions, table("second.desktop"));
+        assert_eq!(resolve(&db, &child)?.0.directions, default_directions());
         assert_eq!(resolve(&db, base)?.0.directions, default_directions());
     }
     Ok(())

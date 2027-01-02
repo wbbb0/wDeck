@@ -93,9 +93,6 @@ impl Layouts {
     pub(super) fn editor_page(&self, db: &Connection) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let stale = self.check_draft(db, draft).is_err();
-        if draft.target == EditTarget::Shortcuts {
-            return self.shortcut_page(draft, stale);
-        }
         let mut preset = draft.effective()?;
         if !stale {
             if let Some(speed) = self.editor_speed(db, draft)? {
@@ -106,29 +103,15 @@ impl Layouts {
         if !preset.directions.is_empty() {
             self.note_direction_conflict(&mut model.page, &preset);
         }
-        let review = stale
-            && draft.stamp.as_ref().is_some_and(|stamp| {
-                self.draft_stamp(db, &draft.target, draft.lower.mode)
-                    .as_ref()
-                    == Ok(stamp)
-            });
-        if review {
-            model.page.title = "系统快捷键已变化 · 草稿已保留".into();
-            model.add(
-                Field::new("layout.review", "重新核对").confirm(Emphasis::Primary),
-                Action::Review,
-            );
-        } else {
-            if stale {
-                model.page.title = "布局或运行实例已变化 · 草稿已保留".into();
-            }
-            model.add(
-                Field::new("layout.save", "保存布局")
-                    .confirm(Emphasis::Primary)
-                    .off(stale),
-                Action::Save,
-            );
+        if stale {
+            model.page.title = "布局或运行实例已变化 · 草稿已保留".into();
         }
+        model.add(
+            Field::new("layout.save", "保存布局")
+                .confirm(Emphasis::Primary)
+                .off(stale),
+            Action::Save,
+        );
         model.button("layout.layer", "切换编辑层", Action::ChangeLayer);
         model.button(
             "layout.options",
@@ -142,24 +125,11 @@ impl Layouts {
         } else {
             BindingTab::Gamepad
         };
-        let parts = self.editable_buttons().map(MapPart::Button).chain(
-            [false, true]
-                .into_iter()
-                .filter(|&right| self.has_stick(right))
-                .map(MapPart::Stick),
-        );
-        for part in parts {
-            if preset.mode == OutputMode::Gamepad
-                && draft.fn_layer
-                && !matches!(part, MapPart::Button(button) if button.shortcut_key())
-            {
-                continue;
-            }
+        for part in self.map_parts(&preset, draft.fn_layer) {
             let modifier = part.is_fn_source(&preset);
-            let (key, id, label, view) = match part {
+            let key = part.key();
+            let (label, view) = match part {
                 MapPart::Button(button) => (
-                    format!("layout.button.{button:?}"),
-                    format!("{button:?}"),
                     self.device_button_name(button),
                     if modifier {
                         View::EditorOptions
@@ -167,23 +137,18 @@ impl Layouts {
                         View::Binding(BindingSource::Button(button), binding_tab)
                     },
                 ),
-                MapPart::Stick(false) => (
-                    "layout.stick.left".into(),
-                    "left".into(),
-                    "左摇杆",
-                    View::Stick(false),
-                ),
-                MapPart::Stick(true) => (
-                    "layout.stick.right".into(),
-                    "right".into(),
-                    "右摇杆",
-                    View::Stick(true),
-                ),
+                MapPart::Stick(right) => {
+                    (if right { "右摇杆" } else { "左摇杆" }, View::Stick(right))
+                }
             };
             let mut reset = String::new();
             let overridden = !modifier && part.overridden(draft, &preset);
             if overridden {
-                reset = format!("layout.reset.{id}");
+                reset = match part {
+                    MapPart::Button(button) => format!("layout.reset.{button:?}"),
+                    MapPart::Stick(false) => "layout.reset.left".into(),
+                    MapPart::Stick(true) => "layout.reset.right".into(),
+                };
                 model.button(&reset, "恢复默认", Action::Open(View::Reset(part)));
             }
             let note = if modifier {
@@ -222,6 +187,21 @@ impl Layouts {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let preset = draft.effective()?;
         let mut model = Model::page("layout.options", "布局选项");
+        match &draft.target {
+            EditTarget::New(_) => model.add(
+                Field::new("layout.name", "预设名称")
+                    .value(&draft.title)
+                    .edit(64)
+                    .keep_edit(),
+                Action::DraftName,
+            ),
+            EditTarget::Named(id) if preset.mode.game_mappings() => model.button(
+                "layout.speed",
+                "摇杆鼠标灵敏度",
+                Action::Open(View::Sensitivity(id.clone())),
+            ),
+            _ => {}
+        }
         if let Some(button) = preset.fn_button {
             if let Some(binding) = preset.shortcuts.get(&button) {
                 model.page.note = format!(
@@ -429,9 +409,6 @@ impl Layouts {
     pub(super) fn binding_page(&self, source: BindingSource, tab: BindingTab) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let preset = draft.effective()?;
-        if draft.target == EditTarget::Shortcuts {
-            return self.shortcut_binding(draft, source.button().ok_or(LayoutError::Changed)?);
-        }
         let current = source.binding(self, &preset, draft.fn_layer);
         let role = source
             .button()
@@ -496,7 +473,7 @@ impl Layouts {
             if matches!(current, Binding::SwitchApplication { .. })
                 && matches!(
                     draft.target,
-                    EditTarget::Owner(_) | EditTarget::Temporary(Some(_))
+                    EditTarget::Owner(_) | EditTarget::Temporary(_)
                 )
             {
                 model.page.note.push_str(" · 返回键跟随目标布局");
@@ -720,11 +697,8 @@ impl Layouts {
 
     fn editor_speed(&self, db: &Connection, draft: &Draft) -> Result<Option<Speed>> {
         match &draft.target {
-            EditTarget::Shortcuts => Ok(None),
-            EditTarget::New(id) if id == store::VN_EXAMPLE_ID => Ok(Some(Speed::READING)),
-            EditTarget::New(_) => Speed::global(db).map(Some),
-            EditTarget::Named(id) => Speed::resolve(db, id).map(Some),
-            EditTarget::Owner(owner) | EditTarget::Temporary(Some(owner))
+            EditTarget::New(id) | EditTarget::Named(id) => Speed::resolve(db, id).map(Some),
+            EditTarget::Owner(owner) | EditTarget::Temporary(owner)
                 if draft.lower.mode == OutputMode::MappedXbox =>
             {
                 Ok(store::xbox::configured(db, owner)?.speed)
@@ -737,6 +711,23 @@ impl Layouts {
                 )
             }
         }
+    }
+
+    pub(super) fn map_parts(
+        &self,
+        preset: &Preset,
+        layer: bool,
+    ) -> impl Iterator<Item = MapPart> + '_ {
+        let restricted = preset.mode == OutputMode::Gamepad && layer;
+        self.editable_buttons()
+            .filter(move |button| !restricted || button.shortcut_key())
+            .map(MapPart::Button)
+            .chain(
+                [false, true]
+                    .into_iter()
+                    .filter(move |&right| !restricted && self.has_stick(right))
+                    .map(MapPart::Stick),
+            )
     }
 
     pub(super) fn editable_buttons(&self) -> impl Iterator<Item = Button> + '_ {
@@ -848,11 +839,24 @@ impl MapPart {
         }
     }
 
-    fn is_fn_source(self, preset: &Preset) -> bool {
+    pub(super) fn key(self) -> String {
+        match self {
+            Self::Button(button) => format!("layout.button.{button:?}"),
+            Self::Stick(false) => "layout.stick.left".into(),
+            Self::Stick(true) => "layout.stick.right".into(),
+        }
+    }
+
+    pub(super) fn is_fn_source(self, preset: &Preset) -> bool {
         matches!(self, Self::Button(button) if preset.fn_button == Some(button))
     }
 
-    fn map_value(self, layouts: &Layouts, preset: &store::LayoutPreset, fn_layer: bool) -> String {
+    pub(super) fn map_value(
+        self,
+        layouts: &Layouts,
+        preset: &store::LayoutPreset,
+        fn_layer: bool,
+    ) -> String {
         if let Self::Button(button) = self {
             if let Some(label) = views::button_role(layouts.system_keys(), preset, button) {
                 return label.into();
@@ -870,7 +874,7 @@ impl MapPart {
         }
     }
 
-    fn has_fn_override(self, preset: &Preset) -> bool {
+    pub(super) fn has_fn_override(self, preset: &Preset) -> bool {
         match self {
             Self::Button(button) => preset.fn_bindings.contains_key(&button),
             Self::Stick(right) => views::has_fn_stick(preset, right),

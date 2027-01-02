@@ -46,6 +46,7 @@ const SCREENSHOT_KEY: &str = "layout.binding.system.Screenshot";
 #[test]
 fn chassis_default_is_visible_on_both_layers_but_only_an_explicit_binding_persists() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let id = copy(&db, DESKTOP_ID, "Screenshot", false).unwrap();
     let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
     let patch = || {
@@ -57,16 +58,14 @@ fn chassis_default_is_visible_on_both_layers_but_only_an_explicit_binding_persis
         .unwrap()
     };
     let old = patch();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.effective", "");
     let extra = field(&page, "layout.effective.Extra");
     assert_eq!(extra.value, SCREENSHOT);
     assert_eq!(extra.detail, "机身默认");
     page = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
+    assert_eq!(preview(&page, &id, "layout.button.Extra").value, SCREENSHOT);
     edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
-    assert_eq!(field(&page, "layout.preview.Extra").value, SCREENSHOT);
-    edit(&mut ui, &db, &mut page, "layout.edit", "");
     assert_eq!(field(&page, "layout.button.Extra").value, SCREENSHOT);
     assert_eq!(map_item(&page, "layout.button.Extra").other, SCREENSHOT);
     for key in ["layout.button.Extra", "layout.binding.disable"] {
@@ -95,7 +94,7 @@ fn chassis_default_is_visible_on_both_layers_but_only_an_explicit_binding_persis
         }
     );
     for key in [
-        "layout.edit",
+        &format!("layout.preset.{id}"),
         "layout.button.Extra",
         "layout.binding.inherit",
         "layout.save",
@@ -116,6 +115,11 @@ fn inherited_extra_follows_the_child_modifier_in_hints_reset_and_saved_layout() 
     let parent = copy(&db, DESKTOP_ID, "Parent", false).unwrap();
     let child = copy(&db, &parent, "Child", false).unwrap();
     db.execute(
+        "UPDATE wdeck_layout_presets SET base=?1 WHERE id=?2",
+        [&parent, &child],
+    )
+    .unwrap();
+    db.execute(
         "UPDATE wdeck_layout_presets SET patch=?2 WHERE id=?1",
         [&parent, r#"{"fn_button":"extra"}"#],
     )
@@ -124,12 +128,7 @@ fn inherited_extra_follows_the_child_modifier_in_hints_reset_and_saved_layout() 
     associate(&db, Some(&owner), Some(&child), false).unwrap();
     let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    for key in [
-        "layout.library",
-        &format!("layout.preset.{child}"),
-        "layout.edit",
-        "layout.button.Extra",
-    ] {
+    for key in [&format!("layout.preset.{child}"), "layout.button.Extra"] {
         edit(&mut ui, &db, &mut page, key, "");
     }
     choose(&mut ui, &db, &mut page, "layout.fn.source", "LC");
@@ -164,7 +163,13 @@ fn inherited_extra_follows_the_child_modifier_in_hints_reset_and_saved_layout() 
                 .default_action(Button::Extra, Some((&saved, false))),
             Some(SystemAction::Screenshot)
         );
-        edit(&mut ui, &db, &mut page, "layout.edit", "");
+        edit(
+            &mut ui,
+            &db,
+            &mut page,
+            &format!("layout.preset.{child}"),
+            "",
+        );
     }
 }
 
@@ -266,11 +271,7 @@ fn named_xbox_game_and_temporary_screenshot_bindings_restore_the_builtin_mapping
         .unwrap();
     assert!(value.contains("screenshot"));
     page = ui.open(&db, None).unwrap().page.unwrap();
-    for key in ["layout.library", "layout.new"] {
-        edit(&mut ui, &db, &mut page, key, "");
-    }
-    choose(&mut ui, &db, &mut page, "layout.base", "Xbox 手柄");
-    edit(&mut ui, &db, &mut page, "layout.name", "Named screenshot");
+    new_xbox(&mut ui, &db, &mut page, "Named screenshot");
     for key in [
         "layout.layer",
         "layout.button.Extra",
@@ -326,9 +327,7 @@ fn named_xbox_game_and_temporary_screenshot_bindings_restore_the_builtin_mapping
         .unwrap();
     page = ui.open(&db, None).unwrap().page.unwrap();
     for key in [
-        "layout.library",
         &format!("layout.preset.{id}"),
-        "layout.edit",
         "layout.layer",
         "layout.button.Extra",
         "layout.binding.inherit",
@@ -383,6 +382,7 @@ fn map_item<'a>(page: &'a Page, key: &str) -> &'a MapItem {
 #[test]
 fn generic_editor_tracks_reported_controls_across_nodes() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
     let add = |id, buttons, axes| {
         InputEvent::DeviceAdded(DeviceInfo {
@@ -395,7 +395,7 @@ fn generic_editor_tracks_reported_controls_across_nodes() {
     };
     ui.event(&db, &add(1, vec![Button::South, Button::Home], vec![]))
         .unwrap();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
     assert_eq!(page.device_map.as_ref().unwrap().items.len(), 1);
     assert!(page.field("layout.button.South").is_some());
@@ -424,6 +424,7 @@ fn generic_editor_tracks_reported_controls_across_nodes() {
 #[test]
 fn device_map_and_fn_settings_only_authorize_available_controls() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     for (device, back_keys, ds_keys) in [
         (DeviceKind::PocketDs, true, true),
         (DeviceKind::Odin3, true, false),
@@ -431,7 +432,7 @@ fn device_map_and_fn_settings_only_authorize_available_controls() {
         (DeviceKind::Generic, false, false),
     ] {
         let mut ui = Layouts::default().with_device(device);
-        let mut page = ui.open(&db, None).unwrap().page.unwrap();
+        let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
         edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
         let map = page.device_map.as_ref().unwrap();
         assert_eq!(map.device, device);
@@ -487,8 +488,9 @@ fn device_map_and_fn_settings_only_authorize_available_controls() {
 #[test]
 fn fn_modifier_hotspot_opens_its_option_and_keeps_dormant_bindings() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
     edit(&mut ui, &db, &mut page, "layout.button.BackLeft", "");
     let Control::Choice { items, index } = &field(&page, "layout.fn.source").control else {
@@ -585,6 +587,11 @@ fn saved_layout_overrides_take_precedence_over_the_builtin_shortcut() {
     let db = db();
     let parent = copy(&db, DESKTOP_ID, "Existing parent", false).unwrap();
     let child = copy(&db, &parent, "Existing child", false).unwrap();
+    db.execute(
+        "UPDATE wdeck_layout_presets SET base=?1 WHERE id=?2",
+        [&parent, &child],
+    )
+    .unwrap();
     let owner = Uuid::new_v4().to_string();
     associate(&db, Some(&owner), Some(&child), false).unwrap();
     let update = |id: &str, patch: &str| {
@@ -659,9 +666,7 @@ fn preview_details_use_device_labels_and_include_fn_output() {
     let id = copy(&db, DESKTOP_ID, "Layer previews", false).unwrap();
     let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
     edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
-    edit(&mut ui, &db, &mut page, "layout.edit", "");
     edit(&mut ui, &db, &mut page, "layout.options", "");
     let Control::Choice { items, .. } = &field(&page, "layout.fn.source").control else {
         panic!("Fn source must be a choice");
@@ -675,10 +680,16 @@ fn preview_details_use_device_labels_and_include_fn_output() {
     edit(&mut ui, &db, &mut page, "layout.button.Share", "");
     edit(&mut ui, &db, &mut page, "layout.binding.keys", "Space");
     edit(&mut ui, &db, &mut page, "layout.save", "");
-    assert_eq!(field(&page, "layout.preview.BackLeft").label, "LC");
-    assert_eq!(field(&page, "layout.preview.BackLeft").value, "Fn 修饰键");
-    assert_eq!(field(&page, "layout.preview.South").value, "Enter · Fn Tab");
-    assert!(page.field("layout.preview.Share").is_some());
+    assert!(page.layout_library.as_ref().unwrap().fn_layer);
+    assert_eq!(
+        preview(&page, &id, "layout.button.BackLeft").value,
+        "Fn 修饰键"
+    );
+    assert_eq!(preview(&page, &id, "layout.button.South").value, "Tab");
+    assert!(!preview(&page, &id, "layout.button.South").inherited);
+    assert_eq!(preview(&page, &id, "layout.button.Share").value, "Space");
+    edit(&mut ui, &db, &mut page, "layout.layer", "");
+    assert_eq!(preview(&page, &id, "layout.button.South").value, "Enter");
 
     associate(&db, None, Some(&id), false).unwrap();
     let mut odin = Layouts::default().with_device(DeviceKind::Odin3);
@@ -690,7 +701,11 @@ fn preview_details_use_device_labels_and_include_fn_output() {
         axes: vec![],
     };
     odin.event(&db, &InputEvent::DeviceAdded(device)).unwrap();
-    let mut page = odin.open(&db, None).unwrap().page.unwrap();
+    let mut page = odin
+        .open(&db, Some(&Uuid::new_v4().to_string()))
+        .unwrap()
+        .page
+        .unwrap();
     edit(&mut odin, &db, &mut page, "layout.effective", "");
     assert!(page.field("layout.effective.Share").is_none());
     assert_eq!(field(&page, "layout.effective.BackLeft").label, "左背键");
@@ -717,8 +732,9 @@ fn preview_details_use_device_labels_and_include_fn_output() {
 #[test]
 fn stick_reset_preview_compares_changed_parameters() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
     edit(&mut ui, &db, &mut page, "layout.stick.left", "");
     edit(&mut ui, &db, &mut page, "layout.stick.deadzone", "25");
@@ -736,8 +752,9 @@ fn stick_reset_preview_compares_changed_parameters() {
 #[test]
 fn binding_categories_revoke_hidden_targets_and_keep_edit_layer() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
     edit(&mut ui, &db, &mut page, "layout.layer", "");
     edit(&mut ui, &db, &mut page, "layout.button.South", "");
@@ -781,7 +798,7 @@ fn binding_categories_revoke_hidden_targets_and_keep_edit_layer() {
     assert_eq!(map_item(&page, "layout.button.South").other, "Enter");
     edit(&mut ui, &db, &mut page, "layout.save", "");
     assert_eq!(
-        ui.preset(&db, None).unwrap().fn_bindings[&Button::South],
+        ui.preset(&db, Some(&fixture_owner)).unwrap().fn_bindings[&Button::South],
         Binding::MouseButton {
             button: MouseButton::Middle
         }
@@ -791,8 +808,9 @@ fn binding_categories_revoke_hidden_targets_and_keep_edit_layer() {
 #[test]
 fn group_menu_returns_to_the_original_category_and_rejects_stale_actions() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     for key in [
         "layout.temporary_edit",
         "layout.layer",
@@ -853,8 +871,9 @@ fn group_menu_returns_to_the_original_category_and_rejects_stale_actions() {
 #[test]
 fn group_schemes_preserve_other_bindings_when_a_direction_is_edited() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
     edit(&mut ui, &db, &mut page, "layout.options", "");
     let Control::Choice { items, .. } = &field(&page, "layout.fn.source").control else {
@@ -899,7 +918,7 @@ fn group_schemes_preserve_other_bindings_when_a_direction_is_edited() {
     assert_eq!(page.id, "layout.binding");
     edit(&mut ui, &db, &mut page, "layout.back", "");
     edit(&mut ui, &db, &mut page, "layout.save", "");
-    let preset = ui.preset(&db, None).unwrap();
+    let preset = ui.preset(&db, Some(&fixture_owner)).unwrap();
     assert_eq!(preset.fn_button, Some(Button::Up));
     assert!(!preset.bindings.contains_key(&Button::Up));
     assert_eq!(
@@ -925,8 +944,9 @@ fn group_schemes_preserve_other_bindings_when_a_direction_is_edited() {
 #[test]
 fn editing_pointer_direction_requires_confirmation_and_clears_continuous_group() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
     edit(&mut ui, &db, &mut page, "layout.button.Up", "");
     edit(&mut ui, &db, &mut page, "layout.binding.group", "");
@@ -940,7 +960,7 @@ fn editing_pointer_direction_requires_confirmation_and_clears_continuous_group()
     edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
     edit(&mut ui, &db, &mut page, "layout.group.confirm", "");
     edit(&mut ui, &db, &mut page, "layout.save", "");
-    let preset = ui.preset(&db, None).unwrap();
+    let preset = ui.preset(&db, Some(&fixture_owner)).unwrap();
     assert_eq!(preset.binding(Button::Up), Binding::Key { key: Key::Tab });
     for button in [Button::Left, Button::Right, Button::Down] {
         assert_eq!(preset.binding(button), Binding::Disabled);
@@ -950,8 +970,9 @@ fn editing_pointer_direction_requires_confirmation_and_clears_continuous_group()
 #[test]
 fn stick_custom_conversion_preserves_tuning_and_tests_direction_reset() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
     edit(&mut ui, &db, &mut page, "layout.stick.left", "");
     edit(&mut ui, &db, &mut page, "layout.stick.deadzone", "27");
@@ -974,7 +995,7 @@ fn stick_custom_conversion_preserves_tuning_and_tests_direction_reset() {
     assert_eq!(page.cursor, "layout.stick.custom");
     edit(&mut ui, &db, &mut page, "layout.back", "");
     edit(&mut ui, &db, &mut page, "layout.save", "");
-    let preset = ui.preset(&db, None).unwrap();
+    let preset = ui.preset(&db, Some(&fixture_owner)).unwrap();
     assert_eq!(preset.left_stick.mode, StickMode::Directions);
     assert_eq!(preset.left_stick.deadzone, 0.27);
     assert_eq!(
@@ -1002,7 +1023,10 @@ fn stick_custom_conversion_preserves_tuning_and_tests_direction_reset() {
     edit(&mut ui, &db, &mut page, "layout.reset.confirm", "");
     edit(&mut ui, &db, &mut page, "layout.save", "");
     assert_eq!(
-        ui.preset(&db, None).unwrap().left_stick.mode,
+        ui.preset(&db, Some(&fixture_owner))
+            .unwrap()
+            .left_stick
+            .mode,
         StickMode::Mouse
     );
 }
@@ -1059,8 +1083,9 @@ fn sparse_direction_overlays_track_base_and_round_trip_inheritance_tokens() {
 #[test]
 fn fn_stick_direction_edits_keep_digital_mode_after_base_mode_changes() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
     edit(&mut ui, &db, &mut page, "layout.stick.left", "");
     edit(&mut ui, &db, &mut page, "layout.stick.mode", "3");
@@ -1089,7 +1114,7 @@ fn fn_stick_direction_edits_keep_digital_mode_after_base_mode_changes() {
     edit(&mut ui, &db, &mut page, "layout.back", "");
     edit(&mut ui, &db, &mut page, "layout.save", "");
 
-    let changed = ui.preset(&db, None).unwrap();
+    let changed = ui.preset(&db, Some(&fixture_owner)).unwrap();
     assert_eq!(changed.stick_for_layer(0, false).mode, StickMode::Mouse);
     assert_eq!(changed.stick_for_layer(0, true).mode, StickMode::Directions);
     assert_eq!(
@@ -1110,7 +1135,7 @@ fn fn_stick_direction_edits_keep_digital_mode_after_base_mode_changes() {
     assert!(page.note.contains("继承基础层：移动鼠标"));
     edit(&mut ui, &db, &mut page, "layout.reset.confirm", "");
     edit(&mut ui, &db, &mut page, "layout.save", "");
-    let restored = ui.preset(&db, None).unwrap();
+    let restored = ui.preset(&db, Some(&fixture_owner)).unwrap();
     assert!(restored.fn_left_stick.is_none());
     assert!(restored.fn_stick_directions[0].is_none());
 }
@@ -1121,9 +1146,7 @@ fn existing_virtual_gamepad_editor_only_offers_supported_targets() {
     let id = copy(&db, GAMEPAD_ID, "Virtual pad", true).unwrap();
     let mut ui = Layouts::new(true).with_device(DeviceKind::PocketDs);
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
     edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
-    edit(&mut ui, &db, &mut page, "layout.edit", "");
     assert!(page.field("layout.layer").is_some());
     edit(&mut ui, &db, &mut page, "layout.button.Share", "");
     for button in Button::ALL {
@@ -1151,11 +1174,15 @@ fn fn_reset_masks_parent_override_and_preserves_other_parts_and_layers() {
     let db = db();
     let parent = copy(&db, DESKTOP_ID, "Fn parent", false).unwrap();
     let child = copy(&db, &parent, "Fn child", false).unwrap();
+    db.execute(
+        "UPDATE wdeck_layout_presets SET base=?1 WHERE id=?2",
+        [&parent, &child],
+    )
+    .unwrap();
     let owner = Uuid::new_v4().to_string();
     associate(&db, Some(&owner), Some(&child), false).unwrap();
     let mut ui = Layouts::default().with_device(DeviceKind::Odin3);
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
     edit(
         &mut ui,
         &db,
@@ -1163,7 +1190,6 @@ fn fn_reset_masks_parent_override_and_preserves_other_parts_and_layers() {
         &format!("layout.preset.{parent}"),
         "",
     );
-    edit(&mut ui, &db, &mut page, "layout.edit", "");
     edit(&mut ui, &db, &mut page, "layout.options", "");
     let Control::Choice { items, .. } = &field(&page, "layout.fn.source").control else {
         panic!("Fn source must be a choice");
@@ -1187,7 +1213,13 @@ fn fn_reset_masks_parent_override_and_preserves_other_parts_and_layers() {
     edit(&mut ui, &db, &mut page, "layout.button.LeftStick", "");
     edit(&mut ui, &db, &mut page, "layout.binding.disable", "");
     edit(&mut ui, &db, &mut page, "layout.save", "");
-    edit(&mut ui, &db, &mut page, "layout.back", "");
+    // Recreate an existing legacy child after the parent was edited.
+    db.execute(
+        "UPDATE wdeck_layout_presets SET base=?1 WHERE id=?2",
+        [&parent, &child],
+    )
+    .unwrap();
+    edit(&mut ui, &db, &mut page, "layout.layer", "");
     edit(
         &mut ui,
         &db,
@@ -1195,7 +1227,6 @@ fn fn_reset_masks_parent_override_and_preserves_other_parts_and_layers() {
         &format!("layout.preset.{child}"),
         "",
     );
-    edit(&mut ui, &db, &mut page, "layout.edit", "");
     assert!(!page.device_map.as_ref().unwrap().fn_layer);
     edit(&mut ui, &db, &mut page, "layout.button.South", "");
     edit(&mut ui, &db, &mut page, "layout.binding.keys", "Space");
@@ -1254,9 +1285,7 @@ fn base_reset_cannot_confirm_after_preset_revision_changes() {
     let id = copy(&db, DESKTOP_ID, "Reset validation", false).unwrap();
     let mut ui = Layouts::default();
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
     edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
-    edit(&mut ui, &db, &mut page, "layout.edit", "");
     edit(&mut ui, &db, &mut page, "layout.button.South", "");
     edit(&mut ui, &db, &mut page, "layout.binding.disable", "");
     edit(&mut ui, &db, &mut page, "layout.reset.South", "");
@@ -1271,15 +1300,19 @@ fn base_reset_cannot_confirm_after_preset_revision_changes() {
 }
 
 #[test]
-fn editing_a_parent_updates_inherited_fields_but_not_explicit_child_disables() {
+fn editing_a_legacy_parent_preserves_child_fields_and_explicit_disables() {
     let db = db();
     let install = Uuid::new_v4().to_string();
     let parent = copy(&db, DESKTOP_ID, "父布局", false).unwrap();
     let child = copy(&db, &parent, "子布局", false).unwrap();
+    db.execute(
+        "UPDATE wdeck_layout_presets SET base=?1 WHERE id=?2",
+        [&parent, &child],
+    )
+    .unwrap();
     associate(&db, Some(&install), Some(&child), false).unwrap();
     let mut ui = Layouts::new(false);
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
     edit(
         &mut ui,
         &db,
@@ -1287,7 +1320,6 @@ fn editing_a_parent_updates_inherited_fields_but_not_explicit_child_disables() {
         &format!("layout.preset.{child}"),
         "",
     );
-    edit(&mut ui, &db, &mut page, "layout.edit", "");
     edit(&mut ui, &db, &mut page, "layout.button.South", "");
     edit(&mut ui, &db, &mut page, "layout.binding.disable", "");
     assert_eq!(
@@ -1295,7 +1327,6 @@ fn editing_a_parent_updates_inherited_fields_but_not_explicit_child_disables() {
         Binding::Key { key: Key::Enter }
     );
     assert!(edit(&mut ui, &db, &mut page, "layout.save", "").changed);
-    edit(&mut ui, &db, &mut page, "layout.back", "");
     edit(
         &mut ui,
         &db,
@@ -1303,7 +1334,6 @@ fn editing_a_parent_updates_inherited_fields_but_not_explicit_child_disables() {
         &format!("layout.preset.{parent}"),
         "",
     );
-    edit(&mut ui, &db, &mut page, "layout.edit", "");
     edit(&mut ui, &db, &mut page, "layout.button.South", "");
     edit(
         &mut ui,
@@ -1319,15 +1349,12 @@ fn editing_a_parent_updates_inherited_fields_but_not_explicit_child_disables() {
         "已覆盖 · 继承值 Escape"
     );
     edit(&mut ui, &db, &mut page, "layout.save", "");
-    assert_eq!(
-        field(&page, "layout.preview.East").detail,
-        "已覆盖 · 继承值 Escape"
-    );
+    assert_eq!(preview(&page, &parent, "layout.button.East").value, "Space");
     let resolved = preset(&db, Some(&install)).unwrap();
     assert_eq!(resolved.binding(Button::South), Binding::Disabled);
     assert_eq!(
         resolved.binding(Button::East),
-        Binding::Key { key: Key::Space }
+        Binding::Key { key: Key::Escape }
     );
     assert_eq!(resolved.binding(Button::Home), Binding::Disabled);
     assert_eq!(name(&db, Some(&install)).unwrap(), "子布局");
@@ -1338,17 +1365,19 @@ fn editing_a_parent_updates_inherited_fields_but_not_explicit_child_disables() {
     edit(&mut ui, &db, &mut page, "layout.effective", "");
     assert_eq!(field(&page, "layout.effective.South").detail, "子布局");
     assert_eq!(field(&page, "layout.effective.South").value, "禁用");
-    assert_eq!(field(&page, "layout.effective.East").detail, "父布局");
-    assert_eq!(field(&page, "layout.effective.East").value, "Space");
+    assert_eq!(field(&page, "layout.effective.East").detail, "桌面键鼠");
+    assert_eq!(field(&page, "layout.effective.East").value, "Escape");
     assert_eq!(
         field(&page, "layout.effective.LeftShoulder").detail,
         "桌面键鼠"
     );
-    assert_eq!(delete(&db, &parent), Err(LayoutError::InUse));
-    assert_eq!(delete(&db, &child), Err(LayoutError::InUse));
-    associate(&db, Some(&install), None, false).unwrap();
-    delete(&db, &child).unwrap();
     delete(&db, &parent).unwrap();
+    assert_eq!(preset(&db, Some(&install)).unwrap(), resolved);
+    delete(&db, &child).unwrap();
+    assert_eq!(
+        preset(&db, Some(&install)).unwrap(),
+        preset(&db, None).unwrap()
+    );
 }
 
 #[test]
@@ -1431,7 +1460,7 @@ fn layout_names_default_associations_and_gamepad_permissions_are_protected() {
         copy(&db, GAMEPAD_ID, "Pad", false),
         Err(LayoutError::GamepadUnavailable)
     );
-    assert_eq!(list(&db, false).unwrap().len(), 2);
+    assert_eq!(list(&db, false).unwrap().len(), 3);
     let pad = copy(&db, GAMEPAD_ID, "Custom Pad", true).unwrap();
     associate(&db, None, Some(&pad), true).unwrap();
     assert_eq!(preset(&db, None).unwrap().mode, OutputMode::KeyboardMouse);
@@ -1445,7 +1474,8 @@ fn layout_names_default_associations_and_gamepad_permissions_are_protected() {
             ..Preset::gamepad()
         }
     );
-    assert_eq!(delete(&db, &pad), Err(LayoutError::InUse));
+    delete(&db, &pad).unwrap();
+    assert_eq!(name(&db, None).unwrap(), "桌面键鼠");
     let mut impossible = LayoutPatch::default();
     impossible
         .bindings
@@ -1457,52 +1487,54 @@ fn layout_names_default_associations_and_gamepad_permissions_are_protected() {
 }
 
 #[test]
-fn vn_example_copies_into_the_existing_layout_format() {
-    let db = db();
-    let install = Uuid::new_v4().to_string();
-    let mut ui = Layouts::default();
-    let mut page = ui.open(&db, Some(&install)).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
-    edit(&mut ui, &db, &mut page, "layout.preset.example-vn", "");
-    assert_eq!(field(&page, "layout.preview.North").value, "滚轮上 1");
-    assert_eq!(
-        field(&page, "layout.preview.North").detail,
-        "已覆盖 · 继承值 PageUp"
-    );
-    edit(&mut ui, &db, &mut page, "layout.copy", "");
-    edit(&mut ui, &db, &mut page, "layout.name", "我的阅读布局");
-    let layout = list(&db, false)
-        .unwrap()
-        .into_iter()
-        .find(|layout| layout.name == "我的阅读布局")
-        .unwrap();
-    assert_eq!(layout.base.as_deref(), Some(DESKTOP_ID));
-    associate(&db, Some(&install), Some(&layout.id), false).unwrap();
-    assert_eq!(
-        ui.preset(&db, None).unwrap(),
-        wdeck_layouts::system_shortcuts(&db).unwrap()
-    );
-
-    edit(&mut ui, &db, &mut page, "layout.speed", "");
-    edit(&mut ui, &db, &mut page, "mouse.left", "250");
-    ui.back(&db).unwrap();
-    let second = copy(&db, "example-vn", "另一份阅读布局", false).unwrap();
-    let other = Uuid::new_v4().to_string();
-    associate(&db, Some(&other), Some(&second), false).unwrap();
-    assert_eq!(
-        ui.preset(&db, Some(&other)).unwrap().left_stick.speed,
-        400.0
-    );
-    let game = ui.preset(&db, Some(&install)).unwrap();
-    assert_eq!(game.left_stick.speed, 250.0);
-    assert_eq!(game.right_stick.mode, StickMode::Scroll);
-}
-
-#[test]
 fn vn_keys_pointer_and_scroll_follow_the_focused_receiver() {
     let db = db();
     let install = Uuid::new_v4().to_string();
-    let layout = copy(&db, "example-vn", "阅读布局", false).unwrap();
+    let layout = copy(&db, DESKTOP_ID, "阅读布局", false).unwrap();
+    // Existing reading layouts remain usable after retiring the example entry.
+    let patch = LayoutPatch {
+        bindings: BTreeMap::from([
+            (
+                Button::West,
+                Binding::Scroll {
+                    horizontal: 0,
+                    vertical: 1,
+                },
+            ),
+            (
+                Button::North,
+                Binding::Scroll {
+                    horizontal: 0,
+                    vertical: -1,
+                },
+            ),
+            (
+                Button::RightShoulder,
+                Binding::MouseButton {
+                    button: MouseButton::Right,
+                },
+            ),
+        ]),
+        left_stick: Some(StickConfig {
+            exponent: 2.5,
+            ..StickConfig::for_mode(StickMode::Mouse)
+        }),
+        right_stick: Some(StickConfig {
+            speed: 12.0,
+            ..StickConfig::for_mode(StickMode::Scroll)
+        }),
+        ..LayoutPatch::default()
+    };
+    db.execute(
+        "UPDATE wdeck_layout_presets SET patch=?1 WHERE id=?2",
+        [&serde_json::to_string(&patch).unwrap(), &layout],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO wdeck_layout_mouse(preset,speed) VALUES(?1,400)",
+        [&layout],
+    )
+    .unwrap();
     associate(&db, Some(&install), Some(&layout), false).unwrap();
     let ui = Layouts::default();
     let (worker, physical, output) = spawn_simulated().unwrap();
@@ -1658,7 +1690,7 @@ fn independent_layout_contexts_keep_drafts_but_never_reuse_a_page_or_device_gran
     ui.event(&db, &InputEvent::DeviceAdded(fixture_pad()))
         .unwrap();
     let mut global = ui.resume(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut global, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut global, "layout.preset.desktop", "");
     edit(&mut ui, &db, &mut global, "layout.button.South", "");
     edit(&mut ui, &db, &mut global, "layout.binding.keys", "Tab");
     let mut game = ui.resume(&db, Some(&a)).unwrap().page.unwrap();
@@ -1670,12 +1702,12 @@ fn independent_layout_contexts_keep_drafts_but_never_reuse_a_page_or_device_gran
     let old = edit(&mut ui, &db, &mut other, "layout.device.22", "")
         .start_observation
         .unwrap();
-    let speed = ui.open_sensitivity(&db).unwrap();
+    let speed = ui.open_launch(&db, &a).unwrap();
     assert!(matches!(
         speed.commands.as_slice(),
         [InputCommand::StopObservation(stopped)] if *stopped == old
     ));
-    assert_eq!(speed.page.unwrap().id, "layout.speed");
+    assert_eq!(speed.page.unwrap().id, "layout.launch");
     assert!(ui.back(&db).unwrap().back);
     let launch = ui.open_launch(&db, &a).unwrap().page.unwrap();
     assert_eq!(launch.id, "layout.launch");
@@ -1696,6 +1728,8 @@ fn independent_layout_contexts_keep_drafts_but_never_reuse_a_page_or_device_gran
     let mut restored = ui.resume(&db, None).unwrap().page.unwrap();
     assert_eq!(restored.device_map, global.device_map);
     edit(&mut ui, &db, &mut restored, "layout.save", "");
+    let set = restored.cursor.replace("layout.preset.", "layout.default.");
+    edit(&mut ui, &db, &mut restored, &set, "");
     assert_eq!(
         ui.preset(&db, None).unwrap().binding(Button::South),
         Binding::Key { key: Key::Tab }
@@ -1734,7 +1768,6 @@ fn resumed_draft_does_not_overwrite_another_contexts_shared_preset() {
         let mut page = ui.resume(&db, Some(owner)).unwrap().page.unwrap();
         edit(&mut ui, &db, &mut page, "layout.library", "");
         edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
-        edit(&mut ui, &db, &mut page, "layout.edit", "");
         edit(&mut ui, &db, &mut page, "layout.button.South", "");
         edit(&mut ui, &db, &mut page, "layout.binding.keys", key);
         if owner == &b {
@@ -1766,14 +1799,13 @@ fn suspended_game_override_rechecks_its_parent_but_tracks_independent_speed_chan
     edit(&mut ui, &db, &mut page, "layout.owner_edit", "");
     edit(&mut ui, &db, &mut page, "layout.button.South", "");
     edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
-    let mut speed = ui.open_sensitivity(&db).unwrap().page.unwrap();
+    let mut speed = ui.open(&db, None).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut speed, "mouse.left", "1500");
     page = ui.resume(&db, Some(&game)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.save", "");
     assert_eq!(ui.preset(&db, Some(&game)).unwrap().left_stick.speed, 1500.);
     edit(&mut ui, &db, &mut page, "layout.owner_edit", "");
     let mut global = ui.resume(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut global, "layout.library", "");
     edit(
         &mut ui,
         &db,
@@ -1781,7 +1813,6 @@ fn suspended_game_override_rechecks_its_parent_but_tracks_independent_speed_chan
         &format!("layout.preset.{id}"),
         "",
     );
-    edit(&mut ui, &db, &mut global, "layout.edit", "");
     edit(&mut ui, &db, &mut global, "layout.button.East", "");
     edit(&mut ui, &db, &mut global, "layout.binding.keys", "Space");
     edit(&mut ui, &db, &mut global, "layout.save", "");
@@ -1799,20 +1830,25 @@ fn suspended_game_override_rechecks_its_parent_but_tracks_independent_speed_chan
 #[test]
 fn observation_interruption_retains_the_mapping_draft() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
     edit(&mut ui, &db, &mut page, "layout.button.South", "");
     edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
     let stop = ui.stop_observation(&db).unwrap();
     assert!(stop.commands.is_empty() && stop.page.is_none());
     assert_ne!(
-        ui.preset(&db, None).unwrap().binding(Button::South),
+        ui.preset(&db, Some(&fixture_owner))
+            .unwrap()
+            .binding(Button::South),
         Binding::Key { key: Key::Tab }
     );
     edit(&mut ui, &db, &mut page, "layout.save", "");
     assert_eq!(
-        ui.preset(&db, None).unwrap().binding(Button::South),
+        ui.preset(&db, Some(&fixture_owner))
+            .unwrap()
+            .binding(Button::South),
         Binding::Key { key: Key::Tab }
     );
 }
@@ -1820,10 +1856,11 @@ fn observation_interruption_retains_the_mapping_draft() {
 #[test]
 fn only_the_current_observer_can_lose_its_sampling_channel() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
     ui.event(&db, &InputEvent::DeviceAdded(fixture_pad()))
         .unwrap();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.devices", "");
     let test = edit(&mut ui, &db, &mut page, "layout.device.22", "")
         .start_observation
@@ -1861,10 +1898,11 @@ fn only_the_current_observer_can_lose_its_sampling_channel() {
 #[test]
 fn interrupted_calibration_cannot_receive_stale_samples_or_commit() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
     ui.event(&db, &InputEvent::DeviceAdded(fixture_pad()))
         .unwrap();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.devices", "");
     let button = |observation| InputEvent::Observed {
         observation,
@@ -1981,10 +2019,11 @@ fn fixture_pad() -> DeviceInfo {
 #[test]
 fn replacing_a_device_with_the_same_id_retires_its_calibration() {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
     ui.event(&db, &InputEvent::DeviceAdded(fixture_pad()))
         .unwrap();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.devices", "");
     edit(&mut ui, &db, &mut page, "layout.device.22", "");
     edit(&mut ui, &db, &mut page, "layout.test.axis.LeftX", "");
@@ -2012,6 +2051,7 @@ fn inputplumber_calibration_survives_event_node_changes() {
 
 fn exercise_calibration(path: &str) {
     let db = db();
+    let fixture_owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::default();
     let info = DeviceInfo {
         path: path.into(),
@@ -2019,7 +2059,7 @@ fn exercise_calibration(path: &str) {
     };
     ui.event(&db, &InputEvent::DeviceAdded(info.clone()))
         .unwrap();
-    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    let mut page = ui.open(&db, Some(&fixture_owner)).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.devices", "");
     let observer = edit(&mut ui, &db, &mut page, "layout.device.22", "");
     let test = observer.start_observation.unwrap();
@@ -2129,7 +2169,7 @@ fn first_launch_is_transactional_and_new_preset_returns_selected() {
     edit(&mut ui, &db, &mut p, "layout.back", "");
     edit(&mut ui, &db, &mut p, "layout.back", "");
     assert_eq!(p.id, "layout.launch");
-    assert_eq!(list(&db, false).unwrap().len(), 1);
+    assert_eq!(list(&db, false).unwrap().len(), 2);
     assert!(ui.back(&db).unwrap().back);
     assert!(ui.needs_choice(&db, &id).unwrap());
     p = ui.open_launch(&db, &id).unwrap().page.unwrap();
@@ -2149,14 +2189,14 @@ fn first_launch_is_transactional_and_new_preset_returns_selected() {
     assert!(ui.edit(&db, stale, "layout.launch", "").is_err());
     let effect = edit(&mut ui, &db, &mut p, "layout.launch", "");
     assert_eq!(effect.launch.as_deref(), Some(id.as_str()));
-    assert!(effect.back && effect.changed);
+    assert!(effect.back && effect.changed && !effect.default_changed);
     assert!(!ui.needs_choice(&db, &id).unwrap());
     let stored = ui.preset(&db, Some(&id)).unwrap();
     assert_eq!(stored.binding(Button::South), Binding::Disabled);
-    assert!(matches!(
+    assert_eq!(
         stored.binding(Button::West),
-        Binding::Scroll { .. }
-    ));
+        Preset::desktop().binding(Button::West)
+    );
     assert!(ui.edit(&db, p.revision, "layout.launch", "").is_err());
 }
 
@@ -2198,14 +2238,12 @@ fn speed_follows_global_through_stick_edits_and_copies_are_independent() {
     let owner = Uuid::new_v4().to_string();
     associate(&db, Some(&owner), Some(&id), false).unwrap();
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
     edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
-    edit(&mut ui, &db, &mut page, "layout.edit", "");
     edit(&mut ui, &db, &mut page, "layout.stick.left", "");
     edit(&mut ui, &db, &mut page, "layout.stick.deadzone", "20");
     edit(&mut ui, &db, &mut page, "layout.back", "");
     edit(&mut ui, &db, &mut page, "layout.save", "");
-    let mut page = ui.open_sensitivity(&db).unwrap().page.unwrap();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
     assert!(edit(&mut ui, &db, &mut page, "mouse.left", "1500").speed_changed);
     edit(&mut ui, &db, &mut page, "mouse.link", "false");
     assert_eq!(
@@ -2221,8 +2259,8 @@ fn speed_follows_global_through_stick_edits_and_copies_are_independent() {
     };
     check(&ui, &owner, 1500., 650.);
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
     edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
+    edit(&mut ui, &db, &mut page, "layout.options", "");
     edit(&mut ui, &db, &mut page, "layout.speed", "");
     assert!(ui.edit(&db, page.revision, "mouse.left", "900").is_err());
     edit(&mut ui, &db, &mut page, "mouse.inherit", "false");
@@ -2247,7 +2285,7 @@ fn fine_mouse_step_survives_round_numbers_and_reset_until_page_exit() {
     )
     .unwrap();
     let mut ui = Layouts::default();
-    let mut page = ui.open_sensitivity(&db).unwrap().page.unwrap();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
     for value in ["648", "649", "650", "651", "17", "1000", "1001"] {
         edit(&mut ui, &db, &mut page, "mouse.left", value);
         assert!(matches!(
@@ -2257,7 +2295,7 @@ fn fine_mouse_step_survives_round_numbers_and_reset_until_page_exit() {
     }
     edit(&mut ui, &db, &mut page, "mouse.left", "1000");
     assert!(ui.back(&db).unwrap().back);
-    let page = ui.open_sensitivity(&db).unwrap().page.unwrap();
+    let page = ui.open(&db, None).unwrap().page.unwrap();
     assert!(matches!(
         field(&page, "mouse.left").control,
         wdeck_protocol::Control::Range { step: 50, .. }
@@ -2265,45 +2303,85 @@ fn fine_mouse_step_survives_round_numbers_and_reset_until_page_exit() {
 }
 
 #[test]
-fn library_order_survives_renames_and_preserves_hidden_rows_and_assignments() {
+fn library_is_grouped_and_preview_is_read_only() {
     let db = db();
-    let z = copy(&db, DESKTOP_ID, "Z", false).unwrap();
-    let a = copy(&db, DESKTOP_ID, "A", false).unwrap();
-    let default_name = name(&db, None).unwrap();
-    let mut ui = Layouts::default();
+    let mut ui = Layouts::default()
+        .with_native(true)
+        .with_device(DeviceKind::PocketDs);
+    let before = db.total_changes();
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
-    let source = format!("layout.preset.{z}");
-    let before = "before:layout.preset.desktop";
-    assert!(!page.accepts(page.revision, &source, "before:layout.new"));
-    assert!(!page.accepts(page.revision, &source, "disable"));
-    let revision = page.revision;
-    let result = edit(&mut ui, &db, &mut page, &source, before);
-    assert!(!result.changed);
-    assert!(ui.edit(&db, revision, &source, "end").is_err());
-    rename(&db, &z, "Z2").unwrap();
-    let order = || {
-        list(&db, true)
+    assert_eq!(page.id, "layout.library");
+    assert_eq!(page.cursor, "layout.preset.desktop");
+    assert_eq!(page.layout_library.as_ref().unwrap().presets.len(), 2);
+    assert!(page.fields.iter().all(|f| f.section != "我的预设"));
+    for old in [
+        "layout.new",
+        "layout.temporary_edit",
+        "layout.devices",
+        "layout.shortcuts",
+        "layout.preset.example-vn",
+        "layout.more.desktop",
+        "layout.more.xbox",
+        "layout.default.desktop",
+        "layout.effective",
+        "layout.edit",
+    ] {
+        assert!(page.field(old).is_none());
+        assert!(ui.edit(&db, page.revision, old, "").is_err());
+    }
+    for key in ["layout.preset.desktop", "layout.preset.xbox"] {
+        let layer = page.layout_library.as_ref().unwrap().fn_layer;
+        edit(&mut ui, &db, &mut page, "layout.layer", "");
+        let preview = page.layout_library.as_ref().unwrap();
+        assert_eq!(preview.fn_layer, !layer);
+        let bindings = &preview
+            .presets
+            .iter()
+            .find(|p| p.key == key)
             .unwrap()
-            .into_iter()
-            .map(|p| p.id)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(order(), [z.as_str(), GAMEPAD_ID, DESKTOP_ID, a.as_str()]);
-    edit(&mut ui, &db, &mut page, "layout.new", "");
-    assert_eq!(ui.back(&db).unwrap().page.unwrap().id, "layout.library");
-    assert_eq!(name(&db, None).unwrap(), default_name);
-    delete(&db, &z).unwrap();
-    assert_eq!(order(), [GAMEPAD_ID, DESKTOP_ID, a.as_str()]);
-    assert_eq!(
-        db.query_row(
-            "SELECT COUNT(*) FROM wdeck_layout_order WHERE preset=?1",
-            [z],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        0
-    );
+            .bindings;
+        let priority: Vec<_> = bindings.iter().take(6).map(|b| b.key.as_str()).collect();
+        assert_eq!(
+            priority,
+            [
+                "layout.stick.left",
+                "layout.stick.right",
+                "layout.button.South",
+                "layout.button.East",
+                "layout.button.West",
+                "layout.button.North"
+            ]
+        );
+        edit(&mut ui, &db, &mut page, key, "");
+        assert_eq!(page.device_map.as_ref().unwrap().fn_layer, !layer);
+        edit(&mut ui, &db, &mut page, "layout.back", "");
+        assert_eq!(page.id, "layout.library");
+        assert_eq!(page.layout_library.as_ref().unwrap().fn_layer, !layer);
+        assert!(!ui.has_draft());
+    }
+    assert_eq!(db.total_changes(), before);
+    assert!(ui.back(&db).unwrap().back);
+}
+
+fn preview<'a>(page: &'a Page, id: &str, key: &str) -> &'a wdeck_protocol::LayoutBinding {
+    page.layout_library
+        .as_ref()
+        .unwrap()
+        .presets
+        .iter()
+        .find(|p| p.key == format!("layout.preset.{id}"))
+        .unwrap()
+        .bindings
+        .iter()
+        .find(|b| b.key == key)
+        .unwrap()
+}
+
+fn new_xbox(ui: &mut Layouts, db: &Connection, page: &mut Page, name: &str) {
+    edit(ui, db, page, "layout.preset.xbox", "");
+    edit(ui, db, page, "layout.options", "");
+    edit(ui, db, page, "layout.name", name);
+    edit(ui, db, page, "layout.back", "");
 }
 
 fn choose(ui: &mut Layouts, db: &Connection, page: &mut Page, key: &str, label: &str) {
@@ -2324,10 +2402,7 @@ fn xbox_builtin_copy_and_manual_selection_share_the_same_compiled_layout() {
     let owner = Uuid::new_v4().to_string();
     let mut ui = Layouts::new(false).with_native(true);
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
-    edit(&mut ui, &db, &mut page, "layout.new", "");
-    choose(&mut ui, &db, &mut page, "layout.base", "Xbox 手柄");
-    edit(&mut ui, &db, &mut page, "layout.name", "Same controls");
+    new_xbox(&mut ui, &db, &mut page, "Same controls");
     edit(&mut ui, &db, &mut page, "layout.save", "");
     page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
     for name in ["Xbox 手柄", "Same controls"] {
@@ -2416,10 +2491,7 @@ fn named_xbox_retains_a_legacy_placeholder_and_swaps_stick_targets_atomically() 
     let db = db();
     let mut ui = Layouts::default().with_native(true);
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
-    edit(&mut ui, &db, &mut page, "layout.new", "");
-    choose(&mut ui, &db, &mut page, "layout.base", "Xbox 手柄");
-    edit(&mut ui, &db, &mut page, "layout.name", "Game mix");
+    new_xbox(&mut ui, &db, &mut page, "Game mix");
     edit(&mut ui, &db, &mut page, "layout.stick.left", "");
     edit(&mut ui, &db, &mut page, "layout.stick.xbox-target", "1");
     edit(
@@ -2440,7 +2512,7 @@ fn named_xbox_retains_a_legacy_placeholder_and_swaps_stick_targets_atomically() 
         .unwrap();
     assert_eq!(base, GAMEPAD_ID);
     assert!(!patch.contains("xbox"));
-    assert!(!list(&db, false).unwrap().iter().any(|item| item.id == id));
+    assert!(list(&db, false).unwrap().iter().any(|item| item.id == id));
     let owner = Uuid::new_v4().to_string();
     page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
     choose(&mut ui, &db, &mut page, "layout.assign", "Game mix");
@@ -2453,7 +2525,8 @@ fn named_xbox_retains_a_legacy_placeholder_and_swaps_stick_targets_atomically() 
         (StickSide::Right, StickSide::Left)
     );
     assert!(left.adjusted);
-    assert!(delete(&db, &id).is_err());
+    delete(&db, &id).unwrap();
+    assert!(!ui.selected_xbox(&db, &owner).unwrap());
 }
 
 #[test]
@@ -2556,10 +2629,7 @@ fn xbox_game_override_is_preserved_when_switching_to_a_named_base() {
         .with_native(true)
         .with_device(DeviceKind::PocketDs);
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut page, "layout.library", "");
-    edit(&mut ui, &db, &mut page, "layout.new", "");
-    choose(&mut ui, &db, &mut page, "layout.base", "Xbox 手柄");
-    edit(&mut ui, &db, &mut page, "layout.name", "Named base");
+    new_xbox(&mut ui, &db, &mut page, "Named base");
     edit(&mut ui, &db, &mut page, "layout.save", "");
     page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
     choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 手柄");
@@ -2585,31 +2655,23 @@ fn ordinary_layout_edits_survive_only_the_same_live_object() {
     let mut ui = Layouts::default();
     let name = "layout.name";
     let keys = "layout.binding.keys";
-    for action in ["layout.copy", "layout.rename", "layout.new"] {
+    for action in ["layout.copy", "layout.rename"] {
         let mut page = ui.open(&db, None).unwrap().page.unwrap();
-        edit(&mut ui, &db, &mut page, "layout.library", "");
-        if action != "layout.new" {
-            edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
-        }
+        edit(&mut ui, &db, &mut page, &format!("layout.more.{id}"), "");
         edit(&mut ui, &db, &mut page, action, "");
-        let mut fresh = ui.resume(&db, None).unwrap().page.unwrap();
+        if action == "layout.copy" {
+            edit(&mut ui, &db, &mut page, "layout.options", "");
+        }
+        let fresh = ui.resume(&db, None).unwrap().page.unwrap();
         assert_ne!(page.revision, fresh.revision);
         assert_ne!(field(&page, name).edit_generation, 0);
         assert!(page.preserves_edit(&fresh, name));
         assert!(ui.edit(&db, page.revision, name, "invalid").is_err());
-        if action == "layout.new" {
-            let Control::Choice { index, .. } = &field(&fresh, "layout.base").control else {
-                panic!()
-            };
-            let other = if *index == 0 { "1" } else { "0" };
-            edit(&mut ui, &db, &mut fresh, "layout.base", other);
-            assert!(!page.preserves_edit(&fresh, name));
-        }
     }
 
     let install = Uuid::new_v4().to_string();
     let mut global = ui.open(&db, None).unwrap().page.unwrap();
-    edit(&mut ui, &db, &mut global, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut global, "layout.preset.desktop", "");
     edit(&mut ui, &db, &mut global, "layout.button.South", "");
     let refreshed = ui.resume(&db, None).unwrap().page.unwrap();
     assert!(global.preserves_edit(&refreshed, keys));
@@ -2628,4 +2690,279 @@ fn ordinary_layout_edits_survive_only_the_same_live_object() {
     edit(&mut ui, &db, &mut launch, name, "One-shot");
     edit(&mut ui, &db, &mut launch, "layout.button.South", "");
     assert!(!field(&launch, keys).keep_edit);
+}
+
+#[test]
+fn full_library_fits_the_wire_at_both_layers() {
+    let db = db();
+    for i in 0..96 {
+        copy(
+            &db,
+            DESKTOP_ID,
+            &format!("{}{:02}", "长".repeat(62), i),
+            false,
+        )
+        .unwrap();
+    }
+    let mut ui = Layouts::default()
+        .with_native(true)
+        .with_device(DeviceKind::PocketDs);
+    let start = Instant::now();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    eprintln!("Full library open {:?}", start.elapsed());
+    let before = db.total_changes();
+    for _ in 0..2 {
+        let library = page.layout_library.as_ref().unwrap();
+        assert_eq!(library.presets.len(), 98);
+        assert!(library.presets.iter().all(|p| p.bindings.len() <= 32));
+        let bytes = serde_json::to_vec(&page).unwrap().len();
+        assert!(bytes < wdeck_protocol::EVENT_LIMIT);
+        let start = Instant::now();
+        edit(&mut ui, &db, &mut page, "layout.layer", "");
+        eprintln!(
+            "Full library {bytes} bytes, layer switch {:?}",
+            start.elapsed()
+        );
+    }
+    assert_eq!(db.total_changes(), before);
+    // Simulate a catalog with an exceptionally long title repeated on every
+    // preset, without granting the display text authority over the app ID.
+    let title = "😀".repeat(65_536);
+    let page = ui
+        .refresh_applications(&db, [(wdeck_protocol::SYSTEM_MONITOR_ID.into(), title)])
+        .unwrap()
+        .page
+        .unwrap();
+    let layer = ui
+        .edit(&db, page.revision, "layout.layer", "")
+        .unwrap()
+        .page
+        .unwrap();
+    let bytes = serde_json::to_vec(&layer).unwrap().len();
+    assert!(bytes < wdeck_protocol::EVENT_LIMIT);
+    assert!(preview(&layer, "desktop", "layout.button.Down")
+        .value
+        .ends_with('…'));
+    eprintln!("Full library with long application titles {bytes} bytes");
+}
+
+#[test]
+fn deleting_the_default_rechecks_game_count_and_preserves_unrelated_choices() {
+    let db = db();
+    let owner = Uuid::new_v4().to_string();
+    let other = Uuid::new_v4().to_string();
+    let mut ui = Layouts::default().with_native(true);
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    new_xbox(&mut ui, &db, &mut page, "我的手柄");
+    assert!(list(&db, true)
+        .unwrap()
+        .iter()
+        .all(|p| p.name != "我的手柄"));
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    let id = page
+        .cursor
+        .strip_prefix("layout.preset.")
+        .unwrap()
+        .to_owned();
+    assert_eq!(field(&page, &page.cursor).section, "我的预设");
+    let more = format!("layout.more.{id}");
+    let set = format!("layout.default.{id}");
+    assert!(edit(&mut ui, &db, &mut page, &set, "").default_changed);
+    let Control::Choice { items, index } = &field(&page, "layout.assign").control else {
+        panic!()
+    };
+    assert_eq!(items[*index], "我的手柄");
+    assert!(page.field(&set).is_none());
+    assert_eq!(
+        ui.home_runtime(&db).unwrap().preset.mode,
+        OutputMode::MappedXbox
+    );
+    assert_eq!(
+        ui.preset(&db, None).unwrap().mode,
+        OutputMode::KeyboardMouse
+    );
+    assert_eq!(
+        ui.runtime(&db, Some(&owner), None).unwrap().source,
+        wdeck_layouts::LayoutSource::Default
+    );
+    assert!(ui.selected_xbox(&db, &owner).unwrap());
+    choose(&mut ui, &db, &mut page, "layout.assign", "桌面键鼠");
+    assert!(page.field(&set).is_some());
+    assert!(!ui.selected_xbox(&db, &owner).unwrap());
+    choose(&mut ui, &db, &mut page, "layout.assign", "我的手柄");
+    let mut game = ui.open(&db, Some(&other)).unwrap().page.unwrap();
+    choose(&mut ui, &db, &mut game, "layout.assign", "Xbox 手柄");
+    page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.library", "");
+    edit(&mut ui, &db, &mut page, &more, "");
+    assert_eq!(
+        page.fields
+            .iter()
+            .map(|f| f.key.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "layout.copy",
+            "layout.rename",
+            "layout.delete",
+            "layout.back"
+        ]
+    );
+    edit(&mut ui, &db, &mut page, "layout.rename", "");
+    assert!(!edit(&mut ui, &db, &mut page, "layout.name", "更名").default_changed);
+    assert_eq!(field(&page, &format!("layout.preset.{id}")).label, "更名");
+    edit(&mut ui, &db, &mut page, &more, "");
+    edit(&mut ui, &db, &mut page, "layout.delete", "");
+    assert!(page.note.contains("0 个游戏") && page.note.contains("桌面键鼠"));
+    assert_eq!(page.cursor, "layout.back");
+    let mut second = Layouts::default().with_native(true);
+    let mut target = second.open(&db, Some(&owner)).unwrap().page.unwrap();
+    choose(&mut second, &db, &mut target, "layout.assign", "更名");
+    assert_eq!(
+        ui.edit(&db, page.revision, "layout.delete", "")
+            .unwrap_err(),
+        LayoutError::Changed
+    );
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.delete", "");
+    assert!(page.note.contains("1 个游戏"));
+    assert!(edit(&mut ui, &db, &mut page, "layout.delete", "").default_changed);
+    assert_eq!(page.cursor, "layout.preset.desktop");
+    assert!(page.field(&more).is_none());
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    assert_eq!(page.id, "layout.main");
+    let reopened = Layouts::default().with_native(true);
+    assert_eq!(
+        reopened.home_runtime(&db).unwrap().preset.mode,
+        OutputMode::KeyboardMouse
+    );
+    assert_eq!(
+        reopened.runtime(&db, Some(&owner), None).unwrap().source,
+        wdeck_layouts::LayoutSource::Default
+    );
+    assert!(reopened.selected_xbox(&db, &other).unwrap());
+    assert!(!reopened.needs_choice(&db, &owner).unwrap());
+}
+
+#[test]
+fn named_copy_can_be_cancelled_and_keeps_its_own_bindings_and_directions() {
+    let db = db();
+    let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    for key in [
+        "layout.layer",
+        "layout.preset.desktop",
+        "layout.button.Up",
+        "layout.binding.disable",
+        "layout.options",
+        "layout.directions",
+    ] {
+        edit(&mut ui, &db, &mut page, key, "");
+    }
+    edit(
+        &mut ui,
+        &db,
+        &mut page,
+        "layout.directions.enabled",
+        "false",
+    );
+    for key in ["layout.back", "layout.back", "layout.save"] {
+        edit(&mut ui, &db, &mut page, key, "");
+    }
+    let key = page.cursor.clone();
+    let source = key.strip_prefix("layout.preset.").unwrap();
+    let more = format!("layout.more.{source}");
+    assert_eq!(preview(&page, source, "layout.button.Up").value, "禁用");
+    let before = db.total_changes();
+    for key in [&*more, "layout.copy", "layout.options"] {
+        edit(&mut ui, &db, &mut page, key, "");
+    }
+    assert!(ui
+        .edit(&db, page.revision, "layout.name", "桌面键鼠 副本")
+        .is_err());
+    edit(&mut ui, &db, &mut page, "layout.name", "取消的草稿");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    assert_eq!(db.total_changes(), before);
+    for key in [&*more, "layout.copy", "layout.save"] {
+        edit(&mut ui, &db, &mut page, key, "");
+    }
+    let new = page
+        .cursor
+        .strip_prefix("layout.preset.")
+        .unwrap()
+        .to_owned();
+    assert_ne!(new, source);
+    edit(
+        &mut ui,
+        &db,
+        &mut page,
+        &format!("layout.default.{new}"),
+        "",
+    );
+    for field in [
+        &*key,
+        "layout.reset.Up",
+        "layout.reset.confirm",
+        "layout.save",
+        &more,
+        "layout.delete",
+        "layout.delete",
+    ] {
+        edit(&mut ui, &db, &mut page, field, "");
+    }
+    let runtime = ui.home_runtime(&db).unwrap();
+    assert!(runtime.directions.is_empty());
+    assert_eq!(runtime.preset.fn_bindings[&Button::Up], Binding::Disabled);
+    assert_eq!(
+        runtime.preset.fn_bindings[&Button::Down],
+        Binding::SwitchApplication {
+            id: wdeck_protocol::SYSTEM_MONITOR_ID.into()
+        }
+    );
+    assert_eq!(
+        list(&db, false)
+            .unwrap()
+            .iter()
+            .find(|p| p.id == new)
+            .unwrap()
+            .base
+            .as_deref(),
+        Some(DESKTOP_ID)
+    );
+}
+
+#[test]
+fn only_live_default_changes_refresh_home() {
+    let db = db();
+    let mut ui = Layouts::default();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.preset.desktop", "");
+    assert!(!edit(&mut ui, &db, &mut page, "layout.save", "").default_changed);
+    let key = page.cursor.clone();
+    assert!(
+        edit(
+            &mut ui,
+            &db,
+            &mut page,
+            &key.replace("preset", "default"),
+            ""
+        )
+        .default_changed
+    );
+    edit(&mut ui, &db, &mut page, &key, "");
+    assert!(!edit(&mut ui, &db, &mut page, "layout.save", "").default_changed);
+    for k in [
+        &*key,
+        "layout.layer",
+        "layout.button.Up",
+        "layout.binding.disable",
+    ] {
+        edit(&mut ui, &db, &mut page, k, "");
+    }
+    assert!(edit(&mut ui, &db, &mut page, "layout.save", "").default_changed);
+    assert!(!edit(&mut ui, &db, &mut page, "mouse.left", "1200").default_changed);
+    assert_eq!(
+        ui.home_runtime(&db).unwrap().preset.fn_bindings[&Button::Up],
+        Binding::Disabled
+    );
 }

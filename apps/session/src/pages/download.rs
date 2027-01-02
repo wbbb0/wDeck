@@ -24,7 +24,6 @@ pub(crate) enum Screen {
     Add,
     Settings,
     Browser,
-    DisableBrowser,
     Rules,
     ReviewRule,
     Rule(Uuid),
@@ -253,6 +252,9 @@ impl Core {
             [&labels[0], &labels[1]],
             usize::from(u.completed),
         );
+        if self.show_install_hint(&b.status()) {
+            browser::install_hint(&mut p);
+        }
         if !u.completed && u.completed_hint {
             p.body = "下载已完成，可在「已完成」中查看".into();
         }
@@ -315,7 +317,8 @@ impl Core {
                     p.push(Field::new("clear", "清除 wDeck 完成记录").danger());
                 }
                 p.push(Field::new("settings", "下载设置").jump());
-                p.push(self.browser_settings_link());
+                let status = self.browser_downloads.status();
+                browser::menu(&mut p, status.state, self.show_install_hint(&status));
                 p
             }
             Screen::Close => Page::new("downloads.close", "关闭下载管理？")
@@ -364,11 +367,9 @@ impl Core {
                         }),
                 ])
             }
-            Screen::Browser
-            | Screen::DisableBrowser
-            | Screen::Rules
-            | Screen::ReviewRule
-            | Screen::Rule(_) => self.browser_settings_page(s),
+            Screen::Browser | Screen::Rules | Screen::ReviewRule | Screen::Rule(_) => {
+                self.browser_settings_page(s)
+            }
             Screen::Firefox(id, generation, revision, page) => {
                 self.firefox_page(id, generation, revision, page)
             }

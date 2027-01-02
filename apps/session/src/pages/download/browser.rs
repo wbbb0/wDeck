@@ -15,53 +15,67 @@ pub(in crate::pages) fn rule_editor(page: &Page, key: &str, limit: usize) -> boo
 }
 
 fn label(state: State) -> &'static str {
-    match state {
-        State::Disabled => "未设置",
-        State::Waiting => "等待连接",
-        State::Connected => "已连接",
-        State::Outdated => "需要更新",
-        State::Repair => "需要修复",
+    if state == State::Connected {
+        "已连接"
+    } else {
+        "未连接"
     }
 }
 
-fn settings(s: Status<'_>, rules: usize) -> Page {
+fn settings(s: Status<'_>, rules: usize, available: bool, managed: bool) -> Page {
     let mut p = Page::new("downloads.browser", "Firefox 扩展");
+    let connected = s.state == State::Connected;
     p.push(
         Field::new("status", "Firefox")
             .value(label(s.state))
-            .note(s.reason)
+            .note(if !available && !connected && s.reason.is_empty() {
+                "未找到 Firefox，请先安装浏览器"
+            } else {
+                s.reason
+            })
             .readonly(),
     );
-    let disabled = s.state == State::Disabled;
-    if disabled {
-        p.push(Field::new("enable", "启用本机通信").off(s.busy));
-    }
-    if !s.published {
-        let release = Field::new("release", "Firefox 扩展尚未发布").readonly();
-        p.push(if disabled {
-            release.note("启用本机通信后，已有扩展即可连接。")
-        } else {
-            release
-        });
-    } else if !disabled && s.state != State::Connected {
-        p.push(Field::new("install", "安装或更新扩展").off(s.busy));
-    }
-    if disabled {
-        return p;
-    }
-    if s.state != State::Connected {
-        p.push(Field::new("open", "打开 Firefox").off(s.busy));
+    if !connected {
+        if s.state == State::Repair && managed {
+            p.push(Field::new("repair", "修复本机通信").off(s.busy));
+        }
+        if available && s.published {
+            p.push(
+                Field::new(
+                    "install",
+                    if s.state == State::Outdated {
+                        "更新扩展"
+                    } else {
+                        "安装扩展"
+                    },
+                )
+                .note("请在 Firefox 中确认")
+                .off(s.busy),
+            );
+        }
+        if available {
+            p.push(
+                Field::new(
+                    "open",
+                    if s.firefox_open {
+                        "切回 Firefox"
+                    } else {
+                        "打开 Firefox"
+                    },
+                )
+                .off(s.busy),
+            );
+        }
     }
     p.push(Field::new("check", "重新检测").off(s.busy));
-    if matches!(s.state, State::Waiting | State::Repair) {
-        p.push(Field::new("repair", "修复本机通信").off(s.busy));
+    if connected || s.show {
+        p.push(
+            Field::new("show", "显示 Firefox 下载")
+                .toggle(s.show)
+                .off(s.busy)
+                .unavailable_if(!s.show && !s.can_show, "请在 Firefox 中允许扩展访问下载"),
+        );
     }
-    p.push(
-        Field::new("show", "显示 Firefox 下载")
-            .toggle(s.show)
-            .off(s.busy)
-            .unavailable_if(!s.show && !s.can_show, "请在 Firefox 中允许扩展访问下载"),
-    );
     if s.can_capture || s.mode != 0 || rules != 0 {
         p.push(
             Field::new("mode", "用 wDeck 下载")
@@ -84,7 +98,6 @@ fn settings(s: Status<'_>, rules: usize) -> Page {
                 .off(s.busy),
         );
     }
-    p.push(Field::new("disable", "停用本机通信").danger().off(s.busy));
     p
 }
 
@@ -127,22 +140,40 @@ fn rules_page(rules: &[Rule], editable: bool) -> Page {
     p
 }
 
-impl Core {
-    pub(super) fn browser_settings_link(&self) -> Field {
+pub(super) fn install_hint(page: &mut Page) {
+    if let Some(more) = page.fields.iter_mut().find(|f| f.key == "downloads.more") {
+        more.label = "安装 Firefox 扩展或关闭提示".into();
+        if let Some(action) = &mut more.footer {
+            action.show_hint = true;
+        }
+    }
+}
+
+pub(super) fn menu(page: &mut Page, state: State, hint: bool) {
+    page.push(
         Field::new("browser", "Firefox 扩展")
             .jump()
-            .value(label(self.browser_downloads.status().state))
+            .value(label(state)),
+    );
+    if hint {
+        page.push(Field::new("hide-install-hint", "不再提示安装 Firefox 扩展"));
+    }
+}
+
+impl Core {
+    pub(super) fn show_install_hint(&self, status: &Status<'_>) -> bool {
+        status.install_hint && self.has_application(downloads::firefox::APP)
     }
 
     pub(super) fn browser_settings_page(&self, screen: Screen) -> Page {
         let b = &self.browser_downloads;
         let s = b.status();
         match screen {
-            Screen::Browser => settings(s, b.rules().len()),
-            Screen::DisableBrowser if s.state != State::Disabled && !s.busy => confirm(
-                "停用 Firefox 扩展的本机通信？",
-                "将停止接收 Firefox 下载。Firefox 中的扩展和已有下载会保留。",
-                "停用",
+            Screen::Browser => settings(
+                s,
+                b.rules().len(),
+                self.has_application(downloads::firefox::APP),
+                self.managed && !crate::enabled("WDECK_TRIAL"),
             ),
             Screen::Rules => rules_page(b.rules(), !s.busy && s.can_capture),
             Screen::ReviewRule if s.can_capture && !s.busy => self
@@ -177,15 +208,10 @@ impl Core {
         value: &str,
     ) -> Result<()> {
         let action = match (screen, key) {
-            (Screen::Browser, "enable") => Action::Enable,
             (Screen::Browser, "install") => Action::Install,
             (Screen::Browser, "open") => Action::Open,
             (Screen::Browser, "repair") => Action::Repair,
             (Screen::Browser, "check") => Action::Check,
-            (Screen::Browser, "disable") => {
-                return self.push(role, View::Download(Screen::DisableBrowser))
-            }
-            (Screen::DisableBrowser, "ok") => Action::Disable,
             (Screen::Browser, "show") => Action::Show(value == "true"),
             (Screen::Browser, "mode") => Action::Mode(value.parse()?),
             (Screen::Browser, "ask") => Action::AskLocation(value == "true"),
@@ -281,7 +307,7 @@ mod tests {
         list.push(firefox::row(&offline));
         let mut history = Page::download_list("", ["下载中 (3) · 需处理", "已完成 (1)"], 1);
         history.push(firefox::row(&done));
-        let settings = settings(
+        let connected = settings(
             Status {
                 state: State::Connected,
                 show: true,
@@ -292,13 +318,50 @@ mod tests {
                 ..Default::default()
             },
             1,
+            true,
+            true,
         );
         let rules = rules_page(std::slice::from_ref(&rule), true);
         assert!(rules.accepts(rules.revision, "rule-url", &rule.url));
         assert!(list.accepts(list.revision, &format!("firefox.{}", task.id), "quick"));
+        let mut hint = list.clone();
+        install_hint(&mut hint);
+        assert!(!same_list(&list, &hint));
+        assert_eq!(hint.fields.len(), list.fields.len());
+        let mut more = Page::new("downloads.more", "更多").style(Style::Menu);
+        more.push(Field::new("settings", "下载设置").jump());
+        menu(&mut more, State::Waiting, true);
+        assert!(more.accepts(more.revision, "hide-install-hint", ""));
+        let mut normal = Page::new("downloads.more", "更多").style(Style::Menu);
+        menu(&mut normal, State::Waiting, false);
+        assert!(!normal.accepts(normal.revision, "hide-install-hint", ""));
+        assert!(normal.accepts(normal.revision, "browser", ""));
         if let Some(path) = std::env::var_os("WD_FIREFOX_PAGES") {
+            let waiting = settings(
+                Status {
+                    state: State::Waiting,
+                    published: true,
+                    ..Default::default()
+                },
+                0,
+                true,
+                true,
+            );
+            let outdated = settings(
+                Status {
+                    state: State::Outdated,
+                    published: true,
+                    firefox_open: true,
+                    reason: "请更新 Firefox 扩展",
+                    ..Default::default()
+                },
+                0,
+                true,
+                true,
+            );
             let pages = serde_json::json!({
-                "list": list, "history": history, "settings": settings, "rules": rules,
+                "list": list, "history": history, "settings": connected, "rules": rules,
+                "hint":hint, "more":more, "waiting":waiting, "outdated":outdated,
                 "review": review(&rule.url),
                 "detail": firefox::task_page(&task, TaskPage::Detail),
                 "completed": firefox::task_page(&done, TaskPage::Detail),
@@ -310,38 +373,61 @@ mod tests {
     }
 
     #[test]
-    fn unpublished_extension_still_accepts_registration_but_never_installation() {
-        let first = settings(Status::default(), 0);
-        assert!(first.accepts(first.revision, "enable", ""));
-        assert_eq!(
-            first.field("release").unwrap().label,
-            "Firefox 扩展尚未发布"
-        );
-        assert!(first.field("install").is_none());
-        let waiting = settings(
-            Status {
-                state: State::Waiting,
-                reason: "等待扩展连接",
-                ..Default::default()
-            },
-            0,
-        );
-        assert_eq!(waiting.field("status").unwrap().detail, "等待扩展连接");
-        for key in ["open", "check", "repair", "disable"] {
-            assert!(waiting.accepts(waiting.revision, key, ""));
+    fn connection_and_diagnostics_follow_browser_and_release_availability() {
+        for state in [
+            State::Waiting,
+            State::Connected,
+            State::Outdated,
+            State::Repair,
+        ] {
+            for published in [false, true] {
+                for available in [false, true] {
+                    let page = settings(
+                        Status {
+                            state,
+                            published,
+                            firefox_open: true,
+                            ..Default::default()
+                        },
+                        0,
+                        available,
+                        true,
+                    );
+                    let connected = state == State::Connected;
+                    assert_eq!(
+                        page.field("status").unwrap().value,
+                        if connected { "已连接" } else { "未连接" }
+                    );
+                    for key in ["enable", "disable", "release"] {
+                        assert!(page.field(key).is_none());
+                    }
+                    assert_eq!(
+                        page.field("install").is_some(),
+                        available && published && !connected
+                    );
+                    assert_eq!(page.field("open").is_some(), available && !connected);
+                    assert_eq!(page.field("repair").is_some(), state == State::Repair);
+                    assert!(page.accepts(page.revision, "check", ""));
+                }
+            }
         }
-        assert!(!waiting.accepts(waiting.revision, "show", "true"));
-        assert!(waiting.field("mode").is_none() && waiting.field("install").is_none());
-        let published = settings(
+    }
+
+    #[test]
+    fn missing_registration_does_not_grant_repairs_outside_managed_sessions() {
+        let page = settings(
             Status {
-                state: State::Outdated,
-                published: true,
+                state: State::Repair,
+                show: true,
                 ..Default::default()
             },
             0,
+            true,
+            false,
         );
-        assert!(published.accepts(published.revision, "install", ""));
-        assert!(published.field("release").is_none());
+        assert!(page.field("repair").is_none());
+        assert!(page.accepts(page.revision, "show", "false"));
+        assert!(page.accepts(page.revision, "check", ""));
     }
 
     #[test]
@@ -354,6 +440,8 @@ mod tests {
                 ..Default::default()
             },
             2,
+            true,
+            true,
         );
         assert!(!page.accepts(page.revision, "show", "true"));
         assert!(page.accepts(page.revision, "mode", "2"));
@@ -368,6 +456,8 @@ mod tests {
                 ..Default::default()
             },
             2,
+            true,
+            true,
         );
         assert!(offline.accepts(offline.revision, "show", "false"));
         assert!(!offline.accepts(offline.revision, "mode", "1"));

@@ -44,7 +44,6 @@ fn until<T>(mut ready: impl FnMut() -> Result<Option<T>>) -> Result<T> {
 }
 
 fn setup(core: &mut Core, preferences: &Value) -> Result<()> {
-    bridge::install(&core.paths.home)?;
     ensure!(crate::db::save_preference(
         &core.db,
         "firefox-downloads",
@@ -54,15 +53,27 @@ fn setup(core: &mut Core, preferences: &Value) -> Result<()> {
     core.monitor.sequence = 0;
     core.poll_firefox()?;
     assert!(core.browser_downloads.status().busy);
+    assert_eq!(
+        bridge::registration(&core.paths.home)?,
+        bridge::Registration::Missing
+    );
     core.switching.gate_activation();
     core.monitor.sequence = 1;
     core.poll_firefox()?;
     assert!(core.browser_downloads.status().busy);
+    assert_eq!(
+        bridge::registration(&core.paths.home)?,
+        bridge::Registration::Missing
+    );
     core.switching = Default::default();
     until(|| {
         core.poll_firefox()?;
         Ok((!core.browser_downloads.status().busy).then_some(()))
     })?;
+    assert_eq!(
+        bridge::registration(&core.paths.home)?,
+        bridge::Registration::Ready
+    );
     core.open(Role::Home, Route::Downloads)?;
     present_actor(core, DOWNLOADS)?;
     Ok(())
@@ -95,7 +106,7 @@ struct Browser {
 }
 
 impl Browser {
-    fn connect(core: &mut Core, profile: Uuid, epoch: Uuid) -> Result<(Self, Value)> {
+    fn hello(core: &mut Core, profile: Uuid, epoch: Uuid, version: u32) -> Result<UnixStream> {
         let mut socket = UnixStream::connect(
             core.paths
                 .runtime
@@ -108,12 +119,16 @@ impl Browser {
         send(
             &mut socket,
             &json!({
-                "type":"hello", "version":2, "profile":profile, "epoch":epoch,
+                "type":"hello", "version":version, "profile":profile, "epoch":epoch,
                 "downloads":true, "capture":true
             }),
         )?;
         forward(core)?;
-        let mut socket = BufReader::new(socket);
+        Ok(socket)
+    }
+
+    fn connect(core: &mut Core, profile: Uuid, epoch: Uuid) -> Result<(Self, Value)> {
+        let mut socket = BufReader::new(Self::hello(core, profile, epoch, 2)?);
         let welcome = receive(&mut socket)?;
         assert_eq!(welcome["type"], "welcome");
         assert_eq!(welcome["version"], 2);
@@ -184,12 +199,80 @@ fn frame_actor_firefox_link_never_replaces_a_pending_rule() -> Result<()> {
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_install_prompt_requires_both_browser_and_source() -> Result<()> {
+    connection_actor(|core| {
+        let app = downloads::firefox::APP;
+        core.apps.retain(|item| item.id != app);
+        setup(core, &json!({}))?;
+        let visible = |core: &Core| {
+            shown(core, Screen::List)
+                .field("downloads.more")
+                .unwrap()
+                .footer
+                .unwrap()
+                .show_hint
+        };
+        assert!(!visible(core));
+        core.apps.push(wdeck_browse::DesktopApp {
+            id: app.into(),
+            title: "Firefox".into(),
+            icon: String::new(),
+            comment: String::new(),
+            path: Default::default(),
+        });
+        core.render_page(DOWNLOADS)?;
+        let published = core.browser_downloads.status().published;
+        assert_eq!(visible(core), published);
+        press(core, Screen::List, "downloads.more", "")?;
+        let more = shown(core, Screen::More);
+        assert_eq!(more.field("hide-install-hint").is_some(), published);
+        if published {
+            let revision = more.revision;
+            press(core, Screen::More, "hide-install-hint", "")?;
+            assert!(!visible(core));
+            assert!(core
+                .pages
+                .authorize(DOWNLOADS, revision, "hide-install-hint", "")
+                .is_none());
+            assert_eq!(
+                crate::db::preference::<bool>(&core.db, "firefox-downloads.hideInstallHint")?,
+                Some(true)
+            );
+            press(core, Screen::List, "downloads.more", "")?;
+            assert!(shown(core, Screen::More)
+                .field("hide-install-hint")
+                .is_none());
+        }
+        press(core, Screen::More, "browser", "")?;
+        assert_eq!(
+            shown(core, Screen::Browser).field("install").is_some(),
+            published
+        );
+        core.back(DOWNLOADS)?;
+        assert!(!visible(core));
+        no_browser_task(core)
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
 fn frame_actor_firefox_refreshes_more_and_extension_on_connection_changes() -> Result<()> {
     connection_actor(|core| {
         setup(core, &json!({"enabled":true}))?;
+        let hidden = |core: &Core| {
+            crate::db::preference::<bool>(&core.db, "firefox-downloads.hideInstallHint")
+        };
+        assert_ne!(hidden(core)?, Some(true));
+        drop(Browser::hello(core, Uuid::new_v4(), Uuid::new_v4(), 1)?);
+        forward(core)?; // The rejected peer also reports its disconnect.
+        assert_eq!(
+            core.browser_downloads.status().state,
+            downloads::firefox::model::State::Outdated
+        );
+        assert_ne!(hidden(core)?, Some(true));
         press(core, Screen::List, "downloads.more", "")?;
         let before = shown(core, Screen::More);
-        assert_eq!(before.field("browser").unwrap().value, "等待连接");
+        assert_eq!(before.field("browser").unwrap().value, "未连接");
         let revision = before.revision;
         let (browser, _) = Browser::connect(core, Uuid::new_v4(), Uuid::new_v4())?;
         until(|| {
@@ -207,6 +290,7 @@ fn frame_actor_firefox_refreshes_more_and_extension_on_connection_changes() -> R
             .update_page(&crate::updater::Screen::Components)
             .field("component.firefox")
             .is_none());
+        assert_eq!(hidden(core)?, Some(true));
         press(core, Screen::More, "browser", "")?;
         press(core, Screen::Browser, "rules", "")?;
         core.back(DOWNLOADS)?;
@@ -218,7 +302,7 @@ fn frame_actor_firefox_refreshes_more_and_extension_on_connection_changes() -> R
         until(|| {
             core.poll_firefox()?;
             Ok(
-                (shown(core, Screen::Browser).field("status").unwrap().value == "等待连接")
+                (shown(core, Screen::Browser).field("status").unwrap().value == "未连接")
                     .then_some(()),
             )
         })?;
@@ -226,6 +310,7 @@ fn frame_actor_firefox_refreshes_more_and_extension_on_connection_changes() -> R
             .pages
             .authorize(DOWNLOADS, revision, "rules", "")
             .is_none());
+        assert_eq!(hidden(core)?, Some(true));
         assert!(shown(core, Screen::Browser).field("install").is_none());
         core.back(DOWNLOADS)?;
         shown(core, Screen::List);
@@ -268,12 +353,12 @@ fn frame_actor_firefox_disconnect_refreshes_the_uncommitted_downloads_page() -> 
                 core.poll_firefox()?;
                 Ok((shown(core, screen).revision != revision).then_some(()))
             })?;
-            assert_eq!(shown(core, screen).field(key).unwrap().value, "等待连接");
+            assert_eq!(shown(core, screen).field(key).unwrap().value, "未连接");
             assert!(!core.accepts_page_reply(DOWNLOADS, epoch));
             core.focus.phase = Phase::Verify;
             core.focus.commit(core.focus.compositor).unwrap();
             assert!(core.focus.valid(epoch, DOWNLOADS));
-            assert_eq!(shown(core, screen).field(key).unwrap().value, "等待连接");
+            assert_eq!(shown(core, screen).field(key).unwrap().value, "未连接");
         }
         Ok(())
     })

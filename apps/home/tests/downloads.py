@@ -1,4 +1,5 @@
 """Drive the real download manager with isolated pages and a private X display."""
+import json
 import os
 from pathlib import Path
 import runpy
@@ -186,6 +187,63 @@ def exercise(link, win, task, out):
     fence()
 
 
+def firefox(app, pages, out, light):
+    theme = "light" if light else "dark"
+    task = smoke["management_task"]()
+    # Before the first handshake the only running tasks are wDeck's own.
+    pages = pages.copy()
+    tasks = page(1, range(64))
+    for name in ("hint", "list"):
+        fields = [f for f in pages[name]["fields"] if f.get("footer")]
+        pages[name] = dict(pages[name], fields=fields + tasks["fields"][4:], steps=tasks["steps"])
+    initial = dict(pages["hint"], revision=1)
+    with smoke["client"](app, {"app": "downloads"}, out, task=task, page=initial) as (link, _):
+        link.settimeout(5)
+        send(link, {"Theme": dict(light=light, reduced=True)})
+
+        def show(name, revision):
+            send(link, {"Page": dict(pages[name], revision=revision)})
+            smoke["browse_applied"](link)
+            return smoke["screenshot"](out, f"firefox-{name}-{theme}")
+
+        def nav(*buttons):
+            for button in buttons:
+                send(link, {"Navigate": button})
+
+        def expect(revision, field, value=""):
+            smoke["expect_page_field"](link, revision, field, value)
+
+        nav("down")
+        hinted = show("hint", 2)
+        nav("select")
+        expect(2, "downloads.more")
+        regular = show("list", 3)
+        # The one-time prompt shares the existing footer. No rows move.
+        box = smoke["header_coordinates"](regular, (0, 0, 958, 461))
+        assert not smoke["ImageChops"].difference(regular, hinted).crop(box).getbbox()
+        assert smoke["ImageChops"].difference(regular, hinted).getbbox()
+        nav("x")
+        expect(3, "task.1", "quick")
+        show("more", 4)
+        key("Down", "Down", "Return")
+        expect(4, "hide-install-hint")
+        nav("up", "a")
+        expect(4, "browser")
+        waiting = show("waiting", 5)
+        xd("mousemove", *smoke["header_coordinates"](waiting, (250, 155)), "click", 1)
+        expect(5, "install")
+        nav("down")
+        show("outdated", 6)
+        nav("a")
+        expect(6, "open")
+        key("Down", "Return")
+        expect(6, "check")
+        show("settings", 7)
+        nav("a", "b")
+        expect(7, "check")
+        assert read(link)["command"] == "Back"
+
+
 def switcher(link, out):
     action = {"Internal": dict(label="关闭")}
     card = dict(id=smoke["management_task"](), title="下载管理", subtitle="", art="",
@@ -239,6 +297,10 @@ if __name__ == "__main__":
     destination = Path(sys.argv[2]).resolve()
     destination.mkdir(parents=True, exist_ok=True)
     app = Path(sys.argv[1]).resolve()
+    if len(sys.argv) > 3:
+        pages = json.loads(Path(sys.argv[3]).read_bytes())
+        for light in (False, True):
+            firefox(app, pages, destination, light)
     owner = smoke["management_task"]()
     with tempfile.TemporaryDirectory() as directory:
         with smoke["client"](app, {"app": "downloads"}, Path(directory), task=owner,

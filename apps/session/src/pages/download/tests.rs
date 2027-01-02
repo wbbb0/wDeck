@@ -381,12 +381,12 @@ fn frame_actor_firefox_menu_replaces_the_prompt_and_returns_to_the_list() -> Res
         let entry = more.field("browser").unwrap();
         assert_eq!(entry.label, "Firefox 扩展");
         assert_eq!(entry.control, Control::Jump);
-        assert_eq!(entry.value, "未设置");
+        assert_eq!(entry.value, "未连接");
         let old = more.revision;
         press(core, Screen::More, "browser", "")?;
         let browser = shown(core, Screen::Browser);
         assert_eq!(browser.title, "Firefox 扩展");
-        assert!(browser.field("enable").is_some() && browser.field("install").is_none());
+        assert!(browser.field("check").is_some() && browser.field("install").is_none());
         let revision = browser.revision;
         assert!(core
             .pages
@@ -397,7 +397,7 @@ fn frame_actor_firefox_menu_replaces_the_prompt_and_returns_to_the_list() -> Res
         assert!(core.pages.at_tool_root(DOWNLOADS));
         assert!(core
             .pages
-            .authorize(DOWNLOADS, revision, "enable", "")
+            .authorize(DOWNLOADS, revision, "check", "")
             .is_none());
         assert!(!core.download_leaving());
         Ok(())
@@ -959,7 +959,6 @@ fn settings_cannot_authorize_firefox_management_transfers_or_recovery() {
     let mut pages = Pages::default();
     for screen in [
         Screen::Browser,
-        Screen::DisableBrowser,
         Screen::Rules,
         Screen::ReviewRule,
         Screen::Rule(id),

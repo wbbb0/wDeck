@@ -1315,7 +1315,7 @@ mod tests {
         for (category, children, jumps) in [
             (
                 Network,
-                &["wifi", "bluetooth", "wired", "proxy"][..],
+                &["wifi", "bluetooth", "wired", "proxy", "remote.input"][..],
                 &[][..],
             ),
             (Input, &[], &["layouts"]),

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 mod directions;
 pub(crate) mod gestures;
+mod recording;
 mod shortcuts;
 
 #[cfg(target_os = "linux")]

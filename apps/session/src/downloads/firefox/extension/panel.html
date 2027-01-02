@@ -9,45 +9,55 @@
 </head>
 <body>
   <main>
-    <section id="settings" hidden>
-      <header>
-        <div>
-          <h1>wDeck 下载</h1>
-          <p id="status" role="status">正在连接…</p>
-        </div>
-        <button id="retry">重新连接</button>
-      </header>
-      <section id="pending" hidden>
-        <h2>上次下载尚未确认</h2>
-        <p>请先检查 wDeck 下载管理，避免重复下载。</p>
-        <div class="actions">
-          <button id="query">查询结果</button>
-          <button id="dismiss">已核实，移除提示</button>
-        </div>
-      </section>
-      <section>
-        <div class="row">
-          <h2>Firefox 下载权限</h2>
-          <button id="downloads" disabled>允许</button>
-        </div>
-        <p id="sharing"></p>
-      </section>
-      <section>
-        <h2>直链规则</h2>
-        <p id="mode"></p>
-        <div id="origins"></div>
-      </section>
-      <footer>右键发送会把链接交给本机 wDeck。显示下载时还会发送文件名、进度和状态。隐私窗口除外。</footer>
-    </section>
-    <section id="choose" hidden>
-      <h1>选择下载方式</h1>
-      <p id="site"></p>
-      <strong id="file" dir="auto"></strong>
-      <div class="actions">
-        <button id="firefox" class="primary">继续使用 Firefox</button>
-        <button id="wdeck">用 wDeck 下载</button>
+    <header>
+      <div class="logo"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 3v12m-5-5 5 5 5-5M4 16v2a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-2"/>
+      </svg></div>
+      <h1>wDeck 下载</h1>
+      <span id="status" role="status">正在连接…</span>
+    </header>
+    <div class="row" id="all">
+      <label><input type="checkbox" disabled>暂停一切捕获</label>
+    </div>
+    <div class="row" id="site">
+      <label><input type="checkbox" disabled><span>暂停当前网站的捕获<small id="origin"></small></span></label>
+    </div>
+    <template id="picker">
+      <div class="picker">
+        <select disabled>
+          <option value="0">不限期</option>
+          <option value="5">5 分钟</option>
+          <option value="15">15 分钟</option>
+          <option value="30">30 分钟</option>
+          <option value="60">1 小时</option>
+          <option value="120">2 小时</option>
+        </select>
+        <span class="clock" hidden>
+          <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>
+          </svg>
+          <span></span>
+        </span>
       </div>
-      <p id="hint"></p>
+    </template>
+    <section id="access" class="row" hidden>
+      <div>
+        <h2>本站自动捕获</h2>
+        <small id="permission"></small>
+      </div>
+      <button id="grant" disabled></button>
+    </section>
+    <section class="row" id="offline" hidden>
+      <div>未连接时由 Firefox 下载</div>
+      <button id="retry">重新连接</button>
+    </section>
+    <section id="pending" hidden>
+      <h2>上次下载尚未确认</h2>
+      <p>请先检查 wDeck 下载管理，避免重复下载。</p>
+      <div class="actions">
+        <button id="query">查询结果</button>
+        <button id="dismiss">已核实，移除提示</button>
+      </div>
     </section>
     <p id="result" role="status"></p>
   </main>

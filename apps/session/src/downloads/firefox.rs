@@ -152,12 +152,11 @@ impl Core {
         let role = pages::DOWNLOADS;
         let task = self.pages.management_task(role).map(str::to_owned);
         let draft = self.download_ui.draft.clone();
-        let replace = matches!(
-            self.pages.view_ref(role),
-            Some(View::Download(
-                Screen::Add | Screen::Duplicate(_) | Screen::Link(_) | Screen::Restart(_)
-            ))
-        );
+        let replace = self.pages.contains_view(role, &View::Download(Screen::Add))
+            || matches!(
+                self.pages.view_ref(role),
+                Some(View::Download(Screen::Link(_) | Screen::Restart(_)))
+            );
         let body = if replace {
             format!("{} · 替换尚未提交的下载？", link.site)
         } else {
@@ -261,14 +260,14 @@ impl Core {
             self.notices.retire_browser(id);
         }
     }
-    pub(crate) fn commit_browser_offer(&mut self, id: Uuid) -> Result<()> {
+    pub(crate) fn accept_browser_offer(&mut self, id: Uuid) -> Result<bool> {
         if !self.browser_downloads.matches(id) {
-            return Ok(());
+            return Ok(false);
         }
         let c = self.browser_downloads.candidate.take().unwrap();
         let active = self.notices.active(&c.notice, c.generation);
         self.notices.retire_browser(id);
-        if c.approved
+        let accepted = c.approved
             && active
             && self.downloads.accepting()
             && !self.download_leaving()
@@ -278,10 +277,11 @@ impl Core {
                 .is_none_or(|s| Some(s.as_str()) == self.pages.management_task(pages::DOWNLOADS))
             && c.entry
                 .is_none_or(|entry| self.pages.tool_entry(pages::DOWNLOADS) == Some(entry))
-            && self.download_ui.draft == c.draft
-        {
+            && self.download_ui.draft == c.draft;
+        if accepted {
             self.browser_form(c.url)?;
         }
-        self.update_notices()
+        self.update_notices()?;
+        Ok(accepted)
     }
 }

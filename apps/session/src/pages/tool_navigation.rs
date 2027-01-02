@@ -79,6 +79,9 @@ impl Binding {
             (DOWNLOADS, Some(View::Download(download::Screen::More))) => {
                 matches!(view, View::Download(download::Screen::Settings))
             }
+            (DOWNLOADS, Some(View::Download(download::Screen::Duplicate(id)))) => {
+                matches!(&view, View::Download(download::Screen::Detail(task)) if task == id)
+            }
             _ => false,
         };
         let link = self.role == UPDATES && movement == SettingsMove::Open;
@@ -131,8 +134,13 @@ impl Binding {
             }
         }
         // Re-entering a list finishes its transient menus and confirmations.
-        // Preserve the list entry so the client can restore its scroll position.
-        if self.role == DOWNLOADS && matches!(view, View::Download(download::Screen::List)) {
+        // Preserve the original list or Add step and its client-side state.
+        if self.role == DOWNLOADS
+            && matches!(
+                view,
+                View::Download(download::Screen::List | download::Screen::Add)
+            )
+        {
             if let Some(index) = reuse {
                 self.steps.truncate(index + 1);
                 self.movement = Some(SettingsMove::Back);

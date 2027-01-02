@@ -440,6 +440,43 @@ fn frame_actor_firefox_claim_needs_a_separate_single_request_start() -> Result<(
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_firefox_offer_back_returns_to_its_host_unless_manually_resumed() -> Result<()> {
+    download_actor(|core| {
+        core.open(Role::Home, Route::System)?;
+        let settings = present_actor(core, SETTINGS)?;
+        for manual in [false, true] {
+            let id = Uuid::new_v4();
+            assert!(core.receive_browser_link(id, browser_time(), BROWSER_URL));
+            claim(core, id, false)?;
+            let task = present_actor(core, DOWNLOADS)?;
+            shown(core, Screen::Add);
+            assert!(core.at_management_landing(DOWNLOADS));
+            if manual {
+                core.manual_management_switch(&task);
+            } else {
+                core.back(DOWNLOADS)?;
+                core.abandon_management_entry("")?;
+                core.go(&task)?;
+                assert_eq!(present_actor(core, DOWNLOADS)?, task);
+                assert_eq!(core.download_ui.draft.url, BROWSER_URL);
+                assert!(core.at_management_landing(DOWNLOADS));
+            }
+            core.back(DOWNLOADS)?;
+            if manual {
+                assert!(core.waiting.is_none());
+            } else {
+                shown(core, Screen::Add);
+                assert_eq!(present_actor(core, SETTINGS)?, settings);
+            }
+            shown(core, Screen::List);
+            assert!(core.download_ui.draft.url.is_empty());
+        }
+        no_browser_task(core)
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
 fn frame_actor_firefox_rechecks_the_draft_and_notice_at_commit() -> Result<()> {
     download_actor(|core| {
         core.open(Role::Home, Route::Downloads)?;
@@ -716,6 +753,9 @@ fn frame_actor_firefox_intent_survives_back_and_failed_enqueue_until_commit() ->
         shown(core, Screen::Add);
         assert!(core.download_ui.draft == draft);
         core.back(DOWNLOADS)?;
+        shown(core, Screen::Intent(id));
+        assert!(core.download_ui.draft.url.is_empty());
+        core.back(DOWNLOADS)?;
         assert!(shown(core, Screen::List).field(&key).is_some());
         no_browser_task(core)?;
         recover(core)?;
@@ -739,6 +779,69 @@ fn frame_actor_firefox_intent_survives_back_and_failed_enqueue_until_commit() ->
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         assert_eq!(result, ("queued".into(), None));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_downloads_duplicate_details_keep_the_add_form_and_skip_the_prompt() -> Result<()> {
+    download_actor(|core| {
+        core.open(Role::Home, Route::Downloads)?;
+        let task = present_actor(core, DOWNLOADS)?;
+        let id = queued(core)?;
+        press(core, Screen::List, "downloads.add", "")?;
+        let source = core.pages.tool_entry(DOWNLOADS);
+        press(
+            core,
+            Screen::Add,
+            "url",
+            "http://127.0.0.1/game.zip?ticket=transient",
+        )?;
+        press(core, Screen::Add, "name", "my-copy.zip")?;
+        let draft = core.download_ui.draft.clone();
+        press(core, Screen::Add, "start", "")?;
+        shown(core, Screen::Duplicate(id));
+        core.back(DOWNLOADS)?;
+        assert_eq!(core.pages.tool_entry(DOWNLOADS), source);
+        press(core, Screen::Add, "start", "")?;
+        let stale = shown(core, Screen::Duplicate(id)).revision;
+        press(core, Screen::Duplicate(id), "show", "")?;
+        shown(core, Screen::Detail(id));
+        core.field(DOWNLOADS, stale, "copy", String::new())?;
+        assert_eq!(core.downloads.tasks.len(), 1);
+        press(core, Screen::Detail(id), "link", "")?;
+        assert!(shown(core, Screen::Link(id))
+            .field("url")
+            .unwrap()
+            .value
+            .is_empty());
+        press(core, Screen::Link(id), "url", BROWSER_URL)?;
+        core.back(DOWNLOADS)?;
+        shown(core, Screen::Detail(id));
+        core.go("home")?;
+        present_actor(core, Role::Home)?;
+        core.show_download(Some(id))?;
+        assert_eq!(present_actor(core, DOWNLOADS)?, task);
+        core.manual_management_switch(&task);
+        shown(core, Screen::Detail(id));
+        core.back(DOWNLOADS)?;
+        assert_eq!(core.pages.tool_entry(DOWNLOADS), source);
+        assert!(core.download_ui.draft == draft);
+        assert_eq!(
+            shown(core, Screen::Add).field("name").unwrap().value,
+            "my-copy.zip"
+        );
+        press(core, Screen::Add, "start", "")?;
+        press(core, Screen::Duplicate(id), "show", "")?;
+        press(core, Screen::Detail(id), "first", "")?;
+        assert_eq!(core.pages.tool_entry(DOWNLOADS), source);
+        assert!(core.download_ui.draft == draft);
+        press(core, Screen::Add, "start", "")?;
+        press(core, Screen::Duplicate(id), "copy", "")?;
+        shown(core, Screen::List);
+        assert_eq!(core.downloads.tasks.len(), 2);
+        assert!(core.download_ui.draft.url.is_empty());
         Ok(())
     })
 }

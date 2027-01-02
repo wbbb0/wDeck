@@ -1,11 +1,13 @@
 //! Best-effort display hints only. A log line cannot authorize a restart,
 //! declare a particular build installed or establish process ownership.
-use crate::{catalogue::steam_root, gamescope_x86, regular_file, steam_paths::discover_at};
+use super::{Channel, SteamClientLease, SteamRoot};
+use crate::regular_file;
 use std::{
     fs::Metadata,
     io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
+use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
@@ -32,35 +34,45 @@ fn identity(_: &Metadata) -> (u64, u64) {
     (0, 0)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Watch {
-    path: Option<PathBuf>,
+    path: PathBuf,
+    root: SteamRoot,
+    generation: Uuid,
+    pid: Option<u32>,
     file: Option<(u64, u64)>,
     offset: u64,
     skip_partial: bool,
+    conflict: bool,
+    pub(super) request: Option<Channel>,
+    pub(super) installed: Option<u64>,
+    pub(super) pending: Option<u64>,
 }
 
 impl Watch {
-    /// Snapshot the end before starting the client. Never replay a previous
-    /// session's diagnostics, retain paths from log lines or copy them to UI.
-    pub fn start(home: &Path) -> Self {
-        let path = if gamescope_x86() {
-            discover_at(home)
-                .state
-                .ready()
-                .map(|root| root.path().join("logs/bootstrap_log.txt"))
-        } else {
-            steam_root(home).map(|root| root.join("logs/bootstrap_log.txt"))
-        };
+    /// The launcher snapshots the log immediately before spawning the actual
+    /// bootstrap, including each exit-code-42 replacement.
+    pub(crate) fn before_spawn(root: &SteamRoot, generation: Uuid) -> Self {
+        let path = root.path().join("logs/bootstrap_log.txt");
+        let conflict = !std::fs::symlink_metadata(&path)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         let mut watch = Self {
             path,
+            root: root.clone(),
+            generation,
+            pid: None,
             file: None,
             offset: 0,
             skip_partial: false,
+            conflict,
+            request: None,
+            installed: None,
+            pending: None,
         };
-        if let Some(mut f) = watch.path.as_ref().and_then(|path| regular_file(path).ok()) {
+        if let Ok(mut f) = regular_file(&watch.path) {
             if let Ok(meta) = f.metadata() {
                 watch.file = Some(identity(&meta));
+                watch.conflict = false;
                 watch.offset = meta.len();
                 let mut last = [0];
                 if watch.offset > 0 {
@@ -73,14 +85,61 @@ impl Watch {
         watch
     }
 
+    pub(crate) fn spawned(&mut self, pid: u32) {
+        self.pid = Some(pid);
+    }
+
+    pub(super) fn matches(&self, lease: &SteamClientLease) -> bool {
+        !self.conflict
+            && self.generation == lease.generation
+            && self.root == lease.root
+            && (crate::gamescope_x86() || self.pid == Some(lease.client.pid))
+            && regular_file(&self.path)
+                .and_then(|f| f.metadata())
+                .is_ok_and(|m| Some(identity(&m)) == self.file && m.len() == self.offset)
+    }
+
+    fn observe(&mut self, message: &str) {
+        let (name, skipped) = if let Some(url) = message.strip_prefix("Downloading manifest: ") {
+            (url.rsplit('/').next().unwrap_or(""), None)
+        } else if let Some(record) = message.strip_prefix("Download skipped: /") {
+            let Some((name, values)) = record.split_once(" version ") else {
+                self.conflict = true;
+                return;
+            };
+            (name, Some(values))
+        } else {
+            return;
+        };
+        let Some(channel) = Channel::from_manifest(name) else {
+            self.conflict = true;
+            return;
+        };
+        if self.request.is_some_and(|old| old != channel) {
+            self.conflict = true;
+        }
+        self.request = Some(channel);
+        if let Some(values) = skipped {
+            let Some((target, installed, pending)) = versions(values) else {
+                self.conflict = true;
+                return;
+            };
+            self.installed = Some(installed);
+            if pending == target && pending > installed {
+                self.pending = Some(pending);
+            }
+        }
+    }
+
     /// Call from a worker while this request is being observed. Only yield the
     /// newest complete event in the appended bytes. Tolerate rotation and
     /// truncation. An incomplete last line is re-read on the next poll.
     pub fn poll(&mut self) -> Option<Phase> {
-        let mut file = regular_file(self.path.as_ref()?).ok()?;
+        let mut file = regular_file(&self.path).ok()?;
         let meta = file.metadata().ok()?;
         let id = identity(&meta);
         if self.file != Some(id) || meta.len() < self.offset {
+            self.conflict |= self.file.is_some();
             self.file = Some(id);
             self.offset = 0;
             self.skip_partial = false;
@@ -89,6 +148,7 @@ impl Watch {
             return None;
         }
         if meta.len() - self.offset > MAX_READ {
+            self.conflict = true;
             self.offset = meta.len() - MAX_READ;
             self.skip_partial = true;
         }
@@ -103,10 +163,39 @@ impl Watch {
         if std::mem::take(&mut self.skip_partial) {
             lines.next();
         }
-        lines
-            .rev()
-            .find_map(|line| phase(std::str::from_utf8(line).ok()?.trim_end()))
+        let mut newest = None;
+        for line in lines {
+            let Some(msg) = std::str::from_utf8(line)
+                .ok()
+                .and_then(|s| message(s.trim_end()))
+            else {
+                continue;
+            };
+            if let Some(next) = phase(msg) {
+                newest = Some(next);
+                if next != Phase::Pending {
+                    self.pending = None;
+                }
+                if matches!(next, Phase::Installing | Phase::Restarting) {
+                    self.installed = None;
+                }
+            }
+            self.observe(msg);
+        }
+        newest
     }
+}
+
+fn versions(values: &str) -> Option<(u64, u64, u64)> {
+    let (target, rest) = values.split_once(", installed version ")?;
+    let (installed, pending) = rest.split_once(", existing pending version ")?;
+    let number = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    Some((number(target)?, number(installed)?, number(pending)?))
 }
 
 fn percent(text: &str) -> Option<u8> {
@@ -128,14 +217,19 @@ fn percent(text: &str) -> Option<u8> {
     Some((u128::from(done) * 100 / u128::from(total)) as u8)
 }
 
-fn phase(line: &str) -> Option<Phase> {
+fn message(line: &str) -> Option<&str> {
     let (timestamp, message) = line.strip_prefix('[')?.split_once("] ")?;
     if timestamp.len() != 19 || timestamp.as_bytes()[10] != b' ' {
         return None;
     }
-    let msg = message
-        .strip_prefix("Set status message: ")
-        .unwrap_or(message);
+    Some(
+        message
+            .strip_prefix("Set status message: ")
+            .unwrap_or(message),
+    )
+}
+
+fn phase(msg: &str) -> Option<Phase> {
     if msg.starts_with("Startup - updater built")
         || msg.starts_with("Checking for ")
         || msg.starts_with("Downloading manifest:")
@@ -161,14 +255,11 @@ fn phase(line: &str) -> Option<Phase> {
     } else if msg.starts_with("Verification complete") || msg.starts_with("No updates required") {
         Some(Phase::Ready)
     } else if msg.starts_with("Download skipped: /steam_client_") {
-        match msg
-            .rsplit_once("existing pending version ")?
-            .1
-            .parse::<u64>()
-            .ok()?
-        {
-            0 => Some(Phase::Ready),
-            _ => Some(Phase::Pending),
+        let (target, installed, pending) = versions(msg.split_once(" version ")?.1)?;
+        if pending == target && pending > installed {
+            Some(Phase::Pending)
+        } else {
+            Some(Phase::Ready)
         }
     } else if msg.starts_with("Fatal error:")
         || msg.starts_with("Update failed")

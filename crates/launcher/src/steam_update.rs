@@ -1,7 +1,7 @@
 //! Read-only Steam client information for the verified host and channel.
 //! Only Steam downloads, verifies and applies packages.
 use crate::{
-    catalogue::steam_root, gamescope_x86, kv, read_bounded, regular_file, steam_paths::discover_at,
+    gamescope_x86, kv, read_bounded, regular_file, steam_paths::state_at, SteamClientLease,
     SteamRoot, SteamRootState,
 };
 use std::{
@@ -12,7 +12,10 @@ use std::{
 use wdeck_proxy::Route;
 
 mod progress;
+mod source;
 pub use progress::{Phase, Watch};
+use source::Channel;
+pub use source::{inspect, Pending, Status};
 
 #[cfg(test)]
 mod tests;
@@ -25,36 +28,9 @@ const TRAILER: usize = 8;
 pub struct Local {
     pub version: u64,
     pub channel: String,
-    manifest: &'static str,
-    root: Option<SteamRoot>,
-}
-
-fn selected(package: &Path, native: bool) -> Result<(&'static str, &'static str), String> {
-    let path = package.join("beta");
-    if native {
-        return match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(("稳定版", "steam_client_ubuntu12"))
-            }
-            Ok(meta) if meta.is_file() => {
-                let data = read_bounded(&path, 128).map_err(|_| "无法确认 Steam 更新通道")?;
-                if data.trim_ascii() == b"publicbeta" {
-                    Ok(("公开测试版", "steam_client_publicbeta_ubuntu12"))
-                } else {
-                    Err("请在 Steam 中检查此更新通道".into())
-                }
-            }
-            _ => Err("无法确认 Steam 更新通道".into()),
-        };
-    }
-    let marker = read_bounded(&path, 128).map_err(|_| "无法确认 Steam 更新通道")?;
-    match marker.trim_ascii() {
-        b"steamdeck_stable" => Ok(("稳定版", "steam_client_steamdeck_stable_linuxarm64")),
-        b"steamdeck_publicbeta" => {
-            Ok(("公开测试版", "steam_client_steamdeck_publicbeta_linuxarm64"))
-        }
-        _ => Err("请在 Steam 中检查此更新通道".into()),
-    }
+    pub manifest: &'static str,
+    root: SteamRoot,
+    native: bool,
 }
 
 fn version(data: &[u8], native: bool) -> Option<u64> {
@@ -65,48 +41,6 @@ fn version(data: &[u8], native: bool) -> Option<u64> {
         return None;
     }
     text.parse().ok()
-}
-
-pub fn local(home: &Path) -> Result<Local, String> {
-    if gamescope_x86() {
-        let root = match discover_at(home).state {
-            SteamRootState::Ready(root) => root,
-            SteamRootState::Absent => return Err("未检测到 Steam".into()),
-            SteamRootState::Unavailable(problem) => return Err(problem.message().into()),
-        };
-        let result = local_in(root.path(), Some(&root))?;
-        if discover_at(home).state.ready() != Some(&root) {
-            return Err("Steam 数据位置已变化，请重新检查".into());
-        }
-        return Ok(result);
-    }
-    let root = steam_root(home).ok_or("未检测到 Steam")?;
-    local_in(&root, None)
-}
-
-fn local_in(root: &Path, native: Option<&SteamRoot>) -> Result<Local, String> {
-    let package = root.join("package");
-    let (channel, manifest) = selected(&package, native.is_some())?;
-    // Old channel manifests survive branch switches. The .installed file is
-    // an inventory, its VERSION is the file format, not the client build.
-    let inventory = regular_file(&package.join(format!("{manifest}.installed")))
-        .and_then(|f| f.metadata())
-        .map_err(|_| "未检测到当前通道的 Steam 安装记录")?;
-    if inventory.len() == 0 {
-        return Err("Steam 安装记录不完整".into());
-    }
-    let data = read_bounded(&package.join(format!("{manifest}.manifest")), LIMIT)
-        .map_err(|_| "无法读取 Steam 版本")?;
-    let version = version(&data, native.is_some()).ok_or("无法识别 Steam 版本")?;
-    if selected(&package, native.is_some())?.1 != manifest {
-        return Err("Steam 更新通道已变化，请重新检查".into());
-    }
-    Ok(Local {
-        version,
-        channel: channel.into(),
-        manifest,
-        root: native.cloned(),
-    })
 }
 
 fn request(local: &Local, route: &Route) -> Command {
@@ -182,7 +116,7 @@ fn response(local: &Local, code: Option<i32>, data: &[u8]) -> Result<u64, String
             else {
                 return Err("Steam 更新服务不可用".into());
             };
-            version(body, local.root.is_some()).ok_or_else(|| "无法识别 Steam 更新清单".into())
+            version(body, local.native).ok_or_else(|| "无法识别 Steam 更新清单".into())
         }
         Some(28) => Err("Steam 更新检查超时".into()),
         Some(5 | 97) => Err("无法连接 Steam 客户端代理".into()),

@@ -684,19 +684,9 @@ impl Core {
     ) -> Result<()> {
         self.request_steam_exit(None, Some(switch))
     }
-    pub(super) fn restart_steam(&mut self) -> Result<()> {
-        if !self.tasks.steam_ready || self.updater.restart.is_some() || self.patch_jobs.busy() {
-            self.inform("Steam 尚未就绪，请稍后重试");
-            return Ok(());
-        }
-        let ticket = Instant::now() + wdeck_launcher::STEAM_SHUTDOWN_TIMEOUT;
-        self.request_steam_exit(Some(ticket), None)?;
-        self.updater.restart = Some(ticket);
-        Ok(())
-    }
-    fn request_steam_exit(
+    pub(super) fn request_steam_exit(
         &mut self,
-        restart: Option<Instant>,
+        restart: Option<(Instant, Box<updater::SteamRestart>)>,
         switch: Option<crate::switch_tasks::SteamClose>,
     ) -> Result<()> {
         self.run
@@ -1794,10 +1784,10 @@ impl Core {
                 self.cards();
             }
             Update::Warning(message) => self.inform(message),
+            Update::SteamWatch(watch) => self.updater.watch_steam(watch),
             Update::SteamStarting => {
                 self.tasks.expire_steam_census();
                 self.steam_list_client(None)?;
-                self.updater.watch_steam(&self.paths.home);
                 self.run.steam_starting = true;
                 self.tasks.steam_ready = false;
                 self.tasks.steam_lease = None;
@@ -1818,7 +1808,6 @@ impl Core {
                     && !self.tasks.present("steam")
                     && self.control.leaving.is_none()
                 {
-                    self.updater.watch_steam(&self.paths.home);
                     self.steam()?;
                 }
             }
@@ -1914,6 +1903,7 @@ impl Core {
                 if id == "steam" {
                     self.run.steam_starting = false;
                     self.updater.restart = None;
+                    self.updater.stop_watching();
                     self.activity.clear_exit("steam");
                     self.tasks.steam_ready = false;
                     self.tasks.expire_steam_census();
@@ -1940,7 +1930,6 @@ impl Core {
                 }
                 self.forget_run(&id)?;
                 if id == "steam" {
-                    self.updater.stop_watching();
                     self.updater
                         .client_probe(&self.paths.home, updater::Request::Local);
                 }
@@ -1967,6 +1956,8 @@ impl Core {
                 self.tasks.unassigned_steam = unassigned_steam;
                 self.steam_list_client(ready.then_some(lease.client))?;
                 self.tasks.steam_lease = ready.then_some(lease);
+                self.updater
+                    .steam_lease(self.tasks.steam_lease.as_ref(), &self.paths.home);
                 self.tasks.bind("steam", Some(769));
                 self.tasks.groups.insert("steam".into(), clients);
                 for (appid, group) in games {

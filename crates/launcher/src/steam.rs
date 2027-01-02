@@ -187,6 +187,7 @@ pub struct SteamClient {
     restart_requested: Option<Instant>,
     update_ui: Option<(ProcessIdentity, ProcessIdentity)>,
     relaunched: u8,
+    update_watch: Option<crate::steam_update::Watch>,
     stopping: Option<Instant>,
     #[cfg(target_os = "linux")]
     game_broker: Option<SteamGameBroker>,
@@ -268,6 +269,7 @@ impl SteamClient {
             restart_requested: None,
             update_ui: None,
             relaunched: 0,
+            update_watch: None,
             stopping: None,
             #[cfg(target_os = "linux")]
             game_broker: None,
@@ -349,7 +351,7 @@ impl SteamClient {
             self.restart_requested = None;
             self.update_ui = None;
             self.relaunched += 1;
-            let child = self.spawn_control(&[])?;
+            let child = self.spawn_bootstrap()?;
             self.children.direct().bootstrap = Some(child);
             self.started = Some(Instant::now());
             return Ok((processes, SteamStatus::Starting));
@@ -452,7 +454,7 @@ impl SteamClient {
                         );
                     }
                 }
-                let child = self.spawn_control(&[])?;
+                let child = self.spawn_bootstrap()?;
                 #[cfg(target_os = "linux")]
                 if let Some(native) = &self.native {
                     native.set_bootstrap(child.id());
@@ -1389,6 +1391,18 @@ impl SteamClient {
             native.control_started(*identity);
         }
         identity
+    }
+
+    pub fn take_update_watch(&mut self) -> Option<crate::steam_update::Watch> {
+        self.update_watch.take()
+    }
+
+    fn spawn_bootstrap(&mut self) -> Result<Child> {
+        let mut watch = crate::steam_update::Watch::before_spawn(&self.root, self.generation);
+        let child = self.spawn_control(&[])?;
+        watch.spawned(child.id());
+        self.update_watch = Some(watch);
+        Ok(child)
     }
 
     fn spawn_control(&self, args: &[&str]) -> Result<Child> {

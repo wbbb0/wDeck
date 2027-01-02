@@ -1,8 +1,10 @@
 //! Update workers report facts only. Authorization, UI and SQLite stay with the session.
 use super::*;
 pub(super) mod banana;
+mod client;
 pub(super) mod frontend;
 mod jobs;
+pub(super) use steam::Pending as SteamRestart;
 mod refresh;
 pub(super) mod shortcut;
 use pages::{View, UPDATES};
@@ -71,7 +73,7 @@ pub(super) enum Screen {
     BananaAdvanced,
     Preferences,
     Confirm(Box<Proposal>),
-    RestartSteam,
+    RestartSteam(Box<SteamRestart>),
     Reboot(Reboot),
 }
 
@@ -340,7 +342,7 @@ fn identity(source: &str, r: &NetworkRoute) -> String {
     format!("{:x}", h.finalize())
 }
 fn client_key(l: &steam::Local) -> String {
-    format!("{}|{}", l.channel, l.version)
+    format!("{}|{}", l.manifest, l.version)
 }
 
 fn system_key(l: &os::Local) -> String {
@@ -431,10 +433,10 @@ enum Reply {
     Shortcut(shortcut::State),
     Keys(Keys),
     System(u64, Box<Report<os::Local, os::Candidate>>),
-    Steam(u64, Report<steam::Local, u64>),
+    Steam(u64, Box<client::Inspection>),
     Accepted(Result<String, String>, Option<String>),
     Job(u64, Result<Option<os::Job>, String>, bool),
-    Log(u64, Option<Phase>),
+    Log(u64, Option<(Phase, Box<steam::Watch>)>),
 }
 pub(super) struct Center {
     tx: Sender<Reply>,
@@ -458,8 +460,8 @@ pub(super) struct Center {
     expected: Option<String>,
     pub job: Option<os::Job>,
     pub job_error: String,
-    watch: Option<Sender<()>>,
-    watch_generation: u64,
+    observation: client::Observation,
+    pub steam_status: steam::Status,
     pub phase: Option<Phase>,
     pub restart: Option<Instant>,
 }
@@ -506,8 +508,8 @@ impl Center {
             expected: None,
             job: None,
             job_error: String::new(),
-            watch: None,
-            watch_generation: 0,
+            observation: Default::default(),
+            steam_status: Default::default(),
             phase: None,
             restart: None,
         }
@@ -533,6 +535,9 @@ impl Center {
             .map(|c| &c.result)
     }
     pub fn latest(&self) -> Option<u64> {
+        if self.client.key.is_empty() {
+            return None;
+        }
         self.prefs
             .client
             .as_ref()
@@ -739,31 +744,6 @@ impl Center {
             self.system.error = "无法启动检查".into()
         }
     }
-    pub fn client_probe(&mut self, home: &std::path::Path, req: Request) {
-        if !self.client.begin(req) {
-            return;
-        }
-        if req == Request::Check && self.phase == Some(Phase::Failed) {
-            self.phase = None;
-        }
-        let home = home.to_owned();
-        let generation = self.client.generation;
-        if !self.spawn(move || {
-            Reply::Steam(
-                generation,
-                probe(
-                    || steam::local(&home),
-                    || route(Scope::Steam),
-                    client_key,
-                    req,
-                    steam::check_observed,
-                ),
-            )
-        }) {
-            self.client.pending = None;
-            self.client.error = "无法启动检查".into()
-        }
-    }
     pub fn set_network_epoch(&mut self, epoch: Arc<AtomicU64>, wdeck: Arc<AtomicU64>) {
         self.system.epoch = epoch.clone();
         self.client.epoch = epoch;
@@ -936,53 +916,6 @@ impl Center {
             !self.client.checked_this_boot,
         ) {
             self.client_probe(home, Request::Automatic)
-        }
-    }
-    pub fn stop_watching(&mut self) {
-        self.watch = None;
-        self.watch_generation = self.watch_generation.wrapping_add(1);
-        if self.client.busy() {
-            self.client.invalidate();
-        }
-        self.phase = None;
-    }
-    pub fn watch_steam(&mut self, home: &std::path::Path) {
-        if self.watch.is_some() {
-            return;
-        }
-        self.stop_watching();
-        let generation = self.watch_generation;
-        let home = home.to_owned();
-        let tx = self.tx.clone();
-        // A single bounded observer per managed client. Dropping the sender
-        // on exit/restart interrupts the wait and retires all queued log hints.
-        let (stop, rx) = bounded::<()>(0);
-        if thread::Builder::new()
-            .name("steam-update-log".into())
-            .spawn(move || {
-                let mut watch = steam::Watch::start(&home);
-                let mut last = Instant::now();
-                while matches!(
-                    rx.recv_timeout(Duration::from_secs(2)),
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout)
-                ) {
-                    if let Some(phase) = watch.poll() {
-                        last = Instant::now();
-                        if tx.send(Reply::Log(generation, Some(phase))).is_err() {
-                            return;
-                        }
-                        if matches!(phase, Phase::Failed | Phase::Ready) {
-                            break;
-                        }
-                    } else if last.elapsed() > Duration::from_secs(300) {
-                        break;
-                    }
-                }
-                let _ = tx.send(Reply::Log(generation, None));
-            })
-            .is_ok()
-        {
-            self.watch = Some(stop);
         }
     }
     fn maintain(&mut self, home: &std::path::Path) {
@@ -1215,8 +1148,15 @@ impl Core {
                         }
                     }
                 }
-                Reply::Steam(generation, r) => {
+                Reply::Steam(generation, inspection) => {
+                    let client::Inspection {
+                        status,
+                        restart,
+                        report: r,
+                    } = *inspection;
                     let old = u.latest();
+                    let old_source = u.client.local.as_ref().map(client_key);
+
                     let local = u.client.pending == Some(Request::Local);
                     match u.client.accept(generation, &mut u.prefs.client, r) {
                         ProbeResult::Ignore => continue,
@@ -1233,12 +1173,18 @@ impl Core {
                             proxy = evidence;
                         }
                     }
+                    u.steam_status = status;
+                    let pending = restart.is_some() && u.observation.restart != restart;
+                    u.observation.restart = restart;
                     if local {
                         u.refresh_cached_routes();
                     }
-                    if save && u.notify() {
+                    if u.notify() && pending {
+                        notice = Some((false, "Steam 已下载更新，可在空闲时重启客户端".into()));
+                    } else if save && u.notify() && u.phase != Some(Phase::Pending) {
                         if let Some(version) = u.latest().filter(|v| {
-                            Some(*v) != old
+                            (Some(*v) != old
+                                || u.client.local.as_ref().map(client_key) != old_source)
                                 && u.client.local.as_ref().is_some_and(|l| l.version < *v)
                         }) {
                             notice = Some((false, format!("可更新至 {version}")));
@@ -1277,30 +1223,9 @@ impl Core {
                     }
                     self.cards();
                 }
-                Reply::Log(generation, phase) => {
-                    if generation != u.watch_generation {
+                Reply::Log(generation, event) => {
+                    if !u.observe_steam(generation, event, &self.paths.home) {
                         continue;
-                    }
-                    let Some(phase) = phase else {
-                        u.watch = None;
-                        if !matches!(u.phase, Some(Phase::Failed | Phase::Pending | Phase::Ready)) {
-                            u.phase = None;
-                            u.client_probe(&self.paths.home, Request::Local);
-                        }
-                        continue;
-                    };
-                    if u.phase == Some(phase) {
-                        continue;
-                    }
-                    u.phase = Some(phase);
-                    if matches!(phase, Phase::Ready | Phase::Failed | Phase::Restarting) {
-                        if u.client.busy() {
-                            u.client.invalidate();
-                        }
-                        u.client_probe(&self.paths.home, Request::Local);
-                    }
-                    if phase == Phase::Pending {
-                        notice = Some((false, "更新已下载，请重启 Steam".into()))
                     }
                 }
             }

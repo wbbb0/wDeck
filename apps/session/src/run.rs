@@ -54,7 +54,7 @@ pub enum Start {
     },
     ShutdownSteam {
         busy: bool,
-        restart: Option<Instant>,
+        restart: Option<(Instant, Box<crate::updater::SteamRestart>)>,
         switch: Option<SteamClose>,
     },
     SwitchProbe {
@@ -90,6 +90,7 @@ pub enum Update {
     SteamProofLost {
         isolation_lost: bool,
     },
+    SteamWatch(Box<launch::steam_update::Watch>),
     SteamStarting,
     SteamRestartReady(Instant),
     SteamCloseFailed(&'static str),
@@ -701,6 +702,9 @@ impl Steam {
             };
         }
         let state = client.start()?;
+        if let Some(watch) = client.take_update_watch() {
+            let _ = tx.send(Update::SteamWatch(Box::new(watch)));
+        }
         // start() can reap an updater and start its replacement before the
         // next poll. Retire the old requests before queuing one for this boot.
         if lease.is_some_and(|old| match state {
@@ -804,7 +808,7 @@ impl Steam {
     fn close(
         &mut self,
         busy: bool,
-        restart: Option<Instant>,
+        restart: Option<(Instant, Box<crate::updater::SteamRestart>)>,
         tx: &Sender<Update>,
     ) -> launch::Result<()> {
         self.close_with(busy, restart, None, tx)
@@ -813,13 +817,17 @@ impl Steam {
     fn close_with(
         &mut self,
         busy: bool,
-        restart: Option<Instant>,
+        restart: Option<(Instant, Box<crate::updater::SteamRestart>)>,
         switch: Option<SteamClose>,
         tx: &Sender<Update>,
     ) -> launch::Result<()> {
-        if restart
-            .is_some_and(|deadline| deadline <= Instant::now() || !self.ready || self.shutdown)
-        {
+        if restart.as_ref().is_some_and(|(deadline, offer)| {
+            *deadline <= Instant::now()
+                || !self.ready
+                || self.shutdown
+                || self.lease.as_ref() != Some(&offer.lease)
+                || switch.is_some()
+        }) {
             return Err(launch::LauncherError::SteamNotReady);
         }
         if self.shutdown {
@@ -830,7 +838,20 @@ impl Steam {
             };
         }
         let active = self.pending.is_some() || busy;
-        let state = if let Some(request) = switch {
+        let state = if let Some((deadline, offer)) = &restart {
+            self.init()?.shutdown_checked_for(
+                &offer.lease,
+                active,
+                crate::update_guard::check,
+                || {
+                    if Instant::now() < *deadline && offer.current() {
+                        Ok(())
+                    } else {
+                        Err(launch::LauncherError::SteamNotReady)
+                    }
+                },
+            )?
+        } else if let Some(request) = switch {
             if !self.ready || self.lease.as_ref() != Some(&request.steam) {
                 return Err(launch::LauncherError::SteamExternalClient);
             }
@@ -862,7 +883,7 @@ impl Steam {
         // Only a shutdown actually dispatched to the verified client can
         // authorize restarting. An already stopped client is not a receipt.
         if state == SteamShutdown::Requested {
-            self.restart = restart;
+            self.restart = restart.map(|(deadline, _)| deadline);
         }
         self.shutdown_state(state, tx);
         Ok(())
@@ -969,6 +990,9 @@ impl Steam {
             } else {
                 client.observe()?
             };
+        if let Some(watch) = client.take_update_watch() {
+            let _ = tx.send(Update::SteamWatch(Box::new(watch)));
+        }
         match observation.status {
             SteamStatus::Starting => {
                 if self.lease.is_some() {
@@ -2375,10 +2399,7 @@ exit 0
         state.detach(&tx);
         assert!(matches!(rx.try_recv(), Ok(Update::SteamRestartReady(t)) if t == ticket));
         assert!(rx.is_empty());
-        assert_eq!(
-            state.close(false, Some(ticket), &tx),
-            Err(launch::LauncherError::SteamNotReady)
-        );
+        assert!(state.restart.is_none());
     }
 
     #[test]

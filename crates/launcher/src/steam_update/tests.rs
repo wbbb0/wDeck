@@ -30,29 +30,72 @@ fn installation(home: &Path) -> PathBuf {
     root
 }
 
+fn boot(root: &Path) -> (Watch, SteamClientLease) {
+    let lease = SteamClientLease {
+        root: SteamRoot::capture(root).unwrap(),
+        generation: uuid::Uuid::new_v4(),
+        client: crate::inspect_process(std::process::id()).unwrap(),
+    };
+    let mut watch = Watch::before_spawn(&lease.root, lease.generation);
+    watch.spawned(lease.client.pid);
+    (watch, lease)
+}
+
+fn requested(root: &Path, name: &str) -> (Watch, SteamClientLease) {
+    let (mut watch, lease) = boot(root);
+    let path = root.join("logs/bootstrap_log.txt");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    writeln!(
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap(),
+        "[2026-12-26 04:31:06] Downloading manifest: https://client-update.steamstatic.com/{name}"
+    )
+    .unwrap();
+    assert_eq!(watch.poll(), Some(Phase::Checking));
+    (watch, lease)
+}
+
+fn active(home: &Path) -> Local {
+    let root = installation(home);
+    let (watch, lease) = requested(&root, Channel::Deck.manifest());
+    inspect(home, Some(&lease), Some(&watch)).unwrap()
+}
+
 #[test]
-fn only_the_active_deck_channel_and_its_inventory_establish_a_local_build() {
+fn an_old_marker_and_inventory_are_insufficient_without_this_boot() {
     let home = tempfile::tempdir().unwrap();
-    let package = installation(home.path()).join("package");
-    let stable = local(home.path()).unwrap();
-    assert_eq!(stable.version, 1792618285);
-    fs::write(package.join("beta"), "steamdeck_publicbeta").unwrap();
-    let beta = local(home.path()).unwrap();
-    assert_eq!(beta.version, 1793740892);
-    assert_ne!(stable.channel, beta.channel);
-    fs::remove_file(package.join(format!("{}.installed", beta.manifest))).unwrap();
-    assert!(local(home.path()).is_err());
+    assert_eq!(inspect(home.path(), None, None), Err(Status::Absent));
+    let root = installation(home.path());
+    let package = root.join("package");
+    assert_eq!(inspect(home.path(), None, None), Err(Status::Managed));
+    let (watch, lease) = requested(&root, Channel::Deck.manifest());
+    let current = || inspect(home.path(), Some(&lease), Some(&watch));
+    assert_eq!(current().unwrap().version, 1792618285);
+    let (_, other) = boot(&root);
+    assert_eq!(
+        inspect(home.path(), Some(&other), Some(&watch)),
+        Err(Status::Managed)
+    );
+    fs::remove_file(package.join("beta")).unwrap();
+    assert_eq!(current(), Err(Status::Managed));
     for invalid in [
         "",
         "publicbeta",
         "../steamdeck_stable",
         "steamdeck_stable\njunk",
+        "steamdeck_publicbeta",
     ] {
         fs::write(package.join("beta"), invalid).unwrap();
-        assert!(local(home.path()).is_err());
+        assert_eq!(current(), Err(Status::Managed));
     }
-    fs::remove_file(package.join("beta")).unwrap();
-    assert!(local(home.path()).is_err());
+    let (watch, lease) = requested(&root, Channel::DeckBeta.manifest());
+    let current = || inspect(home.path(), Some(&lease), Some(&watch));
+    assert_eq!(current().unwrap().version, 1793740892);
+    fs::remove_file(package.join(format!("{}.installed", Channel::DeckBeta.manifest()))).unwrap();
+    assert_eq!(current(), Err(Status::Incomplete));
 }
 
 #[test]
@@ -72,8 +115,7 @@ fn accepts_only_a_single_numeric_arm_build() {
 #[test]
 fn check_uses_the_steam_route_and_constant_valve_url() {
     let home = tempfile::tempdir().unwrap();
-    installation(home.path());
-    let client = local(home.path()).unwrap();
+    let client = active(home.path());
     for route in [
         Route::default(),
         Route::Http {
@@ -107,8 +149,7 @@ fn check_uses_the_steam_route_and_constant_valve_url() {
 #[test]
 fn manifest_status_is_independent_of_proxy_connection_status() {
     let home = tempfile::tempdir().unwrap();
-    installation(home.path());
-    let client = local(home.path()).unwrap();
+    let client = active(home.path());
     for trailer in ["\n200\n000", "\n200\n200"] {
         let data = format!("\"linuxarm64\" {{ \"version\" \"42\" }}{trailer}");
         assert_eq!(response(&client, Some(0), data.as_bytes()), Ok(42));
@@ -132,7 +173,7 @@ fn observes_only_new_complete_bootstrap_events_including_rotation() {
         format!("{ts} Verification complete\n{ts} Fatal error: old"),
     )
     .unwrap();
-    let mut watch = Watch::start(home.path());
+    let (mut watch, _) = boot(logs.parent().unwrap());
     assert_eq!(watch.poll(), None);
     let append = |s: &str| {
         let mut f = OpenOptions::new().append(true).open(&path).unwrap();
@@ -175,7 +216,7 @@ fn records_a_late_log_without_exposing_unknown_lines_or_failure_on_cdn_retry() {
     let logs = installation(home.path()).join("logs");
     fs::create_dir_all(&logs).unwrap();
     let path = logs.join("bootstrap_log.txt");
-    let mut watch = Watch::start(home.path());
+    let (mut watch, _) = boot(logs.parent().unwrap());
     assert_eq!(watch.poll(), None);
     let ts = "[2026-12-26 04:31:06]";
     fs::write(
@@ -218,7 +259,8 @@ fn native_update_uses_only_the_current_normal_channel_and_root() {
         .unwrap();
     }
     let identity = SteamRoot::capture(&root).unwrap();
-    let stable = local_in(&root, Some(&identity)).unwrap();
+    let local = || source::read_local(&identity, source::native_channel(&package)?, None);
+    let stable = local().unwrap();
     assert_eq!(stable.version, 1001);
     assert!(
         request(&stable, &Route::default())
@@ -233,11 +275,11 @@ fn native_update_uses_only_the_current_normal_channel_and_root() {
 ",
     )
     .unwrap();
-    assert_eq!(local_in(&root, Some(&identity)).unwrap().version, 1002);
+    assert_eq!(local().unwrap().version, 1002);
     fs::write(package.join("beta"), b"steamdeck_publicbeta").unwrap();
-    assert!(local_in(&root, Some(&identity)).is_err());
+    assert!(local().is_err());
     fs::remove_file(package.join("beta")).unwrap();
     fs::remove_file(package.join("steam_client_ubuntu12.installed")).unwrap();
-    assert!(local_in(&root, Some(&identity)).is_err());
+    assert!(local().is_err());
     assert_eq!(version(br#""linuxarm64" {"version" "3"}"#, true), None);
 }

@@ -78,7 +78,8 @@ fn armada_update_center_local_and_online_requests_share_only_their_own_workers()
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(core.updater.client.generation, 2);
-    assert!(!core.updater.client.error.is_empty());
+    assert!(core.updater.client.error.is_empty());
+    assert_eq!(core.updater.steam_status, steam::Status::Absent);
     assert_eq!(core.updater.system.generation, system_id);
     assert!(core.updater.system.checking());
     assert!(core.updater.prefs.client.is_none());
@@ -304,29 +305,44 @@ fn transport_evidence_requires_the_same_source_route_and_generation() {
     assert!(rejected.proxy.is_none());
 }
 
+fn native_fixture() -> bool {
+    if enabled("WD_STEAM_UPDATE_FIXTURE") {
+        return true;
+    }
+    let test = thread::current().name().unwrap().to_owned();
+    let temp = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test])
+        .env("WD_STEAM_UPDATE_FIXTURE", "1")
+        .env("WDECK_PLATFORM", "gamescope-x86_64")
+        .env("HOME", temp.path())
+        .env_remove("XDG_DATA_HOME")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
 fn local_client() -> steam::Local {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join(".local/share/Steam");
     let package = root.join("package");
     fs::create_dir_all(&package).unwrap();
-    let (name, platform) = if wdeck_launcher::gamescope_x86() {
-        fs::create_dir(root.join("steamapps")).unwrap();
-        ("steam_client_ubuntu12", "ubuntu12")
-    } else {
-        fs::write(package.join("beta"), "steamdeck_stable").unwrap();
-        ("steam_client_steamdeck_stable_linuxarm64", "linuxarm64")
-    };
+    fs::create_dir(root.join("steamapps")).unwrap();
+    let (name, platform) = ("steam_client_ubuntu12", "ubuntu12");
     fs::write(package.join(format!("{name}.installed")), "VERSION=3").unwrap();
     fs::write(
         package.join(format!("{name}.manifest")),
         format!(r#""{platform}" {{ "version" "41" }}"#),
     )
     .unwrap();
-    steam::local(home.path()).unwrap()
+    steam::inspect(home.path(), None, None).unwrap()
 }
 
 #[test]
 fn restored_route_reuses_only_the_matching_persisted_result() {
+    if !native_fixture() {
+        return;
+    }
     let db = rusqlite::Connection::open_in_memory().unwrap();
     let mut center = Center::for_platform(&db, false, true);
     center.client.local = Some(local_client());
@@ -489,6 +505,9 @@ fn install_fixture() -> (Center, Proposal) {
 
 #[test]
 fn stale_route_key_cannot_rebind_another_local_snapshot() {
+    if !native_fixture() {
+        return;
+    }
     let peer = local_client();
     for current in [
         None,

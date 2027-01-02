@@ -71,7 +71,11 @@ fn ally_helper() -> Result<std::path::PathBuf> {
 }
 
 fn backend_command() -> Command {
-    let mut cmd = command("python3", &["-I", "-B", "-c", ADAPTER]);
+    platform_command(ADAPTER)
+}
+
+pub(crate) fn platform_command(adapter: &str) -> Command {
+    let mut cmd = command("python3", &["-I", "-B", "-c", adapter]);
     cmd.env_remove("WDECK_DEVICE_ALLY")
         .env_remove("WDECK_DEVICE_ALLY_HELPER");
     if ally_platform() {

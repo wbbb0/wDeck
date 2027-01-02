@@ -115,15 +115,38 @@ class Network(fixtures.NetworkFixture):
         self.signal(path, p.PROPERTIES, "PropertiesChanged", "sa{sv}as", name, fields, [])
 
 
+class Login(fixtures.LoginFixture):
+    locked = False
+    preparing = False
+    current = "25"
+
+    def __init__(self):
+        super().__init__()
+        self.add_to_connection(p.BUS, "/test/seat")
+
+    @dbus.service.method(p.PROPERTIES, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        return super().GetAll(interface) | {"State": "active", "LockedHint": self.locked}
+
+    @dbus.service.method(p.PROPERTIES, in_signature="ss", out_signature="v")
+    def Get(self, interface, key):
+        if (interface, key) == (p.LOGIN + ".Seat", "ActiveSession"):
+            return dbus.Struct((self.current, dbus.ObjectPath("/test/session")))
+        if (interface, key) == (p.LOGIN + ".Manager", "PreparingForSleep"):
+            return dbus.Boolean(self.preparing)
+        raise dbus.DBusException("unexpected property")
+
+
 class BusTests(unittest.TestCase):
     def setUp(self):
         self.network = Network()
-        self.login = fixtures.LoginFixture()
+        self.login = Login()
         self.addCleanup(self.network.remove_from_connection)
         self.addCleanup(self.login.remove_from_connection)
 
     def open(self, **request):
-        child = subprocess.Popen(CLIENT, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        child = subprocess.Popen(CLIENT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 env=os.environ | {"WDECK_SESSION_ID": "25"})
         self.addCleanup(child.__exit__, None, None, None)
         self.addCleanup(child.kill)
         child.stdin.write((json.dumps(request | {"session": "25"}) + "\n").encode())
@@ -158,6 +181,42 @@ class BusTests(unittest.TestCase):
         self.assertEqual(self.read(watch), {"error": "changed"})
         self.network.wifi_ip = "192.168.8.3"
         self.assertEqual(self.read(self.open(op="watch", link=links[0])), {"error": "changed"})
+
+    def test_input_checks_the_active_unlocked_seat_before_readiness(self):
+        link = self.read(self.open(op="list"))["ok"][0]
+        for name, value in (("active", False), ("locked", True),
+                            ("preparing", True), ("current", "26")):
+            with patch.object(self.login, name, value):
+                self.assertEqual(self.read(self.open(op="watch_input", link=link)), {"error": "inactive"})
+
+    def test_input_login_events_permanently_revoke_only_the_input_watch(self):
+        link = self.read(self.open(op="list"))["ok"][0]
+        files = self.open(op="watch", link=link)
+        self.assertEqual(self.read(files), {"ok": None})
+        manager, login = p.LOGIN + ".Manager", p.LOGIN + ".Session"
+        for signal in (
+                ("/test/session", login, "Lock", ""),
+                (p.LOGIN_ROOT, manager, "PrepareForSleep", "b", True),
+                (p.LOGIN_ROOT, manager, "SessionRemoved", "so", "25", "/test/session"),
+                (p.LOGIN_ROOT, manager, "SeatRemoved", "so", "seat0", "/test/seat"),
+                ("/test/session", p.PROPERTIES, "PropertiesChanged", "sa{sv}as",
+                 login, {"Active": False}, []),
+                ("/test/session", p.PROPERTIES, "PropertiesChanged", "sa{sv}as",
+                 login, {"LockedHint": True}, []),
+                ("/test/seat", p.PROPERTIES, "PropertiesChanged", "sa{sv}as",
+                 p.LOGIN + ".Seat", {}, ["ActiveSession"])):
+            child = self.open(op="watch_input", link=link)
+            self.assertEqual(self.read(child), {"ok": None})
+            self.network.signal(*signal)
+            self.assertEqual(self.read(child), {"error": "changed"})
+        child = self.open(op="watch_input", link=link)
+        self.assertEqual(self.read(child), {"ok": None})
+        self.network.signal("/other/session", login, "Lock", "")
+        self.network.signal(p.LOGIN_ROOT, manager, "SessionRemoved", "so", "other", "/other/session")
+        self.read(child, quiet=True)
+        p.BUS.release_name(p.LOGIN)
+        self.assertEqual(self.read(child), {"error": "changed"})
+        self.read(files, quiet=True)
 
     def test_generation_and_disconnect(self):
         link = self.read(self.open(op="list"))["ok"][0]

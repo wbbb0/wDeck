@@ -13,8 +13,23 @@ pub(super) struct Applications {
 }
 
 #[derive(Clone, Debug)]
+pub(super) enum PickerSource {
+    Mapping(BindingSource),
+    Instruction(Instruction),
+}
+
+impl PickerSource {
+    pub(super) fn back(&self) -> View {
+        match self {
+            Self::Mapping(source) => View::Binding(*source, BindingTab::System),
+            Self::Instruction(entry) => View::DirectionTarget(entry.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Picker {
-    pub(super) source: BindingSource,
+    pub(super) source: PickerSource,
     anchor: Option<String>,
     // Directions stay local to the host. Keep the displayed ordering until
     // this picker closes, but always use the current catalog for authority.
@@ -37,9 +52,15 @@ impl Applications {
     // A missing target may survive unchanged at its original position. Moving
     // it to a new key, or picking it just before a rescan, is a new binding.
     pub(super) fn validate_changes(&self, draft: &Draft) -> Result<()> {
+        // The first edit materializes the whole inherited direction table.
+        // Missing targets carried over from it are not new user selections.
+        let mut original = draft.original.clone();
+        if draft.patch.directions.is_some() && original.directions.is_none() {
+            original.directions = Some(draft.lower.directions.clone());
+        }
         let valid = draft
             .patch
-            .new_applications_available(&draft.original, |id| self.positions.contains_key(id));
+            .new_applications_available(&original, |id| self.positions.contains_key(id));
         valid.then_some(()).ok_or(LayoutError::Missing)
     }
 }
@@ -81,6 +102,9 @@ impl Layouts {
             self.view,
             View::Applications(_)
                 | View::Editor
+                | View::Directions
+                | View::Instruction(_)
+                | View::DirectionTarget(_)
                 | View::Binding(..)
                 | View::Effective
                 | View::Preset(_)
@@ -103,11 +127,16 @@ impl Layouts {
         }
     }
 
-    pub(super) fn pick_application(&mut self, source: BindingSource) -> Result<()> {
+    pub(super) fn pick_application(&mut self, source: PickerSource) -> Result<()> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let current = source.binding(self, &draft.effective()?.value, draft.fn_layer);
+        let current = match &source {
+            PickerSource::Mapping(source) => {
+                Some(source.binding(self, &draft.effective()?.value, draft.fn_layer))
+            }
+            PickerSource::Instruction(entry) => entry.binding.clone(),
+        };
         let anchor = match current {
-            Binding::SwitchApplication { id } => Some(id),
+            Some(Binding::SwitchApplication { id }) => Some(id),
             _ => None,
         };
         self.view = View::Applications(Picker {
@@ -168,7 +197,7 @@ impl Layouts {
                 model.add(
                     field,
                     Action::Open(View::Applications(Picker {
-                        source: picker.source,
+                        source: picker.source.clone(),
                         anchor,
                         frozen: picker.frozen.clone(),
                     })),
@@ -179,14 +208,22 @@ impl Layouts {
     }
 
     pub(super) fn apply_application(&mut self, id: String) -> Result<()> {
-        let View::Applications(Picker { source, .. }) = self.view else {
+        let View::Applications(Picker { source, .. }) = &self.view else {
             return Err(LayoutError::Changed);
         };
         if !self.applications.positions.contains_key(&id) {
             return Err(LayoutError::Missing);
         }
+        let binding = Binding::SwitchApplication { id };
+        let source = match source {
+            PickerSource::Mapping(source) => *source,
+            PickerSource::Instruction(entry) => {
+                self.view = View::Instruction(entry.with_binding(binding));
+                return Ok(());
+            }
+        };
         let before = std::mem::replace(&mut self.view, View::Binding(source, BindingTab::System));
-        if let Err(error) = self.change_binding(source, Some(Binding::SwitchApplication { id })) {
+        if let Err(error) = self.change_binding(source, Some(binding)) {
             self.view = before;
             return Err(error);
         }
@@ -427,12 +464,12 @@ pub(super) fn restricted_targets(
         .action(),
         Action::Binding(source, Some(binding)),
     );
-    application_target(model, source, current);
+    application_target(model, PickerSource::Mapping(source), current);
 }
 
 pub(super) fn application_target(
     model: &mut Model,
-    source: BindingSource,
+    source: PickerSource,
     current: Option<&Binding>,
 ) {
     let mut field = Field::new("layout.binding.system.SwitchApplication", "切换应用")

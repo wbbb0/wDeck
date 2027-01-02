@@ -2202,7 +2202,13 @@ impl Runtime {
                 || p.order.is_some()
                 || matches!(
                     p.page.id.as_str(),
-                    "layout.binding" | "layout.options" | "layout.stick"
+                    "layout.binding"
+                        | "layout.options"
+                        | "layout.stick"
+                        | "layout.directions"
+                        | "layout.instruction"
+                        | "layout.recording"
+                        | "layout.applications"
                 )
         });
         c.w.set_show_detail(false);

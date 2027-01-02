@@ -63,6 +63,7 @@ export component Header inherits Rectangle {
     in property <bool> show-brand;
     in property <bool> subpage;
     in property <string> back-prompt;
+    in property <string> back-label:"返回";
     in property <string> page-title;
     callback select(int);
     callback back();
@@ -79,7 +80,7 @@ export component Header inherits Rectangle {
     if subpage : Pill {
         x:26*Palette.u; y:(parent.height - self.height)/2;
         width:82*Palette.u; height:38*Palette.u; square:true;
-        prompt:root.back-prompt;icon:root.back-prompt=="" ? "back" : "";label:"返回";
+        prompt:root.back-prompt;icon:root.back-prompt=="" ? "back" : "";label:root.back-label;
         interactive:root.interactive;press-target:"back/" + root.input-context;
         hit=>{root.back();}
     }

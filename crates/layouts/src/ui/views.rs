@@ -70,6 +70,10 @@ impl Layouts {
             View::Conflict(from, to) => self.conflict_page(*from, *to)?,
             View::Applications(picker) => self.application_page(picker),
             View::EditorOptions => self.editor_options()?,
+            View::Directions => self.directions_page()?,
+            View::Instruction(entry) => self.instruction_page(entry)?,
+            View::DirectionTarget(entry) => self.direction_target_page(entry),
+            View::Recording(_, steps) => self.recording_page(steps),
             View::Reset(part) => self.reset_page(db, *part)?,
             View::Binding(source, tab) => self.binding_page(*source, *tab)?,
             View::Group(button, tab) => self.button_group_page(*button, *tab)?,
@@ -109,10 +113,7 @@ impl Layouts {
         ) {
             model.add(Field::new("layout.back", "取消").cancel(), Action::Back);
         } else if model.page.style == Style::Menu
-            || matches!(
-                self.view,
-                View::Library | View::Applications(_) | View::ShortcutKey(_)
-            )
+            || matches!(self.view, View::Library | View::ShortcutKey(_))
             || (matches!(self.view, View::Editor)
                 && self
                     .draft
@@ -120,9 +121,24 @@ impl Layouts {
                     .is_some_and(|draft| draft.target == EditTarget::Shortcuts))
         {
             model.add(Field::new("layout.back", "返回").cancel(), Action::Back);
-        } else if matches!(self.view, View::Binding(..) | View::Stick(_)) {
+        } else if matches!(
+            self.view,
+            View::Binding(..)
+                | View::Stick(_)
+                | View::EditorOptions
+                | View::Directions
+                | View::Instruction(_)
+                | View::DirectionTarget(_)
+                | View::Recording(..)
+                | View::Applications(_)
+        ) {
+            let label = if matches!(self.view, View::Recording(..) | View::Instruction(_)) {
+                "取消"
+            } else {
+                "返回"
+            };
             model.add(
-                Field::new("layout.back", "返回").cancel().show_hint(false),
+                Field::new("layout.back", label).cancel().show_hint(false),
                 Action::Back,
             );
         } else if !matches!(self.view, View::SystemSpeed | View::Sensitivity(_)) {
@@ -376,7 +392,15 @@ impl Layouts {
         let summary = summary(selection, &layout);
         let mut model = Model::page("layout.effective", summary.name);
         model.page.note = summary.detail;
-        self.note_direction_conflict(&mut model.page, &layout.preset);
+        if !layout.preset.directions.is_empty() {
+            self.note_direction_conflict(&mut model.page, &layout.preset);
+        }
+        model.page.push(
+            Field::new("layout.effective.directions", "方向指令")
+                .value(directions::summary(&layout.preset.directions))
+                .note(source(&layout, |patch| patch.directions.is_some()))
+                .readonly(),
+        );
         for button in self.editable_buttons() {
             let origin = if layout.preset.fn_button == Some(button) {
                 let origin = source(&layout, |patch| patch.fn_button.is_some());
@@ -545,7 +569,14 @@ impl Layouts {
         if let Some((_, base, patch)) = &comparison {
             model.page.note = format!("继承 {base} · {} 项覆盖", patch.len());
         }
-        self.note_direction_conflict(&mut model.page, &preset);
+        if !preset.directions.is_empty() {
+            self.note_direction_conflict(&mut model.page, &preset);
+        }
+        model.page.push(
+            Field::new("layout.preview.directions", "方向指令")
+                .value(directions::summary(&preset.directions))
+                .readonly(),
+        );
         model.page.push(
             Field::new("layout.mode", "输出方式")
                 .value(mode_name(&preset))
@@ -870,12 +901,15 @@ fn with_fn(base: impl Into<String>, layer: Option<impl std::fmt::Display>) -> St
 
 pub(super) fn button_role(
     keys: wdeck_input::SystemKeys,
-    preset: &Preset,
+    preset: &store::LayoutPreset,
     button: Button,
 ) -> Option<&'static str> {
     if preset.fn_button == Some(button) {
         Some("Fn 修饰键")
-    } else if keys.direction_button() == Some(button) && !preset.direction_conflict() {
+    } else if !preset.directions.is_empty()
+        && keys.direction_button() == Some(button)
+        && !preset.direction_conflict()
+    {
         Some("方向指令")
     } else {
         None
@@ -885,7 +919,7 @@ pub(super) fn button_role(
 fn button_value(
     layouts: &Layouts,
     keys: wdeck_input::SystemKeys,
-    preset: &Preset,
+    preset: &store::LayoutPreset,
     button: Button,
 ) -> String {
     if let Some(label) = button_role(keys, preset, button) {

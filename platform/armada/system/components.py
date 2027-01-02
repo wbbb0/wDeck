@@ -1,5 +1,6 @@
 """One protected record, one in-flight component group, one rollback per group."""
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
 import fcntl
 import os
@@ -37,6 +38,18 @@ def initial(material, board):
     """For the independently reviewed first installation only. Never reset on load errors."""
     return dict(version=1, board=board, trust=material.identity, high=0, seen=None, groups={},
                 previous={}, pending=None, receipts=[])
+
+
+def publish_missing(temp, path):
+    # A file may appear between the last inspection and publication.
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    if rename(-100, os.fsencode(temp), -100, os.fsencode(path), 1) != 0:  # AT_FDCWD, RENAME_NOREPLACE
+        raise OSError(ctypes.get_errno(), "cannot publish missing component")
+
+
+def file_identity(info):
+    return [info.st_dev, info.st_ino]
 
 
 @contextmanager
@@ -96,6 +109,7 @@ class Components:
         state["pending"] = None
         state["receipts"][-1]["state"] = code
         state["receipts"][-1].pop("service", None)
+        state["receipts"][-1].pop("repairs", None)
         self._save(state)
 
     def _files(self, name):
@@ -156,7 +170,13 @@ class Components:
             check(action == "restore" or (action == "install") == (current is None), "changed")
             check(missing == (action == "repair"), "incomplete")
             doc = stamp = None
-            if action in ("install", "update", "repair"):
+            if action == "repair" and not fds:
+                # _inspect verified the protected current image and every
+                # remaining member. Neither a legacy match nor a rollback is
+                # a source for repair. Keep the release high-water mark.
+                check(name == "armada-update" and name in state["groups"], "no protected copy")
+                image = current
+            elif action in ("install", "update", "repair"):
                 image, doc, stamp = self.material.receive(name, fds, state)
                 check(action != "repair" or image == current, "wrong repair")
                 check(action != "update" or image != current, "unchanged")
@@ -280,6 +300,8 @@ class Components:
                 state["receipts"][-1]["state"] = ACCEPTED
                 state["pending"] = tx
                 state["receipts"][-1]["service"] = service
+                if tx["action"] == "repair":
+                    state["receipts"][-1]["repairs"] = {}
                 try:
                     self._save(state)
                 finally:
@@ -288,7 +310,7 @@ class Components:
                     if self._load()["pending"]:
                         self.reservation = None
             try:
-                self._publish(name, actual, after)
+                self._publish(name, actual, after, state)
                 adapter.activate(service, bool(after))
                 check(self._files(name) == after, "changed")
             except Exception:
@@ -300,8 +322,9 @@ class Components:
                 state["groups"][name] = tx["after"]
                 self._finish(state, COMPLETE)
 
-    def _publish(self, name, before, after):
+    def _publish(self, name, before, after, state=None):
         adapter = self.material.adapters[name]
+        repairs = state["receipts"][-1].get("repairs") if state is not None else None
         # An interrupted reload can outlive the client. Recheck before both
         # forward publication and compensating writes under the same guard.
         adapter.before_publish()
@@ -318,6 +341,8 @@ class Components:
             if data == before.get(key):
                 continue
             if data is None:
+                if repairs is not None:
+                    check(repairs.get(key) == file_identity(path.lstat()), "unverified repair owner")
                 path.unlink()
             else:
                 temp = path.with_name(".wdeck-" + secrets.token_hex(12))
@@ -328,7 +353,15 @@ class Components:
                         os.fchmod(output.fileno(), mode)
                         os.fsync(output.fileno())
                         check(read_file(path, mode) == before.get(key), "changed")
-                        temp.replace(path)
+                        if key in before:
+                            temp.replace(path)
+                        else:
+                            if repairs is not None:
+                                # The same bytes could be restored independently.
+                                # Bind compensation to our inode before publishing.
+                                repairs[key] = file_identity(os.fstat(output.fileno()))
+                                self._save(state)
+                            publish_missing(temp, path)
                     finally:
                         temp.unlink(missing_ok=True)
             self.material.install["sync_dir"](path.parent)
@@ -343,7 +376,7 @@ class Components:
         actual = self._files(name)
         for key in self.material.adapters[name].targets:
             check(actual.get(key) in (old.get(key), after.get(key)), "unverified recovery")
-        self._publish(name, actual, old)
+        self._publish(name, actual, old, state)
         self.material.adapters[name].restore(state["receipts"][-1]["service"])
         check(self._files(name) == old)
         with self.lock:

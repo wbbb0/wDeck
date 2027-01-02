@@ -7,7 +7,7 @@ from pathlib import Path
 import runpy
 import stat
 
-from material import check, private_directory
+from material import check, private_directory, read_file
 
 HERE = Path(__file__).parent
 BASE = Path("/run/wdeck-update")
@@ -35,16 +35,8 @@ def validate(files):
 
 
 def snapshot():
-    installer, _ = _trusted()
-    lines = installer["systemctl"]("show", UNIT, "-p", "ActiveState", "-p", "FragmentPath",
-                                    "-p", "DropInPaths", "-p", "LoadState")
-    state = dict(line.split("=", 1) for line in lines.decode("utf-8").splitlines())
-    check(state["ActiveState"] == "inactive" and not state["DropInPaths"]
-          and state["LoadState"] in ("loaded", "not-found") and not os.path.lexists(BASE / "request"),
-          "busy")
-    loaded = state["LoadState"] == "loaded"
-    check(state["FragmentPath"] == (str(targets[KEY + "service"][0]) if loaded else ""), "conflict")
-    return state
+    installer, helper = _trusted()
+    return installer["require_maintenance"](helper, targets[KEY + "service"][0], BASE)
 
 
 @contextmanager
@@ -69,7 +61,6 @@ def guard():
         check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == 0
               and not info.st_mode & 0o022)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        helper["require_idle"]()
         snapshot()
         yield
     finally:
@@ -77,13 +68,12 @@ def guard():
 
 
 def before_publish():
-    _, helper = _trusted()
-    helper["require_idle"]()
     snapshot()
 
 
 def _reload(enabled):
     installer, _ = _trusted()
+    snapshot()
     installer["systemctl"]("daemon-reload")
     check((snapshot()["LoadState"] == "loaded") == enabled, "unconfirmed")
 
@@ -93,4 +83,6 @@ def activate(before, enabled):
 
 
 def restore(before):
-    _reload(before["LoadState"] == "loaded")
+    # A missing unit can still be cached as loaded at reservation time.
+    # The restored on-disk set, already verified by _publish, is authoritative.
+    _reload(read_file(*targets[KEY + "service"]) is not None)

@@ -272,14 +272,7 @@ impl Core {
         use files::DownloadAction as FileAction;
         let target = match action {
             Action::Open => return self.show_download(None),
-            Action::Firefox(id) => {
-                // Leave an in-progress edit, confirmation or file delegation intact.
-                let list = matches!(
-                    self.pages.view_ref(pages::DOWNLOADS),
-                    None | Some(pages::View::Download(pages::download::Screen::List))
-                );
-                return self.show_download(list.then_some(id));
-            }
+            Action::Firefox(id) => return self.show_download(Some(id)),
             Action::Browser(id, _) => return self.open_browser_offer(id),
             Action::Completed(batch) => {
                 let Some((id, _)) = batch.into_iter().rev().find(|k| {

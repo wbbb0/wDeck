@@ -6,6 +6,20 @@ impl Core {
             self.inform("正在保存下载进度，请稍后再试");
             return Ok(());
         }
+        // A notice must not discard an editor, a confirmation, or its file
+        // delegation. Resume that work just as a normal task activation would.
+        if id.is_some()
+            && !first
+            && !matches!(
+                self.pages.view_ref(DOWNLOADS),
+                Some(View::Download(
+                    Screen::List | Screen::Detail(_) | Screen::Menu(_) | Screen::More
+                ))
+            )
+        {
+            self.inform("请先处理下载管理中的当前操作");
+            return self.open_management(ManagementKind::Downloads, None, None);
+        }
         if let Some(id) = id {
             let Some(done) = self
                 .downloads
@@ -38,11 +52,7 @@ impl Core {
                 && self.downloads.tasks.iter().all(Task::done)
                 && self.browser_downloads.tasks().iter().all(firefox::finished);
         }
-        let view = if first || id.is_some() {
-            Some(View::Download(Screen::List))
-        } else {
-            None
-        };
+        let view = id.map(|_| View::Download(Screen::List));
         self.open_management(ManagementKind::Downloads, None, view)
     }
     pub(crate) fn download_retired(&mut self) {
@@ -96,6 +106,9 @@ impl Core {
             self.pages.browser_rule_drafts.remove(&role);
         }
         if role == SETTINGS {
+            if self.at_management_landing(role) {
+                return self.request_settings_back();
+            }
             if let Some((parent, _)) = s.settings_parent() {
                 return self.navigate_settings(View::Download(parent), SettingsMove::Back);
             }
@@ -106,6 +119,9 @@ impl Core {
                 .take_if(|(_, source)| *source == s);
         }
         if s == Screen::List && self.downloads.count() > 0 {
+            if self.at_management_landing(role) {
+                return self.return_from_management(role);
+            }
             return self.push(DOWNLOADS, View::Download(Screen::Close));
         }
         if matches!(s, Screen::Add | Screen::Link(_)) {
@@ -346,11 +362,15 @@ impl Core {
             }
             (Screen::Detail(id) | Screen::Menu(id), k) => match k {
                 "quick" => return self.quick_download(id),
-                "storage" => {
-                    return self.open_management(ManagementKind::Storage, None, Some(View::Storage))
-                }
-                "proxy" => {
-                    return self.open_management(ManagementKind::Settings, None, Some(View::Proxy))
+                "storage" | "proxy" => {
+                    if matches!(s, Screen::Menu(_)) {
+                        self.pop(role)?;
+                    }
+                    return if k == "storage" {
+                        self.open_management(ManagementKind::Storage, None, Some(View::Storage))
+                    } else {
+                        self.open_management(ManagementKind::Settings, None, Some(View::Proxy))
+                    };
                 }
                 "first" => {
                     self.downloads.prioritize(id);

@@ -126,11 +126,12 @@ impl<S> History<S> {
     }
 
     pub(super) fn previous(&self) -> Option<Route> {
-        // A parent created by a deep link has no presentation state yet.
-        // Derive it from the destination instead of stacking placeholders.
-        self.current
-            .and_then(Route::parent)
-            .or_else(|| self.trail.last().map(|(route, _)| *route))
+        // A real caller (e.g. a Wi-Fi network opening Proxy) outranks the
+        // catalogue parent. Only a cold projection lacks that history.
+        self.trail
+            .last()
+            .map(|(route, _)| *route)
+            .or_else(|| self.current.and_then(Route::parent))
     }
 
     pub(super) fn full(&self, route: Route, movement: Move, dirty: bool) -> bool {
@@ -273,13 +274,19 @@ mod tests {
     }
 
     #[test]
-    fn direct_jump_returns_via_its_parent_and_keeps_the_original_sheet() {
+    fn direct_jump_returns_to_the_actual_caller_and_keeps_the_original_sheet() {
         let mut stack = History::<u32>::default();
         stack.apply(DISPLAY, Move::Open, false, || unreachable!());
         stack.apply(WIFI, Move::Open, true, || 47);
-        assert_eq!(stack.previous(), Some(NETWORK));
+        assert_eq!(stack.previous(), Some(DISPLAY));
         stack.apply(WIFI, Move::Open, false, || unreachable!());
-        stack.apply(NETWORK, Move::Back, false, || unreachable!());
+        let proxy = Route::Settings(SettingsRoute::Proxy);
+        stack.apply(proxy, Move::Push, false, || 48);
+        assert_eq!(stack.previous(), Some(WIFI));
+        assert_eq!(
+            stack.apply(WIFI, Move::Back, false, || unreachable!()),
+            Some(48)
+        );
         assert_eq!(stack.previous(), Some(DISPLAY));
         assert_eq!(
             stack.apply(DISPLAY, Move::Back, false, || unreachable!()),
@@ -349,7 +356,7 @@ mod tests {
             false,
             || unreachable!(),
         );
-        stack.apply(NETWORK, Move::Back, false, || unreachable!());
+        assert_eq!(stack.previous(), Some(DISPLAY));
         assert_eq!(
             stack.apply(DISPLAY, Move::Back, false, || unreachable!()),
             Some(2)
@@ -361,12 +368,7 @@ mod tests {
             true,
             || 4,
         );
-        stack.apply(
-            Route::Settings(SettingsRoute::Category(Cat::Appearance)),
-            Move::Back,
-            false,
-            || unreachable!(),
-        );
+        assert_eq!(stack.previous(), Some(WIFI));
         assert_eq!(
             stack.apply(WIFI, Move::Back, false, || unreachable!()),
             Some(4)
@@ -382,17 +384,12 @@ mod tests {
         assert_eq!(stack.current, Some(WIFI));
         assert_eq!(stack.finish(false, || 11), Some((20, true, 7)));
         assert_eq!(stack.current, Some(WIFI));
-        assert_eq!(stack.previous(), Some(NETWORK));
+        assert_eq!(stack.previous(), Some(DISPLAY));
         assert_eq!(stack.stage(DISPLAY, Move::Open, true, 21, 8), Some(11));
         assert!(stack.finish(true, || unreachable!()).is_none());
         assert_eq!(stack.current, Some(DISPLAY));
         assert_eq!(stack.finish(false, || unreachable!()), None);
-        stack.apply(
-            Route::Settings(SettingsRoute::Category(Cat::Display)),
-            Move::Back,
-            false,
-            || unreachable!(),
-        );
+        assert_eq!(stack.previous(), Some(WIFI));
         assert_eq!(
             stack.apply(WIFI, Move::Back, false, || unreachable!()),
             Some(21)
@@ -409,7 +406,7 @@ mod tests {
             assert_eq!(restored, (i > 1).then_some(i - 1));
             assert_eq!(stack.trail.len(), 1);
         }
-        stack.apply(NETWORK, Move::Back, false, || unreachable!());
+        assert_eq!(stack.previous(), Some(DISPLAY));
         assert_eq!(
             stack.apply(DISPLAY, Move::Back, false, || unreachable!()),
             Some(999)

@@ -414,8 +414,7 @@ impl Core {
             return self.open_saves(&game);
         }
         if let Some(install) = self.transfer_notice(id) {
-            self.begin_transfer(install)?;
-            return self.go("home");
+            return self.begin_transfer(install);
         }
         if let Some(target) = updater::Destination::component(id, self.updater.armada_supported()) {
             return self.open_updates(target);
@@ -427,8 +426,12 @@ impl Core {
             return self.go(id);
         }
         if self.openable_task(id) {
-            self.push(Role::Home, View::Activity(id.into()))?;
-            return self.go("home");
+            let origin = self
+                .focus
+                .base()
+                .filter(|_| self.focus.confirmed)
+                .map(|b| b.task.clone());
+            return self.open_home_sheet(View::Activity(id.into()), origin);
         }
         self.update_notices()?;
         self.inform("该任务已经结束");

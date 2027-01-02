@@ -122,8 +122,9 @@ pub(super) fn present_actor(core: &mut Core, role: Role) -> Result<String> {
         .commit(core.focus.compositor)
         .context("application activation failed")?;
     let offer = core.management.browser_offer(&task);
-    core.management.commit(&task, previous.as_deref());
-    core.finish_hidden_frame(core.focus.epoch, true);
+    core.management
+        .commit(&task, previous.as_deref(), &core.pages);
+    core.finish_home_sheet_frame(core.focus.epoch, true);
     core.finish_app_return(&task)?;
     if let Some(id) = offer {
         core.commit_browser_offer(id)?;
@@ -266,6 +267,10 @@ pub(super) enum View {
 }
 
 impl View {
+    pub(super) fn home_sheet(&self) -> bool {
+        matches!(self, Self::Hidden | Self::Power | Self::Activity(_))
+    }
+
     fn update_view(&self) -> bool {
         matches!(
             self,
@@ -514,7 +519,7 @@ pub(super) struct Pages {
     retained_home_device: bool,
     // Only the newly pushed Home sheet is provisional. Never undo an
     // existing local visit when a second entry is canceled.
-    hidden_candidate: Option<u64>,
+    home_sheet_candidate: Option<u64>,
     retained_settings_device: bool,
     pending_settings: Option<settings_navigation::Pending>,
     settings_candidate: Option<settings_navigation::Candidate>,
@@ -807,7 +812,7 @@ impl Pages {
     fn authorize(&self, r: Role, revision: u64, key: &str, value: &str) -> Option<(View, u64)> {
         let p = self.permits.get(&r)?;
         if !p.view.accepts_data_host(r)
-            || (p.view == View::Hidden && self.hidden_candidate.is_some())
+            || (r == Role::Home && self.home_sheet_candidate.is_some())
             || p.scope.as_ref().is_some_and(|scope| !scope.live())
             || self.view(r).as_ref() != Some(&p.view)
         {
@@ -899,8 +904,12 @@ impl Core {
                     .pending_settings
                     .as_ref()
                     .and_then(|p| p.cursor.clone())
-                    .filter(|key| page.field(key).is_some())
                 {
+                    if page.field(&key).is_none() {
+                        self.inform("目标已更新，请重新选择");
+                        self.cancel_settings_target();
+                        return;
+                    }
                     page.cursor = key;
                     page.cursor_request = self.pages.next();
                 }
@@ -1067,8 +1076,8 @@ impl Core {
         }
         if role == Role::Home {
             self.pages.retained_home_device = false;
-            self.pages.hidden_candidate = None;
-            self.management.forget_hidden_origin();
+            self.pages.home_sheet_candidate = None;
+            self.management.forget_home_sheet_origin();
         }
         if role == LAYOUTS {
             self.cancel_launch_host(role);
@@ -1208,8 +1217,12 @@ impl Core {
     }
 
     pub(super) fn pop_back(&mut self, role: Role) -> Result<()> {
-        if self.pages.at_tool_root(role) {
+        if role == Role::Home && self.pages.view_ref(role).is_some_and(View::home_sheet) {
+            self.leave_home_sheet()
+        } else if self.pages.at_tool_root(role) {
             self.back_from_app(role)
+        } else if role != SETTINGS && self.at_management_landing(role) {
+            self.return_from_management(role)
         } else {
             self.pop(role)
         }
@@ -1246,6 +1259,9 @@ impl Core {
             self.pages.proxy = proxy::State::default();
         }
         if let Some(view) = removed {
+            if role == Role::Home && view.home_sheet() {
+                self.management.forget_home_sheet_origin();
+            }
             self.withdraw_file_view(role, &view);
             if matches!(role, Role::Home | Role::App(ManagementKind::Game)) {
                 self.transfers.revoke_route();
@@ -1319,7 +1335,7 @@ impl Core {
             Some(View::Download(screen)) => self.download_back(role, screen),
             Some(View::Gallery) => self.gallery_back(),
             Some(View::Patch(install, request)) => self.patch_back(install, request),
-            Some(View::Hidden) if role == Role::Home => self.leave_hidden_games(),
+            Some(view) if role == Role::Home && view.home_sheet() => self.pop_back(role),
             Some(View::Import(ref id)) => {
                 let out = self.workflow.back(&self.db, id)?;
                 self.import_reply(id, "back", out)
@@ -1953,9 +1969,13 @@ impl Core {
 
     pub(super) fn present_home_page(&mut self) -> Result<()> {
         let home = Role::Home;
-        if self.management.entering_hidden() && self.pages.view(home) != Some(View::Hidden) {
-            self.push(home, View::Hidden)?;
-            self.pages.hidden_candidate = Some(self.focus.epoch);
+        if let Some(view) = self
+            .management
+            .home_destination()
+            .filter(|v| self.pages.view_ref(home) != Some(v))
+        {
+            self.push(home, view)?;
+            self.pages.home_sheet_candidate = Some(self.focus.epoch);
             return Ok(());
         }
         // Rollback drops the provisional grant. Rebuild the old sheet from
@@ -1972,12 +1992,17 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn finish_hidden_frame(&mut self, generation: u64, committed: bool) {
-        if self.pages.hidden_candidate != Some(generation) {
+    pub(super) fn finish_home_sheet_frame(&mut self, generation: u64, committed: bool) {
+        if self.pages.home_sheet_candidate != Some(generation) {
             return;
         }
-        self.pages.hidden_candidate = None;
-        if !committed && self.pages.view(Role::Home) == Some(View::Hidden) {
+        self.pages.home_sheet_candidate = None;
+        if !committed
+            && self
+                .pages
+                .view_ref(Role::Home)
+                .is_some_and(View::home_sheet)
+        {
             self.pages.permits.remove(&Role::Home);
             self.pages.stacks.get_mut(&Role::Home).unwrap().pop();
         }

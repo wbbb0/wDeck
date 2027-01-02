@@ -505,6 +505,15 @@ def update_center():
         prefs = json.loads(db.execute("SELECT value FROM preferences WHERE name='update_center'").fetchone()[0])
         assert prefs["schedule"] == "Weekly"
     assert not (home/".config/wdeck/proxy.json").exists()
+    # A cold and then a warm direct entry must both return to the actual
+    # preference row. Enter alone on the second visit checks its selection.
+    key("Down", "Down")
+    proxy = switch("系统设置", "Return")
+    time.sleep(.45)
+    assert switch("更新中心", "Escape") == updates
+    assert switch("系统设置", "Return") == proxy
+    assert switch("更新中心", "Escape") == updates
+    assert not (home/".config/wdeck/proxy.json").exists()
     key("Escape", "Escape")
     assert switch("主页", "Escape") == origin
     assert_retired("更新中心", updates.pid)

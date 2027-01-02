@@ -163,10 +163,12 @@ impl Core {
             }) =>
             {
                 self.inform("游戏资料已变化，请重新选择");
+                self.management.decline_destination(UPDATES);
                 Destination::Resume
             }
             _ if !self.updater.current_target(target) => {
                 self.inform("该更新任务已结束");
+                self.management.decline_destination(UPDATES);
                 Destination::Resume
             }
             _ => target,
@@ -188,6 +190,7 @@ impl Core {
             ))
         ) {
             self.inform("请先完成当前更新确认");
+            self.management.decline_destination(UPDATES);
             return self.render_page(UPDATES);
         }
         let screen = match target {

@@ -83,6 +83,10 @@ fn settings_view(route: SettingsRoute) -> View {
 }
 
 impl Pages {
+    pub(crate) fn settings_position(&self) -> Option<SettingsRoute> {
+        settings_route(self.view_ref(SETTINGS)?)
+    }
+
     pub(super) fn download_return_cursor(&self, view: &View) -> Option<String> {
         let pending = self.pending_settings.as_ref()?;
         let View::Download(child) = pending.origin.as_ref()? else {
@@ -281,8 +285,12 @@ impl Core {
             return self.navigate_settings(view, SettingsMove::Push);
         }
         ensure!(view == View::Power, "unexpected settings destination");
-        self.push(Role::Home, view)?;
-        self.go("home")
+        let origin = self
+            .focus
+            .active()
+            .filter(|a| self.focus.confirmed && a.role == Some(SETTINGS))
+            .map(|a| a.task);
+        self.open_home_sheet(view, origin)
     }
 
     pub(super) fn navigate_settings(&mut self, view: View, movement: SettingsMove) -> Result<()> {
@@ -307,7 +315,35 @@ impl Core {
         };
         ensure!(settings_route(&view).is_some(), "not a settings page");
         let old = self.pages.view(SETTINGS);
-        if old.as_ref() == Some(&view) && cursor.is_none() && !wired {
+        if movement != SettingsMove::Back {
+            let blocked = match old.as_ref() {
+                Some(View::Proxy)
+                    if movement == SettingsMove::Open && self.pages.proxy.exclusive() =>
+                {
+                    Some("请先完成当前代理确认")
+                }
+                Some(View::Download(_))
+                    if movement == SettingsMove::Open
+                        && self.pages.browser_rule_drafts.contains_key(&SETTINGS) =>
+                {
+                    Some("请先处理当前下载规则")
+                }
+                Some(View::FanCurve) if self.fan_has_edits() && view != View::FanCurve => {
+                    Some("请先处理风扇曲线的更改")
+                }
+                _ => None,
+            };
+            if let Some(reason) = blocked {
+                self.inform(reason);
+                self.management.decline_destination(SETTINGS);
+                return self.resume_settings_page();
+            }
+        }
+        if old.as_ref() == Some(&view)
+            && cursor.is_none()
+            && !wired
+            && movement != SettingsMove::Open
+        {
             if self.pages.permits.contains_key(&SETTINGS) {
                 self.replay(SETTINGS);
                 return Ok(());
@@ -316,29 +352,19 @@ impl Core {
                 return Ok(());
             }
         }
-        if old == Some(View::Proxy) && view != View::Proxy {
-            if self.pages.proxy.exclusive() && movement == SettingsMove::Open {
-                self.inform("请先完成当前代理确认");
-                return self.resume_settings_page();
-            }
-            if movement == SettingsMove::Back {
-                if matches!(&view, View::Device(section) if section=="wifi") {
-                    if let Some((row, item)) = self.pages.proxy.return_wifi() {
-                        cursor = Some(row);
-                        menu_cursor = Some(item);
-                    }
+        if old == Some(View::Proxy) && view != View::Proxy && movement == SettingsMove::Back {
+            if matches!(&view, View::Device(section) if section=="wifi") {
+                if let Some((row, item)) = self.pages.proxy.return_wifi() {
+                    cursor = Some(row);
+                    menu_cursor = Some(item);
                 }
-                self.pages.proxy.release();
             }
+            self.pages.proxy.release();
         }
         if old == Some(View::SaveSync) && view != View::SaveSync {
             self.close_save_picker();
         }
         if old == Some(View::FanCurve) && view != View::FanCurve {
-            if movement != SettingsMove::Back && self.fan_has_edits() {
-                self.inform("请先处理风扇曲线的更改");
-                return self.resume_settings_page();
-            }
             self.cancel_fan_preview();
         }
         if view == View::FanCurve && self.pages.fan.is_none() {
@@ -347,6 +373,7 @@ impl Core {
         if wired {
             if self.pages.proxy.has_draft() {
                 self.inform("请先完成网络代理编辑");
+                self.management.decline_destination(SETTINGS);
                 return self.resume_settings_page();
             }
             self.pages.proxy = proxy::State::wired();
@@ -394,6 +421,7 @@ impl Core {
     /// A missing row must never select the next device at that position or
     /// leave an empty temporary navigation segment above the previous draft.
     pub(super) fn cancel_settings_target(&mut self) {
+        self.management.decline_destination(SETTINGS);
         self.pages.abandon_settings_navigation();
         self.pages.retire_device(SETTINGS);
         self.pages.permits.remove(&SETTINGS);
@@ -431,6 +459,9 @@ impl Core {
     ) -> Result<()> {
         if !self.pages.accept_settings_back(revision) {
             return Ok(());
+        }
+        if self.at_management_landing(SETTINGS) {
+            return self.return_from_management(SETTINGS);
         }
         match target {
             Some(route) => self.navigate_settings(settings_view(route), SettingsMove::Back),

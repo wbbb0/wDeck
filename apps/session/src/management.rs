@@ -7,8 +7,40 @@ use uuid::Uuid;
 struct Instance {
     role: Role,
     install: Option<Uuid>,
-    origin: Option<String>,
+    caller: Option<Caller>,
     committed: bool,
+}
+
+impl Instance {
+    fn origin(&self) -> Option<&str> {
+        self.caller.as_ref().map(|c| c.task.as_str())
+    }
+}
+
+struct Caller {
+    task: String,
+    // Only a confirmed direct entry can cut short the ordinary parent chain.
+    // A position holds no page grant or editor contents.
+    landing: Option<Landing>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Landing {
+    Step(u64),
+    Settings(SettingsRoute),
+    Download(pages::download::Screen),
+}
+
+impl Landing {
+    fn current(pages: &pages::Pages, role: Role) -> Option<Self> {
+        if role == pages::SETTINGS {
+            if let View::Download(screen) = pages.view_ref(role)? {
+                return Some(Self::Download(*screen));
+            }
+            return pages.settings_position().map(Self::Settings);
+        }
+        pages.tool_entry(role).map(Self::Step)
+    }
 }
 
 struct Entry {
@@ -44,9 +76,8 @@ pub(super) struct Instances {
     // A return may end in Home, Files or an external application. Keep
     // the outgoing origin in place until that exact destination commits.
     returning: Option<Return>,
-    // Home is a permanent root, not a live task card. Only its Hidden
-    // sheet can be called from a management application.
-    hidden_origin: Option<String>,
+    // Home is a permanent root. A temporary sheet can have its own caller.
+    home_sheet_origin: Option<String>,
 }
 
 impl Instances {
@@ -94,7 +125,7 @@ impl Instances {
             Instance {
                 role,
                 install,
-                origin: None,
+                caller: None,
                 committed: false,
             },
         );
@@ -145,12 +176,12 @@ impl Instances {
         matches!(self.entry.as_ref().and_then(|e| e.view.as_ref()), Some(View::Game(game, _)) if game == id)
     }
 
-    pub(super) fn entering_hidden(&self) -> bool {
-        self.destination(Role::Home.task()) == Some(View::Hidden)
+    pub(super) fn home_destination(&self) -> Option<View> {
+        self.destination(Role::Home.task())
     }
 
-    pub(super) fn forget_hidden_origin(&mut self) {
-        self.hidden_origin = None;
+    pub(super) fn forget_home_sheet_origin(&mut self) {
+        self.home_sheet_origin = None;
     }
 
     pub(super) fn forget_source(&mut self, task: &str) {
@@ -161,8 +192,8 @@ impl Instances {
         {
             self.returning = None;
         }
-        if self.hidden_origin.as_deref() == Some(task) {
-            self.forget_hidden_origin();
+        if self.home_sheet_origin.as_deref() == Some(task) {
+            self.forget_home_sheet_origin();
         }
         if let Some(e) = self
             .entry
@@ -174,17 +205,17 @@ impl Instances {
         for item in self
             .live
             .values_mut()
-            .filter(|item| item.origin.as_deref() == Some(task))
+            .filter(|item| item.origin() == Some(task))
         {
-            item.origin = None;
+            item.caller = None;
         }
     }
 
-    fn set_origin(&mut self, task: &str, mut origin: Option<String>) {
+    fn set_origin(&mut self, task: &str, mut origin: Option<String>, landing: Option<Landing>) {
         if task == Role::Home.task() {
             // Home -> Settings -> Hidden is a valid round trip. The sheet
             // closes on return, so it is not an ancestor in the task graph.
-            self.hidden_origin = origin;
+            self.home_sheet_origin = origin;
             return;
         }
         if origin.as_deref() == Some(task) {
@@ -197,10 +228,21 @@ impl Instances {
                 origin = None;
                 break;
             }
-            next = self.live.get(id).and_then(|i| i.origin.as_deref());
+            next = self.live.get(id).and_then(Instance::origin);
         }
         if let Some(item) = self.live.get_mut(task) {
-            item.origin = origin;
+            item.caller = origin.map(|task| Caller { task, landing });
+        }
+    }
+
+    // A blocked request may legitimately paint the existing draft instead.
+    // Do not attach the new caller to that unrelated page.
+    pub(super) fn decline_destination(&mut self, role: Role) {
+        if let Some(entry) = self.entry.as_mut() {
+            if self.live.get(&entry.task).is_some_and(|i| i.role == role) {
+                entry.origin = Some(entry.task.clone());
+                entry.view = None;
+            }
         }
     }
 
@@ -218,27 +260,70 @@ impl Instances {
             _ => None,
         }
     }
-    pub(super) fn commit(&mut self, task: &str, previous: Option<&str>) {
+    pub(super) fn commit(&mut self, task: &str, previous: Option<&str>, pages: &pages::Pages) {
         if let Some(instance) = self.live.get_mut(task) {
             instance.committed = true;
         }
         let entry = self.entry.take_if(|entry| entry.task == task);
-        if let Some(entry) = entry {
-            self.set_origin(task, entry.origin);
-        } else if previous != Some(task) {
-            self.set_origin(task, None);
+        if let Some(mut entry) = entry {
+            if matches!(
+                entry.view,
+                Some(View::UpdateTarget(updater::Destination::Work(_)))
+            ) {
+                // Selecting an update job in the switcher is a manual activation.
+                entry.origin = None;
+            }
+            let landing = match (&entry.view, self.role(task)) {
+                (None | Some(View::UpdateTarget(updater::Destination::Resume)), _) => None,
+                (_, Some(pages::UPDATES)) => pages.update_landing().map(Landing::Step),
+                (_, Some(role)) => Landing::current(pages, role),
+                _ => None,
+            };
+            self.set_origin(task, entry.origin, landing);
+        } else if previous != Some(task)
+            && !self.returning.as_ref().is_some_and(|r| r.target == task)
+        {
+            self.set_origin(task, None, None);
         }
     }
 
     fn take_source(&mut self, task: &str) -> Option<String> {
         if task == Role::Home.task() {
-            return self.hidden_origin.take();
+            return self.home_sheet_origin.take();
         }
-        self.live.get_mut(task)?.origin.take()
+        self.live.get_mut(task)?.caller.take().map(|c| c.task)
     }
 }
 
 impl Core {
+    pub(super) fn at_management_landing(&self, role: Role) -> bool {
+        let Some(active) = self
+            .focus
+            .active()
+            .filter(|t| self.focus.confirmed && t.role == Some(role))
+        else {
+            return false;
+        };
+        self.management
+            .live
+            .get(&active.task)
+            .filter(|item| item.role == role)
+            .and_then(|item| item.caller.as_ref())
+            .is_some_and(|caller| {
+                caller.landing.is_some()
+                    && caller.landing == Landing::current(&self.pages, role)
+                    && self.return_target_live(&caller.task)
+            })
+    }
+
+    pub(super) fn manual_management_switch(&mut self, task: &str) {
+        // Even choosing the underlying card from its own switcher is a
+        // deliberate activation, unlike dismissing the overlay with Back.
+        if self.focus.base().is_some_and(|base| base.task == task) {
+            self.management.take_source(task);
+        }
+    }
+
     pub(crate) fn management_install(&self, role: Role) -> Option<Uuid> {
         let task = self.pages.management_task(role)?;
         self.management
@@ -312,12 +397,17 @@ impl Core {
         }) else {
             return Ok(());
         };
+        self.open_home_sheet(View::Hidden, Some(active.task))
+    }
+
+    pub(super) fn open_home_sheet(&mut self, view: View, origin: Option<String>) -> Result<()> {
+        ensure!(view.home_sheet());
         let home = Role::Home.task();
         self.abandon_management_entry("")?;
         self.management.entry = Some(Entry {
             task: home.into(),
-            view: Some(View::Hidden),
-            origin: Some(active.task),
+            view: Some(view),
+            origin: origin.filter(|id| id != home && self.switchable_task(id)),
         });
         if let Err(error) = self.go(home) {
             self.abandon_management_entry("")?;
@@ -326,12 +416,12 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn leave_hidden_games(&mut self) -> Result<()> {
+    pub(super) fn leave_home_sheet(&mut self) -> Result<()> {
         let Some(origin) = self
             .management
-            .hidden_origin
+            .home_sheet_origin
             .as_ref()
-            .filter(|task| self.management.role(task).is_some() && self.switchable_task(task))
+            .filter(|task| self.return_target_live(task))
             .cloned()
         else {
             return self.pop(Role::Home);
@@ -345,9 +435,6 @@ impl Core {
     pub(super) fn finish_app_return(&mut self, task: &str) -> Result<()> {
         self.commit_patch_entry(task)?;
         let pending = self.management.finish_return(task);
-        if task != Role::Home.task() {
-            self.management.forget_hidden_origin();
-        }
         let Some(pending) = pending else {
             return Ok(());
         };
@@ -361,7 +448,12 @@ impl Core {
             }
             return Ok(());
         }
-        if pending.from == Role::Home.task() && self.pages.view(Role::Home) == Some(View::Hidden) {
+        if pending.from == Role::Home.task()
+            && self
+                .pages
+                .view_ref(Role::Home)
+                .is_some_and(View::home_sheet)
+        {
             self.pop(Role::Home)?;
         } else if pending.close {
             // Recheck shared work at commit. Back only retires the outgoing UI,
@@ -470,6 +562,9 @@ impl Core {
         if view.is_none() && role == pages::SETTINGS && self.pages.view(role).is_none() {
             view = Some(View::System(SettingsCategory::Network));
         }
+        if view.is_none() && role == pages::DOWNLOADS && self.pages.view(role).is_none() {
+            view = Some(View::Download(pages::download::Screen::List));
+        }
         if let Some(view) = view {
             self.enter_management_page(role, view)?;
         } else if role == pages::SETTINGS {
@@ -497,6 +592,18 @@ impl Core {
             .as_ref()
             .is_some_and(|r| r.close && self.management.role(&r.from) == Some(pages::DOWNLOADS))
     }
+
+    pub(crate) fn return_target_live(&self, task: &str) -> bool {
+        self.switchable_task(task)
+            && match self.task_role(task) {
+                Some(role @ Role::App(_)) => {
+                    self.management_target_live(role, task).unwrap_or(false)
+                }
+                Some(Role::Import) => !self.import_hidden(task),
+                _ => true,
+            }
+    }
+
     fn leave_app(&mut self, role: Role, back: bool) -> Result<()> {
         let Some(active) = self.focus.active().filter(|t| {
             t.role == Some(role)
@@ -509,13 +616,9 @@ impl Core {
             .management
             .live
             .get(&active.task)
-            .and_then(|item| item.origin.as_deref())
-            .or_else(|| {
-                self.imports
-                    .origin(&active.task)
-                    .filter(|task| !self.import_hidden(task))
-            })
-            .filter(|task| self.switchable_task(task))
+            .and_then(Instance::origin)
+            .or_else(|| self.imports.origin(&active.task))
+            .filter(|task| self.return_target_live(task))
             .unwrap_or(Role::Home.task())
             .to_owned();
         self.management.returning = Some(Return {
@@ -645,7 +748,7 @@ mod tests {
             .resolve(ManagementKind::Settings, Some(install))
             .is_err());
         assert_eq!(live.role("app:settings"), None);
-        live.set_origin(&saves, Some(a.clone()));
+        live.set_origin(&saves, Some(a.clone()), None);
         live.forget(&a);
         assert_eq!(live.role(&a), None);
         assert!(live.take_source(&saves).is_none());
@@ -659,30 +762,38 @@ mod tests {
         let mut live = Instances::default();
         let home = Role::Home.task();
         let settings = live.resolve(ManagementKind::Settings, None)?;
-        live.set_origin(&settings, Some(home.into()));
+        live.set_origin(&settings, Some(home.into()), None);
         live.entry = Some(Entry {
             task: home.into(),
             origin: Some(settings.clone()),
             view: Some(View::Hidden),
         });
-        assert!(live.entering_hidden());
-        assert!(live.hidden_origin.is_none());
-        live.commit(home, Some(&settings));
-        assert_eq!(live.hidden_origin.as_ref(), Some(&settings));
+        assert_eq!(live.home_destination(), Some(View::Hidden));
+        assert!(live.home_sheet_origin.is_none());
+        live.commit(home, Some(&settings), &pages::Pages::default());
+        assert_eq!(live.home_sheet_origin.as_ref(), Some(&settings));
         live.returning = Some(Return::resume(home.into(), &settings));
         let _ = live.abandon_other_entry(home);
-        live.commit(home, Some(home));
-        assert_eq!(live.hidden_origin.as_ref(), Some(&settings));
+        live.commit(home, Some(home), &pages::Pages::default());
+        assert_eq!(live.home_sheet_origin.as_ref(), Some(&settings));
+        // A notification sheet may itself link to another tool. Returning
+        // from it must leave the sheet's caller intact for the following Back.
+        let child = live.resolve(ManagementKind::Storage, None)?;
+        live.set_origin(&child, Some(home.into()), None);
+        live.returning = Some(Return::resume(child.clone(), home));
+        live.commit(home, Some(&child), &pages::Pages::default());
+        live.finish_return(home);
+        assert_eq!(live.home_sheet_origin.as_ref(), Some(&settings));
         live.returning = Some(Return::resume(home.into(), &settings));
         live.finish_return(&settings);
-        assert!(live.hidden_origin.is_none());
+        assert!(live.home_sheet_origin.is_none());
         assert_eq!(live.take_source(&settings).as_deref(), Some(home));
-        live.set_origin(home, Some(settings.clone()));
-        live.commit(home, Some("files"));
-        assert!(live.hidden_origin.is_none(), "ordinary switch");
-        live.set_origin(home, Some(settings.clone()));
+        live.set_origin(home, Some(settings.clone()), None);
+        live.commit(home, Some("files"), &pages::Pages::default());
+        assert!(live.home_sheet_origin.is_none(), "ordinary switch");
+        live.set_origin(home, Some(settings.clone()), None);
         live.forget(&settings);
-        assert!(live.hidden_origin.is_none(), "retired caller");
+        assert!(live.home_sheet_origin.is_none(), "retired caller");
         Ok(())
     }
 
@@ -690,23 +801,23 @@ mod tests {
     fn only_a_committed_entry_changes_an_explicit_return_path() -> Result<()> {
         let mut live = Instances::default();
         let task = live.resolve(ManagementKind::Settings, None)?;
-        live.set_origin(&task, Some("files".into()));
+        live.set_origin(&task, Some("files".into()), None);
         live.entry = Some(Entry {
             task: task.clone(),
             origin: Some("new".into()),
             view: None,
         });
         assert!(live.abandon_other_entry("files").is_some());
-        live.commit(&task, Some(&task));
-        assert_eq!(live.live[&task].origin.as_deref(), Some("files"));
-        live.commit(&task, Some("other application"));
+        live.commit(&task, Some(&task), &pages::Pages::default());
+        assert_eq!(live.live[&task].origin(), Some("files"));
+        live.commit(&task, Some("other application"), &pages::Pages::default());
         assert!(live.take_source(&task).is_none());
         live.entry = Some(Entry {
             task: task.clone(),
             origin: Some("game".into()),
             view: None,
         });
-        live.commit(&task, Some("game"));
+        live.commit(&task, Some("game"), &pages::Pages::default());
         assert_eq!(live.take_source(&task).as_deref(), Some("game"));
         Ok(())
     }
@@ -717,9 +828,9 @@ mod tests {
         let a = live.resolve(ManagementKind::Settings, None)?;
         let b = live.resolve(ManagementKind::Storage, None)?;
         let c = live.resolve(ManagementKind::Updates, None)?;
-        live.set_origin(&b, Some(a.clone()));
-        live.set_origin(&c, Some(b.clone()));
-        live.set_origin(&a, Some(c.clone()));
+        live.set_origin(&b, Some(a.clone()), None);
+        live.set_origin(&c, Some(b.clone()), None);
+        live.set_origin(&a, Some(c.clone()), None);
         assert!(live.take_source(&a).is_none());
         live.entry = Some(Entry {
             task: b.clone(),
@@ -738,7 +849,7 @@ mod tests {
         let mut live = Instances::default();
         let parent = live.resolve(ManagementKind::Storage, None)?;
         let child = live.resolve(ManagementKind::Updates, None)?;
-        live.set_origin(&parent, Some("files".into()));
+        live.set_origin(&parent, Some("files".into()), None);
         live.entry = Some(Entry {
             task: child.clone(),
             view: Some(View::Diagnostics),
@@ -748,20 +859,20 @@ mod tests {
         assert!(live.abandon_other_entry(&child).is_none());
         assert!(!live.live[&child].committed);
         assert_eq!(live.destination(&child), Some(View::Diagnostics));
-        live.commit(&child, Some(&parent));
+        live.commit(&child, Some(&parent), &pages::Pages::default());
         assert!(live.live[&child].committed);
         assert!(live.destination(&child).is_none());
         live.returning = Some(Return::resume(child.clone(), &parent));
         assert!(live.abandon_other_entry("home").is_none());
         live.finish_return(&parent);
-        assert_eq!(live.live[&child].origin.as_ref(), Some(&parent));
+        assert_eq!(live.live[&child].origin(), Some(parent.as_str()));
         live.returning = Some(Return::resume(child.clone(), &parent));
         live.entry = Some(Entry {
             task: parent.clone(),
             view: None,
             origin: Some(parent.clone()),
         });
-        live.commit(&parent, Some(&child));
+        live.commit(&parent, Some(&child), &pages::Pages::default());
         live.finish_return(&parent);
         assert_eq!(live.take_source(&child), None);
         assert_eq!(live.take_source(&parent).as_deref(), Some("files"));

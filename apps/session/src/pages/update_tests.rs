@@ -502,6 +502,100 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
 
 #[test]
 #[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_direct_component_returns_after_children_and_can_be_cancelled() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"));
+    let home = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(home.path())?, false, tx, updates)?;
+    core.theme.reduced = true;
+    present_actor(&mut core, Role::Home)?;
+    core.open(Role::Home, Route::System)?;
+    let settings = present_actor(&mut core, SETTINGS)?;
+    let network = View::System(SettingsCategory::Network);
+    let source = core.pages.permits[&SETTINGS].wire.revision;
+    core.open_updates(updater::Destination::Components)?;
+    let task = present_updates(&mut core)?;
+    let component = core.pages.tool_entry(UPDATES).unwrap();
+    assert!(core.at_management_landing(UPDATES));
+    press(&mut core, "component.steam")?;
+    assert!(!core.at_management_landing(UPDATES));
+    let detail = page(&core).revision;
+    core.back(UPDATES)?;
+    core.tool_return(UPDATES, detail, Some(component))?;
+    assert_eq!(core.pages.tool_entry(UPDATES), Some(component));
+    assert!(core.at_management_landing(UPDATES));
+    let revision = page(&core).revision;
+    core.back(UPDATES)?;
+    core.tool_return(UPDATES, revision, None)?;
+    assert_eq!(core.waiting.as_ref().unwrap().1, settings);
+    core.abandon_management_entry("")?;
+    core.go(&task)?;
+    present_updates(&mut core)?;
+    assert!(core.at_management_landing(UPDATES));
+    let revision = page(&core).revision;
+    core.back(UPDATES)?;
+    core.tool_return(UPDATES, revision, None)?;
+    assert_eq!(present_actor(&mut core, SETTINGS)?, settings);
+    assert_eq!(core.pages.view(SETTINGS), Some(network));
+    assert!(core.pages.authorize(UPDATES, source, "wifi", "").is_none());
+    assert!(core
+        .pages
+        .authorize(SETTINGS, revision, "component.steam", "")
+        .is_none());
+    // A fresh, explicit visit into a previously parked Updates stack gets
+    // its own landing. Choosing the card manually clears it.
+    core.open_updates(updater::Destination::Components)?;
+    assert_eq!(present_updates(&mut core)?, task);
+    core.manual_management_switch(&task);
+    assert!(!core.at_management_landing(UPDATES));
+    // Losing the requested setting between intent and render must neither
+    // select the first available row nor replace the parked page's caller.
+    core.open_management(
+        ManagementKind::Settings,
+        None,
+        Some(View::CategoryTarget(SettingsCategory::Power, "removed")),
+    )?;
+    assert_eq!(present_actor(&mut core, SETTINGS)?, settings);
+    assert_eq!(
+        core.pages.view(SETTINGS),
+        Some(View::System(SettingsCategory::Network))
+    );
+    assert!(!core.at_management_landing(SETTINGS));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn frame_actor_power_menu_returns_to_the_settings_caller_only_after_commit() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"));
+    let home = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(home.path())?, false, tx, updates)?;
+    core.theme.reduced = true;
+    present_actor(&mut core, Role::Home)?;
+    core.open(Role::Home, Route::System)?;
+    let task = present_actor(&mut core, SETTINGS)?;
+    core.settings_category(SETTINGS, SettingsCategory::Power)?;
+    let revision = core.pages.permits[&SETTINGS].wire.revision;
+    core.field(SETTINGS, revision, "power", String::new())?;
+    assert!(core.pages.view(Role::Home).is_none());
+    present_actor(&mut core, Role::Home)?;
+    assert_eq!(core.pages.view(Role::Home), Some(View::Power));
+    core.back(Role::Home)?;
+    assert_eq!(core.pages.view(Role::Home), Some(View::Power));
+    assert_eq!(present_actor(&mut core, SETTINGS)?, task);
+    assert!(core.pages.view(Role::Home).is_none());
+    assert_eq!(
+        core.pages.view(SETTINGS),
+        Some(View::System(SettingsCategory::Power))
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
 fn ally_update_center_shortcuts_keep_the_source_and_do_not_lend_its_grant() -> Result<()> {
     ensure!(enabled("WD_ISOLATED"));
     let home = tempfile::tempdir()?;

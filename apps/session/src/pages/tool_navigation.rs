@@ -74,11 +74,13 @@ impl Binding {
         // These prompts have no children or independent drafts. A new
         // destination replaces them. Plain task resume only replays the
         // existing step and never enters this path.
-        let prompt = self.role == GAME
-            && matches!(
-                self.top(),
-                Some(View::Remove(_) | View::MoveGame(_) | View::SteamInstall { .. })
-            );
+        let prompt = match (self.role, self.top()) {
+            (GAME, Some(View::Remove(_) | View::MoveGame(_) | View::SteamInstall { .. })) => true,
+            (DOWNLOADS, Some(View::Download(download::Screen::More))) => {
+                matches!(view, View::Download(download::Screen::Settings))
+            }
+            _ => false,
+        };
         let link = self.role == UPDATES && movement == SettingsMove::Open;
         let replacing = self
             .steps
@@ -208,6 +210,19 @@ impl Pages {
 
     pub(crate) fn tool_entry(&self, role: Role) -> Option<u64> {
         self.tool(role)?.steps.last().map(|step| step.id)
+    }
+
+    pub(crate) fn update_landing(&self) -> Option<u64> {
+        // Runner preparation can paint its confirmation in the same frame.
+        // Cancelling that prompt must reveal the component before leaving it.
+        let steps = &self.tool(UPDATES)?.steps;
+        steps
+            .iter()
+            .rev()
+            .nth(1)
+            .filter(|s| s.kind == Kind::UnseenLink)
+            .or_else(|| steps.last())
+            .map(|s| s.id)
     }
 
     pub(super) fn tool(&self, role: Role) -> Option<&Binding> {

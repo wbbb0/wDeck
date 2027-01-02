@@ -76,6 +76,7 @@ impl Center {
         let change = if job.state == "running" {
             if !previous {
                 // The supervisor recovered an existing job without a local submit.
+                self.system.invalidate();
                 self.work_epoch += 1;
             }
             self.next_job = Some(Instant::now() + Duration::from_secs(1));

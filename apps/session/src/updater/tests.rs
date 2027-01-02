@@ -45,6 +45,66 @@ fn local_probe_does_not_consult_the_network() {
 }
 
 #[test]
+#[ignore = "requires isolated X11 and a temporary home"]
+fn armada_update_center_local_and_online_requests_share_only_their_own_workers() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let paths = pages::fixture_paths(temp.path())?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(paths, false, tx, updates)?;
+    core.updater = Center::for_platform(&core.db, false, true);
+
+    // Hold the system worker while the client reports a missing installation.
+    // The test must not need an Armada service or a live remote.
+    assert!(core.updater.system.begin(Request::Check));
+    let system_id = core.updater.system.generation;
+    assert!(core.can_refresh_updates(&Screen::Components));
+    assert!(!core.shortcut_supported());
+    core.probe_updates(&Screen::Components);
+    assert!(!core.updater.client.busy());
+    core.refresh_update_screen(&Screen::Steam);
+    assert!(!core.updater.client.checking());
+    for _ in 0..3 {
+        core.check_updates(&Screen::Hub);
+        core.refresh_update_screen(&Screen::Hub);
+    }
+    assert!(core.update_checking());
+    assert_eq!(core.updater.client.retry, Some(Request::Check));
+    let stop = Instant::now() + Duration::from_secs(5);
+    while core.updater.client.busy() {
+        ensure!(Instant::now() < stop, "client probe timed out");
+        core.update_tick()?;
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(core.updater.client.generation, 2);
+    assert!(!core.updater.client.error.is_empty());
+    assert_eq!(core.updater.system.generation, system_id);
+    assert!(core.updater.system.checking());
+    assert!(core.updater.prefs.client.is_none());
+    assert!(!core.updater.frontend.busy() && !core.updater.banana.busy());
+    let failure = |id| {
+        Reply::System(
+            id,
+            Box::new(Report {
+                local: None,
+                key: String::new(),
+                online: Err("system unavailable".into()),
+                proxy: None,
+            }),
+        )
+    };
+    core.updater.tx.send(failure(system_id - 1))?;
+    core.update_tick()?;
+    assert!(core.update_checking() && core.updater.system.error.is_empty());
+    core.updater.tx.send(failure(system_id))?;
+    core.update_tick()?;
+    assert!(!core.update_checking());
+    assert_eq!(core.updater.system.error, "system unavailable");
+    Ok(())
+}
+
+#[test]
 fn stale_query_does_not_repopulate_the_cache_or_keep_the_action() {
     let mut source = Source::default();
     let mut cache = None;
@@ -53,35 +113,60 @@ fn stale_query_does_not_repopulate_the_cache_or_keep_the_action() {
     let attempted = source.last_attempt;
     source.invalidate();
     assert_eq!(source.last_attempt, attempted);
-    assert!(!source.accept(&mut cache, report("old", Ok(Some(5)))).0);
-    assert_eq!(source.retry.take(), Some(Request::Recheck));
+    assert_eq!(
+        source.accept(source.generation, &mut cache, report("old", Ok(Some(5)))),
+        ProbeResult::Retry(Request::Recheck)
+    );
     assert!(cache.is_none() && source.local.is_none());
     assert!(source.begin(Request::Recheck));
     source.invalidate();
-    assert!(
-        !source
-            .accept(&mut cache, report("first-retry", Ok(Some(5))))
-            .0
+    assert_eq!(
+        source.accept(
+            source.generation,
+            &mut cache,
+            report("first-retry", Ok(Some(5)))
+        ),
+        ProbeResult::Retry(Request::Local)
     );
-    assert_eq!(source.retry.take(), Some(Request::Local));
     assert!(source.begin(Request::Local));
     assert!(!source.begin(Request::Check));
     source.invalidate();
     assert!(!source.begin(Request::Automatic));
-    assert!(!source.accept(&mut cache, report("new", Ok(None))).0);
-    assert_eq!(source.retry.take(), Some(Request::Check));
+    assert!(source.checking());
+    assert_eq!(
+        source.accept(source.generation, &mut cache, report("new", Ok(None))),
+        ProbeResult::Retry(Request::Check)
+    );
     assert!(source.begin(Request::Check));
-    assert!(source.accept(&mut cache, report("new", Ok(Some(5)))).0);
+    assert_eq!(
+        source.accept(source.generation, &mut cache, report("new", Ok(Some(5)))),
+        ProbeResult::Applied {
+            save: true,
+            proxy: None
+        }
+    );
     assert_eq!(cache.as_ref().unwrap().result, 5);
     assert!(source.begin(Request::Check));
-    assert!(
-        !source
-            .accept(&mut cache, report("new", Err("断网".into())))
-            .0
+    assert_eq!(
+        source.accept(
+            source.generation,
+            &mut cache,
+            report("new", Err("断网".into()))
+        ),
+        ProbeResult::Applied {
+            save: false,
+            proxy: None
+        }
     );
     assert_eq!(source.error, "断网");
     assert!(source.begin(Request::Local));
-    assert!(!source.accept(&mut cache, report("other", Ok(None))).0);
+    assert_eq!(
+        source.accept(source.generation, &mut cache, report("other", Ok(None))),
+        ProbeResult::Applied {
+            save: false,
+            proxy: None
+        }
+    );
     assert!(cache.is_none());
 }
 #[test]
@@ -90,9 +175,60 @@ fn late_network_reply_is_rejected_before_the_change_signal_is_dequeued() {
     let mut cache = None;
     assert!(source.begin(Request::Check));
     source.epoch.fetch_add(2, Ordering::AcqRel);
-    assert!(!source.accept(&mut cache, report("same", Ok(Some(9)))).0);
+    assert_eq!(
+        source.accept(source.generation, &mut cache, report("same", Ok(Some(9)))),
+        ProbeResult::Retry(Request::Recheck)
+    );
     assert!(cache.is_none());
-    assert_eq!(source.retry, Some(Request::Recheck));
+}
+
+#[test]
+fn duplicate_and_late_replies_do_not_consume_the_current_request() {
+    let mut source = Source::default();
+    let mut cache = None;
+    assert!(source.begin(Request::Local));
+    let old = source.generation;
+    let stale = || report("stale", Ok(Some(90)));
+    source.accept(old, &mut cache, report("", Ok(None)));
+    assert_eq!(source.accept(old, &mut cache, stale()), ProbeResult::Ignore);
+    assert!(source.begin(Request::Check));
+    assert_eq!(source.accept(old, &mut cache, stale()), ProbeResult::Ignore);
+    assert!(source.checking());
+    assert!(cache.is_none());
+    source.accept(
+        source.generation,
+        &mut cache,
+        report("current", Ok(Some(1))),
+    );
+    assert_eq!(cache.unwrap().result, 1);
+}
+
+#[test]
+fn a_local_read_retires_a_local_failure_but_keeps_an_online_failure_for_the_same_target() {
+    let mut source = Source::default();
+    let mut cache = None;
+    let mut failed = report("", Err("local".into()));
+    failed.local = None;
+    assert!(source.begin(Request::Local));
+    source.accept(source.generation, &mut cache, failed);
+    assert_eq!(source.error, "local");
+    assert!(source.begin(Request::Local));
+    source.accept(source.generation, &mut cache, report("", Ok(None)));
+    assert!(source.error.is_empty());
+    assert!(source.begin(Request::Check));
+    source.accept(
+        source.generation,
+        &mut cache,
+        report("key", Err("offline".into())),
+    );
+    assert!(source.begin(Request::Local));
+    source.accept(source.generation, &mut cache, report("", Ok(None)));
+    assert_eq!(source.error, "offline");
+    let mut changed = report("", Ok(None));
+    changed.local = Some(2);
+    assert!(source.begin(Request::Local));
+    source.accept(source.generation, &mut cache, changed);
+    assert!(source.error.is_empty() && source.key.is_empty());
 }
 
 #[test]
@@ -128,8 +264,11 @@ fn transport_evidence_requires_the_same_source_route_and_generation() {
     let mut cache = None;
     assert!(source.begin(Request::Check));
     assert_eq!(
-        source.accept(&mut cache, reply),
-        (true, Some(("second.test:8080".into(), true)))
+        source.accept(source.generation, &mut cache, reply),
+        ProbeResult::Applied {
+            save: true,
+            proxy: Some(("second.test:8080".into(), true))
+        }
     );
     for stale in [false, true] {
         assert!(source.begin(Request::Automatic));
@@ -138,8 +277,18 @@ fn transport_evidence_requires_the_same_source_route_and_generation() {
         if stale {
             source.epoch.fetch_add(2, Ordering::AcqRel);
         }
-        let expected = (!stale).then(|| ("second.test:8080".into(), false));
-        assert_eq!(source.accept(&mut cache, receipt), (false, expected));
+        let expected = if stale {
+            ProbeResult::Retry(Request::Local)
+        } else {
+            ProbeResult::Applied {
+                save: false,
+                proxy: Some(("second.test:8080".into(), false)),
+            }
+        };
+        assert_eq!(
+            source.accept(source.generation, &mut cache, receipt),
+            expected
+        );
     }
     let version = Cell::new(1_u64);
     let rejected = probe(
@@ -308,7 +457,7 @@ fn ally_never_probes_armada_while_managed_steam_checks_and_guards_continue() {
     assert!(center.system.pending.is_none());
     assert!(matches!(
         center.rx.recv_timeout(Duration::from_secs(3)).unwrap(),
-        Reply::Steam(_)
+        Reply::Steam(..)
     ));
     assert!(center.rx.try_recv().is_err());
     assert!(!center.prevent_sleep());

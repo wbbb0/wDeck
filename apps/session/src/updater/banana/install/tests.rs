@@ -64,8 +64,17 @@ fn startup_recovers_only_owned_incomplete_or_retired_releases() {
     std::os::unix::fs::symlink(&partial, &lookalike).unwrap();
     let lock = slots::lock(&dir).unwrap();
     assert!(local(data, &worker().0).is_err());
+    assert!(inspect(data, &worker().0).is_err());
     assert!(partial.exists() && orphan.exists());
     drop(lock);
+    assert_eq!(inspect(data, &worker().0).unwrap(), (state.clone(), false));
+    assert_eq!(ensure_current(data, state.current()), Ok(()));
+    assert_eq!(ensure_current(data, None), Err(CHANGED));
+    assert_eq!(
+        ensure_current(data, state.previous.as_ref().map(|b| &b.release)),
+        Err(CHANGED)
+    );
+    assert!(partial.exists() && orphan.exists());
     assert_eq!(local(data, &worker().0).unwrap(), (state.clone(), false));
     assert!(!orphan.exists() && !partial.exists());
     assert!(foreign.is_dir() && lookalike.is_symlink());

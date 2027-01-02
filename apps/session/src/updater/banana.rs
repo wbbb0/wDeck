@@ -337,8 +337,10 @@ impl State {
         self.begin(
             Kind::Check { automatic },
             "正在检查社区发布",
-            move |job, _| {
-                let found = release::latest(&job, None)?;
+            move |job, data| {
+                let route = request_route(None)?;
+                let found = release::latest(&job, Some(&route))?;
+                install::ensure_current(&data, current.as_ref())?;
                 found.newer(current.as_ref())?;
                 Ok(Completed::Checked(found))
             },
@@ -606,8 +608,11 @@ impl Core {
                     "游戏准备完成"
                 }
                 Err(error) => {
-                    if matches!(task.kind, Kind::Local) {
+                    if matches!(task.kind, Kind::Local)
+                        || matches!(task.kind, Kind::Check { .. }) && error == CHANGED
+                    {
                         b.broken = true;
+                        b.latest = None;
                     } else if matches!(task.kind, Kind::Switch) {
                         check_again = error == CHANGED;
                         reload = task.committed || check_again;

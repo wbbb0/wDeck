@@ -113,6 +113,21 @@ impl Center {
         self.client_probe(home, Request::Local);
     }
 
+    pub fn steam_close_failed(&mut self, home: &Path) {
+        self.restart = None;
+        if self.phase == Some(Phase::Pending) {
+            self.refresh_restart(home);
+        }
+    }
+
+    fn refresh_restart(&mut self, home: &Path) {
+        self.observation.restart = None;
+        if self.client.busy() {
+            self.client.invalidate();
+        }
+        self.client_probe(home, Request::Local);
+    }
+
     pub fn expect_steam_restart(&mut self, restart: Option<(Instant, Box<SteamRestart>)>) {
         self.observation.expected =
             restart.map(|(_, offer)| (Instant::now() + Duration::from_secs(300), offer));
@@ -181,21 +196,24 @@ impl Center {
             self.phase = Some(phase);
         } else {
             self.observation.stop = None;
-            if matches!(self.phase, Some(Phase::Failed | Phase::Ready)) {
+            if matches!(self.phase, Some(Phase::Failed | Phase::Ready))
+                || self.phase == Some(Phase::Pending)
+                    && self
+                        .observation
+                        .watch
+                        .as_deref()
+                        .is_some_and(steam::Watch::has_pending_version)
+            {
                 return false;
             }
             self.phase = None;
         }
-        self.observation.restart = None;
         if self.steam_updating() {
             if self.steam_status != steam::Status::Unread || self.client.busy() {
                 self.retire_client();
             }
         } else {
-            if self.client.busy() {
-                self.client.invalidate();
-            }
-            self.client_probe(home, Request::Local);
+            self.refresh_restart(home);
         }
         true
     }
@@ -227,6 +245,7 @@ impl Core {
         }
         let ticket = Instant::now() + wdeck_launcher::STEAM_SHUTDOWN_TIMEOUT;
         self.request_steam_exit(Some((ticket, Box::new(offer.clone()))), None)?;
+        self.updater.observation.restart = None;
         self.updater.restart = Some((ticket, Box::new(offer.clone())));
         Ok(())
     }

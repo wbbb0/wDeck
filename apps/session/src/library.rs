@@ -1701,6 +1701,7 @@ impl Core {
         let steam_refresh = match &event {
             Update::Steam { .. }
             | Update::SteamStarting
+            | Update::SteamWatch(_)
             | Update::SteamCloseFailed(_)
             | Update::InstallSubmitted(_)
             | Update::SteamListSubmitted(..) => true,
@@ -1816,7 +1817,7 @@ impl Core {
                 }
             }
             Update::SteamCloseFailed(message) => {
-                self.updater.restart = None;
+                self.updater.steam_close_failed(&self.paths.home);
                 self.activity.clear_exit("steam");
                 self.cards();
                 self.inform(message);

@@ -1,6 +1,46 @@
 use super::*;
 
 impl Center {
+    pub(crate) fn check_pending_timeout(
+        home: &std::path::Path,
+        lease: &wdeck_launcher::SteamClientLease,
+        watch: &steam::Watch,
+    ) {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let mut center = Center::for_platform(&db, false, true);
+        center.steam_lease(Some(lease), home);
+        assert!(center.observe_steam(0, Some((Phase::Pending, Box::new(watch.clone()))), home));
+        assert!(!center.observe_steam(0, None, home));
+        assert_eq!(center.phase, Some(Phase::Pending));
+        assert!(!center.observe_steam(1, None, home));
+        // A local read after timeout can re-offer the same update without
+        // Steam having to append another pending log record.
+        let Reply::Steam(generation, first) =
+            center.rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("missing initial read")
+        };
+        assert_eq!(
+            center
+                .client
+                .accept(generation, &mut center.prefs.client, first.report),
+            ProbeResult::Retry(Request::Local)
+        );
+        center.client_probe(home, Request::Local);
+        let Reply::Steam(_, latest) = center.rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("missing refreshed read")
+        };
+        assert!(latest.restart.is_some());
+        center.observation.restart = latest.restart;
+        // A late close failure may follow expiry of the original ticket.
+        center.steam_close_failed(home);
+        assert!(center.observation.restart.is_none());
+        center.stop_watching();
+        assert_eq!(center.phase, None);
+        assert!(!center.observe_steam(0, Some((Phase::Pending, Box::new(watch.clone()))), home));
+    }
+
     pub(crate) fn without_armada_fixture(db: &rusqlite::Connection) -> Self {
         Self::for_platform(db, false, false)
     }
@@ -370,6 +410,20 @@ fn restored_route_reuses_only_the_matching_persisted_result() {
     assert_eq!(center.latest(), Some(42));
     assert_eq!(center.client.last_attempt, now);
     assert!(!center.client.busy());
+    center.client.key.clear();
+    center.client.error = "offline".into();
+    center.restore_keys(keys(1, "home"));
+    assert_eq!(center.last(false), Some(now));
+    assert_eq!(center.client.error, "offline");
+    let peer = center.client.local.as_mut().unwrap();
+    let key = client_key(peer);
+    assert_eq!(key, "steam_client_ubuntu12|41");
+    peer.channel = "另一个显示名称".into();
+    assert_eq!(key, client_key(peer));
+    center.stop_watching();
+    assert!(center.client.local.is_none());
+    assert_eq!(center.steam_status, steam::Status::Unread);
+    assert_eq!(center.latest(), None);
 }
 
 #[test]

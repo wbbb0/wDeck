@@ -257,7 +257,6 @@ impl<L> Source<L> {
         if self.generation == generation
             && !self.busy()
             && self.local.is_some()
-            && self.error.is_empty()
             && self.key.is_empty()
             && cache.is_some_and(|c| c.key == key)
         {
@@ -482,10 +481,9 @@ impl Center {
             last_attempt: prefs.system.as_ref().map_or(0, |c| c.at),
             ..Source::default()
         };
-        let client = Source {
-            last_attempt: prefs.client.as_ref().map_or(0, |c| c.at),
-            ..Source::default()
-        };
+        // An old Steam receipt is usable only after the current source and
+        // network route match. It must not suppress a check on another feed.
+        let client = Source::default();
         Self {
             tx,
             rx,
@@ -803,8 +801,10 @@ impl Center {
             self.refresh_cached_routes();
             return;
         }
-        self.system
-            .restore_key(keys.system, self.prefs.system.as_ref());
+        if self.system.error.is_empty() {
+            self.system
+                .restore_key(keys.system, self.prefs.system.as_ref());
+        }
         self.client
             .restore_key(keys.client, self.prefs.client.as_ref());
     }
@@ -908,13 +908,15 @@ impl Center {
         {
             self.os_probe(Request::Automatic)
         }
-        if sched.due(
-            self.last(false)
-                .unwrap_or_default()
-                .max(self.client.last_attempt),
-            now,
-            !self.client.checked_this_boot,
-        ) {
+        if (wdeck_launcher::gamescope_x86() || self.steam_status == steam::Status::Verified)
+            && sched.due(
+                self.last(false)
+                    .unwrap_or_default()
+                    .max(self.client.last_attempt),
+                now,
+                !self.client.checked_this_boot,
+            )
+        {
             self.client_probe(home, Request::Automatic)
         }
     }
@@ -1175,6 +1177,11 @@ impl Core {
                         }
                     }
                     u.steam_status = status;
+                    if !local && status != steam::Status::Verified {
+                        // This operation never compared the active feed.
+                        u.client.last_attempt = 0;
+                        u.client.checked_this_boot = false;
+                    }
                     let pending = restart.is_some() && u.observation.restart != restart;
                     u.observation.restart = restart;
                     if local {

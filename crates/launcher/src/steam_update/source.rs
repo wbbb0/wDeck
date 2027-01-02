@@ -226,22 +226,14 @@ pub fn inspect(
     let package = root.path().join("package");
     let native = gamescope_x86();
     let current = || {
-        if native {
+        if native && !watch.is_some_and(Watch::has_request) {
             return native_channel(&package);
         }
         let lease = lease.filter(|l| l.root == root).ok_or(Status::Managed)?;
         live_channel(lease, watch.ok_or(Status::Managed)?)
     };
     let channel = current()?;
-    let local = read_local(
-        &root,
-        channel,
-        if native {
-            None
-        } else {
-            watch.and_then(|w| w.installed)
-        },
-    )?;
+    let local = read_local(&root, channel, watch.and_then(|w| w.installed))?;
     if current()? != channel || state_at(home).ready() != Some(&root) {
         return Err(Status::Managed);
     }
@@ -289,6 +281,7 @@ impl Pending {
     pub fn current(&self) -> bool {
         let root = &self.lease.root;
         SteamRoot::capture(root.path()).as_ref().ok() == Some(root)
+            && crate::verify_steam_idle(root.path()).is_ok()
             && live_channel(&self.lease, &self.watch).is_ok_and(|channel| {
                 read_local(root, channel, self.watch.installed).as_ref() == Ok(&self.local)
             })

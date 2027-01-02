@@ -256,6 +256,7 @@ exec ./steam -c 'for i in {1..500}; do [[ -e quit ]] && exit 0; read -r -t .02 -
         .unwrap();
     assert_eq!(watch.poll(), Some(launch::steam_update::Phase::Pending));
     let lease = steam.lease.clone().unwrap();
+    crate::updater::Center::check_pending_timeout(home, &lease, &watch);
     let local = launch::steam_update::inspect(home, Some(&lease), Some(&watch)).unwrap();
     let pending = Box::new(launch::steam_update::Pending::offer(&lease, &watch, &local).unwrap());
     assert_eq!(

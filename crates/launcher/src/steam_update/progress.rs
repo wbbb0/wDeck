@@ -92,6 +92,16 @@ impl Watch {
         self.pid = Some(pid);
     }
 
+    pub(super) fn has_request(&self) -> bool {
+        self.request.is_some() || self.conflict
+    }
+
+    /// Keep a concrete pending version through quiet periods. This does not
+    /// replace a fresh local read or the live lease and activity checks.
+    pub fn has_pending_version(&self) -> bool {
+        self.pending.is_some() && !self.conflict
+    }
+
     pub(super) fn matches(&self, lease: &SteamClientLease) -> bool {
         !self.conflict
             && self.generation == lease.generation
@@ -118,7 +128,15 @@ impl Watch {
 
     fn observe(&mut self, message: &str) {
         let (name, skipped) = if let Some(url) = message.strip_prefix("Downloading manifest: ") {
-            (url.rsplit('/').next().unwrap_or(""), None)
+            let name = url.strip_prefix('/').or_else(|| {
+                let (host, name) = url.strip_prefix("https://")?.split_once('/')?;
+                (host.ends_with(".steamstatic.com")
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+                .then_some(name)
+            });
+            (name.unwrap_or(""), None)
         } else if message.starts_with("Download skipped: /steam_client_") {
             let record = &message["Download skipped: /".len()..];
             let Some((name, values)) = record.split_once(" version ") else {
@@ -198,9 +216,9 @@ impl Watch {
             };
             if let Some(next) = phase(msg) {
                 newest = Some(next);
-                if next != Phase::Pending {
-                    self.pending = None;
-                }
+                // A second, unversioned pending hint cannot extend an older
+                // versioned offer. Only the matching record below can set it.
+                self.pending = None;
                 if matches!(next, Phase::Installing | Phase::Restarting) {
                     self.installed = None;
                 }

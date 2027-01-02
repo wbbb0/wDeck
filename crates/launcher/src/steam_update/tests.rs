@@ -473,6 +473,7 @@ fn pending_restart_requires_fresh_idle_boot_and_exact_completion_target() {
     assert!(pending.current());
     fs::write(root.join("logs/cloud_log.txt"), "busy").unwrap();
     assert!(offer().is_none());
+    assert!(!pending.current());
     append(&root, "Found pending update");
     assert!(!pending.current());
     let (mut watch, mut next) = boot(&root);
@@ -498,4 +499,51 @@ fn pending_restart_requires_fresh_idle_boot_and_exact_completion_target() {
     drop(process.stdin.take());
     process.wait().unwrap();
     assert!(!pending.completed(&next, &watch, &installed));
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn native_live_request_cannot_disagree_with_the_local_channel_or_build() {
+    if !gamescope_x86() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("WDECK_PLATFORM", "gamescope-x86_64")
+            .env("HOME", temp.path())
+            .env_remove("XDG_DATA_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let root = installation(home.path());
+    fs::create_dir(root.join("steamapps")).unwrap();
+    fs::remove_file(root.join("package/beta")).unwrap();
+    let base = root.join("package").join(Channel::Native.manifest());
+    fs::write(base.with_extension("installed"), b"VERSION=3").unwrap();
+    fs::write(
+        base.with_extension("manifest"),
+        br#""ubuntu12" {"version" "41"}"#,
+    )
+    .unwrap();
+    assert_eq!(inspect(home.path(), None, None).unwrap().version, 41);
+    for (name, build, valid) in [
+        (Channel::Native, 41, true),
+        (Channel::Native, 42, false),
+        (Channel::NativeBeta, 41, false),
+    ] {
+        let (mut watch, lease) = boot(&root);
+        append(&root,&format!("Download skipped: /{} version 44, installed version {build}, existing pending version 0",name.manifest()));
+        assert_eq!(watch.poll(), Some(Phase::Ready));
+        let result = inspect(home.path(), Some(&lease), Some(&watch));
+        if valid {
+            assert_eq!(result.unwrap().version, 41)
+        } else {
+            assert_eq!(result, Err(Status::Managed));
+        }
+    }
 }

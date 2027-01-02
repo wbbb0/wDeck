@@ -27,6 +27,7 @@ pub struct InputWorker {
 /// Command channel that also wakes the Linux input descriptor wait.
 #[derive(Clone)]
 pub struct InputCommands {
+    remote: remote::Control,
     channel: Sender<InputCommand>,
     stopping: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
@@ -34,6 +35,9 @@ pub struct InputCommands {
 }
 
 impl InputCommands {
+    pub fn remote(&self) -> remote::Control {
+        self.remote.clone()
+    }
     #[allow(
         clippy::result_large_err,
         reason = "returns the original unsent command"
@@ -256,6 +260,10 @@ fn start_with_keys(mut backend: impl Backend, keys: SystemKeys) -> io::Result<In
     #[cfg(target_os = "linux")]
     backend.set_wake(wake.clone());
     let commands = InputCommands {
+        remote: remote::Control::new(
+            #[cfg(target_os = "linux")]
+            wake.clone(),
+        ),
         channel,
         stopping: stopping.clone(),
         #[cfg(target_os = "linux")]

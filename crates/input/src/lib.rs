@@ -6,6 +6,7 @@ mod engine;
 #[cfg(target_os = "linux")]
 mod linux;
 mod preset;
+pub mod remote;
 mod routing;
 mod sidebar;
 mod system_keys;

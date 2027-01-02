@@ -10,7 +10,7 @@ pub(crate) use registration::{disable, install, registration, Registration};
 const MANIFEST: &str = include_str!("extension/manifest.json");
 const SCRIPTS: [(&str, &str); 6] = [
     ("background.js", include_str!("extension/background.js")),
-    ("downloads.js", include_str!("extension/downloads.js")),
+    ("pause.js", include_str!("extension/pause.js")),
     ("capture.js", include_str!("extension/capture.js")),
     ("panel.html", include_str!("extension/panel.html")),
     ("panel.css", include_str!("extension/panel.css")),

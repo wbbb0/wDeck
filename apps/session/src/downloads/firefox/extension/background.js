@@ -11,9 +11,9 @@ const publicTab = tab => tab?.incognito === false && Number.isSafeInteger(tab.id
 browser.runtime.onInstalled.addListener(async () => {
   // Firefox retains menu IDs across a temporary reload or extension upgrade.
   await browser.menus.removeAll();
-  const link = {contexts: ["link"], targetUrlPatterns: ["http://*/*", "https://*/*"]};
-  browser.menus.create({...link, id: menuId, title});
-  browser.menus.create({...link, id: captureMenu, title: "选择下载方式…", visible: false});
+  browser.menus.create({
+    id: menuId, title, contexts: ["link"], targetUrlPatterns: ["http://*/*", "https://*/*"],
+  });
 });
 
 async function offer(link) {
@@ -37,29 +37,21 @@ async function badge(tabId, problem) {
 }
 
 browser.menus.onClicked.addListener(async (info, tab) => {
-  if (!publicTab(tab)) return;
-  if (info.menuItemId === menuId) {
-    // The original one-shot offer never schedules work, even after a lost reply.
-    const accepted = await offer(info.linkUrl).catch(() => false);
-    await badge(tab.id, accepted ? "" : "未确认接收，请检查 wDeck 或复制链接手动添加");
-  } else if (info.menuItemId === captureMenu) {
-    await captureClick(info, tab).catch(() => badge(tab.id, "未确认下载，请检查 wDeck"));
-  }
+  if (info.menuItemId !== menuId || !publicTab(tab)) return;
+  // The original one-shot offer never schedules work, even after a lost reply.
+  const accepted = await offer(info.linkUrl).catch(() => false);
+  await badge(tab.id, accepted ? "" : "未确认接收，请检查 wDeck 或复制链接手动添加");
 });
 
 let current;
 let attempts = 0;
 let retryTimer;
 let opening;
-let revision = 0;
 const retries = [3000, 15000, 60000];
 
-// Only notify open extension pages. Broadcasting with no receivers can
-// generate rejected messages in Firefox's extension process.
 const panels = new Set();
 function ownPanel(sender) {
-  return sender?.id === browser.runtime.id && !sender.tab?.incognito &&
-    [panelUrl, panelUrl + "#choose"].includes(sender.url);
+  return sender?.id === browser.runtime.id && !sender.tab?.incognito && sender.url === panelUrl;
 }
 
 browser.runtime.onConnect.addListener(port => {
@@ -83,12 +75,12 @@ function lost(conn, retry = true) {
   current = undefined;
   if (conn) {
     clearTimeout(conn.timeout);
-    conn.list?.stop();
+    conn.finish();
     captureDisconnected(conn);
     conn.port.disconnect();
+    if (Date.now() - conn.opened > 60000) attempts = 0;
   }
   changed();
-  if (conn && Date.now() - conn.opened > 60000) attempts = 0;
   if (retry && attempts < retries.length) {
     retryTimer = setTimeout(connect, retries[attempts++]);
   }
@@ -97,63 +89,46 @@ function lost(conn, retry = true) {
 function receive(conn, message) {
   if (conn !== current) return;
   if (!conn.generation) {
-    if (message?.type !== "welcome" || message.version !== 2 || !validId(message.generation)) {
+    if (message?.type !== "welcome" || message.version !== 3 || !validId(message.generation)) {
       return lost(conn, false);
     }
     conn.generation = message.generation;
     return;
   }
   if (message?.generation !== conn.generation) return;
-  if (message.type === "config") {
-    if (!validId(message.grant) || !validId(message.lease) ||
-        ![0, 500, 2000].includes(message.period) ||
-        !["off", "ask", "auto"].includes(message.mode) || !Array.isArray(message.rules) ||
-        typeof message.ready !== "boolean" || typeof message.show !== "boolean") {
-      return lost(conn, false);
-    }
-    clearTimeout(conn.timeout);
-    const previous = conn.config;
-    if (previous && (previous.lease !== message.lease || previous.mode !== message.mode ||
-        previous.ready !== message.ready ||
-        JSON.stringify(previous.rules) !== JSON.stringify(message.rules))) sitesChanged();
-    conn.config = message;
-    if (conn.list && (!message.show || conn.list.grant !== message.grant)) {
-      conn.list.stop();
-      conn.list = null;
-    }
-    if (message.show && conn.downloads) {
-      if (!conn.list) {
-        conn.list = new DownloadList(conn, message.grant);
-        conn.list.start().catch(() => lost(conn));
-      }
-      conn.list.subscribe(message.period);
-    } else {
-      forgetDownloads();
-    }
-    changed();
-  } else if (message.type === "control") {
-    conn.list?.control(message).catch(() => lost(conn));
-  } else {
-    captureReply(conn, message);
+  if (message.type !== "config") return captureReply(conn, message);
+  if (!validId(message.lease) || typeof message.ready !== "boolean") return lost(conn, false);
+  clearTimeout(conn.timeout);
+  const first = !conn.config;
+  if (!first && (conn.config.lease !== message.lease || conn.config.ready !== message.ready)) {
+    invalidateCapture();
   }
+  conn.config = message;
+  conn.finish(conn);
+  changed();
+  if (first) reconcile().catch(() => {});
 }
 
-async function openPort(stamp) {
-  const [stored, downloads] = await Promise.all([
-    browser.storage.local.get(["profile", "epoch", "downloads"]),
-    browser.permissions.contains({permissions: ["downloads"]}),
-  ]);
-  if (stamp !== revision) return;
+async function openPort() {
+  const stored = await browser.storage.local.get(["profile", "epoch", "downloads", "captureVersion"]);
   const profile = validId(stored.profile) ? stored.profile : crypto.randomUUID();
-  const epoch = stored.downloads === downloads && validId(stored.epoch)
-    ? stored.epoch : crypto.randomUUID();
-  if (profile !== stored.profile || epoch !== stored.epoch) {
-    await browser.storage.local.set({profile, epoch, downloads});
+  // A v2 site grant covered an explicit menu, not automatic interception.
+  // Also handle a downgrade that recreated the old permission epoch.
+  if (stored.epoch !== undefined || stored.downloads !== undefined ||
+      (stored.profile && stored.captureVersion !== 3)) {
+    const {origins} = await browser.permissions.getAll();
+    if (origins.length) {
+      await browser.permissions.remove({origins});
+      if ((await browser.permissions.getAll()).origins.length) return;
+    }
+    await browser.storage.local.remove(["admitted", "downloads", "epoch"]);
   }
-  if (stamp !== revision) return;
+  if (profile !== stored.profile || stored.captureVersion !== 3) {
+    await browser.storage.local.set({profile, captureVersion: 3});
+  }
   const port = browser.runtime.connectNative(host);
   const conn = current = {
-    port, epoch, downloads, seq: 0, opened: Date.now(),
+    port, opened: Date.now(),
     timeout: setTimeout(() => lost(conn), 5000),
     send(data) {
       if (conn !== current || !conn.generation) return false;
@@ -166,35 +141,26 @@ async function openPort(stamp) {
       }
     },
   };
+  conn.ready = new Promise(resolve => { conn.finish = resolve; });
   port.onMessage.addListener(message => receive(conn, message));
   port.onDisconnect.addListener(() => lost(conn));
-  port.postMessage({type: "hello", version: 2, profile, epoch, downloads, capture: true});
+  port.postMessage({type: "hello", version: 3, profile});
+  return conn;
 }
 
 function connect() {
-  if (current || opening) return;
-  clearTimeout(retryTimer);
-  const stamp = revision;
-  opening = openPort(stamp).catch(() => {
-    if (stamp === revision) lost(current);
-  }).finally(() => {
-    opening = undefined;
-    if (stamp !== revision) connect();
-  });
+  if (current) return current.ready;
+  if (!opening) {
+    clearTimeout(retryTimer);
+    opening = openPort().catch(() => lost(current)).finally(() => { opening = undefined; });
+  }
+  return opening.then(conn => conn?.ready);
 }
 
 function permissionsChanged(event) {
-  if (event.permissions?.includes("downloads")) {
-    revision++;
-    lost(current, false);
-    forgetDownloads();
-    browser.storage.local.remove("epoch").catch(() => {});
-    listenDownloads();
-    attempts = 0;
-    connect();
-  }
-  if (event.origins?.length) {
-    sitesChanged();
+  if (event.origins?.length || event.permissions?.some(p => capturePermissions.includes(p))) {
+    invalidateCapture();
+    listenCapture();
     changed();
   }
 }
@@ -209,10 +175,14 @@ browser.runtime.onMessage.addListener((message, sender) => {
       attempts = 0;
       connect();
     }
-    return panelStatus(sender);
+    return panelStatus();
   }
-  return panelAction(message, sender);
+  if (message?.type === "query") return reconcile();
+  if (message?.type === "dismiss") return dismissReceipt();
+  if (typeof capturePauses === "undefined") return;
+  if (message?.type === "pauseStatus") return capturePauses.status(message.origin);
+  if (message?.type === "pause") return capturePauses.action(message);
 });
 
-listenDownloads();
+listenCapture();
 connect();

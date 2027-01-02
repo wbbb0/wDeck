@@ -1380,6 +1380,35 @@ pub struct DeviceMap {
     pub items: Vec<MapItem>,
 }
 
+/// A read-only, already resolved value for the library's current layer.
+/// The key identifies a physical control, never an editor action permit.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LayoutBinding {
+    pub key: String,
+    pub value: String,
+    pub inherited: bool,
+}
+
+/// These action keys reference the authoritative fields of the current page.
+/// An empty set_default marks the current default. Built-ins have no more menu.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LayoutPreview {
+    pub key: String,
+    pub set_default: String,
+    pub more: String,
+    pub bindings: Vec<LayoutBinding>,
+}
+
+/// The defaults row and presets form the navigation rail. Other content
+/// fields (except layout.layer) are the ordinary controls of the defaults pane.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LayoutLibrary {
+    pub device: DeviceKind,
+    pub fn_layer: bool,
+    pub defaults: String,
+    pub presets: Vec<LayoutPreview>,
+}
+
 /// Content rows are ordered actions or links. Footer commands never move.
 /// The two-column form lists active rows first, then inactive rows in catalog order.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1566,6 +1595,8 @@ pub struct Page {
     pub management_navigation: Option<ManagementNavigation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_map: Option<DeviceMap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_library: Option<Box<LayoutLibrary>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<Capacity>,
 }

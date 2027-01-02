@@ -242,8 +242,27 @@ impl<L> Source<L> {
                 (Request::Check, _) => Request::Recheck,
                 _ => Request::Local,
             });
+        } else {
+            // A route lookup can still be in flight without a pending probe.
+            self.generation = self.generation.wrapping_add(1);
         }
     }
+
+    fn restore_key<T>(&mut self, binding: Option<(u64, String)>, cache: Option<&Cache<T>>) {
+        let Some((generation, key)) = binding else {
+            return;
+        };
+        if self.generation == generation
+            && !self.busy()
+            && self.local.is_some()
+            && self.error.is_empty()
+            && self.key.is_empty()
+            && cache.is_some_and(|c| c.key == key)
+        {
+            self.key = key;
+        }
+    }
+
     fn accept<T>(
         &mut self,
         generation: u64,
@@ -404,8 +423,8 @@ struct Rebind {
 struct Keys {
     revision: u64,
     epoch: u64,
-    system: Option<String>,
-    client: Option<String>,
+    system: Option<(u64, String)>,
+    client: Option<(u64, String)>,
 }
 
 enum Reply {
@@ -414,7 +433,7 @@ enum Reply {
     System(u64, Box<Report<os::Local, os::Candidate>>),
     Steam(u64, Report<steam::Local, u64>),
     Accepted(Result<String, String>, Option<String>),
-    Job(Result<Option<os::Job>, String>, bool),
+    Job(u64, Result<Option<os::Job>, String>, bool),
     Log(u64, Option<Phase>),
 }
 pub(super) struct Center {
@@ -767,7 +786,7 @@ impl Center {
                     && self.system.key.is_empty()
                     && !self.system.busy()
             })
-            .map(system_key);
+            .map(|local| (self.system.generation, system_key(local)));
         let client = self
             .client
             .local
@@ -775,19 +794,23 @@ impl Center {
             .filter(|_| {
                 self.prefs.client.is_some() && self.client.key.is_empty() && !self.client.busy()
             })
-            .map(client_key);
+            .map(|local| (self.client.generation, client_key(local)));
         if system.is_none() && client.is_none() {
             return;
         }
         let revision = self.rebind.revision;
         let epoch = self.system.epoch.load(Ordering::Acquire);
         self.rebind.pending = self.spawn(move || {
-            let key = |scope, source: &str| route(scope).ok().map(|r| identity(source, &r));
+            let key = |scope, (generation, source): (u64, String)| {
+                route(scope)
+                    .ok()
+                    .map(|r| (generation, identity(&source, &r)))
+            };
             Reply::Keys(Keys {
                 revision,
                 epoch,
-                system: system.and_then(|s| key(Scope::Armada, &s)),
-                client: client.and_then(|s| key(Scope::Steam, &s)),
+                system: system.and_then(|s| key(Scope::Armada, s)),
+                client: client.and_then(|s| key(Scope::Steam, s)),
             })
         });
     }
@@ -800,20 +823,10 @@ impl Center {
             self.refresh_cached_routes();
             return;
         }
-        if let Some(k) = keys.system.filter(|k| {
-            !self.system.busy()
-                && self.system.key.is_empty()
-                && self.prefs.system.as_ref().is_some_and(|c| c.key == *k)
-        }) {
-            self.system.key = k;
-        }
-        if let Some(k) = keys.client.filter(|k| {
-            !self.client.busy()
-                && self.client.key.is_empty()
-                && self.prefs.client.as_ref().is_some_and(|c| c.key == *k)
-        }) {
-            self.client.key = k;
-        }
+        self.system
+            .restore_key(keys.system, self.prefs.system.as_ref());
+        self.client
+            .restore_key(keys.client, self.prefs.client.as_ref());
     }
 
     pub fn network_changed(&mut self) {
@@ -831,16 +844,34 @@ impl Center {
             self.refresh_cached_routes();
         }
     }
+    fn proposal_current(&self, proposal: &Proposal) -> bool {
+        if !self.writable
+            || self.system_busy()
+            || self.system.local.as_ref() != Some(&proposal.local)
+            || !proposal.local.helper
+            || proposal.local.pending.is_some()
+            || proposal.local.rollback
+        {
+            return false;
+        }
+        match &proposal.action {
+            os::Action::Install(candidate) => {
+                !proposal.key.is_empty()
+                    && self.system.key == proposal.key
+                    && self.system.error.is_empty()
+                    && candidate.available
+                    && candidate.enough_space != Some(false)
+                    && self.candidate() == Some(candidate)
+            }
+            os::Action::Channel(_) | os::Action::Rollback => true,
+        }
+    }
+
     pub fn submit(&mut self, proposal: Proposal) {
         if !self.armada {
             return;
         }
-        if !self.writable
-            || self.system_busy()
-            || self.system.local.as_ref() != Some(&proposal.local)
-            || (matches!(proposal.action, os::Action::Install(_))
-                && self.system.key != proposal.key)
-        {
+        if !self.proposal_current(&proposal) {
             self.job_error = "系统状态已变化，请重新检查".into();
             return;
         }
@@ -985,13 +1016,14 @@ impl Center {
                 self.last_receipt = now;
             }
             self.next_job = Some(now + Duration::from_secs(3));
+            let work_epoch = self.work_epoch;
             self.polling = self.spawn(move || {
                 let result = os::job();
                 let orphan = resuming && matches!(&result,Ok(Some(job)) if job.state=="running");
                 let stopped = (verify || orphan)
                     && matches!(os::worker_active(), Ok(false))
                     && update_guard::vendor_idle().is_ok();
-                Reply::Job(result, stopped)
+                Reply::Job(work_epoch, result, stopped)
             });
         }
         if self.restart.is_some_and(|t| t <= now) {
@@ -1121,7 +1153,7 @@ impl Core {
             if !u.armada_supported()
                 && matches!(
                     &reply,
-                    Reply::System(..) | Reply::Accepted(_, _) | Reply::Job(_, _)
+                    Reply::System(..) | Reply::Accepted(_, _) | Reply::Job(..)
                 )
             {
                 continue;
@@ -1233,8 +1265,8 @@ impl Core {
                     }
                     self.cards();
                 }
-                Reply::Job(result, stopped) => {
-                    match u.observe_job(result, stopped) {
+                Reply::Job(epoch, result, stopped) => {
+                    match u.observe_job(epoch, result, stopped) {
                         jobs::Change::None => continue,
                         jobs::Change::Progress => {}
                         jobs::Change::Finished { message, refresh } => {

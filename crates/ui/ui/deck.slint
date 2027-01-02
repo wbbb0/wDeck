@@ -290,6 +290,8 @@ export component Deck inherits Window {
     in property <string> name;
     in property <string> info;
     in property <string> play;
+    in property <string> play-kind;
+    in property <string> library-add-kind;
     in property <bool> game-paused;
     in property <bool> game-stoppable;
     in property <string> hero-focus;
@@ -701,6 +703,7 @@ export component Deck inherits Window {
         gesture(op,x,y)=>{root.gesture(op,x,y);}
     }
     library:=Library {
+        play-kind:root.play-kind;add-kind:root.library-add-kind;
         searching:root.library-searching;
         painted:root.painted-library.valid && !root.painted-library.favorites ? root.painted-library.grid : {count:0};
         opacity:root.home-chrome;
@@ -724,6 +727,7 @@ export component Deck inherits Window {
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
     favorites:=Library {
+        add-kind:root.library-add-kind;
         searching:root.library-searching;
         painted:root.painted-library.valid && root.painted-library.favorites ? root.painted-library.grid : {count:0};
         opacity:root.home-chrome;

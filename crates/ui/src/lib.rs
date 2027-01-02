@@ -351,6 +351,17 @@ impl Context {
         self.base_hints = Some(hint_rows(items));
     }
 
+    pub fn library_navigation(&self, play: Option<Navigation>, add: Navigation) {
+        let play = panel::destination_kind(play);
+        let add = panel::destination_kind(Some(add));
+        if self.w.get_play_kind().as_str() != play {
+            self.w.set_play_kind(play.into());
+        }
+        if self.w.get_library_add_kind().as_str() != add {
+            self.w.set_library_add_kind(add.into());
+        }
+    }
+
     pub fn sidebar(&self) -> bool {
         self.role == Role::Shell || self.w.get_nested_sidebar()
     }

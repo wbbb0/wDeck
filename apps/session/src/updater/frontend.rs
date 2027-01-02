@@ -79,9 +79,34 @@ enum SystemReason {
     Recovery,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ServiceAdvice {
+    Setup,
+    Repair,
+    Update,
+    Review,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Maintenance {
+    #[serde(rename = "armada-update")]
+    pub armada_update: Option<ServiceAdvice>,
+    pub power: Option<ServiceAdvice>,
+    pub desktop_kit: bool,
+}
+
+impl Maintenance {
+    pub fn setup(&self) -> bool {
+        [self.armada_update, self.power].contains(&Some(ServiceAdvice::Setup))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Status {
+    pub maintenance: Option<Maintenance>,
     pub selected: String,
     pub selected_serial: Option<u64>,
     pub candidate_serial: Option<u64>,

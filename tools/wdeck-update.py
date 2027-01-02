@@ -600,38 +600,87 @@ def system_registration_present():
     return False
 
 
+def validate_inventory(raw):
+    """Validate one bounded Inventory reply from a verified service owner."""
+    require(len(raw) <= 8192, "system-state")
+    result = decode(bytes(raw))
+    require(set(result) == {"version", "components", "pending"} and type(result["version"]) is int
+            and result["version"] == 1 and type(result["components"]) is dict
+            and result["components"].keys() == INSTALL["SYSTEM_COMPONENTS"].keys(), "system-state")
+    for state in result["components"].values():
+        require(type(state) is dict and set(state) == {"status", "version", "digest", "protocol", "rollback"}
+                and type(state["rollback"]) is bool, "system-state")
+        if state["status"] == "enabled":
+            require(type(state["digest"]) is str and HEX.fullmatch(state["digest"])
+                    and state["version"] == state["digest"] and valid_number(state["protocol"]), "system-state")
+        else:
+            require(state["status"] in ("absent", "unavailable", "missing", "conflict", "recovering")
+                    and all(state[key] is None for key in ("digest", "version", "protocol")), "system-state")
+    pending = result["pending"]
+    require(pending is None or type(pending) is dict and set(pending) == {"operation", "target", "component"}
+            and type(pending["operation"]) is str and re.fullmatch("[0-9a-f]{32}", pending["operation"])
+            and type(pending["target"]) is str and HEX.fullmatch(pending["target"])
+            and pending["component"] in INSTALL["SYSTEM_COMPONENTS"], "system-state")
+    return result
+
+
+def desktop_kit(record, key):
+    """Discovery only. Never execute this user-owned path or treat it as trust."""
+    data = Path(os.environ.get("XDG_DATA_HOME", ""))
+    if not data.is_absolute():
+        data = Path.home() / ".local/share"
+    target = record["release"]
+    kit = data / "applications" / ("wdeck-migrate-" + target["tag"])
+    try:
+        INSTALL["private"](kit)
+        identity = decode(read_regular(kit / "identity.json", 1024, private=True))
+        if (identity != dict(version=1, serial=target["serial"], manifest=record["manifest"],
+                             key=digest(bytes.fromhex(key)))
+                or decode(read_regular(kit / "target.json", 1024, private=True)) != target):
+            return False
+        for name in ("wdeck-migrate.desktop", "wdeck-migrate.py", "migration-system.py"):
+            read_regular(kit / name, 512 * 1024, private=True)
+        return True
+    except (Failure, OSError, ValueError, SystemExit):
+        return False
+
+
+def service_advice(components, inventory, registered):
+    """A display hint only. The desktop tool verifies sources and live state again."""
+    hints = {}
+    for component in components:
+        group = component["id"]
+        if inventory is None:
+            hints[group] = "review" if registered else "setup"
+            continue
+        actual = inventory["components"][group]
+        state = actual["status"]
+        if inventory["pending"] or state in ("recovering", "unavailable", "conflict"):
+            hints[group] = "review"
+        elif state == "missing":
+            hints[group] = "repair"
+        elif state == "absent":
+            hints[group] = "setup"
+        elif state == "enabled" and actual["digest"] != component["digest"]:
+            hints[group] = "update"
+    return hints
+
+
 def system_inventory():
     """Read-only root service query. Never Reserve, Apply or request auth."""
     bus = None
     try:
         import dbus
         bus = dbus.SystemBus(private=True)
-        bus.start_service_by_name("org.wdeck.System1", 0)
+        if not bus.name_has_owner("org.wdeck.System1"):
+            bus.start_service_by_name("org.wdeck.System1", 0)
         owner = bus.get_name_owner("org.wdeck.System1")
         require(bus.get_unix_user(owner) == 0, "system-state")
         remote = bus.get_object(owner, "/org/wdeck/System1", introspect=False)
         raw = remote.get_dbus_method("Inventory", "org.wdeck.System1")(timeout=5, byte_arrays=True)
         require(bus.get_name_owner("org.wdeck.System1") == owner, "system-state")
         require(len(raw) <= 8192, "system-state")
-        result = decode(bytes(raw))
-        require(set(result) == {"version", "components", "pending"} and type(result["version"]) is int
-                and result["version"] == 1 and type(result["components"]) is dict
-                and result["components"].keys() == INSTALL["SYSTEM_COMPONENTS"].keys(), "system-state")
-        for state in result["components"].values():
-            require(type(state) is dict and set(state) == {"status", "version", "digest", "protocol", "rollback"}
-                    and type(state["rollback"]) is bool, "system-state")
-            if state["status"] == "enabled":
-                require(type(state["digest"]) is str and HEX.fullmatch(state["digest"])
-                        and state["version"] == state["digest"] and valid_number(state["protocol"]), "system-state")
-            else:
-                require(state["status"] in ("absent", "unavailable", "missing", "conflict", "recovering")
-                        and all(state[key] is None for key in ("digest", "version", "protocol")), "system-state")
-        pending = result["pending"]
-        require(pending is None or type(pending) is dict and set(pending) == {"operation", "target", "component"}
-                and type(pending["operation"]) is str and re.fullmatch("[0-9a-f]{32}", pending["operation"])
-                and type(pending["target"]) is str and HEX.fullmatch(pending["target"])
-                and pending["component"] in INSTALL["SYSTEM_COMPONENTS"], "system-state")
-        return result
+        return validate_inventory(bytes(raw))
     except ImportError:
         return None
     except Exception as error:
@@ -713,7 +762,6 @@ class Journal:
             if before == record:
                 return
             require(before["release"] in (self.data["current"], self.data["active"], self.data["previous"]), "materials-conflict")
-            remove_owned_tree(self.materials, {"record.json", "release.json", "release.sig", "bundle"})
         if not (scratch / "bundle").exists():
             if github:
                 github.download(doc["tag"] + ".tar.xz", scratch / "bundle", doc["size"], progress=True)
@@ -732,7 +780,12 @@ class Journal:
         sync_tree(stage)
         rename = ctypes.CDLL(None, use_errno=True).renameat2
         rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-        require(rename(-100, os.fsencode(stage), -100, os.fsencode(self.materials), 1) == 0, "materials-conflict")
+        # Replace a previous handoff only after verifying the new materials.
+        # The old set is now under the registered scratch tree for recovery.
+        require(self.material_record() == before, "materials-conflict")
+        flag = 2 if before else 1  # RENAME_EXCHANGE or RENAME_NOREPLACE
+        require(rename(-100, os.fsencode(stage), -100, os.fsencode(self.materials), flag) == 0,
+                "materials-conflict")
         INSTALL["sync_dir"](self.base)
 
     def resumed(self, scratch):
@@ -1117,6 +1170,33 @@ class Journal:
         except (Exception, SystemExit):
             return True
 
+    def maintenance(self, record):
+        # Only advertise the retained set matching the running or prepared
+        # release. A previous release is rollback material, not an upgrade.
+        if record is None or "cleanup" in record:
+            return None
+        item = record["release"]
+        if (item not in (self.data["current"], self.data["prepared"])
+                or item == self.data["previous"] or self.data["current"]["tag"] != self.running):
+            return None
+        directory = self.releases / item["tag"]
+        try:
+            checksums = read_regular(directory / "SHA256SUMS", 16384)
+            require(digest(checksums) == item["tree"], "changed")
+            name = INSTALL["LAYOUT"]
+            layout = read_regular(directory / name, INSTALL["MAX_LAYOUT"])
+            require((digest(layout) + "  " + name).encode() in checksums.splitlines(), "changed")
+            groups = decode(layout)["components"]
+            if not groups:
+                return None
+            inventory = system_inventory()
+            advice = service_advice(groups, inventory, inventory is None and system_registration_present())
+            if advice:
+                advice["desktop_kit"] = desktop_kit(record, self.trust["key"])
+            return advice
+        except (OSError, Failure, KeyError, TypeError, ValueError):
+            return None
+
     def report(self, candidate=None, github=None, *, reason=None, discarded=None):
         current = self.data["current"]
         previous = self.fallback()
@@ -1148,6 +1228,9 @@ class Journal:
             candidate = None
         if discarded is not None:
             result["discarded"] = discarded
+        advice = self.maintenance(record)
+        if advice:
+            result["maintenance"] = advice
         if candidate and not changing and candidate["serial"] > current["serial"]:
             result.update(candidate=candidate["tag"], size=candidate["size"], candidate_serial=candidate["serial"],
                           install=self.install_token(candidate, github))
@@ -1296,9 +1379,13 @@ class Journal:
             final = self.releases / item["tag"]
             target_tree = validated(final, item)
         reason = self.component_gate(item)
+        # A compatible frontend may activate without any system changes. Keep
+        # one last signed set for the independently authenticated desktop tool.
+        combined = bool(doc and doc["kind"] == "wdeck-release-2"
+                        and INSTALL["release_layout"](final)["components"])
+        if doc and op != "continue" and (reason or combined):
+            self.retain(doc, scratch, source, github)
         if reason:
-            if doc and op != "continue":
-                self.retain(doc, scratch, source, github)
             if self.data["pending"] == item:
                 self.data["pending"] = None
                 save(self.file, self.data)
@@ -1327,7 +1414,7 @@ class Journal:
                 and decode(read_regular(self.config, 8192, private=True)) == self.trust, "changed")
         self.finish()
         record = self.material_record()
-        if record is not None and record["release"] == item:
+        if not combined and op != "rollback" and record is not None and record["release"] == item:
             remove_owned_tree(self.materials, {"record.json", "release.json", "release.sig", "bundle"})
         self.report()
 

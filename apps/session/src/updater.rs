@@ -19,6 +19,7 @@ use wdeck_proxy::{Route as NetworkRoute, Scope};
 pub(super) const SYSTEM: &str = "updates.armada";
 pub(super) const CLIENT: &str = "updates.client";
 pub(super) const FRONTEND: &str = "updates.frontend";
+const SETUP: &str = "updates.setup";
 pub(super) const BANANA: &str = "updates.banana";
 
 /// A deep link selects a service or an installation, never a proposal or a grant.
@@ -45,6 +46,7 @@ impl Destination {
             SYSTEM if armada => Some(Self::Armada),
             CLIENT => Some(Self::Steam),
             FRONTEND => Some(Self::Frontend),
+            SETUP if armada => Some(Self::Components),
             BANANA => Some(Self::Banana),
             _ => None,
         }
@@ -150,6 +152,7 @@ struct Preferences {
     deployment: Option<String>,
     last_frontend: i64,
     last_banana: i64,
+    setup_offered: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -161,6 +164,7 @@ impl Default for Preferences {
             deployment: None,
             last_frontend: 0,
             last_banana: 0,
+            setup_offered: false,
         }
     }
 }
@@ -614,6 +618,26 @@ impl Center {
             .as_ref()
             .is_some_and(|target| local.digest != *target && local.checksum != *target)
     }
+    fn offer_setup(&mut self) -> bool {
+        if !self.writable || !self.armada || !self.prefs.notify || self.prefs.setup_offered {
+            return false;
+        }
+        let Some(status) = self.frontend.status.as_ref() else {
+            return false;
+        };
+        if status.active.as_ref() != Some(&status.selected)
+            || status.prepared.is_some()
+            || !status
+                .maintenance
+                .as_ref()
+                .is_some_and(frontend::Maintenance::setup)
+        {
+            return false;
+        }
+        self.prefs.setup_offered = true;
+        true
+    }
+
     pub fn notify(&self) -> bool {
         self.prefs.notify
     }
@@ -1125,6 +1149,17 @@ impl Core {
             }
             if let Some(ok) = change.activation {
                 self.finish_core_activation(ok)?;
+            }
+            if self.updater.offer_setup() {
+                if db::set(&self.db, "update_center", &self.updater.prefs).is_err() {
+                    self.inform("未能保存系统组件提示状态");
+                }
+                self.banner(Toast {
+                    id: SETUP.into(),
+                    title: "系统组件".into(),
+                    body: "可在更新中心查看如何完成设置。".into(),
+                    ..Default::default()
+                });
             }
             if change.installed && self.offer_installed_switch()? {
                 if self.notices.retire_task(FRONTEND) {

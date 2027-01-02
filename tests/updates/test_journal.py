@@ -210,7 +210,8 @@ class Journal(unittest.TestCase):
 
     def test_inventory_is_pinned_to_root_and_never_requests_auth(self):
         names = []
-        bus = SimpleNamespace(start_service_by_name=lambda *args: names.append("start"),
+        bus = SimpleNamespace(name_has_owner=lambda _: True,
+                              start_service_by_name=lambda *args: names.append("start"),
                               get_name_owner=lambda _name: ":1.23", get_unix_user=lambda _name: 0,
                               close=lambda: names.append("close"))
         def method(name, interface):
@@ -223,6 +224,20 @@ class Journal(unittest.TestCase):
             with self.assertRaisesRegex(API["Failure"], "system-state"):
                 API["system_inventory"]()
         self.assertEqual(names.count("close"), 2)
+        self.assertNotIn("start", names)
+
+    def test_service_advice_is_group_scoped_and_does_not_imply_permission(self):
+        groups = [{"id": key, "digest": "a" * 64} for key in self.inventory["components"]]
+        advise = API["service_advice"]
+        self.assertEqual(set(advise(groups, None, False).values()), {"setup"})
+        self.assertEqual(set(advise(groups, None, True).values()), {"review"})
+        self.assertEqual(set(advise(groups, self.inventory, True).values()), {"repair"})
+        self.compatible()
+        self.assertEqual(advise(groups, self.inventory, True), {})
+        self.inventory["components"]["power"]["digest"] = "b" * 64
+        self.assertEqual(advise(groups, self.inventory, True), {"power": "update"})
+        self.inventory["components"]["power"]["status"] = "conflict"
+        self.assertEqual(advise(groups, self.inventory, True), {"power": "review"})
 
 
 class Handoff(unittest.TestCase):

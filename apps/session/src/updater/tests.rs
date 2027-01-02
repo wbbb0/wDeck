@@ -51,6 +51,36 @@ impl Center {
 }
 
 #[test]
+fn setup_is_offered_once_only_after_activation_and_does_not_grant_an_action() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE preferences(name TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        .unwrap();
+    let mut c = Center::for_platform(&db, true, true);
+    c.writable = true;
+    c.frontend.status = Some(
+        serde_json::from_value(serde_json::json!({
+            "selected": "B", "active": "A", "channel": "stable",
+            "maintenance": {"armada-update":"setup", "power":"review", "desktop_kit":false}
+        }))
+        .unwrap(),
+    );
+    assert!(!c.offer_setup());
+    c.frontend.status.as_mut().unwrap().active = Some("B".into());
+    assert!(c.offer_setup());
+    assert!(!c.offer_setup());
+    db::set(&db, "update_center", &c.prefs).unwrap();
+    let mut reopened = Center::for_platform(&db, true, true);
+    reopened.writable = true;
+    reopened.frontend.status = c.frontend.status;
+    assert!(!reopened.offer_setup());
+    assert_eq!(
+        Destination::component(SETUP, true),
+        Some(Destination::Components)
+    );
+    assert!(Destination::component(SETUP, false).is_none());
+}
+
+#[test]
 fn daily_and_weekly_are_not_repeated_on_startup() {
     let stamp = 50 * DAY;
     for first in [true, false] {

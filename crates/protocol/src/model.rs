@@ -1043,6 +1043,10 @@ impl Field {
                 .off(index >= pages.saturating_sub(1)),
         ]
     }
+    /// A local, read-only connection address with a scannable code.
+    pub fn access_code(&self) -> bool {
+        self.icon == "access-code" && matches!(self.control, Control::Read)
+    }
     pub fn readonly(mut self) -> Self {
         self.control = Control::Read;
         self.disabled = true;
@@ -1309,6 +1313,8 @@ pub enum SettingsRoute {
     QuickLayout,
     Hud,
     HudEditor,
+    Floating,
+    RemoteInput,
     Proxy,
     SaveSync,
     Downloads,
@@ -1319,8 +1325,10 @@ impl SettingsRoute {
         use SettingsCategory::*;
         Some(Self::Category(match self {
             Self::Category(_) => return None,
-            Self::Device(SettingsDevice::Wifi | SettingsDevice::Bluetooth) | Self::Proxy => Network,
-            Self::Device(SettingsDevice::Display) | Self::Hud => Display,
+            Self::Device(SettingsDevice::Wifi | SettingsDevice::Bluetooth)
+            | Self::Proxy
+            | Self::RemoteInput => Network,
+            Self::Device(SettingsDevice::Display) | Self::Hud | Self::Floating => Display,
             Self::Device(SettingsDevice::Audio) => Audio,
             Self::Device(SettingsDevice::Power) | Self::Idle | Self::FanCurve => Power,
             Self::Theme | Self::QuickLayout => Appearance,
@@ -1816,9 +1824,18 @@ impl Page {
             index += 1;
         }
     }
+    pub fn connection_code(&self) -> Option<&Field> {
+        if !matches!(self.id.as_str(), "remote.input" | "popup.remote.input") {
+            return None;
+        }
+        self.field("remote.address")
+            .filter(|field| field.access_code())
+    }
+
     /// An independent reader over the current app, without a sidebar rail.
     pub fn floating_reader(&self) -> bool {
         self.style == Style::Reader && self.id.starts_with("popup.")
+            || self.id == "popup.remote.input"
     }
 
     pub fn shelf_root(&self) -> bool {

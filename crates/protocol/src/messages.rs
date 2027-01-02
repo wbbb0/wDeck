@@ -271,6 +271,10 @@ pub enum Command {
         key: String,
         value: String,
     },
+    RemoteWaiting {
+        revision: u64,
+        waiting: bool,
+    },
     Details {
         revision: u64,
         key: String,

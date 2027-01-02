@@ -34,6 +34,9 @@ pub struct Panel {
     pub offset: usize,
     footer: Vec<Field>,
     private_controls: bool,
+    code: Option<(String, u32, slint::Image)>,
+    pub(super) waiting: Option<u64>,
+    pub(super) touched: bool,
     pub(crate) order: Option<crate::order::Order>,
     button: Option<Nav>,
     guard_until: Option<Instant>,
@@ -309,6 +312,11 @@ impl Panel {
             self.range = None;
         }
         let same = self.page.same_sheet(&page);
+        if !same {
+            self.touched = false;
+            self.waiting = None;
+            self.code = None;
+        }
         let locate = self.has_new_cursor(&page);
         if !same {
             self.last_cursor = None;
@@ -321,7 +329,8 @@ impl Panel {
         let mut ambiguous = Vec::new();
         // Evaluate before splitting footer actions. A category preview can
         // also contain controls absent from the active sheet.
-        let private = |f: &Field| matches!(f.control, Control::Text { secret: true, .. });
+        let private =
+            |f: &Field| f.access_code() || matches!(f.control, Control::Text { secret: true, .. });
         self.private_controls = page
             .settings
             .iter()
@@ -670,7 +679,13 @@ impl Panel {
         }
         let old = self.index;
         self.index = self.flow.target(old, nav);
-        if !self.page.primary_fields.is_empty() {
+        if !self.page.primary_fields.is_empty()
+            || self
+                .page
+                .fields
+                .get(self.index)
+                .is_some_and(Field::access_code)
+        {
             while self.index != old && self.page.fields[self.index].disabled {
                 let direction = if nav == Nav::Right { Nav::Down } else { nav };
                 let next = self.flow.target(self.index, direction);
@@ -712,6 +727,23 @@ impl Panel {
             return order.render(&self.page, self.index, cache, w);
         }
         let p = &self.page;
+        let scale = w.window().scale_factor().max(1.);
+        if let Some(address) = p.connection_code().filter(|f| !f.value.is_empty()) {
+            let pixels =
+                (150. * w.global::<crate::Palette>().get_u() * scale).clamp(64., 1024.) as u32;
+            if self
+                .code
+                .as_ref()
+                .is_none_or(|(text, size, _)| *size != pixels || *text != address.value)
+            {
+                let code = crate::share::qr(&address.value, pixels)
+                    .map(slint::Image::from_rgb8)
+                    .unwrap_or_default();
+                self.code = Some((address.value.clone(), pixels, code));
+            }
+        } else {
+            self.code = None;
+        }
         let width = if self.picker.is_some() {
             w.get_picker_width()
         } else if detail {
@@ -936,6 +968,13 @@ impl Panel {
                     "pick"
                 }
                 .into();
+            }
+            if field.access_code() {
+                item.kind = "access-code".into();
+                if let Some((_, _, image)) = &self.code {
+                    item.pix = image.clone();
+                    item.fraction = scale;
+                }
             }
             item.candidate_text = field.candidate_text
                 && matches!(field.control, Control::Text { secret: false, .. });

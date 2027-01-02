@@ -359,7 +359,13 @@ impl Flow {
                 0.
             };
             let y = top + if f.section.is_empty() { 0. } else { 26. } + separation;
-            let height = if matches!(f.control, Control::Curve(_)) {
+            let height = if f.access_code() {
+                if f.value.is_empty() {
+                    82.
+                } else {
+                    258.
+                }
+            } else if matches!(f.control, Control::Curve(_)) {
                 metrics.curve_height
             } else if f.candidate_text && matches!(f.control, Control::Text { secret: false, .. }) {
                 78.

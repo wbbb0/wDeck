@@ -538,6 +538,9 @@ impl Core {
             Command::SettingsCategory(category) if r == pages::SETTINGS => {
                 self.settings_category(r, category)?
             }
+            Command::RemoteWaiting { revision, waiting } if r == Role::Shell => {
+                self.remote_waiting(revision, waiting);
+            }
             Command::Details { revision, key } if r == Role::Shell => {
                 self.quick_details(r, revision, &key)?
             }

@@ -1,52 +1,24 @@
 //! One ordered table drives the worker's prefix matcher and the Shell projection.
 //! No UI acknowledgement is needed to authorize a completed gesture.
+use super::shortcuts::{Destination, Targets};
 use super::*;
 use wdeck_input::{
-    Button, DirectionEntry, DirectionTable, DirectionToken, InputLayer, InputOwner,
+    Binding, Button, DirectionEntry, DirectionTable, DirectionToken, InputLayer, InputOwner,
     SystemAction as Action,
 };
+use wdeck_layouts::{direction_title, validate_directions, DirectionBinding};
+
+struct Application {
+    task: String,
+    // Refresh at discovery, never scan the application catalog on input.
+    title: Option<String>,
+}
 
 struct Instruction {
     action: Action,
-    title: &'static str,
-    steps: [Button; 3],
+    steps: Vec<Button>,
+    application: Option<Application>,
 }
-
-const DEFAULTS: &[Instruction] = {
-    use Button::{Down, Left, Right, Up};
-    &[
-        Instruction {
-            action: Action::Switcher,
-            title: "多任务",
-            steps: [Up, Right, Down],
-        },
-        Instruction {
-            action: Action::Previous,
-            title: "上一个应用",
-            steps: [Up, Right, Left],
-        },
-        Instruction {
-            action: Action::ToggleKeyboard,
-            title: "主屏键盘",
-            steps: [Up, Left, Up],
-        },
-        Instruction {
-            action: Action::Mute,
-            title: "切换静音",
-            steps: [Down, Left, Down],
-        },
-        Instruction {
-            action: Action::DoNotDisturb,
-            title: "免打扰",
-            steps: [Down, Left, Up],
-        },
-        Instruction {
-            action: Action::Home,
-            title: "返回主页",
-            steps: [Left, Up, Left],
-        },
-    ]
-};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Grant {
@@ -54,40 +26,54 @@ struct Grant {
     keyboard: u64,
     pad: u64,
     request: Option<u64>,
-    mute: bool,
-    home: bool,
-    previous: bool,
+    // Masks use the saved order. Only the filtered, dense order goes on the wire.
+    available: u8,
+    returning: u8,
 }
 
 impl Grant {
-    fn entries(self) -> impl Iterator<Item = &'static Instruction> {
-        DEFAULTS.iter().filter(move |row| match row.action {
-            Action::Mute => self.mute,
-            Action::Home => !self.home,
-            Action::Previous => self.previous,
-            _ => true,
-        })
+    fn entries(self, rows: &[Instruction]) -> impl Iterator<Item = (usize, &Instruction)> {
+        rows.iter()
+            .enumerate()
+            .filter(move |(index, _)| self.available & (1 << index) != 0)
     }
 
-    fn table(self) -> DirectionTable {
+    fn table(self, rows: &[Instruction]) -> DirectionTable {
         DirectionTable {
             entries: self
-                .entries()
-                .map(|row| DirectionEntry {
-                    sequence: row.steps.to_vec(),
+                .entries(rows)
+                .map(|(_, row)| DirectionEntry {
+                    sequence: row.steps.clone(),
                     keyboard: row.action == Action::ToggleKeyboard,
                 })
                 .collect(),
         }
     }
 
-    fn hint(self, entered: u8, candidates: u8, mistake: bool) -> DirectionHint {
+    fn hint(
+        self,
+        rows: &[Instruction],
+        entered: u8,
+        candidates: u8,
+        mistake: bool,
+    ) -> DirectionHint {
         let rows = self
-            .entries()
+            .entries(rows)
             .enumerate()
             .filter(|(idx, _)| candidates & (1 << idx) != 0)
-            .map(|(_, row)| DirectionRow {
-                title: row.title.into(),
+            .map(|(_, (index, row))| DirectionRow {
+                title: if self.returning & (1 << index) != 0 {
+                    "返回上一应用"
+                } else if let Some(application) = &row.application {
+                    application
+                        .title
+                        .as_deref()
+                        .or_else(|| applications::application_id(&application.task))
+                        .unwrap_or("应用")
+                } else {
+                    direction_title(row.action).expect("validated direction")
+                }
+                .into(),
                 steps: row
                     .steps
                     .iter()
@@ -112,6 +98,7 @@ impl Grant {
 #[derive(Default)]
 pub(crate) struct Directions {
     enabled: Option<u64>,
+    rows: Vec<Instruction>,
     grant: Option<Grant>,
     version: u64,
     finished: u64,
@@ -119,8 +106,57 @@ pub(crate) struct Directions {
 }
 
 impl Directions {
-    pub(super) fn configure(&mut self, generation: u64, enabled: bool) {
-        self.enabled = enabled.then_some(generation);
+    fn configure(
+        &mut self,
+        generation: u64,
+        bindings: Vec<DirectionBinding>,
+        targets: &mut Targets,
+    ) -> Result<()> {
+        self.enabled = None;
+        self.rows.clear();
+        validate_directions(&bindings)?;
+        for DirectionBinding {
+            sequence: steps,
+            binding,
+        } in bindings
+        {
+            let (action, application) = match binding {
+                Binding::System { action } => (action, None),
+                Binding::SwitchApplication { id } => {
+                    let task = applications::task_id(&id);
+                    (
+                        targets.direction(id)?,
+                        Some(Application { task, title: None }),
+                    )
+                }
+                _ => anyhow::bail!("invalid direction action"),
+            };
+            self.rows.push(Instruction {
+                action,
+                steps,
+                application,
+            });
+        }
+        self.enabled = (!self.rows.is_empty()).then_some(generation);
+        Ok(())
+    }
+
+    pub(crate) fn refresh_catalog(&mut self, apps: &[wdeck_browse::DesktopApp], steam: bool) {
+        for app in self
+            .rows
+            .iter_mut()
+            .filter_map(|row| row.application.as_mut())
+        {
+            app.title = applications::application_id(&app.task).and_then(|id| {
+                if id == STEAM_APP_ID {
+                    steam.then(|| "Steam".to_owned())
+                } else {
+                    apps.iter()
+                        .find(|entry| entry.id == id)
+                        .map(|entry| entry.title.clone())
+                }
+            });
+        }
     }
 
     fn publish(&mut self, generation: u64, grant: Option<Grant>) -> Option<Input> {
@@ -137,7 +173,7 @@ impl Directions {
         Some(Input::SetDirections {
             generation,
             version: self.version,
-            table: grant.map(|g| Box::new(g.table())),
+            table: grant.map(|g| Box::new(g.table(&self.rows))),
         })
     }
 
@@ -152,6 +188,29 @@ impl Directions {
 }
 
 impl Core {
+    pub(super) fn compile_shortcuts(
+        &mut self,
+        layout: &mut RuntimeLayout,
+        generation: u64,
+    ) -> Result<()> {
+        let directions = if self.layouts.system_keys().direction_button().is_some()
+            && !layout.preset.direction_conflict()
+        {
+            std::mem::take(&mut layout.directions)
+        } else {
+            Vec::new()
+        };
+        let monitor = &mut self.monitor;
+        monitor.shortcuts.compile(&mut layout.preset, generation)?;
+        monitor
+            .directions
+            .configure(generation, directions, &mut monitor.shortcuts)?;
+        monitor
+            .directions
+            .refresh_catalog(&self.apps, self.steam_icon.is_some());
+        Ok(())
+    }
+
     fn direction_grant(&self) -> Option<Grant> {
         let generation = self.focus.epoch;
         if self.monitor.directions.enabled != Some(generation)
@@ -183,25 +242,55 @@ impl Core {
             None
         };
         let nodes = &self.monitor.controller_nodes;
-        Some(Grant {
+        let mut grant = Grant {
             generation,
             request,
-            home,
             keyboard: *nodes.get("inputplumber:keyboard")?,
             pad: *nodes.get("inputplumber:xb360")?,
-            mute: self.mute_available(),
-            // The hint needs existence only. Use the current window inventory,
-            // without sorting each game's windows or cloning a launch target.
-            // The action itself still resolves previous() at dispatch.
-            previous: !home
-                || self.focus.history.iter().any(|task| {
-                    if task.starts_with("window:") || self.task_role(task).is_some() {
-                        self.switchable_task(task) && !self.import_hidden(task)
-                    } else {
-                        self.tasks.revision(task).is_some() && !self.ending_task(task)
+            available: 0,
+            returning: 0,
+        };
+        let mut previous = None;
+        for (index, row) in self.monitor.directions.rows.iter().enumerate() {
+            let available = if let Some(app) = &row.application {
+                match self.shortcut_destination(
+                    &app.task,
+                    || self.tasks.revision(&app.task).is_some(),
+                    || app.title.is_some(),
+                ) {
+                    Destination::Unavailable(_) => false,
+                    Destination::Previous => {
+                        grant.returning |= 1 << index;
+                        true
                     }
-                }),
-        })
+                    _ => true,
+                }
+            } else {
+                match row.action {
+                    Action::Mute => self.mute_available(),
+                    Action::Home => !home,
+                    Action::Previous => {
+                        !home
+                            || *previous.get_or_insert_with(|| {
+                                self.focus.history.iter().any(|task| {
+                                    if task.starts_with("window:") || self.task_role(task).is_some()
+                                    {
+                                        self.switchable_task(task) && !self.import_hidden(task)
+                                    } else {
+                                        self.tasks.revision(task).is_some()
+                                            && !self.ending_task(task)
+                                    }
+                                })
+                            })
+                    }
+                    _ => true,
+                }
+            };
+            if available {
+                grant.available |= 1 << index;
+            }
+        }
+        Some(grant)
     }
 
     pub(crate) fn sync_directions(&mut self) -> Result<()> {
@@ -246,7 +335,12 @@ impl Core {
             return self.set_direction_hint(None);
         }
         self.monitor.directions.showing = Some(token.gesture);
-        self.set_direction_hint(Some(grant.hint(entered, candidates, error)))
+        self.set_direction_hint(Some(grant.hint(
+            &self.monitor.directions.rows,
+            entered,
+            candidates,
+            error,
+        )))
     }
 
     pub(super) fn direction_complete(
@@ -257,7 +351,9 @@ impl Core {
     ) -> Result<()> {
         let source = self.direction_source(&token);
         let action = source.and_then(|grant| {
-            let row = grant.entries().nth(entry as usize)?;
+            let (_, row) = grant
+                .entries(&self.monitor.directions.rows)
+                .nth(entry as usize)?;
             let action = row.action;
             (keyboard == (action == Action::ToggleKeyboard)
                 && token.current()
@@ -271,7 +367,9 @@ impl Core {
             self.monitor.directions.finish(token.gesture);
             self.set_direction_hint(None)?;
         }
-        if let Some(action) = action {
+        if let Some(Action::SwitchApplication { version, index }) = action {
+            self.switch_application(token.generation, token.request, version, index)
+        } else if let Some(action) = action {
             if keyboard {
                 self.cancel_shortcut_launch();
             }
@@ -285,234 +383,4 @@ impl Core {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use wdeck_input::{DeviceInfo, DeviceSample, PhysicalEvent, SystemKeys};
-
-    #[test]
-    fn grant_and_hint_share_dense_indices_when_capabilities_change() {
-        let game = Grant {
-            generation: 2,
-            keyboard: 7,
-            pad: 8,
-            request: Some(4),
-            mute: true,
-            home: false,
-            previous: true,
-        };
-        let table = game.table();
-        assert!(table.validate().is_ok());
-        assert_eq!(table.entries.len(), 6);
-        assert!(table.entries[2].keyboard);
-        let matched = game.hint(2, 0b11, false);
-        assert_eq!(matched.rows.len(), 2);
-        assert_eq!(matched.rows[1].title, "上一个应用");
-        let home = Grant {
-            home: true,
-            previous: false,
-            mute: false,
-            request: None,
-            ..game
-        };
-        assert!(home.table().validate().is_ok());
-        assert_eq!(home.table().entries.len(), 3);
-        assert!(home.table().entries[1].keyboard);
-        assert_eq!(home.hint(1, 4, false).rows[0].title, "免打扰");
-        let mut state = Directions::default();
-        assert!(state.publish(2, Some(game)).is_some());
-        state.showing = Some(9);
-        assert!(!state.finish(8));
-        assert!(state.publish(2, Some(game)).is_none());
-        assert_eq!(state.showing, Some(9));
-        assert!(state.finish(9));
-        assert!(!state.finish(9));
-        assert!(state.publish(2, Some(home)).is_some());
-        assert!(state.publish(3, None).is_some());
-        assert!(state.publish(3, None).is_none());
-    }
-
-    #[test]
-    #[ignore = "requires isolated X11 and built Home and Shell"]
-    fn frame_actor_directions_complete_without_a_display_and_reject_a_stale_grant() -> Result<()> {
-        ensure!(enabled("WD_ISOLATED"));
-        let temp = tempfile::tempdir()?;
-        let (tx, _signals) = crossbeam_channel::unbounded();
-        let (updates, _clients) = crossbeam_channel::unbounded();
-        let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
-        pages::present_actor(&mut core, Role::Home)?;
-        core.layouts = wdeck_layouts::Layouts::default().with_device(DeviceKind::PocketDs);
-        core.managed = true;
-        core.monitor.sequence = 1;
-        let home = core.focus.base().unwrap().clone();
-        let identity = core.ui.fixture_window(Role::Home, home.window);
-        core.tasks.windows.push(WindowInfo {
-            window: home.window,
-            app_id: home.app_id,
-            pid: identity.pid,
-            start_time: Some(identity.start_ticks),
-            ..tasks::tests::window()
-        });
-        core.focus.retire_input();
-        let generation = core.focus.epoch;
-        core.focus.target = core.focus.current.clone();
-        core.focus.phase = Phase::Verify;
-        core.focus.commit(core.focus.compositor).unwrap();
-        let (worker, physical, _output) =
-            wdeck_input::spawn_simulated_with_keys(SystemKeys::PocketDs)?;
-        let receive = || worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
-        for (id, path) in [(1, "inputplumber:xb360"), (2, "inputplumber:keyboard")] {
-            physical
-                .send(PhysicalEvent::Connect {
-                    info: DeviceInfo {
-                        id,
-                        path: path.into(),
-                        name: "fixture".into(),
-                        buttons: Button::ALL.to_vec(),
-                        axes: vec![],
-                    },
-                    held: vec![],
-                    axes: [0.; 6],
-                })
-                .unwrap();
-            assert!(matches!(receive(), InputEvent::DeviceAdded(_)));
-            core.monitor.controller_nodes.insert(path.into(), id);
-        }
-        worker
-            .send(Input::BeginFocus {
-                generation,
-                seat_sequence: None,
-            })
-            .unwrap();
-        assert!(matches!(receive(), InputEvent::Stopped { .. }));
-        worker
-            .send(
-                core.monitor
-                    .pad_routes
-                    .publish(generation, Some(Role::Home), None),
-            )
-            .unwrap();
-        worker
-            .send(Input::ConfirmFocus {
-                generation,
-                seat_sequence: None,
-                target: ReceiverTarget::Ui {
-                    window: home.window,
-                },
-                preset: wdeck_layouts::system_shortcuts(&core.db)?,
-                keyboard_capture: None,
-            })
-            .unwrap();
-        for _ in 0..2 {
-            match receive() {
-                InputEvent::FocusReady { .. } => {}
-                receipt @ InputEvent::RoutesReady { .. } => core.input(receipt)?,
-                event => panic!("unexpected receipt {event:?}"),
-            }
-        }
-        core.monitor.directions.configure(generation, true);
-        // Send the production snapshot to a simulated worker. The original
-        // X11 input thread remains owned by Services for orderly shutdown.
-        let original = std::mem::replace(&mut core.services.input, worker.commands.clone());
-        core.sync_directions()?;
-        assert!(core.monitor.directions.grant.is_some());
-        let press = |device, button, pressed| {
-            physical
-                .send(PhysicalEvent::Timed {
-                    device,
-                    at: Instant::now(),
-                    sample: DeviceSample::Button { button, pressed },
-                })
-                .unwrap()
-        };
-        let gesture = |steps: [Button; 3]| {
-            press(2, Button::BackRight, true);
-            let shown = receive();
-            assert!(
-                matches!(shown, InputEvent::DirectionProgress { visible: true, .. }),
-                "{shown:?}"
-            );
-            for button in steps {
-                press(1, button, true);
-                press(1, button, false);
-            }
-            press(2, Button::BackRight, false);
-            let completed = loop {
-                match receive() {
-                    event @ InputEvent::DirectionComplete { .. } => break event,
-                    InputEvent::DirectionProgress { visible: true, .. } => {}
-                    event => panic!("unexpected input {event:?}"),
-                }
-            };
-            assert!(matches!(
-                receive(),
-                InputEvent::DirectionProgress { visible: false, .. }
-            ));
-            (shown, completed)
-        };
-        let quiet = || gesture([Button::Down, Button::Left, Button::Up]);
-        let before = core.theme.quiet;
-        let (late, fast) = quiet();
-        core.input(fast.clone())?;
-        core.sync_directions()?;
-        assert_ne!(core.theme.quiet, before);
-        core.input(fast)?;
-        core.input(late)?;
-        assert_ne!(core.theme.quiet, before);
-        assert!(core.monitor.directions.showing.is_none());
-        let keyboard = || gesture([Button::Up, Button::Left, Button::Up]);
-        let bin = std::mem::replace(&mut core.paths.bin, temp.path().join("missing"));
-        let (_, failed) = keyboard();
-        core.input(failed)?;
-        assert!(!core.control.keyboard.holds_surface());
-        let ready = receive();
-        assert!(matches!(ready, InputEvent::RoutesReady { .. }), "{ready:?}");
-        core.input(ready)?;
-        core.sync_directions()?;
-        core.paths.bin = bin;
-
-        let (progress, stale) = quiet();
-        core.input(progress)?;
-        core.sync_directions()?;
-        assert!(core.monitor.directions.showing.is_some());
-        assert!(core.overlays.needed());
-        core.push(Role::Home, pages::View::Power)?;
-        core.sync_directions()?;
-        assert!(core.monitor.directions.grant.is_none());
-        assert!(core.monitor.directions.showing.is_none());
-        assert!(!core.overlays.needed());
-        core.input(stale.clone())?;
-        core.back(Role::Home)?;
-        core.sync_directions()?;
-        assert!(core.monitor.directions.grant.is_some());
-        core.input(stale)?;
-        assert_ne!(core.theme.quiet, before);
-        // A delayed action cannot survive a paired source loss, even if
-        // the next report has the same dense indices.
-        let (_, stale) = quiet();
-        core.monitor
-            .controller_nodes
-            .remove("inputplumber:keyboard");
-        core.sync_directions()?;
-        core.monitor
-            .controller_nodes
-            .insert("inputplumber:keyboard".into(), 2);
-        core.sync_directions()?;
-        core.input(stale)?;
-        assert_ne!(core.theme.quiet, before);
-        let (_, request) = keyboard();
-        assert!(matches!(
-            request,
-            InputEvent::DirectionComplete { keyboard: true, .. }
-        ));
-        core.input(request.clone())?;
-        assert!(core.control.keyboard.holds_surface());
-        core.sync_directions()?;
-        assert!(core.monitor.directions.grant.is_none());
-        core.input(request)?;
-        assert!(core.control.keyboard.holds_surface());
-        core.services.input = original;
-        worker.send(Input::Shutdown).unwrap();
-        worker.thread.join().unwrap();
-        Ok(())
-    }
-}
+pub(crate) mod tests;

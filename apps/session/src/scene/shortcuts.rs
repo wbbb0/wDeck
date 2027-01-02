@@ -20,12 +20,35 @@ impl Targets {
         Ok(())
     }
 
+    pub(super) fn direction(&mut self, id: String) -> Result<SystemAction> {
+        let index = self
+            .ids
+            .iter()
+            .position(|known| *known == id)
+            .unwrap_or_else(|| {
+                self.ids.push(id);
+                self.ids.len() - 1
+            });
+        Ok(SystemAction::SwitchApplication {
+            version: self.version,
+            index: index.try_into()?,
+        })
+    }
+
     fn get(&self, generation: u64, version: u64, index: u16) -> Option<&str> {
         if version != generation || self.version != version {
             return None;
         }
         self.ids.get(usize::from(index)).map(String::as_str)
     }
+}
+
+pub(super) enum Destination {
+    Previous,
+    Switch,
+    Wait,
+    Launch,
+    Unavailable(&'static str),
 }
 
 // Does not participate in previous-task history. Recheck the same input
@@ -136,6 +159,41 @@ impl Core {
                 .is_some_and(|id| applications::application_id(task) == Some(id))
     }
 
+    // The guide reads the maintained window inventory. A real press resolves
+    // ownership again, including the selected window and current catalog.
+    pub(super) fn shortcut_destination(
+        &self,
+        task: &str,
+        has_window: impl FnOnce() -> bool,
+        discovered: impl FnOnce() -> bool,
+    ) -> Destination {
+        if self
+            .focus
+            .base()
+            .is_some_and(|base| base.role.is_none() && base.task == task)
+        {
+            Destination::Previous
+        } else if self.task_role(task).is_some() {
+            Destination::Unavailable("应用暂不可用")
+        } else if self.ending_task(task) || self.activity.closing_task(task) {
+            Destination::Unavailable("应用正在退出，请稍后再试")
+        } else if has_window() {
+            Destination::Switch
+        } else if let Some(start) = self.pending_launch.get(task) {
+            if start.elapsed() < run::LAUNCH_TIMEOUT {
+                Destination::Wait
+            } else {
+                Destination::Unavailable("应用仍在启动，请稍后再试")
+            }
+        } else if self.tasks.present(task) || (task == "steam" && self.run.steam_starting) {
+            Destination::Unavailable("应用正在运行，暂时没有可切换的窗口")
+        } else if discovered() {
+            Destination::Launch
+        } else {
+            Destination::Unavailable("应用暂不可用")
+        }
+    }
+
     pub(super) fn switch_application(
         &mut self,
         generation: u64,
@@ -156,30 +214,16 @@ impl Core {
         };
         self.cancel_shortcut_launch();
         let task = applications::task_id(&id);
-        if self
-            .focus
-            .base()
-            .is_some_and(|base| base.role.is_none() && base.task == task)
-        {
-            return self.previous();
-        }
-        if self.task_role(&task).is_some() {
-            self.inform("应用暂不可用");
-        } else if self.ending_task(&task) || self.activity.closing_task(&task) {
-            self.inform("应用正在退出，请稍后再试");
-        } else if self.switchable_task(&task) {
-            return self.open_task(&task);
-        } else if let Some(start) = self.pending_launch.get(&task) {
-            if start.elapsed() < run::LAUNCH_TIMEOUT {
-                return self.wait_for_shortcut(task, source);
-            }
-            self.inform("应用仍在启动，请稍后再试");
-        } else if self.tasks.present(&task) || (task == "steam" && self.run.steam_starting) {
-            self.inform("应用正在运行，暂时没有可切换的窗口");
-        } else if self.has_application(&id) {
-            return self.start_application(&id, Some(source));
-        } else {
-            self.inform("应用暂不可用");
+        match self.shortcut_destination(
+            &task,
+            || self.switchable_task(&task),
+            || self.has_application(&id),
+        ) {
+            Destination::Previous => return self.previous(),
+            Destination::Switch => return self.open_task(&task),
+            Destination::Wait => return self.wait_for_shortcut(task, source),
+            Destination::Launch => return self.start_application(&id, Some(source)),
+            Destination::Unavailable(reason) => self.inform(reason),
         }
         Ok(())
     }

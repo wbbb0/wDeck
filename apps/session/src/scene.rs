@@ -1367,14 +1367,11 @@ impl Core {
                         wdeck_layouts::system_shortcuts(&self.db).map(|preset| RuntimeLayout {
                             source: LayoutSource::Fallback,
                             preset,
+                            directions: wdeck_layouts::default_directions(),
                         })
                     } else {
                         self.layouts.runtime(&self.db, id, manual)
                     };
-                    let directions = resolved.as_ref().is_ok_and(|layout| {
-                        self.layouts.system_keys().direction_button().is_some()
-                            && !layout.preset.direction_conflict()
-                    });
                     let mut layout = match resolved {
                         Ok(layout) => layout,
                         Err(_) => {
@@ -1399,6 +1396,7 @@ impl Core {
                             RuntimeLayout {
                                 source: LayoutSource::Fallback,
                                 preset: Preset::desktop(),
+                                directions: Vec::new(),
                             }
                         }
                     };
@@ -1411,18 +1409,13 @@ impl Core {
                         })?;
                     }
                     if self
-                        .monitor
-                        .shortcuts
-                        .compile(&mut layout.preset, output.input_epoch)
+                        .compile_shortcuts(&mut layout, output.input_epoch)
                         .is_err()
                     {
                         let command = output.suspend(&mut self.monitor);
                         self.inform("布局不可用，输入已暂停");
                         return self.send_input(command);
                     }
-                    self.monitor
-                        .directions
-                        .configure(output.input_epoch, directions);
                     let keyboard_capture = self.reserve_keyboard_return();
                     let command = output.confirm(&mut self.monitor, id, layout);
                     let routes = self.monitor.pad_routes.publish(

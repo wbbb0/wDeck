@@ -62,6 +62,11 @@ impl Core {
     }
 
     pub(crate) fn retire_temporary_layout(&mut self, owner: &str) -> Result<()> {
+        if self.layouts.recording_directions()
+            && matches!(self.pages.view_ref(LAYOUTS), Some(View::Layout(Some(id))) if id == owner)
+        {
+            self.stop_layout_observation()?;
+        }
         self.layouts.clear_temporary(Some(owner))?;
         if matches!(self.pages.view_ref(LAYOUTS), Some(View::Layout(Some(id))) if id == owner)
             && self.layouts.retained_page(Some(owner), false).is_none()
@@ -205,6 +210,11 @@ impl Core {
     pub(crate) fn retire_launch_layout(&mut self, install: Uuid, intent: Uuid) {
         let view = View::LaunchLayout { install, intent };
         if self.pages.view(LAYOUTS).as_ref() == Some(&view) {
+            // Revocation can precede the next focus transition or input sample.
+            // Stopping the recorder already presents the retained editor.
+            if self.layouts.recording_directions() && self.stop_layout_observation().is_ok() {
+                return;
+            }
             if let Some(permit) = self.pages.permits.remove(&LAYOUTS) {
                 let mut page = permit.wire;
                 page.revision = permit.original;
@@ -269,7 +279,14 @@ impl Core {
                 .current
                 .as_ref()
                 .is_some_and(|s| s.active_host() == Some(LAYOUTS))
-            && matches!(self.pages.view_ref(LAYOUTS), Some(View::Layout(_)))
+            && match self.pages.view_ref(LAYOUTS) {
+                Some(View::Layout(_)) => true,
+                Some(View::LaunchLayout { install, intent }) => {
+                    self.layouts.recording_directions()
+                        && self.current_launch_step(*install, *intent, Step::Layout)
+                }
+                _ => false,
+            }
             && self.monitor.seat.accepts_input()
             && self.monitor.interactive(self.managed)
             && self.control.leaving.is_none()
@@ -296,9 +313,17 @@ impl Core {
             if !self.layout_observation_allowed() {
                 return self.stop_layout_observation();
             }
-            self.send_input(Input::StartObservation {
-                generation: self.focus.epoch,
-                observation,
+            let generation = self.focus.epoch;
+            self.send_input(if self.layouts.recording_directions() {
+                Input::StartDirectionRecording {
+                    generation,
+                    observation,
+                }
+            } else {
+                Input::StartObservation {
+                    generation,
+                    observation,
+                }
             })?;
         }
         if effect.changed {
@@ -370,6 +395,129 @@ mod tests {
             assert!(!pages.layout_editor_allowed(next.revision, name));
             assert!(!pages.layout_editor_allowed(grant.revision, name));
         }
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn sidebar_actor_directions_record_into_the_active_draft_only() -> Result<()> {
+        record_in_layout(false)
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn sidebar_actor_directions_revoke_sampling_when_the_launch_step_ends() -> Result<()> {
+        record_in_layout(true)
+    }
+
+    fn record_in_layout(launch: bool) -> Result<()> {
+        use wdeck_input::{Button, DeviceSample, PhysicalEvent, SystemKeys};
+        ensure!(enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+        present_actor(&mut core, Role::Home)?;
+        core.layouts = wdeck_layouts::Layouts::default().with_device(DeviceKind::PocketDs);
+        if launch {
+            let game = crate::pages::disk_tests::publish(&mut core)?;
+            core.game_action(&game.id(), GameAction::Play)?;
+            present_actor(&mut core, LAYOUTS)?;
+            core.activated(core.focus.current.clone().unwrap())?;
+        } else {
+            core.open(Role::Home, Route::Layouts)?;
+            present_actor(&mut core, LAYOUTS)?;
+        }
+        let (worker, physical, _output) =
+            wdeck_input::spawn_simulated_with_keys(SystemKeys::PocketDs)?;
+        crate::scene::directions::tests::pair(&mut core, &worker, &physical)?;
+        let original = std::mem::replace(&mut core.services.input, worker.commands.clone());
+        let press = |core: &mut Core, key: &str| -> Result<()> {
+            let page = &core.pages.permits[&LAYOUTS].wire;
+            ensure!(
+                page.field(key).is_some_and(|f| !f.disabled),
+                "missing {key} on {}",
+                page.id
+            );
+            core.field(LAYOUTS, page.revision, key, String::new())
+        };
+        if launch {
+            press(&mut core, "layout.new")?;
+            let revision = core.pages.permits[&LAYOUTS].wire.revision;
+            core.field(LAYOUTS, revision, "layout.name", "Demo".into())?;
+        } else {
+            let id = wdeck_layouts::copy(&core.db, wdeck_layouts::DESKTOP_ID, "Demo", false)?;
+            press(&mut core, "layout.library")?;
+            press(&mut core, &format!("layout.preset.{id}"))?;
+            press(&mut core, "layout.edit")?;
+        }
+        for key in [
+            "layout.options",
+            "layout.directions",
+            "layout.directions.0",
+            "layout.instruction.record",
+        ] {
+            press(&mut core, key)?;
+        }
+        assert!(core.layouts.recording_directions());
+        // The sampled A/B also go through the real worker, never through
+        // page navigation. Ordinary calibration would deliver releases too.
+        let sample = |sample| {
+            physical
+                .send(PhysicalEvent::Timed {
+                    device: 1,
+                    at: Instant::now(),
+                    sample,
+                })
+                .unwrap()
+        };
+        let tap = |button| -> Result<InputEvent> {
+            for pressed in [true, false] {
+                sample(DeviceSample::Button { button, pressed });
+            }
+            let event = worker.events.recv_timeout(Duration::from_secs(2))?;
+            ensure!(
+                matches!(event,InputEvent::Observed {sample:DeviceSample::Button {button:key,pressed:true}, ..} if key==button),
+                "{event:?}"
+            );
+            Ok(event)
+        };
+        let before = core.theme.quiet;
+        for key in [Button::Down, Button::Left, Button::Up, Button::East] {
+            core.input(tap(key)?)?;
+        }
+        assert_eq!(core.theme.quiet, before);
+        assert_eq!(core.pages.permits[&LAYOUTS].wire.id, "layout.instruction");
+        assert!(!core.layouts.observing_device());
+        press(&mut core, "layout.instruction.record")?;
+        for key in [Button::Right, Button::Right, Button::South] {
+            core.input(tap(key)?)?;
+        }
+        assert_eq!(core.pages.permits[&LAYOUTS].wire.id, "layout.instruction");
+        assert!(!core.layouts.observing_device());
+        press(&mut core, "layout.instruction.apply")?;
+        let row = &core.pages.permits[&LAYOUTS]
+            .wire
+            .field("layout.directions.0")
+            .unwrap()
+            .value;
+        assert_eq!(row.matches('→').count(), 2, "{row}");
+        press(&mut core, "layout.directions.0")?;
+        press(&mut core, "layout.instruction.record")?;
+        let late = tap(Button::Left)?;
+        if launch {
+            assert!(core.monitor.launch_intent.is_some());
+            core.cancel_launch_intent();
+        } else {
+            core.stop_layout_observation()?;
+        }
+        assert!(!core.layouts.observing_device());
+        core.input(late)?;
+        assert!(!core.layouts.observing_device());
+        assert_eq!(core.pages.permits[&LAYOUTS].wire.id, "layout.instruction");
+        core.services.input = original;
+        worker.send(Input::Shutdown).unwrap();
+        worker.thread.join().unwrap();
+        Ok(())
     }
 
     #[test]
